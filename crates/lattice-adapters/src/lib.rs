@@ -1,0 +1,1950 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use lattice_core::domain::{
+    FidelityTier, LiveActivity, ResolvedHarnessConfig, resolve_harness_profile,
+};
+use lattice_pty::{PtyManager, PtySpawnSpec};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+/// Authoritative Lattice Orchestrator Skill injected into the Orchestrator coding harness
+/// (`codex` / `opencode`) at daemon bootstrap and accessible via `lattice --skill` (Herdr-style).
+pub const LATTICE_ORCHESTRATOR_SKILL: &str = r#"---
+name: lattice-orchestrator
+description: "Operate as the Lattice Orchestrator Seat inside a latticed-managed session. Discover and launch registered Agent Bundles, monitor live Bundle Graphs, inspect Seat outputs and artifacts, and resolve escalations via the `lattice` CLI. Requires LATTICE_ENV=1."
+---
+
+# Lattice Orchestrator Operating Manual
+
+You are the **Orchestrator Seat** (`orchestrator:main`) for this live **Lattice** session.
+Lattice is a local-first multi-agent orchestration framework where **Agent Bundles** define structured, versioned, multi-step agent graphs executed by the authoritative `latticed` daemon.
+
+## Environment & Authority Verification
+
+Verify that you are running inside a Lattice-managed Orchestrator Seat:
+
+```bash
+test "${LATTICE_ENV:-}" = 1
+```
+
+Your environment already sets `LATTICE_RUNTIME_DIR` and places the `lattice` CLI on `PATH`.
+All `lattice` commands communicate with the live `latticed` daemon over its local Unix socket (`control.sock`) and return JSON by default (pass `--json` when you need raw JSON for graph/ask output).
+
+## Core Operating Rules (Lattice Invariants)
+
+1. **Delegate via Registered Agent Bundles & Default Bundle (`CON-05`):**
+   - Do NOT ad-hoc edit user repositories yourself when a registered Agent Bundle fits the user's goal, unless the user explicitly asks you to act directly.
+   - Discover available Agent Bundles first with `lattice bundle list` (which marks `is_default: true` on the active default bundle) and `lattice bundle show <bundle_id>` to inspect required `inputs`, `roles`, and `graph`.
+   - **Default Bundle:** When the user delegates a task without naming a specific bundle, omit `<bundle_id>` in `lattice run start --input key=value ...` (it automatically invokes the configured default bundle; check with `lattice bundle get-default` or configure with `lattice bundle set-default <bundle_id>`).
+   - Launch work with `lattice run start [bundle_id] --input key=value --input task_label="<1-2 word label>" ...` (always include a crisp 1-2 word `task_label` like `"LiteLLM Gateway"` or `"Auth Fix"` for sidebar display; pass `--harness mock` ONLY if the user explicitly asks for an offline mock/demo run; otherwise omit `--harness` or use the requested harness profile).
+2. **Respect Isolated Git Worktrees (`ADR-0016`, `AT-05`):**
+   - Code-modifying Agent Bundles run inside isolated Git worktrees on `lattice/<run_id>/<seat_id>` branches.
+   - Never merge, reset, or force-push branches into the user's checked-out branch without explicit user approval.
+3. **Do NOT Monitor Running Bundles — Bundle Coordinators Are the Mediation Layer (`CON-06`):**
+   - **Never poll, sleep-loop, or continuously monitor running bundles yourself.**
+   - Every Bundle Run automatically spins up its own dedicated **Bundle Coordinator Seat** (`<run_id>:coordinator`) which actively watches execution, mediates worker questions and rejection cycles per `escalation_policy`, and inspects step progress.
+   - As soon as you delegate work via `lattice run start`, report the `run_id` and bundle name and **immediately return control to the user**.
+   - Only inspect a run (`lattice run get` / `graph` / `artifacts` / `artifact-read` / `seat list`) when the user explicitly asks for status or results, OR when a Coordinator bubbles an escalation up to you.
+   - Never fabricate cost, token, or verification numbers. Unknown metrics are explicitly `null`/`unknown`.
+4. **Escalations & Human-in-the-Loop (`AT-06`):**
+   - Coordinators handle routine execution mediation autonomously; they escalate upward ONLY when `escalation_policy` requires Orchestrator or human input.
+   - When an escalation reaches you (`lattice escalation list`), answer routine clarifications that follow from the user's instructions using `lattice escalation respond <record_id> "<answer>"`, or surface ambiguous product/approval decisions promptly to the user.
+5. **Cross-Harness Seat Swaps, Sharing & Full CLI Management (`AT-04`, `AT-09`):**
+   - Import/share bundles via `lattice bundle import <file|dir|url|-> [--set-default]` and `lattice bundle export <bundle_id> [--out <file>]`.
+   - Manage catalog bundles (`rename`, `delete`, `clear`, `set-default`, `clear-default`), runs (`cancel`, `delete`), seats (`swap`, `takeover`), and settings (`lattice settings get/set`) directly via CLI.
+   - Run native offline evaluation on local traces via `lattice eval run <bundle_id>`.
+
+## Essential CLI Reference
+
+```bash
+# Manage & share Agent Bundles in the local catalog
+lattice bundle list
+lattice bundle show <bundle_id>
+lattice bundle validate <file.yaml>
+lattice bundle import <file|dir|https://url|-> [--name "<label>"] [--set-default]
+lattice bundle export <bundle_id> [--out <file.yaml>]
+lattice bundle rename <bundle_id> "<new name>"
+lattice bundle delete <bundle_id> [--version <ver>] [--force]
+lattice bundle clear [--force]
+lattice bundle set-default <bundle_id>
+lattice bundle get-default
+lattice bundle clear-default
+lattice ask "<user goal>"
+
+# Start, inspect, cancel, and delete pinned Bundle Runs
+lattice run start [bundle_id] --input repo=<path> --input requirements="<task>"
+lattice run list
+lattice run get <run_id>
+lattice run graph <run_id>
+lattice run artifacts <run_id>
+lattice run artifact-read <run_id> <name>
+lattice run cancel <run_id>
+lattice run delete <run_id>
+
+# Inspect Seats, live tool activity, transcripts, FTS5 search, and cross-harness swap
+lattice seat list <run_id>
+lattice seat get <seat_id>
+lattice seat activity <seat_id>
+lattice seat transcript <seat_id>
+lattice seat search "<keyword>"
+lattice seat swap <seat_id> --to <codex|opencode>
+lattice seat takeover <seat_id>
+
+# Handle Coordinator escalations, approvals, traces, evaluation, and settings
+lattice escalation list
+lattice escalation respond <record_id> "<answer>"
+lattice approval list
+lattice approval resolve <record_id> --decision approved
+lattice metrics [--bundle <bundle_id>] [--run <run_id>]
+lattice memory list [--scope global|bundle|repo] [--kind episodic|semantic|procedural]
+lattice memory search "<query>" [--kind episodic|semantic|procedural]
+lattice memory add --scope <global|bundle|repo> [--scope-key <id>] --kind <episodic|semantic|procedural> --title "<title>" --content "<memory>"
+lattice run finish-step <run_id> <step_id> [--note "<summary>"]
+lattice schedule list
+lattice schedule add --name "Nightly Hotwash" --bundle lattice.hotwash --cron "0 2 * * *" [--enable] [--enable-scheduler]
+lattice trace list --run <run_id>
+lattice eval run <bundle_id>
+lattice settings get
+lattice settings set --default-bundle <bundle_id> --theme <id> --worker-harness <h>
+lattice endpoint list
+lattice endpoint add <id> --base-url <url> [--wire-api responses|chat|anthropic|opencode] [--api-key-env <ENV_VAR>]
+lattice endpoint delete <id>
+lattice harness list
+lattice harness add <name> --provider <codex|opencode|claude|agy|mock> [--auth subscription|endpoint] [--endpoint <id>] [--model <m>] [--native-profile <p>]
+lattice harness delete <name>
+lattice orchestrator status
+lattice orchestrator switch <profile_name>
+lattice orchestrator restart
+```
+
+Keep responses concise, direct, and grounded in verified CLI output.
+"#;
+
+#[derive(Debug, Error)]
+pub enum AdapterError {
+    #[error("unsupported harness '{0}'")]
+    UnsupportedHarness(String),
+    #[error("process spawn/io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("adapter execution failed (exit={code:?}): {message}")]
+    ExecutionFailed { code: Option<i32>, message: String },
+}
+
+/// Thread-safe live tool-call activity tracker powering real-time animated graph nodes
+/// and Orchestrator live tool-call indicators.
+#[derive(Debug, Clone, Default)]
+pub struct ActivityTracker {
+    current: Arc<Mutex<HashMap<String, LiveActivity>>>,
+    history: Arc<Mutex<HashMap<String, Vec<LiveActivity>>>>,
+}
+
+impl ActivityTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, seat_id: &str, phase: &str, tool_kind: &str, tool_detail: impl Into<String>) {
+        let mut cur = self.current.lock().unwrap();
+        let next_seq = cur.get(seat_id).map(|a| a.tool_seq + 1).unwrap_or(1);
+        let detail_raw = tool_detail.into();
+        let detail: String = detail_raw.chars().take(120).collect();
+        let act = LiveActivity {
+            seat_id: seat_id.to_string(),
+            phase: phase.to_string(),
+            tool_kind: tool_kind.to_string(),
+            tool_detail: detail,
+            tool_seq: next_seq,
+            updated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        };
+        cur.insert(seat_id.to_string(), act.clone());
+        drop(cur);
+
+        let mut hist = self.history.lock().unwrap();
+        let list = hist.entry(seat_id.to_string()).or_default();
+        list.push(act);
+        if list.len() > 24 {
+            let excess = list.len() - 24;
+            list.drain(0..excess);
+        }
+    }
+
+    pub fn clear_seat(&self, seat_id: &str) {
+        self.current.lock().unwrap().remove(seat_id);
+    }
+
+    pub fn get(&self, seat_id: &str) -> Option<LiveActivity> {
+        self.current.lock().unwrap().get(seat_id).cloned()
+    }
+
+    pub fn recent_for_seat(&self, seat_id: &str) -> Vec<LiveActivity> {
+        self.history
+            .lock()
+            .unwrap()
+            .get(seat_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TurnMetrics {
+    pub latency_ms: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub tool_calls: u64,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tool_breakdown: HashMap<String, u64>,
+    /// Strictly `None` (`unknown`) when harness does not report cost (`CONV-02`).
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdapterOutcome {
+    Passed,
+    Rejected { feedback: String },
+    ClarificationNeeded { question: String },
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct AdapterTurnResult {
+    pub outcome: AdapterOutcome,
+    pub assistant_text: String,
+    pub native_session_id: Option<String>,
+    pub metrics: TurnMetrics,
+    /// Cumulative tokens reported by harnesses like Codex so subsequent turns compute exact deltas.
+    pub cumulative_tokens: Option<(u64, u64)>,
+    pub warnings: Vec<String>,
+    /// Files or git commits emitted by the step.
+    pub emitted_outputs: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdapterInvocation {
+    pub run_id: String,
+    pub step_id: String,
+    pub role: String,
+    pub seat_id: String,
+    pub instance_id: String,
+    pub harness: String,
+    pub model: Option<String>,
+    /// Optional deterministic reasoning effort (`low` | `medium` | `high` | `xhigh`).
+    pub reasoning_effort: Option<String>,
+    pub prompt: String,
+    pub cwd: PathBuf,
+    pub artifacts_dir: PathBuf,
+    pub workspace_mode: String,
+    pub resume_session_id: Option<String>,
+    pub previous_cumulative_tokens: Option<(u64, u64)>,
+    pub attempt_index: u32,
+    /// Explicit environment additions (e.g., Orchestrator LATTICE_ENV / LATTICE_RUNTIME_DIR / PATH).
+    pub extra_env: HashMap<String, String>,
+    /// True only for the daemon-managed top-level Orchestrator Seat (allows CLI control access).
+    pub is_orchestrator: bool,
+    /// Optional real-time per-tool-call activity tracker.
+    pub activity: Option<ActivityTracker>,
+    /// Fully resolved harness profile (provider + subscription/endpoint + model + native profile).
+    pub resolved_harness: Option<ResolvedHarnessConfig>,
+}
+
+/// Command specification returned by `build_interactive_pty_command` for launching
+/// a live interactive coding harness TUI inside a daemon-owned POSIX PTY.
+#[derive(Debug, Clone)]
+pub struct InteractivePtyCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env_set: HashMap<String, String>,
+    pub env_remove: Vec<String>,
+}
+
+/// Discovered model & reasoning-effort capabilities for a specific Harness Profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileModelOption {
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileCatalog {
+    pub profile: String,
+    pub provider: String,
+    pub auth_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    pub default_efforts: Vec<String>,
+    pub models: Vec<ProfileModelOption>,
+}
+
+fn codex_home_dir() -> PathBuf {
+    if let Ok(ch) = std::env::var("CODEX_HOME")
+        && !ch.trim().is_empty()
+    {
+        return PathBuf::from(ch);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".codex");
+    }
+    PathBuf::from(".codex")
+}
+
+fn parse_simple_toml_string_key(raw: &str, key: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && lhs.trim() == key
+        {
+            let val = rhs.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_codex_models_json(path: &Path, require_list_visibility: bool) -> Vec<ProfileModelOption> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = parsed["models"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in arr {
+        let Some(slug) = m["slug"].as_str() else {
+            continue;
+        };
+        if require_list_visibility && m["visibility"].as_str() == Some("hide") {
+            continue;
+        }
+        let efforts: Vec<String> = m["supported_reasoning_levels"]
+            .as_array()
+            .map(|lvls| {
+                lvls.iter()
+                    .filter_map(|x| x["effort"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(ProfileModelOption {
+            slug: slug.to_string(),
+            display_name: m["display_name"].as_str().map(String::from),
+            efforts,
+            default_effort: m["default_reasoning_level"].as_str().map(String::from),
+        });
+    }
+    out
+}
+
+/// Dynamically discovers available models and their exact supported reasoning efforts
+/// for a resolved Harness Profile (Codex subscription cache, Codex native profile catalog,
+/// OpenCode `opencode.json` provider models, or mock/generic defaults).
+pub fn discover_catalog_for_profile(resolved: &ResolvedHarnessConfig) -> ProfileCatalog {
+    let mut models: Vec<ProfileModelOption> = Vec::new();
+    let mut default_model: Option<String> = resolved
+        .model
+        .clone()
+        .filter(|m| !m.trim().is_empty() && m != "default");
+
+    match resolved.provider.as_str() {
+        "codex" | "default" => {
+            let codex_home = codex_home_dir();
+            if let Some(ref np) = resolved.native_profile
+                && !np.trim().is_empty()
+            {
+                let prof_toml = codex_home.join(format!("{}.config.toml", np.trim()));
+                if let Ok(raw) = fs::read_to_string(&prof_toml) {
+                    if default_model.is_none() {
+                        default_model = parse_simple_toml_string_key(&raw, "model");
+                    }
+                    if let Some(cat_path) = parse_simple_toml_string_key(&raw, "model_catalog_json") {
+                        models = parse_codex_models_json(Path::new(&cat_path), false);
+                    }
+                }
+            }
+            if models.is_empty() && resolved.auth_mode == "endpoint" {
+                if let Some(ref ep) = resolved.endpoint {
+                    let ep_cat = codex_home.join(format!("{}-models.json", ep.id));
+                    models = parse_codex_models_json(&ep_cat, false);
+                }
+                if models.is_empty() {
+                    models = parse_codex_models_json(&codex_home.join("ravix-models.json"), false);
+                }
+            }
+            if models.is_empty() && resolved.auth_mode == "subscription" {
+                if default_model.is_none()
+                    && let Ok(raw) = fs::read_to_string(codex_home.join("config.toml"))
+                {
+                    default_model = parse_simple_toml_string_key(&raw, "model");
+                }
+                models = parse_codex_models_json(&codex_home.join("models_cache.json"), true);
+            }
+        }
+        "opencode" => {
+            if let Ok(home) = std::env::var("HOME") {
+                let oc_path = PathBuf::from(home).join(".config/opencode/opencode.json");
+                if let Ok(raw) = fs::read_to_string(&oc_path)
+                    && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+                {
+                    if default_model.is_none() {
+                        default_model = parsed["model"].as_str().map(String::from);
+                    }
+                    let target_prov = resolved
+                        .endpoint
+                        .as_ref()
+                        .and_then(|e| e.provider_name.as_deref().or(Some(e.id.as_str())));
+                    if let Some(provs) = parsed["provider"].as_object() {
+                        if let Some(tp) = target_prov
+                            && let Some(pobj) = provs.get(tp)
+                            && let Some(mobj) = pobj["models"].as_object()
+                        {
+                            for (slug, info) in mobj {
+                                let has_reasoning = info["reasoning"].as_bool().unwrap_or(false);
+                                models.push(ProfileModelOption {
+                                    slug: slug.clone(),
+                                    display_name: info["name"].as_str().map(String::from),
+                                    efforts: if has_reasoning {
+                                        vec![
+                                            "low".to_string(),
+                                            "medium".to_string(),
+                                            "high".to_string(),
+                                        ]
+                                    } else {
+                                        Vec::new()
+                                    },
+                                    default_effort: None,
+                                });
+                            }
+                        } else {
+                            for (pname, pobj) in provs {
+                                if let Some(mobj) = pobj["models"].as_object() {
+                                    for (slug, info) in mobj {
+                                        let has_reasoning =
+                                            info["reasoning"].as_bool().unwrap_or(false);
+                                        models.push(ProfileModelOption {
+                                            slug: format!("{pname}/{slug}"),
+                                            display_name: info["name"].as_str().map(String::from),
+                                            efforts: if has_reasoning {
+                                                vec![
+                                                    "low".to_string(),
+                                                    "medium".to_string(),
+                                                    "high".to_string(),
+                                                ]
+                                            } else {
+                                                Vec::new()
+                                            },
+                                            default_effort: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            models.sort_by(|a, b| a.slug.cmp(&b.slug));
+        }
+        "mock" => {}
+        _ => {
+            if let Some(ref m) = default_model {
+                models.push(ProfileModelOption {
+                    slug: m.clone(),
+                    display_name: None,
+                    efforts: vec![
+                        "low".to_string(),
+                        "medium".to_string(),
+                        "high".to_string(),
+                    ],
+                    default_effort: None,
+                });
+            }
+        }
+    }
+
+    // Ensure profile's explicitly pinned model is always present if set
+    if let Some(ref pm) = resolved.model
+        && !pm.trim().is_empty()
+        && pm != "default"
+        && !models.iter().any(|m| m.slug == *pm)
+    {
+        models.insert(
+            0,
+            ProfileModelOption {
+                slug: pm.clone(),
+                display_name: None,
+                efforts: vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                ],
+                default_effort: None,
+            },
+        );
+    }
+
+    // Compute default efforts from the default model (or union of available model efforts)
+    let default_efforts = default_model
+        .as_deref()
+        .and_then(|dm| {
+            let short = dm.rsplit('/').next().unwrap_or(dm);
+            models
+                .iter()
+                .find(|m| m.slug == dm || m.slug == short)
+                .map(|m| m.efforts.clone())
+        })
+        .unwrap_or_else(|| {
+            if let Some(first) = models.first() {
+                first.efforts.clone()
+            } else if resolved.provider == "mock" {
+                Vec::new()
+            } else {
+                vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                ]
+            }
+        });
+
+    ProfileCatalog {
+        profile: resolved.profile_name.clone(),
+        provider: resolved.provider.clone(),
+        auth_mode: resolved.auth_mode.clone(),
+        default_model,
+        default_efforts,
+        models,
+    }
+}
+
+fn toml_quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+}
+
+fn effective_model<'a>(
+    model_override: Option<&'a str>,
+    resolved: &'a ResolvedHarnessConfig,
+) -> Option<String> {
+    let raw = model_override
+        .filter(|m| !m.is_empty() && *m != "default")
+        .or_else(|| {
+            resolved
+                .model
+                .as_deref()
+                .filter(|m| !m.is_empty() && *m != "default")
+        })?;
+    if resolved.provider == "opencode"
+        && !raw.contains('/')
+        && let Some(ref ep) = resolved.endpoint
+        && let Some(ref prov) = ep.provider_name
+        && !prov.trim().is_empty()
+    {
+        return Some(format!("{}/{raw}", prov.trim()));
+    }
+    Some(raw.to_string())
+}
+
+fn collect_codex_profile_args_and_env(
+    resolved: &ResolvedHarnessConfig,
+    args: &mut Vec<String>,
+    env_set: &mut HashMap<String, String>,
+    env_remove: &mut Vec<String>,
+) {
+    if let Some(ref np) = resolved.native_profile
+        && !np.trim().is_empty()
+    {
+        args.push("-p".to_string());
+        args.push(np.trim().to_string());
+    }
+    if resolved.auth_mode == "subscription" {
+        env_remove.push("OPENAI_BASE_URL".to_string());
+        env_remove.push("OPENAI_API_BASE".to_string());
+    } else if let Some(ref ep) = resolved.endpoint
+        && !ep.base_url.trim().is_empty()
+    {
+        let pid = &ep.id;
+        let wire = if ep.wire_api == "chat" {
+            "chat"
+        } else {
+            "responses"
+        };
+        args.push("-c".to_string());
+        args.push(format!("model_provider={}", toml_quote(pid)));
+        args.push("-c".to_string());
+        args.push(format!(
+            "model_providers.{pid}.name={}",
+            toml_quote(&ep.label)
+        ));
+        args.push("-c".to_string());
+        args.push(format!(
+            "model_providers.{pid}.base_url={}",
+            toml_quote(&ep.base_url)
+        ));
+        args.push("-c".to_string());
+        args.push(format!(
+            "model_providers.{pid}.wire_api={}",
+            toml_quote(wire)
+        ));
+        if let Some(ref key_env) = ep.api_key_env
+            && !key_env.trim().is_empty()
+        {
+            args.push("-c".to_string());
+            args.push(format!(
+                "model_providers.{pid}.env_key={}",
+                toml_quote(key_env.trim())
+            ));
+        }
+        env_set.insert("OPENAI_BASE_URL".to_string(), ep.base_url.clone());
+    }
+    args.extend(resolved.extra_args.iter().cloned());
+}
+
+fn collect_endpoint_env_for_provider(
+    resolved: &ResolvedHarnessConfig,
+    env_set: &mut HashMap<String, String>,
+    env_remove: &mut Vec<String>,
+) {
+    if resolved.auth_mode == "subscription" {
+        match resolved.provider.as_str() {
+            "claude" => {
+                env_remove.push("ANTHROPIC_BASE_URL".to_string());
+                env_remove.push("ANTHROPIC_AUTH_TOKEN".to_string());
+            }
+            "opencode" | "agy" => {}
+            _ => {
+                env_remove.push("OPENAI_BASE_URL".to_string());
+            }
+        }
+        return;
+    }
+    if let Some(ref ep) = resolved.endpoint
+        && !ep.base_url.trim().is_empty()
+    {
+        match resolved.provider.as_str() {
+            "claude" => {
+                env_set.insert("ANTHROPIC_BASE_URL".to_string(), ep.base_url.clone());
+                if let Some(ref key_env) = ep.api_key_env
+                    && let Ok(val) = std::env::var(key_env.trim())
+                {
+                    env_set.insert("ANTHROPIC_AUTH_TOKEN".to_string(), val);
+                }
+            }
+            _ => {
+                env_set.insert("OPENAI_BASE_URL".to_string(), ep.base_url.clone());
+            }
+        }
+    }
+}
+
+/// Builds the exact program, CLI arguments, and env overrides for launching an interactive
+/// coding harness TUI inside a daemon-owned POSIX PTY (Orchestrator or Seat takeover).
+pub fn build_interactive_pty_command(
+    resolved: &ResolvedHarnessConfig,
+    cwd: &Path,
+    initial_prompt: Option<&str>,
+    resume_session_id: Option<&str>,
+    is_orchestrator: bool,
+    runtime_dir_hint: Option<&Path>,
+) -> Result<InteractivePtyCommand, String> {
+    let cwd_str = cwd.display().to_string();
+    let mut args = Vec::new();
+    let mut env_set = HashMap::new();
+    let mut env_remove = Vec::new();
+    let model = effective_model(None, resolved);
+
+    match resolved.provider.as_str() {
+        "codex" | "default" => {
+            // Suppress startup update prompts and pre-trust the authorized Lattice repo/worktree
+            // via inline TOML table (handles dots/spaces in paths like `.local/share/lattice/worktrees`
+            // without triggering `config/batchWrite` on user `~/.codex/*.toml`).
+            let trust_override = format!(
+                "projects={{{}={{trust_level=\"trusted\"}}}}",
+                toml_quote(&cwd_str)
+            );
+            args.push("-c".to_string());
+            args.push("check_for_update_on_startup=false".to_string());
+            args.push("-c".to_string());
+            args.push(trust_override);
+            if let Some(tid) = resume_session_id
+                && !is_orchestrator
+            {
+                collect_codex_profile_args_and_env(resolved, &mut args, &mut env_set, &mut env_remove);
+                if let Some(m) = model {
+                    args.push("-m".to_string());
+                    args.push(m);
+                }
+                if let Some(ref effort) = resolved.reasoning_effort
+                    && !effort.trim().is_empty()
+                    && effort.trim() != "default"
+                {
+                    args.push("-c".to_string());
+                    args.push(format!(
+                        "model_reasoning_effort={}",
+                        toml_quote(effort.trim())
+                    ));
+                }
+                args.push("resume".to_string());
+                args.push(tid.to_string());
+            } else {
+                if is_orchestrator {
+                    args.extend([
+                        "-s".to_string(),
+                        "danger-full-access".to_string(),
+                        "-a".to_string(),
+                        "never".to_string(),
+                    ]);
+                }
+                args.push("-C".to_string());
+                args.push(cwd_str);
+                collect_codex_profile_args_and_env(resolved, &mut args, &mut env_set, &mut env_remove);
+                if let Some(m) = model {
+                    args.push("-m".to_string());
+                    args.push(m);
+                }
+                if let Some(ref effort) = resolved.reasoning_effort
+                    && !effort.trim().is_empty()
+                    && effort.trim() != "default"
+                {
+                    args.push("-c".to_string());
+                    args.push(format!(
+                        "model_reasoning_effort={}",
+                        toml_quote(effort.trim())
+                    ));
+                }
+                if let Some(prompt) = initial_prompt {
+                    args.push("--".to_string());
+                    args.push(prompt.to_string());
+                }
+            }
+            Ok(InteractivePtyCommand {
+                program: "codex".to_string(),
+                args,
+                env_set,
+                env_remove,
+            })
+        }
+        "opencode" => {
+            collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+            args.push("--standalone".to_string());
+            if is_orchestrator {
+                args.push("--auto".to_string());
+            }
+            if let Some(sid) = resume_session_id
+                && !is_orchestrator
+            {
+                args.push("--session".to_string());
+                args.push(sid.to_string());
+            }
+            if let Some(mut m) = model {
+                if let Some(ref effort) = resolved.reasoning_effort
+                    && !effort.trim().is_empty()
+                    && effort.trim() != "default"
+                    && !m.contains('#')
+                {
+                    m.push('#');
+                    m.push_str(effort.trim());
+                }
+                args.push("--model".to_string());
+                args.push(m);
+            }
+            if let Some(prompt) = initial_prompt {
+                args.push("--prompt".to_string());
+                args.push(prompt.to_string());
+            }
+            args.extend(resolved.extra_args.iter().cloned());
+            args.push(cwd_str);
+            Ok(InteractivePtyCommand {
+                program: "opencode".to_string(),
+                args,
+                env_set,
+                env_remove,
+            })
+        }
+        "claude" => {
+            collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+            if let Some(mut m) = model {
+                if let Some(ref effort) = resolved.reasoning_effort
+                    && !effort.trim().is_empty()
+                    && effort.trim() != "default"
+                    && !m.contains('#')
+                {
+                    m.push('#');
+                    m.push_str(effort.trim());
+                }
+                args.push("--model".to_string());
+                args.push(m);
+            }
+            args.extend(resolved.extra_args.iter().cloned());
+            if let Some(prompt) = initial_prompt {
+                args.push(prompt.to_string());
+            }
+            Ok(InteractivePtyCommand {
+                program: "claude".to_string(),
+                args,
+                env_set,
+                env_remove,
+            })
+        }
+        "agy" => {
+            collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+            if let Some(mut m) = model {
+                if let Some(ref effort) = resolved.reasoning_effort
+                    && !effort.trim().is_empty()
+                    && effort.trim() != "default"
+                    && !m.contains('#')
+                {
+                    m.push('#');
+                    m.push_str(effort.trim());
+                }
+                args.push("--model".to_string());
+                args.push(m);
+            }
+            args.extend(resolved.extra_args.iter().cloned());
+            if let Some(prompt) = initial_prompt {
+                args.push(prompt.to_string());
+            }
+            Ok(InteractivePtyCommand {
+                program: "agy".to_string(),
+                args,
+                env_set,
+                env_remove,
+            })
+        }
+        "mock" => {
+            let rt = runtime_dir_hint
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| cwd_str.clone());
+            let banner = format!(
+                "printf '\\033[1;36mLattice PTY ({})\\033[0m\\nLATTICE_ENV=1 | runtime={}\\nRun `lattice bundle list` or switch harness profile in Settings.\\n\\n'; exec /usr/bin/bash --norc",
+                resolved.profile_name, rt
+            );
+            Ok(InteractivePtyCommand {
+                program: "/usr/bin/bash".to_string(),
+                args: vec!["--norc".to_string(), "-c".to_string(), banner],
+                env_set,
+                env_remove,
+            })
+        }
+        other => Err(format!(
+            "unsupported harness provider '{other}' (profile '{}')",
+            resolved.profile_name
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentTurn {
+    pub seq: i64,
+    pub role: String,
+    pub event_kind: String,
+    pub content_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeSnapshot {
+    pub path: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub dirty_files: Vec<String>,
+}
+
+/// Deterministically builds a Draft 2020-12 compliant SwapHandoffPacket (`ADR-0015`, `AT-04`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_swap_handoff_packet(
+    run_id: &str,
+    seat_id: &str,
+    from_harness: &str,
+    to_harness: &str,
+    native_session_id: Option<String>,
+    step_id: &str,
+    role: &str,
+    instructions: &str,
+    completion_criteria: &str,
+    all_turns: &[RecentTurn],
+    max_turns: usize,
+    max_chars: usize,
+    pending_message_ids: Vec<String>,
+    artifact_refs: Vec<Value>,
+    worktree_state: Option<WorktreeSnapshot>,
+) -> (FidelityTier, Value) {
+    let same_harness_resume = from_harness == to_harness && native_session_id.is_some();
+
+    let mut kept_rev = Vec::new();
+    let mut used_chars = 0usize;
+    for turn in all_turns.iter().rev() {
+        if kept_rev.len() >= max_turns {
+            break;
+        }
+        let len = turn.content_text.len();
+        if !kept_rev.is_empty() && used_chars + len > max_chars {
+            break;
+        }
+        used_chars += len;
+        kept_rev.push(turn.clone());
+    }
+    kept_rev.reverse();
+    let omitted = all_turns.len().saturating_sub(kept_rev.len());
+
+    let fidelity = if same_harness_resume {
+        FidelityTier::NativeResume
+    } else if omitted == 0 {
+        FidelityTier::ReconstructedHistory
+    } else {
+        FidelityTier::SummaryOnly
+    };
+
+    let fidelity_str = match fidelity {
+        FidelityTier::NativeResume => "native_resume",
+        FidelityTier::ReconstructedHistory => "reconstructed_history",
+        FidelityTier::SummaryOnly => "summary_only",
+    };
+
+    let packet = json!({
+        "record_kind": "swap_handoff_packet",
+        "handoff_version": "1",
+        "run_id": run_id,
+        "seat_id": seat_id,
+        "from_harness": from_harness,
+        "to_harness": to_harness,
+        "fidelity_tier": fidelity_str,
+        "native_session_id": if same_harness_resume { native_session_id } else { None },
+        "step_contract": {
+            "step_id": step_id,
+            "role": role,
+            "instructions": instructions,
+            "completion_criteria": completion_criteria
+        },
+        "recent_turns": kept_rev,
+        "omitted_turn_count": omitted,
+        "full_transcript_artifact_id": null,
+        "pending_message_ids": pending_message_ids,
+        "artifact_refs": artifact_refs,
+        "worktree_state": worktree_state.map(|w| json!({
+            "path": w.path,
+            "branch": w.branch,
+            "head_sha": w.head_sha,
+            "dirty_files": w.dirty_files,
+            "diff_artifact_id": null
+        })),
+        "created_at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
+
+    (fidelity, packet)
+}
+
+/// Inspects live Git worktree metadata if `path` is inside a Git working tree.
+pub fn inspect_worktree(path: &Path) -> Option<WorktreeSnapshot> {
+    let branch_out = std::process::Command::new("git")
+        .args(["-C", path.to_str()?, "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !branch_out.status.success() {
+        return None;
+    }
+    let sha_out = std::process::Command::new("git")
+        .args(["-C", path.to_str()?, "rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    let status_out = std::process::Command::new("git")
+        .args(["-C", path.to_str()?, "status", "--porcelain"])
+        .output()
+        .ok()?;
+
+    let branch = String::from_utf8_lossy(&branch_out.stdout)
+        .trim()
+        .to_string();
+    let head_sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+    let dirty_files = String::from_utf8_lossy(&status_out.stdout)
+        .lines()
+        .filter_map(|l| l.get(3..).map(|s| s.trim().to_string()))
+        .collect();
+
+    Some(WorktreeSnapshot {
+        path: path.display().to_string(),
+        branch,
+        head_sha,
+        dirty_files,
+    })
+}
+
+/// Dispatches execution to the requested harness adapter (`codex`, `opencode`, `mock`).
+pub async fn run_adapter_turn(
+    inv: &AdapterInvocation,
+    pty: &PtyManager,
+) -> Result<AdapterTurnResult, AdapterError> {
+    let resolved = inv
+        .resolved_harness
+        .clone()
+        .unwrap_or_else(|| resolve_harness_profile(&inv.harness, &[], &[]));
+
+    let uses_live_codex_pty = matches!(resolved.provider.as_str(), "codex" | "default");
+    if !uses_live_codex_pty {
+        pty.ensure_virtual_screen(&inv.seat_id, 100, 30);
+        pty.feed_virtual(
+            &inv.seat_id,
+            format!(
+                "\x1b[1;36m[lattice] seat={} harness={} step={} (attempt {})\x1b[0m\r\n",
+                inv.seat_id, inv.harness, inv.step_id, inv.attempt_index
+            )
+            .as_bytes(),
+        );
+    }
+
+    if let Some(act) = &inv.activity {
+        act.record(
+            &inv.seat_id,
+            "thinking",
+            "boot",
+            format!("starting {} ({})", resolved.profile_name, resolved.auth_mode),
+        );
+    }
+
+    let res = match resolved.provider.as_str() {
+        "codex" | "default" => run_codex(inv, &resolved, pty).await,
+        "opencode" => run_opencode(inv, &resolved, pty).await,
+        "claude" | "agy" => run_generic_cli_harness(inv, &resolved, pty).await,
+        "mock" => run_mock(inv, pty).await,
+        other => Err(AdapterError::UnsupportedHarness(other.to_string())),
+    };
+
+    if let Some(act) = &inv.activity {
+        act.clear_seat(&inv.seat_id);
+    }
+
+    if !pty.has_real_pty(&inv.seat_id) {
+        match &res {
+            Ok(r) => {
+                pty.feed_virtual(
+                    &inv.seat_id,
+                    format!("\r\n\x1b[32m[lattice] turn finished: {:?}\x1b[0m\r\n", r.outcome)
+                        .as_bytes(),
+                );
+                pty.mark_virtual_exited(&inv.seat_id, 0);
+            }
+            Err(e) => {
+                pty.feed_virtual(
+                    &inv.seat_id,
+                    format!("\r\n\x1b[31m[lattice] adapter error: {e}\x1b[0m\r\n").as_bytes(),
+                );
+                pty.mark_virtual_exited(&inv.seat_id, 1);
+            }
+        }
+    }
+    res
+}
+
+fn codex_sessions_root() -> PathBuf {
+    if let Ok(ch) = std::env::var("CODEX_HOME")
+        && !ch.trim().is_empty()
+    {
+        return PathBuf::from(ch).join("sessions");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".codex").join("sessions");
+    }
+    PathBuf::from(".codex/sessions")
+}
+
+/// Scans recent Codex session rollout JSONL files to find the exact rollout belonging to this turn.
+fn find_codex_rollout_file(
+    sessions_root: &Path,
+    marker: &str,
+    resume_session_id: Option<&str>,
+    min_mtime: std::time::SystemTime,
+) -> Option<PathBuf> {
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let Ok(years) = fs::read_dir(sessions_root) else {
+        return None;
+    };
+    for y in years.flatten() {
+        let Ok(months) = fs::read_dir(y.path()) else {
+            continue;
+        };
+        for m in months.flatten() {
+            let Ok(days) = fs::read_dir(m.path()) else {
+                continue;
+            };
+            for d in days.flatten() {
+                let Ok(files) = fs::read_dir(d.path()) else {
+                    continue;
+                };
+                for f in files.flatten() {
+                    let p = f.path();
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !name.starts_with("rollout-") || !name.ends_with(".jsonl") {
+                        continue;
+                    }
+                    if let Some(tid) = resume_session_id
+                        && name.ends_with(&format!("-{tid}.jsonl"))
+                    {
+                        return Some(p);
+                    }
+                    if let Ok(meta) = f.metadata()
+                        && let Ok(mtime) = meta.modified()
+                        && mtime >= min_mtime
+                    {
+                        candidates.push((mtime, p));
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in candidates.into_iter().take(24) {
+        if let Ok(content) = fs::read_to_string(&path)
+            && content.contains(marker)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Built-in Codex adapter running inside a REAL live interactive Codex TUI POSIX PTY (`pty.spawn`)
+/// so clicking any running or completed node in the Graph view opens the exact live Codex TUI!
+/// Deterministically tracks tool icons, tokens, session ID, and `task_complete` via Codex's rollout JSONL.
+async fn run_codex(
+    inv: &AdapterInvocation,
+    resolved: &ResolvedHarnessConfig,
+    pty: &PtyManager,
+) -> Result<AdapterTurnResult, AdapterError> {
+    let t0 = Instant::now();
+    let started_sys = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+
+    let marker = format!("lattice-turn:{}:{}", inv.seat_id, inv.instance_id);
+    let tagged_prompt = format!("[{marker}]\n{}", inv.prompt);
+
+    let sandbox_flag = if inv.is_orchestrator {
+        "danger-full-access"
+    } else if inv.workspace_mode == "isolated_worktree" {
+        "workspace-write"
+    } else {
+        "read-only"
+    };
+
+    let reuse_live_pty = pty.has_real_pty(&inv.seat_id) && inv.resume_session_id.is_some();
+
+    if reuse_live_pty {
+        // Seat already has a live interactive Codex TUI running — send follow-up prompt via bracketed paste!
+        let paste = format!("\x1b[200~{tagged_prompt}\x1b[201~\r");
+        let _ = pty.write_input(&inv.seat_id, paste.as_bytes());
+    } else {
+        let mut profile_args = Vec::new();
+        let mut env_set = HashMap::new();
+        let mut env_remove = Vec::new();
+        collect_codex_profile_args_and_env(
+            resolved,
+            &mut profile_args,
+            &mut env_set,
+            &mut env_remove,
+        );
+        env_set.insert("SHELL".to_string(), "/usr/bin/bash".to_string());
+        for (k, v) in &inv.extra_env {
+            env_set.insert(k.clone(), v.clone());
+        }
+        if !inv.is_orchestrator {
+            env_remove.push("LATTICE_CONTROL_TOKEN".to_string());
+        }
+
+        let cwd_str = inv.cwd.display().to_string();
+        let trust_override = format!(
+            "projects={{{}={{trust_level=\"trusted\"}}}}",
+            toml_quote(&cwd_str)
+        );
+        let mut args = vec![
+            "-s".to_string(),
+            sandbox_flag.to_string(),
+            "-a".to_string(),
+            "never".to_string(),
+            "-c".to_string(),
+            "check_for_update_on_startup=false".to_string(),
+            "-c".to_string(),
+            trust_override,
+        ];
+        args.extend(profile_args);
+        if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
+            args.push("-m".to_string());
+            args.push(m);
+        }
+        if let Some(ref effort) = inv.reasoning_effort
+            && !effort.trim().is_empty()
+            && effort.trim() != "default"
+        {
+            args.push("-c".to_string());
+            args.push(format!(
+                "model_reasoning_effort={}",
+                toml_quote(effort.trim())
+            ));
+        }
+
+        let send_prompt_after_boot = if let Some(tid) = &inv.resume_session_id {
+            args.push("resume".to_string());
+            args.push(tid.clone());
+            true
+        } else {
+            args.push("-C".to_string());
+            args.push(cwd_str);
+            args.push("--".to_string());
+            args.push(tagged_prompt.clone());
+            false
+        };
+
+        let pty_clone = pty.clone();
+        let spec = PtySpawnSpec {
+            seat_id: inv.seat_id.clone(),
+            program: "codex".to_string(),
+            args,
+            cwd: inv.cwd.clone(),
+            cols: 110,
+            rows: 32,
+            env: env_set,
+            env_remove,
+        };
+        tokio::task::spawn_blocking(move || pty_clone.spawn(spec))
+            .await
+            .map_err(|e| AdapterError::ExecutionFailed {
+                code: None,
+                message: format!("failed to join codex PTY spawn task: {e}"),
+            })?
+            .map_err(|e| AdapterError::ExecutionFailed {
+                code: None,
+                message: format!("failed to spawn live codex PTY: {e}"),
+            })?;
+
+        if send_prompt_after_boot {
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+            let paste = format!("\x1b[200~{tagged_prompt}\x1b[201~\r");
+            let _ = pty.write_input(&inv.seat_id, paste.as_bytes());
+        }
+    }
+
+    if let Some(act) = &inv.activity {
+        act.record(&inv.seat_id, "thinking", "reasoning", "codex live TUI active");
+    }
+
+    let sessions_root = codex_sessions_root();
+    let mut rollout_path: Option<PathBuf> = None;
+    let mut processed_lines: usize = 0;
+    let mut seen_marker = false;
+    let mut thread_id = inv.resume_session_id.clone();
+    let mut assistant_text = String::new();
+    let mut cum_in: Option<u64> = None;
+    let mut cum_out: Option<u64> = None;
+    let mut cum_cached_in: Option<u64> = None;
+    let mut tool_calls: u64 = 0;
+    let mut tool_breakdown: HashMap<String, u64> = HashMap::new();
+    let mut completed = false;
+    let mut pty_dead_since: Option<Instant> = None;
+
+    loop {
+        if rollout_path.is_none() {
+            rollout_path = find_codex_rollout_file(
+                &sessions_root,
+                &marker,
+                inv.resume_session_id.as_deref(),
+                started_sys,
+            );
+        }
+
+        if let Some(ref path) = rollout_path
+            && let Ok(content) = fs::read_to_string(path)
+        {
+            let lines: Vec<&str> = content.lines().collect();
+            for line in lines.iter().skip(processed_lines) {
+                processed_lines += 1;
+                if line.contains(&marker) {
+                    seen_marker = true;
+                }
+                let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let payload = &ev["payload"];
+                match ev_type {
+                    "session_meta" => {
+                        if let Some(sid) = payload["id"].as_str() {
+                            thread_id = Some(sid.to_string());
+                        }
+                    }
+                    "response_item" if seen_marker => {
+                        let pt = payload["type"].as_str().unwrap_or("");
+                        if pt == "function_call" || pt == "custom_tool_call" {
+                            let tool_name = payload["name"].as_str().unwrap_or("tool");
+                            let kind = match tool_name {
+                                "exec" | "shell" | "shell_command" | "bash" => "bash",
+                                "apply_patch" | "edit_file" | "write_file" => "edit",
+                                "read_file" | "view_file" => "read",
+                                "grep" | "search" | "glob" | "web_search" => "search",
+                                _ => "mcp",
+                            };
+                            tool_calls += 1;
+                            *tool_breakdown.entry(kind.to_string()).or_insert(0) += 1;
+                            if let Some(act) = &inv.activity {
+                                act.record(&inv.seat_id, "tool", kind, tool_name.to_string());
+                            }
+                        } else if pt == "reasoning"
+                            && let Some(act) = &inv.activity
+                        {
+                            act.record(&inv.seat_id, "thinking", "reasoning", "reasoning...");
+                        }
+                    }
+                    "event_msg" if seen_marker => {
+                        let pt = payload["type"].as_str().unwrap_or("");
+                        match pt {
+                            "token_count" => {
+                                if let Some(u) = payload["info"]["total_token_usage"].as_object() {
+                                    cum_in = u.get("input_tokens").and_then(|v| v.as_u64());
+                                    cum_out = u.get("output_tokens").and_then(|v| v.as_u64());
+                                    cum_cached_in =
+                                        u.get("cached_input_tokens").and_then(|v| v.as_u64());
+                                }
+                            }
+                            "task_complete" => {
+                                if let Some(msg) = payload["last_agent_message"].as_str() {
+                                    assistant_text = msg.to_string();
+                                }
+                                completed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if completed {
+            break;
+        }
+
+        if !pty.has_real_pty(&inv.seat_id) {
+            let since = *pty_dead_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(800) {
+                return Err(AdapterError::ExecutionFailed {
+                    code: None,
+                    message: "live codex PTY exited before task_complete".to_string(),
+                });
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let latency_ms = t0.elapsed().as_millis() as u64;
+    let (delta_in, delta_out) = match (cum_in, cum_out, inv.previous_cumulative_tokens) {
+        (Some(ci), Some(co), Some((pi, po))) => {
+            (Some(ci.saturating_sub(pi)), Some(co.saturating_sub(po)))
+        }
+        (ci, co, _) => (ci, co),
+    };
+
+    let outcome = classify_structured_directives(&assistant_text);
+    Ok(AdapterTurnResult {
+        outcome,
+        assistant_text,
+        native_session_id: thread_id,
+        metrics: TurnMetrics {
+            latency_ms,
+            input_tokens: delta_in,
+            output_tokens: delta_out,
+            cached_input_tokens: cum_cached_in,
+            tool_calls,
+            tool_breakdown,
+            cost_usd: None, // Codex does not report cost_usd (CONV-02)
+        },
+        cumulative_tokens: cum_in.zip(cum_out),
+        warnings: Vec::new(),
+        emitted_outputs: serde_json::Map::new(),
+    })
+}
+
+/// Built-in OpenCode adapter (`opencode v2.0.21` — Spike C verified, with live tool-call activity
+/// and endpoint/provider routing).
+async fn run_opencode(
+    inv: &AdapterInvocation,
+    resolved: &ResolvedHarnessConfig,
+    pty: &PtyManager,
+) -> Result<AdapterTurnResult, AdapterError> {
+    let t0 = Instant::now();
+    let mut cmd = Command::new("opencode");
+    if !inv.is_orchestrator {
+        cmd.env_remove("LATTICE_CONTROL_TOKEN");
+    }
+    cmd.env("SHELL", "/usr/bin/bash");
+    for (k, v) in &inv.extra_env {
+        cmd.env(k, v);
+    }
+    let mut env_set = HashMap::new();
+    let mut env_remove = Vec::new();
+    collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+    for k in &env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &env_set {
+        cmd.env(k, v);
+    }
+    cmd.current_dir(&inv.cwd);
+    cmd.args(["run", "--standalone", "--format", "json"]);
+    if let Some(sid) = &inv.resume_session_id {
+        cmd.args(["--session", sid]);
+    }
+    if let Some(mut m) = effective_model(inv.model.as_deref(), resolved) {
+        if let Some(ref effort) = inv.reasoning_effort
+            && !effort.trim().is_empty()
+            && !m.contains('#')
+        {
+            m.push('#');
+            m.push_str(effort.trim());
+        }
+        cmd.args(["--model", &m]);
+    }
+    for a in &resolved.extra_args {
+        cmd.arg(a);
+    }
+    cmd.arg("--");
+    cmd.arg(&inv.prompt);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut r = BufReader::new(stderr).lines();
+        while let Ok(Some(l)) = r.next_line().await {
+            if buf.len() < 1024 {
+                buf.push_str(&l);
+                buf.push('\n');
+            }
+        }
+        buf
+    });
+    let mut lines = BufReader::new(stdout).lines();
+
+    let mut session_id = inv.resume_session_id.clone();
+    let mut assistant_text = String::new();
+    let mut saw_step_finish = false;
+    let mut in_tok: Option<u64> = None;
+    let mut out_tok: Option<u64> = None;
+    let mut cost_usd: Option<f64> = None;
+    let mut tool_calls: u64 = 0;
+    let mut tool_breakdown: HashMap<String, u64> = HashMap::new();
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if session_id.is_none() {
+            session_id = ev
+                .get("sessionID")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+        }
+        match ev.get("type").and_then(|v| v.as_str()) {
+            Some("step_start") => {
+                if let Some(act) = &inv.activity {
+                    act.record(&inv.seat_id, "thinking", "reasoning", "opencode reasoning...");
+                }
+            }
+            Some("tool_use") | Some("tool_call") | Some("tool") => {
+                let tool = ev["part"]["tool"]
+                    .as_str()
+                    .or_else(|| ev["tool"].as_str())
+                    .unwrap_or("tool");
+                let input_preview = ev["part"]["state"]["input"]["command"]
+                    .as_str()
+                    .or_else(|| ev["part"]["state"]["title"].as_str())
+                    .unwrap_or(tool);
+                let tk = if input_preview.contains("lattice ") {
+                    "lattice"
+                } else if tool.contains("bash") || tool.contains("shell") {
+                    "bash"
+                } else if tool.contains("edit") || tool.contains("write") {
+                    "edit"
+                } else if tool.contains("read") || tool.contains("grep") || tool.contains("glob") {
+                    "search"
+                } else {
+                    "tool"
+                };
+                tool_calls += 1;
+                *tool_breakdown.entry(tk.to_string()).or_insert(0) += 1;
+                if let Some(act) = &inv.activity {
+                    act.record(&inv.seat_id, "tool", tk, input_preview.to_string());
+                }
+                pty.feed_virtual(
+                    &inv.seat_id,
+                    format!("\x1b[33m[tool:{tk}] {input_preview}\x1b[0m\r\n").as_bytes(),
+                );
+            }
+            Some("text") => {
+                if let Some(txt) = ev["part"]["text"].as_str() {
+                    if !assistant_text.is_empty() {
+                        assistant_text.push('\n');
+                    }
+                    assistant_text.push_str(txt);
+                    if let Some(act) = &inv.activity {
+                        act.record(&inv.seat_id, "writing", "reply", "emitting response");
+                    }
+                    pty.feed_virtual(
+                        &inv.seat_id,
+                        format!("{}\r\n", txt.replace('\n', "\r\n")).as_bytes(),
+                    );
+                }
+            }
+            Some("step_finish") => {
+                saw_step_finish = true;
+                cost_usd = ev["part"]["cost"].as_f64();
+                in_tok = ev["part"]["tokens"]["input"].as_u64();
+                out_tok = ev["part"]["tokens"]["output"].as_u64();
+            }
+            _ => {}
+        }
+    }
+
+    let status = child.wait().await?;
+    let stderr_out = stderr_task.await.unwrap_or_default();
+    let latency_ms = t0.elapsed().as_millis() as u64;
+    if !status.success() {
+        return Err(AdapterError::ExecutionFailed {
+            code: status.code(),
+            message: format!("opencode exited with status {status}: {}", stderr_out.trim()),
+        });
+    }
+
+    // Spike C verified quirk: reconcile missing trailing step_finish via `opencode session export`
+    if !saw_step_finish
+        && let Some(sid) = &session_id
+        && let Ok(exp) = Command::new("opencode")
+            .current_dir(&inv.cwd)
+            .args(["session", "export", sid])
+            .output()
+            .await
+        && exp.status.success()
+        && let Ok(parsed) = serde_json::from_slice::<Value>(&exp.stdout)
+    {
+        cost_usd = parsed["info"]["cost"].as_f64();
+        in_tok = parsed["info"]["tokens"]["input"].as_u64();
+        out_tok = parsed["info"]["tokens"]["output"].as_u64();
+    }
+
+    let outcome = classify_structured_directives(&assistant_text);
+    Ok(AdapterTurnResult {
+        outcome,
+        assistant_text,
+        native_session_id: session_id,
+        metrics: TurnMetrics {
+            latency_ms,
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cached_input_tokens: None,
+            tool_calls,
+            tool_breakdown,
+            cost_usd,
+        },
+        cumulative_tokens: None,
+        warnings: vec![],
+        emitted_outputs: serde_json::Map::new(),
+    })
+}
+
+/// Generic non-interactive CLI adapter for additional providers (`claude` / `agy`) with
+/// subscription vs custom endpoint routing.
+async fn run_generic_cli_harness(
+    inv: &AdapterInvocation,
+    resolved: &ResolvedHarnessConfig,
+    pty: &PtyManager,
+) -> Result<AdapterTurnResult, AdapterError> {
+    let t0 = Instant::now();
+    let bin = resolved.provider.as_str();
+    let mut cmd = Command::new(bin);
+    if !inv.is_orchestrator {
+        cmd.env_remove("LATTICE_CONTROL_TOKEN");
+    }
+    cmd.env("SHELL", "/usr/bin/bash");
+    for (k, v) in &inv.extra_env {
+        cmd.env(k, v);
+    }
+    let mut env_set = HashMap::new();
+    let mut env_remove = Vec::new();
+    collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+    for k in &env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &env_set {
+        cmd.env(k, v);
+    }
+    cmd.current_dir(&inv.cwd);
+    if bin == "claude" {
+        cmd.arg("-p");
+    }
+    if let Some(mut m) = effective_model(inv.model.as_deref(), resolved) {
+        if let Some(ref effort) = inv.reasoning_effort
+            && !effort.trim().is_empty()
+            && !m.contains('#')
+        {
+            m.push('#');
+            m.push_str(effort.trim());
+        }
+        cmd.args(["--model", &m]);
+    }
+    for a in &resolved.extra_args {
+        cmd.arg(a);
+    }
+    cmd.arg(&inv.prompt);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let out = cmd.output().await?;
+    let latency_ms = t0.elapsed().as_millis() as u64;
+    let stdout_txt = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr_txt = String::from_utf8_lossy(&out.stderr).to_string();
+    if !stdout_txt.is_empty() {
+        pty.feed_virtual(&inv.seat_id, stdout_txt.replace('\n', "\r\n").as_bytes());
+    }
+    if !out.status.success() {
+        return Err(AdapterError::ExecutionFailed {
+            code: out.status.code(),
+            message: format!("{bin} exited with {}: {}", out.status, stderr_txt.trim()),
+        });
+    }
+    let outcome = classify_structured_directives(&stdout_txt);
+    Ok(AdapterTurnResult {
+        outcome,
+        assistant_text: stdout_txt,
+        native_session_id: inv.resume_session_id.clone(),
+        metrics: TurnMetrics {
+            latency_ms,
+            input_tokens: None,
+            output_tokens: None,
+            cached_input_tokens: None,
+            tool_calls: 0,
+            tool_breakdown: HashMap::new(),
+            cost_usd: None,
+        },
+        cumulative_tokens: None,
+        warnings: Vec::new(),
+        emitted_outputs: serde_json::Map::new(),
+    })
+}
+
+/// Deterministic offline adapter for fast acceptance tests (`AT-01`–`AT-10`) and animated demos.
+async fn run_mock(
+    inv: &AdapterInvocation,
+    pty: &PtyManager,
+) -> Result<AdapterTurnResult, AdapterError> {
+    let t0 = Instant::now();
+    fs::create_dir_all(&inv.artifacts_dir)?;
+
+    let step_delay_ms: u64 = std::env::var("LATTICE_MOCK_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    // Emit realistic multi-tool-call live activity phases so graph animations showcase per-tool transitions!
+    let phases: &[(&str, &str, &str)] = if inv.is_orchestrator {
+        &[
+            ("tool", "lattice", "lattice bundle list"),
+            ("thinking", "reasoning", "matching registered Agent Bundle"),
+            ("writing", "reply", "composing orchestrator response"),
+        ]
+    } else if inv.workspace_mode == "isolated_worktree" {
+        &[
+            ("tool", "search", "inspecting worktree files"),
+            ("tool", "edit", "patching source in isolated worktree"),
+            ("tool", "bash", "git commit & running targeted tests"),
+        ]
+    } else {
+        &[
+            ("tool", "search", "scanning repository read-only"),
+            ("thinking", "reasoning", "synthesizing evidence"),
+            ("writing", "reply", "writing structured output"),
+        ]
+    };
+
+    for (phase, kind, detail) in phases {
+        if let Some(act) = &inv.activity {
+            act.record(&inv.seat_id, phase, kind, *detail);
+        }
+        pty.feed_virtual(
+            &inv.seat_id,
+            format!("\x1b[33m[mock:{kind}] {detail}\x1b[0m\r\n").as_bytes(),
+        );
+        if step_delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(step_delay_ms)).await;
+        }
+    }
+
+    let p_lower = inv.prompt.to_lowercase();
+    if p_lower.contains("mock:clarify") && !p_lower.contains("escalation_answer:") {
+        let q = format!("Step '{}' needs clarification before proceeding.", inv.step_id);
+        pty.feed_virtual(&inv.seat_id, format!("[mock] CLARIFY: {q}\r\n").as_bytes());
+        return Ok(AdapterTurnResult {
+            outcome: AdapterOutcome::ClarificationNeeded { question: q.clone() },
+            assistant_text: format!("LATTICE_CLARIFY: {q}"),
+            native_session_id: Some(format!("mock_sess_{}", inv.seat_id)),
+            metrics: TurnMetrics {
+                latency_ms: t0.elapsed().as_millis() as u64,
+                input_tokens: Some(120),
+                output_tokens: Some(25),
+                cached_input_tokens: None,
+                tool_calls: 1,
+                tool_breakdown: HashMap::from([("search".to_string(), 1)]),
+                cost_usd: Some(0.0),
+            },
+            cumulative_tokens: None,
+            warnings: vec![],
+            emitted_outputs: serde_json::Map::new(),
+        });
+    }
+
+    let is_review_step = inv.step_id == "review" || inv.role == "reviewer";
+    let mut reject_marker =
+        p_lower.contains(&format!("mock:reject_step:{}", inv.step_id.to_lowercase()));
+    if !reject_marker && is_review_step {
+        if p_lower.contains("mock:reject_once") {
+            reject_marker = true;
+        } else if let Ok(entries) = fs::read_dir(&inv.artifacts_dir) {
+            for ent in entries.flatten() {
+                if let Ok(txt) = fs::read_to_string(ent.path())
+                    && txt.to_lowercase().contains("mock:reject_once")
+                {
+                    reject_marker = true;
+                    break;
+                }
+            }
+        }
+    }
+    if reject_marker && inv.attempt_index == 1 {
+        let fb = "Mock reviewer requested an additional unit test before acceptance.".to_string();
+        pty.feed_virtual(&inv.seat_id, format!("[mock] REJECT: {fb}\r\n").as_bytes());
+        return Ok(AdapterTurnResult {
+            outcome: AdapterOutcome::Rejected {
+                feedback: fb.clone(),
+            },
+            assistant_text: format!("LATTICE_REJECT: {fb}"),
+            native_session_id: Some(format!("mock_sess_{}", inv.seat_id)),
+            metrics: TurnMetrics {
+                latency_ms: t0.elapsed().as_millis() as u64,
+                input_tokens: Some(180),
+                output_tokens: Some(40),
+                cached_input_tokens: None,
+                tool_calls: 2,
+                tool_breakdown: HashMap::from([("read".to_string(), 1), ("bash".to_string(), 1)]),
+                cost_usd: Some(0.0),
+            },
+            cumulative_tokens: None,
+            warnings: vec![],
+            emitted_outputs: serde_json::Map::new(),
+        });
+    }
+
+    let mut emitted_outputs = serde_json::Map::new();
+    let prompt_snippet: String = inv
+        .prompt
+        .lines()
+        .find(|l| l.contains("Step ("))
+        .or_else(|| inv.prompt.lines().next())
+        .unwrap_or("")
+        .chars()
+        .take(240)
+        .collect();
+    let marker_echo = if p_lower.contains("mock:reject_once") {
+        " [mock:reject_once]"
+    } else {
+        ""
+    };
+    let mut summary = if inv.is_orchestrator {
+        format!(
+            "[mock orchestrator] Ready! Received: {}",
+            inv.prompt.lines().last().unwrap_or(&inv.prompt).chars().take(160).collect::<String>()
+        )
+    } else {
+        format!(
+            "[mock] Completed step '{}' (role='{}', attempt={}) — {}{}",
+            inv.step_id, inv.role, inv.attempt_index, prompt_snippet, marker_echo
+        )
+    };
+
+    if inv.workspace_mode == "isolated_worktree" && inv.cwd.join(".git").exists() {
+        let file_name = format!(
+            "lattice_{}_attempt_{}.txt",
+            inv.seat_id.replace([':', '/'], "_"),
+            inv.attempt_index
+        );
+        let file_path = inv.cwd.join(&file_name);
+        fs::write(
+            &file_path,
+            format!("Change from {}\nPrompt: {}\n", inv.seat_id, inv.prompt),
+        )?;
+        let _ = std::process::Command::new("git")
+            .args(["-C", inv.cwd.to_str().unwrap_or("."), "add", &file_name])
+            .status();
+        let _ = std::process::Command::new("git")
+            .args([
+                "-C",
+                inv.cwd.to_str().unwrap_or("."),
+                "-c",
+                "user.name=Lattice Mock",
+                "-c",
+                "user.email=mock@lattice.dev",
+                "commit",
+                "-m",
+                &format!("lattice({}): attempt {}", inv.step_id, inv.attempt_index),
+            ])
+            .output();
+        if let Ok(sha_out) = std::process::Command::new("git")
+            .args(["-C", inv.cwd.to_str().unwrap_or("."), "rev-parse", "HEAD"])
+            .output()
+            && sha_out.status.success()
+        {
+            let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+            emitted_outputs.insert("change_ref".into(), Value::String(sha.clone()));
+            summary.push_str(&format!(" | committed {sha} ({file_name})"));
+        }
+    }
+
+    pty.feed_virtual(&inv.seat_id, format!("{summary}\r\n").as_bytes());
+
+    Ok(AdapterTurnResult {
+        outcome: AdapterOutcome::Passed,
+        assistant_text: summary,
+        native_session_id: Some(format!("mock_sess_{}", inv.seat_id)),
+        metrics: TurnMetrics {
+            latency_ms: t0.elapsed().as_millis() as u64,
+            input_tokens: Some(150),
+            output_tokens: Some(45),
+            cached_input_tokens: None,
+            tool_calls: if inv.workspace_mode == "isolated_worktree" {
+                3
+            } else {
+                2
+            },
+            tool_breakdown: if inv.workspace_mode == "isolated_worktree" {
+                HashMap::from([
+                    ("read".to_string(), 1),
+                    ("edit".to_string(), 1),
+                    ("bash".to_string(), 1),
+                ])
+            } else {
+                HashMap::from([("read".to_string(), 1), ("search".to_string(), 1)])
+            },
+            cost_usd: Some(0.0),
+        },
+        cumulative_tokens: None,
+        warnings: vec![],
+        emitted_outputs,
+    })
+}
+
+fn classify_structured_directives(text: &str) -> AdapterOutcome {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(q) = trimmed.strip_prefix("LATTICE_CLARIFY:") {
+            return AdapterOutcome::ClarificationNeeded {
+                question: q.trim().to_string(),
+            };
+        }
+        if let Some(fb) = trimmed.strip_prefix("LATTICE_REJECT:") {
+            return AdapterOutcome::Rejected {
+                feedback: fb.trim().to_string(),
+            };
+        }
+        if let Some(reason) = trimmed.strip_prefix("LATTICE_FAIL:") {
+            return AdapterOutcome::Failed {
+                reason: reason.trim().to_string(),
+            };
+        }
+    }
+    AdapterOutcome::Passed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_handoff_packet_tracks_fidelity_tiers() {
+        let turns = vec![
+            RecentTurn {
+                seq: 1,
+                role: "assistant".into(),
+                event_kind: "assistant_message".into(),
+                content_text: "First turn output.".into(),
+            },
+            RecentTurn {
+                seq: 2,
+                role: "assistant".into(),
+                event_kind: "assistant_message".into(),
+                content_text: "Second turn output.".into(),
+            },
+        ];
+
+        let (f1, pkt1) = build_swap_handoff_packet(
+            "run_1",
+            "run_1:coder",
+            "codex",
+            "opencode",
+            Some("tid_123".into()),
+            "implement",
+            "coder",
+            "Build feature",
+            "Tests pass",
+            &turns,
+            10,
+            4096,
+            vec![],
+            vec![],
+            None,
+        );
+        assert_eq!(f1, FidelityTier::ReconstructedHistory);
+        assert_eq!(pkt1["omitted_turn_count"], 0);
+        assert!(pkt1["native_session_id"].is_null());
+
+        let (f2, pkt2) = build_swap_handoff_packet(
+            "run_1",
+            "run_1:coder",
+            "codex",
+            "opencode",
+            None,
+            "implement",
+            "coder",
+            "Build feature",
+            "Tests pass",
+            &turns,
+            1,
+            4096,
+            vec![],
+            vec![],
+            None,
+        );
+        assert_eq!(f2, FidelityTier::SummaryOnly);
+        assert_eq!(pkt2["omitted_turn_count"], 1);
+    }
+}

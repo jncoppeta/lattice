@@ -1,0 +1,18 @@
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Temporary & local runtime state
+.env
+.env.*
+*.log
+tmp/
+
+# Common language build artifacts (stack pending ADR-0008 spike validation)
+target/
+node_modules/
+__pycache__/
+*.pyc

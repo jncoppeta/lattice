@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lattice.dev/schemas/socket-message.v1.schema.json",
+  "title": "Lattice Local Socket API v1 Wire & Envelope Schema",
+  "description": "Strict JSON Schema (Draft 2020-12) for JSON-RPC 2.0 control.sock frames and A2A-aligned durable mailbox envelopes (ADR-0013).",
+  "oneOf": [
+    { "$ref": "#/$defs/jsonrpc_request" },
+    { "$ref": "#/$defs/jsonrpc_response" },
+    { "$ref": "#/$defs/jsonrpc_notification" },
+    { "$ref": "#/$defs/durable_message" }
+  ],
+  "$defs": {
+    "rpc_id": {
+      "oneOf": [
+        { "type": "string", "minLength": 1, "maxLength": 128 },
+        { "type": "integer" }
+      ]
+    },
+    "seat_actor_id": {
+      "type": "string",
+      "pattern": "^(\\$runtime|\\$orchestrator|\\$coordinator:[a-zA-Z0-9._-]+|[a-z0-9][a-z0-9._:-]{0,127})$",
+      "description": "Logical Seat ID or reserved system actor ($runtime, $orchestrator, $coordinator:<run_id>). Never an OS PID."
+    },
+    "part_text": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "text"],
+      "properties": {
+        "kind": { "const": "text" },
+        "text": { "type": "string" }
+      }
+    },
+    "part_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "name", "mime_type", "uri"],
+      "properties": {
+        "kind": { "const": "file" },
+        "name": { "type": "string", "minLength": 1 },
+        "mime_type": { "type": "string", "minLength": 1 },
+        "uri": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "size_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "part_data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "data"],
+      "properties": {
+        "kind": { "const": "data" },
+        "schema": { "type": "string", "minLength": 1 },
+        "data": { "type": "object" }
+      }
+    },
+    "part": {
+      "oneOf": [
+        { "$ref": "#/$defs/part_text" },
+        { "$ref": "#/$defs/part_file" },
+        { "$ref": "#/$defs/part_data" }
+      ]
+    },
+    "artifact_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_id", "name", "mime_type", "uri"],
+      "properties": {
+        "artifact_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "mime_type": { "type": "string", "minLength": 1 },
+        "uri": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "size_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "durable_message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "message_id",
+        "run_id",
+        "correlation_id",
+        "source_seat_id",
+        "destination_seat_id",
+        "type",
+        "timestamp",
+        "delivery_status",
+        "parts"
+      ],
+      "properties": {
+        "message_id": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "correlation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "source_seat_id": {
+          "$ref": "#/$defs/seat_actor_id"
+        },
+        "destination_seat_id": {
+          "$ref": "#/$defs/seat_actor_id"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "delegation",
+            "progress",
+            "completion",
+            "failure",
+            "clarification",
+            "response",
+            "escalation",
+            "cancellation"
+          ]
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "delivery_status": {
+          "type": "string",
+          "enum": ["queued", "delivered", "acknowledged", "dead_letter"]
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "parts": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/part" }
+        },
+        "artifacts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/artifact_ref" }
+        }
+      }
+    },
+    "jsonrpc_error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "integer" },
+        "message": { "type": "string", "minLength": 1 },
+        "data": {}
+      }
+    },
+    "jsonrpc_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "method"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "$ref": "#/$defs/rpc_id" },
+        "method": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+          "not": { "pattern": "^event\\." }
+        },
+        "params": {
+          "type": "object"
+        }
+      }
+    },
+    "jsonrpc_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": {
+          "oneOf": [
+            { "$ref": "#/$defs/rpc_id" },
+            { "type": "null" }
+          ]
+        },
+        "result": {},
+        "error": { "$ref": "#/$defs/jsonrpc_error" }
+      },
+      "oneOf": [
+        { "required": ["result"], "not": { "required": ["error"] } },
+        { "required": ["error"], "not": { "required": ["result"] } }
+      ]
+    },
+    "jsonrpc_notification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "method", "params"],
+      "not": { "required": ["id"] },
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "method": {
+          "type": "string",
+          "pattern": "^event\\.[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"
+        },
+        "params": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

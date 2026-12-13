@@ -1,0 +1,213 @@
+api_version: lattice.dev/v1
+kind: AgentBundle
+
+metadata:
+  id: user.repo-walkthrough
+  version: 1.0.0
+  name: Repo Walkthrough (Interactive)
+  description: >-
+    Parallel read-only repo reconnaissance (3x hydrogen/low) followed by an
+    interactive live walkthrough & Q&A session (neon/medium) where you chat
+    directly with the guide inside its real harness PTY, then compiles a
+    durable Markdown study guide when you finish.
+  tags:
+    - interactive
+    - walkthrough
+    - onboarding
+    - research
+
+discovery:
+  invocation_criteria: >-
+    Use when the user wants to clone, explore, or be walked through a
+    codebase interactively so they can ask follow-up questions live during the
+    tour and keep a Markdown study guide at the end.
+  examples:
+    - "Walk me through the repo at /path/to/repo interactively"
+    - "Clone and explain how this project works so I can ask questions"
+    - "Give me an interactive architecture tour of this codebase"
+
+inputs:
+  repo:
+    type: repo_ref
+    description: Local repository path (or cloned directory) to explore.
+    required: true
+  focus:
+    type: string
+    description: Optional focus area or questions to emphasize during the walkthrough.
+    required: false
+    default: "overall architecture, core data flows, entrypoints, and key gotchas"
+  task_label:
+    type: string
+    description: Short 1-2 word sidebar label for this walkthrough.
+    required: false
+    default: "Repo Tour"
+
+outputs:
+  walkthrough_guide:
+    type: artifact_ref
+    description: Final Markdown study guide capturing the tour and Q&A takeaways.
+    from: steps.notes.outputs.study_guide
+
+workspace:
+  default_mode: shared_read_only
+  artifact_store: true
+
+escalation_policy:
+  instructions: >-
+    Recon scouts run autonomously in read-only mode. The walkthrough step holds
+    in interactive mode so the user can converse directly with the guide Seat
+    inside its live PTY and press Ctrl-f (Finish Step) when done.
+  bubble_to_parent: true
+  coordinator:
+    harness: CPE
+    model: hydrogen
+
+roles:
+  scout:
+    description: Fast read-only scout inspecting one slice of the repository.
+    harness: CPE
+    model: hydrogen
+    reasoning_effort: low
+    instructions: >-
+      Inspect the target repository thoroughly in read-only mode. Cite exact
+      file paths and symbol names. Never modify repository files.
+    permissions:
+      filesystem: read_only
+      network: deny
+      sandbox: default
+
+  guide:
+    description: Interactive senior engineer leading a live repository walkthrough and Q&A.
+    harness: CPE
+    model: neon
+    reasoning_effort: medium
+    instructions: >-
+      You are leading an interactive walkthrough of a repository for an engineer.
+      Be concrete, grounded in real file paths and code symbols, and structure
+      your opening brief clearly with an overview, a guided tour of the key
+      modules, and 3-5 suggested deep-dive questions the user might want to ask
+      next. After your opening brief, stay ready to answer follow-up questions
+      live in this session.
+    permissions:
+      filesystem: read_only
+      network: deny
+      sandbox: default
+
+graph:
+  entry: recon
+  steps:
+    recon:
+      kind: parallel
+      title: Parallel Repo Recon (3x hydrogen/low)
+      failure_mode: wait_all
+      branches:
+        architecture:
+          kind: agent
+          title: Repo Map & Architecture
+          role: scout
+          workspace:
+            mode: shared_read_only
+            repo_input: repo
+          instructions: >-
+            Map the repository layout, build system, languages, major crates or
+            packages, and core architectural boundaries. Focus: {{ inputs.focus }}.
+            Cite concrete file paths. Emit your report as `report`.
+          completion_criteria: Accurate architecture and directory map citing real files.
+          outputs:
+            report:
+              type: artifact_ref
+              description: Repository layout and architecture map.
+
+        flows:
+          kind: agent
+          title: Entrypoints & Core Flows
+          role: scout
+          workspace:
+            mode: shared_read_only
+            repo_input: repo
+          instructions: >-
+            Trace the main entrypoints, request/data lifecycle, state storage,
+            and primary execution paths through the repository. Focus:
+            {{ inputs.focus }}. Cite exact files and functions. Emit as `report`.
+          completion_criteria: End-to-end execution flow trace grounded in source files.
+          outputs:
+            report:
+              type: artifact_ref
+              description: Entrypoints and core execution flows report.
+
+        gotchas:
+          kind: agent
+          title: Conventions, Tests & Gotchas
+          role: scout
+          workspace:
+            mode: shared_read_only
+            repo_input: repo
+          instructions: >-
+            Identify how the project is built, configured, and tested, plus
+            non-obvious invariants, sharp edges, or technical debt an engineer
+            should know first. Focus: {{ inputs.focus }}. Emit as `report`.
+          completion_criteria: Practical conventions, test commands, and gotchas report.
+          outputs:
+            report:
+              type: artifact_ref
+              description: Build, testing, and sharp-edges report.
+      transitions:
+        on_pass: walkthrough
+        on_failure: $fail
+
+    walkthrough:
+      kind: agent
+      title: Interactive Walkthrough & Live Q&A
+      role: guide
+      interaction: interactive
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        architecture: steps.recon.branches.architecture.outputs.report
+        flows: steps.recon.branches.flows.outputs.report
+        gotchas: steps.recon.branches.gotchas.outputs.report
+      instructions: >-
+        Synthesize the three parallel reconnaissance reports (architecture,
+        flows, gotchas) into a crisp, engaging interactive walkthrough of this
+        repository (focus: {{ inputs.focus }}).
+        Include:
+        1. Executive mental model (what this repo is & how pieces fit)
+        2. Guided tour of the 5-8 most important files in reading order
+        3. Key gotchas & how to build/test locally
+        4. Suggested follow-up questions the user can ask you right here.
+        Emit your opening briefing as `brief`.
+        Then wait for the user to ask follow-up questions live in this session!
+      completion_criteria: Structured opening walkthrough delivered and ready for interactive Q&A.
+      outputs:
+        brief:
+          type: artifact_ref
+          description: Opening walkthrough briefing presented to the user.
+      transitions:
+        on_pass: notes
+        on_failure: $fail
+
+    notes:
+      kind: agent
+      title: Compile Study Guide
+      role: guide
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        architecture: steps.recon.branches.architecture.outputs.report
+        flows: steps.recon.branches.flows.outputs.report
+        gotchas: steps.recon.branches.gotchas.outputs.report
+        brief: steps.walkthrough.outputs.brief
+      instructions: >-
+        Produce a clean, self-contained Markdown study guide (`study_guide`)
+        combining the reconnaissance reports, the walkthrough brief, and any
+        user focus/notes so the engineer has a durable reference for this repo.
+      completion_criteria: Complete Markdown study guide artifact written.
+      outputs:
+        study_guide:
+          type: artifact_ref
+          description: Final Markdown repository study guide.
+      transitions:
+        on_pass: $complete
+        on_failure: $fail

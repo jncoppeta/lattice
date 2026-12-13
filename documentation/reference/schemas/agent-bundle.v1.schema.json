@@ -1,0 +1,653 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lattice.dev/schemas/agent-bundle.v1.schema.json",
+  "title": "Lattice Agent Bundle v1",
+  "description": "Strict JSON Schema (Draft 2020-12) for Lattice Agent Bundle YAML 1.2 definitions (ADR-0010, ADR-0011, ADR-0012).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "kind",
+    "metadata",
+    "discovery",
+    "workspace",
+    "escalation_policy",
+    "graph"
+  ],
+  "properties": {
+    "api_version": {
+      "const": "lattice.dev/v1"
+    },
+    "kind": {
+      "const": "AgentBundle"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "name", "description"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+          "description": "Stable bundle identifier."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+          "description": "Immutable SemVer version string."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["invocation_criteria"],
+      "properties": {
+        "invocation_criteria": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Guidance read by the Orchestrator when selecting this bundle from the Bundle Registry."
+        },
+        "examples": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,63}$": {
+          "$ref": "#/$defs/parameter"
+        }
+      }
+    },
+    "outputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,63}$": {
+          "$ref": "#/$defs/output_contract"
+        }
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default_mode"],
+      "properties": {
+        "default_mode": {
+          "$ref": "#/$defs/workspace_mode"
+        },
+        "artifact_store": {
+          "type": "boolean",
+          "const": true,
+          "default": true,
+          "description": "Per-run durable artifact storage is always enabled."
+        },
+        "integration_policy": {
+          "type": "string",
+          "enum": ["commit_handoff", "patch_handoff", "manual_review"]
+        }
+      }
+    },
+    "escalation_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["instructions"],
+      "description": "Natural-language Coordinator judgment policy. Cannot declare runtime permissions (SEC-02).",
+      "properties": {
+        "instructions": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bubble_to_parent": {
+          "type": "boolean",
+          "default": true
+        },
+        "coordinator": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "harness": {
+              "type": "string",
+              "minLength": 1
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "roles": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,63}$": {
+          "$ref": "#/$defs/role"
+        }
+      }
+    },
+    "graph": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entry", "steps"],
+      "properties": {
+        "entry": {
+          "$ref": "#/$defs/slug"
+        },
+        "steps": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9_-]{0,63}$": {
+              "$ref": "#/$defs/step"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "workspace_mode": {
+      "type": "string",
+      "enum": ["none", "shared_read_only", "isolated_worktree"]
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "description"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "string",
+            "integer",
+            "number",
+            "boolean",
+            "object",
+            "array",
+            "artifact_ref",
+            "repo_ref"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required": {
+          "type": "boolean",
+          "default": true
+        },
+        "default": {}
+      }
+    },
+    "output_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "description"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "string",
+            "integer",
+            "number",
+            "boolean",
+            "object",
+            "array",
+            "artifact_ref",
+            "git_commit_or_patch"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "from": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Expression mapping a step output to this bundle output."
+        }
+      }
+    },
+    "role": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["description", "instructions", "permissions"],
+      "properties": {
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "harness": {
+          "type": "string",
+          "minLength": 1,
+          "default": "default",
+          "description": "Target harness adapter (v1: codex, opencode, or default)."
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "default": "default"
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
+          "description": "Optional deterministic reasoning effort passed to supporting harnesses (e.g. Codex model_reasoning_effort or OpenCode model#variant)."
+        },
+        "delegates": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional fast/parallel sub-jobs this role is permitted to spawn via `lattice seat delegate`, referencing roles in `roles`.",
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9_-]{0,63}$": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "max_parallel": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16,
+                  "default": 4
+                },
+                "purpose": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        },
+        "instructions": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "permissions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["filesystem", "network"],
+          "properties": {
+            "filesystem": {
+              "type": "string",
+              "enum": ["artifact_only", "read_only", "workspace_write"]
+            },
+            "network": {
+              "type": "string",
+              "enum": ["deny", "allow_opt_in_endpoints", "allow"]
+            },
+            "credentials": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true,
+              "default": []
+            },
+            "sandbox": {
+              "type": "string",
+              "enum": ["default", "strict", "none"],
+              "default": "default"
+            }
+          }
+        }
+      }
+    },
+    "step_workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/workspace_mode"
+        },
+        "repo_input": {
+          "$ref": "#/$defs/slug",
+          "description": "Name of a repo_ref input when mode requires a repository."
+        }
+      }
+    },
+    "retry_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_attempts"],
+      "properties": {
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20
+        },
+        "backoff_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "validation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "checks"],
+          "properties": {
+            "kind": {
+              "const": "deterministic"
+            },
+            "checks": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "role", "criteria"],
+          "properties": {
+            "kind": {
+              "const": "reasoning"
+            },
+            "role": {
+              "$ref": "#/$defs/slug"
+            },
+            "criteria": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "transition_target": {
+      "type": "string",
+      "pattern": "^(\\$complete|\\$fail|\\$escalate|[a-z0-9][a-z0-9_-]{0,63})$"
+    },
+    "guarded_transition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "max_iterations", "on_exhausted"],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/slug"
+        },
+        "max_iterations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "on_exhausted": {
+          "$ref": "#/$defs/transition_target"
+        }
+      }
+    },
+    "transition_edge": {
+      "oneOf": [
+        { "$ref": "#/$defs/transition_target" },
+        { "$ref": "#/$defs/guarded_transition" }
+      ]
+    },
+    "transitions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["on_pass"],
+      "properties": {
+        "on_pass": {
+          "$ref": "#/$defs/transition_edge"
+        },
+        "on_reject": {
+          "$ref": "#/$defs/transition_edge"
+        },
+        "on_failure": {
+          "$ref": "#/$defs/transition_edge"
+        }
+      }
+    },
+    "expression_map": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "step_outputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,63}$": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "description"],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "string",
+                "integer",
+                "number",
+                "boolean",
+                "object",
+                "array",
+                "artifact_ref",
+                "git_commit_or_patch"
+              ]
+            },
+            "description": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "agent_step_body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "role", "instructions", "completion_criteria"],
+      "properties": {
+        "kind": { "const": "agent" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "$ref": "#/$defs/slug" },
+        "seat": { "$ref": "#/$defs/slug" },
+        "interaction": {
+          "type": "string",
+          "enum": ["autonomous", "interactive"],
+          "default": "autonomous",
+          "description": "When 'interactive', the step delivers its opening brief/walkthrough in a live resumable Seat PTY and holds in waiting state for multi-turn human Q&A until finished via bundle.finish_step."
+        },
+        "workspace": { "$ref": "#/$defs/step_workspace" },
+        "inputs": { "$ref": "#/$defs/expression_map" },
+        "outputs": { "$ref": "#/$defs/step_outputs" },
+        "instructions": { "type": "string", "minLength": 1 },
+        "completion_criteria": { "type": "string", "minLength": 1 },
+        "validation": { "$ref": "#/$defs/validation" },
+        "retry": { "$ref": "#/$defs/retry_policy" }
+      }
+    },
+    "bundle_step_body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "bundle_ref", "workspace_bindings"],
+      "properties": {
+        "kind": { "const": "bundle" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "bundle_ref": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "version"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "inputs": { "$ref": "#/$defs/expression_map" },
+        "workspace_bindings": {
+          "$ref": "#/$defs/expression_map",
+          "description": "Explicit mapping of child repository/workspace inputs (no implicit write inheritance per ADR-0012)."
+        },
+        "on_parent_cancel": {
+          "const": "cascade",
+          "default": "cascade"
+        },
+        "outputs": { "$ref": "#/$defs/step_outputs" },
+        "retry": { "$ref": "#/$defs/retry_policy" }
+      }
+    },
+    "agent_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "role",
+        "instructions",
+        "completion_criteria",
+        "transitions"
+      ],
+      "properties": {
+        "kind": { "const": "agent" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "$ref": "#/$defs/slug" },
+        "seat": { "$ref": "#/$defs/slug" },
+        "interaction": {
+          "type": "string",
+          "enum": ["autonomous", "interactive"],
+          "default": "autonomous",
+          "description": "When 'interactive', the step delivers its opening brief/walkthrough in a live resumable Seat PTY and holds in waiting state for multi-turn human Q&A until finished via bundle.finish_step."
+        },
+        "workspace": { "$ref": "#/$defs/step_workspace" },
+        "inputs": { "$ref": "#/$defs/expression_map" },
+        "outputs": { "$ref": "#/$defs/step_outputs" },
+        "instructions": { "type": "string", "minLength": 1 },
+        "completion_criteria": { "type": "string", "minLength": 1 },
+        "validation": { "$ref": "#/$defs/validation" },
+        "retry": { "$ref": "#/$defs/retry_policy" },
+        "transitions": { "$ref": "#/$defs/transitions" }
+      }
+    },
+    "bundle_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "bundle_ref", "workspace_bindings", "transitions"],
+      "properties": {
+        "kind": { "const": "bundle" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "bundle_ref": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "version"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "inputs": { "$ref": "#/$defs/expression_map" },
+        "workspace_bindings": { "$ref": "#/$defs/expression_map" },
+        "on_parent_cancel": {
+          "const": "cascade",
+          "default": "cascade"
+        },
+        "outputs": { "$ref": "#/$defs/step_outputs" },
+        "retry": { "$ref": "#/$defs/retry_policy" },
+        "transitions": { "$ref": "#/$defs/transitions" }
+      }
+    },
+    "parallel_branch": {
+      "oneOf": [
+        { "$ref": "#/$defs/agent_step_body" },
+        { "$ref": "#/$defs/bundle_step_body" }
+      ]
+    },
+    "parallel_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "failure_mode", "branches", "transitions"],
+      "properties": {
+        "kind": { "const": "parallel" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "failure_mode": {
+          "type": "string",
+          "enum": ["fail_fast", "wait_all"]
+        },
+        "branches": {
+          "type": "object",
+          "minProperties": 2,
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9_-]{0,63}$": {
+              "$ref": "#/$defs/parallel_branch"
+            }
+          }
+        },
+        "outputs": { "$ref": "#/$defs/step_outputs" },
+        "transitions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["on_pass"],
+          "properties": {
+            "on_pass": { "$ref": "#/$defs/transition_edge" },
+            "on_failure": { "$ref": "#/$defs/transition_edge" }
+          }
+        }
+      }
+    },
+    "step": {
+      "oneOf": [
+        { "$ref": "#/$defs/agent_step" },
+        { "$ref": "#/$defs/bundle_step" },
+        { "$ref": "#/$defs/parallel_step" }
+      ]
+    }
+  }
+}

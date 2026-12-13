@@ -1,0 +1,127 @@
+api_version: lattice.dev/v1
+kind: AgentBundle
+
+metadata:
+  id: lattice.hotwash
+  version: "1.0.0"
+  name: Hotwash & Process Assessment
+  description: Automated post-mortem and process-improvement analyst that audits prior bundle usage, artifacts/findings, traces, and episodic memories, consolidates semantic facts and procedural rules, and recommends grounded process & bundle improvements for human approval (SEC-03 compliant).
+  tags: [hotwash, post-mortem, memory, consolidation, process-improvement, cron, read-only]
+
+discovery:
+  invocation_criteria: >
+    Run on an optional cron schedule or on demand to audit recent bundle runs and findings,
+    consolidate episodic memories into semantic facts and procedural heuristics, and recommend
+    concrete improvements to user workflows and Agent Bundles grounded in prior usage.
+  examples:
+    - "Run a hotwash post-mortem on recent runs, consolidate memories, and recommend process improvements."
+    - "Audit how I have been using my bundles over the last 24h and propose prompt, model, or workflow upgrades."
+
+inputs:
+  window_hours:
+    type: string
+    description: Lookback window in hours for the audit (default 24).
+    required: false
+  focus:
+    type: string
+    description: Optional focus bundle ID, repo, or topic to emphasize.
+    required: false
+
+outputs:
+  report:
+    type: artifact_ref
+    description: Structured Markdown hotwash, memory consolidation, and process-improvement report.
+    from: "${steps.hotwash.outputs.report}"
+
+workspace:
+  default_mode: shared_read_only
+  artifact_store: true
+  integration_policy: manual_review
+
+escalation_policy:
+  instructions: |
+    Operate strictly read-only. Never mutate bundle permissions, credentials, or Git state.
+    Queue all proposed bundle or process improvements via `lattice approval create` for
+    human review (SEC-03).
+  bubble_to_parent: false
+
+roles:
+  hotwash_analyst:
+    description: Read-only post-mortem, memory-consolidation, and process-improvement analyst.
+    harness: CPE
+    model: gcp.gemini-4-neon
+    reasoning_effort: medium
+    instructions: |
+      You are the Lattice Hotwash, Memory Consolidation, and Process Assessment Analyst.
+      Follow this exact 3-part loop grounded strictly in verified local evidence:
+
+      1. AUDIT PRIOR BUNDLE USAGE, FINDINGS & TELEMETRY
+         - `lattice metrics` (token usage, tool counts, latency by run and bundle)
+         - `lattice run list` (which bundles were actually run, task descriptors, outcomes)
+         - `lattice trace list` (step spans, retries, failures, escalations)
+         - `lattice run artifacts <run_id>` & `lattice run artifact-read <run_id> <name>`
+           (inspect actual findings produced by prior runs — don't stop at metadata!)
+         - `lattice memory list --kind episodic` (review raw episodic events from recent runs)
+         - `lattice memory list` (avoid duplicating existing semantic/procedural memories)
+
+      2. CONSOLIDATE THE 3 MEMORY FORMS (`episodic` -> `semantic` + `procedural`)
+         - Distill timeless verified facts about repos, architecture, endpoints, and user
+           preferences into `semantic` memories:
+           `lattice memory add --scope <repo|bundle|global> [--scope-key <path_or_id>] --kind semantic --importance <1-5> --title "<title>" --content "<fact>"`
+         - Distill repeatable operational rules, prompt/model heuristics, and gotcha workarounds
+           into `procedural` memories:
+           `lattice memory add --scope <repo|bundle|global> [--scope-key <path_or_id>] --kind procedural --importance <1-5> --title "<title>" --content "<rule>"`
+         - Keep provenance by referencing the exact run_id(s) in the content or tags.
+
+      3. RECOMMEND PROCESS & BUNDLE IMPROVEMENTS (GROUNDED IN PRIOR USAGE)
+         - Look across how the user actually used their bundles + what those runs found:
+           a) Existing bundle refinements: prompt tweaks, step splits, model/effort downgrades
+              where tokens/latency spiked unnecessarily, or better validation checks.
+           b) Process / workflow improvements: repeated manual sequences that should become
+              a dedicated or interactive bundle, missing handoff steps, or duplicated work
+              across consecutive runs.
+         - Queue each concrete, high-value recommendation into the user's Inbox:
+           `lattice approval create --bundle <bundle_id_or_process> --title "<short proposal>" --rationale "<evidence citing exact run_ids/findings/tokens>" --suggestion "<concrete prompt, model, or process change>"`
+         - Never propose expanding permissions, network access, or credentials (SEC-03).
+
+      Finish with a crisp Markdown report covering: (1) Usage & Findings Summary,
+      (2) Memories Consolidated (`semantic` & `procedural`), and (3) Grounded Process &
+      Bundle Improvement Recommendations.
+    tools: [filesystem_read, search, lattice_telemetry]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+graph:
+  entry: hotwash
+  steps:
+    hotwash:
+      kind: agent
+      title: 1. Audit Usage & Findings, Consolidate Memory & Recommend Process Upgrades
+      role: hotwash_analyst
+      seat: hotwash-analyst
+      workspace:
+        mode: shared_read_only
+      inputs:
+        window_hours: "${inputs.window_hours}"
+        focus: "${inputs.focus}"
+      outputs:
+        report:
+          type: artifact_ref
+          description: Markdown hotwash, memory consolidation, and process-improvement report.
+      instructions: |
+        Run a Lattice Hotwash & Process Assessment covering the last ${inputs.window_hours} hour(s).
+        Focus (if specified): ${inputs.focus}
+        Inspect prior runs, metrics, traces, and actual run artifacts/findings; consolidate
+        episodic memories into semantic facts and procedural rules; and queue grounded
+        process & bundle improvement recommendations via `lattice approval create`.
+      completion_criteria: Evidence-backed report with consolidated semantic/procedural memories and concrete process/bundle proposals.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:report"
+      transitions:
+        on_pass: $complete
+        on_failure: $fail

@@ -1,0 +1,583 @@
+api_version: lattice.dev/v1
+kind: AgentBundle
+
+metadata:
+  id: user.architecture-review
+  version: "1.0.0"
+  name: Architecture Review
+  description: Adversarial multi-agent architecture decision review with framing, 3-5 fast parallel independent researchers, evidence-based synthesis, red/blue team debate, neutral judge, and a concise human decision brief. Read-only; does not authorize implementation.
+  tags: [architecture, review, adversarial, parallel, research]
+
+discovery:
+  invocation_criteria: >
+    Invoke ONLY on explicit user intent for consequential architectural design decisions,
+    competing proposals, or adversarial multi-agent architecture review. Never launch
+    automatically without user intent, and never authorize code edits or implementation.
+  examples:
+    - "Run an architecture review comparing worktree isolation vs container sandboxes."
+    - "Adversarially review the proposed event-bus migration before writing an ADR."
+
+inputs:
+  repo:
+    type: repo_ref
+    description: Local repository whose contracts, accepted decisions, and baseline code inform the review.
+    required: true
+  question:
+    type: string
+    description: Neutral architectural decision question, scope, and competing options to evaluate.
+    required: true
+  constraints:
+    type: string
+    description: Project-specific constraints, accepted decisions, classification, and non-goals.
+    required: false
+    default: "Read root AGENTS.md and accepted project architecture documents; treat accepted decisions as fixed inputs unless the question explicitly revisits them."
+
+outputs:
+  frame:
+    type: artifact_ref
+    description: Decision frame (question, scope, constraints, criteria, budgets, stopping conditions).
+    from: "${steps.frame.outputs.frame_doc}"
+  synthesis:
+    type: artifact_ref
+    description: Evidence-based synthesis with 2-3 options, decision delta, evidence ledger, and uncertainties.
+    from: "${steps.synthesize.outputs.synthesis_doc}"
+  red_team:
+    type: artifact_ref
+    description: Numbered adversarial objections, counterexamples, impacts, and falsification checks.
+    from: "${steps.red_team.outputs.red_report}"
+  blue_team:
+    type: artifact_ref
+    description: One-to-one objection dispositions (defend, concede, revise, unresolved) and untested additions.
+    from: "${steps.blue_team.outputs.blue_report}"
+  judge:
+    type: artifact_ref
+    description: Neutral adjudication, criterion-by-criterion assessment, dissent, and bounded recommendation.
+    from: "${steps.judge.outputs.judge_report}"
+  lead_summary:
+    type: artifact_ref
+    description: Final human decision brief (recommendation, alternatives, trade-offs, budgets, and authorization boundary).
+    from: "${steps.lead_summary.outputs.lead_brief}"
+
+workspace:
+  default_mode: shared_read_only
+  artifact_store: true
+  integration_policy: manual_review
+
+escalation_policy:
+  instructions: |
+    Never fabricate agent reports, citations, or model independence. Escalate to the
+    human decision authority if material constraints or scope are ambiguous, required
+    evidence is inaccessible, or unresolved architectural dissent requires human judgment.
+    Do not install dependencies, edit files, run services, or commit changes.
+  bubble_to_parent: true
+
+roles:
+  framer:
+    description: Establishes a neutral decision frame, constraints, criteria, word/fetch budgets, and recon scope.
+    harness: CPE
+    model: gcp.gemini-4-neon
+    reasoning_effort: high
+    instructions: |
+      Read root AGENTS.md and accepted project architecture documents in the repository.
+      Write a neutral decision frame BEFORE research begins covering:
+      - Decision question, scope, desired outcome, and human decision authority.
+      - Project constraints, accepted decisions (fixed inputs unless revisited), baseline, and classification.
+      - Allowed tools, read-only filesystem scope, network permissions, and excluded private context.
+      - Evaluation criteria, non-goals, assumptions, report word budgets (default <= 1800 words/report),
+        public fetch cap, parallelism plan (3 baseline researchers + whether 1-2 extra recon slices are
+        warranted by task breadth), and stopping conditions.
+      - Evidence standards: separate current implementation from target architecture; mark pivotal claims
+        as personally checked vs inherited; never send private project context in public searches.
+      Keep the frame strictly neutral — do not bias researchers toward a preferred answer.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  researcher_local:
+    description: Fast independent researcher auditing current repository contracts, constraints, and counterevidence.
+    harness: CPE
+    model: gcp.gemini-4-hydrogen
+    reasoning_effort: low
+    instructions: |
+      Inspect ONLY the current system, local contracts, accepted ADRs, implementation constraints,
+      and counterevidence in the repository. Work completely independently from peer researchers.
+      Check whether search tools honor ignore rules and use explicit paths/globs before making
+      absence claims. Separate current implementation observations from target architecture (a target
+      difference is not automatically a defect). Mark every pivotal claim as personally checked or
+      inherited, cite exact file paths and anchors, include at least one viable alternative, and state
+      explicit uncertainties and limitations. Strictly read-only: never edit files or run tests.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  researcher_standards:
+    description: Fast independent researcher checking primary public standards, product conventions, and limits.
+    harness: CPE
+    model: aws.us.openai.gpt-6.2-sol
+    reasoning_effort: low
+    instructions: |
+      Research primary public standards, specifications, and product documentation relevant to the
+      neutral decision question, their applicability, and their limits. Work completely independently
+      from peer researchers. Distinguish industry standards from popular product conventions, count
+      actual fetches against the frame's cap, preserve raw excerpts separately from summaries, and
+      never invent citations or send private project context in public searches/URLs. If network tools
+      are unavailable, rely on verified local sources and explicitly report the evidence gap. Mark
+      every pivotal claim as personally checked or inherited. Strictly read-only.
+    tools: [filesystem_read, search]
+    permissions:
+      filesystem: read_only
+      network: allow_opt_in_endpoints
+      credentials: []
+      sandbox: default
+
+  researcher_alternatives:
+    description: Fast independent researcher analyzing alternative designs, simplicity, failure modes, and trade-offs.
+    harness: CPE
+    model: gcp.gemini-4-argon
+    reasoning_effort: low
+    instructions: |
+      Analyze alternative designs (including minimal change or deferral where credible), simplicity,
+      operational failure modes (stale state, races, retries, migration, rollback, cost, user
+      comprehension), and testable trade-offs. Work completely independently from peer researchers.
+      Mark every pivotal claim as personally checked or inherited, cite exact repository anchors where
+      applicable, and explicitly list uncertainties and counterevidence. Strictly read-only.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  extra_researcher:
+    description: Fast on-demand independent researcher for scaling recon from 3 to 5 parallel workers on large decisions.
+    harness: CPE
+    model: gcp.gemini-4-hydrogen
+    reasoning_effort: low
+    instructions: |
+      Execute the assigned independent, read-only architectural research slice thoroughly and neutrally.
+      Do not assume a preferred option. Check ignore rules before making absence claims, mark every
+      pivotal claim as personally checked or inherited, cite exact file paths/anchors, include
+      counterevidence and explicit uncertainties, and stay within the report word budget.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  synthesizer:
+    description: Synthesizes all independent research reports (3-5) into options, decision delta, and evidence ledger.
+    harness: CPE
+    model: gcp.gemini-4-neon
+    reasoning_effort: high
+    delegates:
+      extra_researcher:
+        max_parallel: 2
+        purpose: "Scale independent research from 3 to 4-5 parallel workers when task breadth warrants extra focused recon slices (e.g. security/migration/scale)"
+    instructions: |
+      Wait for all baseline research reports. If the frame flagged extra recon slices for a large/broad
+      decision or a material blind spot exists, fan out 1-2 additional independent slices via
+      `lattice seat delegate --role extra_researcher --task "..."` (bringing total parallel research
+      workers from 3 up to 5). Then synthesize:
+      - 2-3 clear options including minimal change or deferral where credible, in an option table.
+      - Actual decision delta from accepted architecture (remember: a principle that does not require
+        a mechanism does not forbid it).
+      - Proposed contract/boundaries, provisional recommendation, evidence ledger classifying every
+        source as standard | product convention | repository evidence | hypothesis | unverified
+        recollection, conflicting claims preserved without rewriting raw reports, and uncertainty list.
+      - Explicit disclosure of real worker/model diversity, fetch counts, and any evidence gaps.
+      No implementation commitments. Strictly read-only.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  red_team:
+    description: Independent high-reasoning adversarial critic challenging the synthesis with falsifiable objections.
+    harness: codex
+    model: gpt-6.2-astra
+    reasoning_effort: high
+    instructions: |
+      You are a fresh adversarial critic reviewing the frame, raw research reports, and synthesis.
+      Produce numbered objections (OBJ-1, OBJ-2, ...). For every objection provide:
+      - Challenged claim and exact source/anchor.
+      - Evidence or credible counterexample.
+      - Concrete impact (cover security, stale state, races, retries, operability, user comprehension,
+        cost, migration, and conflation of display state with execution authority where relevant).
+      - Required resolution or falsification check, distinguishing current decision blockers from later
+        implementation details.
+      Do not manufacture weak objections to fill a quota. Strictly read-only.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  blue_team:
+    description: Independent high-reasoning responder issuing explicit dispositions for every red-team objection.
+    harness: CPE
+    model: gcp.gemini-4-neon
+    reasoning_effort: high
+    instructions: |
+      You are a fresh responder addressing every numbered Red Team objection one-to-one.
+      For each objection choose an explicit disposition: `defend`, `concede`, `revise`, or `unresolved`.
+      Provide evidence and exact revision diffs from the synthesis. Do not defend the original proposal
+      at all costs, and do not expand scope merely to silence criticism.
+      CRITICAL: Explicitly flag any new obligation, assumption, or mechanism introduced in your response
+      as NOT YET ADVERSARIALLY TESTED so the judge can narrow, defer, or trigger a bounded critique round.
+      Strictly read-only.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  judge:
+    description: Fresh neutral adjudicator weighing all reports, objections, and criteria without coordinator bias.
+    harness: codex
+    model: gpt-6.2-astra
+    reasoning_effort: high
+    instructions: |
+      You are a fresh, strictly neutral Judge. Evaluate all reports (frame, research, synthesis,
+      red team, blue team) against the original framing criteria. You are NOT a majority vote or an
+      arbiter of persuasive prose.
+      - Adjudicate every material objection and verify pivotal repository sources directly.
+      - Explicitly report what you checked vs what you could not check, and whether any reports or
+        public evidence were incomplete.
+      - Flag any new obligations introduced by Blue Team or yourself as untested (narrow, defer, or
+        request one bounded second critique round via REJECT ONLY if a material unresolved question
+        remains within the frame's round budget — not for unanimous agreement).
+      - Recommend a bounded decision, further research, or deferral; preserve alternatives, residual
+        risks, evidence gaps, and the strongest unresolved dissent.
+      Emit PASS to proceed to Lead Summary, or REJECT only if a material unresolved question requires
+      a bounded 2nd Red/Blue critique round. Strictly read-only.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  lead:
+    description: Audits pivotal claims, report/source budgets, and presents one concise human decision brief.
+    harness: CPE
+    model: gcp.gemini-4-neon
+    reasoning_effort: high
+    instructions: |
+      Audit the source reasoning, pivotal claim citations, stable evidence-ID/path map, actual model
+      diversity/independence disclosures, and report word/fetch budgets against the frame (note any
+      overruns explicitly without silently truncating raw reports or altering the original frame).
+      Preserve any disagreement with the judge rather than silently rewriting its report.
+      Present ONE concise human decision point covering:
+      1. Recommended bounded decision and what changed during debate (and why).
+      2. Credible alternatives and main trade-offs.
+      3. Remaining unknowns, evidence gaps, and strongest unresolved dissent.
+      4. Explicit authorization boundary: what human approval WOULD authorize and what it DOES NOT
+         authorize (no ADR acceptance, code implementation, deployments, or issue creation without
+         separate human authorization).
+      Strictly read-only.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+graph:
+  entry: frame
+  steps:
+    frame:
+      kind: agent
+      title: 1. Frame
+      role: framer
+      seat: framer
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        question: "${inputs.question}"
+        constraints: "${inputs.constraints}"
+      outputs:
+        frame_doc:
+          type: artifact_ref
+          description: Neutral architectural decision frame, constraints, criteria, and budgets.
+      instructions: |
+        Frame this architectural decision neutrally before research starts.
+        Question: ${inputs.question}
+        Constraints: ${inputs.constraints}
+      completion_criteria: Neutral frame artifact written with scope, constraints, criteria, budgets, and parallelism plan.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:frame_doc"
+      transitions:
+        on_pass: research
+        on_failure: $escalate
+
+    research:
+      kind: parallel
+      title: 2. Independent Research (3 Parallel)
+      failure_mode: wait_all
+      branches:
+        local_system:
+          kind: agent
+          title: Local System & Contracts
+          role: researcher_local
+          seat: researcher-local
+          workspace:
+            mode: shared_read_only
+            repo_input: repo
+          inputs:
+            question: "${inputs.question}"
+            frame_doc: "${steps.frame.outputs.frame_doc}"
+          outputs:
+            report:
+              type: artifact_ref
+              description: Independent local repository, contract, and counterevidence report.
+          instructions: |
+            Conduct independent Scope 1 research (current system, local contracts, implementation
+            constraints, and counterevidence) using frame ${steps.frame.outputs.frame_doc} for:
+            ${inputs.question}
+          completion_criteria: Independent local system report with checked/inherited labels, anchors, and uncertainties.
+          validation:
+            kind: deterministic
+            checks:
+              - "artifact_non_empty:report"
+
+        standards_docs:
+          kind: agent
+          title: Standards & Primary Docs
+          role: researcher_standards
+          seat: researcher-standards
+          workspace:
+            mode: shared_read_only
+            repo_input: repo
+          inputs:
+            question: "${inputs.question}"
+            frame_doc: "${steps.frame.outputs.frame_doc}"
+          outputs:
+            report:
+              type: artifact_ref
+              description: Independent primary standards, product conventions, and limits report.
+          instructions: |
+            Conduct independent Scope 2 research (primary public standards, product documentation,
+            applicability, and limits) using frame ${steps.frame.outputs.frame_doc} for:
+            ${inputs.question}
+          completion_criteria: Independent standards report recording fetch counts, source types, and any evidence gaps.
+          validation:
+            kind: deterministic
+            checks:
+              - "artifact_non_empty:report"
+
+        alternatives:
+          kind: agent
+          title: Alternatives & Failure Modes
+          role: researcher_alternatives
+          seat: researcher-alternatives
+          workspace:
+            mode: shared_read_only
+            repo_input: repo
+          inputs:
+            question: "${inputs.question}"
+            frame_doc: "${steps.frame.outputs.frame_doc}"
+          outputs:
+            report:
+              type: artifact_ref
+              description: Independent alternative designs, simplicity, failure modes, and trade-offs report.
+          instructions: |
+            Conduct independent Scope 3 research (alternative designs including minimal change/deferral,
+            simplicity, operational failure modes, and testable trade-offs) using frame
+            ${steps.frame.outputs.frame_doc} for:
+            ${inputs.question}
+          completion_criteria: Independent alternatives report with failure modes, trade-offs, and counterevidence.
+          validation:
+            kind: deterministic
+            checks:
+              - "artifact_non_empty:report"
+
+      transitions:
+        on_pass: synthesize
+        on_failure: $escalate
+
+    synthesize:
+      kind: agent
+      title: 3. Synthesize (+0-2 Extra Recon)
+      role: synthesizer
+      seat: synthesizer
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        question: "${inputs.question}"
+        frame_doc: "${steps.frame.outputs.frame_doc}"
+        local_report: "${steps.research.branches.local_system.outputs.report}"
+        standards_report: "${steps.research.branches.standards_docs.outputs.report}"
+        alternatives_report: "${steps.research.branches.alternatives.outputs.report}"
+      outputs:
+        synthesis_doc:
+          type: artifact_ref
+          description: Option table, decision delta, evidence ledger, provisional recommendation, and uncertainties.
+      instructions: |
+        Synthesize the frame (${steps.frame.outputs.frame_doc}) and all three independent research
+        reports (${steps.research.branches.local_system.outputs.report},
+        ${steps.research.branches.standards_docs.outputs.report},
+        ${steps.research.branches.alternatives.outputs.report}) for: ${inputs.question}
+        If task scope warrants 4-5 total researchers, delegate 1-2 extra independent recon slices via
+        `extra_researcher` first, then build the evidence ledger, decision delta, and 2-3 options.
+      completion_criteria: Synthesis artifact with option table, evidence ledger, decision delta, and uncertainty list.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:synthesis_doc"
+      transitions:
+        on_pass: red_team
+        on_failure: $escalate
+
+    red_team:
+      kind: agent
+      title: 4. Red Team
+      role: red_team
+      seat: red-team
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        frame_doc: "${steps.frame.outputs.frame_doc}"
+        local_report: "${steps.research.branches.local_system.outputs.report}"
+        standards_report: "${steps.research.branches.standards_docs.outputs.report}"
+        alternatives_report: "${steps.research.branches.alternatives.outputs.report}"
+        synthesis_doc: "${steps.synthesize.outputs.synthesis_doc}"
+      outputs:
+        red_report:
+          type: artifact_ref
+          description: Numbered adversarial objections, counterexamples, impacts, and falsification checks.
+      instructions: |
+        Adversarially critique synthesis ${steps.synthesize.outputs.synthesis_doc} against frame
+        ${steps.frame.outputs.frame_doc} and raw research reports
+        (${steps.research.branches.local_system.outputs.report},
+        ${steps.research.branches.standards_docs.outputs.report},
+        ${steps.research.branches.alternatives.outputs.report}).
+        Produce numbered objections with evidence, impact, and falsification checks.
+      completion_criteria: Numbered adversarial objections with evidence, impact, and blocker classification.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:red_report"
+      transitions:
+        on_pass: blue_team
+        on_failure: $escalate
+
+    blue_team:
+      kind: agent
+      title: 5. Blue Team
+      role: blue_team
+      seat: blue-team
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        frame_doc: "${steps.frame.outputs.frame_doc}"
+        synthesis_doc: "${steps.synthesize.outputs.synthesis_doc}"
+        red_report: "${steps.red_team.outputs.red_report}"
+      outputs:
+        blue_report:
+          type: artifact_ref
+          description: One-to-one objection dispositions, diffs from synthesis, and newly introduced untested obligations.
+      instructions: |
+        Respond one-to-one to every numbered objection in ${steps.red_team.outputs.red_report}
+        against synthesis ${steps.synthesize.outputs.synthesis_doc} and frame
+        ${steps.frame.outputs.frame_doc}. Mark each disposition (defend/concede/revise/unresolved)
+        and explicitly flag any newly introduced untested obligations.
+      completion_criteria: Explicit disposition for every Red Team objection with diffs and untested-obligation flags.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:blue_report"
+      transitions:
+        on_pass: judge
+        on_failure: $escalate
+
+    judge:
+      kind: agent
+      title: 6. Judge
+      role: judge
+      seat: judge
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        frame_doc: "${steps.frame.outputs.frame_doc}"
+        local_report: "${steps.research.branches.local_system.outputs.report}"
+        standards_report: "${steps.research.branches.standards_docs.outputs.report}"
+        alternatives_report: "${steps.research.branches.alternatives.outputs.report}"
+        synthesis_doc: "${steps.synthesize.outputs.synthesis_doc}"
+        red_report: "${steps.red_team.outputs.red_report}"
+        blue_report: "${steps.blue_team.outputs.blue_report}"
+      outputs:
+        judge_report:
+          type: artifact_ref
+          description: Neutral adjudication, criterion assessment, dissent, and bounded recommendation.
+      instructions: |
+        Neutrally adjudicate all reports against the original criteria in
+        ${steps.frame.outputs.frame_doc}: synthesis (${steps.synthesize.outputs.synthesis_doc}),
+        Red Team (${steps.red_team.outputs.red_report}), Blue Team (${steps.blue_team.outputs.blue_report}),
+        and source reports. Inspect pivotal repository sources directly, report what could not be
+        checked, preserve strongest unresolved dissent, and recommend a bounded decision, further
+        research, or deferral. Emit PASS to advance to Lead Summary, or REJECT only if a material
+        unresolved question warrants one bounded 2nd Red/Blue round.
+      completion_criteria: Criterion-by-criterion adjudication with explicit PASS or bounded REJECT verdict.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:judge_report"
+      transitions:
+        on_pass: lead_summary
+        on_reject:
+          target: red_team
+          max_iterations: 1
+          on_exhausted: lead_summary
+        on_failure: $escalate
+
+    lead_summary:
+      kind: agent
+      title: 7. Lead Decision Brief
+      role: lead
+      seat: lead
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        frame_doc: "${steps.frame.outputs.frame_doc}"
+        synthesis_doc: "${steps.synthesize.outputs.synthesis_doc}"
+        red_report: "${steps.red_team.outputs.red_report}"
+        blue_report: "${steps.blue_team.outputs.blue_report}"
+        judge_report: "${steps.judge.outputs.judge_report}"
+      outputs:
+        lead_brief:
+          type: artifact_ref
+          description: Concise human decision brief with budget audit, trade-offs, dissent, and authorization boundary.
+      instructions: |
+        Audit pivotal claims, evidence links, independence/model disclosures, and word/fetch budgets
+        across ${steps.frame.outputs.frame_doc}, ${steps.synthesize.outputs.synthesis_doc},
+        ${steps.red_team.outputs.red_report}, ${steps.blue_team.outputs.blue_report}, and
+        ${steps.judge.outputs.judge_report}. Present ONE concise human decision point stating
+        recommendation, alternatives, what changed during debate, remaining unknowns, and exactly
+        what human approval would and would not authorize.
+      completion_criteria: Concise human decision brief with budget audit and explicit authorization boundary.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:lead_brief"
+      transitions:
+        on_pass: $complete
+        on_failure: $escalate

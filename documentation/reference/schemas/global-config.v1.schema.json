@@ -1,0 +1,261 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lattice.dev/schemas/global-config.v1.schema.json",
+  "title": "Lattice Global Configuration v1",
+  "description": "Strict JSON Schema (Draft 2020-12) for Lattice global config.yaml (ADR-0016).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "kind",
+    "storage",
+    "adapters",
+    "models",
+    "workspaces",
+    "secrets",
+    "telemetry",
+    "evaluation"
+  ],
+  "properties": {
+    "api_version": { "const": "lattice.dev/v1" },
+    "kind": { "const": "GlobalConfig" },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["data_dir", "runtime_dir"],
+      "properties": {
+        "data_dir": { "type": "string", "minLength": 1 },
+        "runtime_dir": { "type": "string", "minLength": 1 },
+        "pre_migration_backup": { "type": "boolean", "const": true, "default": true },
+        "max_artifact_size_mb": { "type": "integer", "minimum": 1, "default": 256 }
+      }
+    },
+    "adapters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default_harness", "default_mode"],
+      "properties": {
+        "default_harness": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "default_mode": {
+          "type": "string",
+          "enum": ["interactive_pty", "structured_stream"]
+        },
+        "built_in": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(codex|opencode|claude-code)$": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean", "default": true },
+                "binary": { "type": "string", "minLength": 1 },
+                "default_mode": {
+                  "type": "string",
+                  "enum": ["interactive_pty", "structured_stream"]
+                },
+                "extra_args": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "external_plugins": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9_-]{0,63}$": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["executable"],
+              "properties": {
+                "executable": { "type": "string", "minLength": 1 },
+                "args": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "models": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default_orchestrator", "default_coordinator", "endpoints"],
+      "properties": {
+        "default_orchestrator": { "type": "string", "minLength": 1 },
+        "default_coordinator": { "type": "string", "minLength": 1 },
+        "endpoints": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9._-]{0,63}$": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["locality", "provider", "model"],
+              "properties": {
+                "locality": { "type": "string", "enum": ["local", "remote"] },
+                "provider": { "type": "string", "minLength": 1 },
+                "model": { "type": "string", "minLength": 1 },
+                "base_url": { "type": "string", "minLength": 1 },
+                "api_key_ref": { "$ref": "#/$defs/secret_ref" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "workspaces": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worktree_branch_prefix", "cleanup_policy", "default_sandbox"],
+      "properties": {
+        "worktree_branch_prefix": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9/_-]{0,31}$",
+          "default": "lattice"
+        },
+        "allow_auto_merge_to_user_branch": {
+          "type": "boolean",
+          "const": false,
+          "default": false,
+          "description": "Invariant (ADR-0016): Lattice never silently auto-merges into the user's checked-out branch."
+        },
+        "cleanup_policy": {
+          "type": "string",
+          "enum": ["keep_on_failure", "manual", "prune_on_complete"]
+        },
+        "default_sandbox": {
+          "type": "string",
+          "enum": ["default", "strict", "none"]
+        },
+        "linux_sandbox_backend": {
+          "type": "string",
+          "enum": ["auto", "bwrap", "landlock", "none"],
+          "default": "auto"
+        },
+        "macos_sandbox_backend": {
+          "type": "string",
+          "enum": ["auto", "seatbelt", "none"],
+          "default": "auto"
+        }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["providers", "redact_exports"],
+      "properties": {
+        "providers": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["env", "keychain", "file"]
+          }
+        },
+        "secrets_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to dedicated 0600 local secrets file when 'file' provider is enabled."
+        },
+        "redact_exports": {
+          "type": "boolean",
+          "const": true,
+          "default": true
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["local_traces"],
+      "properties": {
+        "local_traces": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "retention_days": { "type": "integer", "minimum": 1, "default": 30 }
+          }
+        },
+        "otlp_export": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "endpoint": { "type": "string", "minLength": 1 },
+            "auth_secret_ref": { "$ref": "#/$defs/secret_ref" }
+          }
+        }
+      }
+    },
+    "evaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schedule", "max_autonomy"],
+      "properties": {
+        "schedule": {
+          "type": "string",
+          "minLength": 1,
+          "description": "'manual' or standard 5-field cron expression."
+        },
+        "max_autonomy": {
+          "type": "string",
+          "enum": ["recommend", "request_approval", "auto_apply_permitted"]
+        },
+        "evaluator_can_expand_authority": {
+          "type": "boolean",
+          "const": false,
+          "default": false,
+          "description": "Invariant (SEC-03): Evaluator can never expand its own authority."
+        }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "description": "Post-v1 opt-in semantic memory (must disable cleanly per CON-10 / AT-08).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "provider": { "type": "string", "minLength": 1 },
+        "embedding_endpoint": { "type": "string", "minLength": 1 },
+        "reranking_endpoint": { "type": "string", "minLength": 1 },
+        "extraction_endpoint": { "type": "string", "minLength": 1 }
+      }
+    },
+    "replication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "description": "Post-v1 opt-in single-writer remote backup (must disable cleanly per CON-10 / AT-08).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "backend": { "type": "string", "enum": ["s3"] },
+        "bucket": { "type": "string", "minLength": 1 },
+        "prefix": { "type": "string" },
+        "encryption_key_ref": { "$ref": "#/$defs/secret_ref" },
+        "credentials_ref": { "$ref": "#/$defs/secret_ref" }
+      }
+    }
+  },
+  "$defs": {
+    "secret_ref": {
+      "type": "string",
+      "pattern": "^(env:[A-Z_][A-Z0-9_]*|keychain:[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+|file:[a-zA-Z0-9._-]+)$",
+      "description": "Typed secret indirection only; raw credentials are forbidden (SEC-04)."
+    }
+  }
+}

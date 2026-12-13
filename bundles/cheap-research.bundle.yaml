@@ -1,0 +1,209 @@
+api_version: lattice.dev/v1
+kind: AgentBundle
+
+metadata:
+  id: user.cheap-research
+  version: "1.0.0"
+  name: Cheap Research
+  description: Fast, low-cost parallel codebase research using 3 concurrent Gemini 4 Hydrogen (low) researchers and 1 Gemini 4 Neon (medium) summarizer. Strictly read-only.
+  tags: [research, parallel, cheap, fast, read-only]
+
+discovery:
+  invocation_criteria: >
+    Select when the user wants fast, low-cost, read-only codebase or technical research
+    without editing files, running heavy debate rounds, or modifying Git state.
+  examples:
+    - "Quickly research how authentication and session storage work in this repo."
+    - "Map all call sites and tests touching the billing pipeline and summarize risks."
+
+inputs:
+  repo:
+    type: repo_ref
+    description: Local repository to inspect (read-only).
+    required: true
+  question:
+    type: string
+    description: Research question or investigation scope.
+    required: true
+
+outputs:
+  summary:
+    type: artifact_ref
+    description: Synthesized evidence-backed research summary from all 3 parallel researchers.
+    from: "${steps.summarize.outputs.summary_doc}"
+  codebase_report:
+    type: artifact_ref
+    description: Researcher 1 report (architecture, core files, contracts).
+    from: "${steps.research.branches.codebase.outputs.report}"
+  usage_report:
+    type: artifact_ref
+    description: Researcher 2 report (call sites, configs, tests).
+    from: "${steps.research.branches.usage.outputs.report}"
+  risks_report:
+    type: artifact_ref
+    description: Researcher 3 report (edge cases, pitfalls, alternatives).
+    from: "${steps.research.branches.risks.outputs.report}"
+
+workspace:
+  default_mode: shared_read_only
+  artifact_store: true
+  integration_policy: manual_review
+
+escalation_policy:
+  instructions: |
+    Keep research fast, read-only, and grounded in inspected repository evidence.
+    Escalate only if the target path is inaccessible or the question cannot be
+    answered without external credentials or non-read-only actions.
+  bubble_to_parent: true
+
+roles:
+  researcher:
+    description: Fast, low-cost read-only researcher using Gemini 4 Hydrogen on low effort.
+    harness: CPE
+    model: gcp.gemini-4-hydrogen
+    reasoning_effort: low
+    instructions: |
+      Perform fast, focused, read-only reconnaissance on your assigned angle.
+      Cite exact file paths, symbols, and line numbers for every claim. Keep
+      findings crisp, structured, and free of speculation; explicitly note any
+      gaps you could not verify. Never edit files or run destructive commands.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  summarizer:
+    description: Synthesizes all 3 parallel research reports into one concise, evidence-backed brief using Gemini 4 Neon on medium effort.
+    harness: CPE
+    model: gcp.gemini-4-neon
+    reasoning_effort: medium
+    instructions: |
+      Combine the 3 independent researcher reports into a single, crisp, scannable
+      summary answering the user's question directly. Preserve exact file paths
+      and anchors, deduplicate overlapping findings, highlight any conflicts or
+      edge cases surfaced by the researchers, and list remaining unknowns.
+      Strictly read-only; do not edit files.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+graph:
+  entry: research
+  steps:
+    research:
+      kind: parallel
+      title: 1. Parallel Fast Research (3× Hydrogen)
+      failure_mode: wait_all
+      branches:
+        codebase:
+          kind: agent
+          title: Core Code & Contracts
+          role: researcher
+          seat: researcher-codebase
+          workspace:
+            mode: shared_read_only
+            repo_input: repo
+          inputs:
+            question: "${inputs.question}"
+          outputs:
+            report:
+              type: artifact_ref
+              description: Core modules, entry points, data structures, and contracts report.
+          instructions: |
+            Angle 1 — Core Code & Contracts:
+            Investigate the main modules, data models, interfaces, and control flow
+            relevant to: ${inputs.question}
+          completion_criteria: Concise findings with exact file paths and symbol anchors.
+          validation:
+            kind: deterministic
+            checks:
+              - "artifact_non_empty:report"
+
+        usage:
+          kind: agent
+          title: Call Sites, Config & Tests
+          role: researcher
+          seat: researcher-usage
+          workspace:
+            mode: shared_read_only
+            repo_input: repo
+          inputs:
+            question: "${inputs.question}"
+          outputs:
+            report:
+              type: artifact_ref
+              description: Call sites, configuration wiring, and existing test coverage report.
+          instructions: |
+            Angle 2 — Call Sites, Config & Tests:
+            Investigate callers, configuration/env wiring, docs, and existing tests
+            relevant to: ${inputs.question}
+          completion_criteria: Concise findings citing exact call sites, configs, and test files.
+          validation:
+            kind: deterministic
+            checks:
+              - "artifact_non_empty:report"
+
+        risks:
+          kind: agent
+          title: Edge Cases, Pitfalls & Options
+          role: researcher
+          seat: researcher-risks
+          workspace:
+            mode: shared_read_only
+            repo_input: repo
+          inputs:
+            question: "${inputs.question}"
+          outputs:
+            report:
+              type: artifact_ref
+              description: Edge cases, failure modes, constraints, and alternatives report.
+          instructions: |
+            Angle 3 — Edge Cases, Pitfalls & Options:
+            Investigate potential failure modes, subtle constraints, gotchas, and
+            viable options relevant to: ${inputs.question}
+          completion_criteria: Concise findings detailing edge cases, pitfalls, and options.
+          validation:
+            kind: deterministic
+            checks:
+              - "artifact_non_empty:report"
+
+      transitions:
+        on_pass: summarize
+        on_failure: $escalate
+
+    summarize:
+      kind: agent
+      title: 2. Summarize (Neon Medium)
+      role: summarizer
+      seat: summarizer
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        question: "${inputs.question}"
+        codebase_report: "${steps.research.branches.codebase.outputs.report}"
+        usage_report: "${steps.research.branches.usage.outputs.report}"
+        risks_report: "${steps.research.branches.risks.outputs.report}"
+      outputs:
+        summary_doc:
+          type: artifact_ref
+          description: Unified evidence-backed research summary.
+      instructions: |
+        Synthesize the 3 parallel research reports
+        (${steps.research.branches.codebase.outputs.report},
+        ${steps.research.branches.usage.outputs.report},
+        ${steps.research.branches.risks.outputs.report})
+        to answer: ${inputs.question}
+      completion_criteria: Clear, evidence-backed summary with file anchors, key findings, and open questions.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:summary_doc"
+      transitions:
+        on_pass: $complete
+        on_failure: $escalate

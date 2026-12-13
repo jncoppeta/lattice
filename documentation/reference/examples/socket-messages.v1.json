@@ -1,0 +1,142 @@
+{
+  "description": "Validated Lattice control.sock JSON-RPC 2.0 frames and A2A-aligned durable mailbox envelopes (lattice.ipc/v1).",
+  "frames": [
+    {
+      "jsonrpc": "2.0",
+      "id": "req-auth-01",
+      "method": "auth.hello",
+      "params": {
+        "protocol_version": "lattice.ipc/v1",
+        "role": "adapter",
+        "seat_id": "run_01j:coder",
+        "seat_token": "st_ephemeral_example_do_not_reuse"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "req-auth-01",
+      "result": {
+        "authenticated": true,
+        "protocol_version": "lattice.ipc/v1",
+        "role": "adapter",
+        "scoped_seat_id": "run_01j:coder"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "req-start-02",
+      "method": "bundle.start",
+      "params": {
+        "bundle_id": "lattice.coding-pcr",
+        "version": "1.0.0",
+        "inputs": {
+          "repo": "/home/coder/example-repo",
+          "requirements": "Implement durable mailbox retry deduplication and unit tests."
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "req-hook-03",
+      "method": "adapter.hook.event",
+      "params": {
+        "seat_id": "run_01j:coder",
+        "event": "completed",
+        "timestamp": "2026-12-10T18:00:00Z",
+        "artifacts": [
+          {
+            "artifact_id": "art_01j_patch",
+            "name": "coder-change.patch",
+            "mime_type": "text/x-diff",
+            "uri": "artifact://run_01j/coder-change.patch",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "size_bytes": 4120
+          }
+        ],
+        "metrics": {
+          "latency_ms": 18420,
+          "input_tokens": 12400,
+          "output_tokens": 3180,
+          "cost_usd": null
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "event.bundle_graph.updated",
+      "params": {
+        "run_id": "run_01j",
+        "bundle_id": "lattice.coding-pcr",
+        "bundle_version": "1.0.0",
+        "run_status": "running",
+        "updated_node": {
+          "step_id": "implement",
+          "kind": "agent",
+          "seat_id": "run_01j:coder",
+          "status": "running"
+        },
+        "updated_edge": {
+          "from": "review",
+          "to": "implement",
+          "trigger": "on_reject",
+          "iterations": 1,
+          "max_iterations": 3
+        }
+      }
+    }
+  ],
+  "durable_messages": [
+    {
+      "message_id": "msg_01jf9x2k7p8m3n4q",
+      "run_id": "run_01j",
+      "correlation_id": "corr_01jf9x2k",
+      "source_seat_id": "run_01j:coder",
+      "destination_seat_id": "$coordinator:run_01j",
+      "type": "clarification",
+      "timestamp": "2026-12-10T17:55:12Z",
+      "delivery_status": "queued",
+      "idempotency_key": "run_01j:implement:clarify-1",
+      "parts": [
+        {
+          "kind": "text",
+          "text": "Should duplicate mailbox message_id submissions return an idempotent success or an error code?"
+        },
+        {
+          "kind": "data",
+          "schema": "lattice.clarification.v1",
+          "data": {
+            "step_id": "implement",
+            "blocking": true,
+            "options": ["idempotent_success", "error_duplicate"]
+          }
+        }
+      ],
+      "artifacts": [
+        {
+          "artifact_id": "art_01j_plan",
+          "name": "plan.md",
+          "mime_type": "text/markdown",
+          "uri": "artifact://run_01j/plan.md",
+          "sha256": "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3",
+          "size_bytes": 2048
+        }
+      ]
+    },
+    {
+      "message_id": "msg_01jf9x8a1b2c3d4e",
+      "run_id": "run_01j",
+      "correlation_id": "corr_01jf9x2k",
+      "source_seat_id": "$coordinator:run_01j",
+      "destination_seat_id": "run_01j:coder",
+      "type": "response",
+      "timestamp": "2026-12-10T17:55:19Z",
+      "delivery_status": "acknowledged",
+      "parts": [
+        {
+          "kind": "text",
+          "text": "Return idempotent success (already_recorded: true) per socket-api.md section 4."
+        }
+      ]
+    }
+  ]
+}

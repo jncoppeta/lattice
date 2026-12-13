@@ -1,0 +1,90 @@
+api_version: lattice.dev/v1
+kind: AgentBundle
+
+metadata:
+  id: lattice.single-agent-investigate
+  version: "1.0.0"
+  name: Single-Agent Read-Only Investigation
+  description: Investigates a question or bug across shared read-only repositories and logs without modifying source files.
+  tags: [investigation, read-only, single-agent]
+
+discovery:
+  invocation_criteria: >
+    Select when the user wants root-cause analysis, log inspection, or codebase
+    explanation that does not require code edits.
+  examples:
+    - "Why did the nightly job fail on module X?"
+    - "Trace how authentication tokens are validated in this repo."
+
+inputs:
+  repo:
+    type: repo_ref
+    description: Target local repository to inspect read-only.
+    required: true
+  question:
+    type: string
+    description: Investigation question or symptom description.
+    required: true
+
+outputs:
+  report:
+    type: artifact_ref
+    description: Structured investigation report with verified file/line citations.
+    from: "${steps.investigate.outputs.report}"
+
+workspace:
+  default_mode: shared_read_only
+  artifact_store: true
+
+escalation_policy:
+  instructions: |
+    Answer routine scope clarifications when the question already implies the
+    target subsystem. Escalate to the Orchestrator if required logs or access
+    are missing.
+  bubble_to_parent: true
+
+roles:
+  investigator:
+    description: Read-only engineering investigator.
+    harness: codex
+    model: default
+    instructions: |
+      Inspect the repository and logs without modifying repository files.
+      Distinguish verified facts from unknowns and write a concise report artifact.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+graph:
+  entry: investigate
+  steps:
+    investigate:
+      kind: agent
+      title: Investigate Issue
+      role: investigator
+      seat: investigator
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        question: "${inputs.question}"
+      outputs:
+        report:
+          type: artifact_ref
+          description: Markdown investigation findings written to run artifacts.
+      instructions: |
+        Investigate: ${inputs.question}
+        Save findings to ${run.artifacts_dir}/investigation-report.md.
+      completion_criteria: Report artifact exists and answers the question with evidence.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:report"
+      retry:
+        max_attempts: 1
+      transitions:
+        on_pass: $complete
+        on_failure: $escalate

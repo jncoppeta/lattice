@@ -1,0 +1,46 @@
+api_version: lattice.dev/v1
+kind: EvaluationPolicy
+
+metadata:
+  id: lattice.eval-coding-pcr
+  version: "1.0.0"
+  description: Evaluates completed and failed lattice.coding-pcr runs from local traces and proposes bounded prompt/validation improvements.
+
+target_bundle_id: lattice.coding-pcr
+schedule: "0 2 * * 0"
+autonomy: auto_apply_permitted
+
+instructions: |
+  Inspect local traces, transcripts, and reviewer rejection reasons across recent
+  lattice.coding-pcr runs. Identify recurring causes of review-loop rejections or
+  avoidable escalations and propose targeted improvements to planner/coder/reviewer
+  instructions, validation checks, or bounded retry counts without weakening
+  completion standards.
+
+lookback:
+  min_completed_runs: 5
+  max_runs_analyzed: 30
+  window_days: 14
+
+replay_gate:
+  required_for_auto_apply: true
+  fixtures:
+    - id: fix-unit-bug
+      inputs_file: "fixtures/coding-pcr/fix-unit-bug.yaml"
+      expected_outcome: completed
+    - id: add-helper-with-tests
+      inputs_file: "fixtures/coding-pcr/add-helper-with-tests.yaml"
+      expected_outcome: completed
+  thresholds:
+    min_completion_rate_delta: 0.0
+    max_failure_rate_delta: 0.0
+    max_escalation_rate_delta: 0.0
+    max_latency_regression_pct: 15.0
+
+guardrails:
+  allow_permission_changes: false
+  allow_self_policy_mutation: false
+  allow_graph_topology_auto_apply: false
+  allow_model_or_harness_auto_apply: false
+  max_retry_attempts_ceiling: 3
+  max_cycle_iterations_ceiling: 5

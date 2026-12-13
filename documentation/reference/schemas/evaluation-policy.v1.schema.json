@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lattice.dev/schemas/evaluation-policy.v1.schema.json",
+  "title": "Lattice Evaluation Policy v1",
+  "description": "Strict JSON Schema (Draft 2020-12) for native Evaluation Bundle policies, replay gates, and SEC-03 tiered mutation guardrails (ADR-0017).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "kind",
+    "metadata",
+    "target_bundle_id",
+    "autonomy",
+    "instructions",
+    "replay_gate",
+    "guardrails"
+  ],
+  "properties": {
+    "api_version": { "const": "lattice.dev/v1" },
+    "kind": { "const": "EvaluationPolicy" },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "description"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
+        },
+        "description": { "type": "string", "minLength": 1 }
+      }
+    },
+    "target_bundle_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "schedule": {
+      "type": "string",
+      "minLength": 1,
+      "default": "manual"
+    },
+    "autonomy": {
+      "type": "string",
+      "enum": ["recommend", "request_approval", "auto_apply_permitted"]
+    },
+    "instructions": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Natural-language evaluation policy guiding failure critique and improvement priorities."
+    },
+    "lookback": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_completed_runs": { "type": "integer", "minimum": 1, "default": 5 },
+        "max_runs_analyzed": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 },
+        "window_days": { "type": "integer", "minimum": 1, "default": 14 }
+      }
+    },
+    "replay_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required_for_auto_apply", "thresholds"],
+      "properties": {
+        "required_for_auto_apply": {
+          "type": "boolean",
+          "const": true,
+          "default": true,
+          "description": "Invariant (ADR-0017): Baseline replay regression suite is mandatory before auto-applying."
+        },
+        "fixtures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "inputs_file", "expected_outcome"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+              "inputs_file": { "type": "string", "minLength": 1 },
+              "expected_outcome": { "type": "string", "enum": ["completed", "failed", "escalated"] }
+            }
+          }
+        },
+        "thresholds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "min_completion_rate_delta",
+            "max_failure_rate_delta",
+            "max_escalation_rate_delta"
+          ],
+          "properties": {
+            "min_completion_rate_delta": {
+              "type": "number",
+              "minimum": 0.0,
+              "description": "0.0 enforces completion_rate >= baseline (no regression)."
+            },
+            "max_failure_rate_delta": {
+              "type": "number",
+              "maximum": 0.0,
+              "description": "0.0 enforces failure_rate <= baseline."
+            },
+            "max_escalation_rate_delta": {
+              "type": "number",
+              "maximum": 0.0,
+              "description": "0.0 enforces escalation_rate <= baseline."
+            },
+            "max_latency_regression_pct": {
+              "type": "number",
+              "minimum": 0.0,
+              "default": 15.0
+            }
+          }
+        }
+      }
+    },
+    "guardrails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allow_permission_changes",
+        "allow_self_policy_mutation",
+        "allow_graph_topology_auto_apply",
+        "allow_model_or_harness_auto_apply",
+        "max_retry_attempts_ceiling",
+        "max_cycle_iterations_ceiling"
+      ],
+      "properties": {
+        "allow_permission_changes": {
+          "type": "boolean",
+          "const": false,
+          "description": "Invariant (SEC-03): Evaluator may never modify role permissions, sandboxing, tools, or credentials."
+        },
+        "allow_self_policy_mutation": {
+          "type": "boolean",
+          "const": false,
+          "description": "Invariant (SEC-03): Evaluator may never expand or modify its own authority/policy."
+        },
+        "allow_graph_topology_auto_apply": {
+          "type": "boolean",
+          "const": false,
+          "description": "Invariant (ADR-0017): Graph topology changes always require human approval."
+        },
+        "allow_model_or_harness_auto_apply": {
+          "type": "boolean",
+          "const": false,
+          "description": "Invariant (ADR-0017): Model/harness swaps always require human approval."
+        },
+        "max_retry_attempts_ceiling": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "max_cycle_iterations_ceiling": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,71 @@
+api_version: lattice.dev/v1
+kind: GlobalConfig
+
+storage:
+  data_dir: "~/.local/share/lattice"
+  runtime_dir: "$XDG_RUNTIME_DIR/lattice"
+  pre_migration_backup: true
+  max_artifact_size_mb: 256
+
+adapters:
+  default_harness: codex
+  default_mode: interactive_pty
+  built_in:
+    codex:
+      enabled: true
+      binary: "codex"
+      default_mode: interactive_pty
+    opencode:
+      enabled: true
+      binary: "opencode"
+      default_mode: interactive_pty
+    claude-code:
+      enabled: false
+  external_plugins: {}
+
+models:
+  default_orchestrator: local-default
+  default_coordinator: local-default
+  endpoints:
+    local-default:
+      locality: local
+      provider: openai-compatible
+      model: "local-reasoning"
+      base_url: "http://127.0.0.1:11434/v1"
+    opt-in-remote:
+      locality: remote
+      provider: openai
+      model: "gpt-5"
+      api_key_ref: "env:OPENAI_API_KEY"
+
+workspaces:
+  worktree_branch_prefix: "lattice"
+  allow_auto_merge_to_user_branch: false
+  cleanup_policy: keep_on_failure
+  default_sandbox: default
+  linux_sandbox_backend: auto
+  macos_sandbox_backend: auto
+
+secrets:
+  providers: [env, keychain, file]
+  secrets_file: "~/.config/lattice/secrets.yaml"
+  redact_exports: true
+
+telemetry:
+  local_traces:
+    enabled: true
+    retention_days: 30
+  otlp_export:
+    enabled: false
+
+evaluation:
+  schedule: manual
+  max_autonomy: request_approval
+  evaluator_can_expand_authority: false
+
+# Post-v1 opt-in modules explicitly disabled by default (AT-08)
+memory:
+  enabled: false
+
+replication:
+  enabled: false

@@ -1,0 +1,218 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lattice.dev/schemas/adapter-contract.v1.schema.json",
+  "title": "Lattice Harness Adapter Contract v1 Schema",
+  "description": "Strict JSON Schema (Draft 2020-12) for adapter capabilities, normalized transcript entries, and cross-harness Swap Handoff Packets (ADR-0015).",
+  "oneOf": [
+    { "$ref": "#/$defs/adapter_capabilities" },
+    { "$ref": "#/$defs/normalized_transcript_entry" },
+    { "$ref": "#/$defs/swap_handoff_packet" }
+  ],
+  "$defs": {
+    "metrics_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "latency_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cost_usd": { "type": ["number", "null"], "minimum": 0 }
+      }
+    },
+    "adapter_capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record_kind",
+        "harness",
+        "adapter_version",
+        "supported_modes",
+        "native_hooks",
+        "streaming_transcripts",
+        "native_session_resume",
+        "structured_input_delivery",
+        "metrics",
+        "sandbox_passthrough"
+      ],
+      "properties": {
+        "record_kind": { "const": "adapter_capabilities" },
+        "harness": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "adapter_version": { "type": "string", "minLength": 1 },
+        "cli_version": { "type": ["string", "null"] },
+        "packaging": {
+          "type": "string",
+          "enum": ["built_in", "external_plugin"],
+          "default": "built_in"
+        },
+        "supported_modes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["interactive_pty", "structured_stream"]
+          }
+        },
+        "native_hooks": { "type": "boolean" },
+        "streaming_transcripts": { "type": "boolean" },
+        "native_session_resume": { "type": "boolean" },
+        "structured_input_delivery": {
+          "type": "string",
+          "enum": ["api_queue", "pty_injection", "stdin_json"]
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["latency", "tokens", "cost"],
+          "properties": {
+            "latency": { "type": "boolean" },
+            "tokens": { "type": "boolean" },
+            "cost": { "type": "boolean" }
+          }
+        },
+        "sandbox_passthrough": { "type": "boolean" },
+        "prototype_verified": { "type": "boolean", "default": false }
+      }
+    },
+    "normalized_transcript_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record_kind",
+        "seat_id",
+        "instance_id",
+        "seq",
+        "role",
+        "event_kind",
+        "content_text",
+        "timestamp"
+      ],
+      "properties": {
+        "record_kind": { "const": "normalized_transcript_entry" },
+        "seat_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "instance_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "seq": { "type": "integer", "minimum": 1 },
+        "role": {
+          "type": "string",
+          "enum": ["system", "user", "assistant", "tool", "event"]
+        },
+        "event_kind": {
+          "type": "string",
+          "enum": [
+            "prompt",
+            "assistant_message",
+            "tool_call",
+            "tool_result",
+            "reasoning_summary",
+            "artifact_created",
+            "handoff_swap",
+            "lifecycle"
+          ]
+        },
+        "content_text": { "type": "string" },
+        "structured": { "type": "object" },
+        "metrics": { "$ref": "#/$defs/metrics_payload" },
+        "timestamp": { "type": "string", "format": "date-time" }
+      }
+    },
+    "swap_handoff_packet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record_kind",
+        "handoff_version",
+        "run_id",
+        "seat_id",
+        "from_harness",
+        "to_harness",
+        "fidelity_tier",
+        "step_contract",
+        "recent_turns",
+        "omitted_turn_count",
+        "pending_message_ids",
+        "artifact_refs",
+        "created_at"
+      ],
+      "properties": {
+        "record_kind": { "const": "swap_handoff_packet" },
+        "handoff_version": { "const": "1" },
+        "run_id": { "type": "string", "minLength": 1 },
+        "seat_id": { "type": "string", "minLength": 1 },
+        "from_harness": { "type": "string", "minLength": 1 },
+        "to_harness": { "type": "string", "minLength": 1 },
+        "fidelity_tier": {
+          "type": "string",
+          "enum": ["native_resume", "reconstructed_history", "summary_only"]
+        },
+        "native_session_id": { "type": ["string", "null"] },
+        "step_contract": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["step_id", "role", "instructions", "completion_criteria"],
+          "properties": {
+            "step_id": { "type": "string", "minLength": 1 },
+            "role": { "type": "string", "minLength": 1 },
+            "instructions": { "type": "string", "minLength": 1 },
+            "completion_criteria": { "type": "string", "minLength": 1 },
+            "inputs": { "type": "object" }
+          }
+        },
+        "recent_turns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["seq", "role", "event_kind", "content_text"],
+            "properties": {
+              "seq": { "type": "integer", "minimum": 1 },
+              "role": {
+                "type": "string",
+                "enum": ["system", "user", "assistant", "tool", "event"]
+              },
+              "event_kind": { "type": "string", "minLength": 1 },
+              "content_text": { "type": "string" }
+            }
+          }
+        },
+        "omitted_turn_count": { "type": "integer", "minimum": 0 },
+        "full_transcript_artifact_id": { "type": ["string", "null"] },
+        "pending_message_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "artifact_refs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["artifact_id", "name", "uri"],
+            "properties": {
+              "artifact_id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "uri": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "worktree_state": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["path", "branch", "head_sha", "dirty_files"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "branch": { "type": "string", "minLength": 1 },
+            "head_sha": { "type": "string", "pattern": "^[a-f0-9]{7,40}$" },
+            "dirty_files": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "diff_artifact_id": { "type": ["string", "null"] }
+          }
+        },
+        "created_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

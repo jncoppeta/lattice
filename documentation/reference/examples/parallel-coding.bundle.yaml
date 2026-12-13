@@ -1,0 +1,177 @@
+api_version: lattice.dev/v1
+kind: AgentBundle
+
+metadata:
+  id: lattice.parallel-feature-and-audit
+  version: "1.0.0"
+  name: Parallel Isolated Coding + Nested Audit
+  description: Runs two concurrent isolated-worktree coding branches alongside a nested read-only investigation bundle, then integrates results.
+  tags: [parallel, nested, worktree, coding]
+
+discovery:
+  invocation_criteria: >
+    Select when two independent modules can be implemented concurrently in
+    isolated Git worktrees and then verified together.
+
+inputs:
+  repo:
+    type: repo_ref
+    description: Target local Git repository.
+    required: true
+  backend_spec:
+    type: string
+    description: Specification for backend module changes.
+    required: true
+  tui_spec:
+    type: string
+    description: Specification for TUI module changes.
+    required: true
+  audit_question:
+    type: string
+    description: Concurrent read-only risk check question.
+    required: true
+
+outputs:
+  integration_summary:
+    type: artifact_ref
+    description: Integration and conflict-check report across concurrent branches.
+    from: "${steps.integrate.outputs.summary}"
+
+workspace:
+  default_mode: shared_read_only
+  artifact_store: true
+  integration_policy: manual_review
+
+escalation_policy:
+  instructions: |
+    Allow independent branches to proceed in parallel. Escalate to the
+    Orchestrator if integration detects conflicting edits between branches or
+    if any nested child escalation cannot be resolved under parent policy.
+  bubble_to_parent: true
+
+roles:
+  coder:
+    description: Implements scoped changes inside an isolated Git worktree.
+    harness: codex
+    model: default
+    instructions: |
+      Work strictly inside your isolated Git worktree and emit a commit or patch.
+    tools: [filesystem, git, shell_test]
+    permissions:
+      filesystem: workspace_write
+      network: deny
+      credentials: []
+      sandbox: default
+
+  integrator:
+    description: Inspects concurrent branch commits/patches and prepares integration notes.
+    harness: opencode
+    model: default
+    instructions: |
+      Verify compatibility across branch handoffs and document integration steps
+      or conflicts.
+    tools: [filesystem_read, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+graph:
+  entry: fan_out_work
+  steps:
+    fan_out_work:
+      kind: parallel
+      title: Concurrent Worktrees & Nested Audit
+      failure_mode: wait_all
+      branches:
+        backend_coder:
+          kind: agent
+          title: Backend Worktree
+          role: coder
+          seat: coder-backend
+          workspace:
+            mode: isolated_worktree
+            repo_input: repo
+          inputs:
+            spec: "${inputs.backend_spec}"
+          outputs:
+            change_ref:
+              type: git_commit_or_patch
+              description: Backend commit/patch reference.
+          instructions: "Implement backend changes: ${inputs.backend_spec}"
+          completion_criteria: Backend commit/patch emitted with passing targeted tests.
+          validation:
+            kind: deterministic
+            checks:
+              - "require_git_commit_or_patch:change_ref"
+
+        tui_coder:
+          kind: agent
+          title: TUI Worktree
+          role: coder
+          seat: coder-tui
+          workspace:
+            mode: isolated_worktree
+            repo_input: repo
+          inputs:
+            spec: "${inputs.tui_spec}"
+          outputs:
+            change_ref:
+              type: git_commit_or_patch
+              description: TUI commit/patch reference.
+          instructions: "Implement TUI changes: ${inputs.tui_spec}"
+          completion_criteria: TUI commit/patch emitted with passing targeted tests.
+          validation:
+            kind: deterministic
+            checks:
+              - "require_git_commit_or_patch:change_ref"
+
+        nested_audit:
+          kind: bundle
+          title: Nested Investigation Bundle
+          bundle_ref:
+            id: lattice.single-agent-investigate
+            version: "1.0.0"
+          inputs:
+            question: "${inputs.audit_question}"
+          workspace_bindings:
+            repo: "${inputs.repo}"
+          on_parent_cancel: cascade
+          outputs:
+            report:
+              type: artifact_ref
+              description: Child bundle investigation report.
+
+      transitions:
+        on_pass: integrate
+        on_failure: $escalate
+
+    integrate:
+      kind: agent
+      title: Integration & Conflict Review
+      role: integrator
+      seat: integrator
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        backend_ref: "${steps.fan_out_work.branches.backend_coder.outputs.change_ref}"
+        tui_ref: "${steps.fan_out_work.branches.tui_coder.outputs.change_ref}"
+        audit_report: "${steps.fan_out_work.branches.nested_audit.outputs.report}"
+      outputs:
+        summary:
+          type: artifact_ref
+          description: Integration compatibility and conflict report.
+      instructions: |
+        Inspect backend (${steps.fan_out_work.branches.backend_coder.outputs.change_ref}),
+        TUI (${steps.fan_out_work.branches.tui_coder.outputs.change_ref}), and audit
+        (${steps.fan_out_work.branches.nested_audit.outputs.report}) for conflicts.
+      completion_criteria: Integration summary artifact written.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:summary"
+      transitions:
+        on_pass: $complete
+        on_failure: $escalate

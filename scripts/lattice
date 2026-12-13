@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="${LATTICE_REPO_DIR:-/home/coder/lattice}"
+BIN_LATTICE="$REPO_DIR/target/debug/lattice"
+BIN_DAEMON="$REPO_DIR/target/debug/latticed"
+STAMP="$REPO_DIR/target/debug/.lattice-build-stamp"
+
+needs_build=0
+if [ ! -x "$BIN_LATTICE" ] || [ ! -x "$BIN_DAEMON" ] || [ ! -f "$STAMP" ]; then
+  needs_build=1
+elif [ -n "$(find \
+    "$REPO_DIR/Cargo.toml" \
+    "$REPO_DIR/Cargo.lock" \
+    "$REPO_DIR/crates" \
+    "$REPO_DIR/documentation/reference/schemas" \
+    "$REPO_DIR/documentation/reference/examples" \
+    \( -name '*.rs' -o -name '*.toml' -o -name '*.json' -o -name '*.sql' -o -name '*.yaml' \) \
+    -newer "$STAMP" -print -quit 2>/dev/null)" ]; then
+  needs_build=1
+fi
+
+if [ "$needs_build" -eq 1 ]; then
+  echo "lattice: source changes detected — building workspace..." >&2
+  (cd "$REPO_DIR" && PATH="/home/coder/.local/bin:$PATH" cargo build --workspace) >&2
+  touch "$STAMP"
+fi
+
+# If launching bare `lattice` / `lattice attach` and a stale latticed daemon from an
+# older build is running with no active runs, stop it cleanly so the new daemon starts.
+if [ $# -eq 0 ] || [ "${1:-}" = "attach" ]; then
+  RUN_DIR="${LATTICE_RUNTIME_DIR:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/lattice}}"
+  RUN_DIR="${RUN_DIR:-/tmp/lattice-$(id -u)}"
+  PID_FILE="$RUN_DIR/daemon.pid"
+  if [ -f "$PID_FILE" ] && [ "$BIN_DAEMON" -nt "$PID_FILE" ]; then
+    OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+      ACTIVE_RUNS=$(timeout 2 "$BIN_LATTICE" --runtime-dir "$RUN_DIR" run list 2>/dev/null \
+        | grep -c '"status": "running"' || true)
+      if [ "${ACTIVE_RUNS:-0}" -eq 0 ]; then
+        echo "lattice: upgrading stale latticed daemon (pid=$OLD_PID)..." >&2
+        "$BIN_DAEMON" stop --runtime-dir "$RUN_DIR" >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5 6; do
+          kill -0 "$OLD_PID" 2>/dev/null || break
+          sleep 0.25
+        done
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+          kill -9 "$OLD_PID" 2>/dev/null || true
+          sleep 0.1
+          rm -f "$RUN_DIR/control.sock" "$RUN_DIR/pty.sock" "$PID_FILE"
+        fi
+      fi
+    fi
+  fi
+fi
+
+exec "$BIN_LATTICE" "$@"

@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lattice-core",
+    "crates/lattice-storage",
+    "crates/lattice-ipc",
+    "crates/lattice-pty",
+    "crates/lattice-adapters",
+    "crates/lattice-runtime",
+    "crates/latticed",
+    "crates/lattice",
+]
+exclude = [
+    "spikes/spike-a-terminal",
+    "spikes/spike-b-daemon",
+    "spikes/spike-c-adapters",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+alacritty_terminal = "0.26.0"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+crossterm = "0.29.0"
+hex = "0.4.3"
+jsonschema = { version = "0.65.0", default-features = false }
+libc = "0.2"
+portable-pty = "0.9.0"
+ratatui = "0.30.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde-saphyr = "3.0.0"
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
+uuid = { version = "1.29.3", features = ["v7", "v4"] }
+vtmux-ghostty-vt = { version = "3.8.0-rc.3", default-features = false }
+
+lattice-core = { path = "crates/lattice-core" }
+lattice-storage = { path = "crates/lattice-storage" }
+lattice-ipc = { path = "crates/lattice-ipc" }
+lattice-pty = { path = "crates/lattice-pty" }
+lattice-adapters = { path = "crates/lattice-adapters" }
+lattice-runtime = { path = "crates/lattice-runtime" }

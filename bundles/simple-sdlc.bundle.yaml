@@ -1,0 +1,228 @@
+api_version: lattice.dev/v1
+kind: AgentBundle
+
+metadata:
+  id: user.simple-sdlc
+  version: "1.0.0"
+  name: Simple SDLC
+  description: Plans with optional fast parallel recon delegates, codes & tests in an isolated Git worktree, and runs independent code review with up to 5 bounded revision loops.
+  tags: [sdlc, coding, pcr, worktree, default]
+
+discovery:
+  invocation_criteria: >
+    Default software delivery bundle for scoped code changes, bug fixes, refactors,
+    or feature implementations requiring a concrete plan (with fast parallel recon
+    delegates when needed), isolated Git worktree coding with targeted tests, and
+    independent code review.
+  examples:
+    - "Implement the requested feature with unit tests and review the diff."
+    - "Fix the bug, add a regression test, and verify the patch cleanly."
+
+inputs:
+  repo:
+    type: repo_ref
+    description: Local Git repository to modify.
+    required: true
+  requirements:
+    type: string
+    description: Task requirements, constraints, and acceptance criteria.
+    required: true
+
+outputs:
+  plan:
+    type: artifact_ref
+    description: Implementation and test plan produced by the Planner.
+    from: "${steps.plan.outputs.plan_doc}"
+  implementation:
+    type: git_commit_or_patch
+    description: Reviewed commit produced in the Coder's isolated Git worktree.
+    from: "${steps.code.outputs.change_ref}"
+  test_report:
+    type: artifact_ref
+    description: Targeted test execution results from the Coder.
+    from: "${steps.code.outputs.test_report}"
+  review_notes:
+    type: artifact_ref
+    description: Final acceptance notes from the Reviewer.
+    from: "${steps.review.outputs.review_notes}"
+
+workspace:
+  default_mode: shared_read_only
+  artifact_store: true
+  integration_policy: commit_handoff
+
+escalation_policy:
+  instructions: |
+    Resolve routine implementation ambiguities consistent with existing repository
+    patterns and the stated requirements. Escalate to the Orchestrator if requirements
+    contradict each other, destructive or breaking API changes are unavoidable, or
+    code review rejects 5 times without converging.
+  bubble_to_parent: true
+
+roles:
+  researcher:
+    description: Fast, parallelizable read-only recon worker for broad codebase, API, and test discovery.
+    harness: CPE
+    model: gcp.gemini-4-hydrogen
+    reasoning_effort: low
+    instructions: |
+      Perform rapid, read-only reconnaissance on the assigned codebase slice.
+      Identify exact file paths, symbol definitions, call sites, interfaces, and
+      relevant existing tests. Never modify files; return crisp, evidence-backed findings.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  planner:
+    description: Synthesizes recon findings and authors a concrete, file-level implementation and test plan.
+    harness: CPE
+    model: gcp.gemini-4-neon
+    reasoning_effort: high
+    delegates:
+      researcher:
+        max_parallel: 4
+        purpose: "Fan out broad read-only codebase recon across independent modules, call paths, or test suites"
+    instructions: |
+      Read the requirements and inspect the repository. For broad or multi-module
+      tasks, delegate independent recon slices in parallel to `researcher` via
+      `lattice seat delegate --role researcher --task "..."`. Produce a concise,
+      concrete file-level implementation and test plan. Do not edit code.
+    tools: [filesystem_read, search, git_read]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+  coder:
+    description: Implements the plan inside an isolated Git worktree, runs tests, and commits cleanly.
+    harness: CPE
+    model: gcp.gemini-4-neon
+    reasoning_effort: high
+    instructions: |
+      Implement the approved plan inside your assigned isolated Git worktree.
+      Write clean, idiomatic code with targeted tests, run the relevant test suite,
+      and commit your changes cleanly. When returning from a review rejection,
+      address every concrete item in the reviewer's feedback and re-run tests.
+    tools: [filesystem, git, shell_test]
+    permissions:
+      filesystem: workspace_write
+      network: deny
+      credentials: []
+      sandbox: default
+
+  reviewer:
+    description: Performs independent high-reasoning review of the diff, plan adherence, and test evidence.
+    harness: codex
+    model: gpt-6.2-astra
+    reasoning_effort: high
+    instructions: |
+      Independently inspect the Coder's commit/diff and test report against the
+      Planner's plan and the original requirements. Verify correctness, edge cases,
+      regressions, and test coverage. Accept only when all criteria are satisfied;
+      otherwise emit REJECT with specific, file-and-line actionable feedback.
+    tools: [filesystem_read, git_read, search]
+    permissions:
+      filesystem: read_only
+      network: deny
+      credentials: []
+      sandbox: default
+
+graph:
+  entry: plan
+  steps:
+    plan:
+      kind: agent
+      title: Plan
+      role: planner
+      seat: planner
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        requirements: "${inputs.requirements}"
+      outputs:
+        plan_doc:
+          type: artifact_ref
+          description: Concrete file-level implementation and test plan.
+      instructions: |
+        Analyze the repository (using parallel `researcher` delegates when broad
+        recon helps) and author a clear implementation and test plan for:
+        ${inputs.requirements}
+      completion_criteria: Plan artifact written with affected files, design decisions, and test strategy.
+      validation:
+        kind: deterministic
+        checks:
+          - "artifact_non_empty:plan_doc"
+      transitions:
+        on_pass: code
+        on_failure: $escalate
+
+    code:
+      kind: agent
+      title: Code
+      role: coder
+      seat: coder
+      workspace:
+        mode: isolated_worktree
+        repo_input: repo
+      inputs:
+        requirements: "${inputs.requirements}"
+        plan_doc: "${steps.plan.outputs.plan_doc}"
+      outputs:
+        change_ref:
+          type: git_commit_or_patch
+          description: Git commit SHA produced in the isolated worktree.
+        test_report:
+          type: artifact_ref
+          description: Targeted test execution output and summary.
+      instructions: |
+        Execute the implementation plan at ${steps.plan.outputs.plan_doc} for:
+        ${inputs.requirements}
+        Run targeted tests, capture results in the test report, and commit your worktree changes.
+        If resuming after a reviewer rejection, fix every reported issue and re-verify tests.
+      completion_criteria: Changes committed in isolated worktree and targeted tests passed.
+      validation:
+        kind: deterministic
+        checks:
+          - "require_git_commit_or_patch:change_ref"
+          - "artifact_non_empty:test_report"
+      retry:
+        max_attempts: 1
+      transitions:
+        on_pass: review
+        on_failure: $escalate
+
+    review:
+      kind: agent
+      title: Review
+      role: reviewer
+      seat: reviewer
+      workspace:
+        mode: shared_read_only
+        repo_input: repo
+      inputs:
+        requirements: "${inputs.requirements}"
+        plan_doc: "${steps.plan.outputs.plan_doc}"
+        change_ref: "${steps.code.outputs.change_ref}"
+        test_report: "${steps.code.outputs.test_report}"
+      outputs:
+        review_notes:
+          type: artifact_ref
+          description: Structured PASS or REJECT code review report.
+      instructions: |
+        Review commit ${steps.code.outputs.change_ref} and test report ${steps.code.outputs.test_report}
+        against plan ${steps.plan.outputs.plan_doc} and requirements:
+        ${inputs.requirements}
+        Emit PASS if ready to hand off, or REJECT with actionable fixes required.
+      completion_criteria: Explicit PASS or REJECT verdict with structured review notes.
+      transitions:
+        on_pass: $complete
+        on_reject:
+          target: code
+          max_iterations: 5
+          on_exhausted: $escalate
+        on_failure: $escalate
