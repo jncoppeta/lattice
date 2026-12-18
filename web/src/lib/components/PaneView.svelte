@@ -404,7 +404,7 @@
 					}
 					dagOpen = willOpen;
 					if (dagOpen) {
-						void lattice.refreshPaneDag(pane.id);
+						if (!lattice.paneDags[pane.id]) void lattice.refreshPaneDag(pane.id);
 						if (lattice.dagTemplates.length === 0) void lattice.fetchDagTemplates();
 					}
 				}}

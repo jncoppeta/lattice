@@ -220,4 +220,8 @@ test('token-efficient compact/brief/text/ids projections and lazy snapshot emiss
 	assert.equal(summaries.length, 1)
 	assert.equal(summaries[0].nodes, undefined)
 	assert.equal(summaries[0].done_count, 3)
+
+	// peekPaneDag never resurrects or creates ghost DAGs for closed panes
+	assert.equal(store.peekPaneDag('closed-ghost-pane'), null)
+	assert.equal(store.listSummaries().length, 1)
 })

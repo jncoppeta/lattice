@@ -174,6 +174,8 @@ export function createWatchStore({
 	const absentSeatStrikes = new Map()
 	let globalEnabled = true
 	let driftGuardTimer = null
+	let persistTimer = null
+	let persistDirty = false
 	let rev = 0
 	let closed = false
 
@@ -192,8 +194,13 @@ export function createWatchStore({
 		}
 	}
 
-	function persistState() {
+	function persistStateSync() {
 		if (!stateFile) return
+		if (persistTimer) {
+			clearTimeout(persistTimer)
+			persistTimer = null
+		}
+		persistDirty = false
 		try {
 			ensureDirs()
 			const payload = JSON.stringify(
@@ -213,6 +220,17 @@ export function createWatchStore({
 		} catch {
 			/* ignore */
 		}
+	}
+
+	function persistState() {
+		if (!stateFile) return
+		persistDirty = true
+		if (persistTimer) return
+		persistTimer = setTimeout(() => {
+			persistTimer = null
+			if (persistDirty) persistStateSync()
+		}, 20)
+		persistTimer.unref?.()
 	}
 
 	function appendEvent(watchId, event, actor = 'system', extra = {}) {
@@ -939,7 +957,11 @@ export function createWatchStore({
 		const now = nowFn()
 		w.status = 'running'
 		w.paused_reason = ''
-		w.next_due_at = now // Fire immediately on resume (matching Shepard!)
+		// Preserve remaining countdown when toggling a `--no-initial-tick` watch before its first tick;
+		// otherwise fire immediately on resume (matching Shepard).
+		if (!(w.no_initial_tick && w.tick_count === 0 && w.next_due_at && w.next_due_at > now)) {
+			w.next_due_at = now
+		}
 		w.updated_at = now
 		appendEvent(w.id, 'resume', actor, {})
 		emitUpdate('watch_resumed', { id: w.id })
@@ -1313,6 +1335,9 @@ export function createWatchStore({
 
 	function close() {
 		closed = true
+		if (persistDirty || persistTimer) {
+			persistStateSync()
+		}
 		if (driftGuardTimer) {
 			clearInterval(driftGuardTimer)
 			driftGuardTimer = null

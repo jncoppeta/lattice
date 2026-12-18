@@ -1142,39 +1142,50 @@ export class LatticeStore {
 		}
 	}
 
+	private upsertWatchLocal(w: WatchRecord | undefined) {
+		if (!w?.id) return;
+		const idx = this.watches.findIndex((x) => x.id === w.id);
+		if (idx >= 0) {
+			const next = [...this.watches];
+			next[idx] = w;
+			this.watches = next;
+		} else {
+			this.watches = [w, ...this.watches];
+		}
+	}
+
 	async startWatch(params: Record<string, unknown>) {
-		const res = await this.rpc('watch.start', params);
-		await this.refreshWatches();
+		const res = (await this.rpc('watch.start', params)) as { watch?: WatchRecord };
+		this.upsertWatchLocal(res?.watch);
 		this.showToast('Timed watch started');
 		return res;
 	}
 
 	async toggleWatch(id: string) {
-		await this.rpc('watch.toggle', { id });
-		await this.refreshWatches();
+		const res = (await this.rpc('watch.toggle', { id })) as { watch?: WatchRecord };
+		this.upsertWatchLocal(res?.watch);
 	}
 
 	async stopWatch(id: string, reason = 'stopped from UI') {
-		await this.rpc('watch.stop', { id, reason });
-		await this.refreshWatches();
+		const res = (await this.rpc('watch.stop', { id, reason })) as { watch?: WatchRecord };
+		this.upsertWatchLocal(res?.watch);
 	}
 
 	async removeWatch(id: string) {
 		await this.rpc('watch.remove', { id });
-		await this.refreshWatches();
+		this.watches = this.watches.filter((w) => w.id !== id);
 	}
 
 	async triggerWatchOnce(id: string, force = false) {
-		const res = (await this.rpc('watch.once', { id, force })) as { outcome?: string };
-		await this.refreshWatches();
+		const res = (await this.rpc('watch.once', { id, force })) as { outcome?: string; watch?: WatchRecord };
+		this.upsertWatchLocal(res?.watch);
 		this.showToast(`Watch ${id}: ${res?.outcome || 'ticked'}`);
 		return res;
 	}
 
 	async setWatchesGlobal(enabled: boolean) {
-		await this.rpc('watch.global', { enabled });
 		this.watchesGlobalEnabled = enabled;
-		await this.refreshWatches();
+		await this.rpc('watch.global', { enabled });
 		this.showToast(enabled ? 'All watch loops turned ON' : 'All watch loops turned OFF');
 	}
 

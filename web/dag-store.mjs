@@ -1541,6 +1541,21 @@ export function createDagStore({
 		return { rev, dag: snap, text: formatDagCompact(snap) }
 	}
 
+	/**
+	 * Read-only lookup: returns null if `seatId` has no active DAG in memory,
+	 * NEVER creating a ghost `.dag.json` file for a closed pane!
+	 */
+	function peekPaneDag(seatId, { format = 'full' } = {}) {
+		const sid = String(seatId || '').trim()
+		if (!sid) return null
+		const d = bySeat.get(sid)
+		if (!d) return null
+		if (format === 'text') return { rev, text: formatDagCompact(d) }
+		if (format === 'compact') return compactDagForCli(d)
+		const snap = snapshotDag(d)
+		return { rev, dag: snap, text: formatDagCompact(snap) }
+	}
+
 	function getReady(seatId, meta = {}) {
 		const d = ensurePaneDag(seatId, { ...meta, checkDisk: true })
 		if (meta.format === 'ids') {
@@ -1604,6 +1619,7 @@ export function createDagStore({
 		clearPaneDag,
 		resetPaneDag,
 		getPaneDag,
+		peekPaneDag,
 		getReady,
 		snapshotMap,
 		listSnapshots,

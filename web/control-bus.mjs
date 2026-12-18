@@ -397,7 +397,15 @@ export function createControlBus({
 		sidebar_width: Number(initialLayoutState.ui?.sidebar_width) || 240
 	}
 
-	function persistLayoutState() {
+	let layoutPersistTimer = null
+	let layoutPersistDirty = false
+	function flushLayoutStateSync() {
+		if (layoutPersistTimer) {
+			clearTimeout(layoutPersistTimer)
+			layoutPersistTimer = null
+		}
+		if (!layoutPersistDirty) return
+		layoutPersistDirty = false
 		try {
 			saveLayoutState({
 				version: 1,
@@ -410,6 +418,15 @@ export function createControlBus({
 		} catch {
 			/* ignore persistence errors in read-only test dirs */
 		}
+	}
+	function persistLayoutState() {
+		layoutPersistDirty = true
+		if (layoutPersistTimer) return
+		layoutPersistTimer = setTimeout(() => {
+			layoutPersistTimer = null
+			flushLayoutStateSync()
+		}, 25)
+		layoutPersistTimer.unref?.()
 	}
 
 	// Serialize PTY spawn + PID binding so concurrent `agent open` / `tab open` calls
@@ -478,7 +495,7 @@ export function createControlBus({
 		},
 		getDagForSeat: (seatId) => {
 			try {
-				return dagStore.getPaneDag(seatId, { format: 'full' })?.dag || null
+				return dagStore.peekPaneDag(seatId, { format: 'full' })?.dag || null
 			} catch {
 				return null
 			}
@@ -1669,7 +1686,8 @@ export function createControlBus({
 		async function bindNewSeatPid(seatId, beforePids) {
 			if (!seatId) return null
 			const assigned = new Set(Object.values(exportSeatPids() || {}).map(Number))
-			for (let attempt = 0; attempt < 6; attempt++) {
+			const backoffs = [2, 4, 8, 12, 18]
+			for (let attempt = 0; attempt <= backoffs.length; attempt++) {
 				const after = listLatticedChildPids()
 				const spawned = after.filter((pid) => !beforePids.has(pid) && !assigned.has(pid))
 				if (spawned.length > 0) {
@@ -1678,7 +1696,9 @@ export function createControlBus({
 					persistLayoutState()
 					return newest
 				}
-				await new Promise((r) => setTimeout(r, 15))
+				if (attempt < backoffs.length) {
+					await new Promise((r) => setTimeout(r, backoffs[attempt]))
+				}
 			}
 			return null
 		}
@@ -3425,11 +3445,13 @@ export function createControlBus({
 				const enrich = (w) => {
 					const pn = bySeat.get(w.target_seat_id)
 					let dagSum = null
-					try {
-						const d = dagStore.getPaneDag(w.target_seat_id, { format: 'compact' })
-						if (d && d.total > 0) dagSum = { state: d.state, done: d.done, total: d.total, pct: d.pct }
-					} catch {
-						/* ignore */
+					if (pn) {
+						try {
+							const d = dagStore.peekPaneDag(w.target_seat_id, { format: 'compact' })
+							if (d && d.total > 0) dagSum = { state: d.state, done: d.done, total: d.total, pct: d.pct }
+						} catch {
+							/* ignore */
+						}
 					}
 					return {
 						...w,
@@ -3753,6 +3775,7 @@ export function createControlBus({
 				/* ignore */
 			}
 		}
+		flushLayoutStateSync()
 		watchStore?.close?.()
 		rpcClient.close()
 	}
