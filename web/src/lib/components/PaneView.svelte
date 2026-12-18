@@ -77,38 +77,6 @@
 	let explorerOpen = $derived(explorerStore.isOpen(pane.id));
 	let explorerEverOpened = $state(false);
 	let dagOpen = $state(false);
-	let dagSplitPct = $state(54);
-	let resizingDagSplit = $state(false);
-	let paneBodyEl: HTMLDivElement | null = null;
-
-	function bindPaneBody(el: HTMLDivElement) {
-		paneBodyEl = el;
-		return () => {
-			if (paneBodyEl === el) paneBodyEl = null;
-		};
-	}
-
-	function startDagSplitResize(e: PointerEvent) {
-		if (!paneBodyEl) return;
-		e.preventDefault();
-		e.stopPropagation();
-		resizingDagSplit = true;
-		const rect = paneBodyEl.getBoundingClientRect();
-		const onMove = (ev: PointerEvent) => {
-			const relX = ev.clientX - rect.left;
-			const pct = (relX / Math.max(1, rect.width)) * 100;
-			dagSplitPct = Math.round(Math.max(28, Math.min(74, pct)));
-		};
-		const onUp = () => {
-			resizingDagSplit = false;
-			window.removeEventListener('pointermove', onMove);
-			window.removeEventListener('pointerup', onUp);
-			window.removeEventListener('pointercancel', onUp);
-		};
-		window.addEventListener('pointermove', onMove);
-		window.addEventListener('pointerup', onUp);
-		window.addEventListener('pointercancel', onUp);
-	}
 
 	$effect(() => {
 		if (explorerOpen) {
@@ -589,22 +557,14 @@
 		</div>
 	</div>
 
-	<!-- Live full-bleed PTY terminal viewport: desktop splits vertically with DAG; mobile treats DAG like File Explorer (full-pane) -->
-	<div
-		{@attach bindPaneBody}
-		class="relative flex min-h-0 flex-1 overflow-hidden {dagOpen && !lattice.isMobile ? 'flex-row' : 'flex-col'}"
-	>
+	<!-- Live full-bleed PTY terminal viewport; DAG & File Explorer consume the full pane on desktop & mobile (zero PTY resize churn) -->
+	<div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
 		{#if pane.id !== 'pending'}
-			<div
-				class="relative flex min-h-0 min-w-0 flex-col overflow-hidden {dagOpen && !lattice.isMobile
-					? 'shrink-0'
-					: 'flex-1'}"
-				style={dagOpen && !lattice.isMobile ? `width: ${dagSplitPct}%;` : ''}
-			>
+			<div class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
 				<TerminalPane
 					{pane}
-					visible={layerActive && !explorerOpen && !(lattice.isMobile && dagOpen)}
-					focused={focused && layerActive && !explorerOpen && !(lattice.isMobile && dagOpen)}
+					visible={layerActive && !explorerOpen && !dagOpen}
+					focused={focused && layerActive && !explorerOpen && !dagOpen}
 					onAttachClick={() => fileInputEl?.click()}
 					onReadyApi={(api) => {
 						terminalApi = api;
@@ -613,36 +573,11 @@
 				/>
 			</div>
 
-			{#if dagOpen && !lattice.isMobile}
-				<div
-					role="separator"
-					aria-orientation="vertical"
-					aria-label="Resize DAG split"
-					tabindex="-1"
-					onpointerdown={startDagSplitResize}
-					ondblclick={() => (dagSplitPct = 54)}
-					class="relative z-10 w-px shrink-0 cursor-col-resize bg-border-subtle transition-colors hover:bg-ink/60 {resizingDagSplit
-						? 'bg-ink'
-						: ''}"
-				>
-					<div class="absolute inset-y-0 -left-1.5 -right-1.5"></div>
-				</div>
-				<div class="flex min-h-0 min-w-[160px] flex-1 overflow-hidden">
-					{#if PaneDagViewCmp}
-						<PaneDagViewCmp
-							seatId={pane.id}
-							paneLabel={pane.name || ownerTab.title}
-							onClose={() => {
-								dagOpen = false;
-								requestAnimationFrame(() => terminalApi?.focus());
-							}}
-						/>
-					{/if}
-				</div>
-			{:else if dagOpen && lattice.isMobile}
+			{#if dagOpen}
 				<div
 					class="absolute inset-0 z-20 flex min-h-0 flex-col overflow-hidden bg-canvas"
-					data-pane-dag-mobile-full
+					data-pane-dag-full
+					data-pane-dag-mobile-full={lattice.isMobile ? '' : undefined}
 				>
 					{#if PaneDagViewCmp}
 						<PaneDagViewCmp
@@ -650,6 +585,9 @@
 							paneLabel={pane.name || ownerTab.title}
 							onClose={() => {
 								dagOpen = false;
+								if (!lattice.isMobile) {
+									requestAnimationFrame(() => terminalApi?.focus());
+								}
 							}}
 						/>
 					{/if}
