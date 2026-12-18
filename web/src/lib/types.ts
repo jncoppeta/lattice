@@ -41,6 +41,8 @@ export interface Tab {
 
 export interface WorkspaceItem {
 	id: string;
+	/** Daemon-native workspace id (e.g. `w1`), distinct from composite UI `id` on remote hosts. */
+	rawId: string;
 	code: string;
 	name: string;
 	computerId: string;
@@ -73,6 +75,7 @@ export interface Computer {
 	tunnelId: string;
 	isLocal: boolean;
 	mode: 'local' | 'ssh' | 'tailcat';
+	remotePort?: number;
 	tunnelOpen?: boolean;
 	status?: MachineHealthStatus;
 	daemonOk?: boolean;

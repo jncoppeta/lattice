@@ -39,6 +39,28 @@
 
 	let newWorkspaceOpen = $state(false);
 	let newWorkspaceName = $state('');
+	let newWorkspaceComputerId = $state('local');
+
+	let connectedHosts = $derived(lattice.connectedComputers);
+	let showHostPicker = $derived(connectedHosts.length > 1);
+
+	function openNewWorkspaceForm() {
+		const willOpen = !newWorkspaceOpen;
+		newWorkspaceOpen = willOpen;
+		if (willOpen) {
+			const preferred = lattice.activeWorkspace?.computerId || lattice.activeComputerId || 'local';
+			newWorkspaceComputerId = connectedHosts.some((c) => c.id === preferred)
+				? preferred
+				: (connectedHosts[0]?.id ?? 'local');
+		}
+	}
+
+	$effect(() => {
+		if (!newWorkspaceOpen) return;
+		if (!connectedHosts.some((c) => c.id === newWorkspaceComputerId)) {
+			newWorkspaceComputerId = connectedHosts[0]?.id ?? 'local';
+		}
+	});
 
 	let newAgentOpen = $state(false);
 	let agentNameInput = $state('');
@@ -71,6 +93,7 @@
 		try {
 			return JSON.parse(raw) as {
 				kind: 'pane' | 'tab';
+				computerId: string;
 				workspaceId: string;
 				tabId: string;
 				paneId?: string;
@@ -81,9 +104,9 @@
 		}
 	}
 
-	function handleWorkspaceDragOver(e: DragEvent, wsId: string) {
+	function handleWorkspaceDragOver(e: DragEvent, wsId: string, wsComputerId: string) {
 		const drag = lattice.draggingItem;
-		if (!drag || drag.workspaceId === wsId) return;
+		if (!drag || drag.workspaceId === wsId || drag.computerId !== wsComputerId) return;
 		e.preventDefault();
 		if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
 		dropWorkspaceId = wsId;
@@ -93,15 +116,15 @@
 		if (dropWorkspaceId === wsId) dropWorkspaceId = null;
 	}
 
-	function handleWorkspaceDrop(e: DragEvent, wsId: string) {
+	function handleWorkspaceDrop(e: DragEvent, wsId: string, wsComputerId: string) {
 		dropWorkspaceId = null;
 		const drag = parseDragPayload(e);
 		lattice.draggingItem = null;
-		if (!drag || drag.workspaceId === wsId) return;
+		if (!drag || drag.workspaceId === wsId || drag.computerId !== wsComputerId) return;
 		e.preventDefault();
 		e.stopPropagation();
 		if (drag.kind === 'pane') {
-			void lattice.movePane(drag.target, { targetWorkspaceId: wsId });
+			void lattice.movePane(drag.paneId || drag.target, { targetWorkspaceId: wsId });
 		} else {
 			void lattice.moveTab(drag.workspaceId, drag.tabId, { targetWorkspaceId: wsId });
 		}
@@ -109,12 +132,13 @@
 
 	function handleSidebarPaneDragStart(
 		e: DragEvent,
+		computerId: string,
 		wsId: string,
 		tabId: string,
 		paneId: string,
 		target: string
 	) {
-		const payload = { kind: 'pane' as const, workspaceId: wsId, tabId, paneId, target };
+		const payload = { kind: 'pane' as const, computerId, workspaceId: wsId, tabId, paneId, target };
 		lattice.draggingItem = payload;
 		if (e.dataTransfer) {
 			e.dataTransfer.effectAllowed = 'move';
@@ -123,8 +147,14 @@
 		}
 	}
 
-	function handleSidebarTabDragStart(e: DragEvent, wsId: string, tabId: string, target: string) {
-		const payload = { kind: 'tab' as const, workspaceId: wsId, tabId, target };
+	function handleSidebarTabDragStart(
+		e: DragEvent,
+		computerId: string,
+		wsId: string,
+		tabId: string,
+		target: string
+	) {
+		const payload = { kind: 'tab' as const, computerId, workspaceId: wsId, tabId, target };
 		lattice.draggingItem = payload;
 		if (e.dataTransfer) {
 			e.dataTransfer.effectAllowed = 'move';
@@ -136,7 +166,8 @@
 	function submitWorkspace(e: Event) {
 		e.preventDefault();
 		if (!newWorkspaceName.trim()) return;
-		lattice.createWorkspace(newWorkspaceName);
+		const targetHost = showHostPicker ? newWorkspaceComputerId : undefined;
+		void lattice.createWorkspace(newWorkspaceName, targetHost);
 		newWorkspaceName = '';
 		newWorkspaceOpen = false;
 	}
@@ -227,7 +258,8 @@
 				</h2>
 				<button
 					type="button"
-					onclick={() => (newWorkspaceOpen = !newWorkspaceOpen)}
+					onclick={openNewWorkspaceForm}
+					data-new-workspace-toggle
 					class="flex h-5 w-5 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
 					title="New workspace"
 					aria-label="New workspace"
@@ -237,20 +269,58 @@
 			</div>
 
 			{#if newWorkspaceOpen}
-				<form onsubmit={submitWorkspace} class="flex items-center gap-1 px-1">
-					<input
-						type="text"
-						bind:value={newWorkspaceName}
-						placeholder="workspace name"
-						aria-label="New workspace name"
-						class="h-7 min-w-0 flex-1 rounded border border-border-strong bg-canvas px-2 text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
-					/>
-					<button
-						type="submit"
-						class="h-7 rounded border border-border-strong bg-elevated px-2 text-[11px] font-medium text-ink hover:bg-hover"
-					>
-						Add
-					</button>
+				<form
+					onsubmit={submitWorkspace}
+					data-new-workspace-form
+					class="flex flex-col gap-1.5 rounded border border-border-subtle bg-canvas/80 p-1.5"
+				>
+					{#if showHostPicker}
+						<div class="flex flex-col gap-1" data-workspace-host-picker>
+							<span class="px-0.5 text-[10px] font-medium tracking-wide text-ink-dim uppercase">
+								Target host
+							</span>
+							<div class="flex flex-wrap gap-1" role="radiogroup" aria-label="Target host">
+								{#each connectedHosts as host (host.id)}
+									{@const selected = host.id === newWorkspaceComputerId}
+									<button
+										type="button"
+										role="radio"
+										aria-checked={selected}
+										data-workspace-host-option={host.id}
+										onclick={() => (newWorkspaceComputerId = host.id)}
+										class="flex min-w-0 max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] transition-colors {selected
+											? 'border-border-strong bg-elevated font-medium text-ink'
+											: 'border-border-subtle text-ink-muted hover:bg-hover hover:text-ink'}"
+										title="{host.label} ({host.mode})"
+									>
+										{#if host.isLocal}
+											<Laptop class="h-2.5 w-2.5 shrink-0 text-ink-dim" />
+										{:else}
+											<Server class="h-2.5 w-2.5 shrink-0 text-ink-dim" />
+										{/if}
+										<span class="truncate">{host.label}</span>
+									</button>
+								{/each}
+							</div>
+						</div>
+					{/if}
+					<div class="flex items-center gap-1">
+						<input
+							type="text"
+							bind:value={newWorkspaceName}
+							placeholder="workspace name"
+							aria-label="New workspace name"
+							data-new-workspace-input
+							class="h-7 min-w-0 flex-1 rounded border border-border-strong bg-canvas px-2 text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
+						/>
+						<button
+							type="submit"
+							data-new-workspace-submit
+							class="h-7 rounded border border-border-strong bg-elevated px-2 text-[11px] font-medium text-ink hover:bg-hover"
+						>
+							Add
+						</button>
+					</div>
 				</form>
 			{/if}
 
@@ -258,19 +328,21 @@
 				{#each lattice.workspaces as ws, wsIdx (ws.id)}
 					{@const isWsActive = ws.id === lattice.activeWorkspace.id}
 					{@const isExpanded = expandedWorkspaces[ws.id] ?? isWsActive}
+					{@const wsHost = lattice.computerById(ws.computerId)}
 					<div
 						class="flex flex-col rounded transition-colors {dropWorkspaceId === ws.id
 							? 'bg-sky-500/15 ring-1 ring-sky-400/70'
 							: ''}"
 						role="presentation"
 						data-workspace-drop={ws.id}
-						ondragover={(e) => handleWorkspaceDragOver(e, ws.id)}
+						data-workspace-host={ws.computerId}
+						ondragover={(e) => handleWorkspaceDragOver(e, ws.id, ws.computerId)}
 						ondragleave={() => handleWorkspaceDragLeave(ws.id)}
-						ondrop={(e) => handleWorkspaceDrop(e, ws.id)}
+						ondrop={(e) => handleWorkspaceDrop(e, ws.id, ws.computerId)}
 					>
 						<div
 							role="presentation"
-							title="{ws.code} · right-click to manage, drop pane here to move"
+							title="{wsHost && showHostPicker ? `${wsHost.label} · ` : ''}{ws.code} · right-click to manage, drop pane here to move"
 							oncontextmenu={(e) => openWorkspaceMenu(e, ws, wsIdx)}
 							class="group flex items-center gap-1 rounded px-1.5 py-1 text-xs transition-colors {isWsActive
 								? 'bg-elevated text-ink'
@@ -299,6 +371,27 @@
 							>
 								<Folder class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
 								<span class="truncate font-medium">{ws.name}</span>
+								{#if showHostPicker && wsHost}
+									<span
+										data-workspace-host-badge={ws.computerId}
+										class="group/host relative ml-auto inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-dim transition-colors hover:text-ink"
+										title="Host: {wsHost.label}"
+										aria-label="Host: {wsHost.label}"
+									>
+										{#if wsHost.isLocal}
+											<Laptop class="h-3 w-3 shrink-0" />
+										{:else}
+											<Server class="h-3 w-3 shrink-0" />
+										{/if}
+										<span
+											role="tooltip"
+											data-workspace-host-tooltip={ws.computerId}
+											class="pointer-events-none absolute right-0 bottom-full z-40 mb-1.5 whitespace-nowrap rounded border border-border-strong bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink opacity-0 shadow-lg transition-opacity duration-100 group-hover/host:opacity-100"
+										>
+											{wsHost.label}
+										</span>
+									</span>
+								{/if}
 							</button>
 
 							<button
@@ -360,7 +453,7 @@
 										<div
 											role="presentation"
 											draggable="true"
-											ondragstart={(e) => handleSidebarTabDragStart(e, ws.id, tab.id, tabTarget)}
+											ondragstart={(e) => handleSidebarTabDragStart(e, ws.computerId, ws.id, tab.id, tabTarget)}
 											ondragend={() => {
 												lattice.draggingItem = null;
 											}}
@@ -511,7 +604,7 @@
 														role="group"
 														draggable="true"
 														ondragstart={(e) =>
-															handleSidebarPaneDragStart(e, ws.id, tab.id, pane.id, paneTarget)}
+															handleSidebarPaneDragStart(e, ws.computerId, ws.id, tab.id, pane.id, paneTarget)}
 														ondragend={() => {
 															lattice.draggingItem = null;
 														}}
@@ -865,6 +958,8 @@
 
 			<button
 				type="button"
+				onpointerenter={() => lattice.ensureUsageWarm()}
+				onfocus={() => lattice.ensureUsageWarm()}
 				onclick={() => {
 					metricsOpen = !metricsOpen;
 					settingsOpen = false;

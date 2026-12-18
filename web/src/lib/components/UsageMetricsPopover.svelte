@@ -27,11 +27,11 @@
 	}
 
 	let countMode = $state<CountMode>(loadCountMode());
-	let report = $state<UsageReport | null>(null);
-	let loading = $state(false);
-	let loadError = $state<string | null>(null);
-	let lastFetchedAt = 0;
-	let lastFetchedComputerId = '';
+	let activeCompId = $derived(lattice.activeWorkspace?.computerId || lattice.activeComputerId || 'local');
+	let activeHost = $derived(lattice.computerById(activeCompId));
+	let report = $derived<UsageReport | null>(lattice.usageByComputer[activeCompId] ?? null);
+	let loading = $derived(Boolean(lattice.usageRefreshing[activeCompId]));
+	let loadError = $derived<string | null>(lattice.usageErrorByComputer[activeCompId] ?? null);
 	let now = $state(Date.now());
 	let rootEl: HTMLDivElement | null = null;
 
@@ -47,43 +47,23 @@
 	}
 
 	async function fetchUsage(forceRefresh = false) {
-		if (loading) return;
-		loading = true;
-		loadError = null;
-		const compId = lattice.activeComputerId;
-		const prefix = lattice.apiPrefix();
-		try {
-			const url = `${prefix}api/usage${forceRefresh ? '?refresh=1' : ''}`;
-			const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(25_000) });
-			if (!res.ok) throw new Error(`HTTP ${res.status}`);
-			const data = (await res.json()) as UsageReport;
-			if (lattice.activeComputerId !== compId) return;
-			report = data;
-			lastFetchedAt = Date.now();
-			lastFetchedComputerId = compId;
-			now = lastFetchedAt;
-		} catch (err) {
-			if (lattice.activeComputerId === compId) {
-				loadError = err instanceof Error ? err.message : 'Unable to read usage metrics';
-			}
-		} finally {
-			loading = false;
-		}
+		await lattice.refreshUsage(activeCompId, forceRefresh);
+		now = Date.now();
 	}
 
 	$effect(() => {
 		if (!open) return;
-		const compId = lattice.activeComputerId;
+		const compId = activeCompId;
 		now = Date.now();
-		if (compId !== lastFetchedComputerId) {
-			report = null;
-			void fetchUsage(false);
-		} else if (!report || now - lastFetchedAt >= CLIENT_STALE_MS) {
-			void fetchUsage(false);
+		const existing = lattice.usageByComputer[compId];
+		const serverTs = existing?.server_time ? Date.parse(existing.server_time) : 0;
+		const isEmpty = !existing || (existing.providers.length === 0 && existing.installed_harnesses.length === 0);
+		if (isEmpty || !Number.isFinite(serverTs) || now - serverTs >= CLIENT_STALE_MS) {
+			void lattice.refreshUsage(compId, false);
 		}
 		const tick = setInterval(() => {
 			now = Date.now();
-		}, 30_000);
+		}, 15_000);
 		return () => clearInterval(tick);
 	});
 
@@ -209,6 +189,20 @@
 	let installedWithoutUsage = $derived(
 		(report?.installed_harnesses ?? []).filter((h) => h.installed && !h.has_usage)
 	);
+
+	let hasReportData = $derived(
+		Boolean(report && (report.providers.length > 0 || report.installed_harnesses.length > 0))
+	);
+
+	let updatedAgoText = $derived.by(() => {
+		const ts = report?.server_time ? Date.parse(report.server_time) : 0;
+		if (!Number.isFinite(ts) || ts <= 0) return '';
+		const secs = Math.max(0, Math.floor((now - ts) / 1000));
+		if (secs < 10) return 'Live';
+		if (secs < 60) return `${secs}s ago`;
+		const mins = Math.floor(secs / 60);
+		return `${mins}m ago`;
+	});
 </script>
 
 {#if open}
@@ -220,49 +214,69 @@
 		class="absolute inset-x-2 bottom-11 z-50 flex max-h-[min(72dvh,540px)] flex-col overflow-y-auto overscroll-contain rounded-lg border border-border-strong bg-elevated text-xs shadow-2xl"
 	>
 		<!-- Popover header -->
-		<header class="sticky top-0 z-10 flex items-center justify-between gap-2 bg-elevated px-3 py-2.5">
-			<span class="text-[10px] font-semibold tracking-wider text-ink-dim uppercase">
-				Usage Metrics
-			</span>
-			<div class="flex items-center gap-1.5">
-				<div
-					class="inline-flex items-center rounded border border-border-subtle bg-panel p-0.5 text-[10px]"
-					role="group"
-					aria-label="Quota display mode"
-				>
+		<header class="sticky top-0 z-10 flex flex-col gap-1 bg-elevated px-3 py-2.5">
+			<div class="flex items-center justify-between gap-2">
+				<span class="whitespace-nowrap text-[10px] font-semibold tracking-wider text-ink-dim uppercase">
+					Usage Metrics
+				</span>
+				<div class="flex shrink-0 items-center gap-1.5">
+					<div
+						class="inline-flex items-center rounded border border-border-subtle bg-panel p-0.5 text-[10px]"
+						role="group"
+						aria-label="Quota display mode"
+					>
+						<button
+							type="button"
+							onclick={() => setCountMode('used')}
+							data-usage-mode="used"
+							class="rounded px-1.5 py-0.5 leading-none transition-colors {countMode === 'used'
+								? 'bg-elevated font-medium text-ink'
+								: 'text-ink-dim hover:text-ink'}"
+						>
+							Used
+						</button>
+						<button
+							type="button"
+							onclick={() => setCountMode('left')}
+							data-usage-mode="left"
+							class="rounded px-1.5 py-0.5 leading-none transition-colors {countMode === 'left'
+								? 'bg-elevated font-medium text-ink'
+								: 'text-ink-dim hover:text-ink'}"
+						>
+							Left
+						</button>
+					</div>
 					<button
 						type="button"
-						onclick={() => setCountMode('used')}
-						data-usage-mode="used"
-						class="rounded px-1.5 py-0.5 leading-none transition-colors {countMode === 'used'
-							? 'bg-elevated font-medium text-ink'
-							: 'text-ink-dim hover:text-ink'}"
+						onclick={() => void fetchUsage(true)}
+						aria-label="Refresh usage metrics"
+						aria-busy={loading}
+						title="Refresh usage metrics"
+						data-usage-refresh-btn
+						class="flex h-6 w-6 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
 					>
-						Used
-					</button>
-					<button
-						type="button"
-						onclick={() => setCountMode('left')}
-						data-usage-mode="left"
-						class="rounded px-1.5 py-0.5 leading-none transition-colors {countMode === 'left'
-							? 'bg-elevated font-medium text-ink'
-							: 'text-ink-dim hover:text-ink'}"
-					>
-						Left
+						<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
 					</button>
 				</div>
-				<button
-					type="button"
-					onclick={() => void fetchUsage(true)}
-					aria-label="Refresh usage metrics"
-					aria-busy={loading}
-					title="Refresh usage metrics"
-					data-usage-refresh-btn
-					class="flex h-6 w-6 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
-				>
-					<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
-				</button>
 			</div>
+			{#if (lattice.hasMultipleConnectedMachines && activeHost) || (updatedAgoText && hasReportData)}
+				<div class="flex items-center justify-between gap-2 font-mono text-[10px] text-ink-dim">
+					{#if lattice.hasMultipleConnectedMachines && activeHost}
+						<span class="truncate">{activeHost.label}</span>
+					{:else}
+						<span></span>
+					{/if}
+					{#if updatedAgoText && hasReportData}
+						<span
+							data-usage-freshness
+							class="shrink-0 text-ink-dim/85"
+							title="Background-synced automatically every minute"
+						>
+							{updatedAgoText}
+						</span>
+					{/if}
+				</div>
+			{/if}
 		</header>
 
 		<!-- Session summary strip (clean horizontal separator) -->
@@ -292,11 +306,11 @@
 		</section>
 
 		<!-- Loading / Error states -->
-		{#if !report && loading}
+		{#if !hasReportData && loading}
 			<div class="border-t border-border-subtle px-3 py-4 text-center text-[11px] text-ink-dim">
 				Checking installed harnesses &amp; usage…
 			</div>
-		{:else if loadError && !report}
+		{:else if loadError && !hasReportData}
 			<div class="border-t border-border-subtle px-3 py-3 text-[11px] {lattice.theme === 'light' ? 'text-amber-700' : 'text-amber-400'}">
 				{loadError}
 			</div>

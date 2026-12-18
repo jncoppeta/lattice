@@ -46,12 +46,21 @@ export function machineMode(machine) {
 	return 'tailcat';
 }
 
+export function machineRemotePort(machine) {
+	const p = Number(machine?.remote_port)
+	return Number.isInteger(p) && p > 0 && p <= 65535 ? p : 7330
+}
+
 export function machineHost(machine) {
-	if (!machine || typeof machine !== 'object') return '';
-	if (machine.tailcat) return normalizeTailcatAddress(machine.tailcat);
-	if (machine.endpoint) return normalizeTailcatAddress(machine.endpoint);
-	if (machine.ssh) return normalizeSshHost(machine.ssh);
-	return '';
+	if (!machine || typeof machine !== 'object') return ''
+	const port = machineRemotePort(machine)
+	if (machine.tailcat) return `${normalizeTailcatAddress(machine.tailcat)}:${port}`
+	if (machine.endpoint) return `${normalizeTailcatAddress(machine.endpoint)}:${port}`
+	if (machine.ssh) {
+		const host = normalizeSshHost(machine.ssh)
+		return host ? `${host}:${port}` : ''
+	}
+	return ''
 }
 
 /**

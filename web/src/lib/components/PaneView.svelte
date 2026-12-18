@@ -5,11 +5,13 @@
 		FolderOpen,
 		GitFork,
 		GripVertical,
+		Laptop,
 		Menu,
 		MoreHorizontal,
 		Paperclip,
 		Plus,
 		Repeat,
+		Server,
 		User,
 		X,
 		ZoomIn,
@@ -67,6 +69,7 @@
 
 	let ownerWs = $derived(ws ?? lattice.activeWorkspace);
 	let ownerTab = $derived(tab ?? lattice.activeTab);
+	let ownerHost = $derived(lattice.computerById(ownerWs.computerId));
 	let paneWatches = $derived(lattice.watchesForSeat(pane.id));
 	let hasRunningWatch = $derived(paneWatches.some((w) => w.status === 'running'));
 	let totalWatchTicks = $derived(paneWatches.reduce((acc, w) => acc + (w.tick_count || 0), 0));
@@ -102,9 +105,9 @@
 	function prewarmExplorer() {
 		ensureFileExplorerLoaded();
 		const st = explorerStore.get(pane.id);
-		prefetchFsDir(lattice.apiPrefix(), {
+		prefetchFsDir(lattice.apiPrefixFor(ownerWs.computerId), {
 			path: st?.path ?? null,
-			seatId: pane.id,
+			seatId: pane.seat || pane.id,
 			fallbackCwd: pane.cwd || ownerWs.path || undefined,
 			hidden: st?.showHidden ?? false
 		});
@@ -242,7 +245,7 @@
 		ondragstart={handlePaneDragStart}
 		ondragend={handlePaneDragEnd}
 		oncontextmenu={handlePaneHeaderMenu}
-		class="lattice-pane-header group flex h-11 shrink-0 cursor-grab items-center justify-between gap-2 overflow-hidden bg-canvas pr-2.5 active:cursor-grabbing sm:pr-4 {lattice.isMobile
+		class="lattice-pane-header group relative z-10 flex h-11 shrink-0 cursor-grab items-center justify-between gap-2 bg-canvas pr-2.5 active:cursor-grabbing sm:pr-4 {lattice.isMobile
 			? 'pl-[44px]'
 			: !lattice.sidebarOpen && paneIdx <= 0
 				? 'pl-[48px]'
@@ -250,10 +253,30 @@
 		data-pane-header
 	>
 		<div
-			class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs sm:gap-2"
+			class="flex min-w-0 flex-1 items-center gap-1.5 text-xs sm:gap-2"
 			title="{paneTarget} · drag to move, right-click to split or manage"
 		>
 			<GripVertical class="hidden h-3 w-3 shrink-0 text-ink-dim/60 group-hover:text-ink-muted sm:inline" />
+			{#if lattice.hasMultipleConnectedMachines && ownerHost}
+				<span
+					data-pane-host-badge={ownerWs.computerId}
+					class="group/phost relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
+					title="Host: {ownerHost.label} ({ownerHost.mode})"
+					aria-label="Host: {ownerHost.label}"
+				>
+					{#if ownerHost.isLocal}
+						<Laptop class="h-3.5 w-3.5 shrink-0" />
+					{:else}
+						<Server class="h-3.5 w-3.5 shrink-0" />
+					{/if}
+					<span
+						role="tooltip"
+						class="pointer-events-none absolute top-full left-0 z-40 mt-1.5 whitespace-nowrap rounded border border-border-strong bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink opacity-0 shadow-lg transition-opacity duration-100 group-hover/phost:opacity-100"
+					>
+						{ownerHost.label}
+					</span>
+				</span>
+			{/if}
 			<span class="hidden shrink-0 font-medium text-ink sm:inline">
 				{ownerWs.name}
 			</span>
@@ -302,7 +325,7 @@
 					type="button"
 					onclick={(e) => {
 						e.stopPropagation();
-						void lattice.createTab('shell', 'shell', 'sh', 'terminal');
+						void lattice.createTab('shell', 'shell', 'sh', ownerWs.id);
 					}}
 					data-new-tab-btn
 					class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
@@ -563,6 +586,7 @@
 			<div class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
 				<TerminalPane
 					{pane}
+					computerId={ownerWs.computerId}
 					visible={layerActive && !explorerOpen && !dagOpen}
 					focused={focused && layerActive && !explorerOpen && !dagOpen}
 					onAttachClick={() => fileInputEl?.click()}

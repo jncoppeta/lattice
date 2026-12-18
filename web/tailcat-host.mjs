@@ -16,7 +16,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-const DEFAULT_KEY_NAME = process.env.LATTICE_TAILCAT_KEY || 'lattice'
+const DEFAULT_PORT = Number(process.env.PORT || 7330) || 7330
+const DEFAULT_KEY_NAME =
+	process.env.LATTICE_TAILCAT_KEY || (DEFAULT_PORT === 7330 ? 'lattice' : `lattice-${DEFAULT_PORT}`)
 
 export function resolveLatticeCliBinary() {
 	const explicit = String(process.env.LATTICE_BIN || '').trim()
@@ -72,7 +74,7 @@ let connectingPromise = null
 let intentionallyDisconnected = false
 let reconnectTimer = null
 let reconnectAttempts = 0
-let lastTargetPort = 7330
+let lastTargetPort = DEFAULT_PORT
 let generation = 0
 const statusListeners = new Set()
 
@@ -81,7 +83,7 @@ let state = {
 	status: 'idle', // 'idle' | 'connecting' | 'reconnecting' | 'connected' | 'error'
 	stage: null,
 	address: null,
-	ports: [7330],
+	ports: [DEFAULT_PORT],
 	error: null,
 	updatedAt: null
 }
@@ -203,12 +205,12 @@ export function onHostTailcatWake() {
 	}
 }
 
-export async function establishHostTailcat({ targetPort = 7330, regenerate = false } = {}) {
+export async function establishHostTailcat({ targetPort = DEFAULT_PORT, regenerate = false } = {}) {
 	if (connectingPromise && !regenerate) {
 		return connectingPromise
 	}
 	intentionallyDisconnected = false
-	const portNum = Number(targetPort) || 7330
+	const portNum = Number(targetPort) || DEFAULT_PORT
 	lastTargetPort = portNum
 	if (reconnectTimer) {
 		clearTimeout(reconnectTimer)

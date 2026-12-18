@@ -82,7 +82,8 @@
 
 		for (const agent of lattice.agents) {
 			const ws = lattice.workspaces.find((w) => w.id === agent.workspaceId);
-			const subtitle = [agent.model, ws?.name, lattice.getAgentTargetCode(agent)]
+			const host = lattice.hasMultipleConnectedMachines ? lattice.computerById(agent.computerId)?.label : undefined;
+			const subtitle = [host, agent.model, ws?.name, lattice.getAgentTargetCode(agent)]
 				.filter(Boolean)
 				.join(' · ');
 			list.push({
@@ -96,10 +97,11 @@
 		}
 
 		for (const ws of lattice.workspaces) {
+			const host = lattice.hasMultipleConnectedMachines ? lattice.computerById(ws.computerId)?.label : undefined;
 			list.push({
 				id: `ws-${ws.id}`,
 				label: `Switch workspace: ${ws.name}`,
-				hint: ws.code,
+				hint: [host, ws.code].filter(Boolean).join(' · '),
 				group: 'Workspaces',
 				icon: 'workspace',
 				run: () => lattice.selectWorkspace(ws.id)

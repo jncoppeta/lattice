@@ -10,9 +10,11 @@ export function openWorkspaceMenu(
 ) {
 	e.preventDefault();
 	e.stopPropagation();
-	const canMoveUp = idx > 0;
-	const canMoveDown = idx < lattice.workspaces.length - 1;
-	const canClose = lattice.workspaces.length > 1;
+	const sameHostWorkspaces = lattice.workspaces.filter((w) => w.computerId === ws.computerId);
+	const hostIdx = sameHostWorkspaces.findIndex((w) => w.id === ws.id);
+	const canMoveUp = hostIdx > 0;
+	const canMoveDown = hostIdx >= 0 && hostIdx < sameHostWorkspaces.length - 1;
+	const canClose = sameHostWorkspaces.length > 1;
 	const otherViewers = lattice.otherViewersOnWorkspace(ws.id);
 	const blockedByViewers = otherViewers.length > 0;
 
@@ -96,12 +98,13 @@ export function openTabMenu(
 ) {
 	e.preventDefault();
 	e.stopPropagation();
+	const sameHostWorkspaces = lattice.workspaces.filter((w) => w.computerId === ws.computerId);
 	const canMoveLeft = idx > 0;
 	const canMoveRight = idx < ws.tabs.length - 1;
-	const canClose = ws.tabs.length > 1 || lattice.workspaces.length > 1;
+	const canClose = ws.tabs.length > 1 || sameHostWorkspaces.length > 1;
 	const otherViewers = lattice.otherViewersOnTab(ws.id, tab.id);
 	const blockedByViewers = otherViewers.length > 0;
-	const otherWorkspaces = lattice.workspaces.filter((w) => w.id !== ws.id);
+	const otherWorkspaces = sameHostWorkspaces.filter((w) => w.id !== ws.id);
 
 	const items: ContextMenuItem[] = [
 		{
@@ -213,13 +216,14 @@ export function openPaneMenu(
 	e.preventDefault();
 	e.stopPropagation();
 	const target = `${ws.code}:${tab.code}:${pane.code}`;
+	const sameHostWorkspaces = lattice.workspaces.filter((w) => w.computerId === ws.computerId);
 	const canMoveLeft = tab.panes.length > 1 && paneIdx > 0;
 	const canMoveRight = tab.panes.length > 1 && paneIdx < tab.panes.length - 1;
 	const canClose =
-		tab.panes.length > 1 || ws.tabs.length > 1 || lattice.workspaces.length > 1;
+		tab.panes.length > 1 || ws.tabs.length > 1 || sameHostWorkspaces.length > 1;
 	const otherViewers = lattice.otherViewersOnPane(ws.id, tab.id, pane.id);
 	const blockedByViewers = otherViewers.length > 0;
-	const otherWorkspaces = lattice.workspaces.filter((w) => w.id !== ws.id);
+	const otherWorkspaces = sameHostWorkspaces.filter((w) => w.id !== ws.id);
 
 	const items: ContextMenuItem[] = [
 		{
@@ -239,7 +243,7 @@ export function openPaneMenu(
 					placeholder: `Auto (${autoLabel})`,
 					confirmLabel: 'Rename',
 					allowEmpty: true,
-					onConfirm: (next) => lattice.renamePane(target, next)
+					onConfirm: (next) => lattice.renamePane(pane.id, next)
 				});
 			}
 		},
@@ -333,13 +337,13 @@ export function openPaneMenu(
 				label: 'Move pane left',
 				disabled: !canMoveLeft,
 				dividerBefore: true,
-				onSelect: () => lattice.movePane(target, { direction: 'left' })
+				onSelect: () => lattice.movePane(pane.id, { direction: 'left' })
 			},
 			{
 				id: 'pane-move-right',
 				label: 'Move pane right',
 				disabled: !canMoveRight,
-				onSelect: () => lattice.movePane(target, { direction: 'right' })
+				onSelect: () => lattice.movePane(pane.id, { direction: 'right' })
 			}
 		);
 	}
@@ -356,7 +360,7 @@ export function openPaneMenu(
 				id: `pane-move-ws-${dst.id}`,
 				label: dst.name,
 				shortcut: dst.code,
-				onSelect: () => lattice.movePane(target, { targetWorkspaceId: dst.id })
+				onSelect: () => lattice.movePane(pane.id, { targetWorkspaceId: dst.id })
 			});
 		}
 	}
@@ -374,7 +378,7 @@ export function openPaneMenu(
 			shortcut: blockedByViewers ? `In use (${otherViewers.length})` : undefined,
 			danger: true,
 			disabled: !canClose || blockedByViewers,
-			onSelect: () => lattice.closePane(target)
+			onSelect: () => lattice.closePane(pane.id)
 		}
 	);
 
@@ -388,7 +392,7 @@ export function openPaneMenu(
 					kind: tab.panes.length > 1 ? 'pane' : 'tab',
 					label: tab.title,
 					viewers: otherViewers,
-					onForce: () => lattice.closePane(target, { force: true })
+					onForce: () => lattice.closePane(pane.id, { force: true })
 				})
 		});
 	}

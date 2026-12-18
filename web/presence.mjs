@@ -157,7 +157,8 @@ export function createPresenceHub({
 	getAgentStatuses = null,
 	getMachineStates = null,
 	getDags = null,
-	getWatches = null
+	getWatches = null,
+	getUsage = null
 } = {}) {
 	/** @type {Map<string, any>} */
 	const clients = new Map()
@@ -308,6 +309,11 @@ export function createPresenceHub({
 
 	function broadcastWatchesUpdate(payload) {
 		broadcast({ type: 'watches_update', ...payload })
+	}
+
+	function broadcastUsage(usage) {
+		if (!usage) return
+		broadcast({ type: 'usage_update', usage })
 	}
 
 	function handleUpgrade(req, socket, head, auth) {
@@ -504,7 +510,8 @@ export function createPresenceHub({
 			statuses: typeof getAgentStatuses === 'function' ? getAgentStatuses() : {},
 			machines: typeof getMachineStates === 'function' ? getMachineStates() : {},
 			paneDags: typeof getDags === 'function' ? getDags() : {},
-			watches: typeof getWatches === 'function' ? getWatches() : { watches: [], kills: [] }
+			watches: typeof getWatches === 'function' ? getWatches() : { watches: [], kills: [] },
+			usage: typeof getUsage === 'function' ? getUsage() : null
 		})
 		broadcastPresence()
 
@@ -523,6 +530,7 @@ export function createPresenceHub({
 		broadcastSessionSnapshot,
 		broadcastSessionEvent,
 		broadcastDagUpdate,
-		broadcastWatchesUpdate
+		broadcastWatchesUpdate,
+		broadcastUsage
 	}
 }

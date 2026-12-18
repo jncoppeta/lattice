@@ -5,9 +5,21 @@
 	let mode = $state<'ssh' | 'tailcat'>('ssh');
 	let label = $state('');
 	let target = $state('');
+	let remotePortInput = $state('7330');
 	let busy = $state(false);
 
-	let conflict = $derived(lattice.findComputerConflict(mode, label, target));
+	let parsedPort = $derived.by(() => {
+		const n = Number(remotePortInput.trim());
+		return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 7330;
+	});
+	let portValid = $derived.by(() => {
+		const raw = remotePortInput.trim();
+		if (!raw) return true;
+		const n = Number(raw);
+		return Number.isInteger(n) && n >= 1 && n <= 65535;
+	});
+
+	let conflict = $derived(lattice.findComputerConflict(mode, label, target, parsedPort));
 	let conflictMessage = $derived.by(() => {
 		if (!conflict) return '';
 		const existingMethod = conflict.mode === 'tailcat' ? 'Tailcat' : 'SSH';
@@ -28,12 +40,13 @@
 
 	async function handleSubmit(e: Event) {
 		e.preventDefault();
-		if (!label.trim() || !target.trim() || busy || conflict) return;
+		if (!label.trim() || !target.trim() || !portValid || busy || conflict) return;
 		busy = true;
 		try {
-			await lattice.addComputer(mode, label, target);
+			await lattice.addComputer(mode, label, target, parsedPort);
 			label = '';
 			target = '';
+			remotePortInput = '7330';
 		} catch (err) {
 			lattice.showToast(err instanceof Error ? err.message : 'could not add computer');
 		} finally {
@@ -127,6 +140,22 @@
 					/>
 				</div>
 
+				<div class="flex flex-col gap-1.5">
+					<label for="computer-remote-port" class="text-xs font-medium text-ink-muted">
+						Remote Lattice port
+					</label>
+					<input
+						id="computer-remote-port"
+						type="number"
+						min="1"
+						max="65535"
+						bind:value={remotePortInput}
+						placeholder="7330"
+						data-computer-remote-port
+						class="h-8 rounded border border-border-strong bg-canvas px-2.5 font-mono text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
+					/>
+				</div>
+
 				{#if conflictMessage}
 					<p
 						class="rounded px-2.5 py-2 text-[11px] leading-relaxed {lattice.theme === 'light'
@@ -148,7 +177,7 @@
 					</button>
 					<button
 						type="submit"
-						disabled={!label.trim() || !target.trim() || busy || Boolean(conflict)}
+						disabled={!label.trim() || !target.trim() || !portValid || busy || Boolean(conflict)}
 						class="h-8 rounded border border-border-strong bg-elevated px-3.5 text-xs font-medium text-ink hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
 					>
 						{mode === 'ssh' ? 'Connect with SSH' : 'Connect with Tailcat'}

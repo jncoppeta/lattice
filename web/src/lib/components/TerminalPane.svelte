@@ -61,12 +61,14 @@
 
 	let {
 		pane,
+		computerId = 'local',
 		visible,
 		focused,
 		onAttachClick,
 		onReadyApi
 	}: {
 		pane: Pane;
+		computerId?: string;
 		visible: boolean;
 		focused: boolean;
 		onAttachClick?: () => void;
@@ -514,9 +516,9 @@
 			if (!files.length || !term) return;
 			try {
 				const res = await uploadAttachmentBatch(files, {
-					prefix: lattice.apiPrefix(),
+					prefix: lattice.apiPrefixFor(computerId),
 					cwd: pane.cwd,
-					seatId: pane.id,
+					seatId: pane.seat || pane.id,
 					onStatus: (msg) => lattice.showToast(msg)
 				});
 				if (disposed || !res.promptText) return;
@@ -675,9 +677,10 @@
 					const startObserving = !isEffectivelyVisible();
 					lastObservingSent = startObserving;
 					const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-					const prefix = lattice.apiPrefix();
+					const prefix = lattice.apiPrefixFor(computerId);
+					const remoteSeatId = pane.seat || pane.id;
 					const observeParam = startObserving ? '&observe=1' : '';
-					return `${proto}//${location.host}/${`${prefix}ws/raw`.replace(/^\//, '')}?seat_id=${encodeURIComponent(pane.id)}&cols=${cols}&rows=${rows}${observeParam}&binary=1`;
+					return `${proto}//${location.host}/${`${prefix}ws/raw`.replace(/^\//, '')}?seat_id=${encodeURIComponent(remoteSeatId)}&cols=${cols}&rows=${rows}${observeParam}&binary=1`;
 				},
 				isVisible: () => isEffectivelyVisible(),
 				supportsPing: true,

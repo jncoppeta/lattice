@@ -28,6 +28,7 @@ const VALID_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
 
 export function defaultWatchStateDir() {
 	if (process.env.LATTICE_WATCH_DIR) return process.env.LATTICE_WATCH_DIR
+	if (process.env.LATTICE_STATE_DIR) return path.join(process.env.LATTICE_STATE_DIR, 'watches')
 	const stateBase = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state')
 	return path.join(stateBase, 'lattice', 'watches')
 }

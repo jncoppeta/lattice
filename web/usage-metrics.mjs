@@ -20,17 +20,31 @@
 
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { accessSync, closeSync, constants, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import {
+	accessSync,
+	closeSync,
+	constants,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	renameSync,
+	statSync,
+	writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join, resolve } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-export const FRESH_MS = 5 * 60_000
-export const MIN_REFRESH_MS = 30_000
+export const FRESH_MS = 60_000
+export const MIN_REFRESH_MS = 10_000
 export const RETRY_MS = 60_000
 export const INSTALL_CACHE_MS = 60_000
+export const BACKGROUND_POLL_MS = 60_000
+export const DISK_CACHE_MAX_AGE_MS = 6 * 60 * 60_000
 export const MAX_READ_BYTES = 1024 * 1024
 const REQUEST_TIMEOUT_MS = 12_000
 const COMMAND_TIMEOUT_MS = 5_000
@@ -1467,13 +1481,67 @@ export function createSystemUsageContext({ home = homedir(), env = process.env, 
 	}
 }
 
-export function createUsageService({ ctx = createSystemUsageContext(), providers = ALL_PROVIDERS } = {}) {
+export function createUsageService({
+	ctx = createSystemUsageContext(),
+	providers = ALL_PROVIDERS,
+	cacheFile = null,
+	onUpdate = null
+} = {}) {
 	const searches = new Map()
 	const entries = new Map()
 	const backoffs = new Map()
+	const listeners = new Set()
+	if (typeof onUpdate === 'function') listeners.add(onUpdate)
 	let installCache = { at: 0, byId: new Map() }
 	let pending = null
 	let pendingRefresh = false
+	let lastReport = null
+	let lastCollectedAt = 0
+	let pollTimer = null
+	let initTimer = null
+
+	// Hydrate instant disk cache on startup so even 1ms after restart the UI paints in 0ms!
+	const resolvedCacheFile =
+		typeof cacheFile === 'string' && cacheFile.trim() ? cacheFile.trim() : null
+	if (resolvedCacheFile) {
+		try {
+			const raw = readFileSync(resolvedCacheFile, 'utf8')
+			const parsed = JSON.parse(raw)
+			const savedAt = typeof parsed?.saved_at === 'number' ? parsed.saved_at : 0
+			if (
+				parsed?.report &&
+				Array.isArray(parsed.report.providers) &&
+				Array.isArray(parsed.report.installed_harnesses) &&
+				ctx.now() - savedAt < DISK_CACHE_MAX_AGE_MS
+			) {
+				lastReport = parsed.report
+			}
+		} catch {
+			/* ignore missing or corrupt cache */
+		}
+	}
+
+	function persistDiskCache(report) {
+		if (!resolvedCacheFile || !report) return
+		try {
+			mkdirSync(dirname(resolvedCacheFile), { recursive: true, mode: 0o700 })
+			const tmp = `${resolvedCacheFile}.${process.pid}.tmp`
+			writeFileSync(tmp, JSON.stringify({ saved_at: ctx.now(), report }), { mode: 0o600 })
+			renameSync(tmp, resolvedCacheFile)
+		} catch {
+			/* best-effort cache persistence */
+		}
+	}
+
+	function notifyUpdate(report) {
+		for (const fn of listeners) {
+			try {
+				fn(report)
+			} catch {
+				/* ignore listener error */
+			}
+		}
+	}
 
 	function detectInstalled(now, force = false) {
 		if (!force && installCache.at > 0 && now - installCache.at < INSTALL_CACHE_MS) {
@@ -1668,53 +1736,120 @@ export function createUsageService({ ctx = createSystemUsageContext(), providers
 			}
 		}).filter((h) => h.installed)
 
-		return {
+		const report = {
 			server_time: new Date(ctx.now()).toISOString(),
+			providers: activeProviders,
+			installed_harnesses: installedHarnesses
+		}
+		lastReport = report
+		lastCollectedAt = ctx.now()
+		persistDiskCache(report)
+		notifyUpdate(report)
+		return report
+	}
+
+	function runReport(refresh = false) {
+		if (pending && (!refresh || pendingRefresh)) return pending
+		const pass = (pending ?? Promise.resolve())
+			.then(() => collect(refresh))
+			.finally(() => {
+				if (pending === pass) {
+					pending = null
+					pendingRefresh = false
+				}
+			})
+		pending = pass
+		pendingRefresh = refresh
+		return pass
+	}
+
+	function cachedReport() {
+		const now = ctx.now()
+		if (lastCollectedAt === 0 && lastReport) {
+			return { ...lastReport, server_time: new Date(now).toISOString() }
+		}
+		const installedMap = detectInstalled(now, false)
+		const byKey = new Map()
+		for (const p of providers) {
+			for (const source of searches.get(p.id)?.sources ?? []) {
+				const u = entries.get(source)?.usage ?? null
+				if (!u) continue
+				const held = byKey.get(u.key)
+				if (!held || (held.problem !== null && u.problem === null)) byKey.set(u.key, u)
+			}
+		}
+		const activeProviders = [...byKey.values()]
+		if (activeProviders.length === 0 && lastReport && lastReport.providers.length > 0) {
+			return { ...lastReport, server_time: new Date(now).toISOString() }
+		}
+		const activeIds = new Set(activeProviders.map((p) => p.id))
+		const installedHarnesses = PROVIDER_CATALOG.map((spec) => ({
+			id: spec.id,
+			name: spec.name,
+			harness: spec.harness,
+			installed: Boolean(installedMap.get(spec.id)?.installed),
+			has_usage: activeIds.has(spec.id)
+		})).filter((h) => h.installed)
+		return {
+			server_time: new Date(now).toISOString(),
 			providers: activeProviders,
 			installed_harnesses: installedHarnesses
 		}
 	}
 
+	function isStale() {
+		return lastCollectedAt === 0 || ctx.now() - lastCollectedAt >= FRESH_MS
+	}
+
+	function refreshInBackground(force = false) {
+		void runReport(force).catch(() => {})
+	}
+
 	return {
-		report(refresh = false) {
-			if (pending && (!refresh || pendingRefresh)) return pending
-			const pass = (pending ?? Promise.resolve())
-				.then(() => collect(refresh))
-				.finally(() => {
-					if (pending === pass) {
-						pending = null
-						pendingRefresh = false
-					}
-				})
-			pending = pass
-			pendingRefresh = refresh
-			return pass
+		report: runReport,
+		cachedReport,
+		isStale,
+		hasWarmData() {
+			return Boolean(
+				lastReport && (lastReport.providers.length > 0 || lastReport.installed_harnesses.length > 0)
+			)
 		},
-		cachedReport() {
-			const now = ctx.now()
-			const installedMap = detectInstalled(now, false)
-			const byKey = new Map()
-			for (const p of providers) {
-				for (const source of searches.get(p.id)?.sources ?? []) {
-					const u = entries.get(source)?.usage ?? null
-					if (!u) continue
-					const held = byKey.get(u.key)
-					if (!held || (held.problem !== null && u.problem === null)) byKey.set(u.key, u)
-				}
+		async instantReport() {
+			if (
+				lastReport &&
+				(lastReport.providers.length > 0 || lastReport.installed_harnesses.length > 0)
+			) {
+				if (isStale()) refreshInBackground(false)
+				return cachedReport()
 			}
-			const activeProviders = [...byKey.values()]
-			const activeIds = new Set(activeProviders.map((p) => p.id))
-			const installedHarnesses = PROVIDER_CATALOG.map((spec) => ({
-				id: spec.id,
-				name: spec.name,
-				harness: spec.harness,
-				installed: Boolean(installedMap.get(spec.id)?.installed),
-				has_usage: activeIds.has(spec.id)
-			})).filter((h) => h.installed)
-			return {
-				server_time: new Date(now).toISOString(),
-				providers: activeProviders,
-				installed_harnesses: installedHarnesses
+			return runReport(false)
+		},
+		onUpdate(fn) {
+			if (typeof fn !== 'function') return () => {}
+			listeners.add(fn)
+			return () => listeners.delete(fn)
+		},
+		refreshInBackground,
+		startBackgroundPoller({ intervalMs = BACKGROUND_POLL_MS, initialDelayMs = 250 } = {}) {
+			if (pollTimer || initTimer) return
+			initTimer = setTimeout(() => {
+				initTimer = null
+				refreshInBackground(false)
+			}, Math.max(0, initialDelayMs))
+			initTimer.unref?.()
+			pollTimer = setInterval(() => {
+				refreshInBackground(false)
+			}, Math.max(15_000, intervalMs))
+			pollTimer.unref?.()
+		},
+		stopBackgroundPoller() {
+			if (initTimer) {
+				clearTimeout(initTimer)
+				initTimer = null
+			}
+			if (pollTimer) {
+				clearInterval(pollTimer)
+				pollTimer = null
 			}
 		}
 	}

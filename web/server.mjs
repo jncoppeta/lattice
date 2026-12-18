@@ -92,9 +92,10 @@ function classifyBindScope(host) {
 	return 'lan'
 }
 const bindScope = classifyBindScope(bindHost)
-const tunnelFile =
-	process.env.LATTICE_TUNNELS ||
-	path.join(process.env.HOME || '/tmp', '.local/state/lattice/web/tunnels.json')
+const stateDir =
+	process.env.LATTICE_STATE_DIR ||
+	path.join(process.env.XDG_STATE_HOME || path.join(process.env.HOME || '/tmp', '.local/state'), 'lattice')
+const tunnelFile = process.env.LATTICE_TUNNELS || path.join(stateDir, 'web/tunnels.json')
 const localMachineFile = path.join(path.dirname(tunnelFile), 'local-machine.json')
 
 function readLocalMachineLabel() {
@@ -504,7 +505,11 @@ function pushInboxMessage(seatId, entry) {
 
 const serverBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 const devices = createDeviceRegistry()
-const usageService = createUsageService()
+let presenceRef = null
+const usageService = createUsageService({
+	cacheFile: path.join(path.dirname(tunnelFile), 'usage-cache.json'),
+	onUpdate: (report) => presenceRef?.broadcastUsage(report)
+})
 const agentStatus = new AgentStatusTracker({
 	onChange: (statuses) => presence.broadcastStatuses(statuses)
 })
@@ -522,8 +527,10 @@ const presence = createPresenceHub({
 					watches: controlBusRef.getWatches(),
 					kills: controlBusRef.getWatchKills()
 				}
-			: { global_enabled: true, watches: [], kills: [] }
+			: { global_enabled: true, watches: [], kills: [] },
+	getUsage: () => usageService.cachedReport()
 })
+presenceRef = presence
 machineSupervisor = createMachineSupervisor({
 	getMachines: () => readTunnels(),
 	localBridgeUrl: 'local://latticed',
@@ -535,6 +542,7 @@ const wakeDetector = createWakeDetector({
 	onWake: () => {
 		machineSupervisor.onHostWake()
 		onHostTailcatWake()
+		usageService.refreshInBackground(false)
 	}
 })
 onHostTailcatChange(() => {
@@ -1188,7 +1196,9 @@ const server = http.createServer(async (req, res) => {
 					label: item.label,
 					mode,
 					ssh: item.ssh,
-					endpoint: item.endpoint,
+					tailcat: item.tailcat || (mode === 'tailcat' ? item.endpoint : undefined),
+					endpoint: item.tailcat || item.endpoint,
+					remote_port: item.remote_port || 7330,
 					enabled: true,
 					status: rt?.status || 'reconnecting',
 					tunnel_open: rt ? rt.tunnel_open : false,
@@ -1212,6 +1222,7 @@ const server = http.createServer(async (req, res) => {
 					watches: controlBus.getWatches(),
 					watchKills: controlBus.getWatchKills(),
 					watchesEnabled: controlBus.isWatchesEnabled(),
+					usage: usageService.cachedReport(),
 					machines: {
 						local: {
 							id: 'local',
@@ -1304,8 +1315,13 @@ const server = http.createServer(async (req, res) => {
 		if (url.pathname === '/api/usage' && req.method === 'GET') {
 			const forceRefresh = url.searchParams.get('refresh') === '1'
 			const cachedOnly = url.searchParams.get('cached') === '1'
-			const report = cachedOnly ? usageService.cachedReport() : await usageService.report(forceRefresh)
-			sendJson(res, 200, report)
+			const report = cachedOnly
+				? usageService.cachedReport()
+				: forceRefresh
+					? await usageService.report(true)
+					: await usageService.instantReport()
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, report, req)
 			return
 		}
 		if (url.pathname === '/api/pane/seen' && req.method === 'POST') {
@@ -1597,6 +1613,7 @@ const server = http.createServer(async (req, res) => {
 					ssh: item.ssh,
 					tailcat: item.tailcat || (mode === 'tailcat' ? item.endpoint : undefined),
 					endpoint: item.tailcat || item.endpoint,
+					remote_port: item.remote_port || 7330,
 					enabled: true,
 					status: rt?.status || 'reconnecting',
 					tunnel_open: rt ? rt.tunnel_open : false,
@@ -1916,6 +1933,17 @@ const server = http.createServer(async (req, res) => {
 					restartTunnel = true
 				}
 			}
+			if (payload.remote_port !== undefined) {
+				const nextPort = Number(payload.remote_port)
+				if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
+					sendJson(res, 400, { error: 'remote_port must be a valid TCP port (1-65535)' })
+					return
+				}
+				if (nextPort !== (Number(existing.remote_port) || 7330)) {
+					updated.remote_port = nextPort
+					restartTunnel = true
+				}
+			}
 			const upstream = await fetchUpstreamMachines()
 			const others = [...list.filter((item) => item.id !== id), ...upstream.filter((item) => item.id !== id)]
 			const conflict = findHostConflict(others, updated)
@@ -2087,6 +2115,9 @@ server.on('upgrade', async (req, socket, head) => {
 
 machineSupervisor.startMonitor()
 wakeDetector.start()
+if (process.env.LATTICE_SKIP_USAGE_POLLER !== '1') {
+	usageService.startBackgroundPoller({ intervalMs: 60_000, initialDelayMs: 250 })
+}
 
 let webUdsServer = null
 if (webSocketPath) {
@@ -2114,6 +2145,7 @@ const shutdownAll = () => {
 		statusMonitorTimer = null
 	}
 	wakeDetector.stop()
+	usageService.stopBackgroundPoller()
 	machineSupervisor.stopAll()
 	void disconnectHostTailcat({ removeIdentity: false })
 	controlBus.shutdown()

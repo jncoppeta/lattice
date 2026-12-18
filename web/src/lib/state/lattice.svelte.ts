@@ -18,6 +18,7 @@ import type {
 	Tab,
 	TaskDag,
 	ToastItem,
+	UsageReport,
 	WatchEventRecord,
 	WatchKillRecord,
 	WatchRecord,
@@ -118,16 +119,19 @@ function displayLabelForProgram(program: string): string {
 	return preset.label;
 }
 
-function normalizeHostToken(mode: 'ssh' | 'tailcat', raw: string): string {
+function normalizeHostToken(mode: 'ssh' | 'tailcat', raw: string, remotePort = 7330): string {
 	const text = raw.trim();
 	if (!text) return '';
+	const port = Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535 ? remotePort : 7330;
 	if (mode === 'tailcat') {
 		const cleaned = text.replace(/^[a-z]+:\/\//i, '').split('/')[0].trim();
-		return cleaned.startsWith('tc') ? cleaned : cleaned.toLowerCase();
+		const host = cleaned.startsWith('tc') ? cleaned : cleaned.toLowerCase();
+		return host ? `${host}:${port}` : '';
 	}
 	const lower = text.toLowerCase();
 	const noUser = lower.includes('@') ? lower.slice(lower.lastIndexOf('@') + 1) : lower;
-	return noUser.split(':')[0];
+	const host = noUser.split(':')[0];
+	return host ? `${host}:${port}` : '';
 }
 
 function loadSavedSelection(): { workspaceId?: string; tabId?: string; paneId?: string } | null {
@@ -213,6 +217,7 @@ function blankWorkspace(): WorkspaceItem {
 	};
 	return {
 		id: 'pending',
+		rawId: 'pending',
 		code: 'w',
 		name: 'connecting',
 		computerId: 'local',
@@ -256,6 +261,7 @@ export class LatticeStore {
 	);
 	draggingItem = $state<{
 		kind: 'pane' | 'tab';
+		computerId: string;
 		workspaceId: string;
 		tabId: string;
 		paneId?: string;
@@ -283,6 +289,9 @@ export class LatticeStore {
 	watches = $state<WatchRecord[]>([]);
 	watchKills = $state<WatchKillRecord[]>([]);
 	watchesGlobalEnabled = $state(true);
+	usageByComputer = $state<Record<string, UsageReport>>({});
+	usageRefreshing = $state<Record<string, boolean>>({});
+	usageErrorByComputer = $state<Record<string, string | null>>({});
 	watchModalOpen = $state(false);
 	watchModalTargetSeatId = $state<string | null>(null);
 	contextMenu = $state<ContextMenuState | null>(null);
@@ -303,6 +312,10 @@ export class LatticeStore {
 	private notifTracker = createNotificationTracker();
 	private prewarmScheduled = false;
 	private lastSessionRev = -1;
+	private machineSessionRevs = new Map<string, number>();
+	private machineWorkspaces = new Map<string, WorkspaceItem[]>();
+	private remotePresenceClients = new Map<string, ResilientWebSocket>();
+	private remoteRefreshInFlight = new Set<string>();
 	private sessionRevWaiters = new Set<() => void>();
 	private refreshSeq = 0;
 	private presenceClient: ResilientWebSocket | null = null;
@@ -338,6 +351,10 @@ export class LatticeStore {
 	activeComputer = $derived(
 		this.computers.find((c) => c.id === this.activeComputerId) ?? this.computers[0]
 	);
+	connectedComputers = $derived(
+		this.computers.filter((c) => (c.isLocal ? c.status !== 'offline' : c.status === 'connected'))
+	);
+	hasMultipleConnectedMachines = $derived(this.connectedComputers.length > 1);
 	activeTargetCode = $derived(
 		`${this.activeWorkspace.code}:${this.activeTab.code}:${this.activePane.code}`
 	);
@@ -403,15 +420,54 @@ export class LatticeStore {
 		return `${prefix}-${Date.now()}-${this.seq}`;
 	}
 
-	apiPrefix(): string {
-		const computer = this.activeComputer;
-		return computer.isLocal ? '/' : `/api/machines/${computer.id}/`;
+	computerById(computerId: string): Computer | undefined {
+		return this.computers.find((c) => c.id === computerId);
 	}
 
-	private async rpc(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal) {
+	scopeWorkspaceId(computerId: string, rawWorkspaceId: string): string {
+		if (!computerId || computerId === 'local') return rawWorkspaceId;
+		return `${computerId}/${rawWorkspaceId}`;
+	}
+
+	scopePaneId(computerId: string, rawSeatId: string): string {
+		if (!computerId || computerId === 'local') return rawSeatId;
+		return `${computerId}/${rawSeatId}`;
+	}
+
+	parsePaneKey(paneKey: string): { computerId: string; seatId: string } {
+		const loc = this.findPaneLocation(paneKey);
+		if (loc) {
+			return { computerId: loc.ws.computerId, seatId: loc.pane.seat || loc.pane.id };
+		}
+		const slash = paneKey.indexOf('/');
+		if (slash > 0) {
+			const prefix = paneKey.slice(0, slash);
+			if (this.computers.some((c) => c.id === prefix)) {
+				return { computerId: prefix, seatId: paneKey.slice(slash + 1) };
+			}
+		}
+		return { computerId: this.activeWorkspace?.computerId || this.activeComputerId || 'local', seatId: paneKey };
+	}
+
+	apiPrefixFor(computerId?: string): string {
+		if (!computerId || computerId === 'local') return '/';
+		return `/api/machines/${encodeURIComponent(computerId)}/`;
+	}
+
+	apiPrefix(): string {
+		const cid = this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		return this.apiPrefixFor(cid);
+	}
+
+	private async rpcFor(
+		computerId: string,
+		method: string,
+		params: Record<string, unknown> = {},
+		signal?: AbortSignal
+	) {
 		const timeoutSig = AbortSignal.timeout(10_000);
 		const combinedSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
-		const res = await fetch(`${this.apiPrefix()}api/rpc`, {
+		const res = await fetch(`${this.apiPrefixFor(computerId)}api/rpc`, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ method, params }),
@@ -447,29 +503,59 @@ export class LatticeStore {
 		return body.result;
 	}
 
+	private async rpc(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal) {
+		const cid = this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		return this.rpcFor(cid, method, params, signal);
+	}
+
+	private getMachineRev(computerId: string): number {
+		if (!computerId || computerId === 'local') return this.lastSessionRev;
+		return this.machineSessionRevs.get(computerId) ?? -1;
+	}
+
+	private setMachineRev(computerId: string, rev: number) {
+		if (rev < 0) return;
+		if (!computerId || computerId === 'local') {
+			this.lastSessionRev = rev;
+		}
+		this.machineSessionRevs.set(computerId || 'local', rev);
+	}
+
+	private isPresenceOpenFor(computerId: string): boolean {
+		if (!computerId || computerId === 'local') return Boolean(this.presenceClient?.isOpen);
+		return Boolean(this.remotePresenceClients.get(computerId)?.isOpen);
+	}
+
 	private ensureFallbackRefreshLoop() {
 		// Zero-polling push drives all live updates via /ws/presence (`session_snapshot`).
-		// Only poll as a degraded-WS fallback if the presence WebSocket is offline.
+		// Only poll as a degraded-WS fallback if a presence WebSocket is offline.
 		if (!this.refreshInterval) {
 			this.refreshInterval = setInterval(() => {
 				if (!this.presenceClient?.isOpen) {
-					void this.refresh({ silent: true });
+					void this.refreshMachine('local', { silent: true });
+				}
+				for (const comp of this.computers) {
+					if (comp.isLocal || comp.status !== 'connected') continue;
+					if (!this.remotePresenceClients.get(comp.id)?.isOpen) {
+						void this.refreshMachine(comp.id, { silent: true });
+					}
 				}
 			}, 30000);
 		}
 	}
 
 	/**
-	 * Avoid redundant HTTP `session.get` double-fetches after mutations on local host:
-	 * `/ws/presence` already pushes the authoritative `session_snapshot` in ~1.6ms.
-	 * Falls back cleanly to `refresh()` on remote hosts or if push does not arrive within 80ms.
+	 * Avoid redundant HTTP `session.get` double-fetches after mutations:
+	 * `/ws/presence` (local and per-remote-machine) pushes the authoritative `session_snapshot` in ~2ms.
+	 * Falls back cleanly to `refreshMachine(computerId)` if push does not arrive within 100ms.
 	 */
-	private async syncAfterMutation(prevRev: number) {
-		if (!this.activeComputer.isLocal || !this.presenceClient?.isOpen) {
-			await this.refresh();
+	private async syncAfterMutation(prevRev: number, computerId = 'local') {
+		const cid = computerId || 'local';
+		if (!this.isPresenceOpenFor(cid)) {
+			await this.refreshMachine(cid, { silent: true });
 			return;
 		}
-		if (this.lastSessionRev > prevRev) return;
+		if (this.getMachineRev(cid) > prevRev) return;
 		await new Promise<void>((resolve) => {
 			let settled = false;
 			const done = () => {
@@ -480,13 +566,13 @@ export class LatticeStore {
 				resolve();
 			};
 			const onRev = () => {
-				if (this.lastSessionRev > prevRev) done();
+				if (this.getMachineRev(cid) > prevRev) done();
 			};
-			const timer = setTimeout(done, 80);
+			const timer = setTimeout(done, cid === 'local' ? 80 : 180);
 			this.sessionRevWaiters.add(onRev);
 		});
-		if (this.lastSessionRev <= prevRev) {
-			await this.refresh();
+		if (this.getMachineRev(cid) <= prevRev) {
+			await this.refreshMachine(cid, { silent: true });
 		}
 	}
 
@@ -522,6 +608,7 @@ export class LatticeStore {
 					watches?: WatchRecord[];
 					watchKills?: WatchKillRecord[];
 					watchesEnabled?: boolean;
+					usage?: UsageReport;
 					machines?: { local?: { label?: string }; machines?: Array<Record<string, unknown>> };
 				};
 				if (boot.auth) {
@@ -533,8 +620,8 @@ export class LatticeStore {
 					this.applyComputersPayload(boot.machines);
 				}
 				if (boot.session) {
-					if (typeof boot.rev === 'number') this.lastSessionRev = boot.rev;
-					this.applySessionDoc(boot.session);
+					if (typeof boot.rev === 'number') this.setMachineRev('local', boot.rev);
+					this.applySessionDocFor('local', boot.session, null);
 				}
 				if (Array.isArray(boot.viewers)) {
 					this.viewers = boot.viewers;
@@ -547,6 +634,9 @@ export class LatticeStore {
 				}
 				if (typeof boot.watchesEnabled === 'boolean') {
 					this.watchesGlobalEnabled = boot.watchesEnabled;
+				}
+				if (boot.usage && Array.isArray(boot.usage.providers)) {
+					this.applyUsageReport('local', boot.usage);
 				}
 				bootstrapped = true;
 			}
@@ -566,6 +656,7 @@ export class LatticeStore {
 
 		initAgentChimeAudio();
 		this.connectPresence();
+		this.syncRemoteMachines();
 		this.ensureFallbackRefreshLoop();
 	}
 
@@ -637,7 +728,12 @@ export class LatticeStore {
 								this.watchesGlobalEnabled = msg.watches.global_enabled;
 							}
 						}
+						if (msg.usage && Array.isArray(msg.usage.providers)) {
+							this.applyUsageReport('local', msg.usage as UsageReport);
+						}
 						this.publishPresenceView(true);
+					} else if (msg.type === 'usage_update' && msg.usage && Array.isArray(msg.usage.providers)) {
+						this.applyUsageReport('local', msg.usage as UsageReport);
 					} else if (msg.type === 'watches_update') {
 						if (Array.isArray(msg.watches)) this.watches = msg.watches;
 						if (Array.isArray(msg.kills)) this.watchKills = msg.kills;
@@ -663,11 +759,11 @@ export class LatticeStore {
 					} else if (msg.type === 'session_snapshot' && msg.doc && Array.isArray(msg.doc.workspaces)) {
 						const rev = typeof msg.rev === 'number' ? msg.rev : -1;
 						if (rev >= 0 && rev <= this.lastSessionRev) return;
-						if (rev >= 0) this.lastSessionRev = rev;
+						if (rev >= 0) this.setMachineRev('local', rev);
 						if (this.activeComputer.isLocal) {
 							this.activeComputerError = null;
-							this.applySessionDoc(msg.doc, msg.focus || null);
 						}
+						this.applySessionDocFor('local', msg.doc, msg.focus || null);
 						for (const fn of Array.from(this.sessionRevWaiters)) fn();
 					}
 				} catch {
@@ -686,6 +782,170 @@ export class LatticeStore {
 		this.presenceClient.connect();
 	}
 
+	syncRemoteMachines() {
+		if (typeof window === 'undefined' || this.pairingRequired) return;
+		const validRemoteIds = new Set(this.computers.filter((c) => !c.isLocal).map((c) => c.id));
+		let prunedAny = false;
+		for (const [cid, client] of Array.from(this.remotePresenceClients.entries())) {
+			if (!validRemoteIds.has(cid)) {
+				client.dispose();
+				this.remotePresenceClients.delete(cid);
+				this.machineSessionRevs.delete(cid);
+				if (this.machineWorkspaces.delete(cid)) prunedAny = true;
+			}
+		}
+		for (const cid of Array.from(this.machineWorkspaces.keys())) {
+			if (cid !== 'local' && !validRemoteIds.has(cid)) {
+				this.machineWorkspaces.delete(cid);
+				this.machineSessionRevs.delete(cid);
+				prunedAny = true;
+			}
+		}
+		if (prunedAny) {
+			this.rebuildMergedWorkspaces(null);
+		}
+		for (const comp of this.computers) {
+			if (comp.isLocal) continue;
+			if (comp.status === 'connected') {
+				this.connectRemotePresence(comp.id);
+				if (!this.machineWorkspaces.has(comp.id)) {
+					void this.refreshMachine(comp.id, { silent: true });
+				}
+			} else if (comp.status === 'offline') {
+				const existing = this.remotePresenceClients.get(comp.id);
+				if (existing) {
+					existing.dispose();
+					this.remotePresenceClients.delete(comp.id);
+				}
+			}
+		}
+	}
+
+	private connectRemotePresence(computerId: string) {
+		if (typeof window === 'undefined' || !computerId || computerId === 'local') return;
+		const existing = this.remotePresenceClients.get(computerId);
+		if (existing) {
+			existing.wake(true);
+			return;
+		}
+		const client = new ResilientWebSocket({
+			getUrl: () => {
+				const saved = loadPresenceIdentity();
+				const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+				const params = new URLSearchParams();
+				if (saved.sessionId) params.set('session', saved.sessionId);
+				if (saved.name) params.set('name', saved.name);
+				const prefix = this.apiPrefixFor(computerId).replace(/^\//, '');
+				return `${proto}//${location.host}/${prefix}ws/presence${params.toString() ? `?${params.toString()}` : ''}`;
+			},
+			supportsPing: true,
+			onOpen: ({ reconnected }) => {
+				if (reconnected || !this.machineWorkspaces.has(computerId)) {
+					void this.refreshMachine(computerId, { silent: true });
+				}
+			},
+			onMessage: (raw) => {
+				try {
+					const msg = JSON.parse(raw);
+					if (msg.type === 'hello') {
+						if (msg.statuses && typeof msg.statuses === 'object') {
+							this.applyServerAgentStatuses(msg.statuses, true, computerId);
+						}
+						if (msg.paneDags && typeof msg.paneDags === 'object') {
+							const merged = { ...this.paneDags };
+							for (const [sid, dag] of Object.entries(msg.paneDags as Record<string, TaskDag>)) {
+								merged[this.scopePaneId(computerId, sid)] = dag;
+							}
+							this.paneDags = merged;
+						}
+						if (msg.usage && Array.isArray(msg.usage.providers)) {
+							this.applyUsageReport(computerId, msg.usage as UsageReport);
+						}
+					} else if (msg.type === 'usage_update' && msg.usage && Array.isArray(msg.usage.providers)) {
+						this.applyUsageReport(computerId, msg.usage as UsageReport);
+					} else if (msg.type === 'pane_dag_update' && msg.seat_id) {
+						const scopedKey = this.scopePaneId(computerId, String(msg.seat_id));
+						if (msg.dag) {
+							this.paneDags = { ...this.paneDags, [scopedKey]: msg.dag };
+						} else {
+							const next = { ...this.paneDags };
+							delete next[scopedKey];
+							this.paneDags = next;
+						}
+					} else if (msg.type === 'agent_statuses' && msg.statuses && typeof msg.statuses === 'object') {
+						this.applyServerAgentStatuses(msg.statuses, false, computerId);
+					} else if (msg.type === 'agent_notification' && msg.notification) {
+						this.receivePushedNotification(msg.notification, computerId);
+					} else if (msg.type === 'session_snapshot' && msg.doc && Array.isArray(msg.doc.workspaces)) {
+						const rev = typeof msg.rev === 'number' ? msg.rev : -1;
+						const curRev = this.getMachineRev(computerId);
+						if (rev >= 0 && rev <= curRev) return;
+						if (rev >= 0) this.setMachineRev(computerId, rev);
+						if (this.activeComputerId === computerId) {
+							this.activeComputerError = null;
+						}
+						this.applySessionDocFor(computerId, msg.doc, null);
+						for (const fn of Array.from(this.sessionRevWaiters)) fn();
+					}
+				} catch {
+					/* ignore malformed remote presence frame */
+				}
+			}
+		});
+		this.remotePresenceClients.set(computerId, client);
+		client.connect();
+	}
+
+	applyUsageReport(computerId: string, report: UsageReport) {
+		const cid = computerId || 'local';
+		const prev = this.usageByComputer[cid];
+		// Never overwrite a warm report containing providers with an empty cold-boot snapshot
+		if (
+			prev &&
+			prev.providers.length > 0 &&
+			report.providers.length === 0 &&
+			report.installed_harnesses.length === 0
+		) {
+			return;
+		}
+		this.usageByComputer = { ...this.usageByComputer, [cid]: report };
+		if (this.usageErrorByComputer[cid]) {
+			this.usageErrorByComputer = { ...this.usageErrorByComputer, [cid]: null };
+		}
+	}
+
+	async refreshUsage(computerId?: string, forceRefresh = false): Promise<UsageReport | null> {
+		const cid = computerId || this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		if (this.usageRefreshing[cid]) return this.usageByComputer[cid] ?? null;
+		this.usageRefreshing = { ...this.usageRefreshing, [cid]: true };
+		this.usageErrorByComputer = { ...this.usageErrorByComputer, [cid]: null };
+		try {
+			const prefix = this.apiPrefixFor(cid);
+			const url = `${prefix}api/usage${forceRefresh ? '?refresh=1' : ''}`;
+			const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(25_000) });
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			const data = (await res.json()) as UsageReport;
+			this.applyUsageReport(cid, data);
+			return data;
+		} catch (err) {
+			this.usageErrorByComputer = {
+				...this.usageErrorByComputer,
+				[cid]: err instanceof Error ? err.message : 'Unable to read usage metrics'
+			};
+			return this.usageByComputer[cid] ?? null;
+		} finally {
+			this.usageRefreshing = { ...this.usageRefreshing, [cid]: false };
+		}
+	}
+
+	ensureUsageWarm(computerId?: string) {
+		const cid = computerId || this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		const cur = this.usageByComputer[cid];
+		if (!cur || (cur.providers.length === 0 && cur.installed_harnesses.length === 0)) {
+			void this.refreshUsage(cid, false);
+		}
+	}
+
 	async fetchDagTemplates() {
 		try {
 			const res = await this.rpc('dag.templates', {});
@@ -697,34 +957,39 @@ export class LatticeStore {
 		}
 	}
 
-	async loadDagTemplate(seatId: string, templateId: string) {
-		await this.rpc('dag.load', { target: seatId, template: templateId });
+	async loadDagTemplate(paneKey: string, templateId: string) {
+		const { computerId, seatId } = this.parsePaneKey(paneKey);
+		await this.rpcFor(computerId, 'dag.load', { target: seatId, template: templateId });
 	}
 
-	async clearPaneDag(seatId: string) {
-		await this.rpc('dag.rm', { target: seatId });
+	async clearPaneDag(paneKey: string) {
+		const { computerId, seatId } = this.parsePaneKey(paneKey);
+		await this.rpcFor(computerId, 'dag.rm', { target: seatId });
 	}
 
-	async resetPaneDag(seatId: string, empty = false) {
-		await this.rpc('dag.reset', { target: seatId, empty });
+	async resetPaneDag(paneKey: string, empty = false) {
+		const { computerId, seatId } = this.parsePaneKey(paneKey);
+		await this.rpcFor(computerId, 'dag.reset', { target: seatId, empty });
 	}
 
 	async dagNodeAction(
-		seatId: string,
+		paneKey: string,
 		action: 'start' | 'done' | 'fail' | 'skip' | 'note',
 		nodeId: string,
 		text?: string
 	) {
+		const { computerId, seatId } = this.parsePaneKey(paneKey);
 		const params: Record<string, unknown> = { target: seatId, node: nodeId };
 		if (text !== undefined) {
 			if (action === 'note') params.note = text;
 			else params.result = text;
 		}
-		await this.rpc(`dag.${action}`, params);
+		await this.rpcFor(computerId, `dag.${action}`, params);
 	}
 
-	async dagReworkNode(seatId: string, nodeId: string, reason: string, rerunDownstream = true) {
-		await this.rpc('dag.rework', {
+	async dagReworkNode(paneKey: string, nodeId: string, reason: string, rerunDownstream = true) {
+		const { computerId, seatId } = this.parsePaneKey(paneKey);
+		await this.rpcFor(computerId, 'dag.rework', {
 			target: seatId,
 			node: nodeId,
 			reason: reason || 'rework requested',
@@ -732,8 +997,9 @@ export class LatticeStore {
 		});
 	}
 
-	async dagAddNode(seatId: string, id: string, title: string, deps: string[] = []) {
-		await this.rpc('dag.add', {
+	async dagAddNode(paneKey: string, id: string, title: string, deps: string[] = []) {
+		const { computerId, seatId } = this.parsePaneKey(paneKey);
+		await this.rpcFor(computerId, 'dag.add', {
 			target: seatId,
 			id,
 			title: title || id,
@@ -741,11 +1007,12 @@ export class LatticeStore {
 		});
 	}
 
-	async refreshPaneDag(seatId: string) {
+	async refreshPaneDag(paneKey: string) {
 		try {
-			const res = await this.rpc('dag.status', { target: seatId });
+			const { computerId, seatId } = this.parsePaneKey(paneKey);
+			const res = await this.rpcFor(computerId, 'dag.status', { target: seatId });
 			if (res?.dag) {
-				this.paneDags = { ...this.paneDags, [seatId]: res.dag };
+				this.paneDags = { ...this.paneDags, [paneKey]: res.dag };
 			}
 		} catch {
 			/* ignore */
@@ -768,6 +1035,7 @@ export class LatticeStore {
 	) {
 		const now = Date.now();
 		let recoveredActiveRemote = false;
+		const newlyConnectedRemotes: string[] = [];
 		for (const comp of this.computers) {
 			const st = states[comp.id];
 			if (!st) continue;
@@ -780,19 +1048,21 @@ export class LatticeStore {
 			comp.retryInMs = st.retry_in_ms ?? null;
 			comp.retryDeadlineAt = st.retry_in_ms != null ? now + st.retry_in_ms : null;
 			if (st.last_seen_at) comp.lastSeenAt = st.last_seen_at;
-			if (
-				comp.id === this.activeComputerId &&
-				!comp.isLocal &&
-				prevStatus &&
-				prevStatus !== 'connected' &&
-				st.status === 'connected'
-			) {
-				recoveredActiveRemote = true;
+			if (!comp.isLocal && st.status === 'connected' && prevStatus !== 'connected') {
+				newlyConnectedRemotes.push(comp.id);
+				if (comp.id === this.activeComputerId) {
+					recoveredActiveRemote = true;
+				}
+			}
+		}
+		if (newlyConnectedRemotes.length > 0) {
+			this.syncRemoteMachines();
+			for (const cid of newlyConnectedRemotes) {
+				void this.refreshMachine(cid, { silent: true });
 			}
 		}
 		if (recoveredActiveRemote) {
 			this.activeComputerError = null;
-			void this.refresh({ silent: true });
 			for (const api of this.terminalApis.values()) {
 				api.retryNow?.();
 			}
@@ -1018,17 +1288,20 @@ export class LatticeStore {
 		playAgentChime(notif.kind, `${notif.seatId}:${notif.kind}`);
 	}
 
-	receivePushedNotification(raw: Record<string, unknown>) {
-		const seatId = String(raw.seat_id || raw.seatId || '');
+	receivePushedNotification(raw: Record<string, unknown>, computerId = 'local') {
+		const rawSeatId = String(raw.seat_id || raw.seatId || '');
+		const seatId = rawSeatId ? this.scopePaneId(computerId, rawSeatId) : '';
 		const loc = seatId ? this.findPaneLocation(seatId) : null;
 		const kind = (['done', 'blocked', 'error', 'ended'].includes(String(raw.kind || ''))
 			? String(raw.kind)
 			: 'done') as AgentNotificationKind;
 		const now = Date.now();
+		const rawWsId = String(raw.workspace_id || '');
+		const scopedWsId = rawWsId ? this.scopeWorkspaceId(computerId, rawWsId) : loc?.ws.id || '';
 		this.pushAgentNotification({
 			id: `notif-push-${now}-${Math.random().toString(36).slice(2, 6)}`,
 			seatId: seatId || `custom-${now}`,
-			workspaceId: String(raw.workspace_id || loc?.ws.id || ''),
+			workspaceId: scopedWsId,
 			workspaceName: String(raw.workspace_name || loc?.ws.name || ''),
 			tabId: String(raw.tab_id || loc?.tab.id || ''),
 			tabTitle: String(raw.title || loc?.pane.name || loc?.tab.title || 'Lattice'),
@@ -1057,19 +1330,25 @@ export class LatticeStore {
 		this.agentNotifications = this.agentNotifications.filter((n) => n.id !== id);
 	}
 
-	applyServerAgentStatuses(statuses: Record<string, ServerAgentStatus>, isInitialSeed = false) {
+	applyServerAgentStatuses(
+		statuses: Record<string, ServerAgentStatus>,
+		isInitialSeed = false,
+		computerId = 'local'
+	) {
 		const entries = Object.entries(statuses);
 		if (entries.length === 0) return;
 		// O(N) lookup map instead of O(N^2) nested findPane per status entry
 		const paneById = new Map<string, Pane>();
 		for (const ws of this.workspaces) {
+			if (ws.computerId !== computerId) continue;
 			for (const tab of ws.tabs) {
 				for (const p of tab.panes) {
 					paneById.set(p.id, p);
 				}
 			}
 		}
-		for (const [seatId, st] of entries) {
+		for (const [rawSeatId, st] of entries) {
+			const seatId = this.scopePaneId(computerId, rawSeatId);
 			const pane = paneById.get(seatId);
 			if (!pane || !st) continue;
 			const nextStatus: Pane['status'] =
@@ -1100,14 +1379,15 @@ export class LatticeStore {
 		}
 	}
 
-	markPaneSeen(seatId: string) {
-		const pane = this.findPane(seatId);
+	markPaneSeen(paneKey: string) {
+		const { computerId, seatId } = this.parsePaneKey(paneKey);
+		const pane = this.findPane(paneKey);
 		if (pane && pane.status === 'done') {
 			pane.status = 'idle';
 			pane.statusMessage = undefined;
 		}
 		if (typeof fetch !== 'undefined' && seatId && seatId !== 'pending') {
-			void fetch(`${this.apiPrefix()}api/pane/seen`, {
+			void fetch(`${this.apiPrefixFor(computerId)}api/pane/seen`, {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({ seat_id: seatId })
@@ -1257,6 +1537,7 @@ export class LatticeStore {
 		await this.refresh();
 		initAgentChimeAudio();
 		this.connectPresence();
+		this.syncRemoteMachines();
 		this.ensureFallbackRefreshLoop();
 		return body.device as EnrolledDevice;
 	}
@@ -1302,6 +1583,7 @@ export class LatticeStore {
 			ssh?: string;
 			tailcat?: string;
 			endpoint?: string;
+			remote_port?: number;
 			tunnel_open?: boolean;
 			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
 			daemon_ok?: boolean;
@@ -1318,6 +1600,7 @@ export class LatticeStore {
 					: machine.tailcat || machine.endpoint || 'tailcat',
 			isLocal: false,
 			mode: machine.mode === 'ssh' ? 'ssh' : 'tailcat',
+			remotePort: Number(machine.remote_port) || 7330,
 			tunnelOpen: machine.tunnel_open,
 			status: machine.status ?? (machine.tunnel_open ? 'connected' : 'offline'),
 			daemonOk: machine.daemon_ok,
@@ -1337,7 +1620,7 @@ export class LatticeStore {
 			{
 				id: 'local',
 				label: localLabel,
-				tunnelId: isLoopback ? '127.0.0.1:7327' : host,
+				tunnelId: isLoopback ? '127.0.0.1:7330' : host,
 				isLocal: true,
 				mode: 'local',
 				tunnelOpen: true,
@@ -1352,6 +1635,7 @@ export class LatticeStore {
 		if (!this.computers.some((c) => c.id === this.activeComputerId)) {
 			this.activeComputerId = 'local';
 		}
+		this.syncRemoteMachines();
 	}
 
 	async loadComputers() {
@@ -1403,27 +1687,57 @@ export class LatticeStore {
 
 	private refreshAbort: AbortController | null = null;
 
+	async refreshMachine(computerId: string, opts: { silent?: boolean } = {}) {
+		const cid = computerId || 'local';
+		if (cid !== 'local' && this.remoteRefreshInFlight.has(cid)) return;
+		if (cid !== 'local') this.remoteRefreshInFlight.add(cid);
+		try {
+			const doc = (await this.rpcFor(cid, 'session.get', {})) as SessionDoc;
+			if (!this.computers.some((c) => c.id === cid)) return;
+			if (this.activeComputerId === cid) {
+				this.activeComputerError = null;
+			}
+			this.applySessionDocFor(cid, doc, null);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'daemon unavailable';
+			if (this.activeComputerId === cid) {
+				this.activeComputerError = msg;
+			}
+			if (!opts.silent) this.showToast(msg);
+		} finally {
+			if (cid !== 'local') this.remoteRefreshInFlight.delete(cid);
+		}
+	}
+
 	async refresh(opts: { silent?: boolean } = {}) {
 		this.refreshAbort?.abort();
 		const ctrl = new AbortController();
 		this.refreshAbort = ctrl;
 		this.refreshing = true;
-		const reqComputerId = this.activeComputerId;
+		const reqComputerId = this.activeComputerId || 'local';
 		const reqSeq = ++this.refreshSeq;
 		try {
-			const doc = (await this.rpc('session.get', {}, ctrl.signal)) as {
-				workspaces?: SessionWorkspace[];
-			};
-			// Discard stale responses if the user switched computers while this RPC was in flight
-			if (this.activeComputerId !== reqComputerId || reqSeq !== this.refreshSeq) return;
-			this.activeComputerError = null;
-			this.applySessionDoc(doc, null);
+			const doc = (await this.rpcFor(reqComputerId, 'session.get', {}, ctrl.signal)) as SessionDoc;
+			if (reqSeq !== this.refreshSeq) return;
+			if (this.activeComputerId === reqComputerId) {
+				this.activeComputerError = null;
+			}
+			this.applySessionDocFor(reqComputerId, doc, null);
+			// Also refresh any other connected remote machines in background
+			for (const comp of this.computers) {
+				if (comp.id === reqComputerId) continue;
+				if (comp.isLocal || comp.status === 'connected') {
+					void this.refreshMachine(comp.id, { silent: true });
+				}
+			}
 		} catch (err) {
-			if (ctrl.signal.aborted || this.activeComputerId !== reqComputerId || reqSeq !== this.refreshSeq) {
+			if (ctrl.signal.aborted || reqSeq !== this.refreshSeq) {
 				return;
 			}
 			const msg = err instanceof Error ? err.message : 'daemon unavailable';
-			this.activeComputerError = msg;
+			if (this.activeComputerId === reqComputerId) {
+				this.activeComputerError = msg;
+			}
 			if (!opts.silent) this.showToast(msg);
 		} finally {
 			if (reqSeq === this.refreshSeq) {
@@ -1433,45 +1747,79 @@ export class LatticeStore {
 		}
 	}
 
-	private applySessionDoc(
+	private applySessionDocFor(
+		computerId: string,
 		doc: SessionDoc | null | undefined,
 		explicitFocus: { workspaceId?: string; tabId?: string; paneId?: string } | null
 	) {
+		const cid = computerId || 'local';
 		const incoming: SessionWorkspace[] = doc?.workspaces || [];
 		if (incoming.length === 0) return;
-		if (typeof doc?.ui?.sidebar_width === 'number' && Number.isFinite(doc.ui.sidebar_width)) {
+		if (cid === 'local' && typeof doc?.ui?.sidebar_width === 'number' && Number.isFinite(doc.ui.sidebar_width)) {
 			const serverW = Math.round(Math.max(180, Math.min(480, doc.ui.sidebar_width)));
 			if (serverW !== this.sidebarWidth) {
 				this.sidebarWidth = serverW;
 			}
 		}
+		const prevMachineList = this.machineWorkspaces.get(cid) ?? [];
+		const prevByRawId = new Map(prevMachineList.map((ws) => [ws.rawId, ws]));
+		const nextMachineWorkspaces = incoming.map((ws) =>
+			this.reconcileWorkspace(ws, prevByRawId.get(ws.id), cid)
+		);
+		this.machineWorkspaces.set(cid, nextMachineWorkspaces);
+		const scopedFocus =
+			explicitFocus?.workspaceId
+				? {
+						workspaceId: this.scopeWorkspaceId(cid, explicitFocus.workspaceId),
+						tabId: explicitFocus.tabId,
+						paneId: explicitFocus.paneId ? this.scopePaneId(cid, explicitFocus.paneId) : undefined
+					}
+				: null;
+		this.rebuildMergedWorkspaces(scopedFocus);
+	}
+
+	private rebuildMergedWorkspaces(
+		explicitFocus: { workspaceId?: string; tabId?: string; paneId?: string } | null
+	) {
 		const prevActiveIdx = this.workspaces.findIndex((ws) => ws.id === this.activeWorkspaceId);
-		const prevById = new Map(this.workspaces.map((ws) => [ws.id, ws]));
-		const nextWorkspaces = incoming.map((ws) => this.reconcileWorkspace(ws, prevById.get(ws.id)));
+		const merged: WorkspaceItem[] = [];
+		const seenCids = new Set<string>();
+		for (const comp of this.computers) {
+			seenCids.add(comp.id);
+			const list = this.machineWorkspaces.get(comp.id);
+			if (list && list.length > 0) merged.push(...list);
+		}
+		for (const [cid, list] of this.machineWorkspaces.entries()) {
+			if (!seenCids.has(cid) && list.length > 0) merged.push(...list);
+		}
+		if (merged.length === 0) return;
 		const sameWsOrder =
-			nextWorkspaces.length === this.workspaces.length &&
-			nextWorkspaces.every((w, i) => w === this.workspaces[i]);
+			merged.length === this.workspaces.length &&
+			merged.every((w, i) => w === this.workspaces[i]);
 		if (!sameWsOrder) {
-			this.workspaces = nextWorkspaces;
+			this.workspaces = merged;
 		}
 		if (!this.restoredSessionSelection) {
-			this.restoredSessionSelection = true;
 			const savedSel = loadSavedSelection();
 			if (savedSel?.workspaceId && this.workspaces.some((w) => w.id === savedSel.workspaceId)) {
+				this.restoredSessionSelection = true;
 				this.activeWorkspaceId = savedSel.workspaceId;
 				const ws = this.workspaces.find((w) => w.id === savedSel.workspaceId);
-				if (ws && savedSel.tabId && ws.tabs.some((t) => t.id === savedSel.tabId)) {
-					ws.activeTabId = savedSel.tabId;
-					const tab = ws.tabs.find((t) => t.id === savedSel.tabId);
-					if (tab && savedSel.paneId && tab.panes.some((p) => p.id === savedSel.paneId)) {
-						tab.activePaneId = savedSel.paneId;
+				if (ws) {
+					this.activeComputerId = ws.computerId;
+					if (savedSel.tabId && ws.tabs.some((t) => t.id === savedSel.tabId)) {
+						ws.activeTabId = savedSel.tabId;
+						const tab = ws.tabs.find((t) => t.id === savedSel.tabId);
+						if (tab && savedSel.paneId && tab.panes.some((p) => p.id === savedSel.paneId)) {
+							tab.activePaneId = savedSel.paneId;
+						}
 					}
 				}
+			} else if (!savedSel?.workspaceId || !savedSel.workspaceId.includes('/')) {
+				this.restoredSessionSelection = true;
 			}
 		}
 		if (!this.workspaces.some((ws) => ws.id === this.activeWorkspaceId)) {
-			// Fall back to the most recently visited surviving workspace (or nearest sibling)
-			// instead of blindly jumping to workspaces[0] and colliding with other users' open harness.
 			let fallbackId: string | null = null;
 			for (let i = this.workspaceHistory.length - 1; i >= 0; i--) {
 				const cand = this.workspaceHistory[i];
@@ -1486,9 +1834,11 @@ export class LatticeStore {
 			}
 			this.activeWorkspaceId = fallbackId || this.workspaces[0].id;
 		}
+		const activeWs = this.workspaces.find((ws) => ws.id === this.activeWorkspaceId) ?? this.workspaces[0];
+		if (activeWs && this.activeComputerId !== activeWs.computerId) {
+			this.activeComputerId = activeWs.computerId;
+		}
 		this.recordWorkspaceVisit(this.activeWorkspaceId);
-		// Never hijack this user's view on background/other-user mutations — only jump if
-		// an explicit focus directive targeted THIS viewer session.
 		if (explicitFocus?.workspaceId) {
 			this.commitSelection(explicitFocus.workspaceId, explicitFocus.tabId, explicitFocus.paneId);
 		} else {
@@ -1501,44 +1851,54 @@ export class LatticeStore {
 
 	/**
 	 * Granular in-place structural reconciliation: preserves existing Svelte `$state` proxy
-	 * identities for untouched workspaces, tabs, and panes so background `session_snapshot`
-	 * broadcasts cause ZERO reactive churn on unaffected TerminalPanes.
+	 * identities for untouched workspaces, tabs, and panes across ALL connected machines so
+	 * background `session_snapshot` broadcasts cause ZERO reactive churn on unaffected TerminalPanes.
 	 */
-	private reconcileWorkspace(ws: SessionWorkspace, prev: WorkspaceItem | undefined): WorkspaceItem {
+	private reconcileWorkspace(
+		ws: SessionWorkspace,
+		prev: WorkspaceItem | undefined,
+		computerId = 'local'
+	): WorkspaceItem {
+		const scopedWsId = this.scopeWorkspaceId(computerId, ws.id);
 		const nextName = ws.name || ws.id;
 		const nextPath = ws.cwd || '';
 		if (prev) {
 			const prevTabsById = new Map(prev.tabs.map((t) => [t.id, t]));
-			const nextTabs = (ws.tabs || []).map((t) => this.reconcileTab(t, prevTabsById.get(t.id)));
+			const nextTabs = (ws.tabs || []).map((t) =>
+				this.reconcileTab(t, prevTabsById.get(t.id), computerId)
+			);
 			const sameTabOrder =
 				nextTabs.length === prev.tabs.length &&
 				nextTabs.every((t, i) => t === prev.tabs[i]);
 			if (!sameTabOrder) prev.tabs = nextTabs;
 			if (prev.name !== nextName) prev.name = nextName;
 			if (prev.path !== nextPath) prev.path = nextPath;
-			if (prev.computerId !== this.activeComputerId) prev.computerId = this.activeComputerId;
+			if (prev.computerId !== computerId) prev.computerId = computerId;
+			if (prev.rawId !== ws.id) prev.rawId = ws.id;
 			if (!prev.tabs.some((t) => t.id === prev.activeTabId) && prev.tabs[0]) {
 				prev.activeTabId = prev.tabs[0].id;
 			}
 			return prev;
 		}
-		const tabs = (ws.tabs || []).map((tab) => this.reconcileTab(tab, undefined));
+		const tabs = (ws.tabs || []).map((tab) => this.reconcileTab(tab, undefined, computerId));
 		return {
-			id: ws.id,
+			id: scopedWsId,
+			rawId: ws.id,
 			code: ws.id,
 			name: nextName,
-			computerId: this.activeComputerId,
+			computerId,
 			path: nextPath,
 			tabs,
 			activeTabId: tabs[0]?.id ?? ''
 		};
 	}
 
-	private reconcileTab(tab: SessionTab, prevTab: Tab | undefined): Tab {
+	private reconcileTab(tab: SessionTab, prevTab: Tab | undefined, computerId = 'local'): Tab {
 		const prevPanesById = prevTab ? new Map(prevTab.panes.map((p) => [p.id, p])) : null;
-		const nextPanes = (tab.panes || []).map((pane) =>
-			this.reconcilePane(pane, prevPanesById?.get(pane.seat_id))
-		);
+		const nextPanes = (tab.panes || []).map((pane) => {
+			const scopedPaneId = this.scopePaneId(computerId, pane.seat_id);
+			return this.reconcilePane(pane, prevPanesById?.get(scopedPaneId), computerId);
+		});
 		const kind: PaneKind = nextPanes.some((pane) => pane.kind === 'agent') ? 'agent' : 'shell';
 		const rawTitle = tab.name || tab.id;
 		const primary = nextPanes[0];
@@ -1602,7 +1962,8 @@ export class LatticeStore {
 		};
 	}
 
-	private reconcilePane(pane: SessionPane, prev: Pane | undefined): Pane {
+	private reconcilePane(pane: SessionPane, prev: Pane | undefined, computerId = 'local'): Pane {
+		const scopedPaneId = this.scopePaneId(computerId, pane.seat_id);
 		const program = pane.live_program || pane.program || 'sh';
 		const info = harnessOf(program);
 		const serverState = pane.agent_status?.state;
@@ -1632,11 +1993,12 @@ export class LatticeStore {
 			if (prev.kind !== info.kind) prev.kind = info.kind;
 			if (prev.status !== nextStatus) prev.status = nextStatus;
 			if (prev.statusMessage !== nextMsg) prev.statusMessage = nextMsg;
+			if (prev.seat !== pane.seat_id) prev.seat = pane.seat_id;
 			return prev;
 		}
 
 		return {
-			id: pane.seat_id,
+			id: scopedPaneId,
 			code: pane.id || pane.seat_id,
 			title: pane.seat_id,
 			name: pane.name?.trim() || undefined,
@@ -1857,9 +2219,13 @@ export class LatticeStore {
 	setTabLayout(workspaceId: string, tabId: string, layout: PaneLayout) {
 		const ws = this.workspaces.find((w) => w.id === workspaceId);
 		const tab = ws?.tabs.find((t) => t.id === tabId);
-		if (!tab) return;
+		if (!ws || !tab) return;
 		tab.layout = layout;
-		void this.rpc('session.tab.layout', { workspace_id: workspaceId, tab_id: tabId, layout }).catch(() => {});
+		void this.rpcFor(ws.computerId, 'session.tab.layout', {
+			workspace_id: ws.rawId,
+			tab_id: tabId,
+			layout
+		}).catch(() => {});
 	}
 
 	saveTabSplitRatios(
@@ -1873,13 +2239,14 @@ export class LatticeStore {
 	) {
 		const ws = this.workspaces.find((w) => w.id === workspaceId);
 		const tab = ws?.tabs.find((t) => t.id === tabId);
+		if (!ws) return;
 		if (tab) {
 			if (patch.layout) tab.layout = patch.layout;
 			if (patch.ratios) tab.ratios = patch.ratios;
 			if (patch.gridRatios) tab.gridRatios = { ...patch.gridRatios };
 		}
-		void this.rpc('session.tab.layout', {
-			workspace_id: workspaceId,
+		void this.rpcFor(ws.computerId, 'session.tab.layout', {
+			workspace_id: ws.rawId,
 			tab_id: tabId,
 			...(patch.layout ? { layout: patch.layout } : {}),
 			...(patch.ratios ? { ratios: patch.ratios } : {}),
@@ -1943,6 +2310,10 @@ export class LatticeStore {
 
 		if (wsChanged) {
 			this.activeWorkspaceId = ws.id;
+			if (ws.computerId && this.activeComputerId !== ws.computerId) {
+				this.activeComputerId = ws.computerId;
+				this.activeComputerError = null;
+			}
 			this.recordWorkspaceVisit(ws.id);
 		}
 		if (tabChanged) ws.activeTabId = targetTab.id;
@@ -1999,16 +2370,30 @@ export class LatticeStore {
 		this.showToast(`New sessions use ${model}`);
 	}
 
-	async createWorkspace(name: string) {
+	async createWorkspace(name: string, targetComputerId?: string) {
 		const trimmed = name.trim();
 		if (!trimmed) return;
+		const cid =
+			targetComputerId && this.computers.some((c) => c.id === targetComputerId)
+				? targetComputerId
+				: this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		const targetComp = this.computerById(cid);
 		try {
-			const prevRev = this.lastSessionRev;
-			await this.rpc('session.workspace.open', { name: trimmed });
-			await this.syncAfterMutation(prevRev);
-			const created = this.workspaces.find((ws) => ws.name === trimmed);
+			const prevRev = this.getMachineRev(cid);
+			const res = (await this.rpcFor(cid, 'session.workspace.open', { name: trimmed })) as {
+				workspace_id?: string;
+			};
+			await this.syncAfterMutation(prevRev, cid);
+			const scopedId = res?.workspace_id ? this.scopeWorkspaceId(cid, res.workspace_id) : null;
+			const created =
+				(scopedId ? this.workspaces.find((ws) => ws.id === scopedId) : undefined) ??
+				this.workspaces.find((ws) => ws.computerId === cid && ws.name === trimmed);
 			if (created) this.selectWorkspace(created.id);
-			this.showToast(`Created ${trimmed}`);
+			this.showToast(
+				this.hasMultipleConnectedMachines && targetComp
+					? `Created ${trimmed} on ${targetComp.label}`
+					: `Created ${trimmed}`
+			);
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not create workspace');
 		}
@@ -2020,20 +2405,24 @@ export class LatticeStore {
 		programOverride?: string,
 		workspaceIdOverride?: string
 	): Promise<void> {
-		const targetWsId = workspaceIdOverride || this.activeWorkspace.id;
+		const targetWs =
+			(workspaceIdOverride ? this.workspaces.find((w) => w.id === workspaceIdOverride) : undefined) ??
+			this.activeWorkspace;
+		if (!targetWs || targetWs.id === 'pending') return;
+		const cid = targetWs.computerId || 'local';
 		const program = programOverride || (kind === 'shell' ? 'sh' : this.preferred.program);
 		const preset = HARNESS_PRESETS.find((p) => p.program === program);
 		const name = customTitle?.trim() || (preset ? preset.label : kind === 'shell' ? 'shell' : program);
 		try {
-			const prevRev = this.lastSessionRev;
-			const created = (await this.rpc('session.tab.open', {
-				workspace_id: targetWsId,
+			const prevRev = this.getMachineRev(cid);
+			const created = (await this.rpcFor(cid, 'session.tab.open', {
+				workspace_id: targetWs.rawId,
 				name,
 				program
 			})) as { tab_id?: string };
-			await this.syncAfterMutation(prevRev);
+			await this.syncAfterMutation(prevRev, cid);
 			if (created.tab_id) {
-				this.selectTab(targetWsId, created.tab_id);
+				this.selectTab(targetWs.id, created.tab_id);
 			}
 			this.showToast(`Opened ${name}`);
 		} catch (err) {
@@ -2045,61 +2434,69 @@ export class LatticeStore {
 		const trimmed = name.trim();
 		if (!trimmed) return;
 		const ws = this.workspaces.find((w) => w.id === workspaceId);
-		const prevName = ws?.name;
-		if (ws) ws.name = trimmed;
+		if (!ws) return;
+		const cid = ws.computerId || 'local';
+		const prevName = ws.name;
+		ws.name = trimmed;
 		try {
-			const prevRev = this.lastSessionRev;
-			await this.rpc('session.workspace.rename', { workspace_id: workspaceId, name: trimmed });
-			await this.syncAfterMutation(prevRev);
+			const prevRev = this.getMachineRev(cid);
+			await this.rpcFor(cid, 'session.workspace.rename', { workspace_id: ws.rawId, name: trimmed });
+			await this.syncAfterMutation(prevRev, cid);
 			this.showToast(`Renamed workspace to ${trimmed}`);
 		} catch (err) {
-			if (ws && prevName !== undefined) ws.name = prevName;
+			ws.name = prevName;
 			this.showToast(err instanceof Error ? err.message : 'could not rename workspace');
 		}
 	}
 
 	async moveWorkspace(workspaceId: string, direction: 'up' | 'down') {
+		const ws = this.workspaces.find((w) => w.id === workspaceId);
+		if (!ws) return;
+		const cid = ws.computerId || 'local';
 		try {
-			const prevRev = this.lastSessionRev;
-			await this.rpc('session.workspace.move', { workspace_id: workspaceId, direction });
-			await this.syncAfterMutation(prevRev);
+			const prevRev = this.getMachineRev(cid);
+			await this.rpcFor(cid, 'session.workspace.move', { workspace_id: ws.rawId, direction });
+			await this.syncAfterMutation(prevRev, cid);
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not move workspace');
 		}
 	}
 
 	async closeWorkspace(workspaceId: string, opts: { force?: boolean } = {}) {
-		if (this.workspaces.length <= 1) {
-			this.showToast('Cannot close the last workspace');
+		const ws = this.workspaces.find((w) => w.id === workspaceId);
+		if (!ws) return;
+		const cid = ws.computerId || 'local';
+		const sameHostWorkspaces = this.workspaces.filter((w) => w.computerId === cid);
+		if (sameHostWorkspaces.length <= 1) {
+			this.showToast('Cannot close the last workspace on this host');
 			return;
 		}
-		const ws = this.workspaces.find((w) => w.id === workspaceId);
 		const others = this.otherViewersOnWorkspace(workspaceId);
 		if (!opts.force && others.length > 0) {
 			this.showToast(`In use by ${others.map((v) => v.name).join(', ')} — wait or Force close`);
 			this.promptForceClose({
 				kind: 'workspace',
-				label: ws?.name || workspaceId,
+				label: ws.name || workspaceId,
 				viewers: others,
 				onForce: () => this.closeWorkspace(workspaceId, { force: true })
 			});
 			return;
 		}
 		try {
-			const prevRev = this.lastSessionRev;
-			await this.rpc('session.workspace.close', {
-				workspace_id: workspaceId,
+			const prevRev = this.getMachineRev(cid);
+			await this.rpcFor(cid, 'session.workspace.close', {
+				workspace_id: ws.rawId,
 				session_id: this.selfPresence?.sessionId || '',
 				force: Boolean(opts.force)
 			});
-			await this.syncAfterMutation(prevRev);
+			await this.syncAfterMutation(prevRev, cid);
 			this.showToast(opts.force ? 'Force-closed workspace' : 'Closed workspace');
 		} catch (err) {
 			const e = err as Error & { reason?: string; viewers?: PresenceViewer[] };
 			if (!opts.force && (e.reason === 'viewer_conflict' || e.status === 409)) {
 				this.promptForceClose({
 					kind: 'workspace',
-					label: ws?.name || workspaceId,
+					label: ws.name || workspaceId,
 					viewers: e.viewers || others,
 					onForce: () => this.closeWorkspace(workspaceId, { force: true })
 				});
@@ -2112,17 +2509,19 @@ export class LatticeStore {
 		const trimmed = name.trim();
 		if (!trimmed) return;
 		const ws = this.workspaces.find((w) => w.id === workspaceId);
-		const tab = ws?.tabs.find((t) => t.id === tabId);
+		if (!ws) return;
+		const cid = ws.computerId || 'local';
+		const tab = ws.tabs.find((t) => t.id === tabId);
 		const prevTitle = tab?.title;
 		if (tab) tab.title = trimmed;
 		try {
-			const prevRev = this.lastSessionRev;
-			await this.rpc('session.tab.rename', {
-				workspace_id: workspaceId,
+			const prevRev = this.getMachineRev(cid);
+			await this.rpcFor(cid, 'session.tab.rename', {
+				workspace_id: ws.rawId,
 				tab_id: tabId,
 				name: trimmed
 			});
-			await this.syncAfterMutation(prevRev);
+			await this.syncAfterMutation(prevRev, cid);
 			this.showToast(`Renamed to ${trimmed}`);
 		} catch (err) {
 			if (tab && prevTitle !== undefined) tab.title = prevTitle;
@@ -2135,17 +2534,26 @@ export class LatticeStore {
 		tabId: string,
 		opts: { direction?: 'left' | 'right'; targetWorkspaceId?: string }
 	) {
+		const ws = this.workspaces.find((w) => w.id === workspaceId);
+		if (!ws) return;
+		const cid = ws.computerId || 'local';
+		const dst = opts.targetWorkspaceId
+			? this.workspaces.find((w) => w.id === opts.targetWorkspaceId)
+			: undefined;
+		if (dst && dst.computerId !== cid) {
+			this.showToast('Cannot move tabs across different machines');
+			return;
+		}
 		try {
-			const prevRev = this.lastSessionRev;
-			const params: Record<string, string> = { workspace_id: workspaceId, tab_id: tabId };
+			const prevRev = this.getMachineRev(cid);
+			const params: Record<string, string> = { workspace_id: ws.rawId, tab_id: tabId };
 			if (opts.direction) params.direction = opts.direction;
-			if (opts.targetWorkspaceId) params.target_workspace_id = opts.targetWorkspaceId;
-			await this.rpc('session.tab.move', params);
-			await this.syncAfterMutation(prevRev);
-			if (opts.targetWorkspaceId) {
-				this.selectTab(opts.targetWorkspaceId, tabId);
-				const dst = this.workspaces.find((w) => w.id === opts.targetWorkspaceId);
-				this.showToast(`Moved tab to ${dst?.name ?? opts.targetWorkspaceId}`);
+			if (dst) params.target_workspace_id = dst.rawId;
+			await this.rpcFor(cid, 'session.tab.move', params);
+			await this.syncAfterMutation(prevRev, cid);
+			if (dst) {
+				this.selectTab(dst.id, tabId);
+				this.showToast(`Moved tab to ${dst.name}`);
 			}
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not move tab');
@@ -2156,7 +2564,9 @@ export class LatticeStore {
 		const wsId = workspaceId ?? this.activeWorkspace.id;
 		const tId = tabId ?? this.activeTab.id;
 		const ws = this.workspaces.find((w) => w.id === wsId);
-		const tab = ws?.tabs.find((t) => t.id === tId);
+		if (!ws) return;
+		const cid = ws.computerId || 'local';
+		const tab = ws.tabs.find((t) => t.id === tId);
 		const others = this.otherViewersOnTab(wsId, tId);
 		if (!opts.force && others.length > 0) {
 			this.showToast(`In use by ${others.map((v) => v.name).join(', ')} — wait or Force close`);
@@ -2169,14 +2579,14 @@ export class LatticeStore {
 			return;
 		}
 		try {
-			const prevRev = this.lastSessionRev;
-			await this.rpc('session.tab.close', {
-				workspace_id: wsId,
+			const prevRev = this.getMachineRev(cid);
+			await this.rpcFor(cid, 'session.tab.close', {
+				workspace_id: ws.rawId,
 				tab_id: tId,
 				session_id: this.selfPresence?.sessionId || '',
 				force: Boolean(opts.force)
 			});
-			await this.syncAfterMutation(prevRev);
+			await this.syncAfterMutation(prevRev, cid);
 			this.showToast(opts.force ? 'Force-closed tab' : 'Closed tab');
 		} catch (err) {
 			const e = err as Error & { reason?: string; viewers?: PresenceViewer[] };
@@ -2193,23 +2603,28 @@ export class LatticeStore {
 	}
 
 	async addPane(layout: PaneLayout = 'split-h', kind?: PaneKind, programOverride?: string) {
+		const ws = this.activeWorkspace;
 		const tab = this.activeTab;
+		if (!ws || ws.id === 'pending') return;
 		if (tab.panes.length >= 4) {
 			this.showToast('Max 4 panes per tab');
 			return;
 		}
+		const cid = ws.computerId || 'local';
 		const paneKind = kind ?? 'shell';
 		const program = programOverride || (paneKind === 'shell' ? 'sh' : this.preferred.program);
 		try {
-			const prevRev = this.lastSessionRev;
-			const created = (await this.rpc('session.pane.open', {
-				workspace_id: this.activeWorkspace.id,
+			const prevRev = this.getMachineRev(cid);
+			const created = (await this.rpcFor(cid, 'session.pane.open', {
+				workspace_id: ws.rawId,
 				tab_id: tab.id,
 				program
 			})) as { seat_id?: string };
 			tab.layout = layout === 'single' ? 'split-h' : layout;
-			await this.syncAfterMutation(prevRev);
-			if (created.seat_id) this.focusPane(this.activeWorkspace.id, tab.id, created.seat_id);
+			await this.syncAfterMutation(prevRev, cid);
+			if (created.seat_id) {
+				this.focusPane(ws.id, tab.id, this.scopePaneId(cid, created.seat_id));
+			}
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not open pane');
 		}
@@ -2217,28 +2632,34 @@ export class LatticeStore {
 
 	async renamePane(target: string, name: string) {
 		const trimmed = name.trim();
-		// Optimistic 0ms update across sidebar, pane header, and agents list
+		let matchedWs: WorkspaceItem | null = null;
 		let matchedPane: Pane | null = null;
 		let prevName: string | undefined;
 		for (const ws of this.workspaces) {
 			for (const tab of ws.tabs) {
 				for (const pn of tab.panes) {
 					if (pn.id === target || `${ws.code}:${tab.code}:${pn.code}` === target) {
+						matchedWs = ws;
 						matchedPane = pn;
 						prevName = pn.name;
 						pn.name = trimmed || undefined;
+						break;
 					}
 				}
+				if (matchedPane) break;
 			}
+			if (matchedPane) break;
 		}
+		const cid = matchedWs?.computerId || this.parsePaneKey(target).computerId;
+		const rpcTarget = matchedPane?.seat || this.parsePaneKey(target).seatId;
 		try {
-			const prevRev = this.lastSessionRev;
-			await this.rpc('session.pane.rename', {
-				target,
+			const prevRev = this.getMachineRev(cid);
+			await this.rpcFor(cid, 'session.pane.rename', {
+				target: rpcTarget,
 				name: trimmed,
 				clear: trimmed.length === 0
 			});
-			await this.syncAfterMutation(prevRev);
+			await this.syncAfterMutation(prevRev, cid);
 			this.showToast(trimmed ? `Named pane "${trimmed}"` : 'Reset pane to auto harness name');
 		} catch (err) {
 			if (matchedPane) matchedPane.name = prevName;
@@ -2250,19 +2671,39 @@ export class LatticeStore {
 		target: string,
 		opts: { direction?: 'left' | 'right'; targetWorkspaceId?: string; index?: number }
 	) {
+		const loc =
+			this.findPaneLocation(target) ||
+			(() => {
+				for (const ws of this.workspaces) {
+					for (const tab of ws.tabs) {
+						for (const p of tab.panes) {
+							if (`${ws.code}:${tab.code}:${p.code}` === target) return { ws, tab, pane: p };
+						}
+					}
+				}
+				return null;
+			})();
+		const cid = loc?.ws.computerId || this.parsePaneKey(target).computerId;
+		const rpcTarget = loc?.pane.seat || this.parsePaneKey(target).seatId;
+		const dst = opts.targetWorkspaceId
+			? this.workspaces.find((w) => w.id === opts.targetWorkspaceId)
+			: undefined;
+		if (dst && dst.computerId !== cid) {
+			this.showToast('Cannot move panes across different machines');
+			return;
+		}
 		try {
-			const prevRev = this.lastSessionRev;
-			const params: Record<string, string> = { target };
+			const prevRev = this.getMachineRev(cid);
+			const params: Record<string, string> = { target: rpcTarget };
 			if (opts.direction) params.direction = opts.direction;
-			if (opts.targetWorkspaceId) params.target_workspace_id = opts.targetWorkspaceId;
+			if (dst) params.target_workspace_id = dst.rawId;
 			if (typeof opts.index === 'number' && Number.isInteger(opts.index)) {
 				params.index = String(opts.index);
 			}
-			await this.rpc('session.pane.move', params);
-			await this.syncAfterMutation(prevRev);
-			if (opts.targetWorkspaceId) {
-				const dst = this.workspaces.find((w) => w.id === opts.targetWorkspaceId);
-				this.showToast(`Moved pane to ${dst?.name ?? opts.targetWorkspaceId}`);
+			await this.rpcFor(cid, 'session.pane.move', params);
+			await this.syncAfterMutation(prevRev, cid);
+			if (dst) {
+				this.showToast(`Moved pane to ${dst.name}`);
 			}
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not move pane');
@@ -2283,6 +2724,8 @@ export class LatticeStore {
 				}
 				return null;
 			})();
+		const cid = loc?.ws.computerId || this.parsePaneKey(target).computerId;
+		const rpcTarget = loc?.pane.seat || this.parsePaneKey(target).seatId;
 		const others = loc
 			? this.otherViewersOnPane(loc.ws.id, loc.tab.id, loc.pane.id)
 			: this.viewers.filter((v) => v.paneId === target && this.isOtherBlockingViewer(v));
@@ -2298,13 +2741,13 @@ export class LatticeStore {
 			return;
 		}
 		try {
-			const prevRev = this.lastSessionRev;
-			await this.rpc('session.pane.close', {
-				target,
+			const prevRev = this.getMachineRev(cid);
+			await this.rpcFor(cid, 'session.pane.close', {
+				target: rpcTarget,
 				session_id: this.selfPresence?.sessionId || '',
 				force: Boolean(opts.force)
 			});
-			await this.syncAfterMutation(prevRev);
+			await this.syncAfterMutation(prevRev, cid);
 			this.showToast(opts.force ? 'Force-closed pane' : 'Closed pane');
 		} catch (err) {
 			const e = err as Error & { reason?: string; viewers?: PresenceViewer[] };
@@ -2341,15 +2784,17 @@ export class LatticeStore {
 
 	selectComputer(computerId: string) {
 		if (!this.computers.some((computer) => computer.id === computerId)) return;
-		this.refreshAbort?.abort();
-		explorerStore.clearAll();
 		this.activeComputerId = computerId;
 		this.activeComputerError = null;
-		this.mountedTabKeys = [];
-		this.prewarmScheduled = false;
-		this.workspaces = [blankWorkspace()];
-		this.activeWorkspaceId = 'pending';
-		void this.refresh({ silent: true });
+		const hostWs = this.workspaces.find((ws) => ws.computerId === computerId);
+		if (hostWs) {
+			this.commitSelection(hostWs.id);
+		} else {
+			void this.refreshMachine(computerId, { silent: true }).then(() => {
+				const loaded = this.workspaces.find((ws) => ws.computerId === computerId);
+				if (loaded) this.commitSelection(loaded.id);
+			});
+		}
 		this.showToast(`Target: ${this.activeComputer.label}`);
 	}
 
@@ -2357,16 +2802,21 @@ export class LatticeStore {
 		this.selectComputer('local');
 	}
 
-	findComputerConflict(mode: 'ssh' | 'tailcat', label: string, target: string): Computer | null {
+	findComputerConflict(
+		mode: 'ssh' | 'tailcat',
+		label: string,
+		target: string,
+		remotePort = 7330
+	): Computer | null {
 		const normLabel = label.trim().toLowerCase();
-		const normTarget = normalizeHostToken(mode, target);
+		const normTarget = normalizeHostToken(mode, target, remotePort);
 		for (const comp of this.computers) {
 			if (comp.isLocal) continue;
 			if (normLabel && comp.label.trim().toLowerCase() === normLabel) {
 				return comp;
 			}
 			const existingMode = comp.mode === 'ssh' ? 'ssh' : 'tailcat';
-			const existingHost = normalizeHostToken(existingMode, comp.tunnelId);
+			const existingHost = normalizeHostToken(existingMode, comp.tunnelId, comp.remotePort ?? 7330);
 			if (normTarget && existingHost && normTarget === existingHost) {
 				return comp;
 			}
@@ -2374,11 +2824,12 @@ export class LatticeStore {
 		return null;
 	}
 
-	async addComputer(mode: 'ssh' | 'tailcat', label: string, target: string) {
+	async addComputer(mode: 'ssh' | 'tailcat', label: string, target: string, remotePort = 7330) {
 		const cleanLabel = label.trim();
 		const cleanTarget = target.trim();
+		const portNum = Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535 ? remotePort : 7330;
 		if (!cleanLabel || !cleanTarget) return;
-		const conflict = this.findComputerConflict(mode, cleanLabel, cleanTarget);
+		const conflict = this.findComputerConflict(mode, cleanLabel, cleanTarget, portNum);
 		if (conflict) {
 			const existingMethod = conflict.mode === 'tailcat' ? 'Tailcat' : 'SSH';
 			const requestedMethod = mode === 'tailcat' ? 'Tailcat' : 'SSH';
@@ -2390,8 +2841,8 @@ export class LatticeStore {
 		}
 		const body =
 			mode === 'ssh'
-				? { mode, label: cleanLabel, ssh: cleanTarget, remote_port: 7330 }
-				: { mode, label: cleanLabel, tailcat: cleanTarget, remote_port: 7330 };
+				? { mode, label: cleanLabel, ssh: cleanTarget, remote_port: portNum }
+				: { mode, label: cleanLabel, tailcat: cleanTarget, remote_port: portNum };
 		const res = await fetch('/api/machines', {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
@@ -2401,7 +2852,10 @@ export class LatticeStore {
 		if (!res.ok) throw new Error(payload.error || res.statusText);
 		this.addComputerOpen = false;
 		await this.loadComputers();
-		if (payload.id) this.selectComputer(payload.id);
+		if (payload.id) {
+			await this.refreshMachine(payload.id, { silent: true });
+			this.selectComputer(payload.id);
+		}
 		this.showToast(mode === 'ssh' ? `SSH ${cleanLabel}` : `Tailcat ${cleanLabel}`);
 	}
 

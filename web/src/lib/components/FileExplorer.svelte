@@ -87,7 +87,8 @@
 
 	let activeVisible = $derived(open && layerActive);
 	let state: PaneExplorerState = $derived(explorerStore.ensure(pane.id));
-	let prefix = $derived(lattice.apiPrefix());
+	let prefix = $derived(lattice.apiPrefixFor(ws.computerId));
+	let remoteSeatId = $derived(pane.seat || pane.id);
 
 	let loading = $state(false);
 	let errorMsg = $state<string | null>(null);
@@ -276,7 +277,7 @@
 		// 0ms INSTANT LRU CACHE PAINT before network revalidation!
 		const instantHit = targetPath
 			? getCachedFsDir(prefix, targetPath, hidden)
-			: getCachedSeatDir(prefix, pane.id, hidden);
+			: getCachedSeatDir(prefix, remoteSeatId, hidden);
 		if (instantHit) {
 			errorMsg = null;
 			errorParent = null;
@@ -301,7 +302,7 @@
 		try {
 			const res = await listFsDir(prefix, {
 				path: targetPath,
-				seatId: pane.id,
+				seatId: remoteSeatId,
 				fallbackCwd,
 				hidden,
 				skipEtag: opts.skipEtag,
@@ -580,7 +581,7 @@
 			title: paths.length === 1 ? `Delete ${label}?` : `Delete ${paths.length} items?`,
 			label: `Delete ${label}`,
 			value: 'confirm',
-			description: `This permanently deletes ${paths.length === 1 ? label : `${paths.length} selected items`} on ${lattice.activeComputer.label}.`,
+			description: `This permanently deletes ${paths.length === 1 ? label : `${paths.length} selected items`} on ${lattice.computerById(ws.computerId)?.label ?? lattice.activeComputer.label}.`,
 			confirmLabel: 'Delete',
 			onConfirm: async () => {
 				try {

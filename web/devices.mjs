@@ -43,10 +43,11 @@ export const DEVICE_COLORS = [
 ]
 
 export function defaultDevicesFile() {
-	return (
-		process.env.LATTICE_DEVICES ||
-		path.join(process.env.HOME || '/tmp', '.local/state/lattice/web/devices.json')
-	)
+	if (process.env.LATTICE_DEVICES) return process.env.LATTICE_DEVICES
+	const stateDir =
+		process.env.LATTICE_STATE_DIR ||
+		path.join(process.env.XDG_STATE_HOME || path.join(process.env.HOME || '/tmp', '.local/state'), 'lattice')
+	return path.join(stateDir, 'web/devices.json')
 }
 
 export function hashToken(token) {
