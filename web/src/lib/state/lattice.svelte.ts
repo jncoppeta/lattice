@@ -1891,6 +1891,20 @@ export class LatticeStore {
 		if (!sameWsOrder) {
 			this.workspaces = merged;
 		}
+		// Assigning into `$state` wraps raw objects in NEW proxies, and user selection (activeTabId /
+		// activePaneId) is written through those proxies. Re-point the per-machine registries at the
+		// live proxies so the next snapshot reconciles against the SAME objects the UI mutates —
+		// otherwise every snapshot resurrects stale raw copies and resets focus to the first pane.
+		const liveByCid = new Map<string, WorkspaceItem[]>();
+		for (const ws of this.workspaces) {
+			const list = liveByCid.get(ws.computerId);
+			if (list) list.push(ws);
+			else liveByCid.set(ws.computerId, [ws]);
+		}
+		for (const cid of Array.from(this.machineWorkspaces.keys())) {
+			const live = liveByCid.get(cid);
+			if (live) this.machineWorkspaces.set(cid, live);
+		}
 		if (!this.restoredSessionSelection) {
 			const savedSel = loadSavedSelection();
 			if (savedSel?.workspaceId && this.workspaces.some((w) => w.id === savedSel.workspaceId)) {
