@@ -302,6 +302,7 @@ export class LatticeStore {
 
 	private static readonly MAX_MOUNTED_TABS = 12;
 	private mountedTabLastUsed = new Map<string, number>();
+	private workspaceHistory: string[] = [];
 	private notifTracker = createNotificationTracker();
 	private prewarmScheduled = false;
 	private lastSessionRev = -1;
@@ -1451,6 +1452,7 @@ export class LatticeStore {
 				this.sidebarWidth = serverW;
 			}
 		}
+		const prevActiveIdx = this.workspaces.findIndex((ws) => ws.id === this.activeWorkspaceId);
 		const prevById = new Map(this.workspaces.map((ws) => [ws.id, ws]));
 		const nextWorkspaces = incoming.map((ws) => this.reconcileWorkspace(ws, prevById.get(ws.id)));
 		const sameWsOrder =
@@ -1475,8 +1477,23 @@ export class LatticeStore {
 			}
 		}
 		if (!this.workspaces.some((ws) => ws.id === this.activeWorkspaceId)) {
-			this.activeWorkspaceId = this.workspaces[0].id;
+			// Fall back to the most recently visited surviving workspace (or nearest sibling)
+			// instead of blindly jumping to workspaces[0] and colliding with other users' open harness.
+			let fallbackId: string | null = null;
+			for (let i = this.workspaceHistory.length - 1; i >= 0; i--) {
+				const cand = this.workspaceHistory[i];
+				if (cand !== this.activeWorkspaceId && this.workspaces.some((ws) => ws.id === cand)) {
+					fallbackId = cand;
+					break;
+				}
+			}
+			if (!fallbackId && prevActiveIdx >= 0 && this.workspaces.length > 0) {
+				const neighborIdx = Math.min(prevActiveIdx, this.workspaces.length - 1);
+				fallbackId = this.workspaces[neighborIdx]?.id ?? null;
+			}
+			this.activeWorkspaceId = fallbackId || this.workspaces[0].id;
 		}
+		this.recordWorkspaceVisit(this.activeWorkspaceId);
 		// Never hijack this user's view on background/other-user mutations — only jump if
 		// an explicit focus directive targeted THIS viewer session.
 		if (explicitFocus?.workspaceId) {
@@ -1898,6 +1915,14 @@ export class LatticeStore {
 		this.toast = null;
 	}
 
+	private recordWorkspaceVisit(workspaceId: string) {
+		if (!workspaceId || workspaceId === 'pending') return;
+		if (this.workspaceHistory[this.workspaceHistory.length - 1] === workspaceId) return;
+		this.workspaceHistory = this.workspaceHistory.filter((id) => id !== workspaceId);
+		this.workspaceHistory.push(workspaceId);
+		if (this.workspaceHistory.length > 24) this.workspaceHistory.shift();
+	}
+
 	private commitSelection(workspaceId: string, tabId?: string, paneId?: string) {
 		const ws = this.workspaces.find((item) => item.id === workspaceId);
 		if (!ws) return;
@@ -1923,7 +1948,10 @@ export class LatticeStore {
 			}
 		}
 
-		if (wsChanged) this.activeWorkspaceId = ws.id;
+		if (wsChanged) {
+			this.activeWorkspaceId = ws.id;
+			this.recordWorkspaceVisit(ws.id);
+		}
 		if (tabChanged) ws.activeTabId = targetTab.id;
 		if (paneChanged && targetPane) targetTab.activePaneId = targetPane.id;
 

@@ -84,6 +84,7 @@
 	let pasteSheetOpen = $state(false);
 	let pasteSheetText = $state('');
 	let allowHorizontalScroll = $state(false);
+	let allowVerticalScroll = $state(false);
 
 	let setObservingFn: ((observing: boolean) => void) | null = null;
 	const XTERM_DARK_THEME = {
@@ -426,10 +427,12 @@
 			const localGrid = measureProposedGrid(hostW, hostH);
 			if (!localGrid) {
 				allowHorizontalScroll = false;
+				allowVerticalScroll = false;
 				return;
 			}
-			// If passively co-viewing a wider peer's PTY, never clip the right half invisibly!
+			// If passively co-viewing a wider or taller peer's PTY, never clip edges invisibly!
 			allowHorizontalScroll = serverCols > localGrid.cols;
+			allowVerticalScroll = serverRows > localGrid.rows;
 			// If we are the sole viewer or active owner and server geometry still disagrees with
 			// our exact viewport (e.g. after returning from a background tab or stale init snapshot),
 			// re-assert our exact grid once per (hostW, hostH, serverCols, serverRows) so half-panel
@@ -441,7 +444,7 @@
 					lastFittedHost = { w: hostW, h: hostH };
 					lastSentSize = { cols: localGrid.cols, rows: localGrid.rows };
 					lastObservingSent = false;
-					sendJson({ type: 'resize', cols: localGrid.cols, rows: localGrid.rows, active: true });
+					sendJson({ type: 'resize', cols: localGrid.cols, rows: localGrid.rows });
 				}
 			} else if (localGrid.cols === serverCols && localGrid.rows === serverRows) {
 				lastReassertKey = '';
@@ -1001,8 +1004,12 @@
 				sendInput(data);
 			});
 
-			const onHostPointerDown = () => {
+			const onHostPointerDown = (ev: PointerEvent) => {
 				if (!term || !isEffectivelyVisible()) return;
+				// Touch scrolling and right-clicks must never steal PTY geometry from another active user;
+				// mobile users claim geometry automatically on real keyboard `input`.
+				if (ev.pointerType === 'touch') return;
+				if (ev.pointerType === 'mouse' && ev.button !== 0) return;
 				const grid = measureProposedGrid(host.clientWidth, host.clientHeight);
 				const c = grid?.cols || lastSentSize.cols || term.cols;
 				const r = grid?.rows || lastSentSize.rows || term.rows;
@@ -1473,9 +1480,13 @@
 	<div class="relative flex min-h-0 flex-1 flex-col px-2 pt-1 pb-2 md:px-3 md:pt-1.5 md:pb-2.5">
 		<div
 			{@attach mountTerminal}
-			class="lattice-xterm min-h-0 w-full flex-1 p-0 {allowHorizontalScroll
-				? 'overflow-x-auto overflow-y-hidden'
-				: 'overflow-hidden'}"
+			class="lattice-xterm min-h-0 w-full flex-1 p-0 {allowHorizontalScroll && allowVerticalScroll
+				? 'overflow-auto'
+				: allowHorizontalScroll
+					? 'overflow-x-auto overflow-y-hidden'
+					: allowVerticalScroll
+						? 'overflow-y-auto overflow-x-hidden'
+						: 'overflow-hidden'}"
 			aria-label="Interactive terminal"
 		></div>
 

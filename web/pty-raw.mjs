@@ -948,6 +948,52 @@ async function fetchReadOnlySnapshotAnsiWithRetry(seatId, runtimeDir, token, fal
 	return second || fallback
 }
 
+/**
+ * Sticky multi-viewer PTY geometry election (`selectGeometryWinner`).
+ *
+ * Prevents window tearing when multiple users view or pass through the same harness:
+ *   1. If `currentWinner` is still live & non-observing, it KEEPS geometry ownership unless
+ *      another visible client has a STRICTLY HIGHER explicit interaction `activityStamp`
+ *      (real typing `input` or deliberate terminal click `focus`).
+ *   2. Passive joins, tab switches (`observe: true -> false`), `resync` on alt-tab, and
+ *      window/font `resize` events leave `activityStamp` unchanged so they NEVER steal
+ *      geometry from an incumbent viewer.
+ *   3. When `currentWinner` leaves or hides, ownership hands cleanly to the remaining
+ *      visible viewer with the highest `activityStamp`, breaking ties by earliest `joinedAt`
+ *      (longest-present viewer, never a transient newcomer).
+ */
+export function selectGeometryWinner(clients, currentWinner = null) {
+	const isEligible = (c) =>
+		Boolean(c && !c.closed && !c.observe && c.wantCols >= 10 && c.wantRows >= 4)
+
+	const stickyWinner = isEligible(currentWinner) ? currentWinner : null
+	let winner = stickyWinner
+	let visibleCount = 0
+
+	for (const c of clients) {
+		if (!isEligible(c)) continue
+		visibleCount++
+		if (!winner) {
+			winner = c
+			continue
+		}
+		if (c === winner) continue
+		const cStamp = c.activityStamp || 0
+		const wStamp = winner.activityStamp || 0
+		if (cStamp > wStamp) {
+			winner = c
+		} else if (
+			winner !== stickyWinner &&
+			cStamp === wStamp &&
+			(c.joinedAt || 0) < (winner.joinedAt || 0)
+		) {
+			winner = c
+		}
+	}
+
+	return { winner, visibleCount }
+}
+
 function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRows, observe, detectLiveProgram, onRawOutput, onHarnessChange }) {
 	const existing = activeSeatHubs.get(seatId)
 	if (existing && !existing.closed) {
@@ -1056,26 +1102,18 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 			}
 		},
 		recomputeGeometry(forceBounce = false) {
-			if (this.closed || this.ptySock.destroyed) return
-			let winner = null
-			let visibleCount = 0
-			for (const c of this.clients) {
-				if (c.closed || c.observe || c.wantCols < 10 || c.wantRows < 4) continue
-				visibleCount++
-				if (
-					!winner ||
-					c.activityStamp > winner.activityStamp ||
-					(c.activityStamp === winner.activityStamp && c.joinedAt > winner.joinedAt)
-				) {
-					winner = c
-				}
+			if (this.closed || this.ptySock.destroyed) return false
+			const { winner, visibleCount } = selectGeometryWinner(this.clients, this.activeWinner)
+			if (!winner) {
+				this.activeWinner = null
+				return false
 			}
-			if (!winner) return
 			const cols = winner.wantCols
 			const rows = winner.wantRows
 			this.activeWinner = winner
 			if (cols !== this.currentCols || rows !== this.currentRows || forceBounce) {
 				this.sendPtyResize(cols, rows, forceBounce)
+				return true
 			} else if (this.currentCols && this.currentRows) {
 				for (const cl of this.clients) {
 					if (cl.closed || cl.observe || cl.socket.destroyed || cl.wantCols < 10 || cl.wantRows < 4) continue
@@ -1110,6 +1148,7 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 					}
 				}
 			}
+			return false
 		},
 		async checkLiveHarness(forceScreen = false) {
 			if (this.closed || !this.detectLiveProgram) return
@@ -1186,19 +1225,23 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 					hub.lastSnapshot = decoded
 					hub.currentCols = decoded.cols
 					hub.currentRows = decoded.rows
+					const { winner, visibleCount } = selectGeometryWinner(hub.clients, hub.activeWinner)
+					if (winner) hub.activeWinner = winner
 					for (const c of hub.clients) {
 						if (!c.initialized) {
 							c.initialized = true
 							c.ackCols = decoded.cols
 							c.ackRows = decoded.rows
+							c.ackOwner = hub.activeWinner === c
+							c.ackViewers = visibleCount
 							c.send({
 								type: 'init',
 								cols: decoded.cols,
 								rows: decoded.rows,
 								cursor_x: decoded.cursorX,
 								cursor_y: decoded.cursorY,
-								owner: !c.observe && hub.clients.size === 1,
-								viewers: Array.from(hub.clients).filter((cl) => !cl.closed && !cl.observe).length,
+								owner: hub.activeWinner === c,
+								viewers: visibleCount,
 								data: decoded.ansi
 							})
 							c.flushQueue()
@@ -1362,7 +1405,8 @@ export function handleRawPtyWs(
 		wantRows: cleanRows,
 		ackCols: 0,
 		ackRows: 0,
-		activityStamp: observe ? 0 : ++globalActivitySeq,
+		// Start passive (`0`) so joining or peeking never steals PTY geometry from an incumbent viewer
+		activityStamp: 0,
 		joinedAt: Date.now(),
 		alive: true,
 		pingTimer: null,
@@ -1448,16 +1492,21 @@ export function handleRawPtyWs(
 			client.initialized = true
 			if (decoded) {
 				hub.lastSnapshot = decoded
+				const { winner, visibleCount } = selectGeometryWinner(hub.clients, hub.activeWinner)
+				if (winner) hub.activeWinner = winner
+				const isOwner = hub.activeWinner === client
 				client.ackCols = decoded.cols
 				client.ackRows = decoded.rows
+				client.ackOwner = isOwner
+				client.ackViewers = visibleCount
 				client.send({
 					type: 'init',
 					cols: decoded.cols,
 					rows: decoded.rows,
 					cursor_x: decoded.cursorX,
 					cursor_y: decoded.cursorY,
-					owner: hub.activeWinner === client || !client.observe,
-					viewers: Array.from(hub.clients).filter((cl) => !cl.closed && !cl.observe).length,
+					owner: isOwner,
+					viewers: visibleCount,
 					data: decoded.ansi
 				})
 				client.flushQueue()
@@ -1549,11 +1598,11 @@ export function handleRawPtyWs(
 					client.observe = false
 					const nextCols = Math.max(10, Math.min(500, Math.floor(msg.cols)))
 					const nextRows = Math.max(4, Math.min(200, Math.floor(msg.rows)))
-					const resizedPty = nextCols !== hub.currentCols || nextRows !== hub.currentRows
 					client.wantCols = nextCols
 					client.wantRows = nextRows
-					client.activityStamp = ++globalActivitySeq
-					hub.recomputeGeometry(false)
+					// Never hijack an incumbent active owner during passive visibilitychange resync;
+					// only resize if this client IS the owner or no other active owner exists.
+					const resizedPty = hub.recomputeGeometry(false)
 					if (resizedPty) {
 						setTimeout(() => {
 							if (!client.closed) sendFreshSnapshot()
@@ -1563,24 +1612,21 @@ export function handleRawPtyWs(
 				}
 				sendFreshSnapshot()
 			} else if (msg.type === 'observe') {
-				const wasObserving = client.observe
 				client.observe = Boolean(msg.observing)
 				if (typeof msg.cols === 'number' && typeof msg.rows === 'number') {
 					client.wantCols = Math.max(10, Math.min(500, Math.floor(msg.cols)))
 					client.wantRows = Math.max(4, Math.min(200, Math.floor(msg.rows)))
 				}
-				if (wasObserving && !client.observe) {
-					client.activityStamp = ++globalActivitySeq
-				}
+				// Passive tab switches never steal geometry from an already-active co-viewer;
+				// if no other active owner exists, selectGeometryWinner promotes this client automatically.
 				hub.recomputeGeometry(false)
 			} else if (msg.type === 'resize') {
 				client.observe = false
 				const nextCols = Math.max(10, Math.min(500, Math.floor(Number(msg.cols) || 120)))
 				const nextRows = Math.max(4, Math.min(200, Math.floor(Number(msg.rows) || 36)))
-				const sizeChanged = nextCols !== client.wantCols || nextRows !== client.wantRows
 				client.wantCols = nextCols
 				client.wantRows = nextRows
-				if (sizeChanged || msg.active) {
+				if (msg.claim === true) {
 					client.activityStamp = ++globalActivitySeq
 				}
 				hub.recomputeGeometry(false)
