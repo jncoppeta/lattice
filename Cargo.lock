@@ -993,7 +993,6 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "crossterm",
- "lattice-adapters",
  "lattice-core",
  "lattice-ipc",
  "libc",

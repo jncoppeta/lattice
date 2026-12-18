@@ -85,8 +85,6 @@
 	let pasteSheetText = $state('');
 	let allowHorizontalScroll = $state(false);
 
-	let fitAndFocusFn: ((force?: boolean) => void) | null = null;
-	let refreshScreenFn: (() => void) | null = null;
 	let setObservingFn: ((observing: boolean) => void) | null = null;
 	const XTERM_DARK_THEME = {
 		background: '#0c0c0c',
@@ -156,23 +154,14 @@
 
 	$effect(() => {
 		const isVis = visible;
-		const shouldFocus = isVis && focused && !lattice.isMobile;
+		const isFoc = focused;
+		const shouldFocus = isVis && isFoc && !lattice.isMobile;
 		if (setObservingFn || shouldFocus) {
 			// Run post-paint so switching tabs commits on the VERY FIRST animation frame with
 			// zero synchronous layout/focus/WS blocking!
 			requestAnimationFrame(() => {
 				setObservingFn?.(!isVis);
 				if (shouldFocus && visibleRef && focused && !lattice.isMobile) {
-					focusFn?.();
-				}
-			});
-		}
-	});
-
-	$effect(() => {
-		if (visible && focused && focusFn && !lattice.isMobile) {
-			requestAnimationFrame(() => {
-				if (visibleRef && focused && !lattice.isMobile) {
 					focusFn?.();
 				}
 			});
@@ -360,16 +349,6 @@
 				return;
 			}
 			sendJson({ type: 'input', data });
-		};
-
-		const sendResizeIfNeeded = () => {
-			if (!term || !visibleRef) return;
-			const cols = Math.max(20, term.cols);
-			const rows = Math.max(4, term.rows);
-			if (cols !== lastSentSize.cols || rows !== lastSentSize.rows) {
-				lastSentSize = { cols, rows };
-				sendJson({ type: 'resize', cols, rows });
-			}
 		};
 
 		const measureProposedGrid = (hostW: number, hostH: number): { cols: number; rows: number } | null => {
@@ -1112,12 +1091,6 @@
 				}
 			});
 
-			fitAndFocusFn = fitNow;
-			refreshScreenFn = () => {
-				if (term && !disposed && term.rows > 0) {
-					term.refresh(0, term.rows - 1);
-				}
-			};
 			const updateObservingState = (observing: boolean) => {
 				const effectiveObs =
 					observing || (typeof document !== 'undefined' && document.visibilityState !== 'visible');
@@ -1423,8 +1396,6 @@
 			disposed = true;
 			extraCleanup?.();
 			extraCleanup = null;
-			fitAndFocusFn = null;
-			refreshScreenFn = null;
 			setObservingFn = null;
 			setFontSizeFn = null;
 			syncMouseModesFn = null;

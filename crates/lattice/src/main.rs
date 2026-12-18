@@ -123,7 +123,7 @@ enum Commands {
         until: Option<String>,
         #[arg(long)]
         raw: bool,
-        #[arg(long, alias = "timeout-ms", default_value_t = 120000)]
+        #[arg(long, alias = "timeout-ms", default_value_t = 180000)]
         timeout: u64,
     },
     /// Instant <1ms reply back to whoever last messaged your pane (zero target ID needed)
@@ -170,6 +170,12 @@ enum Commands {
         /// Wait until the harness TUI prompt is visibly ready
         #[arg(long)]
         wait_ready: bool,
+        /// Rebind an existing live pane with the same --name instead of creating a duplicate
+        #[arg(long)]
+        reuse: bool,
+        /// Preload a premade DAG template onto this agent's DAG on creation (e.g. code-review, feature-build)
+        #[arg(long, alias = "dag-template")]
+        template: Option<String>,
         #[arg(long, alias = "timeout-ms", default_value_t = 25000)]
         timeout: u64,
     },
@@ -1005,7 +1011,7 @@ enum AgentAction {
         until: Option<String>,
         #[arg(long)]
         raw: bool,
-        #[arg(long, alias = "timeout-ms", default_value_t = 120000)]
+        #[arg(long, alias = "timeout-ms", default_value_t = 180000)]
         timeout: u64,
     },
     /// Reply directly back to your last sender (<1ms bus wakeup if sender is waiting in ask)
@@ -1027,7 +1033,7 @@ enum AgentAction {
         until: Option<String>,
         #[arg(long)]
         idle: bool,
-        #[arg(long, alias = "timeout-ms", default_value_t = 120000)]
+        #[arg(long, alias = "timeout-ms", default_value_t = 180000)]
         timeout: u64,
     },
     /// Read screen text from an agent pane
@@ -1069,6 +1075,12 @@ enum AgentAction {
         focus: bool,
         #[arg(long)]
         wait_ready: bool,
+        /// Rebind existing live agent with the same --name instead of spawning a duplicate
+        #[arg(long)]
+        reuse: bool,
+        /// Preload a premade DAG template onto the spawned agent's DAG
+        #[arg(long, alias = "dag-template")]
+        template: Option<String>,
         #[arg(long, alias = "timeout-ms", default_value_t = 25000)]
         timeout: u64,
     },
@@ -1161,31 +1173,88 @@ enum SeatAction {
 
 #[derive(Subcommand)]
 enum DagAction {
-    /// Create a live task DAG in one call (`lattice dag new "API" --nodes "db:Schema,api:Routes>db@Core,qa>api"`)
-    #[command(alias = "create", alias = "init")]
+    /// Set/build an agent's per-pane DAG (`lattice dag set "API" "db:Schema,api>db,qa>api" [-t agent]`)
+    #[command(alias = "create", alias = "init", alias = "plan", alias = "set")]
     New {
-        /// DAG name/title
+        /// DAG title
         name: String,
-        /// Inline shorthand (`id:Title>dep1+dep2@Owner,...`) or JSON array
+        /// Inline shorthand (`id:Title>dep1+dep2,...`) or JSON array (supports prompt/criteria)
         #[arg(long, short = 'n')]
         nodes: Option<String>,
         /// Optional positional nodes spec when --nodes is omitted
         nodes_pos: Option<String>,
-        /// Optional workspace ID or name (auto-detected from caller)
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
-        /// Optional explicit DAG ID
-        #[arg(long)]
-        id: Option<String>,
+        /// Target agent/pane label, partial name, or w:t:p (defaults to caller's own pane)
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
     },
-    /// Add nodes dynamically to an existing DAG
+    /// Load a premade DAG template onto an agent's DAG (`code-review`, `feature-build`, `bug-triage`, `security-audit`, `release-verify`)
+    #[command(alias = "use")]
+    Load {
+        /// Template ID (run `lattice dag templates` to list)
+        template: String,
+        /// Target agent/pane (defaults to self)
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
+        /// Optional custom title override
+        #[arg(long)]
+        title: Option<String>,
+        /// Merge template nodes onto existing nodes instead of replacing
+        #[arg(long)]
+        merge: bool,
+    },
+    /// List available premade & custom DAG templates
+    Templates,
+    /// Save an agent's current DAG as a reusable premade template
+    SaveTemplate {
+        /// Template name/ID to save
+        name: String,
+        /// Source agent/pane (defaults to self)
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Clone one agent's DAG tree onto another agent's DAG
+    Clone {
+        /// Source agent/pane label, partial name, or w:t:p
+        source: String,
+        /// Destination agent/pane (defaults to self)
+        #[arg(long, short = 't', alias = "to", alias = "for")]
+        target: Option<String>,
+        /// Keep source pass/fail states instead of resetting nodes to pending
+        #[arg(long)]
+        keep_state: bool,
+    },
+    /// Append nodes dynamically to an agent's DAG
     Add {
-        /// Inline shorthand (`e:Deploy>d@Ops,...`) or JSON array
+        /// Inline shorthand (`e:Deploy>d,...`) or JSON array
         nodes: String,
-        #[arg(long, short = 'd')]
-        dag: Option<String>,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
+    },
+    /// Create a linked rework attempt (`<node>#2`) + optional downstream `--rerun` clones while keeping failure history
+    Rework {
+        /// Node ID to rework
+        node: String,
+        /// Optional positional rework reason
+        reason_pos: Option<String>,
+        /// Reason / defect to fix in the rework attempt
+        #[arg(long, short = 'm', alias = "reason")]
+        note: Option<String>,
+        /// Triggering upstream node (e.g. failing test node)
+        #[arg(long)]
+        after: Option<String>,
+        /// Comma-separated downstream nodes to clone & re-verify after rework (e.g. --rerun tests,verify)
+        #[arg(long)]
+        rerun: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        criteria: Option<String>,
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
     },
     /// Mark a DAG node running (aliases: run, claim)
     #[command(alias = "run", alias = "claim")]
@@ -1193,86 +1262,100 @@ enum DagAction {
         node: String,
         #[arg(long, short = 'o')]
         owner: Option<String>,
-        #[arg(long, short = 'm')]
+        #[arg(long, short = 'm', alias = "result")]
         note: Option<String>,
-        #[arg(long, short = 'd')]
-        dag: Option<String>,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
     },
-    /// Mark a DAG node done and immediately return newly unlocked `ready` nodes (aliases: ok, complete)
-    #[command(alias = "ok", alias = "complete")]
+    /// Mark a DAG node passed/done with work/results and return unlocked `ready` nodes (aliases: ok, pass, complete)
+    #[command(alias = "ok", alias = "pass", alias = "complete")]
     Done {
         node: String,
-        #[arg(long, short = 'm')]
-        note: Option<String>,
+        /// Optional positional work/result summary
+        result_pos: Option<String>,
+        /// Work summary / verification results shown in the node inspector
+        #[arg(long, short = 'r', alias = "note", short_alias = 'm')]
+        result: Option<String>,
         #[arg(long, short = 'o')]
         owner: Option<String>,
-        #[arg(long, short = 'd')]
-        dag: Option<String>,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
     },
-    /// Mark a DAG node failed (alias: err)
+    /// Mark a DAG node failed with error details (alias: err)
     #[command(alias = "err")]
     Fail {
         node: String,
-        #[arg(long, short = 'm')]
-        note: Option<String>,
-        #[arg(long, short = 'd')]
-        dag: Option<String>,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
+        /// Optional positional failure summary
+        result_pos: Option<String>,
+        #[arg(long, short = 'r', alias = "note", short_alias = 'm')]
+        result: Option<String>,
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
     },
     /// Mark a DAG node skipped
     Skip {
         node: String,
-        #[arg(long, short = 'm')]
-        note: Option<String>,
-        #[arg(long, short = 'd')]
-        dag: Option<String>,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
+        #[arg(long, short = 'r', alias = "note", short_alias = 'm')]
+        result: Option<String>,
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
     },
-    /// Attach a concise 1-line progress note to a DAG node
+    /// Attach work/results text to a DAG node without changing its state
     Note {
         node: String,
-        note: String,
-        #[arg(long, short = 'd')]
-        dag: Option<String>,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
+        result: String,
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
     },
-    /// Apply multiple transitions atomically in one call (`done:db=ok,start:api@Core,start:ui@UI`)
+    /// Apply multiple transitions atomically in one call (`done:scope=4 files,start:correctness,start:security`)
     #[command(alias = "b")]
     Batch {
         ops: String,
-        #[arg(long, short = 'd')]
-        dag: Option<String>,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
     },
-    /// Show compact live DAG progress (aliases: ls, show, get)
-    #[command(alias = "ls", alias = "show", alias = "get")]
+    /// Show compact live DAG progress for an agent (aliases: show, get)
+    #[command(alias = "show", alias = "get")]
     Status {
-        dag: Option<String>,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
+        /// Optional target agent/pane (defaults to self)
+        target: Option<String>,
+        #[arg(long = "target", short = 't', alias = "for")]
+        target_flag: Option<String>,
     },
-    /// List only currently unblocked ready node IDs
+    /// List all live per-agent DAGs across the fleet (alias: ls)
+    #[command(alias = "ls")]
+    List,
+    /// Print standardized file path (`~/.local/share/lattice/dags/<seat_id>.dag.json`) and schema for an agent's DAG
+    Path {
+        target: Option<String>,
+        #[arg(long = "target", short = 't', alias = "for")]
+        target_flag: Option<String>,
+    },
+    /// List currently unblocked ready node IDs (plus template prompt/criteria with --json)
     Ready {
-        dag: Option<String>,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
+        target: Option<String>,
+        #[arg(long = "target", short = 't', alias = "for")]
+        target_flag: Option<String>,
     },
-    /// Remove a DAG (or --all to clear all DAGs)
-    #[command(alias = "clear", alias = "delete", alias = "reset")]
+    /// Reset an agent's DAG back to a fresh state (all base steps pending, rework clones removed; pass --empty to wipe completely)
+    #[command(alias = "restart")]
+    Reset {
+        /// Optional target agent/pane (defaults to self)
+        target: Option<String>,
+        #[arg(long = "target", short = 't', alias = "for")]
+        target_flag: Option<String>,
+        /// Wipe all nodes/title/template back to a blank empty DAG
+        #[arg(long)]
+        empty: bool,
+    },
+    /// Clear an agent's DAG back to empty (or --all to clear all DAGs)
+    #[command(alias = "clear", alias = "delete")]
     Rm {
-        dag: Option<String>,
+        target: Option<String>,
+        #[arg(long = "target", short = 't', alias = "for")]
+        target_flag: Option<String>,
         #[arg(long)]
         all: bool,
-        #[arg(long, short = 'w')]
-        workspace: Option<String>,
     },
 }
 
@@ -1563,6 +1646,7 @@ fn call_session_rpc_sync(
             }
         }
         if let Ok(seat_id) = std::env::var("LATTICE_SEAT_ID")
+            .or_else(|_| std::env::var("LATTICE_TARGET"))
             && !seat_id.trim().is_empty()
         {
             obj.entry("_caller_seat_id".to_string())
@@ -2172,7 +2256,7 @@ fn try_run_fast_bus_command(
             print_agent_result(&resp, json_mode, "read")?;
             return Ok(true);
         }
-        Commands::Spawn { harness, workspace, name, cwd, focus, wait_ready, timeout } => {
+        Commands::Spawn { harness, workspace, name, cwd, focus, wait_ready, reuse, template, timeout } => {
             let resp = call_session_rpc_sync(
                 bind,
                 "agent.open",
@@ -2183,6 +2267,8 @@ fn try_run_fast_bus_command(
                     "cwd": cwd,
                     "focus": focus,
                     "wait_ready": wait_ready,
+                    "reuse": reuse,
+                    "template": template,
                     "timeout_ms": timeout
                 }),
             )?;
@@ -2251,7 +2337,7 @@ fn try_run_fast_bus_command(
                     };
                     (call_session_rpc_sync(bind, "agent.broadcast", params)?, "json")
                 }
-                AgentAction::Open { harness, workspace, name, cwd, focus, wait_ready, timeout } => (
+                AgentAction::Open { harness, workspace, name, cwd, focus, wait_ready, reuse, template, timeout } => (
                     call_session_rpc_sync(bind, "agent.open", json!({
                         "harness": harness,
                         "workspace": workspace,
@@ -2259,6 +2345,8 @@ fn try_run_fast_bus_command(
                         "cwd": cwd,
                         "focus": focus,
                         "wait_ready": wait_ready,
+                        "reuse": reuse,
+                        "template": template,
                         "timeout_ms": timeout
                     }))?,
                     "json",
@@ -2325,59 +2413,158 @@ fn try_run_fast_bus_command(
         }
         Commands::Dag { action } => {
             let (resp, mode) = match action {
-                DagAction::New { name, nodes, nodes_pos, workspace, id } => {
+                DagAction::New { name, nodes, nodes_pos, target } => {
                     let spec = nodes.clone().or_else(|| nodes_pos.clone()).unwrap_or_default();
                     (
                         call_session_rpc_sync(bind, "dag.create", json!({
-                            "name": name,
+                            "title": name,
                             "nodes": spec,
-                            "workspace": workspace,
-                            "id": id
+                            "target": target.clone().map(resolve_target_arg)
                         }))?,
                         "summary",
                     )
                 }
-                DagAction::Add { nodes, dag, workspace } => (
-                    call_session_rpc_sync(bind, "dag.add", json!({ "dag_id": dag, "workspace": workspace, "nodes": nodes }))?,
+                DagAction::Load { template, target, title, merge } => (
+                    call_session_rpc_sync(bind, "dag.load", json!({
+                        "template": template,
+                        "target": target.clone().map(resolve_target_arg),
+                        "title": title,
+                        "merge": merge
+                    }))?,
                     "summary",
                 ),
-                DagAction::Start { node, owner, note, dag, workspace } => (
-                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "start", "owner": owner, "note": note }))?,
-                    "summary",
+                DagAction::Templates => (
+                    call_session_rpc_sync(bind, "dag.templates", json!({}))?,
+                    "templates",
                 ),
-                DagAction::Done { node, note, owner, dag, workspace } => (
-                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "done", "owner": owner, "note": note }))?,
-                    "summary",
-                ),
-                DagAction::Fail { node, note, dag, workspace } => (
-                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "fail", "note": note }))?,
-                    "summary",
-                ),
-                DagAction::Skip { node, note, dag, workspace } => (
-                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "skip", "note": note }))?,
-                    "summary",
-                ),
-                DagAction::Note { node, note, dag, workspace } => (
-                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "note", "note": note }))?,
-                    "summary",
-                ),
-                DagAction::Batch { ops, dag, workspace } => (
-                    call_session_rpc_sync(bind, "dag.batch", json!({ "dag_id": dag, "workspace": workspace, "ops": ops }))?,
-                    "summary",
-                ),
-                DagAction::Status { dag, workspace } => (
-                    call_session_rpc_sync(bind, "dag.status", json!({ "dag_id": dag, "workspace": workspace }))?,
-                    "status",
-                ),
-                DagAction::Ready { dag, workspace } => (
-                    call_session_rpc_sync(bind, "dag.ready", json!({ "dag_id": dag, "workspace": workspace }))?,
-                    "ready",
-                ),
-                DagAction::Rm { dag, all, workspace } => (
-                    call_session_rpc_sync(bind, "dag.rm", json!({ "dag_id": dag, "workspace": workspace, "all": all }))?,
+                DagAction::SaveTemplate { name, target, title, description } => (
+                    call_session_rpc_sync(bind, "dag.save_template", json!({
+                        "name": name,
+                        "target": target.clone().map(resolve_target_arg),
+                        "title": title,
+                        "description": description
+                    }))?,
                     "json",
                 ),
+                DagAction::Clone { source, target, keep_state } => (
+                    call_session_rpc_sync(bind, "dag.clone", json!({
+                        "source": resolve_target_arg(source.clone()),
+                        "target": target.clone().map(resolve_target_arg),
+                        "reset": !keep_state
+                    }))?,
+                    "summary",
+                ),
+                DagAction::Add { nodes, target } => (
+                    call_session_rpc_sync(bind, "dag.add", json!({
+                        "target": target.clone().map(resolve_target_arg),
+                        "nodes": nodes
+                    }))?,
+                    "summary",
+                ),
+                DagAction::Rework { node, reason_pos, note, after, rerun, prompt, criteria, target } => (
+                    call_session_rpc_sync(bind, "dag.rework", json!({
+                        "target": target.clone().map(resolve_target_arg),
+                        "node": node,
+                        "reason": note.clone().or_else(|| reason_pos.clone()),
+                        "after": after,
+                        "rerun": rerun,
+                        "prompt": prompt,
+                        "criteria": criteria
+                    }))?,
+                    "summary",
+                ),
+                DagAction::Start { node, owner, note, target } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({
+                        "target": target.clone().map(resolve_target_arg),
+                        "node": node,
+                        "action": "start",
+                        "owner": owner,
+                        "note": note
+                    }))?,
+                    "summary",
+                ),
+                DagAction::Done { node, result_pos, result, owner, target } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({
+                        "target": target.clone().map(resolve_target_arg),
+                        "node": node,
+                        "action": "done",
+                        "result": result.clone().or_else(|| result_pos.clone()),
+                        "owner": owner
+                    }))?,
+                    "summary",
+                ),
+                DagAction::Fail { node, result_pos, result, target } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({
+                        "target": target.clone().map(resolve_target_arg),
+                        "node": node,
+                        "action": "fail",
+                        "result": result.clone().or_else(|| result_pos.clone())
+                    }))?,
+                    "summary",
+                ),
+                DagAction::Skip { node, result, target } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({
+                        "target": target.clone().map(resolve_target_arg),
+                        "node": node,
+                        "action": "skip",
+                        "result": result
+                    }))?,
+                    "summary",
+                ),
+                DagAction::Note { node, result, target } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({
+                        "target": target.clone().map(resolve_target_arg),
+                        "node": node,
+                        "action": "note",
+                        "result": result
+                    }))?,
+                    "summary",
+                ),
+                DagAction::Batch { ops, target } => (
+                    call_session_rpc_sync(bind, "dag.batch", json!({
+                        "target": target.clone().map(resolve_target_arg),
+                        "ops": ops
+                    }))?,
+                    "summary",
+                ),
+                DagAction::Status { target, target_flag } => {
+                    let t = target_flag.clone().or_else(|| target.clone()).map(resolve_target_arg);
+                    (call_session_rpc_sync(bind, "dag.status", json!({ "target": t }))?, "status")
+                }
+                DagAction::List => (
+                    call_session_rpc_sync(bind, "dag.list", json!({}))?,
+                    "list",
+                ),
+                DagAction::Path { target, target_flag } => {
+                    let t = target_flag.clone().or_else(|| target.clone()).map(resolve_target_arg);
+                    (call_session_rpc_sync(bind, "dag.path", json!({ "target": t }))?, "path")
+                }
+                DagAction::Ready { target, target_flag } => {
+                    let t = target_flag.clone().or_else(|| target.clone()).map(resolve_target_arg);
+                    (call_session_rpc_sync(bind, "dag.ready", json!({ "target": t }))?, "ready")
+                }
+                DagAction::Reset { target, target_flag, empty } => {
+                    let t = target_flag.clone().or_else(|| target.clone()).map(resolve_target_arg);
+                    (
+                        call_session_rpc_sync(bind, "dag.reset", json!({ "target": t, "empty": empty }))?,
+                        "summary",
+                    )
+                }
+                DagAction::Rm { target, target_flag, all } => {
+                    let t = target_flag.clone().or_else(|| target.clone()).map(resolve_target_arg);
+                    (call_session_rpc_sync(bind, "dag.rm", json!({ "target": t, "all": all }))?, "json")
+                }
             };
+            if let Some(err) = resp.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("dag rpc error");
+                if json_mode || mode == "json" {
+                    println!("{}", serde_json::to_string(&resp)?);
+                }
+                return Err(msg.to_string().into());
+            }
             let out = resp.get("result").unwrap_or(&resp);
             if json_mode || mode == "json" {
                 println!("{}", serde_json::to_string(out)?);
@@ -2387,6 +2574,34 @@ fn try_run_fast_bus_command(
                 } else {
                     println!("{}", serde_json::to_string(out)?);
                 }
+            } else if mode == "path" {
+                println!("{}", out["file"].as_str().unwrap_or(""));
+            } else if mode == "templates" {
+                if let Some(arr) = out.get("templates").and_then(|v| v.as_array()) {
+                    for tpl in arr {
+                        let id = tpl["id"].as_str().unwrap_or("");
+                        let title = tpl["title"].as_str().unwrap_or("");
+                        let count = tpl["node_count"].as_u64().unwrap_or(0);
+                        let desc = tpl["description"].as_str().unwrap_or("");
+                        println!("{id:<16} ({count} nodes)  {title} — {desc}");
+                    }
+                }
+            } else if mode == "list" {
+                if let Some(arr) = out.get("dags").and_then(|v| v.as_array()) {
+                    if arr.is_empty() {
+                        println!("No active pane DAGs.");
+                    } else {
+                        for d in arr {
+                            let target = d["target"].as_str().unwrap_or("");
+                            let agent = d["agent"].as_str().unwrap_or("-");
+                            let title = d["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("(empty)");
+                            let done = d["done_count"].as_u64().unwrap_or(0);
+                            let total = d["total"].as_u64().unwrap_or(0);
+                            let state = d["state"].as_str().unwrap_or("empty");
+                            println!("{target:<12} {agent:<18} [{done}/{total} {state:<7}]  {title}");
+                        }
+                    }
+                }
             } else if mode == "ready" {
                 let ids: Vec<&str> = out["ready"]
                     .as_array()
@@ -2394,8 +2609,9 @@ fn try_run_fast_bus_command(
                     .unwrap_or_default();
                 println!("{}", ids.join(" "));
             } else {
-                let id = out["id"].as_str().unwrap_or("");
-                let name = out["name"].as_str().unwrap_or("");
+                let target = out["target"].as_str().unwrap_or("");
+                let agent = out["agent"].as_str().unwrap_or("");
+                let title = out["title"].as_str().unwrap_or("");
                 let done = out["done"].as_u64().unwrap_or(0);
                 let total = out["total"].as_u64().unwrap_or(0);
                 let pct = out["pct"].as_u64().unwrap_or(0);
@@ -2405,7 +2621,8 @@ fn try_run_fast_bus_command(
                     .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
                     .unwrap_or_default();
                 let ready_part = if ready.is_empty() { String::new() } else { format!(" ready:{}", ready.join(",")) };
-                println!("{id} \"{name}\" [{done}/{total} {pct}% {state}]{ready_part}");
+                let label = if agent.is_empty() { target.to_string() } else { format!("{agent}({target})") };
+                println!("{label} \"{title}\" [{done}/{total} {pct}% {state}]{ready_part}");
             }
             return Ok(true);
         }

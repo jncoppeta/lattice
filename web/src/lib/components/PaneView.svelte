@@ -3,6 +3,7 @@
 		ClipboardPaste,
 		Folder,
 		FolderOpen,
+		GitFork,
 		GripVertical,
 		Menu,
 		MoreHorizontal,
@@ -14,7 +15,7 @@
 		ZoomOut
 	} from 'lucide-svelte';
 	import { untrack } from 'svelte';
-	import FileExplorer from '$lib/components/FileExplorer.svelte';
+	import type { Component } from 'svelte';
 	import HarnessIcon from '$lib/components/HarnessIcon.svelte';
 	import { openPaneMenu } from '$lib/components/menus';
 	import TerminalPane, { type TerminalPaneApi } from '$lib/components/TerminalPane.svelte';
@@ -23,6 +24,29 @@
 	import { formatTerminalAttachmentPaths } from '$lib/terminal/clipboard';
 	import type { Pane, Tab, WorkspaceItem } from '$lib/types';
 	import { lattice } from '$lib/state/lattice.svelte';
+
+	// Code-split heavy optional overlays so initial page load & parse stay razor-thin
+	// while hover-prewarming keeps first-click open latency at 0ms!
+	type FileExplorerComponent = Component<any>;
+	type PaneDagViewComponent = Component<any>;
+	let FileExplorerCmp = $state<FileExplorerComponent | null>(null);
+	let PaneDagViewCmp = $state<PaneDagViewComponent | null>(null);
+	let explorerLoader: Promise<void> | null = null;
+	let dagLoader: Promise<void> | null = null;
+
+	function ensureFileExplorerLoaded() {
+		if (FileExplorerCmp || explorerLoader) return;
+		explorerLoader = import('$lib/components/FileExplorer.svelte').then((mod) => {
+			FileExplorerCmp = mod.default;
+		});
+	}
+
+	function ensurePaneDagLoaded() {
+		if (PaneDagViewCmp || dagLoader) return;
+		dagLoader = import('$lib/components/PaneDagView.svelte').then((mod) => {
+			PaneDagViewCmp = mod.default;
+		});
+	}
 
 	let {
 		pane,
@@ -48,10 +72,50 @@
 	let dropHover = $state(false);
 	let explorerOpen = $derived(explorerStore.isOpen(pane.id));
 	let explorerEverOpened = $state(false);
+	let dagOpen = $state(false);
+	let dagSplitPct = $state(54);
+	let resizingDagSplit = $state(false);
+	let paneBodyEl: HTMLDivElement | null = null;
+
+	function bindPaneBody(el: HTMLDivElement) {
+		paneBodyEl = el;
+		return () => {
+			if (paneBodyEl === el) paneBodyEl = null;
+		};
+	}
+
+	function startDagSplitResize(e: PointerEvent) {
+		if (!paneBodyEl) return;
+		e.preventDefault();
+		e.stopPropagation();
+		resizingDagSplit = true;
+		const rect = paneBodyEl.getBoundingClientRect();
+		const onMove = (ev: PointerEvent) => {
+			const relX = ev.clientX - rect.left;
+			const pct = (relX / Math.max(1, rect.width)) * 100;
+			dagSplitPct = Math.round(Math.max(28, Math.min(74, pct)));
+		};
+		const onUp = () => {
+			resizingDagSplit = false;
+			window.removeEventListener('pointermove', onMove);
+			window.removeEventListener('pointerup', onUp);
+			window.removeEventListener('pointercancel', onUp);
+		};
+		window.addEventListener('pointermove', onMove);
+		window.addEventListener('pointerup', onUp);
+		window.addEventListener('pointercancel', onUp);
+	}
 
 	$effect(() => {
-		if (explorerOpen && !explorerEverOpened) {
-			explorerEverOpened = true;
+		if (explorerOpen) {
+			ensureFileExplorerLoaded();
+			if (!explorerEverOpened) explorerEverOpened = true;
+		}
+	});
+
+	$effect(() => {
+		if (dagOpen) {
+			ensurePaneDagLoaded();
 		}
 	});
 
@@ -64,6 +128,7 @@
 	});
 
 	function prewarmExplorer() {
+		ensureFileExplorerLoaded();
 		const st = explorerStore.get(pane.id);
 		prefetchFsDir(lattice.apiPrefix(), {
 			path: st?.path ?? null,
@@ -106,7 +171,11 @@
 		openPaneMenu(e, ownerWs, ownerTab, pane, paneIdx >= 0 ? paneIdx : 0, {
 			onAttachImage: () => fileInputEl?.click(),
 			onPaste: () => void terminalApi?.pasteFromClipboard(),
-			onToggleExplorer: () => explorerStore.toggle(pane.id),
+			onToggleExplorer: () => {
+				const willOpen = !explorerStore.isOpen(pane.id);
+				if (willOpen) dagOpen = false;
+				explorerStore.toggle(pane.id);
+			},
 			explorerOpen
 		});
 	}
@@ -302,10 +371,42 @@
 
 			<button
 				type="button"
+				onpointerenter={ensurePaneDagLoaded}
+				onfocus={ensurePaneDagLoaded}
+				onclick={(e) => {
+					e.stopPropagation();
+					ensurePaneDagLoaded();
+					const willOpen = !dagOpen;
+					if (willOpen && explorerOpen) {
+						explorerStore.close(pane.id);
+					}
+					dagOpen = willOpen;
+					if (dagOpen) {
+						void lattice.refreshPaneDag(pane.id);
+						if (lattice.dagTemplates.length === 0) void lattice.fetchDagTemplates();
+					}
+				}}
+				data-pane-dag-toggle
+				aria-pressed={dagOpen}
+				class="flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors {dagOpen
+					? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
+					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+				title={dagOpen ? 'Close DAG graph' : 'Open DAG graph'}
+				aria-label={dagOpen ? 'Close DAG graph' : 'Open DAG graph'}
+			>
+				<GitFork class="h-4 w-4 shrink-0" />
+			</button>
+
+			<button
+				type="button"
 				onpointerenter={prewarmExplorer}
 				onfocus={prewarmExplorer}
 				onclick={(e) => {
 					e.stopPropagation();
+					const willOpen = !explorerOpen;
+					if (willOpen && dagOpen) {
+						dagOpen = false;
+					}
 					explorerStore.toggle(pane.id);
 				}}
 				data-pane-explorer-toggle
@@ -425,7 +526,11 @@
 						{
 							onAttachImage: () => fileInputEl?.click(),
 							onPaste: () => void terminalApi?.pasteFromClipboard(),
-							onToggleExplorer: () => explorerStore.toggle(pane.id),
+							onToggleExplorer: () => {
+								const willOpen = !explorerStore.isOpen(pane.id);
+								if (willOpen) dagOpen = false;
+								explorerStore.toggle(pane.id);
+							},
 							explorerOpen,
 							sourceId: toggleId
 						}
@@ -462,21 +567,75 @@
 		</div>
 	</div>
 
-	<!-- Live full-bleed PTY terminal viewport (stays mounted underneath FileExplorer for 0ms flicker-free toggle) -->
-	<div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+	<!-- Live full-bleed PTY terminal viewport: desktop splits vertically with DAG; mobile treats DAG like File Explorer (full-pane) -->
+	<div
+		{@attach bindPaneBody}
+		class="relative flex min-h-0 flex-1 overflow-hidden {dagOpen && !lattice.isMobile ? 'flex-row' : 'flex-col'}"
+	>
 		{#if pane.id !== 'pending'}
-			<TerminalPane
-				{pane}
-				visible={layerActive && !explorerOpen}
-				focused={focused && layerActive && !explorerOpen}
-				onAttachClick={() => fileInputEl?.click()}
-				onReadyApi={(api) => {
-					terminalApi = api;
-					lattice.registerTerminalApi(pane.id, api);
-				}}
-			/>
-			{#if explorerEverOpened || explorerOpen}
-				<FileExplorer
+			<div
+				class="relative flex min-h-0 min-w-0 flex-col overflow-hidden {dagOpen && !lattice.isMobile
+					? 'shrink-0'
+					: 'flex-1'}"
+				style={dagOpen && !lattice.isMobile ? `width: ${dagSplitPct}%;` : ''}
+			>
+				<TerminalPane
+					{pane}
+					visible={layerActive && !explorerOpen && !(lattice.isMobile && dagOpen)}
+					focused={focused && layerActive && !explorerOpen && !(lattice.isMobile && dagOpen)}
+					onAttachClick={() => fileInputEl?.click()}
+					onReadyApi={(api) => {
+						terminalApi = api;
+						lattice.registerTerminalApi(pane.id, api);
+					}}
+				/>
+			</div>
+
+			{#if dagOpen && !lattice.isMobile}
+				<div
+					role="separator"
+					aria-orientation="vertical"
+					aria-label="Resize DAG split"
+					tabindex="-1"
+					onpointerdown={startDagSplitResize}
+					ondblclick={() => (dagSplitPct = 54)}
+					class="relative z-10 w-px shrink-0 cursor-col-resize bg-border-subtle transition-colors hover:bg-ink/60 {resizingDagSplit
+						? 'bg-ink'
+						: ''}"
+				>
+					<div class="absolute inset-y-0 -left-1.5 -right-1.5"></div>
+				</div>
+				<div class="flex min-h-0 min-w-[160px] flex-1 overflow-hidden">
+					{#if PaneDagViewCmp}
+						<PaneDagViewCmp
+							seatId={pane.id}
+							paneLabel={pane.name || ownerTab.title}
+							onClose={() => {
+								dagOpen = false;
+								requestAnimationFrame(() => terminalApi?.focus());
+							}}
+						/>
+					{/if}
+				</div>
+			{:else if dagOpen && lattice.isMobile}
+				<div
+					class="absolute inset-0 z-20 flex min-h-0 flex-col overflow-hidden bg-canvas"
+					data-pane-dag-mobile-full
+				>
+					{#if PaneDagViewCmp}
+						<PaneDagViewCmp
+							seatId={pane.id}
+							paneLabel={pane.name || ownerTab.title}
+							onClose={() => {
+								dagOpen = false;
+							}}
+						/>
+					{/if}
+				</div>
+			{/if}
+
+			{#if (explorerEverOpened || explorerOpen) && FileExplorerCmp}
+				<FileExplorerCmp
 					{pane}
 					ws={ownerWs}
 					open={explorerOpen}
@@ -488,7 +647,7 @@
 							requestAnimationFrame(() => terminalApi?.focus());
 						}
 					}}
-					onInsertPath={(paths) => {
+					onInsertPath={(paths: string[]) => {
 						const formatted = formatTerminalAttachmentPaths(paths);
 						if (formatted) terminalApi?.sendRawInput(formatted);
 						explorerStore.close(pane.id);
@@ -496,7 +655,7 @@
 							requestAnimationFrame(() => terminalApi?.focus());
 						}
 					}}
-					onCdInTerminal={(dirPath) => {
+					onCdInTerminal={(dirPath: string) => {
 						const quoted = formatTerminalAttachmentPaths([dirPath]).trim();
 						if (quoted) terminalApi?.sendRawInput(`cd ${quoted}\r`);
 						if (!lattice.isMobile) {

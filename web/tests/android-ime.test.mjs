@@ -87,4 +87,11 @@ test('MobileImeDiffEngine reproduces Samsung Keyboard multi-word + re-compositio
 	const enterOut = eng.syncValue('hello worlds\n', 'insertLineBreak')
 	assert.equal(enterOut, '\r')
 	assert.equal(eng.committed, '')
+
+	// Enter with uncommitted trailing text flushes the diff + CR atomically
+	eng.onCompositionStart('')
+	feed('ech')
+	const enterWithTail = eng.syncValue('echo\n', 'insertLineBreak')
+	assert.equal(enterWithTail, 'o\r')
+	assert.equal(eng.committed, '')
 })

@@ -209,7 +209,12 @@ export interface TaskDagNode {
 	deps: string[];
 	owner: string;
 	state: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+	prompt: string;
+	criteria: string;
+	result: string;
 	note: string;
+	attempt: number;
+	rework_of: string | null;
 	layer: number;
 	ready?: boolean;
 	blocked?: boolean;
@@ -220,12 +225,18 @@ export interface TaskDagNode {
 }
 
 export interface TaskDag {
-	id: string;
-	name: string;
+	schema: string;
+	seat_id: string;
+	target: string;
 	workspace_id: string;
-	state: 'pending' | 'running' | 'done' | 'failed';
+	agent: string;
+	template: string | null;
+	title: string;
+	file: string;
+	state: 'empty' | 'pending' | 'running' | 'done' | 'failed';
 	done_count: number;
 	total: number;
+	total_nodes: number;
 	pct: number;
 	ready: string[];
 	running: string[];
@@ -233,4 +244,13 @@ export interface TaskDag {
 	created_at: number;
 	updated_at: number;
 	nodes: TaskDagNode[];
+}
+
+export interface DagTemplateSummary {
+	id: string;
+	title: string;
+	description: string;
+	builtin: boolean;
+	node_count: number;
+	nodes: string[];
 }

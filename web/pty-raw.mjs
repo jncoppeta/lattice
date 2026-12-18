@@ -142,35 +142,45 @@ export function encodePtyFrame(frameType, payload, streamId = 1, flags = 0) {
 	return out
 }
 
+const EMPTY_BUF = Buffer.alloc(0)
+
 export class PtyFrameParser {
 	constructor() {
-		this.buf = Buffer.alloc(0)
+		this.buf = EMPTY_BUF
 	}
 
 	push(chunk) {
 		this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk])
 		const frames = []
-		while (this.buf.length >= PTY_HEADER_LEN) {
-			const magic = this.buf.readUInt16BE(0)
+		let offset = 0
+		const bufLen = this.buf.length
+		while (bufLen - offset >= PTY_HEADER_LEN) {
+			const magic = this.buf.readUInt16BE(offset)
 			if (magic !== PTY_MAGIC) {
 				throw new Error(`Invalid PTY frame magic: 0x${magic.toString(16)}`)
 			}
-			const version = this.buf.readUInt8(2)
+			const version = this.buf.readUInt8(offset + 2)
 			if (version !== PTY_VERSION) {
 				throw new Error(`Unsupported PTY frame version: ${version}`)
 			}
-			const frameType = this.buf.readUInt8(3)
-			const flags = this.buf.readUInt16BE(4)
-			const streamId = this.buf.readUInt32BE(8)
-			const len = this.buf.readUInt32BE(12)
+			const frameType = this.buf.readUInt8(offset + 3)
+			const flags = this.buf.readUInt16BE(offset + 4)
+			const streamId = this.buf.readUInt32BE(offset + 8)
+			const len = this.buf.readUInt32BE(offset + 12)
 			if (len > MAX_PTY_PAYLOAD) {
 				throw new Error(`PTY payload too large: ${len}`)
 			}
 			const total = PTY_HEADER_LEN + len
-			if (this.buf.length < total) break
-			const payload = this.buf.subarray(PTY_HEADER_LEN, total)
-			frames.push({ frameType, flags, streamId, payload: Buffer.from(payload) })
-			this.buf = this.buf.subarray(total)
+			if (bufLen - offset < total) break
+			const payload = this.buf.subarray(offset + PTY_HEADER_LEN, offset + total)
+			frames.push({ frameType, flags, streamId, payload })
+			offset += total
+		}
+		if (offset === bufLen) {
+			this.buf = EMPTY_BUF
+		} else if (offset > 0) {
+			// Copy only the small incomplete tail so we don't pin the whole read slab
+			this.buf = Buffer.from(this.buf.subarray(offset))
 		}
 		return frames
 	}
@@ -505,34 +515,36 @@ export function encodeWsFrame(opcode, payload) {
 
 export class WsFrameParser {
 	constructor(maxBytes = 2 * 1024 * 1024) {
-		this.buf = Buffer.alloc(0)
+		this.buf = EMPTY_BUF
 		this.maxBytes = maxBytes
 	}
 
 	push(chunk) {
 		this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk])
 		const frames = []
-		while (this.buf.length >= 2) {
-			const opcode = this.buf[0] & 0x0f
-			const masked = (this.buf[1] & 0x80) !== 0
-			let len = this.buf[1] & 0x7f
-			let offset = 2
+		let pos = 0
+		const bufLen = this.buf.length
+		while (bufLen - pos >= 2) {
+			const opcode = this.buf[pos] & 0x0f
+			const masked = (this.buf[pos + 1] & 0x80) !== 0
+			let len = this.buf[pos + 1] & 0x7f
+			let offset = pos + 2
 			if (len === 126) {
-				if (this.buf.length < 4) break
-				len = this.buf.readUInt16BE(2)
-				offset = 4
+				if (bufLen - pos < 4) break
+				len = this.buf.readUInt16BE(pos + 2)
+				offset = pos + 4
 			} else if (len === 127) {
-				if (this.buf.length < 10) break
-				const big = this.buf.readBigUInt64BE(2)
+				if (bufLen - pos < 10) break
+				const big = this.buf.readBigUInt64BE(pos + 2)
 				if (big > BigInt(this.maxBytes)) throw new Error('WebSocket frame too large')
 				len = Number(big)
-				offset = 10
+				offset = pos + 10
 			}
 			if (len > this.maxBytes) throw new Error('WebSocket frame too large')
 			const maskLen = masked ? 4 : 0
-			const total = offset + maskLen + len
-			if (this.buf.length < total) break
-			const payload = Buffer.from(this.buf.subarray(offset + maskLen, total))
+			const end = offset + maskLen + len
+			if (bufLen < end) break
+			const payload = Buffer.from(this.buf.subarray(offset + maskLen, end))
 			if (masked) {
 				const mask = this.buf.subarray(offset, offset + 4)
 				for (let i = 0; i < payload.length; i++) {
@@ -540,7 +552,12 @@ export class WsFrameParser {
 				}
 			}
 			frames.push({ opcode, payload })
-			this.buf = this.buf.subarray(total)
+			pos = end
+		}
+		if (pos === bufLen) {
+			this.buf = EMPTY_BUF
+		} else if (pos > 0) {
+			this.buf = Buffer.from(this.buf.subarray(pos))
 		}
 		return frames
 	}
@@ -947,10 +964,9 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 		lastSnapshot: null,
 		currentCols: initialCols,
 		currentRows: initialRows,
-		bounceTimers: [],
 		lastDetectedProgram: null,
 		harnessCheckTimer: null,
-		harnessInterval: null,
+		harnessCheckForceScreen: false,
 		detectLiveProgram,
 		onRawOutput,
 		onHarnessChange,
@@ -972,14 +988,14 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				}
 			}
 		},
-		broadcastPtyChunk(rawPayload, textFallback) {
+		broadcastPtyChunk(rawPayload, getTextFallback) {
 			let binFrame = null
 			let textFrame = null
 			for (const c of this.clients) {
 				if (c.closed || c.socket.destroyed) continue
 				const frame = c.binaryMode
 					? (binFrame ||= encodeWsFrame(0x2, rawPayload))
-					: (textFrame ||= encodeWsFrame(0x1, JSON.stringify({ type: 'data', data: textFallback })))
+					: (textFrame ||= encodeWsFrame(0x1, JSON.stringify({ type: 'data', data: getTextFallback() })))
 				if (!c.initialized) {
 					c.queuedFrames.push(frame)
 					if (c.queuedFrames.length > 512) c.queuedFrames.shift()
@@ -1006,7 +1022,10 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				this.ptySock.write(encodePtyFrame(PtyFrameType.PtyResize, payload, 1))
 			}
 			// Keep every attached viewer's xterm grid matched to the authoritative PTY size
-			const visibleCount = Array.from(this.clients).filter((cl) => !cl.closed && !cl.observe).length
+			let visibleCount = 0
+			for (const cl of this.clients) {
+				if (!cl.closed && !cl.observe) visibleCount++
+			}
 			for (const cl of this.clients) {
 				if (cl.closed || cl.socket.destroyed) continue
 				const isOwner = this.activeWinner === cl
@@ -1031,42 +1050,28 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 		},
 		recomputeGeometry(forceBounce = false) {
 			if (this.closed || this.ptySock.destroyed) return
-			const visible = Array.from(this.clients).filter(
-				(c) => !c.closed && !c.observe && c.wantCols >= 10 && c.wantRows >= 4
-			)
-			if (visible.length === 0) return
-			// Ovis / herdr-core (hc) activity-stamp geometry arbitration:
-			// - Single visible viewer -> 100% of their full viewport.
-			// - Multiple visible viewers on the same tab -> the viewer with the highest
-			//   activityStamp (most recent focus / input / explicit resize) owns the PTY size
-			//   so passively peeking never shrinks an active user's ultrawide desktop, AND
-			//   every viewer receives the authoritative `{ type: 'geometry' }` so no grid ever garbles!
-			let winner = visible[0]
-			for (let i = 1; i < visible.length; i++) {
-				const c = visible[i]
+			let winner = null
+			let visibleCount = 0
+			for (const c of this.clients) {
+				if (c.closed || c.observe || c.wantCols < 10 || c.wantRows < 4) continue
+				visibleCount++
 				if (
+					!winner ||
 					c.activityStamp > winner.activityStamp ||
 					(c.activityStamp === winner.activityStamp && c.joinedAt > winner.joinedAt)
 				) {
 					winner = c
 				}
 			}
+			if (!winner) return
 			const cols = winner.wantCols
 			const rows = winner.wantRows
 			this.activeWinner = winner
 			if (cols !== this.currentCols || rows !== this.currentRows || forceBounce) {
-				for (const t of this.bounceTimers) clearTimeout(t)
-				this.bounceTimers = []
 				this.sendPtyResize(cols, rows, forceBounce)
-				// Never run a 1-col shrink/grow SIGWINCH bounce when dimensions already changed
-				// (that causes 10+ frames of blank/garbled flicker!). A single PtyResize already
-				// delivers a clean TIOCSWINSZ + SIGWINCH redraw.
 			} else if (this.currentCols && this.currentRows) {
-				// PTY size stayed unchanged: ensure every visible client's xterm grid matches
-				// the authoritative PTY geometry so co-viewers never drift or garble!
-				const visibleCount = visible.length
-				for (const cl of visible) {
-					if (cl.closed || cl.socket.destroyed) continue
+				for (const cl of this.clients) {
+					if (cl.closed || cl.observe || cl.socket.destroyed || cl.wantCols < 10 || cl.wantRows < 4) continue
 					const isOwner = this.activeWinner === cl
 					if (
 						cl.ackCols === this.currentCols &&
@@ -1099,38 +1104,10 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				}
 			}
 		},
-		scheduleSigwinchBounce() {
-			for (const t of this.bounceTimers) clearTimeout(t)
-			this.bounceTimers = []
-			if (!this.currentCols || !this.currentRows) return
-			const targetCols = this.currentCols
-			const targetRows = this.currentRows
-			const bounceCols = targetCols > 12 ? targetCols - 1 : targetCols + 1
-			this.bounceTimers.push(
-				setTimeout(() => {
-					if (!this.closed && this.currentCols === targetCols && this.currentRows === targetRows) {
-						const payload = Buffer.allocUnsafe(4)
-						payload.writeUInt16BE(bounceCols, 0)
-						payload.writeUInt16BE(targetRows, 2)
-						if (!this.ptySock.destroyed) this.ptySock.write(encodePtyFrame(PtyFrameType.PtyResize, payload, 1))
-					}
-				}, 25)
-			)
-			this.bounceTimers.push(
-				setTimeout(() => {
-					if (!this.closed && this.currentCols === targetCols && this.currentRows === targetRows) {
-						const payload = Buffer.allocUnsafe(4)
-						payload.writeUInt16BE(targetCols, 0)
-						payload.writeUInt16BE(targetRows, 2)
-						if (!this.ptySock.destroyed) this.ptySock.write(encodePtyFrame(PtyFrameType.PtyResize, payload, 1))
-					}
-				}, 70)
-			)
-		},
-		async checkLiveHarness() {
+		async checkLiveHarness(forceScreen = false) {
 			if (this.closed || !this.detectLiveProgram) return
 			try {
-				const prog = await this.detectLiveProgram(seatId)
+				const prog = await this.detectLiveProgram(seatId, forceScreen)
 				if (prog && prog !== this.lastDetectedProgram) {
 					this.lastDetectedProgram = prog
 					this.broadcast({ type: 'harness', seat_id: seatId, program: prog })
@@ -1144,23 +1121,23 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				/* ignore transient /proc errors */
 			}
 		},
-		scheduleHarnessCheck(delayMs = 250) {
-			if (this.closed || !this.detectLiveProgram || this.harnessCheckTimer) return
+		scheduleHarnessCheck(delayMs = 250, forceScreen = false) {
+			if (this.closed || !this.detectLiveProgram) return
+			if (forceScreen) this.harnessCheckForceScreen = true
+			if (this.harnessCheckTimer) return
 			this.harnessCheckTimer = setTimeout(() => {
 				this.harnessCheckTimer = null
-				void this.checkLiveHarness()
+				const wantScreen = this.harnessCheckForceScreen
+				this.harnessCheckForceScreen = false
+				void this.checkLiveHarness(wantScreen)
 			}, delayMs)
 		},
 		shutdown() {
 			if (this.closed) return
 			this.closed = true
 			if (activeSeatHubs.get(seatId) === this) activeSeatHubs.delete(seatId)
-			for (const t of this.bounceTimers) clearTimeout(t)
-			this.bounceTimers = []
 			if (this.harnessCheckTimer) clearTimeout(this.harnessCheckTimer)
 			this.harnessCheckTimer = null
-			if (this.harnessInterval) clearInterval(this.harnessInterval)
-			this.harnessInterval = null
 			if (!this.ptySock.destroyed) this.ptySock.destroy()
 			for (const c of Array.from(this.clients)) {
 				c.shutdown()
@@ -1236,9 +1213,11 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 					void hub.checkLiveHarness()
 				}
 			} else if (frame.frameType === PtyFrameType.PtyOutput) {
-				const text = frame.payload.toString('utf8')
-				hub.broadcastPtyChunk(frame.payload, text)
+				let decodedText = null
+				const getText = () => (decodedText === null ? (decodedText = frame.payload.toString('utf8')) : decodedText)
+				hub.broadcastPtyChunk(frame.payload, getText)
 				if (hub.outputListeners.size > 0) {
+					const text = getText()
 					for (const listener of Array.from(hub.outputListeners)) {
 						try {
 							listener(text)
@@ -1247,17 +1226,27 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 						}
 					}
 				}
-				const oscList = parseOsc7501FromRawChunk(text)
-				for (const st of oscList) {
-					hub.broadcast({ type: 'status', seat_id: seatId, status: st })
+				// Zero-allocation fast path: skip UTF-8 decode + OSC regex scanning when chunk contains no ESC (0x1b)
+				const hasEsc = frame.payload.includes(0x1b)
+				let oscList = []
+				let forceScreenCheck = false
+				if (hasEsc) {
+					const text = getText()
+					oscList = parseOsc7501FromRawChunk(text)
+					for (const st of oscList) {
+						hub.broadcast({ type: 'status', seat_id: seatId, status: st })
+					}
+					if (text.includes('\x1b[?1049') || text.includes('\x1b]0;') || text.includes('\x1b]2;')) {
+						forceScreenCheck = true
+					}
 				}
 				if (typeof hub.onRawOutput === 'function') {
-					hub.onRawOutput(seatId, text, oscList, hub.lastDetectedProgram)
+					hub.onRawOutput(seatId, hasEsc ? getText() : '', oscList, hub.lastDetectedProgram)
 				}
-				if (text.includes('\x1b[?1049') || text.includes('\x1b]0;') || text.includes('\x1b]2;')) {
-					hub.scheduleHarnessCheck(120)
-				} else {
-					hub.scheduleHarnessCheck(500)
+				if (forceScreenCheck) {
+					hub.scheduleHarnessCheck(120, true)
+				} else if (hasEsc) {
+					hub.scheduleHarnessCheck(500, false)
 				}
 			} else if (frame.frameType === PtyFrameType.StreamEof) {
 				hub.broadcast({ type: 'eof' })

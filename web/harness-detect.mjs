@@ -44,7 +44,7 @@ function parseProcStat(pid) {
 		const lparen = raw.indexOf('(')
 		const comm = raw.slice(lparen + 1, rparen)
 		const fields = raw.slice(rparen + 2).trim().split(/\s+/)
-		// fields[0]=state, [1]=ppid, [2]=pgrp, [3]=session, [4]=tty_nr, [5]=tpgid
+		// fields[0]=state, [1]=ppid, [2]=pgrp, [3]=session, [4]=tty_nr, [5]=tpgid, [17]=num_threads
 		return {
 			pid,
 			comm,
@@ -53,7 +53,8 @@ function parseProcStat(pid) {
 			pgrp: Number(fields[2]) || 0,
 			session: Number(fields[3]) || 0,
 			ttyNr: Number(fields[4]) || 0,
-			tpgid: Number(fields[5]) || 0
+			tpgid: Number(fields[5]) || 0,
+			numThreads: Number(fields[17]) || 1
 		}
 	} catch {
 		return null
@@ -373,8 +374,22 @@ export function findSeatIdForCallerPid(callerPid, sessionDoc = null) {
 
 let cachedLatticedPid = null
 
-function readDirectChildPids(pid) {
+function readDirectChildPids(pid, numThreads = 0) {
 	const out = []
+	// Fast-path for single-threaded processes (99% of sh/bash/zsh shells): skip readdirSync(/proc/<pid>/task)!
+	if (numThreads === 1) {
+		try {
+			const raw = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim()
+			if (!raw) return out
+			for (const tok of raw.split(/\s+/)) {
+				const n = Number(tok)
+				if (Number.isInteger(n) && n > 0) out.push(n)
+			}
+		} catch {
+			/* process exited */
+		}
+		return out
+	}
 	let tids = []
 	try {
 		tids = fs.readdirSync(`/proc/${pid}/task`)
@@ -456,7 +471,7 @@ function detectForegroundInfoForRootPid(rootStat) {
 	// 2. Bounded BFS strictly over this seat's own child subtree (direct children checked first
 	// so `sh -> opencode -> bash tool` ALWAYS keeps `opencode` even while a tool child holds tpgid)
 	let fgNonRootAlive = false
-	const queue = readDirectChildPids(rootStat.pid)
+	const queue = readDirectChildPids(rootStat.pid, rootStat.numThreads)
 	const visited = new Set([rootStat.pid])
 	let steps = 0
 	while (queue.length > 0 && steps < 96) {
@@ -475,7 +490,7 @@ function detectForegroundInfoForRootPid(rootStat) {
 				return { liveProgram: detected, shellBusy: false }
 			}
 		}
-		for (const nextPid of readDirectChildPids(cur.pid)) {
+		for (const nextPid of readDirectChildPids(cur.pid, cur.numThreads)) {
 			if (!visited.has(nextPid)) queue.push(nextPid)
 		}
 	}
@@ -545,6 +560,15 @@ export function detectLiveSeatPrograms(sessionDoc, { screenHints = null } = {}) 
 
 	const usedPids = new Set()
 	const matched = new Map()
+	const fgMemo = new Map()
+	const getFgInfo = (stat) => {
+		let info = fgMemo.get(stat.pid)
+		if (!info) {
+			info = detectForegroundInfoForRootPid(stat)
+			fgMemo.set(stat.pid, info)
+		}
+		return info
+	}
 
 	// Pass 1: O(seats) fast-path for already-bound seat_id -> pid bindings (zero directory scans!)
 	for (const pane of panes) {
@@ -555,7 +579,7 @@ export function detectLiveSeatPrograms(sessionDoc, { screenHints = null } = {}) 
 				// If a cached binding says plain `sh` while the pane's live VT screen clearly shows a
 				// coding harness (legacy orphan mismatch), allow Pass 2 to re-bind to the real PID!
 				if (pane.screenHint && pane.screenHint !== 'sh') {
-					const fgCheck = detectForegroundInfoForRootPid(stat)
+					const fgCheck = getFgInfo(stat)
 					if (fgCheck.liveProgram === 'sh') {
 						seatPidCache.delete(pane.seat_id)
 						continue
@@ -577,7 +601,7 @@ export function detectLiveSeatPrograms(sessionDoc, { screenHints = null } = {}) 
 			if (usedPids.has(cpid)) continue
 			const st = parseProcStat(cpid)
 			if (!st || st.ttyNr <= 0 || st.state === 'Z') continue
-			const fgInfo = detectForegroundInfoForRootPid(st)
+			const fgInfo = getFgInfo(st)
 			childInfo.push({
 				stat: st,
 				baseProgram: classifyProcessCommand(st.comm, readProcCmdline(st.pid)) || st.comm,
@@ -625,7 +649,7 @@ export function detectLiveSeatPrograms(sessionDoc, { screenHints = null } = {}) 
 
 	for (const pane of panes) {
 		const stat = matched.get(pane.seat_id)
-		const info = stat ? detectForegroundInfoForRootPid(stat) : { liveProgram: pane.program, shellBusy: false }
+		const info = stat ? getFgInfo(stat) : { liveProgram: pane.program, shellBusy: false }
 		const resolvedLive =
 			(info.liveProgram && info.liveProgram !== 'sh' ? info.liveProgram : null) ||
 			pane.screenHint ||

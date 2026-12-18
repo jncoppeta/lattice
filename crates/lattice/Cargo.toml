@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 clap.workspace = true
 crossterm.workspace = true
-lattice-adapters.workspace = true
 lattice-core.workspace = true
 lattice-ipc.workspace = true
 libc.workspace = true

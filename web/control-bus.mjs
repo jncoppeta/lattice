@@ -413,14 +413,15 @@ export function createControlBus({
 		return next
 	}
 
-	// Ultra-light in-memory Live Task DAG store (~0.02ms per mutation + instant 0ms WS push!)
+	// Per-agent 0ms Live Task DAG store (~0.02ms/mutation, standardized ~/.local/share/lattice/dags/<seat_id>.dag.json!)
 	const dagStore = createDagStore({
 		onChange: (ev) => {
 			presence?.broadcastDagUpdate?.(ev)
 			emitBusEvent({
 				kind: ev.event,
 				rev: ev.rev,
-				dag_id: ev.dag?.id || null,
+				seat_id: ev.seat_id || null,
+				target: ev.dag?.target || null,
 				state: ev.dag?.state || null,
 				done: ev.dag?.done_count ?? null,
 				total: ev.dag?.total ?? null
@@ -630,24 +631,32 @@ export function createControlBus({
 		// reflect live coding harnesses launched inside shells!
 		let screenHints = null
 		if (!skipProc && Array.isArray(doc?.workspaces)) {
+			const missingScreenPanes = []
 			for (const ws of doc.workspaces) {
 				for (const tab of ws.tabs || []) {
 					for (const pn of tab.panes || []) {
 						if (!pn.seat_id) continue
 						const hasDaemonScreen = Array.isArray(pn.screen) && pn.screen.length > 0
-						if (!hasDaemonScreen) {
-							const lines = await readSeatScreenLines(pn.seat_id, { runtimeDir }).catch(() => [])
-							if (lines.length > 0) {
-								pn.screen = lines
-								const hint = detectHarnessFromScreen(lines)
-								if (hint) {
-									if (!screenHints) screenHints = new Map()
-									screenHints.set(pn.seat_id, hint)
-								}
-							}
+						if (!hasDaemonScreen && (!pn.program || pn.program === 'sh')) {
+							missingScreenPanes.push(pn)
 						}
 					}
 				}
+			}
+			if (missingScreenPanes.length > 0) {
+				await Promise.all(
+					missingScreenPanes.map(async (pn) => {
+						const lines = await readSeatScreenLines(pn.seat_id, { runtimeDir }).catch(() => [])
+						if (lines.length > 0) {
+							pn.screen = lines
+							const hint = detectHarnessFromScreen(lines)
+							if (hint) {
+								if (!screenHints) screenHints = new Map()
+								screenHints.set(pn.seat_id, hint)
+							}
+						}
+					})
+				)
 			}
 		}
 		cachedDoc = attachLayoutAndStatus(doc, { runProcScan: !skipProc, screenHints })
@@ -880,6 +889,7 @@ export function createControlBus({
 					if (Object.keys(prevMeta).length > 0) paneLayoutMeta.set(result.seat_id, prevMeta)
 					else paneLayoutMeta.delete(result.seat_id)
 					persistLayoutState()
+					dagStore.ensurePaneDag(result.seat_id, { agent: clear ? '' : result.name || '' })
 				}
 				break
 			}
@@ -901,6 +911,7 @@ export function createControlBus({
 		if (Array.isArray(result?.closed_seats)) {
 			for (const sid of result.closed_seats) {
 				closeSeatHub(sid)
+				dagStore.deletePaneDag(sid)
 				paneLayoutMeta.delete(sid)
 				const pid = forgetSeatPid(sid)
 				if (pid) {
@@ -1655,6 +1666,17 @@ export function createControlBus({
 				}
 			})
 			const focusTarget = p.focus && p.session_id ? { sessionId: p.session_id, workspaceId: full.workspace_id, tabId: full.tab_id, paneId: full.seat_id } : null
+			if (full.seat_id) {
+				dagStore.ensurePaneDag(full.seat_id, {
+					target: full.target,
+					workspace_id: full.workspace_id,
+					agent: full.label || initProg,
+					emit: true
+				})
+				if (p.template || p.dag_template) {
+					dagStore.loadTemplate(full.seat_id, p.template || p.dag_template)
+				}
+			}
 			await publishSessionChange('workspace_created', full, { focusTarget, prebuiltDoc: doc })
 			if (p.wait_ready && full.seat_id && isCodingHarness(initProg)) {
 				const ready = await waitSeat(full.seat_id, {
@@ -1663,9 +1685,9 @@ export function createControlBus({
 					program: initProg,
 					timeoutMs: Number(p.timeout_ms) || 25000
 				})
-				return { ...full, ready: ready.ok, spinup_ms: ready.duration_ms, status: ready.status }
+				return { ...full, dag_file: dagStore.dagFileFor(full.seat_id), ready: ready.ok, spinup_ms: ready.duration_ms, status: ready.status }
 			}
-			return full
+			return { ...full, dag_file: full.seat_id ? dagStore.dagFileFor(full.seat_id) : '' }
 		}
 
 		if (method === 'session.tab.open' || method === 'session.tab.create') {
@@ -1705,8 +1727,16 @@ export function createControlBus({
 				}
 			})
 			const focusTarget = p.focus && p.session_id ? { sessionId: p.session_id, workspaceId: full.workspace_id, tabId: full.tab_id, paneId: full.seat_id } : null
+			if (full.seat_id) {
+				dagStore.ensurePaneDag(full.seat_id, {
+					target: full.target,
+					workspace_id: full.workspace_id,
+					agent: p.name || p.program || 'sh',
+					emit: true
+				})
+			}
 			await publishSessionChange('tab_created', full, { focusTarget, prebuiltDoc: docAfter })
-			return full
+			return { ...full, dag_file: full.seat_id ? dagStore.dagFileFor(full.seat_id) : '' }
 		}
 
 		if (method === 'session.pane.open' || method === 'session.pane.split') {
@@ -1776,8 +1806,16 @@ export function createControlBus({
 				target: resolvedNew?.target || res.seat_id
 			}
 			const focusTarget = p.focus && p.session_id ? { sessionId: p.session_id, workspaceId: full.workspace_id, tabId: full.tab_id, paneId: full.seat_id } : null
+			if (full.seat_id) {
+				dagStore.ensurePaneDag(full.seat_id, {
+					target: full.target,
+					workspace_id: full.workspace_id,
+					agent: p.name || p.program || 'sh',
+					emit: true
+				})
+			}
 			await publishSessionChange('pane_created', full, { focusTarget, prebuiltDoc: docAfter })
-			return full
+			return { ...full, dag_file: full.seat_id ? dagStore.dagFileFor(full.seat_id) : '' }
 		}
 
 		// ── Layout / Panel Sizing / Declarative Session State / Swap / Zoom / Focus ──
@@ -2369,6 +2407,33 @@ export function createControlBus({
 			const customLabel = String(p.label || p.name || '').trim()
 			const docBefore = await getEnrichedSession()
 			const caller = resolveCallerSeat(docBefore, p)
+			// Idempotent `--reuse`: if an agent with this exact label is already live, rebind & return in <2ms!
+			if (p.reuse && customLabel) {
+				const flat = listFlatPanes(docBefore)
+				const existing = flat.find(
+					(pn) => (pn.name || '').toLowerCase() === customLabel.toLowerCase() || (pn.tab_name || '').toLowerCase() === customLabel.toLowerCase()
+				)
+				if (existing) {
+					const dagMeta = { target: existing.target, workspace_id: existing.workspace_id, agent: existing.name || customLabel }
+					dagStore.ensurePaneDag(existing.seat_id, dagMeta)
+					if (p.template || p.dag_template) {
+						dagStore.loadTemplate(existing.seat_id, p.template || p.dag_template, { meta: dagMeta })
+					}
+					return {
+						workspace_id: existing.workspace_id,
+						tab_id: existing.tab_id,
+						pane_id: existing.pane_id,
+						seat_id: existing.seat_id,
+						target: existing.target,
+						label: existing.name || customLabel,
+						program: existing.live_program || existing.program,
+						dag_file: dagStore.dagFileFor(existing.seat_id),
+						reused: true,
+						ready: true,
+						spinup_ms: 0
+					}
+				}
+			}
 			let targetWsRef = String(p.workspace_id || p.workspace || '').trim()
 			let resolvedCwd = String(p.cwd || '').trim()
 			if (!resolvedCwd && caller?.cwd && caller.cwd !== '/') {
@@ -2417,6 +2482,19 @@ export function createControlBus({
 					await publishSessionChange('pane_renamed', { seat_id: opened.seat_id, target: opened.target, name: customLabel }, { prebuiltDoc: refreshed })
 				}
 			}
+			let dagSummary = null
+			if (opened?.seat_id) {
+				const dagMeta = {
+					target: opened.target,
+					workspace_id: opened.workspace_id,
+					agent: customLabel || prog,
+					emit: true
+				}
+				dagStore.ensurePaneDag(opened.seat_id, dagMeta)
+				if (p.template || p.dag_template) {
+					dagSummary = dagStore.loadTemplate(opened.seat_id, p.template || p.dag_template, { meta: dagMeta })
+				}
+			}
 			if (p.wait_ready && opened?.seat_id) {
 				const ready = await waitSeat(opened.seat_id, {
 					idle: true,
@@ -2424,9 +2502,24 @@ export function createControlBus({
 					program: prog,
 					timeoutMs: Number(p.timeout_ms) || 25000
 				})
-				return { ...opened, label: customLabel || '', program: prog, ready: ready.ok, spinup_ms: ready.duration_ms, status: ready.status }
+				return {
+					...opened,
+					label: customLabel || '',
+					program: prog,
+					dag_file: dagStore.dagFileFor(opened.seat_id),
+					...(dagSummary ? { dag: dagSummary } : {}),
+					ready: ready.ok,
+					spinup_ms: ready.duration_ms,
+					status: ready.status
+				}
 			}
-			return { ...opened, label: customLabel || '', program: prog }
+			return {
+				...opened,
+				label: customLabel || '',
+				program: prog,
+				dag_file: opened?.seat_id ? dagStore.dagFileFor(opened.seat_id) : '',
+				...(dagSummary ? { dag: dagSummary } : {})
+			}
 		}
 
 		if (method === 'agent.reply' || method === 'session.pane.reply') {
@@ -2641,6 +2734,8 @@ export function createControlBus({
 			return {
 				target: r.target,
 				seat_id: r.seat_id,
+				matched_label: r.name || r.tab_name || targetProg,
+				resolved_from: String(p.target || p.seat_id || ''),
 				harness: targetProg,
 				tab_name: r.tab_name,
 				workspace_name: r.workspace_name,
@@ -2853,73 +2948,186 @@ export function createControlBus({
 			return { revoked: devices.revokeDevice(p.id) }
 		}
 
-		// ── Ultra-Light 0ms Built-in Live Task DAG (`dag.*`) ───────────────────
+		// ── Per-Agent 0ms Built-in Live Task DAG (`dag.*`) ────────────────────
 		if (method.startsWith('dag.')) {
-			// 0.01ms workspace inference from warm cachedDoc (zero proc/disk hit!)
-			let wsId = String(p.workspace_id || p.workspace || '').trim()
-			if (!wsId && cachedDoc) {
-				const caller = resolveCallerSeat(cachedDoc, p)
-				if (caller?.workspace_id) {
-					wsId = caller.workspace_id
-				} else if (p._caller_cwd && p._caller_cwd !== '/' && p._caller_cwd !== os.homedir()) {
-					const matchedWs = (cachedDoc.workspaces || []).find(
-						(w) => w.cwd && w.cwd !== '/' && (p._caller_cwd === w.cwd || p._caller_cwd.startsWith(`${w.cwd}/`))
+			if (method === 'dag.templates') {
+				return { templates: dagStore.listTemplates() }
+			}
+			if (method === 'dag.list') {
+				const doc = cachedDoc || (await getEnrichedSession())
+				const liveIds = listFlatPanes(doc).map((pn) => pn.seat_id)
+				dagStore.pruneClosedSeats(liveIds)
+				return { rev: dagStore.getRev(), paneDags: dagStore.snapshotMap(), dags: dagStore.listSnapshots() }
+			}
+			const doc = cachedDoc || (await getEnrichedSession())
+			// Lazy caller detection: skip `/proc` parent-PID walks completely when an explicit target is given!
+			let callerResolved = false
+			let callerCached = null
+			const getCaller = () => {
+				if (!callerResolved) {
+					callerResolved = true
+					callerCached = resolveCallerSeat(doc, p)
+				}
+				return callerCached
+			}
+			const resolveDagPane = (rawTarget) => {
+				const q = String(rawTarget || '').trim()
+				if (!q || q.toLowerCase() === 'self' || q === 'current') {
+					const caller = getCaller()
+					if (caller) return caller
+					const flat = listFlatPanes(doc)
+					// External CLI fallback: if exactly 1 coding agent pane exists, pick it
+					const agents = flat.filter((pn) => isCodingHarness(pn.live_program || pn.program))
+					if (agents.length === 1) return resolvePaneTarget(doc, agents[0].seat_id)
+					const workingAgents = agents.filter((pn) => (agentStatus?.get(pn.seat_id)?.state || pn.state) === 'working')
+					if (workingAgents.length === 1) return resolvePaneTarget(doc, workingAgents[0].seat_id)
+					const hints = (workingAgents.length > 0 ? workingAgents : agents)
+						.slice(0, 6)
+						.map((pn) => `-t ${pn.name || pn.tab_name || pn.target} (${pn.target})`)
+						.join(', ')
+					throw new Error(
+						hints
+							? `multiple panes share this CWD — pass explicit target: ${hints}`
+							: 'no caller pane detected — specify `-t <agent-label-or-w:t:p>`'
 					)
-					if (matchedWs) wsId = matchedWs.id
+				}
+				// O(1) structural fast-path for exact seat_id (`pane-12`) or canonical `w:t:p` before fuzzy roster scan!
+				if (/^(?:pane-\d+|w\d+:t\d+:p\d+|\d+:\d+:\d+)$/i.test(q)) {
+					const direct = resolvePaneTarget(doc, q)
+					if (direct) return direct
+				}
+				return resolveTargetOrThrow(doc, q, getCaller()?.seat_id || null, { allowSelf: true })
+			}
+
+			if (method === 'dag.reset') {
+				const pane = resolveDagPane(p.target || p.seat_id || p.dag_id)
+				return dagStore.resetPaneDag(pane.seat_id, {
+					empty: Boolean(p.empty),
+					meta: {
+						target: pane.target,
+						workspace_id: pane.workspace_id,
+						agent: pane.name || pane.tab_name || pane.live_program || pane.program
+					}
+				})
+			}
+
+			if (method === 'dag.rm' || method === 'dag.delete' || method === 'dag.clear') {
+				if (p.all || method === 'dag.clear') {
+					const snapshots = dagStore.listSnapshots()
+					for (const s of snapshots) dagStore.clearPaneDag(s.seat_id)
+					return { ok: true, cleared: snapshots.length, rev: dagStore.getRev() }
+				}
+				const pane = resolveDagPane(p.target || p.seat_id || p.dag_id)
+				return dagStore.clearPaneDag(pane.seat_id, {
+					target: pane.target,
+					workspace_id: pane.workspace_id,
+					agent: pane.name || pane.tab_name || pane.live_program || pane.program
+				})
+			}
+
+			if (method === 'dag.clone') {
+				const srcPane = resolveDagPane(p.source || p.from)
+				const dstPane = resolveDagPane(p.target || p.to || '')
+				return dagStore.cloneDag(srcPane.seat_id, dstPane.seat_id, {
+					reset: p.reset !== false,
+					title: p.title || '',
+					dstMeta: {
+						target: dstPane.target,
+						workspace_id: dstPane.workspace_id,
+						agent: dstPane.name || dstPane.tab_name || dstPane.live_program || dstPane.program
+					}
+				})
+			}
+
+			if (method === 'dag.save_template') {
+				const pane = resolveDagPane(p.target || p.seat_id || '')
+				return dagStore.saveTemplate(p.name || p.template, {
+					seatId: pane.seat_id,
+					title: p.title || '',
+					description: p.description || '',
+					nodes: p.nodes || null
+				})
+			}
+
+			const pane = resolveDagPane(p.target || p.seat_id || p.dag_id)
+			const meta = {
+				target: pane.target,
+				workspace_id: pane.workspace_id,
+				agent: pane.name || pane.tab_name || pane.live_program || pane.program
+			}
+			if (method === 'dag.path') {
+				const d = dagStore.ensurePaneDag(pane.seat_id, meta)
+				return {
+					schema: d.schema,
+					seat_id: d.seat_id,
+					target: d.target,
+					agent: d.agent,
+					file: dagStore.dagFileFor(d.seat_id)
 				}
 			}
-			if (wsId && cachedDoc) {
-				const resolvedWs = resolveWorkspaceInDoc(cachedDoc, wsId, false)
-				if (resolvedWs) wsId = resolvedWs.id
+			if (method === 'dag.create' || method === 'dag.new' || method === 'dag.plan') {
+				return dagStore.setPlan(pane.seat_id, {
+					title: p.title || p.name || '',
+					nodes: p.nodes || [],
+					template: p.template ?? null,
+					meta
+				})
 			}
-			if (method === 'dag.create' || method === 'dag.new') {
-				return dagStore.createDag({
-					id: p.id || '',
-					name: p.name || 'Task DAG',
-					workspace_id: wsId,
-					nodes: p.nodes || []
+			if (method === 'dag.load') {
+				return dagStore.loadTemplate(pane.seat_id, p.template || p.name, {
+					title: p.title || '',
+					merge: Boolean(p.merge),
+					meta
 				})
 			}
 			if (method === 'dag.add') {
-				return dagStore.addNodes({
-					dag_id: p.dag_id || p.id || '',
-					workspace_id: wsId,
-					nodes: p.nodes || []
+				const nodesArg =
+					p.nodes !== undefined
+						? p.nodes
+						: p.id
+							? [{ id: p.id, title: p.title || p.id, deps: p.deps || [], prompt: p.prompt || '', criteria: p.criteria || '' }]
+							: []
+				return dagStore.addNodes(pane.seat_id, { nodes: nodesArg, meta })
+			}
+			if (method === 'dag.rework') {
+				return dagStore.reworkNode(pane.seat_id, {
+					node: p.node || p.node_id || '',
+					reason: p.reason || p.note || p.result || '',
+					after: p.after || '',
+					rerun: p.rerun || [],
+					prompt: p.prompt || '',
+					criteria: p.criteria || '',
+					meta
 				})
 			}
-			if (method === 'dag.set' || method === 'dag.start' || method === 'dag.done' || method === 'dag.fail' || method === 'dag.skip' || method === 'dag.note') {
+			if (
+				method === 'dag.set' ||
+				method === 'dag.start' ||
+				method === 'dag.done' ||
+				method === 'dag.fail' ||
+				method === 'dag.skip' ||
+				method === 'dag.note'
+			) {
 				const inferredAction = method === 'dag.set' ? p.action || p.state : method.slice(4)
-				return dagStore.setNodeState({
-					dag_id: p.dag_id || p.id || '',
-					workspace_id: wsId,
+				return dagStore.setNodeState(pane.seat_id, {
 					node: p.node || p.node_id || '',
 					action: inferredAction,
 					owner: p.owner,
-					note: p.note
+					note: p.note,
+					result: p.result,
+					prompt: p.prompt,
+					criteria: p.criteria,
+					meta
 				})
 			}
 			if (method === 'dag.batch') {
-				return dagStore.applyBatch({
-					dag_id: p.dag_id || p.id || '',
-					workspace_id: wsId,
-					ops: p.ops || []
-				})
+				return dagStore.applyBatch(pane.seat_id, { ops: p.ops || [], meta })
 			}
 			if (method === 'dag.status' || method === 'dag.get') {
-				return dagStore.getStatus({ dag_id: p.dag_id || p.id || '', workspace_id: wsId })
+				return dagStore.getPaneDag(pane.seat_id, meta)
 			}
 			if (method === 'dag.ready') {
-				return dagStore.getReady({ dag_id: p.dag_id || p.id || '', workspace_id: wsId })
-			}
-			if (method === 'dag.list') {
-				return { rev: dagStore.getRev(), dags: dagStore.listSnapshots() }
-			}
-			if (method === 'dag.rm' || method === 'dag.delete' || method === 'dag.clear') {
-				return dagStore.removeDag({
-					dag_id: p.dag_id || p.id || '',
-					workspace_id: wsId,
-					all: Boolean(p.all) || method === 'dag.clear'
-				})
+				return dagStore.getReady(pane.seat_id, meta)
 			}
 		}
 
@@ -3168,6 +3376,8 @@ export function createControlBus({
 		shutdown,
 		getSessionRev: () => sessionRev,
 		getDags: () => dagStore.listSnapshots(),
+		getDagMap: () => dagStore.snapshotMap(),
+		getDagTemplates: () => dagStore.listTemplates(),
 		rpcClient
 	}
 }

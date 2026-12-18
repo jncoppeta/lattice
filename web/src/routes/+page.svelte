@@ -2,13 +2,8 @@
 	import { PanelLeft, ZoomIn, ZoomOut } from 'lucide-svelte';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import PaneView from '$lib/components/PaneView.svelte';
-	import CommandPalette from '$lib/components/CommandPalette.svelte';
 	import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
-	import DagPanel from '$lib/components/DagPanel.svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
-	import DevicesModal from '$lib/components/DevicesModal.svelte';
-	import MachineModal from '$lib/components/MachineModal.svelte';
-	import OpenTunnelModal from '$lib/components/OpenTunnelModal.svelte';
 	import PromptDialog from '$lib/components/PromptDialog.svelte';
 	import Toast from '$lib/components/Toast.svelte';
 	import AgentNotifications from '$lib/components/AgentNotifications.svelte';
@@ -391,7 +386,6 @@
 
 		<main class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
 			<ConnectionBanner />
-			<DagPanel />
 			<div {@attach bindSplitRoot} class="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
 				{#each mountedTabEntries as entry (entry.key)}
 					{@const isEntryActive = entry.key === activeTabKey}
@@ -707,10 +701,26 @@
 		</main>
 	</div>
 
-	<CommandPalette />
-	<OpenTunnelModal />
-	<MachineModal />
-	<DevicesModal />
+	{#if lattice.paletteOpen}
+		{#await import('$lib/components/CommandPalette.svelte') then { default: CommandPalette }}
+			<CommandPalette />
+		{/await}
+	{/if}
+	{#if lattice.addComputerOpen}
+		{#await import('$lib/components/OpenTunnelModal.svelte') then { default: OpenTunnelModal }}
+			<OpenTunnelModal />
+		{/await}
+	{/if}
+	{#if lattice.managingComputerId}
+		{#await import('$lib/components/MachineModal.svelte') then { default: MachineModal }}
+			<MachineModal />
+		{/await}
+	{/if}
+	{#if lattice.devicesModalOpen || lattice.pairingRequired}
+		{#await import('$lib/components/DevicesModal.svelte') then { default: DevicesModal }}
+			<DevicesModal />
+		{/await}
+	{/if}
 	<PromptDialog />
 	<ContextMenu />
 	<AgentNotifications />

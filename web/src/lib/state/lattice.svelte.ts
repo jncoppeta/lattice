@@ -4,6 +4,7 @@ import type {
 	Computer,
 	ComputerStatus,
 	ContextMenuState,
+	DagTemplateSummary,
 	EnrolledDevice,
 	HarnessKind,
 	HostOpenTunnelStatus,
@@ -277,7 +278,8 @@ export class LatticeStore {
 		deviceKind: 'phone' | 'computer';
 	} | null>(null);
 	viewers = $state<PresenceViewer[]>([]);
-	dags = $state<TaskDag[]>([]);
+	paneDags = $state<Record<string, TaskDag>>({});
+	dagTemplates = $state<DagTemplateSummary[]>([]);
 	contextMenu = $state<ContextMenuState | null>(null);
 	promptDialog = $state<PromptDialogState | null>(null);
 	toast = $state<ToastItem | null>(null);
@@ -607,14 +609,20 @@ export class LatticeStore {
 						if (msg.machines && typeof msg.machines === 'object') {
 							this.applyServerMachineStates(msg.machines);
 						}
-						if (Array.isArray(msg.dags)) {
-							this.dags = msg.dags;
+						if (msg.paneDags && typeof msg.paneDags === 'object') {
+							this.paneDags = msg.paneDags;
 						}
 						this.publishPresenceView(true);
 					} else if (msg.type === 'presence' && Array.isArray(msg.viewers)) {
 						this.viewers = msg.viewers;
-					} else if (msg.type === 'dag_update' && Array.isArray(msg.dags)) {
-						this.dags = msg.dags;
+					} else if (msg.type === 'pane_dag_update' && msg.seat_id) {
+						if (msg.dag) {
+							this.paneDags = { ...this.paneDags, [msg.seat_id]: msg.dag };
+						} else {
+							const next = { ...this.paneDags };
+							delete next[msg.seat_id];
+							this.paneDags = next;
+						}
 					} else if (msg.type === 'agent_statuses' && msg.statuses && typeof msg.statuses === 'object') {
 						this.applyServerAgentStatuses(msg.statuses, false);
 					} else if (msg.type === 'agent_notification' && msg.notification) {
@@ -647,9 +655,70 @@ export class LatticeStore {
 		this.presenceClient.connect();
 	}
 
-	async removeDag(dagId: string) {
-		await this.rpc('dag.rm', { dag_id: dagId });
-		this.dags = this.dags.filter((d) => d.id !== dagId);
+	async fetchDagTemplates() {
+		try {
+			const res = await this.rpc('dag.templates', {});
+			if (Array.isArray(res?.templates)) {
+				this.dagTemplates = res.templates;
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+
+	async loadDagTemplate(seatId: string, templateId: string) {
+		await this.rpc('dag.load', { target: seatId, template: templateId });
+	}
+
+	async clearPaneDag(seatId: string) {
+		await this.rpc('dag.rm', { target: seatId });
+	}
+
+	async resetPaneDag(seatId: string, empty = false) {
+		await this.rpc('dag.reset', { target: seatId, empty });
+	}
+
+	async dagNodeAction(
+		seatId: string,
+		action: 'start' | 'done' | 'fail' | 'skip' | 'note',
+		nodeId: string,
+		text?: string
+	) {
+		const params: Record<string, unknown> = { target: seatId, node: nodeId };
+		if (text !== undefined) {
+			if (action === 'note') params.note = text;
+			else params.result = text;
+		}
+		await this.rpc(`dag.${action}`, params);
+	}
+
+	async dagReworkNode(seatId: string, nodeId: string, reason: string, rerunDownstream = true) {
+		await this.rpc('dag.rework', {
+			target: seatId,
+			node: nodeId,
+			reason: reason || 'rework requested',
+			rerun: rerunDownstream ? ['auto'] : []
+		});
+	}
+
+	async dagAddNode(seatId: string, id: string, title: string, deps: string[] = []) {
+		await this.rpc('dag.add', {
+			target: seatId,
+			id,
+			title: title || id,
+			deps
+		});
+	}
+
+	async refreshPaneDag(seatId: string) {
+		try {
+			const res = await this.rpc('dag.status', { target: seatId });
+			if (res?.dag) {
+				this.paneDags = { ...this.paneDags, [seatId]: res.dag };
+			}
+		} catch {
+			/* ignore */
+		}
 	}
 
 	applyServerMachineStates(
@@ -943,25 +1012,40 @@ export class LatticeStore {
 	}
 
 	applyServerAgentStatuses(statuses: Record<string, ServerAgentStatus>, isInitialSeed = false) {
-		for (const [seatId, st] of Object.entries(statuses)) {
-			const pane = this.findPane(seatId);
-			if (!pane || !st) continue;
-			if (st.state === 'working') {
-				pane.status = 'thinking';
-				pane.statusMessage = st.message || undefined;
-			} else if (st.state === 'blocked') {
-				pane.status = 'blocked';
-				pane.statusMessage = st.message || st.kind || 'needs input';
-			} else if (st.state === 'done') {
-				pane.status = 'done';
-				pane.statusMessage = st.message || undefined;
-			} else if (st.state === 'error') {
-				pane.status = 'error';
-				pane.statusMessage = st.message || 'error';
-			} else if (st.state === 'idle') {
-				pane.status = 'idle';
-				pane.statusMessage = undefined;
+		const entries = Object.entries(statuses);
+		if (entries.length === 0) return;
+		// O(N) lookup map instead of O(N^2) nested findPane per status entry
+		const paneById = new Map<string, Pane>();
+		for (const ws of this.workspaces) {
+			for (const tab of ws.tabs) {
+				for (const p of tab.panes) {
+					paneById.set(p.id, p);
+				}
 			}
+		}
+		for (const [seatId, st] of entries) {
+			const pane = paneById.get(seatId);
+			if (!pane || !st) continue;
+			const nextStatus: Pane['status'] =
+				st.state === 'working'
+					? 'thinking'
+					: st.state === 'blocked'
+						? 'blocked'
+						: st.state === 'done'
+							? 'done'
+							: st.state === 'error'
+								? 'error'
+								: 'idle';
+			const nextMsg =
+				st.state === 'blocked'
+					? st.message || st.kind || 'needs input'
+					: st.state === 'error'
+						? st.message || 'error'
+						: st.state === 'idle'
+							? undefined
+							: st.message || undefined;
+			if (pane.status !== nextStatus) pane.status = nextStatus;
+			if (pane.statusMessage !== nextMsg) pane.statusMessage = nextMsg;
 			this.handleNotificationTransition(seatId, st.state, {
 				message: st.message,
 				kind: st.kind,

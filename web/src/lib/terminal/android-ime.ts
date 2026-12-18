@@ -96,9 +96,11 @@ export class MobileImeDiffEngine {
 	 */
 	syncValue(nextValue: string, inputType = ''): string {
 		if (inputType === 'insertLineBreak' || inputType === 'insertParagraph') {
+			const withoutNl = nextValue.replace(/\r?\n$/, '');
+			const diff = withoutNl ? computeImeDiff(this.committed, withoutNl) : '';
 			this.committed = '';
 			this.isComposing = false;
-			return '\r';
+			return diff + '\r';
 		}
 
 		// Backspace when textarea is already empty -> send 1 DEL directly to PTY
@@ -108,7 +110,7 @@ export class MobileImeDiffEngine {
 
 		// Trailing newline injected by mobile keyboard Enter key
 		if (nextValue.endsWith('\n') && !this.committed.endsWith('\n')) {
-			const withoutNl = nextValue.slice(0, -1);
+			const withoutNl = nextValue.replace(/\r?\n$/, '');
 			const diff = computeImeDiff(this.committed, withoutNl);
 			this.committed = '';
 			this.isComposing = false;
@@ -176,6 +178,7 @@ export function attachMobileImeGuard(
 ): MobileImeGuardController {
 	const engine = new MobileImeDiffEngine();
 	let suppressNextCompEnd = false;
+	let suppressLineBreakUntil = 0;
 
 	const clearAll = () => {
 		engine.reset();
@@ -183,6 +186,8 @@ export function attachMobileImeGuard(
 			textarea.value = '';
 		}
 	};
+
+	const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 	const onCompositionStart = (ev: CompositionEvent) => {
 		if (ev.target !== textarea || !opts.isEnabled()) return;
@@ -208,6 +213,13 @@ export function attachMobileImeGuard(
 			return;
 		}
 		const finalVal = textarea.value ?? '';
+		if (finalVal.endsWith('\n')) {
+			const diff = engine.syncValue(finalVal, 'insertLineBreak');
+			clearAll();
+			suppressLineBreakUntil = nowMs() + 120;
+			if (diff) opts.onCommit(diff);
+			return;
+		}
 		const diff = engine.onCompositionEnd(finalVal);
 		if (diff) {
 			opts.onCommit(diff);
@@ -229,6 +241,17 @@ export function attachMobileImeGuard(
 		ev.stopPropagation();
 		ev.stopImmediatePropagation();
 
+		const isLineBreak =
+			type === 'insertLineBreak' ||
+			type === 'insertParagraph' ||
+			(textarea.value || '').endsWith('\n');
+
+		// Avoid double-submitting Enter when a keyboard fires BOTH `keydown(Enter)` and `input(insertLineBreak)`
+		if (isLineBreak && nowMs() < suppressLineBreakUntil) {
+			if (textarea.value !== '') textarea.value = '';
+			return;
+		}
+
 		// Instant Ctrl/Alt chord on a single composing letter (e.g. Ctrl+C while Gboard composes 'c')
 		if (type === 'insertCompositionText' && opts.hasCtrlOrAltModifier()) {
 			const added = computeImeDiff(engine.committed, textarea.value || '');
@@ -248,8 +271,11 @@ export function attachMobileImeGuard(
 		}
 
 		const nextVal = textarea.value || '';
+		const wasComposing = engine.isComposing;
 		const diff = engine.syncValue(nextVal, type);
-		if (type === 'insertLineBreak' || type === 'insertParagraph' || nextVal.endsWith('\n')) {
+		if (isLineBreak) {
+			if (wasComposing) suppressNextCompEnd = true;
+			suppressLineBreakUntil = nowMs() + 120;
 			if (textarea.value !== '') textarea.value = '';
 		}
 		if (diff) {
@@ -259,21 +285,40 @@ export function attachMobileImeGuard(
 
 	const onKeyDown = (ev: KeyboardEvent) => {
 		if (ev.target !== textarea || !opts.isEnabled()) return;
+
+		// Handle explicit Enter BEFORE composition guards so pressing Enter while a word is still
+		// underlined/composing on Android Gboard or Samsung Keyboard NEVER gets swallowed!
+		if (
+			(ev.key === 'Enter' || ev.keyCode === 13) &&
+			!ev.ctrlKey &&
+			!ev.metaKey &&
+			!ev.altKey
+		) {
+			ev.preventDefault();
+			ev.stopPropagation();
+			ev.stopImmediatePropagation();
+			const wasComposing = ev.isComposing || engine.isComposing;
+			const rawVal = (textarea.value || '').replace(/\r?\n$/, '');
+			const pendingDiff = rawVal ? computeImeDiff(engine.committed, rawVal) : '';
+			if (wasComposing) suppressNextCompEnd = true;
+			suppressLineBreakUntil = nowMs() + 120;
+			clearAll();
+			opts.onCommit(pendingDiff + (ev.shiftKey ? '\x1b\r' : '\r'));
+			return;
+		}
+
+		// Any explicit Esc, Tab, or Arrow clears the textarea baseline cleanly even if composition was stuck
+		if (ev.key === 'Escape' || ev.key === 'Tab' || ev.key.startsWith('Arrow')) {
+			if (ev.isComposing || engine.isComposing) suppressNextCompEnd = true;
+			clearAll();
+			return;
+		}
+
 		// Block stock xterm's `keydown(229)` `_handleAnyTextareaChanges` fallback (the exact
 		// `newValue.replace(oldValue, '')` bug that pastes back the entire accumulated line!)
 		if (ev.keyCode === 229 || ev.key === 'Unidentified' || ev.isComposing || engine.isComposing) {
 			ev.stopPropagation();
 			ev.stopImmediatePropagation();
-			return;
-		}
-		// Any explicit hardware/soft Enter, Esc, Tab, or Arrow clears the textarea baseline cleanly
-		if (
-			ev.key === 'Enter' ||
-			ev.key === 'Escape' ||
-			ev.key === 'Tab' ||
-			ev.key.startsWith('Arrow')
-		) {
-			clearAll();
 			return;
 		}
 		// Explicit non-229 Backspace (keyCode 8) when textarea has text: let browser edit textarea

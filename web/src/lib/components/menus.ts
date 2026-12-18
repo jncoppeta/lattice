@@ -1,4 +1,4 @@
-import type { Agent, Computer, ContextMenuItem, Pane, Tab, WorkspaceItem } from '$lib/types';
+import type { Agent, Computer, ContextMenuItem, Pane, Tab, TaskDagNode, WorkspaceItem } from '$lib/types';
 import { isDirEntry, type FsEntry } from '$lib/explorer/fs-client';
 import { lattice } from '$lib/state/lattice.svelte';
 
@@ -553,6 +553,197 @@ export function openFsBackgroundMenu(
 		y: e.clientY,
 		title: dirPath.split('/').filter(Boolean).pop() || '/',
 		subtitle: dirPath,
+		items
+	});
+}
+
+export function openDagNodeMenu(
+	e: MouseEvent,
+	node: TaskDagNode,
+	actions: {
+		isSelected: boolean;
+		onToggleInspect: () => void;
+		onFocusNode: () => void;
+		onMarkRunning: () => void;
+		onMarkPassed: () => void;
+		onMarkFailed: () => void;
+		onRework: () => void;
+		onSkip: () => void;
+		onAddNote: () => void;
+		onCopyId: () => void;
+		onCopyInstructions?: () => void;
+		onCopyCli: () => void;
+	}
+) {
+	e.preventDefault();
+	e.stopPropagation();
+
+	const items: ContextMenuItem[] = [
+		{
+			id: 'dag-node-inspect',
+			label: actions.isSelected ? 'Close details' : 'Inspect details',
+			onSelect: actions.onToggleInspect
+		},
+		{
+			id: 'dag-node-focus',
+			label: 'Center on node',
+			onSelect: actions.onFocusNode
+		},
+		{
+			id: 'dag-node-state-hdr',
+			label: '',
+			dividerBefore: true,
+			sectionLabel: 'Step status'
+		},
+		{
+			id: 'dag-node-start',
+			label: 'Mark running',
+			disabled: node.state === 'running',
+			onSelect: actions.onMarkRunning
+		},
+		{
+			id: 'dag-node-pass',
+			label: 'Mark passed',
+			disabled: node.state === 'done',
+			onSelect: actions.onMarkPassed
+		},
+		{
+			id: 'dag-node-fail',
+			label: 'Mark failed…',
+			danger: true,
+			onSelect: actions.onMarkFailed
+		},
+		{
+			id: 'dag-node-rework',
+			label: 'Rework step (create retry)…',
+			shortcut: '↻',
+			onSelect: actions.onRework
+		},
+		{
+			id: 'dag-node-skip',
+			label: 'Skip step',
+			disabled: node.state === 'skipped',
+			onSelect: actions.onSkip
+		},
+		{
+			id: 'dag-node-note',
+			label: 'Add output / note…',
+			dividerBefore: true,
+			onSelect: actions.onAddNote
+		},
+		{
+			id: 'dag-node-copy-id',
+			label: 'Copy step ID',
+			dividerBefore: true,
+			onSelect: actions.onCopyId
+		}
+	];
+
+	if (actions.onCopyInstructions) {
+		items.push({
+			id: 'dag-node-copy-prompt',
+			label: 'Copy instructions',
+			onSelect: actions.onCopyInstructions
+		});
+	}
+
+	items.push({
+		id: 'dag-node-copy-cli',
+		label: 'Copy CLI command',
+		onSelect: actions.onCopyCli
+	});
+
+	const statusTag =
+		node.state === 'done'
+			? 'passed'
+			: node.state === 'failed'
+				? 'failed'
+				: node.state === 'running'
+					? 'running'
+					: node.state === 'skipped'
+						? 'skipped'
+						: node.ready
+							? 'ready'
+							: 'pending';
+
+	lattice.openContextMenu({
+		x: e.clientX,
+		y: e.clientY,
+		title: node.id,
+		subtitle: statusTag,
+		items
+	});
+}
+
+export function openDagCanvasMenu(
+	e: MouseEvent,
+	actions: {
+		title: string;
+		orientation: 'TB' | 'LR';
+		hasNodes: boolean;
+		onFitView: () => void;
+		onResetZoom: () => void;
+		onToggleOrientation: () => void;
+		onAddStep: () => void;
+		onOpenTemplates: () => void;
+		onResetProgress: () => void;
+		onClearDag: () => void;
+	}
+) {
+	e.preventDefault();
+	e.stopPropagation();
+
+	const items: ContextMenuItem[] = [
+		{
+			id: 'dag-bg-add',
+			label: 'Add step…',
+			onSelect: actions.onAddStep
+		},
+		{
+			id: 'dag-bg-templates',
+			label: 'Load template…',
+			onSelect: actions.onOpenTemplates
+		},
+		{
+			id: 'dag-bg-fit',
+			label: 'Fit graph to view',
+			dividerBefore: true,
+			disabled: !actions.hasNodes,
+			onSelect: actions.onFitView
+		},
+		{
+			id: 'dag-bg-reset-zoom',
+			label: 'Reset zoom (100%)',
+			disabled: !actions.hasNodes,
+			onSelect: actions.onResetZoom
+		},
+		{
+			id: 'dag-bg-orient',
+			label: actions.orientation === 'TB' ? 'Switch to horizontal layout' : 'Switch to vertical layout',
+			disabled: !actions.hasNodes,
+			onSelect: actions.onToggleOrientation
+		},
+		{
+			id: 'dag-bg-reset-progress',
+			label: 'Reset DAG progress (all pending)',
+			dividerBefore: true,
+			disabled: !actions.hasNodes,
+			onSelect: actions.onResetProgress
+		},
+		{
+			id: 'dag-bg-clear',
+			label: 'Clear DAG to empty',
+			danger: true,
+			disabled: !actions.hasNodes,
+			onSelect: actions.onClearDag
+		}
+	];
+
+	lattice.openContextMenu({
+		x: e.clientX,
+		y: e.clientY,
+		title: actions.title || 'Agent DAG',
+		subtitle: 'canvas',
 		items
 	});
 }

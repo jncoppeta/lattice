@@ -293,7 +293,7 @@ export function createPresenceHub({ devices = null, getAgentStatuses = null, get
 	}
 
 	function broadcastDagUpdate(payload) {
-		broadcast({ type: 'dag_update', ...payload })
+		broadcast({ type: 'pane_dag_update', ...payload })
 	}
 
 	function handleUpgrade(req, socket, head, auth) {
@@ -489,7 +489,7 @@ export function createPresenceHub({ devices = null, getAgentStatuses = null, get
 			viewers: snapshotViewers(),
 			statuses: typeof getAgentStatuses === 'function' ? getAgentStatuses() : {},
 			machines: typeof getMachineStates === 'function' ? getMachineStates() : {},
-			dags: typeof getDags === 'function' ? getDags() : []
+			paneDags: typeof getDags === 'function' ? getDags() : {}
 		})
 		broadcastPresence()
 

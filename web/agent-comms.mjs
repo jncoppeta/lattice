@@ -478,7 +478,8 @@ const GLOBAL_CHROME_RE = [
 	/^\s*running\s+(?:skill|command)[….]*$/i,
 	/^[\s■⬝▪▫⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+$/,
 	/^\s*↓\s*\d+\s+shells?\b/i,
-	/^\s*\d+\.\d+\.\d+\s*$/
+	/^\s*\d+\.\d+\.\d+\s*$/,
+	/^\s*[•·]\s+.*(?:\s+[•·]\s+.+){2,}/
 ]
 
 function cleanLineForReply(line, program = '') {

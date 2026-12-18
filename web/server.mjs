@@ -246,31 +246,46 @@ async function fetchUpstreamMachines() {
 	}
 }
 
+const BROTLI_FAST_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } }
+const GZIP_FAST_OPTS = { level: 4 }
+
 function sendJson(res, status, body, req = null) {
 	const raw = Buffer.from(JSON.stringify(body), 'utf8')
 	const ae = req ? String(req.headers['accept-encoding'] || '') : ''
-	if (raw.length >= 1024 && ae.includes('br')) {
-		const compressed = zlib.brotliCompressSync(raw, {
-			params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 }
+	if (raw.length >= 2048 && ae.includes('br')) {
+		zlib.brotliCompress(raw, BROTLI_FAST_OPTS, (err, compressed) => {
+			if (res.writableEnded || res.destroyed) return
+			if (err || !compressed) {
+				res.writeHead(status, { 'content-type': 'application/json', 'content-length': raw.length })
+				res.end(raw)
+				return
+			}
+			res.writeHead(status, {
+				'content-type': 'application/json',
+				'content-encoding': 'br',
+				vary: 'Accept-Encoding',
+				'content-length': compressed.length
+			})
+			res.end(compressed)
 		})
-		res.writeHead(status, {
-			'content-type': 'application/json',
-			'content-encoding': 'br',
-			vary: 'Accept-Encoding',
-			'content-length': compressed.length
-		})
-		res.end(compressed)
 		return
 	}
-	if (raw.length >= 1024 && ae.includes('gzip')) {
-		const compressed = zlib.gzipSync(raw, { level: 5 })
-		res.writeHead(status, {
-			'content-type': 'application/json',
-			'content-encoding': 'gzip',
-			vary: 'Accept-Encoding',
-			'content-length': compressed.length
+	if (raw.length >= 2048 && ae.includes('gzip')) {
+		zlib.gzip(raw, GZIP_FAST_OPTS, (err, compressed) => {
+			if (res.writableEnded || res.destroyed) return
+			if (err || !compressed) {
+				res.writeHead(status, { 'content-type': 'application/json', 'content-length': raw.length })
+				res.end(raw)
+				return
+			}
+			res.writeHead(status, {
+				'content-type': 'application/json',
+				'content-encoding': 'gzip',
+				vary: 'Accept-Encoding',
+				'content-length': compressed.length
+			})
+			res.end(compressed)
 		})
-		res.end(compressed)
 		return
 	}
 	res.writeHead(status, {
@@ -484,7 +499,7 @@ const presence = createPresenceHub({
 	devices,
 	getAgentStatuses: () => agentStatus.snapshot(),
 	getMachineStates: () => (machineSupervisor ? machineSupervisor.snapshot() : {}),
-	getDags: () => (controlBusRef ? controlBusRef.getDags() : [])
+	getDags: () => (controlBusRef ? controlBusRef.getDagMap() : {})
 })
 machineSupervisor = createMachineSupervisor({
 	getMachines: () => readTunnels(),
@@ -615,13 +630,18 @@ controlBus.startBusSocket()
 // - Sleeps completely (0 timer wakeups) when 0 viewers are connected; wakes in 160ms on PTY activity
 let statusPollInFlight = false
 let statusMonitorTimer = null
+let statusMonitorDueAt = 0
 let lastPtyActivityAt = 0
 let lastPolledPtyActivityAt = -1
 let lastStatusPollAt = 0
 
 function noteLivePtyActivity() {
-	lastPtyActivityAt = Date.now()
-	if (presence.snapshotViewers().length > 0 && !statusPollInFlight) {
+	const now = Date.now()
+	lastPtyActivityAt = now
+	if (presence.snapshotViewers().length === 0 || statusPollInFlight) return
+	// Avoid clearing & re-arming setTimeout on every keystroke/chunk during active bursts:
+	// only accelerate when no timer is armed or the next scheduled sweep is >260ms away!
+	if (!statusMonitorTimer || statusMonitorDueAt > now + 260) {
 		scheduleStatusMonitor(160)
 	}
 }
@@ -637,6 +657,7 @@ function scheduleStatusMonitor(overrideMs = null) {
 		if (statusMonitorTimer) {
 			clearTimeout(statusMonitorTimer)
 			statusMonitorTimer = null
+			statusMonitorDueAt = 0
 		}
 		return
 	}
@@ -645,8 +666,10 @@ function scheduleStatusMonitor(overrideMs = null) {
 		if (overrideMs === null) return
 		clearTimeout(statusMonitorTimer)
 	}
+	statusMonitorDueAt = Date.now() + delay
 	statusMonitorTimer = setTimeout(async () => {
 		statusMonitorTimer = null
+		statusMonitorDueAt = 0
 		await pollAgentStatuses()
 		scheduleStatusMonitor()
 	}, delay)
@@ -1615,7 +1638,11 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/dags' && req.method === 'GET') {
-			sendJson(res, 200, { dags: controlBus.getDags() })
+			sendJson(res, 200, { paneDags: controlBus.getDagMap(), dags: controlBus.getDags() })
+			return
+		}
+		if (url.pathname === '/api/dag-templates' && req.method === 'GET') {
+			sendJson(res, 200, { templates: controlBus.getDagTemplates() })
 			return
 		}
 		if (url.pathname === '/api/rpc' && req.method === 'POST') {
@@ -1948,9 +1975,11 @@ server.on('upgrade', async (req, socket, head) => {
 			rows,
 			observe,
 			binary,
-			detectLiveProgram: async (sid) => {
+			detectLiveProgram: async (sid, forceScreen = false) => {
 				const fast = detectLiveSeatProgramFast(sid)
 				if (fast && fast.live_program && fast.live_program !== 'sh') return fast.live_program
+				// Zero-socket fast path: bound idle plain shell with no alt-screen/OSC escape stays `sh` in ~0.03ms!
+				if (fast && !fast.shell_busy && !forceScreen) return fast.live_program
 				// Screen-assisted check (0.04ms via seatScreenPool): handles legacy seats & remote/nested harnesses!
 				const lines = await readSeatScreenLines(sid).catch(() => [])
 				const screenProg = detectHarnessFromScreen(lines)
