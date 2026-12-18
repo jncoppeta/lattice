@@ -785,24 +785,120 @@ const grokProvider = {
 	id: 'grok',
 	async signIns(ctx) {
 		const root = record(parseJson(readTextCapped(join(ctx.home, '.grok', 'auth.json'))))
-		const out = []
+		const now = ctx.now()
+		const all = []
 		for (const [source, raw] of Object.entries(root)) {
-			// Skip third-party integration slots (e.g. `cursor::session`) that are not xAI Grok billing keys
-			if (source.includes('::') && !/x\.ai|grok/i.test(source)) continue
 			const entry = record(raw)
 			const token = text(entry.key)
 			if (!token) continue
-			const id = text(entry.user_id) ?? text(entry.principal_id)
-			out.push({
+			const apiOrigin = text(entry.api_origin)
+			const oidcIssuer = text(entry.oidc_issuer)
+			const isUnified =
+				source === 'cursor::session' ||
+				Boolean(apiOrigin && /cursor\.sh/i.test(apiOrigin)) ||
+				Boolean(oidcIssuer && /cursor\.com/i.test(oidcIssuer))
+			const id = text(entry.user_id) ?? text(entry.principal_id) ?? text(jwtClaims(token).sub)
+			const expiresAt = epochMs(entry.expires_at ?? entry.expires) ?? (isUnified ? jwtExpiry(token) : null)
+			const createdAt = epochMs(entry.create_time) ?? 0
+			all.push({
 				source,
 				token,
-				expiresAt: epochMs(entry.expires_at ?? entry.expires),
+				expiresAt,
+				createdAt,
+				grokMode: isUnified ? 'unified' : 'xai',
+				apiOrigin: isUnified ? (apiOrigin || 'https://api2.cursor.sh').replace(/\/+$/, '') : null,
 				account: id ? { id, label: text(entry.email) } : null
 			})
 		}
-		return out
+		// When an active (non-expired) session exists in ~/.grok/auth.json (e.g. Grok Build Unified),
+		// ignore stale expired legacy slots so old credentials never conflict with the live login.
+		const active = all.filter((s) => s.expiresAt === null || s.expiresAt > now)
+		if (active.length > 0) return active
+		// If every entry is expired, surface only the most recently created one cleanly.
+		if (all.length > 1) {
+			all.sort((a, b) => b.createdAt - a.createdAt)
+			return [all[0]]
+		}
+		return all
 	},
 	async read(ctx, signIn) {
+		if (signIn.grokMode === 'unified') {
+			const origin = signIn.apiOrigin || 'https://api2.cursor.sh'
+			const rpcHeaders = {
+				authorization: `Bearer ${signIn.token}`,
+				'content-type': 'application/json',
+				'connect-protocol-version': '1',
+				accept: 'application/json',
+				'user-agent': USER_AGENT
+			}
+			const [usageBody, meBody, profileBody] = await Promise.all([
+				requestJson(ctx, `${origin}/aiserver.v1.DashboardService/GetCurrentPeriodUsage`, {
+					method: 'POST',
+					headers: rpcHeaders,
+					body: '{}'
+				}),
+				requestJson(ctx, `${origin}/aiserver.v1.DashboardService/GetMe`, {
+					method: 'POST',
+					headers: rpcHeaders,
+					body: '{}'
+				}, 5_000).catch(() => null),
+				requestJson(ctx, `${origin}/auth/full_stripe_profile`, {
+					headers: { authorization: `Bearer ${signIn.token}`, accept: 'application/json', 'user-agent': USER_AGENT }
+				}, 5_000).catch(() => null)
+			])
+			const planUsage = record(usageBody.planUsage)
+			const limit = num(planUsage.limit)
+			const remaining = num(planUsage.remaining)
+			const totalUsed =
+				num(planUsage.totalPercentUsed) ??
+				(limit && remaining !== null ? ((limit - remaining) / limit) * 100 : null)
+			const autoUsed = num(planUsage.autoPercentUsed)
+			const apiUsed = num(planUsage.apiPercentUsed)
+			const startIso = isoTime(usageBody.billingCycleStart)
+			const endIso = isoTime(usageBody.billingCycleEnd)
+			const spanSecs =
+				startIso && endIso ? Math.round((Date.parse(endIso) - Date.parse(startIso)) / 1000) : null
+			const kind = kindOf(spanSecs, 'week')
+			const windows = []
+			if (totalUsed !== null) {
+				windows.push({
+					kind,
+					scope: null,
+					used_percent: percent(totalUsed),
+					resets_at: endIso,
+					starts_at: startIso
+				})
+			}
+			// Only show sub-buckets if there is an actual split (e.g. API vs Auto differ)
+			if (apiUsed !== null) {
+				if (autoUsed !== null) {
+					windows.push({
+						kind,
+						scope: 'Included',
+						used_percent: percent(autoUsed),
+						resets_at: endIso,
+						starts_at: startIso
+					})
+				}
+				windows.push({
+					kind,
+					scope: 'Other models',
+					used_percent: percent(apiUsed),
+					resets_at: endIso,
+					starts_at: startIso
+				})
+			}
+			const me = record(meBody)
+			const email = text(me.email) ?? signIn.account?.label ?? null
+			const accId = text(me.authId) ?? signIn.account?.id ?? null
+			const planName = text(record(profileBody).membershipType)
+			return {
+				plan: planName,
+				windows,
+				account: accId ? { id: accId, label: email } : null
+			}
+		}
+
 		const body = await requestJson(ctx, 'https://cli-chat-proxy.grok.com/v1/billing?format=credits', {
 			headers: {
 				authorization: `Bearer ${signIn.token}`,

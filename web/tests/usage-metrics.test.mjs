@@ -104,16 +104,22 @@ test('createUsageService collects Claude, Codex, OpenCode, Grok, and Antigravity
 			JSON.stringify({ 'opencode-go': { type: 'api', key: 'oc-key-1' } })
 		)
 
-		// Grok auth.json: includes a non-xAI third-party key (must be skipped!) and an expired xAI key
+		// Grok auth.json: includes an active Grok Build Unified session (`cursor::session`) AND an expired legacy xAI slot
 		fs.mkdirSync(path.join(home, '.grok'), { recursive: true })
 		fs.writeFileSync(
 			path.join(home, '.grok', 'auth.json'),
 			JSON.stringify({
-				'cursor::session': { key: 'cursor-third-party-key', expires_at: '2027-02-01T00:00:00Z' },
+				'cursor::session': {
+					key: makeJwt({ sub: 'grok|user_active', exp: Math.floor((nowMs + 86400_000) / 1000) }),
+					user_id: 'grok|user_active',
+					api_origin: 'https://api2.cursor.sh',
+					oidc_issuer: 'https://cursor.com',
+					expires_at: '2027-02-01T00:00:00Z'
+				},
 				'https://auth.x.ai::u1': {
 					key: 'grok-tok-expired',
 					user_id: 'grok-u1',
-					email: 'grok@example.com',
+					email: 'old@example.com',
 					expires_at: '2026-12-18T10:00:00Z'
 				}
 			})
@@ -184,6 +190,37 @@ test('createUsageService collects Claude, Codex, OpenCode, Grok, and Antigravity
 						}
 					}
 				}
+				if (url.includes('api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage')) {
+					return {
+						ok: true,
+						status: 200,
+						async text() {
+							return JSON.stringify({
+								billingCycleStart: String(nowMs - 2 * 86400_000),
+								billingCycleEnd: String(nowMs + 5 * 86400_000),
+								planUsage: { totalPercentUsed: 17.9, autoPercentUsed: 17.9 }
+							})
+						}
+					}
+				}
+				if (url.includes('api2.cursor.sh/aiserver.v1.DashboardService/GetMe')) {
+					return {
+						ok: true,
+						status: 200,
+						async text() {
+							return JSON.stringify({ authId: 'grok|user_active', email: 'active-grok@outlook.com' })
+						}
+					}
+				}
+				if (url.includes('api2.cursor.sh/auth/full_stripe_profile')) {
+					return {
+						ok: true,
+						status: 200,
+						async text() {
+							return JSON.stringify({ membershipType: 'ultra', subscriptionStatus: 'active' })
+						}
+					}
+				}
 				throw new Error(`unexpected fetch: ${url}`)
 			}
 		}
@@ -223,11 +260,16 @@ test('createUsageService collects Claude, Codex, OpenCode, Grok, and Antigravity
 			]
 		)
 
-		// Grok: skips cursor::session and reports only the expired xAI account without hitting network
+		// Grok: active Unified session wins over stale expired xAI slot and resolves email, plan, and weekly bar
 		const groks = report.providers.filter((p) => p.id === 'grok')
 		assert.equal(groks.length, 1)
-		assert.equal(groks[0].account, 'grok@example.com')
-		assert.equal(groks[0].problem, 'expired')
+		assert.equal(groks[0].account, 'active-grok@outlook.com')
+		assert.equal(groks[0].plan, 'ultra')
+		assert.equal(groks[0].problem, null)
+		assert.deepEqual(
+			groks[0].windows.map((w) => [w.kind, w.used_percent]),
+			[['week', 17.9]]
+		)
 
 		// Antigravity: sorted session before week
 		const agy = report.providers.find((p) => p.id === 'antigravity')
