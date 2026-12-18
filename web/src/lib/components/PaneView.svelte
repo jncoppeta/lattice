@@ -1,14 +1,15 @@
 <script lang="ts">
 	import {
-		ChevronDown,
-		ChevronRight,
 		ClipboardPaste,
 		GripVertical,
-		ImagePlus,
 		Menu,
 		MessageSquare,
 		MoreHorizontal,
+		PanelLeft,
+		Paperclip,
+		Plus,
 		SquareTerminal,
+		User,
 		X,
 		ZoomIn,
 		ZoomOut
@@ -38,7 +39,6 @@
 	let ownerWs = $derived(ws ?? lattice.activeWorkspace);
 	let ownerTab = $derived(tab ?? lattice.activeTab);
 
-	let expandedTraces = $state<Record<string, boolean>>({});
 	let terminalApi: TerminalPaneApi | null = null;
 	let fileInputEl: HTMLInputElement | null = null;
 	let dropHover = $state(false);
@@ -49,25 +49,8 @@
 
 	let paneTarget = $derived(`${ownerWs.code}:${ownerTab.code}:${pane.code}`);
 
-	let lastEntryLength = $derived(
-		pane.entries.length > 0 ? (pane.entries[pane.entries.length - 1]?.content?.length ?? 0) : 0
-	);
-
-	function toggleTrace(entryId: string) {
-		expandedTraces[entryId] = !expandedTraces[entryId];
-	}
-
 	function toggleLens() {
 		lattice.setPaneLens(pane.id, isTerminalMode ? 'chat' : 'terminal');
-	}
-
-	function autoScroll(el: HTMLDivElement) {
-		const count = pane.entries.length;
-		const tailLen = lastEntryLength;
-		const status = pane.status;
-		if (count || tailLen || status) {
-			el.scrollTop = el.scrollHeight;
-		}
 	}
 
 	function bindFileInput(el: HTMLInputElement) {
@@ -96,19 +79,10 @@
 	}
 
 	function handlePaneHeaderMenu(e: MouseEvent) {
-		openPaneMenu(
-			e,
-			ownerWs,
-			ownerTab,
-			pane,
-			paneIdx >= 0 ? paneIdx : 0,
-			isTerminalMode
-				? {
-						onAttachImage: () => fileInputEl?.click(),
-						onPaste: () => void terminalApi?.pasteFromClipboard()
-					}
-				: undefined
-		);
+		openPaneMenu(e, ownerWs, ownerTab, pane, paneIdx >= 0 ? paneIdx : 0, {
+			onAttachImage: () => fileInputEl?.click(),
+			onPaste: () => void terminalApi?.pasteFromClipboard()
+		});
 	}
 
 	function handlePaneDragStart(e: DragEvent) {
@@ -202,13 +176,28 @@
 		ondragstart={handlePaneDragStart}
 		ondragend={handlePaneDragEnd}
 		oncontextmenu={handlePaneHeaderMenu}
-		class="group flex h-9 shrink-0 cursor-grab items-center justify-between gap-2 overflow-hidden bg-canvas px-2.5 active:cursor-grabbing sm:px-4"
+		class="group flex h-10 shrink-0 cursor-grab items-center justify-between gap-2 overflow-hidden bg-canvas px-2.5 active:cursor-grabbing sm:px-4"
 		data-pane-header
 	>
 		<div
 			class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs sm:gap-2"
 			title="{paneTarget} · drag to move, right-click to split or manage"
 		>
+			{#if (!lattice.sidebarOpen || lattice.isMobile) && (paneIdx <= 0 || lattice.isMobile)}
+				<button
+					type="button"
+					onclick={(e) => {
+						e.stopPropagation();
+						lattice.sidebarOpen = !lattice.sidebarOpen;
+					}}
+					data-sidebar-toggle
+					class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+					aria-label="Open sidebar"
+					title="Open sidebar"
+				>
+					<PanelLeft class="h-3.5 w-3.5" />
+				</button>
+			{/if}
 			<GripVertical class="hidden h-3 w-3 shrink-0 text-ink-dim/60 group-hover:text-ink-muted sm:inline" />
 			<span class="hidden shrink-0 font-medium text-ink sm:inline">
 				{ownerWs.name}
@@ -225,6 +214,45 @@
 		</div>
 
 		<div class="flex shrink-0 items-center gap-1 sm:gap-1.5">
+			{#if !lattice.sidebarOpen && lattice.viewers.length > 0 && (paneIdx <= 0 || lattice.isMobile)}
+				<button
+					type="button"
+					onclick={(e) => {
+						e.stopPropagation();
+						void lattice.openDevicesModal();
+					}}
+					class="hidden h-6 items-center gap-1 rounded px-1.5 text-[10px] text-ink-muted hover:bg-hover hover:text-ink sm:flex"
+					title="Active viewers & devices ({lattice.viewers.length} online)"
+					aria-label="Active viewers and devices"
+				>
+					<span class="flex items-center -space-x-1">
+						{#each lattice.viewers.slice(0, 3) as v (v.sessionId)}
+							<span
+								class="flex h-4 w-4 items-center justify-center rounded-full border bg-canvas"
+								style="color: {v.color}; border-color: {v.color}88;"
+							>
+								<User class="h-2.5 w-2.5" />
+							</span>
+						{/each}
+					</span>
+				</button>
+			{/if}
+
+			{#if lattice.isMobile}
+				<button
+					type="button"
+					onclick={(e) => {
+						e.stopPropagation();
+						void lattice.createTab('shell', 'shell', 'sh', 'terminal');
+					}}
+					data-new-tab-btn
+					class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+					aria-label="New shell tab"
+					title="New shell tab"
+				>
+					<Plus class="h-3.5 w-3.5" />
+				</button>
+			{/if}
 			{#if lattice.isMobile && isNarrowSplit}
 				<button
 					type="button"
@@ -254,43 +282,42 @@
 				</button>
 			{/if}
 
-			{#if isTerminalMode}
-				<input
-					{@attach bindFileInput}
-					type="file"
-					accept="image/*"
-					multiple
-					onchange={handleTerminalFilePicked}
-					class="hidden"
-					aria-label="Attach image to terminal"
-				/>
-				<button
-					type="button"
-					onclick={(e) => {
-						e.stopPropagation();
-						fileInputEl?.click();
-					}}
-					class="hidden h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink sm:flex"
-					title="Attach image (or paste / drag-drop into terminal)"
-					aria-label="Attach image to terminal"
-				>
-					<ImagePlus class="h-3.5 w-3.5" />
-				</button>
-				<button
-					type="button"
-					onclick={(e) => {
-						e.stopPropagation();
-						void terminalApi?.pasteFromClipboard();
-					}}
-					class="hidden h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink sm:flex"
-					title="Paste clipboard text or image (Ctrl+Shift+V)"
-					aria-label="Paste into terminal"
-				>
-					<ClipboardPaste class="h-3.5 w-3.5" />
-				</button>
-			{/if}
+			<input
+				{@attach bindFileInput}
+				type="file"
+				multiple
+				onchange={handleTerminalFilePicked}
+				data-terminal-file-input
+				class="hidden"
+				aria-label="Attach image or file to terminal"
+			/>
+			<button
+				type="button"
+				onclick={(e) => {
+					e.stopPropagation();
+					fileInputEl?.click();
+				}}
+				data-terminal-attach-btn
+				class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+				title="Attach image or file (or paste / drag-drop into terminal)"
+				aria-label="Attach image or file to terminal"
+			>
+				<Paperclip class="h-3.5 w-3.5" />
+			</button>
+			<button
+				type="button"
+				onclick={(e) => {
+					e.stopPropagation();
+					void terminalApi?.pasteFromClipboard();
+				}}
+				class="hidden h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink sm:flex"
+				title="Paste clipboard text or image (Ctrl+Shift+V)"
+				aria-label="Paste into terminal"
+			>
+				<ClipboardPaste class="h-3.5 w-3.5" />
+			</button>
 
-			{#if lattice.isMobile && isTerminalMode}
+			{#if lattice.isMobile}
 				<div
 					class="flex items-center rounded border border-border-subtle bg-panel"
 					role="group"
@@ -334,8 +361,11 @@
 					e.stopPropagation();
 					toggleLens();
 				}}
+				data-lens-toggle
 				class="flex h-6 items-center gap-1.5 rounded px-1.5 text-[11px] text-ink-muted transition-colors hover:bg-hover hover:text-ink sm:px-2"
-				title={isTerminalMode ? 'Switch to Chat mode (Ctrl+Shift+J)' : 'Switch to Terminal mode (Ctrl+Shift+J)'}
+				title={isTerminalMode
+					? 'Switch to Chat mode (Ctrl+Shift+J)'
+					: 'Switch to Terminal mode (Ctrl+Shift+J)'}
 				aria-label={isTerminalMode ? 'Switch to Chat mode' : 'Switch to Terminal mode'}
 			>
 				{#if isTerminalMode}
@@ -366,12 +396,10 @@
 						ownerTab,
 						pane,
 						paneIdx >= 0 ? paneIdx : 0,
-						isTerminalMode
-							? {
-									onAttachImage: () => fileInputEl?.click(),
-									onPaste: () => void terminalApi?.pasteFromClipboard()
-								}
-							: undefined
+						{
+							onAttachImage: () => fileInputEl?.click(),
+							onPaste: () => void terminalApi?.pasteFromClipboard()
+						}
 					);
 				}}
 				class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
@@ -403,157 +431,21 @@
 		</div>
 	</div>
 
-	<!-- Live Terminal + Overlaid Borderless Chat Lens (Ovis architecture: terminal stays mounted underneath) -->
+	<!-- Single persistent live PTY viewport shared seamlessly by both Terminal mode (full-bleed) and Chat mode (framed window + composer below) -->
 	<div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
 		{#if pane.id !== 'pending'}
 			<TerminalPane
 				{pane}
-				visible={isTerminalMode && layerActive}
+				mode={isTerminalMode ? 'terminal' : 'chat'}
+				visible={layerActive}
 				focused={focused && layerActive}
 				onToggleLens={toggleLens}
+				onAttachClick={() => fileInputEl?.click()}
 				onReadyApi={(api) => {
 					terminalApi = api;
+					lattice.registerTerminalApi(pane.id, api);
 				}}
 			/>
-		{/if}
-
-		{#if !isTerminalMode}
-			<div
-				{@attach autoScroll}
-				class="absolute inset-0 z-10 overflow-y-auto bg-canvas px-4 py-6 md:px-6"
-			>
-				<div class="mx-auto flex w-full max-w-3xl flex-col gap-5" data-chat-stream>
-					{#if pane.entries.length === 0 && pane.status !== 'thinking'}
-						<div class="py-12 text-center font-mono text-xs text-ink-dim">
-							Ready · {pane.model}
-						</div>
-					{/if}
-
-					{#each pane.entries as entry (entry.id)}
-						{#if entry.type === 'system'}
-							<div class="font-mono text-[11px] text-ink-dim" data-entry="system">
-								{entry.content}
-							</div>
-						{:else if entry.type === 'user'}
-							<div class="flex flex-col items-end gap-2" data-entry="user">
-								{#if entry.attachments && entry.attachments.length > 0}
-									<div class="flex flex-wrap justify-end gap-2">
-										{#each entry.attachments as att (att.id)}
-											{#if att.mime.startsWith('image/')}
-												<img
-													src={att.url}
-													alt={att.name}
-													title={att.path}
-													class="h-24 max-w-[200px] rounded-xl object-cover"
-												/>
-											{:else}
-												<span
-													class="rounded-lg bg-white/[0.05] px-2.5 py-1 font-mono text-[11px] text-ink-muted"
-													title={att.path}
-												>
-													{att.name}
-												</span>
-											{/if}
-										{/each}
-									</div>
-								{/if}
-								{#if entry.content}
-									<div class="max-w-xl rounded-2xl bg-white/[0.05] px-4 py-2">
-										<p class="whitespace-pre-wrap break-words text-sm leading-relaxed text-ink">
-											{entry.content}
-										</p>
-									</div>
-								{/if}
-							</div>
-						{:else if entry.type === 'trace' && entry.steps}
-							<div class="flex flex-col gap-1 font-mono text-xs" data-entry="trace">
-								{#each entry.steps as step (step.id)}
-									{@const isStepExpanded = expandedTraces[step.id]}
-									<div class="flex flex-col">
-										<button
-											type="button"
-											onclick={() => step.detail && toggleTrace(step.id)}
-											class="flex items-center gap-2 py-0.5 text-left transition-colors {step.detail
-												? 'cursor-pointer hover:text-ink'
-												: 'cursor-default'} text-ink-muted"
-										>
-											<span class="text-ink-dim">·</span>
-											<span class={step.kind === 'thought' ? 'text-ink-dim' : 'text-ink-muted'}>
-												{step.label}
-											</span>
-											{#if step.diffStat}
-												<span class="text-[11px] text-ink-dim">{step.diffStat}</span>
-											{/if}
-											{#if step.detail}
-												<span class="ml-auto text-ink-dim">
-													{#if isStepExpanded}
-														<ChevronDown class="h-3 w-3" />
-													{:else}
-														<ChevronRight class="h-3 w-3" />
-													{/if}
-												</span>
-											{/if}
-										</button>
-										{#if isStepExpanded && step.detail}
-											<div
-												class="ml-3.5 mt-1 rounded bg-white/[0.03] px-2.5 py-1.5 text-[11px] leading-relaxed text-ink-muted"
-											>
-												{step.detail}
-											</div>
-										{/if}
-									</div>
-								{/each}
-							</div>
-						{:else if entry.type === 'assistant'}
-							<div class="flex flex-col gap-2.5" data-entry="assistant">
-								<p class="whitespace-pre-line text-sm leading-relaxed text-ink/90">
-									{entry.content}
-								</p>
-								{#if entry.codeBlock}
-									<div class="overflow-hidden rounded-lg bg-white/[0.03]">
-										<div
-											class="flex items-center justify-between px-3 py-1.5 font-mono text-[11px] text-ink-dim"
-										>
-											<span>{entry.codeBlock.filename}</span>
-											<button
-												type="button"
-												onclick={() => {
-													if (
-														typeof navigator !== 'undefined' &&
-														navigator.clipboard &&
-														entry.codeBlock
-													) {
-														navigator.clipboard.writeText(entry.codeBlock.code);
-														lattice.showToast('Copied block');
-													}
-												}}
-												class="hover:text-ink"
-											>
-												Copy
-											</button>
-										</div>
-										<pre
-											class="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-ink-muted">{entry.codeBlock.code}</pre>
-									</div>
-								{/if}
-							</div>
-						{:else if entry.type === 'terminal'}
-							{#if entry.content}
-								<div class="min-w-0" data-entry="response">
-									<pre
-										class="m-0 overflow-x-auto whitespace-pre-wrap break-words bg-transparent p-0 font-mono text-[13px] leading-relaxed text-ink/90 select-text">{entry.content}</pre>
-								</div>
-							{/if}
-						{/if}
-					{/each}
-
-					{#if pane.status === 'thinking'}
-						<div class="font-mono text-xs text-ink-dim">
-							Working… {pane.thinkingElapsed.toFixed(1)}s
-						</div>
-					{/if}
-				</div>
-			</div>
 		{/if}
 	</div>
 </div>

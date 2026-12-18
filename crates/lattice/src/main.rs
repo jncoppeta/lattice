@@ -67,20 +67,40 @@ enum Commands {
         #[command(subcommand)]
         action: RunAction,
     },
-    /// Manage session workspaces over control.sock (rename, move, close, create)
+    /// Manage session workspaces (list, get, open/create, rename, move, close, focus; synced live to WebUI)
+    #[command(alias = "ws")]
     Workspace {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
-    /// Manage session tabs over control.sock (rename, move, close, create)
+    /// Manage session tabs (list, get, open/create, rename, move, layout, close, focus; synced live to WebUI)
     Tab {
         #[command(subcommand)]
         action: TabAction,
     },
-    /// Control session panes over control.sock using Herdr-style w:t:p targeting
+    /// Control session panes using Herdr-style w:t:p targeting (open, split, tell, ask, wait, attach, scroll, read, run...)
     Pane {
         #[command(subcommand)]
         action: PaneAction,
+    },
+    /// Manage local and remote OpenTunnel/SSH computers & connection recovery
+    #[command(alias = "machine")]
+    Machines {
+        #[command(subcommand)]
+        action: MachinesAction,
+    },
+    /// List live connected WebUI viewers and their active tabs
+    #[command(alias = "who")]
+    Presence,
+    /// Manage enrolled WebUI devices and pairing codes
+    Devices {
+        #[command(subcommand)]
+        action: DevicesAction,
+    },
+    /// Execute an atomic multi-op batch JSON array over bus.sock ($0.field interpolation)
+    Batch {
+        /// JSON array of {method, params} ops (or omit to read from stdin)
+        ops_json: Option<String>,
     },
     /// Manage persistent Seats, transcripts, FTS5 search, and cross-harness swaps
     Seat {
@@ -364,57 +384,123 @@ enum RunAction {
 
 #[derive(Subcommand)]
 enum WorkspaceAction {
-    /// Open a new workspace
+    /// List all workspaces with IDs, names, and tab/pane counts
+    List,
+    /// Show detailed metadata for a workspace (ID, position, or name)
+    Get { workspace: String },
+    /// Open/create a new workspace with an initial tab and pane
+    #[command(alias = "create", alias = "new")]
     Open {
         name: String,
         #[arg(long, default_value = "")]
         cwd: String,
+        #[arg(long)]
+        program: Option<String>,
+        #[arg(long)]
+        focus: bool,
+        #[arg(long)]
+        session: Option<String>,
     },
-    /// Rename a workspace
-    Rename { workspace_id: String, name: String },
+    /// Rename a workspace (by ID, position, or name)
+    Rename { workspace: String, name: String },
     /// Move a workspace up or down
-    Move { workspace_id: String, direction: String },
+    Move { workspace: String, direction: String },
     /// Close and remove a workspace and its panes
-    Close { workspace_id: String },
+    #[command(alias = "rm", alias = "delete")]
+    Close { workspace: String },
+    /// Focus a workspace in a specific WebUI session (or --all-viewers)
+    Focus {
+        workspace: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        all_viewers: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum TabAction {
-    /// Open a new tab in a workspace
+    /// List tabs (optionally filtered to one workspace ID or name)
+    List {
+        workspace: Option<String>,
+    },
+    /// Show details for a tab target (e.g. w1:t2)
+    Get { target: String },
+    /// Open/create a new tab in a workspace (defaults to first workspace if omitted)
+    #[command(alias = "create", alias = "new")]
     Open {
-        workspace_id: String,
-        #[arg(long, default_value = "shell")]
-        name: String,
+        /// Workspace ID, 1-based index, or name (defaults to first workspace)
+        workspace: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long, default_value = "sh")]
         program: String,
+        #[arg(long, default_value = "")]
+        cwd: String,
+        #[arg(long)]
+        focus: bool,
+        #[arg(long)]
+        session: Option<String>,
     },
-    /// Rename a tab
+    /// Rename a tab (accepts `<workspace> <tab> <name>` or `<w:t> <name>`)
     Rename {
-        workspace_id: String,
-        tab_id: String,
-        name: String,
+        workspace_or_target: String,
+        tab_or_name: String,
+        name: Option<String>,
     },
     /// Move a tab left/right or to another workspace
     Move {
-        workspace_id: String,
-        tab_id: String,
+        workspace: String,
+        tab: String,
         #[arg(long)]
         direction: Option<String>,
         #[arg(long)]
         to_workspace: Option<String>,
     },
-    /// Close and remove a tab
-    Close { workspace_id: String, tab_id: String },
+    /// Set tab pane layout (`single`, `split-h`, `split-v`)
+    Layout { target: String, layout: String },
+    /// Close and remove a tab (accepts `<workspace> <tab>` or `<w:t>`)
+    #[command(alias = "rm", alias = "delete")]
+    Close {
+        workspace_or_target: String,
+        tab: Option<String>,
+    },
+    /// Focus a tab in a specific WebUI session (or --all-viewers)
+    Focus {
+        target: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        all_viewers: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum PaneAction {
-    /// List all session panes with their w:t:p target coordinates
+    /// List all session panes with their w:t:p target coordinates, live harness, and status
     List,
-    /// Show metadata for a pane target (e.g. w1:t1:p1, 1:1:1, or pane-1)
+    /// Show metadata for a pane target (e.g. w1:t1:p1, 1:1:1, name, or pane-1)
     Get { target: String },
+    /// Find panes/agents filtered by harness, state, workspace, cwd, or name
+    Find {
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        query: Option<String>,
+    },
     /// Open a new pane in a workspace/tab (e.g. codex, opencode, claude, grok, agy, sh)
+    #[command(alias = "create", alias = "new")]
     Open {
+        /// Optional pane or tab target (e.g. w1:t2 or w1:t2:p3)
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long, default_value = "")]
         workspace: String,
         #[arg(long, default_value = "")]
@@ -423,12 +509,113 @@ enum PaneAction {
         program: String,
         #[arg(long, default_value = "")]
         cwd: String,
+        #[arg(long)]
+        focus: bool,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Split an existing pane right or down with a new shell or harness
+    Split {
+        target: String,
+        #[arg(long, default_value = "right")]
+        direction: String,
+        #[arg(long, default_value = "sh")]
+        program: String,
+        #[arg(long, default_value = "")]
+        cwd: String,
+        #[arg(long)]
+        focus: bool,
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Read visible screen output from a pane target (w:t:p)
     Read {
         target: String,
         #[arg(long)]
         lines: Option<usize>,
+    },
+    /// Send a message/prompt to a pane or coding agent (optionally with --attach files)
+    Tell {
+        target: String,
+        message: String,
+        #[arg(long)]
+        attach: Vec<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        no_enter: bool,
+        #[arg(long)]
+        expect: Option<String>,
+        #[arg(long)]
+        if_state: Option<String>,
+    },
+    /// Send a message to a pane/agent and wait (zero-polling) for match/regex/status/idle
+    Ask {
+        target: String,
+        message: String,
+        #[arg(long)]
+        attach: Vec<String>,
+        #[arg(long)]
+        r#match: Option<String>,
+        #[arg(long)]
+        regex: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long, default_value_t = 30000)]
+        timeout: u64,
+    },
+    /// Wait (zero-polling) for pane output match or agent status transition
+    Wait {
+        target: String,
+        #[arg(long)]
+        r#match: Option<String>,
+        #[arg(long)]
+        regex: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        idle: bool,
+        #[arg(long, default_value_t = 30000)]
+        timeout: u64,
+    },
+    /// Broadcast a message to a workspace or comma-separated pane targets
+    Broadcast {
+        dest: String,
+        message: String,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        no_enter: bool,
+    },
+    /// Inspect or clear a pane's cross-agent message inbox
+    Inbox {
+        target: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Upload and attach local image(s)/file(s) into a pane and paste/send them to the TUI or shell
+    Attach {
+        target: String,
+        #[arg(required = true)]
+        files: Vec<String>,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        submit: bool,
+    },
+    /// Scroll a pane viewport (`up`, `down`, `top`, `bottom`)
+    Scroll {
+        target: String,
+        #[arg(default_value = "up")]
+        direction: String,
+        #[arg(long, default_value_t = 3)]
+        steps: u32,
     },
     /// Send literal text to a pane target (w:t:p)
     SendText {
@@ -437,6 +624,8 @@ enum PaneAction {
         /// Wrap text in bracketed paste markers (\x1b[200~...\x1b[201~)
         #[arg(long)]
         bracketed: bool,
+        #[arg(long)]
+        enter: bool,
     },
     /// Send named key presses (Enter, Shift+Enter, Escape, Tab, Up, Down, Ctrl+C, ...) to a pane target (w:t:p)
     SendKeys {
@@ -463,9 +652,80 @@ enum PaneAction {
         direction: Option<String>,
         #[arg(long)]
         to_workspace: Option<String>,
+        #[arg(long)]
+        index: Option<usize>,
+    },
+    /// Swap two panes by target
+    Swap { target_a: String, target_b: String },
+    /// Focus a pane in a specific WebUI session (or --all-viewers)
+    Focus {
+        target: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        all_viewers: bool,
+    },
+    /// Toggle/set zoom on a pane (`toggle`, `on`, `off`)
+    Zoom {
+        target: String,
+        #[arg(default_value = "toggle")]
+        mode: String,
+    },
+    /// Clear a pane screen (Ctrl+L)
+    Clear { target: String },
+    /// Interrupt a pane foreground process (Ctrl+C)
+    Interrupt { target: String },
+    /// Send a POSIX signal to a pane process
+    Kill {
+        target: String,
+        #[arg(long, default_value = "SIGTERM")]
+        signal: String,
+    },
+    /// Restart a pane in place
+    Restart {
+        target: String,
+        #[arg(long)]
+        program: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
     },
     /// Close a pane (and kill its PTY) by w:t:p target
+    #[command(alias = "rm", alias = "delete")]
     Close { target: String },
+    /// Inspect live agent status (idle|working|blocked|done|error)
+    Status { target: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum MachinesAction {
+    /// List local and remote OpenTunnel/SSH machines with live connection status
+    List,
+    /// Probe live health and latency for a machine (`local` or remote ID)
+    Status {
+        #[arg(default_value = "local")]
+        id: String,
+    },
+    /// Trigger an immediate supervised reconnect probe for a remote machine
+    Reconnect { id: String },
+    /// Rename local or remote machine
+    Rename { id: String, label: String },
+    /// Remove a remote machine configuration
+    #[command(alias = "rm", alias = "delete")]
+    Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum DevicesAction {
+    /// List enrolled devices and active pairing session
+    List,
+    /// Issue a new single-use 6-digit pairing code
+    Pair,
+    /// Cancel an active pairing session
+    Cancel { id: String },
+    /// Rename an enrolled device
+    Rename { id: String, label: String },
+    /// Revoke an enrolled device immediately
+    Revoke { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1613,198 +1873,677 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Workspace { action } => {
-            let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {
-                WorkspaceAction::Open { name, cwd } => {
-                    client
-                        .call("session.workspace.open", json!({ "name": name, "cwd": cwd }))
-                        .await?
+                WorkspaceAction::List => {
+                    call_session_rpc(&runtime_dir, "session.workspace.list", json!({})).await?
                 }
-                WorkspaceAction::Rename { workspace_id, name } => {
-                    client
-                        .call(
-                            "session.workspace.rename",
-                            json!({ "workspace_id": workspace_id, "name": name }),
-                        )
-                        .await?
+                WorkspaceAction::Get { workspace } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.workspace.get",
+                        json!({ "workspace_id": workspace }),
+                    )
+                    .await?
+                }
+                WorkspaceAction::Open {
+                    name,
+                    cwd,
+                    program,
+                    focus,
+                    session,
+                } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.workspace.open",
+                        json!({
+                            "name": name,
+                            "cwd": cwd,
+                            "program": program,
+                            "focus": focus,
+                            "session_id": session,
+                        }),
+                    )
+                    .await?
+                }
+                WorkspaceAction::Rename { workspace, name } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.workspace.rename",
+                        json!({ "workspace_id": workspace, "name": name }),
+                    )
+                    .await?
                 }
                 WorkspaceAction::Move {
-                    workspace_id,
+                    workspace,
                     direction,
                 } => {
-                    client
-                        .call(
-                            "session.workspace.move",
-                            json!({ "workspace_id": workspace_id, "direction": direction }),
-                        )
-                        .await?
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.workspace.move",
+                        json!({ "workspace_id": workspace, "direction": direction }),
+                    )
+                    .await?
                 }
-                WorkspaceAction::Close { workspace_id } => {
-                    client
-                        .call("session.workspace.close", json!({ "workspace_id": workspace_id }))
-                        .await?
+                WorkspaceAction::Close { workspace } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.workspace.close",
+                        json!({ "workspace_id": workspace }),
+                    )
+                    .await?
+                }
+                WorkspaceAction::Focus {
+                    workspace,
+                    session,
+                    all_viewers,
+                } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.workspace.focus",
+                        json!({
+                            "workspace_id": workspace,
+                            "session_id": session,
+                            "all_viewers": all_viewers,
+                        }),
+                    )
+                    .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_session_rpc_result(&resp)?;
         }
         Commands::Tab { action } => {
-            let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {
+                TabAction::List { workspace } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.tab.list",
+                        json!({ "workspace_id": workspace }),
+                    )
+                    .await?
+                }
+                TabAction::Get { target } => {
+                    call_session_rpc(&runtime_dir, "session.tab.get", json!({ "target": target }))
+                        .await?
+                }
                 TabAction::Open {
-                    workspace_id,
+                    workspace,
                     name,
                     program,
+                    cwd,
+                    focus,
+                    session,
                 } => {
-                    client
-                        .call(
-                            "session.tab.open",
-                            json!({ "workspace_id": workspace_id, "name": name, "program": program }),
-                        )
-                        .await?
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.tab.open",
+                        json!({
+                            "workspace_id": workspace,
+                            "name": name,
+                            "program": program,
+                            "cwd": cwd,
+                            "focus": focus,
+                            "session_id": session,
+                        }),
+                    )
+                    .await?
                 }
                 TabAction::Rename {
-                    workspace_id,
-                    tab_id,
+                    workspace_or_target,
+                    tab_or_name,
                     name,
                 } => {
-                    client
-                        .call(
-                            "session.tab.rename",
-                            json!({ "workspace_id": workspace_id, "tab_id": tab_id, "name": name }),
-                        )
-                        .await?
+                    let params = match name {
+                        Some(n) => json!({
+                            "workspace_id": workspace_or_target,
+                            "tab_id": tab_or_name,
+                            "name": n,
+                        }),
+                        None => json!({
+                            "workspace_id": "",
+                            "tab_id": workspace_or_target,
+                            "name": tab_or_name,
+                        }),
+                    };
+                    call_session_rpc(&runtime_dir, "session.tab.rename", params).await?
                 }
                 TabAction::Move {
-                    workspace_id,
-                    tab_id,
+                    workspace,
+                    tab,
                     direction,
                     to_workspace,
                 } => {
-                    client
-                        .call(
-                            "session.tab.move",
-                            json!({
-                                "workspace_id": workspace_id,
-                                "tab_id": tab_id,
-                                "direction": direction,
-                                "target_workspace_id": to_workspace,
-                            }),
-                        )
-                        .await?
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.tab.move",
+                        json!({
+                            "workspace_id": workspace,
+                            "tab_id": tab,
+                            "direction": direction,
+                            "target_workspace_id": to_workspace,
+                        }),
+                    )
+                    .await?
+                }
+                TabAction::Layout { target, layout } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.tab.layout",
+                        json!({ "target": target, "layout": layout }),
+                    )
+                    .await?
                 }
                 TabAction::Close {
-                    workspace_id,
-                    tab_id,
+                    workspace_or_target,
+                    tab,
                 } => {
-                    client
-                        .call(
-                            "session.tab.close",
-                            json!({ "workspace_id": workspace_id, "tab_id": tab_id }),
-                        )
-                        .await?
+                    let params = match tab {
+                        Some(t) => json!({ "workspace_id": workspace_or_target, "tab_id": t }),
+                        None => json!({ "workspace_id": "", "tab_id": workspace_or_target }),
+                    };
+                    call_session_rpc(&runtime_dir, "session.tab.close", params).await?
+                }
+                TabAction::Focus {
+                    target,
+                    session,
+                    all_viewers,
+                } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.tab.focus",
+                        json!({
+                            "target": target,
+                            "session_id": session,
+                            "all_viewers": all_viewers,
+                        }),
+                    )
+                    .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_session_rpc_result(&resp)?;
         }
         Commands::Pane { action } => {
-            let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {
-                PaneAction::List => client.call("session.pane.list", json!({})).await?,
+                PaneAction::List => {
+                    call_session_rpc(&runtime_dir, "session.pane.list", json!({})).await?
+                }
                 PaneAction::Get { target } => {
-                    client
-                        .call("session.pane.get", json!({ "target": target }))
+                    call_session_rpc(&runtime_dir, "session.pane.get", json!({ "target": target }))
                         .await?
                 }
+                PaneAction::Find {
+                    harness,
+                    state,
+                    workspace,
+                    cwd,
+                    name,
+                    query,
+                } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.find",
+                        json!({
+                            "harness": harness,
+                            "state": state,
+                            "workspace": workspace,
+                            "cwd": cwd,
+                            "name": name,
+                            "query": query,
+                        }),
+                    )
+                    .await?
+                }
                 PaneAction::Open {
+                    target,
                     workspace,
                     tab,
                     program,
                     cwd,
+                    focus,
+                    session,
                 } => {
-                    client
-                        .call(
-                            "session.pane.open",
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.open",
+                        json!({
+                            "target": target,
+                            "workspace_id": workspace,
+                            "tab_id": tab,
+                            "program": program,
+                            "cwd": cwd,
+                            "focus": focus,
+                            "session_id": session,
+                        }),
+                    )
+                    .await?
+                }
+                PaneAction::Split {
+                    target,
+                    direction,
+                    program,
+                    cwd,
+                    focus,
+                    session,
+                } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.split",
+                        json!({
+                            "target": target,
+                            "direction": direction,
+                            "program": program,
+                            "cwd": cwd,
+                            "focus": focus,
+                            "session_id": session,
+                        }),
+                    )
+                    .await?
+                }
+                PaneAction::Read { target, lines } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.read",
+                        json!({ "target": target, "lines": lines }),
+                    )
+                    .await?
+                }
+                PaneAction::Tell {
+                    target,
+                    message,
+                    attach,
+                    from,
+                    raw,
+                    no_enter,
+                    expect,
+                    if_state,
+                } => {
+                    if !attach.is_empty() {
+                        call_session_rpc(
+                            &runtime_dir,
+                            "session.pane.attach",
                             json!({
-                                "workspace_id": workspace,
-                                "tab_id": tab,
-                                "program": program,
-                                "cwd": cwd,
+                                "target": target,
+                                "file_paths": attach,
+                                "message": message,
+                                "mode": "chat",
+                                "submit": !no_enter,
                             }),
                         )
                         .await?
-                }
-                PaneAction::Read { target, lines } => {
-                    client
-                        .call(
-                            "session.pane.read",
-                            json!({ "target": target, "lines": lines }),
+                    } else {
+                        call_session_rpc(
+                            &runtime_dir,
+                            "session.pane.tell",
+                            json!({
+                                "target": target,
+                                "message": message,
+                                "from": from,
+                                "raw": raw,
+                                "submit": !no_enter,
+                                "expect": expect,
+                                "if_state": if_state,
+                            }),
                         )
                         .await?
+                    }
+                }
+                PaneAction::Ask {
+                    target,
+                    message,
+                    attach,
+                    r#match,
+                    regex,
+                    until,
+                    timeout,
+                } => {
+                    if !attach.is_empty() {
+                        let _ = call_session_rpc(
+                            &runtime_dir,
+                            "session.pane.attach",
+                            json!({
+                                "target": target,
+                                "file_paths": attach,
+                                "message": message,
+                                "mode": "chat",
+                                "submit": true,
+                            }),
+                        )
+                        .await?;
+                        call_session_rpc(
+                            &runtime_dir,
+                            "session.pane.wait",
+                            json!({
+                                "target": target,
+                                "match": r#match,
+                                "regex": regex,
+                                "until": until,
+                                "idle": r#match.is_none() && regex.is_none() && until.is_none(),
+                                "timeout_ms": timeout,
+                            }),
+                        )
+                        .await?
+                    } else {
+                        call_session_rpc(
+                            &runtime_dir,
+                            "session.pane.ask",
+                            json!({
+                                "target": target,
+                                "message": message,
+                                "match": r#match,
+                                "regex": regex,
+                                "until": until,
+                                "timeout_ms": timeout,
+                            }),
+                        )
+                        .await?
+                    }
+                }
+                PaneAction::Wait {
+                    target,
+                    r#match,
+                    regex,
+                    until,
+                    idle,
+                    timeout,
+                } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.wait",
+                        json!({
+                            "target": target,
+                            "match": r#match,
+                            "regex": regex,
+                            "until": until,
+                            "idle": idle,
+                            "timeout_ms": timeout,
+                        }),
+                    )
+                    .await?
+                }
+                PaneAction::Broadcast {
+                    dest,
+                    message,
+                    from,
+                    raw,
+                    no_enter,
+                } => {
+                    let is_list = dest.contains(',') || dest.contains(':');
+                    let params = if is_list {
+                        let targets: Vec<String> = dest
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        json!({
+                            "targets": targets,
+                            "message": message,
+                            "from": from,
+                            "raw": raw,
+                            "submit": !no_enter,
+                        })
+                    } else {
+                        json!({
+                            "workspace": dest,
+                            "message": message,
+                            "from": from,
+                            "raw": raw,
+                            "submit": !no_enter,
+                        })
+                    };
+                    call_session_rpc(&runtime_dir, "session.pane.broadcast", params).await?
+                }
+                PaneAction::Inbox { target, clear } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.inbox",
+                        json!({ "target": target, "clear": clear }),
+                    )
+                    .await?
+                }
+                PaneAction::Attach {
+                    target,
+                    files,
+                    message,
+                    mode,
+                    submit,
+                } => {
+                    let has_msg = message.as_ref().is_some_and(|m| !m.trim().is_empty());
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.attach",
+                        json!({
+                            "target": target,
+                            "file_paths": files,
+                            "message": message.unwrap_or_default(),
+                            "mode": mode.unwrap_or_else(|| if has_msg { "chat".into() } else { "terminal".into() }),
+                            "submit": submit || has_msg,
+                        }),
+                    )
+                    .await?
+                }
+                PaneAction::Scroll {
+                    target,
+                    direction,
+                    steps,
+                } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.scroll",
+                        json!({ "target": target, "direction": direction, "steps": steps }),
+                    )
+                    .await?
                 }
                 PaneAction::SendText {
                     target,
                     text,
                     bracketed,
+                    enter,
                 } => {
-                    client
-                        .call(
-                            "session.pane.send_text",
-                            json!({ "target": target, "text": text, "bracketed": bracketed }),
-                        )
-                        .await?
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.send_text",
+                        json!({
+                            "target": target,
+                            "text": text,
+                            "bracketed": bracketed,
+                            "enter": enter,
+                        }),
+                    )
+                    .await?
                 }
                 PaneAction::SendKeys { target, keys } => {
-                    client
-                        .call(
-                            "session.pane.send_keys",
-                            json!({ "target": target, "keys": keys }),
-                        )
-                        .await?
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.send_keys",
+                        json!({ "target": target, "keys": keys }),
+                    )
+                    .await?
                 }
                 PaneAction::Run { target, command } => {
-                    client
-                        .call(
-                            "session.pane.run",
-                            json!({ "target": target, "command": command }),
-                        )
-                        .await?
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.run",
+                        json!({ "target": target, "command": command }),
+                    )
+                    .await?
                 }
                 PaneAction::Resize { target, cols, rows } => {
-                    client
-                        .call(
-                            "session.pane.resize",
-                            json!({ "target": target, "cols": cols, "rows": rows }),
-                        )
-                        .await?
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.resize",
+                        json!({ "target": target, "cols": cols, "rows": rows }),
+                    )
+                    .await?
                 }
                 PaneAction::Rename { target, name } => {
-                    client
-                        .call("session.pane.rename", json!({ "target": target, "name": name }))
-                        .await?
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.rename",
+                        json!({ "target": target, "name": name }),
+                    )
+                    .await?
                 }
                 PaneAction::Move {
                     target,
                     direction,
                     to_workspace,
+                    index,
                 } => {
-                    client
-                        .call(
-                            "session.pane.move",
-                            json!({
-                                "target": target,
-                                "direction": direction,
-                                "target_workspace_id": to_workspace,
-                            }),
-                        )
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.move",
+                        json!({
+                            "target": target,
+                            "direction": direction,
+                            "target_workspace_id": to_workspace,
+                            "index": index,
+                        }),
+                    )
+                    .await?
+                }
+                PaneAction::Swap { target_a, target_b } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.swap",
+                        json!({ "target": target_a, "other": target_b }),
+                    )
+                    .await?
+                }
+                PaneAction::Focus {
+                    target,
+                    session,
+                    all_viewers,
+                } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.focus",
+                        json!({
+                            "target": target,
+                            "session_id": session,
+                            "all_viewers": all_viewers,
+                        }),
+                    )
+                    .await?
+                }
+                PaneAction::Zoom { target, mode } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.zoom",
+                        json!({ "target": target, "mode": mode }),
+                    )
+                    .await?
+                }
+                PaneAction::Clear { target } => {
+                    call_session_rpc(&runtime_dir, "session.pane.clear", json!({ "target": target }))
                         .await?
+                }
+                PaneAction::Interrupt { target } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.interrupt",
+                        json!({ "target": target }),
+                    )
+                    .await?
+                }
+                PaneAction::Kill { target, signal } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.kill",
+                        json!({ "target": target, "signal": signal }),
+                    )
+                    .await?
+                }
+                PaneAction::Restart {
+                    target,
+                    program,
+                    cwd,
+                } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "session.pane.restart",
+                        json!({ "target": target, "program": program, "cwd": cwd }),
+                    )
+                    .await?
                 }
                 PaneAction::Close { target } => {
-                    client
-                        .call("session.pane.close", json!({ "target": target }))
+                    call_session_rpc(&runtime_dir, "session.pane.close", json!({ "target": target }))
                         .await?
                 }
+                PaneAction::Status { target } => {
+                    let params = match target {
+                        Some(t) => json!({ "target": t }),
+                        None => json!({}),
+                    };
+                    call_session_rpc(&runtime_dir, "session.pane.status", params).await?
+                }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_session_rpc_result(&resp)?;
+        }
+        Commands::Machines { action } => {
+            let resp = match action {
+                MachinesAction::List => {
+                    call_session_rpc(&runtime_dir, "machines.list", json!({})).await?
+                }
+                MachinesAction::Status { id } => {
+                    call_session_rpc(&runtime_dir, "machines.status", json!({ "id": id })).await?
+                }
+                MachinesAction::Reconnect { id } => {
+                    call_session_rpc(&runtime_dir, "machines.reconnect", json!({ "id": id })).await?
+                }
+                MachinesAction::Rename { id, label } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "machines.rename",
+                        json!({ "id": id, "label": label }),
+                    )
+                    .await?
+                }
+                MachinesAction::Remove { id } => {
+                    call_session_rpc(&runtime_dir, "machines.remove", json!({ "id": id })).await?
+                }
+            };
+            print_session_rpc_result(&resp)?;
+        }
+        Commands::Presence => {
+            let resp = call_session_rpc(&runtime_dir, "presence.list", json!({})).await?;
+            print_session_rpc_result(&resp)?;
+        }
+        Commands::Devices { action } => {
+            let resp = match action {
+                DevicesAction::List => {
+                    call_session_rpc(&runtime_dir, "devices.list", json!({})).await?
+                }
+                DevicesAction::Pair => {
+                    call_session_rpc(&runtime_dir, "devices.pair", json!({})).await?
+                }
+                DevicesAction::Cancel { id } => {
+                    call_session_rpc(&runtime_dir, "devices.cancel", json!({ "id": id })).await?
+                }
+                DevicesAction::Rename { id, label } => {
+                    call_session_rpc(
+                        &runtime_dir,
+                        "devices.rename",
+                        json!({ "id": id, "label": label }),
+                    )
+                    .await?
+                }
+                DevicesAction::Revoke { id } => {
+                    call_session_rpc(&runtime_dir, "devices.revoke", json!({ "id": id })).await?
+                }
+            };
+            print_session_rpc_result(&resp)?;
+        }
+        Commands::Batch { ops_json } => {
+            let raw = match ops_json {
+                Some(s) => s,
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+            };
+            let ops: Value = serde_json::from_str(raw.trim())?;
+            let resp = call_session_rpc(&runtime_dir, "session.batch", json!({ "ops": ops })).await?;
+            print_session_rpc_result(&resp)?;
         }
         Commands::Harness { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
@@ -1902,6 +2641,57 @@ fn load_bundle_import_sources(
         return Ok(results);
     }
     Ok(vec![(path.display().to_string(), fs::read_to_string(path)?)])
+}
+
+async fn call_session_rpc(
+    runtime_dir: &Path,
+    method: &str,
+    params: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    // Prefer bus.sock (sub-ms, full Herdr+Ovis+WebUI feature parity, instant live WebUI push sync).
+    let bus_sock = runtime_dir.join("bus.sock");
+    if let Ok(stream) = UnixStream::connect(&bus_sock).await {
+        let (read_half, mut write_half) = stream.into_split();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let mut wire = serde_json::to_string(&req)?;
+        wire.push('\n');
+        write_half.write_all(wire.as_bytes()).await?;
+        write_half.flush().await?;
+
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n > 0 {
+            let parsed: Value = serde_json::from_str(line.trim())?;
+            return Ok(parsed);
+        }
+    }
+
+    // Headless fallback: talk directly to latticed over control.sock
+    let mut client = ControlClient::connect_and_auth_cli(runtime_dir, "cli").await?;
+    Ok(client.call(method, params).await?)
+}
+
+fn print_session_rpc_result(resp: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(err) = resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("rpc error");
+        eprintln!("{}", serde_json::to_string_pretty(resp)?);
+        return Err(msg.into());
+    }
+    let out = resp.get("result").unwrap_or(resp);
+    println!("{}", serde_json::to_string_pretty(out)?);
+    Ok(())
 }
 
 async fn connect_cli_or_seat(

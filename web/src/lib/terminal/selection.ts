@@ -1,27 +1,30 @@
 /**
- * Panel-aware mouse selection, click forwarding, and OSC 52 clipboard reservation
- * for live TUIs running inside xterm.js.
+ * Panel-aware mouse selection, direct PTY click forwarding, and OSC 52 clipboard
+ * reservation for live TUIs running inside xterm.js.
  *
- * - TUIs with native panel-aware drag selection + OSC 52 copy (`opencode`, `codex`):
- *   Plain left-drag is forwarded directly to the TUI over SGR mouse tracking so selection
- *   stays strictly inside the TUI's active panel (e.g. OpenCode's conversation column,
- *   never crossing into its right MCP/Context sidebar). Inside `mouseup`, we reserve a
- *   deferred `ClipboardItem` write (Ovis `reserveCopy` pattern) so the TUI's async OSC 52
- *   response writes reliably to the OS clipboard inside the browser's user gesture.
- *   Holding Shift+drag (or Option+drag on macOS) overrides to raw xterm selection.
- * - TUIs without native OSC 52 mouse copy (`grok`, `agy`, `claude`, `sh`):
- *   Plain left-drag selects text directly in xterm and auto-copies on `mouseup`, while
- *   single-cell clicks still replay to the TUI if mouse reporting is enabled.
+ * - Clicking anywhere inside the PTY window focuses the terminal and delivers mouse
+ *   clicks cleanly to the backend when mouse reporting is active:
+ *   - Native OSC 52 TUIs (`opencode`, `codex`): plain left-click & drag pass straight
+ *     through xterm's SGR mouse encoder so clicking tabs/buttons/links AND panel-bounded
+ *     drag selection both work natively. On drag release, we reserve a deferred
+ *     `ClipboardItem` write (Ovis `reserveCopy` pattern) for the async OSC 52 reply.
+ *     Holding Shift+drag (or Option+drag on macOS) overrides to raw xterm selection.
+ *   - Other TUIs (`claude`, `grok`, `agy`, `vim`, `htop`, etc.): plain left-drag selects
+ *     text in xterm and auto-copies on `mouseup`, while single-cell clicks send exact
+ *     SGR 1006 press+release coordinates directly to the PTY backend via `sendInput`.
  */
 
 import type { Terminal } from '@xterm/xterm';
 import { copyToClipboard, normalizeCopiedNewlines } from '$lib/terminal/clipboard';
+import { encodeSgrMouseClick } from '$lib/terminal/keys';
 
 const NATIVE_DRAG_OSC52_PROGRAMS = new Set(['opencode', 'codex']);
 
 export function usesNativeTuiSelection(program: string): boolean {
 	return NATIVE_DRAG_OSC52_PROGRAMS.has(String(program || '').trim().toLowerCase());
 }
+
+export { encodeSgrMouseClick };
 
 interface Cell {
 	row: number;
@@ -37,6 +40,7 @@ interface ClickKeys {
 
 export interface TuiMouseSelectionOptions {
 	getProgram: () => string;
+	sendInput?: (data: string) => void;
 	autoCopy?: boolean;
 	onCopyFeedback?: (copied: boolean, text: string) => void;
 	onSelectionState?: (text: string) => void;
@@ -152,9 +156,13 @@ export function attachTuiMouseSelection(
 		return ok;
 	};
 
-	const forwardClick = (event: MouseEvent, keys: ClickKeys) => {
-		const target = event.target;
-		if (!(target instanceof Element) || !term.element?.contains(target)) return;
+	const forwardClick = (event: MouseEvent, cell: Cell, keys: ClickKeys) => {
+		if (opts.sendInput) {
+			opts.sendInput(encodeSgrMouseClick(cell.col, cell.row, 0, keys));
+			return;
+		}
+		const target = term.element?.querySelector('.xterm-screen') ?? (event.target as Element | null);
+		if (!(target instanceof Element)) return;
 		const init: MouseEventInit = {
 			...keys,
 			bubbles: true,
@@ -174,26 +182,53 @@ export function attachTuiMouseSelection(
 	const onMouseDown = (event: MouseEvent) => {
 		drag = null;
 		nativeProgramPress = null;
-		if (event.button !== 0 || !event.isTrusted) return;
+		if (!event.isTrusted) return;
 		if (!term.element?.contains(event.target as Node)) return;
+
+		// Ignore clicks on xterm's scrollbar so dragging the scrollbar never sends PTY clicks
+		if ((event.target as Element | null)?.closest?.('.scrollbar')) return;
+
+		const reporting = term.modes.mouseTrackingMode !== 'none';
+
+		// Middle-click directly forwards to PTY when mouse tracking is active
+		if (event.button === 1 && reporting && opts.sendInput) {
+			const cell = cellAt(event);
+			opts.sendInput(
+				encodeSgrMouseClick(cell.col, cell.row, 1, {
+					ctrlKey: event.ctrlKey,
+					metaKey: event.metaKey,
+					altKey: event.altKey,
+					shiftKey: event.shiftKey
+				})
+			);
+			return;
+		}
+
+		if (event.button !== 0) return;
 
 		cancelPendingOsc52();
 
-		const reporting = term.modes.mouseTrackingMode !== 'none';
+		// Ensure clicking inside the PTY focuses xterm so subsequent keystrokes reach the backend
+		const ta = term.textarea;
+		if (ta && document.activeElement !== ta) {
+			ta.focus({ preventScroll: true });
+		}
+
 		const forceSelectKey = isMac ? event.altKey : event.shiftKey;
 		const program = opts.getProgram().trim().toLowerCase();
 
-		// OpenCode and Codex implement native panel-aware drag selection + OSC 52 copy.
-		// Pass plain left-drag straight through to xterm's SGR mouse reporter; Shift+drag
+		// OpenCode and Codex implement native panel-aware drag selection + clickable UI + OSC 52 copy.
+		// Pass plain left-click & drag straight through to xterm's SGR mouse reporter; Shift+drag
 		// (Option+drag on macOS) remains an override for raw xterm selection.
 		if (reporting && usesNativeTuiSelection(program) && !event.shiftKey && !event.altKey) {
-			term.clearSelection();
+			if (term.hasSelection()) term.clearSelection();
 			nativeProgramPress = { anchor: cellAt(event), moved: false };
 			return;
 		}
 
+		// Record click intent even if a previous selection existed (clear stale selection first)
 		const click: ClickKeys | null =
-			reporting && !forceSelectKey && !term.hasSelection()
+			reporting && !forceSelectKey
 				? {
 						ctrlKey: event.ctrlKey,
 						metaKey: event.metaKey,
@@ -203,7 +238,9 @@ export function attachTuiMouseSelection(
 				: null;
 
 		if (reporting && !forceSelectKey) {
-			// Synthetically enable selection modifier so xterm selects on plain drag
+			if (term.hasSelection()) term.clearSelection();
+			// Synthetically enable selection modifier so xterm selects on plain drag;
+			// single-cell clicks are forwarded directly via encodeSgrMouseClick on mouseup.
 			Object.defineProperty(event, isMac ? 'altKey' : 'shiftKey', { value: true });
 		}
 
@@ -259,7 +296,7 @@ export function attachTuiMouseSelection(
 			released.row === currentDrag.anchor.row &&
 			released.col === currentDrag.anchor.col
 		) {
-			forwardClick(event, currentDrag.click);
+			forwardClick(event, released, currentDrag.click);
 			return;
 		}
 

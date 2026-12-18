@@ -31,6 +31,8 @@ export function prepareTerminalPaste(text: string, bracketedPasteMode: boolean):
 	return `${PASTE_START}${normalized}${PASTE_END}`;
 }
 
+const SAFE_UNQUOTED_PATH_RE = /^[A-Za-z0-9._/@:+-]+$/;
+
 /**
  * POSIX single-quote file paths for pasting into a TUI or shell prompt.
  * Rejects paths containing control characters or newlines (which could execute as Enter).
@@ -47,17 +49,147 @@ export function quotePosixPaths(paths: readonly string[]): string {
 }
 
 /**
- * Format `@<path>` mentions for Chat mode delivery (Ovis pattern):
- * appends a trailing space after `@path` so TUI `@`-file autocomplete popups close cleanly before Enter.
+ * Format uploaded file paths for Terminal/TUI pasting:
+ * Leaves shell-safe paths unquoted (so TUIs like Grok Build, Codex, OpenCode, and Claude Code
+ * natively recognize pasted image/file paths without quote interference), and POSIX single-quotes
+ * any path containing spaces or shell metacharacters. Rejects control characters / newlines.
  */
-export function formatChatAttachmentPrompt(text: string, paths: readonly string[]): string {
+export function formatTerminalAttachmentPaths(paths: readonly string[]): string {
+	const formatted: string[] = [];
+	for (const p of paths) {
+		if (!p || CONTROL_CHAR_RE.test(p)) {
+			throw new Error('File path contains a control character or newline and cannot be safely pasted');
+		}
+		formatted.push(SAFE_UNQUOTED_PATH_RE.test(p) ? p : `'${p.replaceAll("'", "'\\''")}'`);
+	}
+	return formatted.length > 0 ? `${formatted.join(' ')} ` : '';
+}
+
+/**
+ * Format file attachments for Chat mode delivery:
+ * - OpenCode / Claude / AGY / Gemini: `@<path>` mentions with trailing space so TUI `@`-file popups close cleanly.
+ * - Grok Build / Codex: clean unquoted `<path>` (or POSIX-quoted if spaces) so TUIs natively parse `[Image #1]` and file paths.
+ */
+export function formatChatAttachmentPrompt(
+	text: string,
+	paths: readonly string[],
+	harness?: string
+): string {
+	const rawMode = harness === 'grok' || harness === 'codex';
 	const mentions = paths
 		.filter((p) => p && !CONTROL_CHAR_RE.test(p))
-		.map((p) => `@${p}`);
+		.map((p) => {
+			if (rawMode) {
+				return SAFE_UNQUOTED_PATH_RE.test(p) ? p : `'${p.replaceAll("'", "'\\''")}'`;
+			}
+			return `@${p}`;
+		});
 	const trimmed = text.trim();
 	if (mentions.length === 0) return trimmed;
 	if (!trimmed) return `${mentions.join(' ')} `;
 	return `${trimmed} ${mentions.join(' ')} `;
+}
+
+const MIME_TO_EXT: Record<string, string> = {
+	'image/png': 'png',
+	'image/jpeg': 'jpg',
+	'image/gif': 'gif',
+	'image/webp': 'webp',
+	'image/svg+xml': 'svg',
+	'image/bmp': 'bmp',
+	'image/avif': 'avif',
+	'application/pdf': 'pdf',
+	'text/plain': 'txt',
+	'text/markdown': 'md',
+	'application/json': 'json',
+	'text/csv': 'csv'
+};
+
+/**
+ * Extract every attached/pasted File from a ClipboardEvent's DataTransfer, inspecting both
+ * `clipboardData.items` (where browsers & screenshot tools expose pasted images) and
+ * `clipboardData.files`, deduplicated and with synthesized filenames when unnamed.
+ */
+export function extractClipboardFiles(
+	clipboardData: Pick<DataTransfer, 'items' | 'files'> | null | undefined
+): File[] {
+	if (!clipboardData) return [];
+	const collected: File[] = [];
+	const seen = new Set<string>();
+
+	const pushFile = (file: File | null | undefined) => {
+		if (!file) return;
+		const key = `${file.name}|${file.size}|${file.type}|${file.lastModified}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		if (file.name && file.name.trim()) {
+			collected.push(file);
+			return;
+		}
+		const ext = MIME_TO_EXT[file.type.toLowerCase()] || 'bin';
+		const fallbackName = file.type.startsWith('image/') ? `clipboard.${ext}` : `pasted-file.${ext}`;
+		if (typeof File !== 'undefined') {
+			collected.push(new File([file], fallbackName, { type: file.type || 'application/octet-stream' }));
+		} else {
+			collected.push(file);
+		}
+	};
+
+	const items = clipboardData.items;
+	if (items && items.length > 0) {
+		for (let i = 0; i < items.length; i++) {
+			const item = items[i];
+			if (item && item.kind === 'file' && typeof item.getAsFile === 'function') {
+				pushFile(item.getAsFile());
+			}
+		}
+	}
+
+	const fileList = clipboardData.files;
+	if (fileList && fileList.length > 0) {
+		for (let i = 0; i < fileList.length; i++) {
+			pushFile(fileList[i]);
+		}
+	}
+
+	return collected;
+}
+
+/**
+ * Decide whether a paste event carrying both files and `text/plain` should attach the files
+ * instead of pasting plain text:
+ * - Always prefers files when `text/plain` is empty or there are non-image files (OS file copy).
+ * - Prefers pasted images when `text/plain` is just a single-line filename/path/URL (browser "Copy image" or file manager).
+ * - Preserves text paste when copying multi-line or rich tabular text (e.g. Excel/Sheets/Docs) that
+ *   attaches an auxiliary PNG snapshot alongside real text content.
+ */
+export function shouldPreferClipboardFiles(
+	clipboardData: Pick<DataTransfer, 'getData'> | null | undefined,
+	files: readonly File[]
+): boolean {
+	if (files.length === 0) return false;
+	const plainText = (clipboardData?.getData?.('text/plain') || '').trim();
+	if (!plainText) return true;
+	const hasNonImageFile = files.some((f) => !f.type.startsWith('image/'));
+	if (hasNonImageFile) return true;
+	// Single-line filename, path, or URL accompanying a copied image -> prefer the image!
+	if (!plainText.includes('\n') && !plainText.includes('\t')) {
+		if (/^https?:\/\/\S+$/i.test(plainText)) return true;
+		if (/^(?:file:\/\/|\/|[A-Za-z]:\\|[^/\s]+\.[A-Za-z0-9]{1,8}$)/.test(plainText)) return true;
+	}
+	const html = clipboardData?.getData?.('text/html') || '';
+	// Browser "Copy image" produces minimal HTML with an <img> tag and no spreadsheet table
+	if (html && /<img\b/i.test(html) && !/<table\b/i.test(html) && plainText.length <= 260) {
+		return true;
+	}
+	return false;
+}
+
+export function formatFileSize(bytes: number): string {
+	if (!Number.isFinite(bytes) || bytes < 0) return '';
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /**

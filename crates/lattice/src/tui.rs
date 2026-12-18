@@ -898,11 +898,18 @@ async fn connect_or_autostart(
     }
 
     cmd.spawn().map_err(|e| {
-        format!(
-            "Failed to auto-start '{}' (log: {}): {e}",
-            daemon_bin.display(),
-            log_path.display()
-        )
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "Failed to auto-start '{}': executable not found. Install latticed next to the lattice binary or on PATH.",
+                daemon_bin.display()
+            )
+        } else {
+            format!(
+                "Failed to auto-start '{}' (log: {}): {e}",
+                daemon_bin.display(),
+                log_path.display()
+            )
+        }
     })?;
 
     for _ in 0..100 {

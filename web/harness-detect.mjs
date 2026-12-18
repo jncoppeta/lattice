@@ -117,6 +117,10 @@ export function recordSeatPid(seatId, pid) {
 	}
 }
 
+export function getSeatPid(seatId) {
+	return seatId ? seatPidCache.get(seatId) || null : null
+}
+
 export function forgetSeatPid(seatId) {
 	const pid = seatPidCache.get(seatId)
 	seatPidCache.delete(seatId)
@@ -265,10 +269,16 @@ export function detectLiveSeatPrograms(sessionDoc) {
 		const liveProgram = stat
 			? detectForegroundProgramForRootPid(stat, procsByPgrp, procsByPpid) || pane.program
 			: pane.program
+		let shellBusy = false
+		if (stat && liveProgram === 'sh' && stat.tpgid > 0 && stat.tpgid !== stat.pid) {
+			const fgGroup = procsByPgrp.get(stat.tpgid) || []
+			shellBusy = fgGroup.some((p) => p.pid !== stat.pid && p.state !== 'Z')
+		}
 		result.set(pane.seat_id, {
 			live_program: liveProgram,
 			base_program: pane.program,
-			pid: stat ? stat.pid : null
+			pid: stat ? stat.pid : null,
+			shell_busy: shellBusy
 		})
 	}
 
@@ -290,6 +300,7 @@ export function enrichSessionWithLiveHarnesses(sessionDoc) {
 					pane.base_program = pane.program || 'sh'
 					pane.live_program = info.live_program
 					pane.pid = info.pid
+					pane.shell_busy = Boolean(info.shell_busy)
 				}
 			}
 		}

@@ -1,0 +1,492 @@
+/**
+ * Supervised remote machine & SSH tunnel health engine (`web/machine-supervisor.mjs`).
+ *
+ * Combines Ovis + Herdr connection supervision patterns and improves on them:
+ *   - Explicit per-machine state machine: `connected | reconnecting | degraded | offline`
+ *   - 2-strike health hysteresis (transient single blips mark `reconnecting`, never falsely `offline`)
+ *   - Supervised SSH tunnels with ConnectTimeout=10, ServerAliveInterval=10, ServerAliveCountMax=3,
+ *     stderr error capture, dynamic port-occupied fallback, SIGTERM->SIGKILL teardown, and exit cleanup
+ *   - Exponential backoff with centered jitter + per-machine generation counters (zero stale-callback clobber)
+ *   - Immediate `retryNow(id)` (2s rate-limit floor), `noteProxyFailure(id)`, and `onHostWake()` recovery
+ *   - Real-time state snapshot push to `/ws/presence` whenever any machine transitions state
+ */
+
+import { spawn } from 'node:child_process'
+import net from 'node:net'
+import { isBlockedByOpenTunnel, machineMode } from './machines-policy.mjs'
+
+const OFFLINE_AFTER_MS = 12_000
+const RETRY_RATE_FLOOR_MS = 2_000
+const MAX_BACKOFF_MS = 60_000
+const BASE_BACKOFF_MS = 1_000
+
+export function computeMachineBackoffMs(attempts, rand = Math.random) {
+	const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, Math.min(Math.max(0, attempts), 6)))
+	return Math.round(exp * (0.75 + rand() * 0.5))
+}
+
+function isPortBindable(port) {
+	return new Promise((resolve) => {
+		const srv = net.createServer()
+		srv.once('error', () => resolve(false))
+		srv.once('listening', () => {
+			srv.close(() => resolve(true))
+		})
+		srv.listen(port, '127.0.0.1')
+	})
+}
+
+function allocateFreePort() {
+	return new Promise((resolve, reject) => {
+		const srv = net.createServer()
+		srv.once('error', reject)
+		srv.once('listening', () => {
+			const addr = srv.address()
+			const port = typeof addr === 'object' && addr ? addr.port : 0
+			srv.close(() => resolve(port))
+		})
+		srv.listen(0, '127.0.0.1')
+	})
+}
+
+export function createMachineSupervisor({
+	getMachines,
+	localBridgeUrl,
+	probeHealth,
+	onChange = null,
+	hasViewers = () => true,
+	spawnFn = spawn,
+	now = () => Date.now()
+}) {
+	/** @type {Map<string, any>} */
+	const runtimes = new Map()
+	let monitorTimer = null
+	let stopped = false
+
+	function ensureRuntime(id, mode = 'local') {
+		let rt = runtimes.get(id)
+		if (!rt) {
+			rt = {
+				id,
+				mode,
+				generation: 0,
+				status: 'connected', // 'connected' | 'reconnecting' | 'degraded' | 'offline'
+				tunnelOpen: mode === 'local',
+				daemonOk: true,
+				latencyMs: null,
+				lastSeenAt: null,
+				lastError: null,
+				failingSince: null,
+				consecutiveFailures: 0,
+				attempts: 0,
+				retryAt: null,
+				retryTimer: null,
+				lastManualRetryAt: 0,
+				probing: false,
+				sshChild: null,
+				sshStderr: '',
+				runtimeLocalPort: null
+			}
+			runtimes.set(id, rt)
+		} else {
+			rt.mode = mode
+		}
+		return rt
+	}
+
+	function serializeRuntime(rt) {
+		const t = now()
+		const retryInMs = rt.retryAt && rt.retryAt > t ? Math.max(0, rt.retryAt - t) : null
+		return {
+			id: rt.id,
+			mode: rt.mode,
+			status: rt.status,
+			tunnel_open: rt.tunnelOpen,
+			daemon_ok: rt.daemonOk,
+			latency_ms: rt.latencyMs,
+			last_seen_at: rt.lastSeenAt,
+			last_error: rt.lastError,
+			retry_in_ms: retryInMs,
+			failing_ms: rt.failingSince ? Math.max(0, t - rt.failingSince) : null,
+			attempts: rt.attempts,
+			runtime_local_port: rt.runtimeLocalPort
+		}
+	}
+
+	function snapshot() {
+		const out = {}
+		for (const [id, rt] of runtimes.entries()) {
+			out[id] = serializeRuntime(rt)
+		}
+		return out
+	}
+
+	function notifyChange() {
+		if (typeof onChange === 'function') {
+			try {
+				onChange(snapshot())
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+
+	function getMachineConfig(id) {
+		if (id === 'local') {
+			return { id: 'local', mode: 'local', baseUrl: String(localBridgeUrl) }
+		}
+		const list = getMachines()
+		const found = list.find((m) => m.id === id)
+		if (!found) return null
+		const mode = machineMode(found)
+		const rt = runtimes.get(id)
+		const effectivePort = rt?.runtimeLocalPort || found.local_port
+		const baseUrl =
+			mode === 'ssh'
+				? `http://127.0.0.1:${effectivePort}`
+				: `${found.protocol === 'http' ? 'http' : 'https'}://${found.endpoint}`
+		return { ...found, mode, baseUrl, effectivePort }
+	}
+
+	function getEffectiveLocalPort(id, fallbackPort) {
+		return runtimes.get(id)?.runtimeLocalPort || fallbackPort
+	}
+
+	function killChild(child) {
+		if (!child || child.killed || child.exitCode !== null) return
+		try {
+			child.kill('SIGTERM')
+		} catch {
+			/* ignore */
+		}
+		const killTimer = setTimeout(() => {
+			try {
+				if (child.exitCode === null) child.kill('SIGKILL')
+			} catch {
+				/* ignore */
+			}
+		}, 1500)
+		killTimer.unref?.()
+	}
+
+	function clearRetryTimer(rt) {
+		if (rt.retryTimer) {
+			clearTimeout(rt.retryTimer)
+			rt.retryTimer = null
+		}
+		rt.retryAt = null
+	}
+
+	function recordSuccess(rt, health) {
+		const prevKey = `${rt.status}|${rt.daemonOk}|${rt.tunnelOpen}|${rt.lastError}`
+		clearRetryTimer(rt)
+		rt.tunnelOpen = true
+		rt.daemonOk = Boolean(health.daemon_ok)
+		rt.latencyMs = health.latency_ms ?? null
+		rt.lastSeenAt = now()
+		rt.failingSince = null
+		rt.consecutiveFailures = 0
+		rt.attempts = 0
+		rt.lastError = health.daemon_ok ? null : 'Lattice daemon unavailable on host'
+		rt.status = health.daemon_ok ? 'connected' : 'degraded'
+		const nextKey = `${rt.status}|${rt.daemonOk}|${rt.tunnelOpen}|${rt.lastError}`
+		if (prevKey !== nextKey) notifyChange()
+	}
+
+	function scheduleReconnect(rt) {
+		if (stopped || rt.retryTimer) return
+		const delay = computeMachineBackoffMs(rt.attempts)
+		rt.attempts += 1
+		rt.retryAt = now() + delay
+		const gen = rt.generation
+		rt.retryTimer = setTimeout(() => {
+			rt.retryTimer = null
+			rt.retryAt = null
+			if (stopped || rt.generation !== gen) return
+			const cfg = getMachineConfig(rt.id)
+			if (!cfg) return
+			if (cfg.mode === 'ssh' && !rt.sshChild) {
+				void startSshTunnel(cfg)
+			} else {
+				void probeMachine(rt.id)
+			}
+		}, delay)
+		rt.retryTimer.unref?.()
+	}
+
+	function recordFailure(rt, reason, { immediateOffline = false } = {}) {
+		const t = now()
+		const prevKey = `${rt.status}|${rt.daemonOk}|${rt.tunnelOpen}|${rt.lastError}|${rt.retryAt ? 1 : 0}`
+		rt.consecutiveFailures += 1
+		if (!rt.failingSince) rt.failingSince = t
+		rt.daemonOk = false
+		rt.tunnelOpen = false
+		rt.latencyMs = null
+		if (reason) rt.lastError = String(reason).trim().slice(0, 220)
+
+		const failingMs = t - rt.failingSince
+		// 2-strike hysteresis: first blip enters `reconnecting`; escalates to `offline` after
+		// sustained outage (>12s) or 3+ consecutive failures (or explicit immediateOffline).
+		if (immediateOffline || (rt.consecutiveFailures >= 2 && (failingMs >= OFFLINE_AFTER_MS || rt.attempts >= 3))) {
+			rt.status = 'offline'
+		} else {
+			rt.status = 'reconnecting'
+		}
+		if (rt.id !== 'local') {
+			scheduleReconnect(rt)
+		}
+		const nextKey = `${rt.status}|${rt.daemonOk}|${rt.tunnelOpen}|${rt.lastError}|${rt.retryAt ? 1 : 0}`
+		if (prevKey !== nextKey) notifyChange()
+	}
+
+	async function startSshTunnel(machine, allMachines = null) {
+		const list = allMachines || getMachines()
+		if (isBlockedByOpenTunnel(list, machine)) {
+			return false
+		}
+		const rt = ensureRuntime(machine.id, 'ssh')
+		rt.generation += 1
+		const gen = rt.generation
+		clearRetryTimer(rt)
+		if (rt.sshChild) {
+			killChild(rt.sshChild)
+			rt.sshChild = null
+		}
+		rt.sshStderr = ''
+		rt.status = 'reconnecting'
+		rt.tunnelOpen = false
+		notifyChange()
+
+		// Verify preferred local_port is free; fall back to an ephemeral loopback port if occupied!
+		let localPort = machine.local_port
+		if (!localPort || !(await isPortBindable(localPort))) {
+			try {
+				localPort = await allocateFreePort()
+			} catch (err) {
+				if (rt.generation === gen) {
+					recordFailure(rt, `could not allocate local port: ${err.message}`)
+				}
+				return false
+			}
+		}
+		if (stopped || rt.generation !== gen) return false
+		rt.runtimeLocalPort = localPort
+
+		const child = spawnFn(
+			'ssh',
+			[
+				'-N',
+				'-T',
+				'-o',
+				'ExitOnForwardFailure=yes',
+				'-o',
+				'BatchMode=yes',
+				'-o',
+				'ControlMaster=no',
+				'-o',
+				'ControlPath=none',
+				'-o',
+				'ConnectTimeout=10',
+				'-o',
+				'ServerAliveInterval=10',
+				'-o',
+				'ServerAliveCountMax=3',
+				'-L',
+				`127.0.0.1:${localPort}:127.0.0.1:${machine.remote_port || 7327}`,
+				machine.ssh
+			],
+			{ stdio: ['ignore', 'ignore', 'pipe'] }
+		)
+		rt.sshChild = child
+
+		child.stderr?.on('data', (chunk) => {
+			if (rt.generation !== gen) return
+			rt.sshStderr = (rt.sshStderr + chunk.toString('utf8')).slice(-2048)
+		})
+
+		child.on('error', (err) => {
+			if (rt.generation !== gen) return
+			if (rt.sshChild === child) rt.sshChild = null
+			recordFailure(rt, `ssh spawn failed: ${err.message}`)
+		})
+
+		child.on('exit', (code, signal) => {
+			if (rt.generation !== gen) return
+			if (rt.sshChild === child) rt.sshChild = null
+			const detail =
+				rt.sshStderr
+					.split('\n')
+					.map((l) => l.trim())
+					.filter(Boolean)
+					.slice(-1)[0] ||
+				(signal ? `ssh terminated (${signal})` : `ssh exited with code ${code ?? 'unknown'}`)
+			recordFailure(rt, detail)
+		})
+
+		// Probe shortly after spawning to confirm bridge responsiveness
+		const probeTimer = setTimeout(() => {
+			if (!stopped && rt.generation === gen) void probeMachine(machine.id)
+		}, 450)
+		probeTimer.unref?.()
+		return true
+	}
+
+	function stopMachine(id) {
+		const rt = runtimes.get(id)
+		if (!rt) return
+		rt.generation += 1
+		clearRetryTimer(rt)
+		if (rt.sshChild) {
+			killChild(rt.sshChild)
+			rt.sshChild = null
+		}
+		runtimes.delete(id)
+		notifyChange()
+	}
+
+	async function probeMachine(id) {
+		const cfg = getMachineConfig(id)
+		if (!cfg) return null
+		const rt = ensureRuntime(id, cfg.mode)
+		if (rt.probing) return serializeRuntime(rt)
+		const gen = rt.generation
+		rt.probing = true
+		try {
+			if (cfg.mode === 'ssh' && !rt.sshChild) {
+				void startSshTunnel(cfg)
+				return serializeRuntime(rt)
+			}
+			const health = await probeHealth(cfg.baseUrl, 3000)
+			if (stopped || rt.generation !== gen) return serializeRuntime(rt)
+			if (health?.reachable) {
+				recordSuccess(rt, health)
+			} else {
+				const reason =
+					health?.error ||
+					(cfg.mode === 'opentunnel'
+						? `OpenTunnel endpoint unreachable (${cfg.endpoint})`
+						: cfg.mode === 'ssh'
+							? `SSH tunnel bridge unreachable (${cfg.ssh})`
+							: 'Local host bridge unreachable')
+				recordFailure(rt, reason)
+			}
+			return serializeRuntime(rt)
+		} catch (err) {
+			if (!stopped && rt.generation === gen) {
+				recordFailure(rt, err instanceof Error ? err.message : 'probe failed')
+			}
+			return serializeRuntime(rt)
+		} finally {
+			rt.probing = false
+		}
+	}
+
+	async function probeAll() {
+		const list = getMachines()
+		const validIds = new Set(['local', ...list.map((m) => m.id)])
+		for (const id of Array.from(runtimes.keys())) {
+			if (!validIds.has(id)) stopMachine(id)
+		}
+		const jobs = [probeMachine('local'), ...list.map((m) => probeMachine(m.id))]
+		await Promise.allSettled(jobs)
+		return snapshot()
+	}
+
+	async function retryNow(id) {
+		const cfg = getMachineConfig(id)
+		if (!cfg) throw new Error(`unknown machine: ${id}`)
+		const rt = ensureRuntime(id, cfg.mode)
+		const t = now()
+		if (t - rt.lastManualRetryAt < RETRY_RATE_FLOOR_MS && rt.probing) {
+			return serializeRuntime(rt)
+		}
+		rt.lastManualRetryAt = t
+		rt.attempts = 0
+		clearRetryTimer(rt)
+		if (cfg.mode === 'ssh') {
+			await startSshTunnel(cfg)
+			await new Promise((r) => setTimeout(r, 350))
+		}
+		return (await probeMachine(id)) || serializeRuntime(rt)
+	}
+
+	function noteProxyFailure(id, reason = 'remote bridge unreachable') {
+		if (!id) return
+		const cfg = getMachineConfig(id)
+		if (!cfg) return
+		const rt = ensureRuntime(id, cfg.mode)
+		recordFailure(rt, reason)
+	}
+
+	function onHostWake() {
+		for (const rt of runtimes.values()) {
+			rt.attempts = 0
+			clearRetryTimer(rt)
+			const cfg = getMachineConfig(rt.id)
+			if (!cfg) continue
+			if (cfg.mode === 'ssh') {
+				void startSshTunnel(cfg)
+			} else {
+				void probeMachine(rt.id)
+			}
+		}
+	}
+
+	function startMonitor() {
+		if (monitorTimer) return
+		ensureRuntime('local', 'local')
+		const list = getMachines()
+		for (const item of list) {
+			const mode = machineMode(item)
+			ensureRuntime(item.id, mode)
+			if (mode === 'ssh' && !isBlockedByOpenTunnel(list, item)) {
+				void startSshTunnel(item, list)
+			}
+		}
+		void probeAll()
+
+		const tick = () => {
+			if (stopped) return
+			const delay = hasViewers() ? 10_000 : 30_000
+			monitorTimer = setTimeout(async () => {
+				if (stopped) return
+				await probeAll()
+				tick()
+			}, delay)
+			monitorTimer.unref?.()
+		}
+		tick()
+	}
+
+	function stopAll() {
+		stopped = true
+		if (monitorTimer) {
+			clearTimeout(monitorTimer)
+			monitorTimer = null
+		}
+		for (const rt of runtimes.values()) {
+			rt.generation += 1
+			clearRetryTimer(rt)
+			if (rt.sshChild) {
+				killChild(rt.sshChild)
+				rt.sshChild = null
+			}
+		}
+		runtimes.clear()
+	}
+
+	return {
+		startMonitor,
+		startSshTunnel,
+		stopMachine,
+		probeMachine,
+		probeAll,
+		retryNow,
+		noteProxyFailure,
+		onHostWake,
+		getState: (id) => (runtimes.has(id) ? serializeRuntime(runtimes.get(id)) : null),
+		getEffectiveLocalPort,
+		snapshot,
+		stopAll
+	}
+}

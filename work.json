@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-17",
+  "updated": "2026-12-18",
   "how": "Add objects to work. Each needs a unique id and a requirement. When a task or test is verified, remove it from work and append a one-line result to done.",
   "work": [
     {
@@ -187,6 +187,62 @@
     {
       "id": "machine-modal-inline-rename",
       "result": "2026-12-18: Added server-persisted local machine naming (PATCH /api/machines/local + local-machine.json + GET /api/machines & /api/machines/local/status) in web/server.mjs, inline header rename (pencil button / double-click with Enter/Escape) in MachineModal.svelte for both local and remote computers, and right-click Rename machine in menus.ts. Verified live E2E with reload persistence."
+    },
+    {
+      "id": "terminal-pty-click-forwarding",
+      "result": "2026-12-18: Added encodeSgrMouseClick() in keys.ts and wired direct PTY SGR 1006 click forwarding + click-to-focus + reactive mouse-mode sync in selection.ts and TerminalPane.svelte (forwarding native clicks/drags in OpenCode/Codex and single-cell SGR clicks + middle-click in other mouse-tracking TUIs without breaking highlight-to-copy). Verified live switching OpenCode tabs ('Greeting' <-> 'Unclear message') via real mouse clicks in both Terminal and Chat modes."
+    },
+    {
+      "id": "chat-windowed-pty-and-composer",
+      "result": "2026-12-18: Replaced broken text-scraped Chat overlay in PaneView.svelte with a single persistent live TerminalPane shared seamlessly between full-bleed Terminal mode and a framed windowed PTY Chat mode, paired with an aligned, pixel-pushed Composer.svelte below (direct /ws/raw delivery, slash-command popover with outside-click dismissal, Esc/Tab/^C quick keys, prompt history recall, image/file attachments, mobile safe-area). Verified live with screenshots across OpenCode (prompt + tab click + slash menu + Terminal<->Chat flips), Codex (/status + Esc + prompt + Terminal<->Chat flips), and 390x844 mobile; 38/38 unit tests pass."
+    },
+    {
+      "id": "ovis-device-enrollment-and-presence",
+      "result": "2026-12-18: Implemented Ovis-style 6-digit single-use device pairing & revocation (web/devices.mjs, DevicesModal.svelte, unique enrolled device colors, live WS 1008 revocation) + zero-DB Excalidraw-style ephemeral browser identities & live viewer presence hub (web/presence.mjs, /ws/presence) with colored person icons beside tabs in Sidebar, click-to-jump, and strict per-user independent view sessions."
+    },
+    {
+      "id": "workspace-tab-agent-hierarchy",
+      "result": "2026-12-18: Removed TopBar completely; placed borderless Lattice brand, stacked viewer badges, and collapse toggle at the top of Sidebar.svelte (expand toggle in PaneView header when collapsed/mobile), structured Workspaces -> Tabs (with '+' shell tab button, colored presence icons, and '+' tab split-shell button) -> nested Agents/Panes with live status and harness icons."
+    },
+    {
+      "id": "accurate-agent-working-busy-idle-status",
+      "result": "2026-12-18: Implemented Herdr+Ovis tiered agent status engine (web/agent-status.mjs: OSC 7501 -> OSC 0/2 & 9;4 -> anchored per-harness screen rules -> /proc tpgid shell_busy with asymmetric hysteresis and done/seen memory). Verified live across shell (sleep 3 working->idle), OpenCode (live prompt working->idle), and Codex (live prompt working->done)."
+    },
+    {
+      "id": "workspace-tab-switch-benchmark-and-opt",
+      "result": "2026-12-18: Fixed blank/shrunk/garbled multi-viewer rendering with multiplexed SeatHub + Ovis/Herdr activity-stamp geometry arbitration + visibilitychange observe + deferred dirty-only repaint + paused cursorBlink on hidden panes; split activeTabKey from mountedTabEntries & made selectWorkspace/selectTab/focusPane atomic, cutting per-switch WS frames by 80-82% (warmTab 17.2->3.4, warmWorkspace 22.2->4.0, presence 6.7->1.0) with 0.2ms sync click latency and 0 speculative reflows; fixed '+' on tabs to open a new shell ('sh'). Verified live with 2- and 3-user screenshots (Chat vs Terminal co-view pixel-aligned, solo auto-expands to 1154/1172px full width)."
+    },
+    {
+      "id": "herdr-parity-highspeed-control-bus",
+      "result": "2026-12-18: Built unified web/control-bus.mjs (persistent pipelined control.sock client, 450ms enriched session cache, in-process SeatHub PTY fast-path, atomic session.batch with $i.field interpolation, ~/.local/state/lattice/run/bus.sock mode 0600, /api/batch, /api/events SSE, zero-polling /ws/presence session_snapshot push with per-user view isolation) and upgraded web/bin/lattice-pane.mjs to full Herdr parity (workspace/tab/pane list|get|find|open|create|split|layout|swap|zoom|rename|move|close|focus|read|tell|ask|wait|broadcast|inbox|send-text|send-keys|run|clear|interrupt|kill|restart|status|presence|devices|events|watch|batch|rpc --stdio|mcp). Verified live: 0.03ms p50 persistent bus.sock RPC (50 ops), 399ms atomic 6-op burst spawning 3 PTYs + matched shell echo + teardown, instant CLI->WebUI sidebar push with zero view hijack, 43/43 unit tests pass."
+    },
+    {
+      "id": "chat-terminal-flicker-fix",
+      "result": "2026-12-18: Recorded 30fps video + contact sheets before/after and fixed all 5 flicker root causes: (1) blocked duplicate browser xterm.js CPR/DSR/DA1/OSC11 query auto-replies in sync-output.ts, TerminalPane.svelte, and pty-raw.mjs (eliminating a 300/sec Codex feedback storm and hidden-tab geometry hijacks; cold WS frames 35.56->2.56, warmTab 34.35->3.40), (2) added DEC Mode 2026 Synchronized Output coalescing (SyncOutputCoalescer) so split TUI frames flush atomically per animation frame, (3) removed the 1-col shrink/grow SIGWINCH bounce from recomputeGeometry, (4) debounced ResizeObserver (55ms) using xterm's exact internal cell height + stabilized Composer single-line height (screenSizeChanges 5->2, 0 during typing), (5) skipped no-op geometry full repaints. Verified with after-fix video/contact sheet + 46/46 unit tests."
+    },
+    {
+      "id": "remote-disconnect-detection-and-recovery",
+      "result": "2026-12-18: Built web/wake-detector.mjs, web/machine-supervisor.mjs (2-strike hysteresis, hardened SSH KeepAlive/ephemeral-port fallback, instant retryNow, real-time machine_states broadcast), supervised opentunnel-host.mjs reconnect, RFC6455 20s dead-socket reaper + correlated JSON ping/pong in presence.mjs & pty-raw.mjs, ResilientWebSocket (ws-resilience.ts), heldDraft capture in TerminalPane.svelte, ConnectionBanner.svelte, and live colored status dots in Sidebar/MachineModal. Verified live E2E against a loopback remote bridge: connected (29ms) -> killed -> Sidebar amber reconnecting + red ConnectionBanner with Retry now & Back to local -> restarted -> automatic recovery to connected (1ms) & Reconnected banner."
+    },
+    {
+      "id": "sidebar-tab-plus-visible",
+      "result": "2026-12-18: Removed opacity-0/hover-only hiding on [data-tab-add-shell] in Sidebar.svelte and closed mobile drawer on tap so the '+' split-shell button is always visibly rendered to the right of viewer icons on both desktop (1440x900) and mobile (390x844). Verified live adding a new 'sh' pane via sidebar '+' with desktop & mobile screenshots."
+    },
+    {
+      "id": "file-upload-image-paste-all-harnesses",
+      "result": "2026-12-18: Audited all 6 harnesses (OpenCode, Codex, Claude Code, Grok Build, AGY, shell); upgraded web/attachments.mjs (PDF/SVG/BMP magic-byte validation + extension MIME inference + preserved filenames), clipboard.ts (extractClipboardFiles inspecting items+files, shouldPreferClipboardFiles prioritizing images over URL/filename text while keeping spreadsheet paste, unquoted safe paths for TUIs + harness-aware Chat formatting), Composer.svelte & PaneView.svelte (removed accept=image/* restriction, rich image/PDF/code/data chips, visible attach button on desktop+mobile + MobileKeyBar Attach key), and TerminalPane.svelte (window/pane paste fallback). Verified live on desktop (1440x900) & mobile (390x844): 5-file-type upload (PNG/PDF/JSON/MD/SVG), clipboard image paste overriding URL text/plain, Grok Build native [Image #2] inspector detection, and Chat mode chips."
+    },
+    {
+      "id": "mobile-touch-scroll",
+      "result": "2026-12-18: Implemented zero-latency native touch scrolling with UIScrollView/Android inertial momentum fling and rAF-paced SGR 1006 wheel delivery in web/src/lib/terminal/touch-scroll.ts + TerminalPane.svelte (touch-action: none, overscroll-behavior: contain, desktop reattached-TUI wheel parity). Verified live on 390x844 mobile in both Terminal mode and Chat mode (shell scrollback up/down + OpenCode TUI live mouse-wheel scrolling)."
+    },
+    {
+      "id": "cli-ui-full-parity-and-cleanup",
+      "result": "2026-12-18: Added session.pane.attach, session.pane.scroll, and machines.{list,status,reconnect,rename,remove} to web/control-bus.mjs, web/server.mjs, web/bin/lattice-pane.mjs (attach/scroll/machines + --attach on tell/ask + 4 new MCP tools), aligned web/pty-raw.mjs defaultRuntimeDir() with XDG_STATE_HOME/lattice/run + ~/.local/state/lattice/run matching ~/.local/bin/lattice, verified bare `env -u LATTICE_RUNTIME_DIR -u XDG_RUNTIME_DIR lattice ping` against untouched latticed pid 875771, removed restore-check workspace cleanly, and verified 60/60 unit tests pass."
+    },
+    {
+      "id": "native-rust-lattice-cli-bus-parity",
+      "result": "2026-12-18: Upgraded native Rust CLI (crates/lattice/src/main.rs, rebuilt & installed to ~/.local/bin/lattice without touching latticed pid 875771) to route workspace/tab/pane/machines/presence/devices/batch through bus.sock with automatic control.sock fallback, added full subcommand parity (list/get/open|create/split/tell/ask/wait/broadcast/inbox/attach/scroll/swap/zoom/focus/clear/interrupt/kill/restart/status/rename/move/close), added flexible workspace/tab name-or-ID resolution and an external session.json mtime watcher in web/control-bus.mjs. Verified live E2E with zero page reloads and stripped env vars: workspace open (4ms UI sync), tab open by name (3ms), pane open + split (3 nested panes live), run/read echo, workspace rename (3ms), and workspace close (14ms)."
     }
   ]
 }

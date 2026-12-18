@@ -36,8 +36,12 @@ import {
 import {
 	disconnectHostOpenTunnel,
 	establishHostOpenTunnel,
-	getHostOpenTunnelStatus
+	getHostOpenTunnelStatus,
+	onHostOpenTunnelChange,
+	onHostOpenTunnelWake
 } from './opentunnel-host.mjs'
+import { createMachineSupervisor } from './machine-supervisor.mjs'
+import { createWakeDetector } from './wake-detector.mjs'
 import {
 	closePaneInDoc,
 	closeTabInDoc,
@@ -51,6 +55,10 @@ import {
 	renameWorkspaceInDoc,
 	saveSessionDoc
 } from './session-store.mjs'
+import { createDeviceRegistry } from './devices.mjs'
+import { createPresenceHub } from './presence.mjs'
+import { AgentStatusTracker, extractOscSignalsFromRawChunk } from './agent-status.mjs'
+import { createControlBus } from './control-bus.mjs'
 
 const bridge = new URL(process.env.LATTICE_BRIDGE_URL || 'http://127.0.0.1:7327')
 const port = Number(process.env.PORT || 7330)
@@ -136,40 +144,12 @@ function allocPort(list) {
 	return p
 }
 
-const sshChildren = new Map()
-
 function startSsh(machine, allMachines = readTunnels()) {
-	if (isBlockedByOpenTunnel(allMachines, machine)) {
-		return false
-	}
-	const child = spawn(
-		'ssh',
-		[
-			'-N',
-			'-o',
-			'ExitOnForwardFailure=yes',
-			'-o',
-			'BatchMode=yes',
-			'-o',
-			'ServerAliveInterval=30',
-			'-L',
-			`127.0.0.1:${machine.local_port}:127.0.0.1:${machine.remote_port || 7327}`,
-			machine.ssh
-		],
-		{ stdio: 'ignore' }
-	)
-	sshChildren.set(machine.id, child)
-	child.on('exit', () => {
-		if (sshChildren.get(machine.id) === child) sshChildren.delete(machine.id)
-	})
-	return true
+	return machineSupervisor.startSshTunnel(machine, allMachines)
 }
 
 function stopSsh(id) {
-	const child = sshChildren.get(id)
-	if (!child) return
-	sshChildren.delete(id)
-	child.kill()
+	machineSupervisor.stopMachine(id)
 }
 
 function portOpen(p) {
@@ -285,31 +265,55 @@ async function fetchLocalSessionDoc() {
 	}
 }
 
-function proxyRequest(req, res, target, body) {
+function proxyRequest(req, res, target, body, machineId = null) {
 	const lib = target.protocol === 'https:' ? https : http
 	const agent = target.protocol === 'https:' ? httpsAgent : httpAgent
 	const headers = { ...req.headers, host: target.host }
 	if (body) headers['content-length'] = String(body.length)
-	const preq = lib.request(target, { method: req.method, headers, agent }, (pres) => {
+	const preq = lib.request(target, { method: req.method, headers, agent, timeout: 15_000 }, (pres) => {
 		res.writeHead(pres.statusCode || 502, pres.headers)
 		pres.pipe(res)
 	})
 	preq.setNoDelay(true)
-	preq.on('error', () => {
-		if (!res.headersSent) sendJson(res, 502, { error: 'remote bridge unreachable' })
+	preq.on('timeout', () => {
+		preq.destroy(new Error('remote bridge request timed out'))
+	})
+	req.on('close', () => {
+		if (!res.writableEnded) preq.destroy()
+	})
+	preq.on('error', (err) => {
+		if (machineId) machineSupervisor.noteProxyFailure(machineId, err?.message || 'remote bridge unreachable')
+		if (!res.headersSent) sendJson(res, 502, { error: err?.message || 'remote bridge unreachable' })
 	})
 	if (body) preq.end(body)
 	else if (req.method === 'GET' || req.method === 'HEAD') preq.end()
 	else req.pipe(preq)
 }
 
-function proxyUpgrade(req, socket, head, target) {
+function proxyUpgrade(req, socket, head, target, machineId = null) {
 	socket.setNoDelay(true)
 	const lib = target.protocol === 'https:' ? https : http
 	const headers = { ...req.headers, host: target.host }
-	const preq = lib.request(target, { method: 'GET', headers, agent: false })
+	const preq = lib.request(target, { method: 'GET', headers, agent: false, timeout: 10_000 })
 	preq.setNoDelay(true)
+	let upgraded = false
+	const fail = (statusCode, statusText, reason) => {
+		if (upgraded) return
+		if (machineId) machineSupervisor.noteProxyFailure(machineId, reason)
+		try {
+			if (!socket.destroyed) {
+				socket.write(`HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\n\r\n`)
+			}
+		} catch {
+			/* ignore */
+		}
+		socket.destroy()
+	}
+	preq.on('timeout', () => {
+		preq.destroy(new Error('remote websocket upgrade timed out'))
+	})
 	preq.on('upgrade', (pres, remote, remoteHead) => {
+		upgraded = true
 		remote.setNoDelay(true)
 		let headText = `HTTP/1.1 ${pres.statusCode} ${pres.statusMessage}\r\n`
 		for (const [key, value] of Object.entries(pres.headers)) {
@@ -328,9 +332,11 @@ function proxyUpgrade(req, socket, head, target) {
 	})
 	preq.on('response', (pres) => {
 		pres.resume()
-		socket.destroy()
+		fail(pres.statusCode || 502, pres.statusMessage || 'Bad Gateway', `upstream WS HTTP ${pres.statusCode}`)
 	})
-	preq.on('error', () => socket.destroy())
+	preq.on('error', (err) => {
+		fail(502, 'Bad Gateway', err?.message || 'remote websocket unreachable')
+	})
 	preq.end()
 }
 
@@ -340,7 +346,8 @@ function tunnelTarget(id, suffix, query) {
 	const pathName = suffix ? `/${suffix}` : '/'
 	const queryText = query ? `?${query}` : ''
 	if (tunnel.mode === 'ssh') {
-		return new URL(`http://127.0.0.1:${tunnel.local_port}${pathName}${queryText}`)
+		const effectivePort = machineSupervisor.getEffectiveLocalPort(id, tunnel.local_port)
+		return new URL(`http://127.0.0.1:${effectivePort}${pathName}${queryText}`)
 	}
 	const protocol = tunnel.protocol === 'http' ? 'http' : 'https'
 	return new URL(`${protocol}://${tunnel.endpoint}${pathName}${queryText}`)
@@ -492,11 +499,321 @@ function sendPtyMessageDirect(seatId, message, { raw = false, submit = true, set
 	})
 }
 
+const serverBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+const devices = createDeviceRegistry()
+const agentStatus = new AgentStatusTracker({
+	onChange: (statuses) => presence.broadcastStatuses(statuses)
+})
+let machineSupervisor = null
+const presence = createPresenceHub({
+	devices,
+	getAgentStatuses: () => agentStatus.snapshot(),
+	getMachineStates: () => (machineSupervisor ? machineSupervisor.snapshot() : {})
+})
+machineSupervisor = createMachineSupervisor({
+	getMachines: () => readTunnels(),
+	localBridgeUrl: bridge,
+	probeHealth: probeBridgeHealth,
+	onChange: (machines) => presence.broadcastMachineStates(machines),
+	hasViewers: () => presence.snapshotViewers().length > 0
+})
+const wakeDetector = createWakeDetector({
+	onWake: () => {
+		machineSupervisor.onHostWake()
+		onHostOpenTunnelWake()
+	}
+})
+onHostOpenTunnelChange(() => {
+	void machineSupervisor.probeMachine('local')
+})
+const controlBus = createControlBus({
+	devices,
+	presence,
+	agentStatus,
+	machines: {
+		list: () => {
+			const list = readTunnels()
+			const snap = machineSupervisor.snapshot()
+			return {
+				local: {
+					id: 'local',
+					label: readLocalMachineLabel(),
+					...(snap.local || { status: 'connected', daemon_ok: true })
+				},
+				machines: list.map((m) => ({
+					...m,
+					...(snap[m.id] || {})
+				}))
+			}
+		},
+		status: async (id) => {
+			if (id === 'local') {
+				const st = await machineSupervisor.probeMachine('local')
+				return { id: 'local', label: readLocalMachineLabel(), ...st }
+			}
+			const list = readTunnels()
+			const m = list.find((item) => item.id === id)
+			if (!m) throw new Error(`unknown machine: ${id}`)
+			const st = await machineSupervisor.probeMachine(id)
+			return { ...m, ...st }
+		},
+		reconnect: async (id) => {
+			if (!id) throw new Error('machine id required')
+			const st = await machineSupervisor.retryNow(id)
+			return { id, ...st }
+		},
+		rename: (id, label) => {
+			const clean = String(label || '').trim()
+			if (!clean) throw new Error('label required')
+			if (id === 'local') {
+				return { id: 'local', label: writeLocalMachineLabel(clean) }
+			}
+			const list = readTunnels()
+			const m = list.find((item) => item.id === id)
+			if (!m) throw new Error(`unknown machine: ${id}`)
+			m.label = clean.slice(0, 80)
+			writeTunnels(list)
+			return m
+		},
+		remove: (id) => {
+			if (!id || id === 'local') throw new Error('cannot remove local machine')
+			const list = readTunnels()
+			const idx = list.findIndex((item) => item.id === id)
+			if (idx === -1) throw new Error(`unknown machine: ${id}`)
+			const [removed] = list.splice(idx, 1)
+			writeTunnels(list)
+			machineSupervisor.stopMachine(id)
+			return { removed }
+		}
+	},
+	onInboxMessage: (seatId, entry) => pushInboxMessage(seatId, entry),
+	getInbox: (seatId) => {
+		if (!seatId) {
+			const out = {}
+			for (const [k, v] of paneInbox.entries()) out[k] = v.slice()
+			return out
+		}
+		return (paneInbox.get(seatId) || []).slice()
+	},
+	clearInbox: (seatId) => {
+		if (seatId) paneInbox.delete(seatId)
+		else paneInbox.clear()
+	}
+})
+controlBus.startBusSocket()
+
+let statusPollInFlight = false
+async function pollAgentStatuses() {
+	if (statusPollInFlight) return agentStatus.snapshot()
+	statusPollInFlight = true
+	try {
+		const doc = await controlBus.getEnrichedSession({ fresh: true })
+		if (!doc || !Array.isArray(doc.workspaces)) return agentStatus.snapshot()
+		const validSeats = new Set()
+		for (const ws of doc.workspaces) {
+			for (const tab of ws.tabs || []) {
+				for (const pane of tab.panes || []) {
+					if (!pane.seat_id) continue
+					validSeats.add(pane.seat_id)
+				}
+			}
+		}
+		agentStatus.pruneSeats(validSeats)
+		return agentStatus.snapshot()
+	} catch {
+		return agentStatus.snapshot()
+	} finally {
+		statusPollInFlight = false
+	}
+}
+
+setInterval(() => {
+	if (presence.snapshotViewers().length > 0) {
+		void pollAgentStatuses()
+	}
+}, 650)
+
+function attachAgentStatusesToSessionDoc(doc) {
+	if (!doc || !Array.isArray(doc.workspaces)) return doc
+	for (const ws of doc.workspaces) {
+		for (const tab of ws.tabs || []) {
+			for (const pane of tab.panes || []) {
+				if (!pane.seat_id) continue
+				agentStatus.evaluate(pane.seat_id, {
+					program: pane.live_program || pane.program || 'sh',
+					screenLines: Array.isArray(pane.screen) ? pane.screen : [],
+					shellBusy: Boolean(pane.shell_busy)
+				})
+				pane.agent_status = agentStatus.get(pane.seat_id)
+			}
+		}
+	}
+	return doc
+}
+
+function publicOriginForRequest(req) {
+	const proto =
+		String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() ||
+		(req.socket?.encrypted ? 'https' : 'http')
+	const host =
+		String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() ||
+		String(req.headers.host || `127.0.0.1:${port}`).trim()
+	return `${proto}://${host}`
+}
+
 const server = http.createServer(async (req, res) => {
 	const url = new URL(req.url || '/', 'http://127.0.0.1')
 	try {
+		// Fast local liveness check for browser offline verification (works even if latticed is restarting)
+		if (url.pathname === '/api/health' && req.method === 'GET') {
+			sendJson(res, 200, { ok: true, ts: Date.now(), boot_id: serverBootId })
+			return
+		}
+		// Public auth status & pairing redemption endpoints
+		if (url.pathname === '/api/auth/me' && req.method === 'GET') {
+			const auth = devices.authenticateRequest(req)
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, auth)
+			return
+		}
+		if (url.pathname === '/api/devices/pair' && req.method === 'POST') {
+			const raw = await readBody(req)
+			let payload = {}
+			try {
+				payload = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			try {
+				const wantsToken =
+					Boolean(payload.return_token) ||
+					/\bapplication\/json\b/i.test(String(req.headers['x-lattice-cli'] || ''))
+				const result = devices.redeemPairingCode({
+					code: payload.code,
+					label: payload.label,
+					kind: payload.kind,
+					userAgent: String(req.headers['user-agent'] || ''),
+					confirmImmediately: wantsToken
+				})
+				res.setHeader('set-cookie', devices.buildCookieHeader(result.token, req))
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 200, {
+					ok: true,
+					device: result.device,
+					unconfirmed: result.unconfirmed,
+					...(wantsToken ? { token: result.token } : {})
+				})
+			} catch (err) {
+				sendJson(res, err?.status || 401, {
+					error: err instanceof Error ? err.message : 'pairing failed'
+				})
+			}
+			return
+		}
+
+		// Gate all other /api/* requests (except /api/health) when remote enrollment is active
+		const reqAuth = url.pathname.startsWith('/api/') ? devices.authenticateRequest(req) : null
+		if (
+			url.pathname.startsWith('/api/') &&
+			url.pathname !== '/api/health' &&
+			reqAuth &&
+			!reqAuth.authenticated
+		) {
+			sendJson(res, 401, { error: 'Device enrollment required', auth: reqAuth })
+			return
+		}
+
+		if (url.pathname === '/api/devices' && req.method === 'GET') {
+			const listed = devices.listDevices(reqAuth?.device?.id || null)
+			const enriched = listed.devices.map((d) => ({
+				...d,
+				online_sessions: presence.countSessionsForDevice(d.id)
+			}))
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, {
+				gate_closed: listed.gate_closed,
+				gate_closed_at: listed.gate_closed_at,
+				devices: enriched,
+				pairing: devices.getPairingStatus()
+			})
+			return
+		}
+		if (url.pathname === '/api/devices/pair/start' && req.method === 'POST') {
+			try {
+				const started = devices.startPairing()
+				const origin = publicOriginForRequest(req)
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 200, {
+					...started,
+					pair_url: `${origin}/?pair=${started.code}`
+				})
+			} catch (err) {
+				sendJson(res, err?.status || 400, {
+					error: err instanceof Error ? err.message : 'could not start pairing'
+				})
+			}
+			return
+		}
+		if (url.pathname === '/api/devices/pair/cancel' && req.method === 'POST') {
+			const raw = await readBody(req)
+			let payload = {}
+			try {
+				payload = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				payload = {}
+			}
+			sendJson(res, 200, devices.cancelPairing(payload))
+			return
+		}
+		const devMatch = url.pathname.match(/^\/api\/devices\/([a-f0-9]+)$/)
+		if (devMatch && req.method === 'PATCH') {
+			const raw = await readBody(req)
+			const payload = JSON.parse(raw.toString('utf8') || '{}')
+			const updated = devices.updateDevice(devMatch[1], payload)
+			if (!updated) {
+				sendJson(res, 404, { error: 'device not found' })
+				return
+			}
+			sendJson(res, 200, { device: updated })
+			return
+		}
+		if (devMatch && req.method === 'DELETE') {
+			const removed = devices.revokeDevice(devMatch[1])
+			if (!removed) {
+				sendJson(res, 404, { error: 'device not found' })
+				return
+			}
+			sendJson(res, 200, { revoked: true })
+			return
+		}
+		if (url.pathname === '/api/presence' && req.method === 'GET') {
+			sendJson(res, 200, { viewers: presence.snapshotViewers() })
+			return
+		}
+		if (url.pathname === '/api/status' && req.method === 'GET') {
+			const statuses = await pollAgentStatuses()
+			sendJson(res, 200, { statuses })
+			return
+		}
+		if (url.pathname === '/api/pane/seen' && req.method === 'POST') {
+			const raw = await readBody(req)
+			let payload = {}
+			try {
+				payload = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				payload = {}
+			}
+			const seatId = String(payload.seat_id || '').trim()
+			const changed = seatId ? agentStatus.markSeen(seatId) : false
+			sendJson(res, 200, { ok: true, changed })
+			return
+		}
 		if (url.pathname === '/api/panes' && req.method === 'GET') {
-			const doc = enrichSessionWithLiveHarnesses((await fetchLocalSessionDoc()) || loadSessionDoc())
+			const doc = attachAgentStatusesToSessionDoc(
+				enrichSessionWithLiveHarnesses((await fetchLocalSessionDoc()) || loadSessionDoc())
+			)
+			const viewers = presence.snapshotViewers()
 			const panes = []
 			const workspaces = doc?.workspaces || []
 			for (let wi = 0; wi < workspaces.length; wi++) {
@@ -507,6 +824,7 @@ const server = http.createServer(async (req, res) => {
 					const list = tab.panes || []
 					for (let pi = 0; pi < list.length; pi++) {
 						const pane = list[pi]
+						const st = pane.agent_status || agentStatus.get(pane.seat_id)
 						panes.push({
 							target: `${ws.id}:${tab.id}:${pane.id}`,
 							position: `${wi + 1}:${ti + 1}:${pi + 1}`,
@@ -518,8 +836,11 @@ const server = http.createServer(async (req, res) => {
 							seat_id: pane.seat_id,
 							program: pane.program,
 							live_program: pane.live_program || pane.program,
+							state: st.state || 'idle',
+							status_message: st.message || '',
 							cwd: pane.cwd || ws.cwd,
-							unread_inbox: (paneInbox.get(pane.seat_id) || []).length
+							unread_inbox: (paneInbox.get(pane.seat_id) || []).length,
+							viewers: viewers.filter((v) => v.paneId === pane.seat_id || v.tabId === tab.id).length
 						})
 					}
 				}
@@ -564,11 +885,16 @@ const server = http.createServer(async (req, res) => {
 			let ptyResult = null
 			if (deliver === 'pty' || deliver === 'both') {
 				const wireMsg = from && payload.prefix_from !== false ? `[from ${from}] ${message}` : message
-				const isShell = resolved.live_program === 'sh'
-				ptyResult = await sendPtyMessageDirect(resolved.seat_id, wireMsg, {
-					raw: Boolean(payload.raw || isShell),
-					submit: payload.submit !== false
+				const resTell = await controlBus.dispatch('session.pane.tell', {
+					target: resolved.seat_id,
+					message: wireMsg,
+					from: from || 'api',
+					raw: Boolean(payload.raw),
+					submit: payload.submit !== false,
+					expect: payload.expect,
+					if_state: payload.if_state
 				})
+				ptyResult = resTell.delivered
 			}
 			sendJson(res, 200, {
 				ok: true,
@@ -647,26 +973,41 @@ const server = http.createServer(async (req, res) => {
 				fetchUpstreamMachines(),
 				Promise.resolve(readTunnels())
 			])
-			const extra = await Promise.all(
-				saved.map(async (item) => {
-					const mode = machineMode(item)
-					return {
-						id: item.id,
-						label: item.label,
-						mode,
-						ssh: item.ssh,
-						endpoint: item.endpoint,
-						enabled: true,
-						tunnel_open: mode === 'ssh' ? await portOpen(item.local_port) : true
-					}
-				})
-			)
+			const states = machineSupervisor.snapshot()
+			const extra = saved.map((item) => {
+				const mode = machineMode(item)
+				const rt = states[item.id]
+				return {
+					id: item.id,
+					label: item.label,
+					mode,
+					ssh: item.ssh,
+					endpoint: item.endpoint,
+					enabled: true,
+					status: rt?.status || 'reconnecting',
+					tunnel_open: rt ? rt.tunnel_open : false,
+					daemon_ok: rt ? rt.daemon_ok : false,
+					latency_ms: rt?.latency_ms ?? null,
+					last_error: rt?.last_error ?? null,
+					retry_in_ms: rt?.retry_in_ms ?? null,
+					last_seen_at: rt?.last_seen_at ?? null
+				}
+			})
 			// Never expose an upstream SSH entry if the same host is connected via OpenTunnel
 			const filteredUpstream = upstreamMachines.filter(
 				(item) => !isBlockedByOpenTunnel(extra, item)
 			)
+			const localRt = states.local
 			sendJson(res, 200, {
-				local: { id: 'local', label: readLocalMachineLabel() },
+				local: {
+					id: 'local',
+					label: readLocalMachineLabel(),
+					status: localRt?.status || 'connected',
+					daemon_ok: localRt ? localRt.daemon_ok : true,
+					latency_ms: localRt?.latency_ms ?? null,
+					last_error: localRt?.last_error ?? null,
+					last_seen_at: localRt?.last_seen_at ?? null
+				},
 				machines: [...filteredUpstream, ...extra]
 			})
 			return
@@ -714,6 +1055,7 @@ const server = http.createServer(async (req, res) => {
 				}
 				const next = [...list, candidate]
 				writeTunnels(next)
+				void machineSupervisor.probeMachine(candidate.id)
 				sendJson(res, 201, candidate)
 				return
 			}
@@ -735,11 +1077,12 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 409, { error: conflictErrorMessage(preConflict, 'ssh') })
 				return
 			}
-			startSsh(candidate, allExisting)
+			await startSsh(candidate, allExisting)
+			const effectivePort = machineSupervisor.getEffectiveLocalPort(candidate.id, candidate.local_port)
 			// If SSH tunnel opens quickly, check daemon fingerprint against existing OpenTunnel/SSH hosts
-			if (await waitForPort(candidate.local_port, 1000)) {
+			if (await waitForPort(effectivePort, 1000)) {
 				const fingerprint = await probeDaemonFingerprint(
-					`http://127.0.0.1:${candidate.local_port}`,
+					`http://127.0.0.1:${effectivePort}`,
 					800
 				)
 				if (fingerprint) {
@@ -798,6 +1141,49 @@ const server = http.createServer(async (req, res) => {
 			sendJson(res, 200, status)
 			return
 		}
+		if (url.pathname === '/api/events' && req.method === 'GET') {
+			res.writeHead(200, {
+				'content-type': 'text/event-stream; charset=utf-8',
+				'cache-control': 'no-cache, no-transform',
+				connection: 'keep-alive',
+				'x-accel-buffering': 'no'
+			})
+			res.write(`data: ${JSON.stringify({ kind: 'connected', rev: controlBus.getSessionRev(), ts: Date.now() })}\n\n`)
+			const unsub = controlBus.subscribeSse((ev) => {
+				if (!res.writableEnded) {
+					res.write(`data: ${JSON.stringify(ev)}\n\n`)
+				}
+			})
+			const keepalive = setInterval(() => {
+				if (!res.writableEnded) res.write(': ping\n\n')
+			}, 20000)
+			req.on('close', () => {
+				clearInterval(keepalive)
+				unsub()
+			})
+			return
+		}
+		if (url.pathname === '/api/batch' && req.method === 'POST') {
+			const raw = await readBody(req)
+			let parsed
+			try {
+				parsed = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			const ops = Array.isArray(parsed) ? parsed : Array.isArray(parsed.ops) ? parsed.ops : []
+			try {
+				const result = await controlBus.dispatch('session.batch', {
+					ops,
+					stop_on_error: parsed.stop_on_error !== false
+				})
+				sendJson(res, 200, result)
+			} catch (err) {
+				sendJson(res, 400, { error: err instanceof Error ? err.message : 'batch failed' })
+			}
+			return
+		}
 		if (url.pathname === '/api/rpc' && req.method === 'POST') {
 			const raw = await readBody(req)
 			let parsed
@@ -807,73 +1193,34 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
-			if (LOCAL_SESSION_METHODS.has(parsed.method)) {
-				try {
-					const result = runLocalSessionMutation(parsed.method, parsed.params || {})
-					if (Array.isArray(result?.closed_seats)) {
-						for (const sid of result.closed_seats) {
-							const pid = forgetSeatPid(sid)
-							if (pid) {
-								try {
-									process.kill(pid, 'SIGHUP')
-								} catch {
-									/* ignore */
-								}
-							}
-						}
+			if (Array.isArray(parsed)) {
+				const out = []
+				for (const item of parsed) {
+					const id = item?.id ?? 1
+					try {
+						const result = await controlBus.dispatch(item?.method, item?.params || {})
+						out.push({ jsonrpc: '2.0', id, result })
+					} catch (err) {
+						out.push({
+							jsonrpc: '2.0',
+							id,
+							error: { code: -32000, message: err instanceof Error ? err.message : 'rpc error' }
+						})
 					}
-					sendJson(res, 200, { jsonrpc: '2.0', id: 1, result })
-				} catch (err) {
-					sendJson(res, 400, { error: err instanceof Error ? err.message : 'session update failed' })
 				}
+				sendJson(res, 200, out)
 				return
 			}
-			if (parsed.method === 'session.get') {
-				const upstream = await fetch(new URL('/api/rpc', bridge), {
-					method: 'POST',
-					headers: { 'content-type': 'application/json' },
-					body: raw,
-					signal: AbortSignal.timeout(4000)
+			try {
+				const result = await controlBus.dispatch(parsed.method, parsed.params || {})
+				sendJson(res, 200, { jsonrpc: '2.0', id: parsed.id ?? 1, result })
+			} catch (err) {
+				sendJson(res, 400, {
+					jsonrpc: '2.0',
+					id: parsed.id ?? 1,
+					error: { code: -32000, message: err instanceof Error ? err.message : 'rpc failed' }
 				})
-				const body = await upstream.json().catch(() => null)
-				if (upstream.ok && body?.result) {
-					enrichSessionWithLiveHarnesses(body.result)
-					sendJson(res, 200, body)
-				} else {
-					sendJson(res, upstream.status || 502, body || { error: 'bridge error' })
-				}
-				return
 			}
-			if (parsed.method === 'session.tab.open' || parsed.method === 'session.pane.open') {
-				const beforePids = new Set(listLatticedChildPids())
-				const upstream = await fetch(new URL('/api/rpc', bridge), {
-					method: 'POST',
-					headers: { 'content-type': 'application/json' },
-					body: raw,
-					signal: AbortSignal.timeout(5000)
-				})
-				const body = await upstream.json().catch(() => null)
-				if (upstream.ok && body?.result) {
-					const afterPids = listLatticedChildPids().filter((p) => !beforePids.has(p))
-					let seatId = body.result.seat_id
-					if (!seatId && body.result.tab_id) {
-						const doc = await fetchLocalSessionDoc()
-						for (const ws of doc?.workspaces || []) {
-							const tab = (ws.tabs || []).find((t) => t.id === body.result.tab_id)
-							if (tab?.panes?.[0]?.seat_id) {
-								seatId = tab.panes[0].seat_id
-								break
-							}
-						}
-					}
-					if (seatId && afterPids.length >= 1) {
-						recordSeatPid(seatId, afterPids[afterPids.length - 1])
-					}
-				}
-				sendJson(res, upstream.status || 502, body || { error: 'bridge error' })
-				return
-			}
-			proxyRequest(req, res, new URL(url.pathname + url.search, bridge), raw)
 			return
 		}
 		if (url.pathname === '/api/machines/local/status' && req.method === 'GET') {
@@ -918,6 +1265,15 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		const machine = url.pathname.match(/^\/api\/machines\/([^/]+)(\/.*)?$/)
+		if (machine && req.method === 'POST' && machine[2] === '/reconnect') {
+			try {
+				const state = await machineSupervisor.retryNow(machine[1])
+				sendJson(res, 200, state)
+			} catch (err) {
+				sendJson(res, 404, { error: err instanceof Error ? err.message : 'machine not found' })
+			}
+			return
+		}
 		if (machine && req.method === 'GET' && machine[2] === '/status') {
 			const id = machine[1]
 			const saved = readTunnels().find((item) => item.id === id)
@@ -1045,7 +1401,7 @@ const server = http.createServer(async (req, res) => {
 			)
 			if (target) {
 				const body = req.method === 'GET' || req.method === 'HEAD' ? null : await readBody(req)
-				proxyRequest(req, res, target, body)
+				proxyRequest(req, res, target, body, machine[1])
 				return
 			}
 		}
@@ -1070,11 +1426,21 @@ server.on('connection', (socket) => {
 
 server.on('upgrade', async (req, socket, head) => {
 	const url = new URL(req.url || '/', 'http://127.0.0.1')
+	const auth = devices.authenticateRequest(req)
+	if (!auth.authenticated) {
+		socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+		socket.destroy()
+		return
+	}
+	if (url.pathname === '/ws/presence') {
+		presence.handleUpgrade(req, socket, head, auth)
+		return
+	}
 	const machine = url.pathname.match(/^\/api\/machines\/([^/]+)\/(ws(?:\/raw)?)$/)
 	if (machine) {
 		const target = tunnelTarget(machine[1], machine[2], url.search.slice(1))
 		if (target) {
-			proxyUpgrade(req, socket, head, target)
+			proxyUpgrade(req, socket, head, target, machine[1])
 			return
 		}
 	}
@@ -1099,27 +1465,61 @@ server.on('upgrade', async (req, socket, head) => {
 		}
 		const cols = Number(url.searchParams.get('cols') || 120)
 		const rows = Number(url.searchParams.get('rows') || 36)
+		const observe = url.searchParams.get('observe') === '1'
 		handleRawPtyWs(req, socket, head, {
 			seatId,
 			cols,
 			rows,
+			observe,
 			detectLiveProgram: async (sid) => {
 				const doc = loadSessionDoc()
 				const map = detectLiveSeatPrograms(doc)
 				return map.get(sid)?.live_program || null
-			}
+			},
+			onRawOutput: (sid, text, oscList, prog) => {
+				const signals = extractOscSignalsFromRawChunk(text)
+				const latestOsc7501 = oscList && oscList.length > 0 ? oscList[oscList.length - 1] : null
+				if (latestOsc7501 || signals.title !== null || signals.progress !== null) {
+					agentStatus.ingestRawOsc(sid, {
+						osc7501: latestOsc7501,
+						title: signals.title,
+						progress: signals.progress,
+						program: prog
+					})
+				}
+			},
+			onClientInput: (sid) => {
+				agentStatus.markSeen(sid)
+			},
+			registerRevoke:
+				auth.via === 'device' && auth.device?.id
+					? (fn) => devices.onRevoke(auth.device.id, fn)
+					: null
 		})
 		return
 	}
 	proxyUpgrade(req, socket, head, new URL(url.pathname + url.search, bridge))
 })
 
-const initialTunnels = readTunnels()
-for (const item of initialTunnels) {
-	if (item.mode === 'ssh' && !isBlockedByOpenTunnel(initialTunnels, item)) {
-		startSsh(item, initialTunnels)
-	}
+machineSupervisor.startMonitor()
+wakeDetector.start()
+
+const shutdownAll = () => {
+	wakeDetector.stop()
+	machineSupervisor.stopAll()
+	controlBus.shutdown()
 }
+process.on('SIGINT', () => {
+	shutdownAll()
+	process.exit(0)
+})
+process.on('SIGTERM', () => {
+	shutdownAll()
+	process.exit(0)
+})
+process.on('exit', () => {
+	machineSupervisor.stopAll()
+})
 
 server.listen(port, '127.0.0.1', () => {
 	console.log(`lattice ui http://127.0.0.1:${port}`)

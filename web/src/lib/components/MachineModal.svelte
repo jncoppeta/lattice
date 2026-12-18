@@ -371,13 +371,18 @@
 
 							<button
 								type="button"
-								onclick={() => void loadStatus(comp.id)}
+								onclick={async () => {
+									await lattice.reconnectMachine(comp.id);
+									await loadStatus(comp.id);
+								}}
 								disabled={loading || handshakeBusy}
-								class="rounded p-1 text-ink-dim hover:bg-hover hover:text-ink disabled:opacity-40"
-								title="Re-check connection"
-								aria-label="Re-check connection"
+								data-machine-reconnect
+								class="flex h-6 items-center gap-1 rounded border border-border-subtle bg-panel px-2 text-[10px] text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-40"
+								title="Reconnect & re-check connection"
+								aria-label="Reconnect now"
 							>
 								<RefreshCw class="h-3 w-3 {loading ? 'animate-spin' : ''}" />
+								<span>Reconnect</span>
 							</button>
 						</div>
 					</div>

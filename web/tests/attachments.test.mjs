@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
 	AttachmentError,
+	detectDocumentMime,
 	detectRasterMime,
 	getRegisteredAttachment,
 	saveAttachment
@@ -71,5 +72,71 @@ test('saveAttachment falls back cleanly when cwd is root /', () => {
 		assert.equal(fs.existsSync(saved.path), true);
 	} finally {
 		fs.rmSync(saved.path, { force: true });
+	}
+});
+
+test('saveAttachment handles PDF, SVG, JSON, CSV, Markdown, and rejects spoofed PDF', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-att-types-'));
+	try {
+		const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n');
+		assert.equal(detectDocumentMime(pdfBytes), 'application/pdf');
+		const savedPdf = saveAttachment({
+			cwd: dir,
+			contentType: 'application/pdf',
+			dataBase64: pdfBytes.toString('base64'),
+			name: 'spec-sheet.pdf'
+		});
+		assert.equal(savedPdf.mime, 'application/pdf');
+		assert.ok(savedPdf.path.endsWith('.pdf'));
+		assert.ok(path.basename(savedPdf.path).startsWith('spec-sheet-'));
+
+		const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>');
+		assert.equal(detectDocumentMime(svgBytes), 'image/svg+xml');
+		const savedSvg = saveAttachment({
+			cwd: dir,
+			contentType: 'application/octet-stream',
+			dataBase64: svgBytes.toString('base64'),
+			name: 'diagram.svg'
+		});
+		assert.equal(savedSvg.mime, 'image/svg+xml');
+		assert.ok(savedSvg.path.endsWith('.svg'));
+
+		const savedJson = saveAttachment({
+			cwd: dir,
+			contentType: '',
+			dataBase64: Buffer.from('{"ok":true}\n').toString('base64'),
+			name: 'payload.json'
+		});
+		assert.equal(savedJson.mime, 'application/json');
+		assert.ok(savedJson.path.endsWith('.json'));
+
+		const savedMd = saveAttachment({
+			cwd: dir,
+			contentType: 'application/octet-stream',
+			dataBase64: Buffer.from('# Notes\nhello\n').toString('base64'),
+			name: 'notes.md'
+		});
+		assert.equal(savedMd.mime, 'text/markdown');
+
+		const savedNamedPng = saveAttachment({
+			cwd: dir,
+			contentType: 'image/png',
+			dataBase64: PNG_1X1_B64,
+			name: 'architecture.png'
+		});
+		assert.ok(path.basename(savedNamedPng.path).startsWith('architecture-'));
+
+		assert.throws(
+			() =>
+				saveAttachment({
+					cwd: dir,
+					contentType: 'application/pdf',
+					dataBase64: Buffer.from('not a pdf at all').toString('base64'),
+					name: 'fake.pdf'
+				}),
+			(err) => err instanceof AttachmentError && err.status === 400 && err.code === 'invalid_pdf'
+		);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });

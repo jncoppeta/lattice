@@ -167,3 +167,14 @@ test('encodeKeyEventUnderModifiers encodes keydown events under latched mobile m
 		null
 	)
 })
+
+test('encodeSgrMouseClick encodes 0-based cells as 1-based SGR 1006 press+release sequences', async () => {
+	const { encodeSgrMouseClick } = await import('../src/lib/terminal/keys.ts')
+	assert.equal(encodeSgrMouseClick(0, 0, 0), '\x1b[<0;1;1M\x1b[<0;1;1m')
+	assert.equal(encodeSgrMouseClick(9, 4, 0), '\x1b[<0;10;5M\x1b[<0;10;5m')
+	assert.equal(encodeSgrMouseClick(5, 2, 1), '\x1b[<1;6;3M\x1b[<1;6;3m')
+	assert.equal(
+		encodeSgrMouseClick(3, 1, 0, { ctrlKey: true, shiftKey: true }),
+		'\x1b[<20;4;2M\x1b[<20;4;2m'
+	)
+})

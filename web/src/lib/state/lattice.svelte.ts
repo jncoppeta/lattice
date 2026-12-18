@@ -1,16 +1,21 @@
 import type {
 	Agent,
 	AttachmentRef,
+	AuthMeState,
 	Computer,
 	ComputerStatus,
 	ContextMenuState,
+	EnrolledDevice,
 	HarnessKind,
 	HostOpenTunnelStatus,
+	PairingCodeState,
 	Pane,
 	PaneKind,
 	PaneLayout,
 	PaneLens,
+	PresenceViewer,
 	PromptDialogState,
+	ServerAgentStatus,
 	StreamEntry,
 	Tab,
 	ToastItem,
@@ -24,8 +29,13 @@ import {
 	updateShellTurn,
 	type ActiveShellTurn
 } from '$lib/state/stream';
-import { formatChatAttachmentPrompt, prepareTerminalPaste } from '$lib/terminal/clipboard';
+import {
+	formatChatAttachmentPrompt,
+	formatTerminalAttachmentPaths,
+	prepareTerminalPaste
+} from '$lib/terminal/clipboard';
 import { normalizeReportedApp, type Osc7501Status } from '$lib/terminal/osc7501';
+import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
 
 export interface HarnessPreset {
 	harness: HarnessKind;
@@ -50,6 +60,7 @@ type SessionPane = {
 	program?: string;
 	live_program?: string;
 	base_program?: string;
+	agent_status?: ServerAgentStatus;
 	screen?: string[];
 };
 type SessionTab = { id: string; name?: string; panes?: SessionPane[] };
@@ -132,6 +143,66 @@ function saveLens(computerId: string, seatId: string, lens: PaneLens) {
 	}
 }
 
+function loadSavedSelection(): { workspaceId?: string; tabId?: string; paneId?: string } | null {
+	if (typeof window === 'undefined') return null;
+	try {
+		const raw = window.sessionStorage.getItem('lattice:view-selection');
+		return raw ? JSON.parse(raw) : null;
+	} catch {
+		return null;
+	}
+}
+
+function saveSelection(workspaceId: string, tabId: string, paneId: string) {
+	if (typeof window === 'undefined') return;
+	if (!workspaceId || workspaceId === 'pending') return;
+	try {
+		window.sessionStorage.setItem(
+			'lattice:view-selection',
+			JSON.stringify({ workspaceId, tabId, paneId })
+		);
+	} catch {
+		/* ignore */
+	}
+}
+
+function loadPresenceIdentity(): { sessionId?: string; name?: string } {
+	if (typeof window === 'undefined') return {};
+	try {
+		const raw = window.sessionStorage.getItem('lattice:presence:identity');
+		return raw ? JSON.parse(raw) : {};
+	} catch {
+		return {};
+	}
+}
+
+function savePresenceIdentity(sessionId: string, name: string) {
+	if (typeof window === 'undefined') return;
+	try {
+		window.sessionStorage.setItem(
+			'lattice:presence:identity',
+			JSON.stringify({ sessionId, name })
+		);
+	} catch {
+		/* ignore */
+	}
+}
+
+function takePairCodeFromUrl(): string | null {
+	if (typeof window === 'undefined') return null;
+	try {
+		const url = new URL(window.location.href);
+		const code = url.searchParams.get('pair');
+		if (!code) return null;
+		url.searchParams.delete('pair');
+		const clean = `${url.pathname}${url.search}${url.hash}`;
+		window.history.replaceState(null, '', clean);
+		return code.replace(/\D/g, '');
+	} catch {
+		return null;
+	}
+}
+
 function blankWorkspace(): WorkspaceItem {
 	const pane: Pane = {
 		id: 'pending',
@@ -207,17 +278,53 @@ export class LatticeStore {
 	paletteOpen = $state(false);
 	addComputerOpen = $state(false);
 	managingComputerId = $state<string | null>(null);
+	devicesModalOpen = $state(false);
+	authState = $state<AuthMeState | null>(null);
+	pairingRequired = $state(false);
+	enrolledDevices = $state<EnrolledDevice[]>([]);
+	pairingCode = $state<PairingCodeState | null>(null);
+	selfPresence = $state<{
+		sessionId: string;
+		name: string;
+		color: string;
+		deviceId: string | null;
+		deviceLabel: string;
+		deviceKind: 'phone' | 'computer';
+	} | null>(null);
+	viewers = $state<PresenceViewer[]>([]);
 	contextMenu = $state<ContextMenuState | null>(null);
 	promptDialog = $state<PromptDialogState | null>(null);
 	toast = $state<ToastItem | null>(null);
 	mountedTabKeys = $state<string[]>([]);
+	presenceState = $state<WsConnState>('idle');
+	presenceLostAt = $state<number | null>(null);
+	presenceRetryAt = $state<number | null>(null);
+	presenceError = $state<string | null>(null);
+	activeComputerError = $state<string | null>(null);
 	preferred: HarnessPreset = HARNESS_PRESETS[0];
 
-	private static readonly MAX_MOUNTED_TABS = 10;
+	private static readonly MAX_MOUNTED_TABS = 12;
+	private mountedTabLastUsed = new Map<string, number>();
 	private prewarmScheduled = false;
+	private lastSessionRev = -1;
+	private refreshSeq = 0;
+	private presenceClient: ResilientWebSocket | null = null;
+	private presencePublishQueued = false;
+	private lastPublishedPresenceKey = '';
+	private restoredSessionSelection = false;
+	private refreshInterval: ReturnType<typeof setInterval> | null = null;
 
 	private toastTimer: ReturnType<typeof setTimeout> | null = null;
 	private sockets = new Map<string, WebSocket>();
+	private terminalApis = new Map<
+		string,
+		{
+			sendRawInput: (data: string) => void;
+			sendChatPrompt: (text: string, opts?: { isShell?: boolean }) => void;
+			focus: () => void;
+			retryNow?: () => void;
+		}
+	>();
 	private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private screenBuffers = new Map<string, string[]>();
 	private activeTurns = new Map<string, ActiveShellTurn>();
@@ -307,24 +414,444 @@ export class LatticeStore {
 		const res = await fetch(`${this.apiPrefix()}api/rpc`, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ method, params })
+			body: JSON.stringify({ method, params }),
+			signal: AbortSignal.timeout(10_000)
 		});
-		const body = await res.json();
-		if (!res.ok) throw new Error(body.error || res.statusText);
-		if (body.error) throw new Error(body.error.message || 'rpc error');
+		const text = await res.text();
+		let body: { error?: { message?: string } | string; result?: unknown } = {};
+		try {
+			body = text ? JSON.parse(text) : {};
+		} catch {
+			if (!res.ok) throw new Error(`Remote bridge error (HTTP ${res.status})`);
+			throw new Error('Unexpected non-JSON response from bridge');
+		}
+		if (!res.ok) {
+			const msg = typeof body.error === 'string' ? body.error : body.error?.message || res.statusText;
+			throw new Error(msg || `HTTP ${res.status}`);
+		}
+		if (body.error) {
+			const msg = typeof body.error === 'string' ? body.error : body.error?.message || 'rpc error';
+			throw new Error(msg);
+		}
 		return body.result;
 	}
 
 	async connect() {
+		const urlPairCode = takePairCodeFromUrl();
+		if (urlPairCode && urlPairCode.length === 6) {
+			try {
+				await this.redeemPairingCode(urlPairCode);
+			} catch (err) {
+				this.showToast(err instanceof Error ? err.message : 'Pairing code invalid or expired');
+			}
+		}
+
+		await this.checkAuth();
+		if (this.pairingRequired) return;
+
 		await this.loadComputers();
 		await this.refresh();
-		setInterval(() => void this.refresh(), 10000);
+		this.connectPresence();
+		// Zero-polling push drives all live updates via /ws/presence (`session_snapshot`).
+		// Only poll as a degraded-WS fallback if the presence WebSocket is offline.
+		if (!this.refreshInterval) {
+			this.refreshInterval = setInterval(() => {
+				if (!this.presenceClient?.isOpen) {
+					void this.refresh({ silent: true });
+				}
+			}, 30000);
+		}
+	}
+
+	async checkAuth(): Promise<AuthMeState | null> {
+		try {
+			const res = await fetch('/api/auth/me', { cache: 'no-store' });
+			if (!res.ok) return null;
+			const body = (await res.json()) as AuthMeState;
+			this.authState = body;
+			this.pairingRequired = Boolean(body.pairing_required && !body.authenticated);
+			return body;
+		} catch {
+			return null;
+		}
+	}
+
+	connectPresence() {
+		if (typeof window === 'undefined' || this.pairingRequired) return;
+		if (this.presenceClient) {
+			this.presenceClient.wake(true);
+			return;
+		}
+		this.presenceClient = new ResilientWebSocket({
+			getUrl: () => {
+				const saved = loadPresenceIdentity();
+				const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+				const params = new URLSearchParams();
+				if (saved.sessionId) params.set('session', saved.sessionId);
+				if (saved.name) params.set('name', saved.name);
+				return `${proto}//${location.host}/ws/presence${params.toString() ? `?${params.toString()}` : ''}`;
+			},
+			supportsPing: true,
+			onStateChange: (snap) => {
+				this.presenceState = snap.state;
+				this.presenceLostAt = snap.lostAt;
+				this.presenceRetryAt = snap.nextRetryAt;
+				this.presenceError = snap.lastError;
+			},
+			onOpen: ({ reconnected }) => {
+				this.publishPresenceView(true);
+				if (reconnected) {
+					// Resync computers + active workspace state after any connection outage
+					void this.loadComputers();
+					void this.refresh({ silent: true });
+				}
+			},
+			onMessage: (raw) => {
+				try {
+					const msg = JSON.parse(raw);
+					if (msg.type === 'hello' && msg.self) {
+						this.selfPresence = msg.self;
+						savePresenceIdentity(msg.self.sessionId, msg.self.name);
+						if (Array.isArray(msg.viewers)) {
+							this.viewers = msg.viewers;
+						}
+						if (msg.statuses && typeof msg.statuses === 'object') {
+							this.applyServerAgentStatuses(msg.statuses);
+						}
+						if (msg.machines && typeof msg.machines === 'object') {
+							this.applyServerMachineStates(msg.machines);
+						}
+						this.publishPresenceView(true);
+					} else if (msg.type === 'presence' && Array.isArray(msg.viewers)) {
+						this.viewers = msg.viewers;
+					} else if (msg.type === 'agent_statuses' && msg.statuses && typeof msg.statuses === 'object') {
+						this.applyServerAgentStatuses(msg.statuses);
+					} else if (msg.type === 'machine_states' && msg.machines && typeof msg.machines === 'object') {
+						this.applyServerMachineStates(msg.machines);
+					} else if (msg.type === 'session_snapshot' && msg.doc && Array.isArray(msg.doc.workspaces)) {
+						const rev = typeof msg.rev === 'number' ? msg.rev : -1;
+						if (rev >= 0 && rev <= this.lastSessionRev) return;
+						if (rev >= 0) this.lastSessionRev = rev;
+						if (this.activeComputer.isLocal) {
+							this.activeComputerError = null;
+							this.applySessionDoc(msg.doc, msg.focus || null);
+						}
+					}
+				} catch {
+					/* ignore malformed presence frame */
+				}
+			},
+			onClose: ({ code }) => {
+				if (code === 1008) {
+					this.presenceClient?.dispose();
+					this.presenceClient = null;
+					void this.checkAuth();
+					this.showToast('This device was revoked');
+				}
+			}
+		});
+		this.presenceClient.connect();
+	}
+
+	applyServerMachineStates(
+		states: Record<
+			string,
+			{
+				status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
+				tunnel_open?: boolean;
+				daemon_ok?: boolean;
+				latency_ms?: number | null;
+				last_error?: string | null;
+				retry_in_ms?: number | null;
+				last_seen_at?: number | null;
+			}
+		>
+	) {
+		const now = Date.now();
+		let recoveredActiveRemote = false;
+		for (const comp of this.computers) {
+			const st = states[comp.id];
+			if (!st) continue;
+			const prevStatus = comp.status;
+			if (st.status) comp.status = st.status;
+			if (typeof st.tunnel_open === 'boolean') comp.tunnelOpen = st.tunnel_open;
+			if (typeof st.daemon_ok === 'boolean') comp.daemonOk = st.daemon_ok;
+			comp.latencyMs = st.latency_ms ?? null;
+			comp.lastError = st.last_error ?? null;
+			comp.retryInMs = st.retry_in_ms ?? null;
+			comp.retryDeadlineAt = st.retry_in_ms != null ? now + st.retry_in_ms : null;
+			if (st.last_seen_at) comp.lastSeenAt = st.last_seen_at;
+			if (
+				comp.id === this.activeComputerId &&
+				!comp.isLocal &&
+				prevStatus &&
+				prevStatus !== 'connected' &&
+				st.status === 'connected'
+			) {
+				recoveredActiveRemote = true;
+			}
+		}
+		if (recoveredActiveRemote) {
+			this.activeComputerError = null;
+			void this.refresh({ silent: true });
+			for (const api of this.terminalApis.values()) {
+				api.retryNow?.();
+			}
+		}
+	}
+
+	async reconnectMachine(computerId: string) {
+		try {
+			const res = await fetch(`/api/machines/${encodeURIComponent(computerId)}/reconnect`, {
+				method: 'POST',
+				signal: AbortSignal.timeout(12_000)
+			});
+			const body = await res.json().catch(() => ({}));
+			if (res.ok && body && body.id) {
+				this.applyServerMachineStates({ [body.id]: body });
+			}
+			if (computerId === this.activeComputerId) {
+				this.activeComputerError = null;
+				await this.refresh({ silent: true });
+				for (const api of this.terminalApis.values()) {
+					api.retryNow?.();
+				}
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+
+	async retryActiveConnection() {
+		this.presenceClient?.retryNow();
+		for (const api of this.terminalApis.values()) {
+			api.retryNow?.();
+		}
+		await this.reconnectMachine(this.activeComputerId);
+	}
+
+	publishPresenceView(force = false) {
+		if (!this.presenceClient?.isOpen) return;
+		const workspace = this.activeWorkspace;
+		const tab = this.activeTab;
+		const pane = this.activePane;
+		if (!workspace || workspace.id === 'pending') return;
+		const active = typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+		const key = `${workspace.id}|${tab.id}|${pane.id}|${pane.lens}|${active ? 1 : 0}`;
+		if (!force && key === this.lastPublishedPresenceKey) return;
+		this.lastPublishedPresenceKey = key;
+		saveSelection(workspace.id, tab.id, pane.id);
+		this.presenceClient.sendJson({
+			type: 'view',
+			workspaceId: workspace.id,
+			tabId: tab.id,
+			paneId: pane.id,
+			target: `${workspace.code}:${tab.code}:${pane.code}`,
+			lens: pane.lens,
+			active
+		});
+	}
+
+	private schedulePresencePublish() {
+		if (this.presencePublishQueued) return;
+		this.presencePublishQueued = true;
+		// Defer presence broadcast + sessionStorage write until AFTER the switched tab paints
+		// so loopback `presence` echo never triggers a sidebar re-render during the click frame.
+		const run = () => {
+			this.presencePublishQueued = false;
+			this.publishPresenceView(false);
+		};
+		if (typeof requestAnimationFrame === 'function') {
+			requestAnimationFrame(() => setTimeout(run, 0));
+		} else {
+			queueMicrotask(run);
+		}
+	}
+
+	renameSelfSession(name: string) {
+		const clean = name.trim().slice(0, 40);
+		if (!clean) return;
+		if (this.selfPresence) {
+			savePresenceIdentity(this.selfPresence.sessionId, clean);
+		}
+		if (this.presenceClient?.isOpen) {
+			this.presenceClient.sendJson({ type: 'rename', name: clean });
+		}
+	}
+
+	viewersForTab(workspaceId: string, tabId: string, includeSelf = true): PresenceViewer[] {
+		const myId = this.selfPresence?.sessionId;
+		return this.viewers.filter(
+			(v) =>
+				v.workspaceId === workspaceId &&
+				v.tabId === tabId &&
+				(includeSelf || v.sessionId !== myId)
+		);
+	}
+
+	viewersForPane(paneId: string, includeSelf = false): PresenceViewer[] {
+		const myId = this.selfPresence?.sessionId;
+		return this.viewers.filter(
+			(v) => v.paneId === paneId && (includeSelf || v.sessionId !== myId)
+		);
+	}
+
+	jumpToViewer(viewer: PresenceViewer) {
+		if (!viewer.workspaceId) return;
+		if (viewer.tabId && viewer.paneId) {
+			this.focusPane(viewer.workspaceId, viewer.tabId, viewer.paneId);
+		} else if (viewer.tabId) {
+			this.selectTab(viewer.workspaceId, viewer.tabId);
+		} else {
+			this.selectWorkspace(viewer.workspaceId);
+		}
+		this.devicesModalOpen = false;
+		this.showToast(`Jumped to ${viewer.name}`);
+	}
+
+	applyServerAgentStatuses(statuses: Record<string, ServerAgentStatus>) {
+		for (const [seatId, st] of Object.entries(statuses)) {
+			const pane = this.findPane(seatId);
+			if (!pane || !st) continue;
+			if (st.state === 'working') {
+				if (pane.status !== 'thinking') {
+					pane.status = 'thinking';
+					pane.thinkingElapsed = 0;
+					this.startThinkingTimer(seatId, performance.now());
+				}
+				pane.statusMessage = st.message || undefined;
+			} else if (st.state === 'blocked') {
+				this.stopThinkingTimer(seatId);
+				pane.status = 'blocked';
+				pane.statusMessage = st.message || st.kind || 'needs input';
+			} else if (st.state === 'done') {
+				this.stopThinkingTimer(seatId);
+				pane.status = 'done';
+				pane.statusMessage = st.message || undefined;
+			} else if (st.state === 'error') {
+				this.stopThinkingTimer(seatId);
+				pane.status = 'error';
+				pane.statusMessage = st.message || 'error';
+			} else if (st.state === 'idle') {
+				this.stopThinkingTimer(seatId);
+				pane.status = 'idle';
+				pane.statusMessage = undefined;
+			}
+		}
+	}
+
+	markPaneSeen(seatId: string) {
+		const pane = this.findPane(seatId);
+		if (pane && pane.status === 'done') {
+			pane.status = 'idle';
+			pane.statusMessage = undefined;
+		}
+		if (typeof fetch !== 'undefined' && seatId && seatId !== 'pending') {
+			void fetch(`${this.apiPrefix()}api/pane/seen`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ seat_id: seatId })
+			}).catch(() => {});
+		}
+	}
+
+	async openDevicesModal() {
+		this.devicesModalOpen = true;
+		await this.loadEnrolledDevices();
+	}
+
+	closeDevicesModal() {
+		this.devicesModalOpen = false;
+	}
+
+	async loadEnrolledDevices() {
+		try {
+			const res = await fetch('/api/devices', { cache: 'no-store' });
+			if (!res.ok) return;
+			const body = await res.json();
+			this.enrolledDevices = Array.isArray(body.devices) ? body.devices : [];
+			this.pairingCode = body.pairing?.active ? body.pairing : null;
+		} catch {
+			/* ignore */
+		}
+	}
+
+	async startDevicePairing(): Promise<PairingCodeState> {
+		const res = await fetch('/api/devices/pair/start', { method: 'POST' });
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) throw new Error(body.error || res.statusText);
+		this.pairingCode = { active: true, ...body };
+		return this.pairingCode;
+	}
+
+	async cancelDevicePairing() {
+		await fetch('/api/devices/pair/cancel', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ id: this.pairingCode?.id })
+		});
+		this.pairingCode = null;
+	}
+
+	async redeemPairingCode(code: string, label?: string) {
+		const res = await fetch('/api/devices/pair', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ code, label })
+		});
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) throw new Error(body.error || res.statusText);
+		this.pairingRequired = false;
+		// Confirm cookie immediately via /api/auth/me (Ovis unconfirmed first-pair confirmation)
+		await this.checkAuth();
+		this.showToast(`Enrolled ${body.device?.label || 'device'}`);
+		// Reconnect presence with enrolled device color & load workspaces
+		if (this.presenceSocket) {
+			this.presenceSocket.close();
+			this.presenceSocket = null;
+		}
+		await this.loadComputers();
+		await this.refresh();
+		this.connectPresence();
+		// Zero-polling push drives all live updates via /ws/presence (`session_snapshot`).
+		// Only poll as a degraded-WS fallback if the presence WebSocket is offline.
+		if (!this.refreshInterval) {
+			this.refreshInterval = setInterval(() => {
+				if (!this.presenceClient?.isOpen) {
+					void this.refresh({ silent: true });
+				}
+			}, 30000);
+		}
+		return body.device as EnrolledDevice;
+	}
+
+	async renameEnrolledDevice(id: string, label: string) {
+		const res = await fetch(`/api/devices/${encodeURIComponent(id)}`, {
+			method: 'PATCH',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ label })
+		});
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) throw new Error(body.error || res.statusText);
+		await this.loadEnrolledDevices();
+		this.showToast('Renamed device');
+	}
+
+	async revokeEnrolledDevice(id: string) {
+		const res = await fetch(`/api/devices/${encodeURIComponent(id)}`, {
+			method: 'DELETE'
+		});
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) throw new Error(body.error || res.statusText);
+		await this.loadEnrolledDevices();
+		this.showToast('Revoked device');
 	}
 
 	async loadComputers() {
 		try {
 			const res = await fetch('/api/machines');
 			const body = await res.json();
+			const now = Date.now();
 			const remote: Computer[] = (body.machines || []).map(
 				(machine: {
 					id: string;
@@ -333,13 +860,26 @@ export class LatticeStore {
 					ssh?: string;
 					endpoint?: string;
 					tunnel_open?: boolean;
+					status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
+					daemon_ok?: boolean;
+					latency_ms?: number | null;
+					last_error?: string | null;
+					retry_in_ms?: number | null;
+					last_seen_at?: number | null;
 				}) => ({
 					id: machine.id,
 					label: machine.label,
 					tunnelId: machine.mode === 'ssh' ? machine.ssh || 'ssh' : machine.endpoint || 'opentunnel',
 					isLocal: false,
 					mode: machine.mode === 'ssh' ? 'ssh' : 'opentunnel',
-					tunnelOpen: machine.tunnel_open
+					tunnelOpen: machine.tunnel_open,
+					status: machine.status ?? (machine.tunnel_open ? 'connected' : 'offline'),
+					daemonOk: machine.daemon_ok,
+					latencyMs: machine.latency_ms ?? null,
+					lastError: machine.last_error ?? null,
+					retryInMs: machine.retry_in_ms ?? null,
+					retryDeadlineAt: machine.retry_in_ms != null ? now + machine.retry_in_ms : null,
+					lastSeenAt: machine.last_seen_at ?? null
 				})
 			);
 			const host = typeof window !== 'undefined' ? window.location.host : '';
@@ -356,7 +896,12 @@ export class LatticeStore {
 					tunnelId: isLoopback ? '127.0.0.1:7327' : host,
 					isLocal: true,
 					mode: isOpenTunnel ? 'opentunnel' : 'local',
-					tunnelOpen: true
+					tunnelOpen: true,
+					status: body.local?.status ?? 'connected',
+					daemonOk: body.local?.daemon_ok ?? true,
+					latencyMs: body.local?.latency_ms ?? null,
+					lastError: body.local?.last_error ?? null,
+					lastSeenAt: body.local?.last_seen_at ?? null
 				},
 				...remote
 			];
@@ -412,29 +957,63 @@ export class LatticeStore {
 		this.managingComputerId = null;
 	}
 
-	async refresh() {
+	async refresh(opts: { silent?: boolean } = {}) {
 		if (this.refreshing) return;
 		this.refreshing = true;
+		const reqComputerId = this.activeComputerId;
+		const reqSeq = ++this.refreshSeq;
 		try {
-			const doc = await this.rpc('session.get');
-			const incoming: SessionWorkspace[] = doc.workspaces || [];
-			if (incoming.length === 0) return;
-			const prev = new Map(this.workspaces.map((ws) => [ws.id, ws]));
-			this.workspaces = incoming.map((ws) => this.mapWorkspace(ws, prev.get(ws.id)));
-			if (!this.workspaces.some((ws) => ws.id === this.activeWorkspaceId)) {
-				this.activeWorkspaceId = this.workspaces[0].id;
+			const doc = (await this.rpc('session.get')) as { workspaces?: SessionWorkspace[] };
+			// Discard stale responses if the user switched computers while this RPC was in flight
+			if (this.activeComputerId !== reqComputerId || reqSeq !== this.refreshSeq) return;
+			this.activeComputerError = null;
+			this.applySessionDoc(doc, null);
+		} catch (err) {
+			if (this.activeComputerId !== reqComputerId) return;
+			const msg = err instanceof Error ? err.message : 'daemon unavailable';
+			this.activeComputerError = msg;
+			if (!opts.silent) this.showToast(msg);
+		} finally {
+			this.refreshing = false;
+		}
+	}
+
+	private applySessionDoc(
+		doc: { workspaces?: SessionWorkspace[] } | null | undefined,
+		explicitFocus: { workspaceId?: string; tabId?: string; paneId?: string } | null
+	) {
+		const incoming: SessionWorkspace[] = doc?.workspaces || [];
+		if (incoming.length === 0) return;
+		const prev = new Map(this.workspaces.map((ws) => [ws.id, ws]));
+		this.workspaces = incoming.map((ws) => this.mapWorkspace(ws, prev.get(ws.id)));
+		if (!this.restoredSessionSelection) {
+			this.restoredSessionSelection = true;
+			const savedSel = loadSavedSelection();
+			if (savedSel?.workspaceId && this.workspaces.some((w) => w.id === savedSel.workspaceId)) {
+				this.activeWorkspaceId = savedSel.workspaceId;
+				const ws = this.workspaces.find((w) => w.id === savedSel.workspaceId);
+				if (ws && savedSel.tabId && ws.tabs.some((t) => t.id === savedSel.tabId)) {
+					ws.activeTabId = savedSel.tabId;
+					const tab = ws.tabs.find((t) => t.id === savedSel.tabId);
+					if (tab && savedSel.paneId && tab.panes.some((p) => p.id === savedSel.paneId)) {
+						tab.activePaneId = savedSel.paneId;
+					}
+				}
 			}
+		}
+		if (!this.workspaces.some((ws) => ws.id === this.activeWorkspaceId)) {
+			this.activeWorkspaceId = this.workspaces[0].id;
+		}
+		// Never hijack this user's view on background/other-user mutations — only jump if
+		// an explicit focus directive targeted THIS viewer session.
+		if (explicitFocus?.workspaceId) {
+			this.commitSelection(explicitFocus.workspaceId, explicitFocus.tabId, explicitFocus.paneId);
+		} else {
 			this.pruneMountedTabs();
 			this.touchMountedTab(this.activeWorkspace.id, this.activeTab.id);
 			this.schedulePrewarmOtherWorkspaces();
 			this.syncViewModeFromPane();
-			for (const pane of this.activeTab.panes) {
-				if (pane.lens === 'chat') this.attach(pane);
-			}
-		} catch (err) {
-			this.showToast(err instanceof Error ? err.message : 'daemon unavailable');
-		} finally {
-			this.refreshing = false;
+			this.schedulePresencePublish();
 		}
 	}
 
@@ -479,6 +1058,18 @@ export class LatticeStore {
 		const info = harnessOf(program);
 		const prev = prevTab?.panes.find((item) => item.id === pane.seat_id);
 
+		const serverState = pane.agent_status?.state;
+		const mappedStatus: Pane['status'] =
+			serverState === 'working'
+				? 'thinking'
+				: serverState === 'blocked'
+					? 'blocked'
+					: serverState === 'done'
+						? 'done'
+						: serverState === 'error'
+							? 'error'
+							: 'idle';
+
 		// Preserve existing pane transcript, lens, and live state across background refreshes
 		// while dynamically reflecting live foreground harness transitions (sh <-> codex/opencode/grok/claude/agy)
 		if (prev) {
@@ -490,7 +1081,9 @@ export class LatticeStore {
 				agent: program,
 				harness: info.harness,
 				model: info.model,
-				kind: info.kind
+				kind: info.kind,
+				status: serverState ? mappedStatus : prev.status,
+				statusMessage: pane.agent_status?.message || prev.statusMessage
 			};
 		}
 
@@ -533,7 +1126,8 @@ export class LatticeStore {
 			harness: info.harness,
 			model: info.model,
 			cwd: pane.cwd || '',
-			status: 'idle',
+			status: mappedStatus,
+			statusMessage: pane.agent_status?.message || undefined,
 			thinkingElapsed: 0,
 			tokensUsed: 0,
 			tokensLimit: 0,
@@ -555,16 +1149,30 @@ export class LatticeStore {
 	touchMountedTab(workspaceId: string, tabId: string) {
 		if (!workspaceId || !tabId || workspaceId === 'pending' || tabId === 'pending') return;
 		const key = `${workspaceId}:${tabId}`;
-		const next = [key, ...this.mountedTabKeys.filter((k) => k !== key)].slice(
-			0,
-			LatticeStore.MAX_MOUNTED_TABS
-		);
-		if (
-			next.length !== this.mountedTabKeys.length ||
-			next.some((k, idx) => this.mountedTabKeys[idx] !== k)
-		) {
-			this.mountedTabKeys = next;
+		this.mountedTabLastUsed.set(key, Date.now());
+		// Fast path: keep mountedTabKeys order completely stable on warm switches so Svelte
+		// never rebuilds mountedTabEntries or reconciles sibling tab DOM nodes!
+		if (this.mountedTabKeys.includes(key)) return;
+		if (this.mountedTabKeys.length < LatticeStore.MAX_MOUNTED_TABS) {
+			this.mountedTabKeys = [...this.mountedTabKeys, key];
+			return;
 		}
+		// Evict the least-recently-used non-active key
+		const activeKey = `${this.activeWorkspace.id}:${this.activeTab.id}`;
+		let evictIdx = 0;
+		let oldestTs = Infinity;
+		for (let i = 0; i < this.mountedTabKeys.length; i++) {
+			const k = this.mountedTabKeys[i];
+			if (k === activeKey) continue;
+			const ts = this.mountedTabLastUsed.get(k) ?? 0;
+			if (ts < oldestTs) {
+				oldestTs = ts;
+				evictIdx = i;
+			}
+		}
+		const next = [...this.mountedTabKeys];
+		next[evictIdx] = key;
+		this.mountedTabKeys = next;
 	}
 
 	private pruneMountedTabs() {
@@ -583,8 +1191,9 @@ export class LatticeStore {
 	private schedulePrewarmOtherWorkspaces() {
 		if (this.prewarmScheduled || typeof window === 'undefined') return;
 		this.prewarmScheduled = true;
-		setTimeout(() => {
-			// Lazily pre-mount each other workspace's active tab so switching workspaces is <2ms instant
+		// Ovis-style lean cache: pre-warm ONLY the active tab of the first other workspace
+		// once initial load settles so switching workspaces is instant without flooding DOM nodes.
+		const runPrewarm = () => {
 			for (const ws of this.workspaces) {
 				if (ws.id === 'pending' || ws.id === this.activeWorkspace.id) continue;
 				const active = ws.tabs.find((t) => t.id === ws.activeTabId) ?? ws.tabs[0];
@@ -594,11 +1203,18 @@ export class LatticeStore {
 						!this.mountedTabKeys.includes(key) &&
 						this.mountedTabKeys.length < LatticeStore.MAX_MOUNTED_TABS
 					) {
+						this.mountedTabLastUsed.set(key, Date.now() - 1000);
 						this.mountedTabKeys = [...this.mountedTabKeys, key];
 					}
+					break;
 				}
 			}
-		}, 250);
+		};
+		if (typeof requestIdleCallback === 'function') {
+			setTimeout(() => requestIdleCallback(runPrewarm, { timeout: 1000 }), 450);
+		} else {
+			setTimeout(runPrewarm, 500);
+		}
 	}
 
 	updatePaneOscStatus(seatId: string, osc: Osc7501Status) {
@@ -888,47 +1504,61 @@ export class LatticeStore {
 		this.toast = null;
 	}
 
-	selectWorkspace(workspaceId: string) {
-		if (!this.workspaces.some((ws) => ws.id === workspaceId)) return;
-		this.activeWorkspaceId = workspaceId;
-		this.touchMountedTab(this.activeWorkspace.id, this.activeTab.id);
-		this.syncViewModeFromPane();
-		if (this.activePane.lens === 'chat') this.attach(this.activePane);
-	}
-
-	selectTab(workspaceId: string, tabId: string) {
-		this.selectWorkspace(workspaceId);
+	private commitSelection(workspaceId: string, tabId?: string, paneId?: string) {
 		const ws = this.workspaces.find((item) => item.id === workspaceId);
-		if (ws?.tabs.some((tab) => tab.id === tabId)) {
-			ws.activeTabId = tabId;
-			this.touchMountedTab(ws.id, tabId);
-			this.syncViewModeFromPane();
-			for (const pane of this.activeTab.panes) {
-				if (pane.lens === 'chat') this.attach(pane);
+		if (!ws) return;
+		const targetTab =
+			(tabId ? ws.tabs.find((t) => t.id === tabId) : undefined) ??
+			ws.tabs.find((t) => t.id === ws.activeTabId) ??
+			ws.tabs[0];
+		if (!targetTab) return;
+		const targetPane =
+			(paneId ? targetTab.panes.find((p) => p.id === paneId) : undefined) ??
+			targetTab.panes.find((p) => p.id === targetTab.activePaneId) ??
+			targetTab.panes[0];
+
+		const wsChanged = this.activeWorkspaceId !== ws.id;
+		const tabChanged = ws.activeTabId !== targetTab.id;
+		const paneChanged = Boolean(targetPane && targetTab.activePaneId !== targetPane.id);
+
+		if (wsChanged) this.activeWorkspaceId = ws.id;
+		if (tabChanged) ws.activeTabId = targetTab.id;
+		if (paneChanged && targetPane) targetTab.activePaneId = targetPane.id;
+
+		this.touchMountedTab(ws.id, targetTab.id);
+		this.syncViewModeFromPane();
+
+		if (wsChanged || tabChanged || paneChanged) {
+			this.schedulePresencePublish();
+			if (targetPane?.status === 'done') {
+				const seatId = targetPane.id;
+				queueMicrotask(() => this.markPaneSeen(seatId));
 			}
 		}
 	}
 
+	selectWorkspace(workspaceId: string) {
+		this.commitSelection(workspaceId);
+	}
+
+	selectTab(workspaceId: string, tabId: string) {
+		this.commitSelection(workspaceId, tabId);
+	}
+
 	focusPane(workspaceId: string, tabId: string, paneId: string) {
-		this.selectTab(workspaceId, tabId);
-		const tab = this.activeTab;
-		if (tab.panes.some((pane) => pane.id === paneId)) {
-			tab.activePaneId = paneId;
-			this.syncViewModeFromPane();
-			if (this.activePane.lens === 'chat') this.attach(this.activePane);
-		}
+		this.commitSelection(workspaceId, tabId, paneId);
 	}
 
 	focusAgent(agent: Agent) {
-		this.focusPane(agent.workspaceId, agent.tabId, agent.paneId);
+		this.commitSelection(agent.workspaceId, agent.tabId, agent.paneId);
 	}
 
 	private syncViewModeFromPane() {
 		const tab = this.activeTab;
 		const pane = this.activePane;
 		if (!tab || !pane) return;
-		if (tab.panes.length > 1 && tab.layout !== 'single') this.viewMode = 'split';
-		else this.viewMode = pane.lens;
+		const next: ViewMode = tab.panes.length > 1 && tab.layout !== 'single' ? 'split' : pane.lens;
+		if (this.viewMode !== next) this.viewMode = next;
 	}
 
 	setPaneLens(paneId: string, lens: PaneLens) {
@@ -936,10 +1566,8 @@ export class LatticeStore {
 		if (!pane) return;
 		pane.lens = lens;
 		saveLens(this.activeComputerId, pane.id, lens);
-		if (lens === 'chat') {
-			this.attach(pane);
-		}
 		this.syncViewModeFromPane();
+		this.publishPresenceView();
 	}
 
 	toggleActivePaneLens() {
@@ -1003,20 +1631,22 @@ export class LatticeStore {
 		kind: PaneKind = 'chat',
 		customTitle?: string,
 		programOverride?: string,
-		initialLens?: PaneLens
+		initialLens?: PaneLens,
+		workspaceIdOverride?: string
 	): Promise<void> {
+		const targetWsId = workspaceIdOverride || this.activeWorkspace.id;
 		const program = programOverride || (kind === 'shell' ? 'sh' : this.preferred.program);
 		const preset = HARNESS_PRESETS.find((p) => p.program === program);
 		const name = customTitle?.trim() || (preset ? preset.label : kind === 'shell' ? 'shell' : program);
 		try {
 			const created = await this.rpc('session.tab.open', {
-				workspace_id: this.activeWorkspace.id,
+				workspace_id: targetWsId,
 				name,
 				program
 			});
 			await this.refresh();
 			if (created.tab_id) {
-				this.selectTab(this.activeWorkspace.id, created.tab_id);
+				this.selectTab(targetWsId, created.tab_id);
 				if (initialLens && this.activePane) {
 					this.setPaneLens(this.activePane.id, initialLens);
 				}
@@ -1117,7 +1747,7 @@ export class LatticeStore {
 			this.showToast('Max 4 panes per tab');
 			return;
 		}
-		const paneKind = kind ?? (this.activePane.kind === 'shell' ? 'shell' : 'chat');
+		const paneKind = kind ?? 'shell';
 		const program = programOverride || (paneKind === 'shell' ? 'sh' : this.preferred.program);
 		try {
 			const created = await this.rpc('session.pane.open', {
@@ -1221,11 +1851,12 @@ export class LatticeStore {
 		this.screenBuffers.clear();
 		this.activeTurns.clear();
 		this.activeComputerId = computerId;
+		this.activeComputerError = null;
 		this.mountedTabKeys = [];
 		this.prewarmScheduled = false;
 		this.workspaces = [blankWorkspace()];
 		this.activeWorkspaceId = 'pending';
-		void this.refresh();
+		void this.refresh({ silent: true });
 		this.showToast(`Target: ${this.activeComputer.label}`);
 	}
 
@@ -1377,16 +2008,65 @@ export class LatticeStore {
 		void this.createTab(kind === 'shell' ? 'shell' : 'chat', agentName, programOverride);
 	}
 
+	registerTerminalApi(
+		seatId: string,
+		api: {
+			sendRawInput: (data: string) => void;
+			sendChatPrompt: (text: string, opts?: { isShell?: boolean }) => void;
+			focus: () => void;
+		} | null
+	) {
+		if (!api) {
+			this.terminalApis.delete(seatId);
+		} else {
+			this.terminalApis.set(seatId, api);
+		}
+	}
+
+	notePaneOutput(seatId: string, fastSettle = false) {
+		const pane = this.findPane(seatId);
+		if (!pane || pane.status !== 'thinking') return;
+		const existing = this.tuiSettleTimers.get(seatId);
+		if (existing) clearTimeout(existing);
+		const delay = fastSettle ? 650 : isShellProgram(pane.agent) ? 600 : 1200;
+		this.tuiSettleTimers.set(
+			seatId,
+			setTimeout(() => {
+				this.tuiSettleTimers.delete(seatId);
+				const current = this.findPane(seatId);
+				if (current && current.status === 'thinking') {
+					this.stopThinkingTimer(seatId);
+					current.status = 'idle';
+				}
+			}, delay)
+		);
+	}
+
+	sendPaneRawInput(seatId: string, data: string) {
+		if (!data) return;
+		const api = this.terminalApis.get(seatId);
+		if (api) {
+			api.sendRawInput(data);
+			return;
+		}
+		const socket = this.sockets.get(seatId);
+		if (socket && socket.readyState === WebSocket.OPEN) {
+			socket.send(JSON.stringify({ type: 'input', data }));
+		}
+	}
+
 	stopStreaming() {
 		const pane = this.activePane;
-		const socket = this.sockets.get(pane.id);
-		if (socket && socket.readyState === WebSocket.OPEN) {
-			socket.send(JSON.stringify({ type: 'input', data: '\u0003' }));
+		this.sendPaneRawInput(pane.id, '\u0003');
+		const settle = this.tuiSettleTimers.get(pane.id);
+		if (settle) {
+			clearTimeout(settle);
+			this.tuiSettleTimers.delete(pane.id);
 		}
 		this.activeTurns.delete(pane.id);
 		this.stopThinkingTimer(pane.id);
 		pane.status = 'idle';
-		this.showToast('Sent interrupt');
+		this.showToast('Sent interrupt (^C)');
 	}
 
 	sendMessage(rawText: string, attachments: AttachmentRef[] = []) {
@@ -1401,65 +2081,39 @@ export class LatticeStore {
 		const wireText =
 			paths.length > 0
 				? shellMode
-					? `${text ? `${text} ` : ''}${paths.map((p) => `'${p.replaceAll("'", "'\\''")}'`).join(' ')}`
-					: formatChatAttachmentPrompt(text, paths)
+					? `${text ? `${text} ` : ''}${formatTerminalAttachmentPaths(paths).trimEnd()}`
+					: formatChatAttachmentPrompt(text, paths, pane.harness)
 				: text;
 
-		pane.entries.push({
-			id: this.nextId('user'),
-			type: 'user',
-			timestamp: nowTime(),
-			content: text,
-			attachments: attachments.length > 0 ? attachments : undefined
-		});
-
-		if (shellMode) {
-			const responseEntryId = this.nextId('resp');
-			pane.entries.push({
-				id: responseEntryId,
-				type: 'terminal',
-				timestamp: nowTime(),
-				command: wireText,
-				content: ''
-			});
-			const baselineLines = trimScreenLines(this.screenBuffers.get(seat) ?? []);
-			this.activeTurns.set(seat, {
-				responseEntryId,
-				command: wireText,
-				baselineLines,
-				lastLines: baselineLines.slice(),
-				overflowLines: [],
-				startedAt,
-				sawCommandEcho: false
-			});
-		} else {
-			const screenId = `${seat}-screen`;
-			const idx = pane.entries.findIndex((item) => item.id === screenId);
-			if (idx !== -1) {
-				const [existingScreen] = pane.entries.splice(idx, 1);
-				pane.entries.push(existingScreen);
-			}
-		}
-
+		const isSlash = /^\/[^\s\r\n]+(?:\s[^\r\n]*)?$/.test(wireText);
 		pane.status = 'thinking';
 		pane.thinkingElapsed = 0;
 		this.startThinkingTimer(seat, startedAt);
+		this.notePaneOutput(seat, isSlash);
 
+		// Preferred fast path: send directly down the live /ws/raw PTY WebSocket (sub-ms RTT)
+		const liveApi = this.terminalApis.get(seat);
+		if (liveApi) {
+			liveApi.sendChatPrompt(wireText, { isShell: shellMode });
+			return;
+		}
+
+		// Fallback if TerminalPane hasn't mounted yet
 		this.attach(pane);
 		const socket = this.sockets.get(seat);
 		const send = () => {
 			if (!socket || socket.readyState !== WebSocket.OPEN) return;
 			if (shellMode) {
-				socket.send(JSON.stringify({ type: 'input', data: `${wireText}\n` }));
+				socket.send(JSON.stringify({ type: 'input', data: `${wireText}\r` }));
 			} else {
-				// Ovis pattern: deliver prompt via bracketed paste, wait briefly so TUI ingests paste, then send Enter
-				const payload = prepareTerminalPaste(wireText, true);
+				const isSlash = /^\/[^\s\r\n]+(?:\s[^\r\n]*)?$/.test(wireText);
+				const payload = isSlash ? wireText : prepareTerminalPaste(wireText, true);
 				socket.send(JSON.stringify({ type: 'input', data: payload }));
 				setTimeout(() => {
 					if (socket.readyState === WebSocket.OPEN) {
 						socket.send(JSON.stringify({ type: 'input', data: '\r' }));
 					}
-				}, 100);
+				}, 110);
 			}
 		};
 		if (socket && socket.readyState === WebSocket.OPEN) send();

@@ -21,6 +21,72 @@ const RASTER_EXT = {
 	'image/webp': 'webp'
 }
 
+const EXT_TO_MIME = {
+	png: 'image/png',
+	jpg: 'image/jpeg',
+	jpeg: 'image/jpeg',
+	gif: 'image/gif',
+	webp: 'image/webp',
+	svg: 'image/svg+xml',
+	bmp: 'image/bmp',
+	avif: 'image/avif',
+	heic: 'image/heic',
+	heif: 'image/heif',
+	ico: 'image/x-icon',
+	pdf: 'application/pdf',
+	txt: 'text/plain',
+	log: 'text/plain',
+	md: 'text/markdown',
+	markdown: 'text/markdown',
+	json: 'application/json',
+	jsonl: 'application/x-ndjson',
+	csv: 'text/csv',
+	tsv: 'text/tab-separated-values',
+	yaml: 'text/yaml',
+	yml: 'text/yaml',
+	toml: 'application/toml',
+	xml: 'application/xml',
+	html: 'text/html',
+	htm: 'text/html',
+	css: 'text/css',
+	js: 'text/javascript',
+	mjs: 'text/javascript',
+	cjs: 'text/javascript',
+	jsx: 'text/javascript',
+	ts: 'text/typescript',
+	tsx: 'text/typescript',
+	py: 'text/x-python',
+	rs: 'text/x-rust',
+	go: 'text/x-go',
+	sh: 'text/x-shellscript',
+	sql: 'application/sql',
+	mp3: 'audio/mpeg',
+	wav: 'audio/wav',
+	ogg: 'audio/ogg',
+	m4a: 'audio/mp4',
+	mp4: 'video/mp4',
+	webm: 'video/webm',
+	zip: 'application/zip'
+}
+
+export function detectDocumentMime(buf) {
+	if (!Buffer.isBuffer(buf) || buf.length < 4) return null
+	// PDF: %PDF-
+	if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+		return 'application/pdf'
+	}
+	// BMP: BM
+	if (buf[0] === 0x42 && buf[1] === 0x4d && buf.length >= 26) {
+		return 'image/bmp'
+	}
+	// SVG: leading whitespace/XML declaration followed by <svg
+	const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart()
+	if (/^(?:<\?xml[^>]*>\s*)?(?:<!DOCTYPE\s+svg[^>]*>\s*)?<svg[\s>]/i.test(head)) {
+		return 'image/svg+xml'
+	}
+	return null
+}
+
 export class AttachmentError extends Error {
 	constructor(code, message, status) {
 		super(message)
@@ -139,6 +205,7 @@ export function saveAttachment({ cwd, contentType, dataBase64, name }) {
 
 	const claimed = String(contentType || '').toLowerCase().split(';')[0].trim()
 	const detected = detectRasterMime(data)
+	const detectedDoc = detected ? null : detectDocumentMime(data)
 	const claimsRaster = claimed in RASTER_EXT
 
 	if (claimsRaster && !detected) {
@@ -148,19 +215,39 @@ export function saveAttachment({ cwd, contentType, dataBase64, name }) {
 			400
 		)
 	}
+	if (claimed === 'application/pdf' && detectedDoc !== 'application/pdf') {
+		throw new AttachmentError('invalid_pdf', 'file does not contain a valid PDF header', 400)
+	}
 
 	const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
 	const id = crypto.randomBytes(6).toString('hex')
+	const sanitized = sanitizeFilename(name)
+	const isGenericPasteName =
+		!name || /^(?:image|clipboard|clipboard-image|paste|blob)(?:\.[a-z0-9]+)?$/i.test(String(name).trim())
 
 	let filename
 	let mime
 	if (detected) {
-		filename = `paste-${stamp}-${id}.${RASTER_EXT[detected]}`
+		const prefix = isGenericPasteName ? 'paste' : sanitized.base
+		filename = `${prefix}-${stamp}-${id}.${RASTER_EXT[detected]}`
 		mime = detected
 	} else {
-		const sanitized = sanitizeFilename(name)
-		filename = `${sanitized.base}-${stamp}-${id}.${sanitized.ext}`
-		mime = claimed || 'application/octet-stream'
+		const ext =
+			sanitized.ext !== 'bin'
+				? sanitized.ext
+				: detectedDoc === 'application/pdf'
+					? 'pdf'
+					: detectedDoc === 'image/svg+xml'
+						? 'svg'
+						: detectedDoc === 'image/bmp'
+							? 'bmp'
+							: 'bin'
+		filename = `${sanitized.base}-${stamp}-${id}.${ext}`
+		const inferredMime =
+			detectedDoc ||
+			(claimed && claimed !== 'application/octet-stream' ? claimed : EXT_TO_MIME[ext]) ||
+			'application/octet-stream'
+		mime = inferredMime
 	}
 
 	const dir = resolveAttachmentDir(cwd)

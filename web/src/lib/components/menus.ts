@@ -210,7 +210,7 @@ export function openPaneMenu(
 		if (extras.onAttachImage) {
 			items.push({
 				id: 'pane-attach-image',
-				label: 'Attach image…',
+				label: 'Attach file or image…',
 				dividerBefore: true,
 				onSelect: extras.onAttachImage
 			});

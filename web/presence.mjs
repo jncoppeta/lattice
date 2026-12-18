@@ -1,0 +1,469 @@
+/**
+ * Zero-database Excalidraw-style live presence & multi-device viewer hub (`/ws/presence`).
+ *
+ * - Each connected browser tab keeps an ephemeral Excalidraw-style name (e.g. "Calm Fox",
+ *   "Bright Otter") pinned to `sessionStorage` while open; closing and returning issues a new one.
+ * - Each enrolled device gets its unique enrolled device color (or a distinct fallback palette
+ *   color for un-enrolled sessions) so every viewer is immediately distinguishable.
+ * - Tracks what `{ workspaceId, tabId, paneId, target, lens }` each viewer is looking at
+ *   independently (multiple devices can view different workspaces/tabs simultaneously).
+ * - Also fans out live server-detected agent status updates (`idle|working|blocked|done|error`)
+ *   to every connected browser in real time.
+ */
+
+import crypto from 'node:crypto'
+import { DEVICE_COLORS } from './devices.mjs'
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+export const EPHEMERAL_ADJECTIVES = [
+	'Calm',
+	'Bright',
+	'Swift',
+	'Quiet',
+	'Bold',
+	'Clever',
+	'Silver',
+	'Amber',
+	'Crisp',
+	'Velvet',
+	'Noble',
+	'Gentle',
+	'Lively',
+	'Steady',
+	'Keen',
+	'Warm',
+	'Clear',
+	'Misty',
+	'Solar',
+	'Nordic',
+	'Cedar',
+	'Coral',
+	'Indigo',
+	'Lunar'
+]
+
+export const EPHEMERAL_ANIMALS = [
+	'Fox',
+	'Otter',
+	'Falcon',
+	'Lynx',
+	'Heron',
+	'Owl',
+	'Wolf',
+	'Bear',
+	'Jay',
+	'Crow',
+	'Hawk',
+	'Seal',
+	'Wren',
+	'Elk',
+	'Orca',
+	'Panda',
+	'Badger',
+	'Crane',
+	'Finch',
+	'Kestrel',
+	'Marten',
+	'Puffin',
+	'Robin',
+	'Stag'
+]
+
+export function generateEphemeralName(existingNames = new Set()) {
+	for (let attempt = 0; attempt < 24; attempt++) {
+		const adj = EPHEMERAL_ADJECTIVES[crypto.randomInt(0, EPHEMERAL_ADJECTIVES.length)]
+		const animal = EPHEMERAL_ANIMALS[crypto.randomInt(0, EPHEMERAL_ANIMALS.length)]
+		const candidate = `${adj} ${animal}`
+		if (!existingNames.has(candidate)) return candidate
+	}
+	const adj = EPHEMERAL_ADJECTIVES[crypto.randomInt(0, EPHEMERAL_ADJECTIVES.length)]
+	const animal = EPHEMERAL_ANIMALS[crypto.randomInt(0, EPHEMERAL_ANIMALS.length)]
+	return `${adj} ${animal}`
+}
+
+function encodeWsText(text) {
+	const payload = Buffer.from(text, 'utf8')
+	if (payload.length < 126) {
+		const out = Buffer.allocUnsafe(2 + payload.length)
+		out[0] = 0x81
+		out[1] = payload.length
+		payload.copy(out, 2)
+		return out
+	}
+	if (payload.length < 65536) {
+		const out = Buffer.allocUnsafe(4 + payload.length)
+		out[0] = 0x81
+		out[1] = 126
+		out.writeUInt16BE(payload.length, 2)
+		payload.copy(out, 4)
+		return out
+	}
+	const out = Buffer.allocUnsafe(10 + payload.length)
+	out[0] = 0x81
+	out[1] = 127
+	out.writeBigUInt64BE(BigInt(payload.length), 2)
+	payload.copy(out, 10)
+	return out
+}
+
+function encodeWsControl(opcode, payload = Buffer.alloc(0)) {
+	const out = Buffer.allocUnsafe(2 + payload.length)
+	out[0] = 0x80 | opcode
+	out[1] = payload.length
+	payload.copy(out, 2)
+	return out
+}
+
+class SimpleWsParser {
+	constructor() {
+		this.buf = Buffer.alloc(0)
+	}
+	push(chunk) {
+		this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk])
+		const frames = []
+		while (this.buf.length >= 2) {
+			const b0 = this.buf[0]
+			const b1 = this.buf[1]
+			const opcode = b0 & 0x0f
+			const masked = (b1 & 0x80) !== 0
+			let len = b1 & 0x7f
+			let offset = 2
+			if (len === 126) {
+				if (this.buf.length < 4) break
+				len = this.buf.readUInt16BE(2)
+				offset = 4
+			} else if (len === 127) {
+				if (this.buf.length < 10) break
+				len = Number(this.buf.readBigUInt64BE(2))
+				offset = 10
+			}
+			const maskLen = masked ? 4 : 0
+			if (this.buf.length < offset + maskLen + len) break
+			let payload = Buffer.from(this.buf.subarray(offset + maskLen, offset + maskLen + len))
+			if (masked) {
+				const mask = this.buf.subarray(offset, offset + 4)
+				for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3]
+			}
+			this.buf = this.buf.subarray(offset + maskLen + len)
+			frames.push({ opcode, payload })
+		}
+		return frames
+	}
+}
+
+export function createPresenceHub({ devices = null, getAgentStatuses = null, getMachineStates = null } = {}) {
+	/** @type {Map<string, any>} */
+	const clients = new Map()
+
+	function pickSessionColor(preferred, usedColors, startIndex = 0) {
+		if (preferred && DEVICE_COLORS.includes(preferred) && !usedColors.has(preferred)) {
+			return preferred
+		}
+		for (let i = 0; i < DEVICE_COLORS.length; i++) {
+			const c = DEVICE_COLORS[(startIndex + i) % DEVICE_COLORS.length]
+			if (!usedColors.has(c)) return c
+		}
+		return preferred && DEVICE_COLORS.includes(preferred)
+			? preferred
+			: DEVICE_COLORS[clients.size % DEVICE_COLORS.length]
+	}
+
+	function snapshotViewers() {
+		return Array.from(clients.values()).map((c) => ({
+			sessionId: c.sessionId,
+			name: c.name,
+			color: c.color,
+			deviceId: c.deviceId,
+			deviceLabel: c.deviceLabel,
+			deviceKind: c.deviceKind,
+			workspaceId: c.workspaceId,
+			tabId: c.tabId,
+			paneId: c.paneId,
+			target: c.target,
+			lens: c.lens,
+			active: c.active,
+			connectedAt: c.connectedAt
+		}))
+	}
+
+	function countSessionsForDevice(deviceId) {
+		if (!deviceId) return 0
+		let n = 0
+		for (const c of clients.values()) {
+			if (c.deviceId === deviceId) n += 1
+		}
+		return n
+	}
+
+	function sendTo(client, obj) {
+		if (!client || client.closed || client.socket.destroyed) return
+		try {
+			client.socket.write(encodeWsText(JSON.stringify(obj)))
+		} catch {
+			/* ignore broken pipe */
+		}
+	}
+
+	function broadcast(obj) {
+		const frame = encodeWsText(JSON.stringify(obj))
+		for (const c of clients.values()) {
+			if (c.closed || c.socket.destroyed) continue
+			try {
+				c.socket.write(frame)
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+
+	function broadcastPresence() {
+		broadcast({ type: 'presence', viewers: snapshotViewers() })
+	}
+
+	function broadcastStatuses(statuses) {
+		broadcast({ type: 'agent_statuses', statuses })
+	}
+
+	function broadcastMachineStates(machines) {
+		broadcast({ type: 'machine_states', machines })
+	}
+
+	function broadcastSessionSnapshot(doc, { rev = 0, event = null, focusTarget = null } = {}) {
+		if (!focusTarget || !focusTarget.sessionId) {
+			broadcast({
+				type: 'session_snapshot',
+				rev,
+				doc,
+				event,
+				focus: focusTarget || null
+			})
+			return
+		}
+		// Targeted focus: every viewer gets the fresh workspace/tab/pane tree,
+		// while ONLY the explicitly targeted viewer session gets `focus` so nobody else's view changes!
+		for (const client of clients.values()) {
+			sendTo(client, {
+				type: 'session_snapshot',
+				rev,
+				doc,
+				event,
+				focus: client.sessionId === focusTarget.sessionId ? focusTarget : null
+			})
+		}
+	}
+
+	function broadcastSessionEvent(event) {
+		broadcast({ type: 'session_event', event })
+	}
+
+	function handleUpgrade(req, socket, head, auth) {
+		const key = req.headers['sec-websocket-key']
+		if (!key) {
+			socket.write('HTTP/1.1 400 Bad Request\r\n\r\n')
+			socket.destroy()
+			return
+		}
+		const accept = crypto.createHash('sha1').update(`${key}${WS_GUID}`).digest('base64')
+		socket.setNoDelay(true)
+		socket.write(
+			'HTTP/1.1 101 Switching Protocols\r\n' +
+				'Upgrade: websocket\r\n' +
+				'Connection: Upgrade\r\n' +
+				`Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+		)
+
+		const url = new URL(req.url || '/', 'http://127.0.0.1')
+		const existingNames = new Set(Array.from(clients.values()).map((c) => c.name))
+		const usedColors = new Set(Array.from(clients.values()).map((c) => c.color))
+
+		const requestedSession = String(url.searchParams.get('session') || '').trim().slice(0, 64)
+		const requestedName = String(url.searchParams.get('name') || '')
+			.replace(/[\r\n\t]+/g, ' ')
+			.trim()
+			.slice(0, 40)
+
+		const sessionId =
+			requestedSession && !clients.has(requestedSession)
+				? requestedSession
+				: crypto.randomBytes(8).toString('hex')
+		const name = requestedName || generateEphemeralName(existingNames)
+		const deviceColor = auth?.device?.color || null
+		// Keep enrolled devices on their assigned device color, local-host on palette[0],
+		// and un-enrolled guest browsers starting at palette[2] so concurrent users never collide.
+		const color =
+			auth?.via === 'device' && deviceColor
+				? deviceColor
+				: auth?.via === 'local'
+					? pickSessionColor(DEVICE_COLORS[0], usedColors, 0)
+					: pickSessionColor(null, usedColors, 2)
+
+		const client = {
+			sessionId,
+			name,
+			color,
+			deviceId: auth?.device?.id || null,
+			deviceLabel: auth?.device?.label || (auth?.via === 'local' ? 'This computer' : 'Guest browser'),
+			deviceKind: auth?.device?.kind || 'computer',
+			workspaceId: '',
+			tabId: '',
+			paneId: '',
+			target: '',
+			lens: 'terminal',
+			active: true,
+			connectedAt: new Date().toISOString(),
+			socket,
+			closed: false,
+			alive: true,
+			pingTimer: null,
+			unsubRevoke: null
+		}
+
+		clients.set(sessionId, client)
+
+		// Reap half-open / sleeping browser sockets every 20s so ghost viewers & idle polls vanish
+		client.pingTimer = setInterval(() => {
+			if (client.closed || socket.destroyed) {
+				cleanup()
+				return
+			}
+			if (!client.alive) {
+				cleanup()
+				try {
+					socket.destroy()
+				} catch {
+					/* ignore */
+				}
+				return
+			}
+			client.alive = false
+			try {
+				socket.write(encodeWsControl(0x09, Buffer.alloc(0)))
+			} catch {
+				cleanup()
+			}
+		}, 20_000)
+		client.pingTimer.unref?.()
+
+		if (devices && auth?.via === 'device' && auth.device?.id) {
+			client.unsubRevoke = devices.onRevoke(auth.device.id, () => {
+				if (client.closed) return
+				client.closed = true
+				try {
+					const reason = Buffer.from('Device access revoked', 'utf8')
+					const body = Buffer.allocUnsafe(2 + reason.length)
+					body.writeUInt16BE(1008, 0)
+					reason.copy(body, 2)
+					socket.write(encodeWsControl(0x08, body))
+				} catch {
+					/* ignore */
+				}
+				socket.destroy()
+			})
+		}
+
+		const cleanup = () => {
+			if (client.closed) return
+			client.closed = true
+			if (client.pingTimer) {
+				clearInterval(client.pingTimer)
+				client.pingTimer = null
+			}
+			client.unsubRevoke?.()
+			client.unsubRevoke = null
+			if (clients.get(sessionId) === client) {
+				clients.delete(sessionId)
+				broadcastPresence()
+			}
+		}
+
+		const parser = new SimpleWsParser()
+		const handleChunk = (chunk) => {
+			for (const frame of parser.push(chunk)) {
+				client.alive = true
+				if (frame.opcode === 0x08) {
+					cleanup()
+					socket.end()
+					return
+				}
+				if (frame.opcode === 0x09) {
+					try {
+						socket.write(encodeWsControl(0x0a, frame.payload))
+					} catch {
+						/* ignore */
+					}
+					continue
+				}
+				if (frame.opcode === 0x0a) continue
+				if (frame.opcode !== 0x01) continue
+				try {
+					const msg = JSON.parse(frame.payload.toString('utf8'))
+					if (msg.type === 'view') {
+						client.workspaceId = String(msg.workspaceId || '').slice(0, 64)
+						client.tabId = String(msg.tabId || '').slice(0, 64)
+						client.paneId = String(msg.paneId || '').slice(0, 64)
+						client.target = String(msg.target || '').slice(0, 64)
+						client.lens = msg.lens === 'chat' ? 'chat' : 'terminal'
+						if (typeof msg.active === 'boolean') client.active = msg.active
+						broadcastPresence()
+					} else if (msg.type === 'rename' && typeof msg.name === 'string') {
+						const clean = msg.name.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40)
+						if (clean) {
+							client.name = clean
+							sendTo(client, {
+								type: 'hello',
+								self: {
+									sessionId: client.sessionId,
+									name: client.name,
+									color: client.color,
+									deviceId: client.deviceId,
+									deviceLabel: client.deviceLabel,
+									deviceKind: client.deviceKind
+								}
+							})
+							broadcastPresence()
+						}
+					} else if (msg.type === 'ping') {
+						sendTo(client, { type: 'pong', id: msg.id ?? null, ts: Date.now() })
+					}
+				} catch {
+					/* ignore malformed json */
+				}
+			}
+		}
+
+		socket.on('data', handleChunk)
+		socket.on('close', cleanup)
+		socket.on('error', cleanup)
+
+		// Send assigned self identity + current viewers + current live agent statuses immediately
+		sendTo(client, {
+			type: 'hello',
+			self: {
+				sessionId: client.sessionId,
+				name: client.name,
+				color: client.color,
+				deviceId: client.deviceId,
+				deviceLabel: client.deviceLabel,
+				deviceKind: client.deviceKind
+			},
+			viewers: snapshotViewers(),
+			statuses: typeof getAgentStatuses === 'function' ? getAgentStatuses() : {},
+			machines: typeof getMachineStates === 'function' ? getMachineStates() : {}
+		})
+		broadcastPresence()
+
+		if (head && head.length > 0) handleChunk(head)
+	}
+
+	return {
+		handleUpgrade,
+		snapshotViewers,
+		countSessionsForDevice,
+		broadcastPresence,
+		broadcastStatuses,
+		broadcastMachineStates,
+		broadcastSessionSnapshot,
+		broadcastSessionEvent
+	}
+}

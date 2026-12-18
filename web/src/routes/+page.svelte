@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { ZoomIn, ZoomOut } from 'lucide-svelte';
-	import TopBar from '$lib/components/TopBar.svelte';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import PaneView from '$lib/components/PaneView.svelte';
 	import Composer from '$lib/components/Composer.svelte';
 	import CommandPalette from '$lib/components/CommandPalette.svelte';
+	import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
+	import DevicesModal from '$lib/components/DevicesModal.svelte';
 	import MachineModal from '$lib/components/MachineModal.svelte';
 	import OpenTunnelModal from '$lib/components/OpenTunnelModal.svelte';
 	import PromptDialog from '$lib/components/PromptDialog.svelte';
@@ -145,6 +146,7 @@
 				lattice.contextMenu ||
 					lattice.promptDialog ||
 					lattice.managingComputerId ||
+					lattice.devicesModalOpen ||
 					lattice.paletteOpen ||
 					lattice.addComputerOpen ||
 					(lattice.isMobile && lattice.sidebarOpen)
@@ -156,6 +158,7 @@
 			if (lattice.contextMenu) lattice.closeContextMenu();
 			if (lattice.promptDialog) lattice.closePromptDialog();
 			if (lattice.managingComputerId) lattice.closeMachineModal();
+			if (lattice.devicesModalOpen) lattice.closeDevicesModal();
 			if (lattice.paletteOpen) lattice.paletteOpen = false;
 			if (lattice.addComputerOpen) lattice.addComputerOpen = false;
 			if (lattice.isMobile && lattice.sidebarOpen) lattice.sidebarOpen = false;
@@ -163,19 +166,22 @@
 	}
 
 	/**
-	 * Persistent tab layer pool: keeps recently visited tabs (and pre-warmed active tabs of other
-	 * workspaces) mounted in hidden layers so switching workspaces or tabs is <2ms instantaneous
-	 * with zero xterm teardown and zero WebSocket reconnect.
+	 * Persistent tab layer pool: keeps visited & pre-warmed tabs mounted in isolated hidden layers
+	 * with a stable entry list so warm workspace/tab switches touch ONLY the two affected layers
+	 * with zero array rebuild, zero xterm teardown, and zero WebSocket reconnect.
 	 */
+	let activeTabKey = $derived(`${lattice.activeWorkspace.id}:${lattice.activeTab.id}`);
 	let mountedTabEntries = $derived.by(() => {
-		const activeKey = `${lattice.activeWorkspace.id}:${lattice.activeTab.id}`;
-		const keySet = new Set<string>([activeKey, ...lattice.mountedTabKeys]);
-		const list: { key: string; ws: WorkspaceItem; tab: Tab; active: boolean }[] = [];
+		const keySet = new Set<string>(lattice.mountedTabKeys);
+		if (lattice.activeWorkspace.id !== 'pending' && lattice.activeTab.id !== 'pending') {
+			keySet.add(`${lattice.activeWorkspace.id}:${lattice.activeTab.id}`);
+		}
+		const list: { key: string; ws: WorkspaceItem; tab: Tab }[] = [];
 		for (const ws of lattice.workspaces) {
 			for (const tab of ws.tabs) {
 				const key = `${ws.id}:${tab.id}`;
 				if (keySet.has(key)) {
-					list.push({ key, ws, tab, active: key === activeKey });
+					list.push({ key, ws, tab });
 				}
 			}
 		}
@@ -192,8 +198,6 @@
 		? 'select-none'
 		: ''}"
 >
-	<TopBar />
-
 	<div class="relative flex min-h-0 flex-1 overflow-hidden">
 		{#if lattice.sidebarOpen && !lattice.isMobile}
 			<Sidebar />
@@ -218,7 +222,7 @@
 
 		{#if lattice.sidebarOpen && lattice.isMobile}
 			<div
-				class="fixed inset-x-0 bottom-0 top-10 z-40 flex"
+				class="fixed inset-0 z-40 flex"
 				role="dialog"
 				aria-modal="true"
 				aria-label="Navigation drawer"
@@ -235,8 +239,10 @@
 		{/if}
 
 		<main class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+			<ConnectionBanner />
 			<div {@attach bindSplitRoot} class="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
 				{#each mountedTabEntries as entry (entry.key)}
+					{@const isEntryActive = entry.key === activeTabKey}
 					{@const tabPanes =
 						lattice.isMobile && entry.tab.panes.length > 1
 							? [
@@ -247,11 +253,11 @@
 					{@const ratios = getStackRatios(entry.key, tabPanes.length)}
 					<div
 						data-tab-layer={entry.key}
-						data-tab-layer-active={entry.active ? 'true' : 'false'}
-						style={entry.active
+						data-tab-layer-active={isEntryActive ? 'true' : 'false'}
+						style={isEntryActive
 							? ''
-							: 'content-visibility: hidden; visibility: hidden; pointer-events: none;'}
-						class="absolute inset-0 flex min-h-0 min-w-0 overflow-hidden {entry.active
+							: 'visibility: hidden; pointer-events: none;'}
+						class="absolute inset-0 flex min-h-0 min-w-0 overflow-hidden {isEntryActive
 							? 'z-10'
 							: 'z-0'}"
 					>
@@ -261,8 +267,8 @@
 									{pane}
 									ws={entry.ws}
 									tab={entry.tab}
-									layerActive={entry.active}
-									focused={entry.active && pane.id === entry.tab.activePaneId}
+									layerActive={isEntryActive}
+									focused={isEntryActive && pane.id === entry.tab.activePaneId}
 									canClose={entry.tab.panes.length > 1}
 								/>
 							{/each}
@@ -301,8 +307,8 @@
 											{pane}
 											ws={entry.ws}
 											tab={entry.tab}
-											layerActive={entry.active}
-											focused={entry.active && pane.id === entry.tab.activePaneId}
+											layerActive={isEntryActive}
+											focused={isEntryActive && pane.id === entry.tab.activePaneId}
 											canClose={entry.tab.panes.length > 1}
 										/>
 									</div>
@@ -319,8 +325,8 @@
 										pane={tabPanes[0]}
 										ws={entry.ws}
 										tab={entry.tab}
-										layerActive={entry.active}
-										focused={entry.active && tabPanes[0].id === entry.tab.activePaneId}
+										layerActive={isEntryActive}
+										focused={isEntryActive && tabPanes[0].id === entry.tab.activePaneId}
 										canClose={true}
 									/>
 								</div>
@@ -348,8 +354,8 @@
 										pane={tabPanes[1]}
 										ws={entry.ws}
 										tab={entry.tab}
-										layerActive={entry.active}
-										focused={entry.active && tabPanes[1].id === entry.tab.activePaneId}
+										layerActive={isEntryActive}
+										focused={isEntryActive && tabPanes[1].id === entry.tab.activePaneId}
 										canClose={true}
 									/>
 								</div>
@@ -369,8 +375,8 @@
 											pane={tabPanes[0]}
 											ws={entry.ws}
 											tab={entry.tab}
-											layerActive={entry.active}
-											focused={entry.active && tabPanes[0].id === entry.tab.activePaneId}
+											layerActive={isEntryActive}
+											focused={isEntryActive && tabPanes[0].id === entry.tab.activePaneId}
 											canClose={true}
 										/>
 									</div>
@@ -397,8 +403,8 @@
 											pane={tabPanes[1]}
 											ws={entry.ws}
 											tab={entry.tab}
-											layerActive={entry.active}
-											focused={entry.active && tabPanes[1].id === entry.tab.activePaneId}
+											layerActive={isEntryActive}
+											focused={isEntryActive && tabPanes[1].id === entry.tab.activePaneId}
 											canClose={true}
 										/>
 									</div>
@@ -429,8 +435,8 @@
 											pane={tabPanes[2]}
 											ws={entry.ws}
 											tab={entry.tab}
-											layerActive={entry.active}
-											focused={entry.active && tabPanes[2].id === entry.tab.activePaneId}
+											layerActive={isEntryActive}
+											focused={isEntryActive && tabPanes[2].id === entry.tab.activePaneId}
 											canClose={true}
 										/>
 									{:else}
@@ -442,8 +448,8 @@
 												pane={tabPanes[2]}
 												ws={entry.ws}
 												tab={entry.tab}
-												layerActive={entry.active}
-												focused={entry.active && tabPanes[2].id === entry.tab.activePaneId}
+												layerActive={isEntryActive}
+												focused={isEntryActive && tabPanes[2].id === entry.tab.activePaneId}
 												canClose={true}
 											/>
 										</div>
@@ -470,8 +476,8 @@
 												pane={tabPanes[3]}
 												ws={entry.ws}
 												tab={entry.tab}
-												layerActive={entry.active}
-												focused={entry.active && tabPanes[3].id === entry.tab.activePaneId}
+												layerActive={isEntryActive}
+												focused={isEntryActive && tabPanes[3].id === entry.tab.activePaneId}
 												canClose={true}
 											/>
 										</div>
@@ -535,6 +541,7 @@
 	<CommandPalette />
 	<OpenTunnelModal />
 	<MachineModal />
+	<DevicesModal />
 	<PromptDialog />
 	<ContextMenu />
 	<Toast />

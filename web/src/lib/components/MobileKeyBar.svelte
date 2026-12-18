@@ -9,7 +9,8 @@
 		Copy,
 		CornerDownLeft,
 		Keyboard,
-		Lock
+		Lock,
+		Paperclip
 	} from 'lucide-svelte';
 	import {
 		latchState,
@@ -26,6 +27,7 @@
 		onSpecialKey,
 		onCopy,
 		onPaste,
+		onAttach = undefined,
 		onToggleKeyboard
 	}: {
 		latch: ModifierLatch;
@@ -34,6 +36,7 @@
 		onSpecialKey: (key: SpecialKeyName) => void;
 		onCopy: () => void | Promise<void>;
 		onPaste: () => void | Promise<void>;
+		onAttach?: () => void;
 		onToggleKeyboard: () => void;
 	} = $props();
 
@@ -498,6 +501,29 @@
 				<ClipboardPaste class="h-3 w-3" />
 				<span>Paste</span>
 			</button>
+
+			{#if onAttach}
+				<button
+					type="button"
+					tabindex="-1"
+					onpointerdown={handleKeyPointerDown}
+					onpointerup={handleKeyPointerEnd}
+					onpointercancel={handleKeyPointerEnd}
+					onmousedown={keepFocus}
+					onclick={() => {
+						scheduleReleaseHeldKeyboard();
+						vibrate(8);
+						onAttach();
+					}}
+					data-key="Attach"
+					aria-label="Attach image or file to terminal"
+					title="Attach image or file"
+					class="flex h-9 shrink-0 items-center justify-center gap-1 rounded-md border border-border-subtle bg-canvas px-2 font-mono text-[11px] font-medium text-ink-muted active:bg-hover active:text-ink"
+				>
+					<Paperclip class="h-3 w-3" />
+					<span>Attach</span>
+				</button>
+			{/if}
 		</div>
 
 		{#if canScrollLeft}

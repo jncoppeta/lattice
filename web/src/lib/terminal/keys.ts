@@ -328,3 +328,30 @@ export function encodeKeyEventUnderModifiers(
 
 	return null;
 }
+
+export interface MouseClickMods {
+	ctrlKey?: boolean;
+	metaKey?: boolean;
+	altKey?: boolean;
+	shiftKey?: boolean;
+}
+
+/**
+ * Encode a 0-based terminal cell click as an xterm SGR 1006 mouse press + release sequence.
+ * Button: 0 = left, 1 = middle, 2 = right.
+ */
+export function encodeSgrMouseClick(
+	col: number,
+	row: number,
+	button = 0,
+	mods: MouseClickMods = {}
+): string {
+	const x = Math.max(1, Math.floor(col) + 1);
+	const y = Math.max(1, Math.floor(row) + 1);
+	const cb =
+		(button & 3) |
+		(mods.shiftKey ? 4 : 0) |
+		(mods.altKey ? 8 : 0) |
+		(mods.ctrlKey ? 16 : 0);
+	return `\x1b[<${cb};${x};${y}M\x1b[<${cb};${x};${y}m`;
+}

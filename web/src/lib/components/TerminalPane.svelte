@@ -6,9 +6,11 @@
 	import {
 		copyToClipboard,
 		decodeOsc52Payload,
+		extractClipboardFiles,
+		formatTerminalAttachmentPaths,
 		prepareTerminalPaste,
-		quotePosixPaths,
 		restoreParagraphBreaks,
+		shouldPreferClipboardFiles,
 		uploadAttachmentFile
 	} from '$lib/terminal/clipboard';
 	import {
@@ -29,8 +31,16 @@
 		usesNativeTuiSelection,
 		type TuiMouseSelectionController
 	} from '$lib/terminal/selection';
+	import {
+		attachTerminalTouchScroll,
+		encodeSgrWheel,
+		resolveTouchScrollRoute,
+		type TouchScrollController
+	} from '$lib/terminal/touch-scroll';
 	import { loadXtermBundle } from '$lib/terminal/xterm-loader';
 	import { parseOsc7501Payload } from '$lib/terminal/osc7501';
+	import { SyncOutputCoalescer, isTerminalAutoResponse } from '$lib/terminal/sync-output';
+	import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
 
 	export interface TerminalPaneApi {
 		copySelection: () => Promise<boolean>;
@@ -38,24 +48,34 @@
 		attachFiles: (files: File[]) => Promise<void>;
 		focus: () => void;
 		getVisibleText: () => string;
+		sendRawInput: (data: string) => void;
+		sendChatPrompt: (text: string, opts?: { isShell?: boolean }) => void;
+		retryNow: () => void;
 	}
 
 	let {
 		pane,
 		visible,
 		focused,
+		mode = 'terminal',
 		onToggleLens,
+		onAttachClick,
 		onReadyApi
 	}: {
 		pane: Pane;
 		visible: boolean;
 		focused: boolean;
+		mode?: 'terminal' | 'chat';
 		onToggleLens?: () => void;
+		onAttachClick?: () => void;
 		onReadyApi?: (api: TerminalPaneApi | null) => void;
 	} = $props();
 
 	let draggingFiles = $state(false);
 	let connected = $state(false);
+	let wsState = $state<WsConnState>('idle');
+	let paneEnded = $state(false);
+	let heldDraft = $state('');
 	let lastAutoCopied = $state('');
 	let modifierLatch = $state<ModifierLatch>(emptyLatch());
 	let softKeyboardOpen = $state(false);
@@ -64,7 +84,10 @@
 	let pasteSheetText = $state('');
 
 	let fitAndFocusFn: ((force?: boolean) => void) | null = null;
+	let refreshScreenFn: (() => void) | null = null;
+	let setObservingFn: ((observing: boolean) => void) | null = null;
 	let setFontSizeFn: ((size: number) => void) | null = null;
+	let syncMouseModesFn: ((program: string) => void) | null = null;
 	let focusFn: (() => void) | null = null;
 	let blurFn: (() => void) | null = null;
 	let sendRawInputFn: ((data: string) => void) | null = null;
@@ -73,22 +96,32 @@
 	let copyFromBarFn: (() => void) | null = null;
 	let pasteFromBarFn: (() => Promise<void>) | null = null;
 	let visibleRef = $derived(visible);
+	let modeRef = $derived(mode);
 
 	$effect(() => {
-		const _sidebar = lattice.sidebarOpen;
-		if (visible && fitAndFocusFn) {
+		const isVis = visible;
+		const shouldFocus = isVis && focused && mode === 'terminal' && !lattice.isMobile;
+		if (setObservingFn || shouldFocus) {
+			// Run post-paint so switching tabs commits on the VERY FIRST animation frame with
+			// zero synchronous layout/focus/WS blocking!
 			requestAnimationFrame(() => {
-				fitAndFocusFn?.();
-				if (focused && !lattice.isMobile) focusFn?.();
+				setObservingFn?.(!isVis);
+				if (shouldFocus && visibleRef && focused && modeRef === 'terminal' && !lattice.isMobile) {
+					focusFn?.();
+				}
 			});
 		}
-		void _sidebar;
 	});
 
 	$effect(() => {
-		if (visible && focused && focusFn && !lattice.isMobile) {
+		if (visible && focused && mode === 'terminal' && focusFn && !lattice.isMobile) {
 			focusFn();
 		}
+	});
+
+	$effect(() => {
+		const prog = pane.agent;
+		syncMouseModesFn?.(prog);
 	});
 
 	$effect(() => {
@@ -140,16 +173,15 @@
 
 	function handlePasteSheetPaste(event: ClipboardEvent) {
 		if (!event.clipboardData) return;
-		const plainText = event.clipboardData.getData('text/plain');
-		const files = Array.from(event.clipboardData.files ?? []);
-		const imageFiles = files.filter((f) => f.type.startsWith('image/'));
-		if (!plainText && files.length > 0) {
+		const files = extractClipboardFiles(event.clipboardData);
+		if (shouldPreferClipboardFiles(event.clipboardData, files)) {
 			event.preventDefault();
 			pasteSheetOpen = false;
 			pasteSheetText = '';
-			void attachFilesFn?.(imageFiles.length > 0 ? imageFiles : files);
+			void attachFilesFn?.(files);
 			return;
 		}
+		const plainText = event.clipboardData.getData('text/plain');
 		if (plainText) {
 			event.preventDefault();
 			pasteSheetOpen = false;
@@ -158,16 +190,46 @@
 		}
 	}
 
+	function handleWindowPaste(event: ClipboardEvent) {
+		if (!visible || !focused || mode !== 'terminal') return;
+		if (event.defaultPrevented || !event.clipboardData) return;
+		const target = event.target as HTMLElement | null;
+		if (
+			target &&
+			(target.tagName === 'INPUT' ||
+				target.tagName === 'TEXTAREA' ||
+				target.isContentEditable)
+		) {
+			return;
+		}
+		const files = extractClipboardFiles(event.clipboardData);
+		if (shouldPreferClipboardFiles(event.clipboardData, files)) {
+			event.preventDefault();
+			void attachFilesFn?.(files);
+			return;
+		}
+		const plainText = event.clipboardData.getData('text/plain');
+		if (plainText) {
+			event.preventDefault();
+			pasteTextFn?.(plainText);
+		}
+	}
+
 	function mountTerminal(host: HTMLDivElement) {
 		let disposed = false;
-		let ws: WebSocket | null = null;
-		let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+		let wsClient: ResilientWebSocket | null = null;
 		let resizeObserver: ResizeObserver | null = null;
 		let mouseSelection: TuiMouseSelectionController | null = null;
+		let touchScroll: TouchScrollController | null = null;
 		let term: import('@xterm/xterm').Terminal | null = null;
 		let fitAddon: import('@xterm/addon-fit').FitAddon | null = null;
+		let outputCoalescer: SyncOutputCoalescer | null = null;
+		let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 		let lastSentSize = { cols: 0, rows: 0 };
+		let authoritativeSize = { cols: 0, rows: 0 };
 		let lastFittedHost = { w: 0, h: 0 };
+		let lastObservingSent: boolean | null = null;
+		let dirtyWhileHidden = false;
 		let isReplaying = false;
 		let extraCleanup: (() => void) | null = null;
 
@@ -191,13 +253,22 @@
 		};
 
 		const sendJson = (payload: Record<string, unknown>) => {
-			if (ws && ws.readyState === WebSocket.OPEN) {
-				ws.send(JSON.stringify(payload));
-			}
+			return wsClient?.sendJson(payload) ?? false;
 		};
 
 		const sendInput = (data: string) => {
 			if (!data) return;
+			// Never silently drop user typing while disconnected or probing a half-open socket;
+			// hold printable text cleanly (stripping Enter so commands never auto-execute on recovery).
+			if (!wsClient?.isOpen) {
+				if (!data.startsWith('\x1b')) {
+					const clean = data.replace(/[\r\n]+/g, ' ');
+					if (clean) {
+						heldDraft = (heldDraft + clean).slice(-4096);
+					}
+				}
+				return;
+			}
 			sendJson({ type: 'input', data });
 		};
 
@@ -211,31 +282,80 @@
 			}
 		};
 
+		const measureProposedGrid = (hostW: number, hostH: number): { cols: number; rows: number } | null => {
+			if (!term || !fitAddon || hostW < 40 || hostH < 40) return null;
+			try {
+				const proposed = fitAddon.proposeDimensions();
+				if (!proposed || proposed.cols < 10 || proposed.rows < 4) return null;
+				const targetCols = proposed.cols;
+				let targetRows = proposed.rows;
+				// Read xterm's exact internal CSS cell height when available (immune to fractional
+				// DOM rounding drift during resize!), falling back to screenEl height / term.rows.
+				const coreCellH = Number(
+					(term as unknown as { _core?: { _renderService?: { dimensions?: { css?: { cell?: { height?: number } } } } } })
+						._core?._renderService?.dimensions?.css?.cell?.height || 0
+				);
+				if (coreCellH > 1) {
+					const maxFitRows = Math.floor(hostH / coreCellH);
+					if (maxFitRows >= 4 && targetRows > maxFitRows) {
+						targetRows = maxFitRows;
+					}
+				} else {
+					const screenEl = term.element?.querySelector('.xterm-screen') as HTMLElement | null;
+					if (screenEl && term.rows > 0) {
+						const screenH = screenEl.getBoundingClientRect().height;
+						if (screenH > 0) {
+							const rowH = screenH / term.rows;
+							if (rowH > 1) {
+								const maxFitRows = Math.floor(hostH / rowH);
+								if (maxFitRows >= 4 && targetRows > maxFitRows) {
+									targetRows = maxFitRows;
+								}
+							}
+						}
+					}
+				}
+				return { cols: targetCols, rows: targetRows };
+			} catch {
+				return null;
+			}
+		};
+
+		const scheduleFitDebounced = (delayMs = 55) => {
+			if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer);
+			resizeDebounceTimer = setTimeout(() => {
+				resizeDebounceTimer = null;
+				if (!disposed) fitNow(false);
+			}, delayMs);
+		};
+
+		const isEffectivelyVisible = (): boolean =>
+			visibleRef && (typeof document === 'undefined' || document.visibilityState === 'visible');
+
 		const fitNow = (force = false) => {
-			if (!term || !fitAddon || !visibleRef) return;
+			if (!term || !fitAddon || !isEffectivelyVisible()) return;
 			const hostW = host.clientWidth;
 			const hostH = host.clientHeight;
 			if (hostW < 40 || hostH < 40) return;
-			// Fast path: if returning to a cached workspace/tab with identical pixel dimensions, skip refit
+			// Fast path: host pixel dimensions unchanged -> zero layout reflow, zero WS frame!
 			if (!force && lastFittedHost.w === hostW && lastFittedHost.h === hostH && lastSentSize.cols > 0) {
 				return;
 			}
-			try {
-				fitAddon.fit();
-				// Guard against fractional line-height / DPI overflow clipping the bottom TUI row
-				const screenEl = term.element?.querySelector('.xterm-screen') as HTMLElement | null;
-				if (screenEl) {
-					const screenH = screenEl.getBoundingClientRect().height;
-					if (screenH > hostH && term.rows > 4) {
-						const rowH = screenH / term.rows;
-						const excessRows = Math.ceil((screenH - hostH) / Math.max(1, rowH));
-						term.resize(term.cols, Math.max(4, term.rows - excessRows));
-					}
+			const grid = measureProposedGrid(hostW, hostH);
+			if (!grid) return;
+			lastFittedHost = { w: hostW, h: hostH };
+			const { cols: targetCols, rows: targetRows } = grid;
+			// Before WS connects, size xterm locally; once connected, let authoritative server
+			// `init` / `geometry` drive `term.resize()` so co-viewers stay 100% pixel-aligned!
+			if (!connected && (term.cols !== targetCols || term.rows !== targetRows)) {
+				term.resize(targetCols, targetRows);
+			}
+			if (force || targetCols !== lastSentSize.cols || targetRows !== lastSentSize.rows) {
+				lastSentSize = { cols: targetCols, rows: targetRows };
+				if (wsClient?.isOpen) {
+					lastObservingSent = false;
+					sendJson({ type: 'resize', cols: targetCols, rows: targetRows });
 				}
-				lastFittedHost = { w: hostW, h: hostH };
-				sendResizeIfNeeded();
-			} catch {
-				/* ignore transient hidden layout measurements */
 			}
 		};
 
@@ -252,12 +372,12 @@
 					paths.push(uploaded.path);
 				}
 				if (disposed || paths.length === 0) return;
-				const quoted = quotePosixPaths(paths);
-				const payload = prepareTerminalPaste(quoted, term.modes.bracketedPasteMode);
+				const formatted = formatTerminalAttachmentPaths(paths);
+				const payload = prepareTerminalPaste(formatted, term.modes.bracketedPasteMode);
 				sendInput(payload);
 				term.focus();
 				lattice.showToast(
-					paths.length === 1 ? `Attached ${files[0].name || 'image'}` : `Attached ${paths.length} files`
+					paths.length === 1 ? `Attached ${files[0].name || 'file'}` : `Attached ${paths.length} files`
 				);
 			} catch (err) {
 				lattice.showToast(err instanceof Error ? err.message : 'Attachment upload failed');
@@ -335,16 +455,14 @@
 
 		const onPaste = (event: ClipboardEvent) => {
 			if (!term || !event.clipboardData) return;
-			const plainText = event.clipboardData.getData('text/plain');
-			const files = Array.from(event.clipboardData.files ?? []);
-			const imageFiles = files.filter((f) => f.type.startsWith('image/'));
-
-			if (!plainText && files.length > 0) {
+			const files = extractClipboardFiles(event.clipboardData);
+			if (shouldPreferClipboardFiles(event.clipboardData, files)) {
 				event.preventDefault();
 				event.stopPropagation();
-				void attachFiles(imageFiles.length > 0 ? imageFiles : files);
+				void attachFiles(files);
 				return;
 			}
+			const plainText = event.clipboardData.getData('text/plain');
 			if (plainText) {
 				event.preventDefault();
 				event.stopPropagation();
@@ -384,59 +502,104 @@
 
 		const connectSocket = () => {
 			if (disposed || !term) return;
-			const cols = Math.max(20, term.cols);
-			const rows = Math.max(4, term.rows);
-			lastSentSize = { cols, rows };
+			wsClient?.dispose();
+			paneEnded = false;
 
-			const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-			const prefix = lattice.apiPrefix();
-			const url = `${proto}//${location.host}/${`${prefix}ws/raw`.replace(/^\//, '')}?seat_id=${encodeURIComponent(pane.id)}&cols=${cols}&rows=${rows}`;
-			const sock = new WebSocket(url);
-			ws = sock;
-
-			sock.addEventListener('open', () => {
-				if (disposed || ws !== sock) return;
-				connected = true;
-				fitNow();
-			});
-
-			sock.addEventListener('message', (ev) => {
-				if (disposed || !term) return;
-				try {
-					const msg = JSON.parse(String(ev.data));
-					if (msg.type === 'init' && typeof msg.data === 'string') {
-						isReplaying = true;
-						term.write(msg.data, () => {
-							isReplaying = false;
-							syncClientMouseModes(pane.agent);
-						});
-					} else if (msg.type === 'data' && typeof msg.data === 'string') {
-						term.write(msg.data);
-					} else if (msg.type === 'harness' && typeof msg.program === 'string') {
-						lattice.updatePaneLiveProgram(pane.id, msg.program);
-						syncClientMouseModes(msg.program);
-					} else if (msg.type === 'status' && msg.status) {
-						lattice.updatePaneOscStatus(pane.id, msg.status);
-					} else if (msg.type === 'error' && msg.message) {
-						lattice.showToast(String(msg.message));
+			wsClient = new ResilientWebSocket({
+				getUrl: () => {
+					const cols = Math.max(20, lastSentSize.cols || term?.cols || 120);
+					const rows = Math.max(4, lastSentSize.rows || term?.rows || 36);
+					lastSentSize = { cols, rows };
+					const startObserving = !isEffectivelyVisible();
+					lastObservingSent = startObserving;
+					const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+					const prefix = lattice.apiPrefix();
+					const observeParam = startObserving ? '&observe=1' : '';
+					return `${proto}//${location.host}/${`${prefix}ws/raw`.replace(/^\//, '')}?seat_id=${encodeURIComponent(pane.id)}&cols=${cols}&rows=${rows}${observeParam}`;
+				},
+				isVisible: () => isEffectivelyVisible(),
+				supportsPing: true,
+				permanentCloseCodes: [1008, 4004],
+				onStateChange: (snap) => {
+					if (disposed) return;
+					wsState = snap.state;
+					connected = snap.state === 'open';
+				},
+				onOpen: ({ reconnected }) => {
+					if (disposed || !term) return;
+					connected = true;
+					paneEnded = false;
+					if (isEffectivelyVisible()) {
+						if (reconnected) {
+							lastFittedHost = { w: 0, h: 0 };
+							scheduleFitDebounced(40);
+						} else {
+							fitNow(false);
+						}
 					}
-				} catch {
-					/* ignore malformed frame */
-				}
-			});
-
-			sock.addEventListener('close', () => {
-				if (ws === sock) {
-					ws = null;
+				},
+				onMessage: (raw) => {
+					if (disposed || !term) return;
+					try {
+						const msg = JSON.parse(raw);
+						if (msg.type === 'init' && typeof msg.data === 'string') {
+							outputCoalescer?.reset();
+							if (typeof msg.cols === 'number' && typeof msg.rows === 'number' && msg.cols >= 10 && msg.rows >= 4) {
+								authoritativeSize = { cols: msg.cols, rows: msg.rows };
+								if (term.cols !== msg.cols || term.rows !== msg.rows) {
+									term.resize(msg.cols, msg.rows);
+								}
+							}
+							isReplaying = true;
+							term.write(msg.data, () => {
+								isReplaying = false;
+								syncClientMouseModes(pane.agent);
+								if (term && term.rows > 0 && !isEffectivelyVisible()) {
+									dirtyWhileHidden = true;
+								}
+							});
+						} else if (msg.type === 'geometry' && typeof msg.cols === 'number' && typeof msg.rows === 'number') {
+							const c = Math.max(10, Math.min(500, Math.floor(msg.cols)));
+							const r = Math.max(4, Math.min(200, Math.floor(msg.rows)));
+							authoritativeSize = { cols: c, rows: r };
+							if (term.cols !== c || term.rows !== r) {
+								outputCoalescer?.flushNow();
+								term.resize(c, r);
+								if (!isEffectivelyVisible()) {
+									dirtyWhileHidden = true;
+								}
+							}
+						} else if (msg.type === 'data' && typeof msg.data === 'string') {
+							if (!isEffectivelyVisible()) dirtyWhileHidden = true;
+							if (outputCoalescer) {
+								outputCoalescer.push(msg.data);
+							} else {
+								term.write(msg.data);
+							}
+							lattice.notePaneOutput(pane.id);
+						} else if (msg.type === 'harness' && typeof msg.program === 'string') {
+							lattice.updatePaneLiveProgram(pane.id, msg.program);
+							syncClientMouseModes(msg.program);
+						} else if (msg.type === 'status' && msg.status) {
+							lattice.updatePaneOscStatus(pane.id, msg.status);
+						} else if (msg.type === 'eof') {
+							paneEnded = true;
+							wsClient?.dispose();
+							wsClient = null;
+						} else if (msg.type === 'error' && msg.message) {
+							lattice.showToast(String(msg.message));
+						}
+					} catch {
+						/* ignore malformed frame */
+					}
+				},
+				onClose: ({ permanent }) => {
+					if (disposed) return;
 					connected = false;
-					if (!disposed) {
-						reconnectTimer = setTimeout(() => {
-							reconnectTimer = null;
-							connectSocket();
-						}, 600);
-					}
+					if (permanent) paneEnded = true;
 				}
 			});
+			wsClient.connect();
 		};
 
 		void (async () => {
@@ -486,6 +649,15 @@
 			term.loadAddon(new WebLinksAddon());
 			term.open(host);
 
+			outputCoalescer = new SyncOutputCoalescer({
+				onFlush: (data) => {
+					if (term && !disposed) {
+						term.write(data);
+					}
+				},
+				maxSyncHoldMs: 28
+			});
+
 			// OSC 52 handler so panel-aware TUIs (OpenCode, Codex) write clean panel-bounded selections directly to clipboard
 			// Restores screen-verified blank paragraph breaks when TUIs like OpenCode collapse `\n\n` to `\n`.
 			term.parser.registerOscHandler(52, (payload) => {
@@ -514,9 +686,10 @@
 				return true;
 			});
 
-			// Highlight-to-copy enabled by default (no Copy button needed)
+			// Highlight-to-copy + direct PTY click forwarding
 			mouseSelection = attachTuiMouseSelection(host, term, {
 				getProgram: () => pane.agent,
+				sendInput,
 				autoCopy: true,
 				onCopyFeedback: (ok, text) => {
 					if (ok) {
@@ -524,6 +697,43 @@
 						lattice.showToast('Copied');
 					}
 				}
+			});
+
+			// Native zero-latency mobile touch scrolling (normal scrollback + SGR 1006 TUI wheel + inertial momentum fling)
+			// Active in BOTH Terminal mode and Chat mode so scrolling feels 100% native everywhere.
+			touchScroll = attachTerminalTouchScroll(host, term, {
+				sendInput,
+				isActive: () => !disposed && isEffectivelyVisible(),
+				getProgram: () => pane.agent
+			});
+
+			// Desktop wheel parity: if reattached to a running coding TUI whose mouse mode wasn't re-emitted yet
+			// (mouseTrackingMode === 'none' && baseY === 0), forward SGR 1006 wheel events directly to the PTY.
+			term.attachCustomWheelEventHandler((ev: WheelEvent) => {
+				if (!term || !isEffectivelyVisible()) return true;
+				if (
+					term.modes.mouseTrackingMode === 'none' &&
+					term.buffer.active.baseY === 0 &&
+					resolveTouchScrollRoute(term, pane.agent) === 'mouse-wheel'
+				) {
+					const dir = ev.deltaY < 0 ? -1 : ev.deltaY > 0 ? 1 : 0;
+					if (dir !== 0) {
+						const screen = term.element?.querySelector('.xterm-screen') ?? host;
+						const rect = screen.getBoundingClientRect();
+						const col = Math.max(
+							0,
+							Math.min(term.cols - 1, Math.floor(((ev.clientX - rect.left) / Math.max(1, rect.width)) * term.cols))
+						);
+						const row = Math.max(
+							0,
+							Math.min(term.rows - 1, Math.floor(((ev.clientY - rect.top) / Math.max(1, rect.height)) * term.rows))
+						);
+						sendInput(encodeSgrWheel(col, row, dir as -1 | 1));
+						ev.preventDefault();
+						return false;
+					}
+				}
+				return true;
 			});
 
 			term.attachCustomKeyEventHandler((event) => {
@@ -597,6 +807,10 @@
 			});
 
 			term.onData((data) => {
+				// Never forward xterm parser auto-replies (CPR \x1b[r;cR, DA1/DA2, OSC 10/11, DECRPM)
+				// because latticed's server-side libghostty-vt already answers every query authoritatively,
+				// and never send terminal input from a hidden/inactive tab layer!
+				if (!visibleRef || isTerminalAutoResponse(data)) return;
 				if (hasActiveModifier(modifierLatch)) {
 					const transformed = applyModifiersToData(
 						data,
@@ -612,12 +826,19 @@
 				sendInput(data);
 			});
 
+			const onHostPointerDown = () => {
+				if (!term || !wsClient?.isOpen || !isEffectivelyVisible()) return;
+				const c = lastSentSize.cols || term.cols;
+				const r = lastSentSize.rows || term.rows;
+				sendJson({ type: 'focus', cols: c, rows: r });
+			};
+			host.addEventListener('pointerdown', onHostPointerDown, { passive: true });
 			host.addEventListener('paste', onPaste, { capture: true });
 			host.addEventListener('dragover', onDragOver);
 			host.addEventListener('dragleave', onDragLeave);
 			host.addEventListener('drop', onDrop);
 
-			const onWindowResize = () => fitNow();
+			const onWindowResize = () => scheduleFitDebounced(55);
 			window.addEventListener('resize', onWindowResize);
 			window.visualViewport?.addEventListener('resize', onWindowResize);
 
@@ -690,10 +911,81 @@
 			});
 
 			fitAndFocusFn = fitNow;
+			refreshScreenFn = () => {
+				if (term && !disposed && term.rows > 0) {
+					term.refresh(0, term.rows - 1);
+				}
+			};
+			const updateObservingState = (observing: boolean) => {
+				const effectiveObs =
+					observing || (typeof document !== 'undefined' && document.visibilityState !== 'visible');
+				if (term) {
+					// Pause cursor blink timer on hidden terminals so background tabs do 0 DOM mutations!
+					const wantBlink = !effectiveObs;
+					if (term.options.cursorBlink !== wantBlink) {
+						term.options.cursorBlink = wantBlink;
+					}
+					if (!effectiveObs) {
+						const needsResize =
+							authoritativeSize.cols > 0 &&
+							(term.cols !== authoritativeSize.cols || term.rows !== authoritativeSize.rows);
+						if (dirtyWhileHidden || needsResize) {
+							dirtyWhileHidden = false;
+							// Defer DOM resize/repaint to after visibility paints so clicks never block synchronously!
+							requestAnimationFrame(() => {
+								if (!term || disposed || !isEffectivelyVisible()) return;
+								if (
+									authoritativeSize.cols > 0 &&
+									(term.cols !== authoritativeSize.cols || term.rows !== authoritativeSize.rows)
+								) {
+									term.resize(authoritativeSize.cols, authoritativeSize.rows);
+								}
+								term.write('', () => {
+									if (term && !disposed && term.rows > 0) term.refresh(0, term.rows - 1);
+								});
+							});
+						}
+					}
+				}
+				if (effectiveObs) {
+					touchScroll?.cancel();
+				}
+				wsClient?.notifyVisibility(!effectiveObs);
+				if (lastObservingSent === effectiveObs) return;
+				lastObservingSent = effectiveObs;
+				if (!wsClient?.isOpen) return;
+				if (effectiveObs) {
+					sendJson({ type: 'observe', observing: true });
+					return;
+				}
+				if (!term) return;
+				const hostW = host.clientWidth;
+				const hostH = host.clientHeight;
+				let c = lastSentSize.cols || term.cols;
+				let r = lastSentSize.rows || term.rows;
+				// Fast path: reuse cached proposed grid when host pixel size hasn't changed!
+				if (hostW >= 40 && hostH >= 40 && (hostW !== lastFittedHost.w || hostH !== lastFittedHost.h || lastSentSize.cols === 0)) {
+					const grid = measureProposedGrid(hostW, hostH);
+					if (grid) {
+						c = grid.cols;
+						r = grid.rows;
+						lastFittedHost = { w: hostW, h: hostH };
+					}
+				}
+				lastSentSize = { cols: c, rows: r };
+				sendJson({ type: 'observe', observing: false, cols: c, rows: r });
+			};
+			setObservingFn = updateObservingState;
+			const onDocVisibilityChange = () => {
+				updateObservingState(!visibleRef);
+			};
+			document.addEventListener('visibilitychange', onDocVisibilityChange);
+			syncMouseModesFn = syncClientMouseModes;
 			setFontSizeFn = (size: number) => {
 				if (!term || disposed) return;
 				if (term.options.fontSize !== size) {
 					term.options.fontSize = size;
+					lastFittedHost = { w: 0, h: 0 };
 					fitNow(true);
 				}
 			};
@@ -742,26 +1034,74 @@
 			pasteFromBarFn = pasteFromClipboard;
 
 			resizeObserver = new ResizeObserver(() => {
-				fitNow();
+				scheduleFitDebounced(55);
 			});
 			resizeObserver.observe(host);
+
+			const sendChatPrompt = (text: string, opts?: { isShell?: boolean }) => {
+				if (!term || !text) return;
+				const isShell = Boolean(opts?.isShell);
+				if (isShell) {
+					if (text.includes('\n')) {
+						sendInput(prepareTerminalPaste(text, term.modes.bracketedPasteMode));
+						setTimeout(() => sendInput('\r'), 60);
+					} else {
+						sendInput(`${text}\r`);
+					}
+					return;
+				}
+				// For coding TUIs (OpenCode, Codex, Claude, Grok, AGY):
+				// - Slash commands (/help, /clear, /compact, /model, etc.) are sent cleanly
+				//   as text so the TUI's slash-command handler runs, followed by Enter after settle.
+				// - Regular & multi-line prompts (and @path attachments) use bracketed paste
+				//   (when enabled) + settle delay so the TUI never swallows the submitting Enter.
+				const isSlash = /^\/[^\s\r\n]+(?:\s[^\r\n]*)?$/.test(text);
+				if (isSlash) {
+					sendInput(text);
+					setTimeout(() => sendInput('\r'), 120);
+				} else {
+					const payload = prepareTerminalPaste(text, term.modes.bracketedPasteMode);
+					sendInput(payload);
+					setTimeout(() => sendInput('\r'), 110);
+				}
+			};
 
 			onReadyApi?.({
 				copySelection: async () => (await mouseSelection?.copySelection()) ?? false,
 				pasteFromClipboard,
 				attachFiles,
 				focus: () => term?.focus(),
-				getVisibleText
+				getVisibleText,
+				sendRawInput: sendInput,
+				sendChatPrompt,
+				retryNow: () => {
+					if (paneEnded) {
+						connectSocket();
+					} else {
+						wsClient?.retryNow();
+					}
+				}
 			});
 
 			fitNow(true);
 			void document.fonts?.ready?.then(() => {
-				if (!disposed) fitNow(true);
+				if (!disposed) {
+					lastFittedHost = { w: 0, h: 0 };
+					scheduleFitDebounced(60);
+				}
 			});
 			connectSocket();
-			if (visibleRef && focused && !lattice.isMobile) term.focus();
+			if (visibleRef && focused && modeRef === 'terminal' && !lattice.isMobile) term.focus();
 
 			extraCleanup = () => {
+				if (resizeDebounceTimer) {
+					clearTimeout(resizeDebounceTimer);
+					resizeDebounceTimer = null;
+				}
+				outputCoalescer?.dispose();
+				outputCoalescer = null;
+				host.removeEventListener('pointerdown', onHostPointerDown);
+				document.removeEventListener('visibilitychange', onDocVisibilityChange);
 				unsubKeyboardVis();
 				window.removeEventListener('resize', onWindowResize);
 				window.visualViewport?.removeEventListener('resize', onWindowResize);
@@ -779,7 +1119,10 @@
 			extraCleanup?.();
 			extraCleanup = null;
 			fitAndFocusFn = null;
+			refreshScreenFn = null;
+			setObservingFn = null;
 			setFontSizeFn = null;
+			syncMouseModesFn = null;
 			focusFn = null;
 			blurFn = null;
 			sendRawInputFn = null;
@@ -788,10 +1131,12 @@
 			copyFromBarFn = null;
 			pasteFromBarFn = null;
 			onReadyApi?.(null);
-			if (reconnectTimer) clearTimeout(reconnectTimer);
-			if (ws) ws.close();
+			wsClient?.dispose();
+			wsClient = null;
 			resizeObserver?.disconnect();
 			mouseSelection?.dispose();
+			touchScroll?.dispose();
+			touchScroll = null;
 			host.removeEventListener('paste', onPaste, { capture: true });
 			host.removeEventListener('dragover', onDragOver);
 			host.removeEventListener('dragleave', onDragLeave);
@@ -801,15 +1146,62 @@
 	}
 </script>
 
-<!-- Outer wrapper owns padding; inner host has ZERO padding so FitAddon never clips the bottom row -->
+<!-- Outer wrapper adapts cleanly between edge-to-edge Terminal mode and sleek windowed PTY Chat mode; inner host stays p-0 so FitAddon never clips the bottom row -->
+<svelte:window onpaste={handleWindowPaste} />
+
 <div
-	class="relative flex min-h-0 flex-1 flex-col bg-canvas"
-	style={visible ? '' : 'content-visibility: hidden; pointer-events: none;'}
+	class="relative flex min-h-0 flex-1 flex-col bg-canvas {mode === 'chat'
+		? 'px-2.5 pt-0.5 pb-1.5 sm:px-4 md:px-5 md:pt-1 md:pb-2'
+		: ''}"
+	style={visible ? '' : 'visibility: hidden; pointer-events: none;'}
 	data-terminal-pane={pane.id}
+	data-terminal-mode={mode}
 	data-terminal-connected={connected ? 'true' : 'false'}
+	data-terminal-ws-state={wsState}
 	data-last-copied={lastAutoCopied}
 >
-	<div class="relative flex min-h-0 flex-1 flex-col px-2 pt-1 pb-2 md:px-3 md:pt-1.5 md:pb-2.5">
+	{#if heldDraft}
+		<div
+			data-held-draft-bar
+			class="mb-1 flex items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-950/40 px-2.5 py-1 text-[11px] text-amber-200"
+		>
+			<div class="flex min-w-0 items-center gap-1.5">
+				<span class="shrink-0 font-medium">Input held while disconnected:</span>
+				<code class="truncate rounded bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-amber-100">
+					{heldDraft}
+				</code>
+			</div>
+			<div class="flex shrink-0 items-center gap-1">
+				<button
+					type="button"
+					disabled={!connected}
+					onclick={() => {
+						const payload = heldDraft;
+						heldDraft = '';
+						if (payload) pasteTextFn?.(payload);
+					}}
+					class="rounded border border-amber-400/30 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30 disabled:opacity-40"
+				>
+					Send
+				</button>
+				<button
+					type="button"
+					onclick={() => {
+						heldDraft = '';
+					}}
+					class="rounded px-1.5 py-0.5 text-[10px] text-amber-300/80 hover:text-amber-100"
+				>
+					Discard
+				</button>
+			</div>
+		</div>
+	{/if}
+	<div
+		class="relative flex min-h-0 flex-1 flex-col transition-all {mode === 'chat'
+			? 'overflow-hidden rounded-xl border border-white/[0.08] bg-[#0c0c0c] px-3 py-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.38)] ring-1 ring-inset ring-white/[0.02] sm:px-3.5 sm:py-2'
+			: 'px-2 pt-1 pb-2 md:px-3 md:pt-1.5 md:pb-2.5'}"
+		data-pty-window={mode === 'chat' ? 'framed' : 'full'}
+	>
 		<div
 			{@attach mountTerminal}
 			class="lattice-xterm min-h-0 w-full flex-1 overflow-hidden p-0"
@@ -846,17 +1238,32 @@
 				class="absolute inset-x-3 bottom-3 z-30 rounded-lg border border-border-strong bg-panel p-2.5 shadow-xl"
 			>
 				<div class="mb-1.5 flex items-center justify-between gap-2">
-					<span class="text-xs font-medium text-ink">Paste text or image into terminal</span>
-					<button
-						type="button"
-						onclick={() => {
-							pasteSheetOpen = false;
-							pasteSheetText = '';
-						}}
-						class="text-[11px] text-ink-muted hover:text-ink"
-					>
-						Cancel
-					</button>
+					<span class="text-xs font-medium text-ink">Paste text, image, or file into terminal</span>
+					<div class="flex items-center gap-2">
+						{#if onAttachClick}
+							<button
+								type="button"
+								onclick={() => {
+									pasteSheetOpen = false;
+									pasteSheetText = '';
+									onAttachClick();
+								}}
+								class="text-[11px] font-medium text-sky-400 hover:text-sky-300"
+							>
+								Upload file…
+							</button>
+						{/if}
+						<button
+							type="button"
+							onclick={() => {
+								pasteSheetOpen = false;
+								pasteSheetText = '';
+							}}
+							class="text-[11px] text-ink-muted hover:text-ink"
+						>
+							Cancel
+						</button>
+					</div>
 				</div>
 				<div class="flex items-center gap-1.5">
 					<textarea
@@ -879,7 +1286,7 @@
 		{/if}
 	</div>
 
-	{#if visible && focused}
+	{#if visible && focused && mode === 'terminal'}
 		<MobileKeyBar
 			latch={modifierLatch}
 			keyboardOpen={softKeyboardOpen}
@@ -887,15 +1294,21 @@
 			onSpecialKey={handleSpecialKey}
 			onCopy={() => copyFromBarFn?.()}
 			onPaste={() => pasteFromBarFn?.()}
+			onAttach={onAttachClick}
 			onToggleKeyboard={handleToggleKeyboard}
 		/>
 	{/if}
 </div>
 
 <style>
+	.lattice-xterm {
+		touch-action: none;
+		overscroll-behavior: contain;
+	}
 	.lattice-xterm :global(.xterm) {
 		height: 100%;
 		padding: 0;
+		touch-action: none;
 	}
 	.lattice-xterm :global(.xterm-viewport) {
 		background-color: #0c0c0c !important;

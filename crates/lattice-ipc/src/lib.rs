@@ -534,6 +534,9 @@ pub fn default_runtime_dir() -> PathBuf {
     {
         return PathBuf::from(v);
     }
+    if let Some(dir) = live_runtime_dir() {
+        return dir;
+    }
     if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
         && !xdg.is_empty()
     {
@@ -541,6 +544,30 @@ pub fn default_runtime_dir() -> PathBuf {
     }
     let uid = unsafe { libc::geteuid() };
     env::temp_dir().join(format!("lattice-{uid}"))
+}
+
+/// A runtime directory that already has a control socket, so a bare `lattice`
+/// attaches to the daemon the web UI is using instead of spawning another one.
+fn live_runtime_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(state) = env::var("XDG_STATE_HOME")
+        && !state.is_empty()
+    {
+        candidates.push(PathBuf::from(state).join("lattice/run"));
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.is_empty()
+    {
+        candidates.push(PathBuf::from(home).join(".local/state/lattice/run"));
+    }
+    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        candidates.push(PathBuf::from(xdg).join("lattice"));
+    }
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("control.sock").exists())
 }
 
 pub fn default_data_dir() -> PathBuf {

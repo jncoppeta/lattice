@@ -73,7 +73,23 @@ const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 export function defaultRuntimeDir() {
 	if (process.env.LATTICE_RUNTIME_DIR) return process.env.LATTICE_RUNTIME_DIR
-	return path.join(process.env.HOME || '/tmp', '.local/state/lattice/run')
+	const candidates = []
+	if (process.env.XDG_STATE_HOME) {
+		candidates.push(path.join(process.env.XDG_STATE_HOME, 'lattice', 'run'))
+	}
+	if (process.env.HOME) {
+		candidates.push(path.join(process.env.HOME, '.local', 'state', 'lattice', 'run'))
+	}
+	for (const dir of candidates) {
+		try {
+			if (fs.existsSync(path.join(dir, 'control.sock'))) return dir
+		} catch {
+			/* ignore */
+		}
+	}
+	if (candidates.length > 0) return candidates[0]
+	const uid = typeof process.getuid === 'function' ? process.getuid() : 'user'
+	return path.join('/tmp', `lattice-${uid}`)
 }
 
 export function encodePtyFrame(frameType, payload, streamId = 1, flags = 0) {
@@ -174,7 +190,8 @@ export function decodeScreenSnapshotToAnsi(buf) {
 	const numRows = buf.readUInt16BE(8)
 	const state = { pos: 10 }
 
-	const out = ['\x1b[0m\x1b[2J\x1b[H']
+	// Cleanly reset alt-screen, scroll margins, and SGR attributes before replaying snapshot
+	const out = ['\x1b[?1049l\x1b[r\x1b[0m\x1b[2J\x1b[H']
 	let lastStyle = '0|0|0'
 
 	for (let r = 0; r < numRows; r++) {
@@ -494,14 +511,570 @@ export class WsFrameParser {
 }
 
 /**
+ * Shared multiplexed per-seat PTY hub (Ovis `PaneAttachment` architecture).
+ *
+ * Maintains ONE persistent `pty.sock` connection per active `seatId` and fans out
+ * every `PtyOutput`, `harness`, `status`, and `geometry` frame to ALL browsers viewing
+ * the same pane simultaneously — so two or more users on the same tab see every live
+ * message, keystroke, and streaming TUI update in lockstep without fighting over PTY attaches.
+ */
+const activeSeatHubs = new Map()
+let globalActivitySeq = 0
+
+// Filter browser xterm.js query auto-replies (CPR, DA1/DA2, DECRPM, OSC 10/11) server-side too,
+// since latticed's libghostty-vt already answers terminal queries authoritatively.
+const TERMINAL_AUTO_RESPONSE_RE =
+	/^(?:\x1b\[\??\d+;\d+R|\x1b\[[?>=][\d;]*c|\x1b\[\??\d+n|\x1b\[\??\d+;\d+\$y|\x1b\]1[012];[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP>\|[^\x1b]*\x1b\\|\x1b\[\?\d+u|\x1b\[4;\d+;\d+t|\x1b\[8;\d+;\d+t)+$/
+
+export function getActiveSeatHub(seatId) {
+	const hub = activeSeatHubs.get(seatId)
+	return hub && !hub.closed ? hub : null
+}
+
+/**
+ * Ultra-fast in-process PTY write: reuses the already-open SeatHub `pty.sock` when available
+ * (~0.03ms, zero socket connect, zero ScreenSnapshot), falling back to a direct `pty.sock` write.
+ */
+export function writeToSeatFast(seatId, bytes, { runtimeDir = defaultRuntimeDir() } = {}) {
+	const payload = Buffer.isBuffer(bytes) ? bytes : Buffer.from(String(bytes || ''), 'utf8')
+	if (payload.length === 0) return Promise.resolve({ bytes: 0, via: 'noop' })
+	const hub = getActiveSeatHub(seatId)
+	if (hub && !hub.ptySock.destroyed) {
+		hub.ptySock.write(encodePtyFrame(PtyFrameType.PtyInput, payload, 1))
+		if (typeof hub.onClientInput === 'function') {
+			hub.onClientInput(seatId, payload.toString('utf8'))
+		}
+		if (payload.includes(0x0d) || payload.includes(0x0a) || payload.includes(0x03) || payload.includes(0x04)) {
+			hub.scheduleHarnessCheck(250)
+		}
+		return Promise.resolve({ bytes: payload.length, via: 'seathub' })
+	}
+	return new Promise((resolve, reject) => {
+		let token
+		try {
+			token = fs.readFileSync(path.join(runtimeDir, 'control.token'), 'utf8').trim()
+		} catch (err) {
+			reject(err)
+			return
+		}
+		const sock = net.connect(path.join(runtimeDir, 'pty.sock'))
+		const parser = new PtyFrameParser()
+		let settled = false
+		const finish = (err, val) => {
+			if (settled) return
+			settled = true
+			if (!sock.destroyed) sock.destroy()
+			if (err) reject(err)
+			else resolve(val)
+		}
+		sock.on('connect', () => {
+			const auth = Buffer.from(
+				JSON.stringify({ control_token: token, seat_id: seatId, mode: 'raw_pty' }),
+				'utf8'
+			)
+			sock.write(encodePtyFrame(PtyFrameType.AuthAttach, auth, 0))
+		})
+		sock.on('data', (chunk) => {
+			try {
+				for (const frame of parser.push(chunk)) {
+					if (frame.frameType === PtyFrameType.AuthOk) {
+						sock.write(encodePtyFrame(PtyFrameType.PtyInput, payload, 1), () => {
+							setTimeout(() => finish(null, { bytes: payload.length, via: 'pty.sock' }), 8)
+						})
+						return
+					}
+					if (frame.frameType === PtyFrameType.Error) {
+						finish(new Error(frame.payload.toString('utf8')))
+						return
+					}
+				}
+			} catch (err) {
+				finish(err)
+			}
+		})
+		sock.on('error', (err) => finish(err))
+	})
+}
+
+/**
+ * Read visible screen plain-text lines for a seat directly via `pty.sock` (~0.6ms loopback).
+ */
+export function readSeatScreenLines(seatId, { runtimeDir = defaultRuntimeDir(), timeoutMs = 1500 } = {}) {
+	return new Promise((resolve, reject) => {
+		let token
+		try {
+			token = fs.readFileSync(path.join(runtimeDir, 'control.token'), 'utf8').trim()
+		} catch (err) {
+			reject(err)
+			return
+		}
+		const sock = net.connect(path.join(runtimeDir, 'pty.sock'))
+		const parser = new PtyFrameParser()
+		let settled = false
+		const timer = setTimeout(() => {
+			if (!settled) {
+				settled = true
+				if (!sock.destroyed) sock.destroy()
+				reject(new Error('timeout reading screen'))
+			}
+		}, timeoutMs)
+		const done = (err, lines) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			if (!sock.destroyed) sock.destroy()
+			if (err) reject(err)
+			else resolve(lines)
+		}
+		sock.on('connect', () => {
+			const auth = Buffer.from(
+				JSON.stringify({ control_token: token, seat_id: seatId, mode: 'screen_state' }),
+				'utf8'
+			)
+			sock.write(encodePtyFrame(PtyFrameType.AuthAttach, auth, 0))
+		})
+		sock.on('data', (chunk) => {
+			try {
+				for (const frame of parser.push(chunk)) {
+					if (frame.frameType === PtyFrameType.ScreenSnapshot) {
+						const decoded = decodeScreenSnapshotPlain(frame.payload)
+						done(null, decoded?.lines || [])
+						return
+					}
+					if (frame.frameType === PtyFrameType.Error || frame.frameType === PtyFrameType.StreamEof) {
+						done(new Error(frame.payload.toString('utf8') || 'seat error'))
+						return
+					}
+				}
+			} catch (err) {
+				done(err)
+			}
+		})
+		sock.on('error', (err) => done(err))
+	})
+}
+
+/**
+ * Subscribe to raw PTY output chunks for a seat (in-process zero-connect via SeatHub when warm,
+ * otherwise opens a dedicated `pty.sock` stream). Returns an unsubscribe function.
+ */
+export function subscribeSeatOutput(seatId, onChunk, { runtimeDir = defaultRuntimeDir() } = {}) {
+	const hub = getActiveSeatHub(seatId)
+	if (hub) {
+		hub.outputListeners.add(onChunk)
+		return () => {
+			hub.outputListeners.delete(onChunk)
+		}
+	}
+	let token
+	try {
+		token = fs.readFileSync(path.join(runtimeDir, 'control.token'), 'utf8').trim()
+	} catch {
+		return () => {}
+	}
+	const sock = net.connect(path.join(runtimeDir, 'pty.sock'))
+	const parser = new PtyFrameParser()
+	let closed = false
+	sock.on('connect', () => {
+		const auth = Buffer.from(
+			JSON.stringify({ control_token: token, seat_id: seatId, mode: 'raw_pty' }),
+			'utf8'
+		)
+		sock.write(encodePtyFrame(PtyFrameType.AuthAttach, auth, 0))
+	})
+	sock.on('data', (chunk) => {
+		if (closed) return
+		try {
+			for (const frame of parser.push(chunk)) {
+				if (frame.frameType === PtyFrameType.PtyOutput) {
+					onChunk(frame.payload.toString('utf8'))
+				}
+			}
+		} catch {
+			/* ignore */
+		}
+	})
+	sock.on('error', () => {})
+	return () => {
+		closed = true
+		if (!sock.destroyed) sock.destroy()
+	}
+}
+
+export function closeSeatHub(seatId) {
+	const hub = activeSeatHubs.get(seatId)
+	if (hub) hub.shutdown()
+}
+
+function fetchReadOnlySnapshotAnsi(seatId, runtimeDir, token) {
+	return new Promise((resolve) => {
+		const sock = net.connect(path.join(runtimeDir, 'pty.sock'))
+		const parser = new PtyFrameParser()
+		let settled = false
+		const done = (val) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			if (!sock.destroyed) sock.destroy()
+			resolve(val)
+		}
+		const timer = setTimeout(() => done(null), 1500)
+		sock.on('connect', () => {
+			const payload = Buffer.from(
+				JSON.stringify({
+					control_token: token,
+					seat_id: seatId,
+					mode: 'raw_pty'
+				}),
+				'utf8'
+			)
+			sock.write(encodePtyFrame(PtyFrameType.AuthAttach, payload, 0))
+		})
+		sock.on('data', (chunk) => {
+			try {
+				for (const frame of parser.push(chunk)) {
+					if (frame.frameType === PtyFrameType.ScreenSnapshot) {
+						done(decodeScreenSnapshotToAnsi(frame.payload))
+						return
+					}
+					if (frame.frameType === PtyFrameType.Error || frame.frameType === PtyFrameType.StreamEof) {
+						done(null)
+						return
+					}
+				}
+			} catch {
+				done(null)
+			}
+		})
+		sock.on('error', () => done(null))
+		sock.on('close', () => done(null))
+	})
+}
+
+function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRows, observe, detectLiveProgram, onRawOutput }) {
+	const existing = activeSeatHubs.get(seatId)
+	if (existing && !existing.closed) {
+		if (detectLiveProgram && !existing.detectLiveProgram) existing.detectLiveProgram = detectLiveProgram
+		if (onRawOutput && !existing.onRawOutput) existing.onRawOutput = onRawOutput
+		return existing
+	}
+
+	const ptySock = net.connect(path.join(runtimeDir, 'pty.sock'))
+	const ptyParser = new PtyFrameParser()
+	const hub = {
+		seatId,
+		runtimeDir,
+		token,
+		ptySock,
+		clients: new Set(),
+		outputListeners: new Set(),
+		closed: false,
+		ready: false,
+		currentCols: initialCols,
+		currentRows: initialRows,
+		bounceTimers: [],
+		lastDetectedProgram: null,
+		harnessCheckTimer: null,
+		harnessInterval: null,
+		detectLiveProgram,
+		onRawOutput,
+		onClientInput: null,
+		broadcast(obj, exclude = null) {
+			const serialized = JSON.stringify(obj)
+			const frame = encodeWsFrame(0x1, serialized)
+			for (const c of this.clients) {
+				if (c === exclude || c.closed || c.socket.destroyed) continue
+				if (!c.initialized && obj.type === 'data') {
+					c.queuedFrames.push(frame)
+					if (c.queuedFrames.length > 512) c.queuedFrames.shift()
+					continue
+				}
+				try {
+					c.socket.write(frame)
+				} catch {
+					/* ignore */
+				}
+			}
+		},
+		sendPtyResize(c, r, forceBounce = false) {
+			if (this.closed || this.ptySock.destroyed) return
+			const cols = Math.max(10, Math.min(500, Math.floor(c)))
+			const rows = Math.max(4, Math.min(200, Math.floor(r)))
+			const changed = cols !== this.currentCols || rows !== this.currentRows
+			this.currentCols = cols
+			this.currentRows = rows
+			if (changed || forceBounce) {
+				const payload = Buffer.allocUnsafe(4)
+				payload.writeUInt16BE(cols, 0)
+				payload.writeUInt16BE(rows, 2)
+				this.ptySock.write(encodePtyFrame(PtyFrameType.PtyResize, payload, 1))
+			}
+			// Keep every attached viewer's xterm grid matched to the authoritative PTY size
+			const frame = encodeWsFrame(0x1, JSON.stringify({ type: 'geometry', cols, rows }))
+			for (const cl of this.clients) {
+				if (cl.closed || cl.socket.destroyed) continue
+				if (cl.ackCols === cols && cl.ackRows === rows) continue
+				cl.ackCols = cols
+				cl.ackRows = rows
+				try {
+					cl.socket.write(frame)
+				} catch {
+					/* ignore */
+				}
+			}
+		},
+		recomputeGeometry(forceBounce = false) {
+			if (this.closed || this.ptySock.destroyed) return
+			const visible = Array.from(this.clients).filter(
+				(c) => !c.closed && !c.observe && c.wantCols >= 10 && c.wantRows >= 4
+			)
+			if (visible.length === 0) return
+			// Ovis / herdr-core (hc) activity-stamp geometry arbitration:
+			// - Single visible viewer -> 100% of their full viewport.
+			// - Multiple visible viewers on the same tab -> the viewer with the highest
+			//   activityStamp (most recent focus / input / explicit resize) owns the PTY size
+			//   so passively peeking never shrinks an active user's ultrawide desktop, AND
+			//   every viewer receives the authoritative `{ type: 'geometry' }` so no grid ever garbles!
+			let winner = visible[0]
+			for (let i = 1; i < visible.length; i++) {
+				const c = visible[i]
+				if (
+					c.activityStamp > winner.activityStamp ||
+					(c.activityStamp === winner.activityStamp && c.joinedAt > winner.joinedAt)
+				) {
+					winner = c
+				}
+			}
+			const cols = winner.wantCols
+			const rows = winner.wantRows
+			this.activeWinner = winner
+			if (cols !== this.currentCols || rows !== this.currentRows || forceBounce) {
+				for (const t of this.bounceTimers) clearTimeout(t)
+				this.bounceTimers = []
+				this.sendPtyResize(cols, rows, forceBounce)
+				// Never run a 1-col shrink/grow SIGWINCH bounce when dimensions already changed
+				// (that causes 10+ frames of blank/garbled flicker!). A single PtyResize already
+				// delivers a clean TIOCSWINSZ + SIGWINCH redraw.
+			} else if (this.currentCols && this.currentRows) {
+				// PTY size stayed unchanged: ensure every visible client's xterm grid matches
+				// the authoritative PTY geometry so co-viewers never drift or garble!
+				const frame = encodeWsFrame(
+					0x1,
+					JSON.stringify({ type: 'geometry', cols: this.currentCols, rows: this.currentRows })
+				)
+				for (const cl of visible) {
+					if (cl.closed || cl.socket.destroyed) continue
+					if (cl.ackCols === this.currentCols && cl.ackRows === this.currentRows) continue
+					cl.ackCols = this.currentCols
+					cl.ackRows = this.currentRows
+					try {
+						cl.socket.write(frame)
+					} catch {
+						/* ignore */
+					}
+				}
+			}
+		},
+		scheduleSigwinchBounce() {
+			for (const t of this.bounceTimers) clearTimeout(t)
+			this.bounceTimers = []
+			if (!this.currentCols || !this.currentRows) return
+			const targetCols = this.currentCols
+			const targetRows = this.currentRows
+			const bounceCols = targetCols > 12 ? targetCols - 1 : targetCols + 1
+			this.bounceTimers.push(
+				setTimeout(() => {
+					if (!this.closed && this.currentCols === targetCols && this.currentRows === targetRows) {
+						const payload = Buffer.allocUnsafe(4)
+						payload.writeUInt16BE(bounceCols, 0)
+						payload.writeUInt16BE(targetRows, 2)
+						if (!this.ptySock.destroyed) this.ptySock.write(encodePtyFrame(PtyFrameType.PtyResize, payload, 1))
+					}
+				}, 25)
+			)
+			this.bounceTimers.push(
+				setTimeout(() => {
+					if (!this.closed && this.currentCols === targetCols && this.currentRows === targetRows) {
+						const payload = Buffer.allocUnsafe(4)
+						payload.writeUInt16BE(targetCols, 0)
+						payload.writeUInt16BE(targetRows, 2)
+						if (!this.ptySock.destroyed) this.ptySock.write(encodePtyFrame(PtyFrameType.PtyResize, payload, 1))
+					}
+				}, 70)
+			)
+		},
+		async checkLiveHarness() {
+			if (this.closed || !this.detectLiveProgram) return
+			try {
+				const prog = await this.detectLiveProgram(seatId)
+				if (prog && prog !== this.lastDetectedProgram) {
+					this.lastDetectedProgram = prog
+					this.broadcast({ type: 'harness', seat_id: seatId, program: prog })
+				}
+			} catch {
+				/* ignore transient /proc errors */
+			}
+		},
+		scheduleHarnessCheck(delayMs = 250) {
+			if (this.closed || !this.detectLiveProgram || this.harnessCheckTimer) return
+			this.harnessCheckTimer = setTimeout(() => {
+				this.harnessCheckTimer = null
+				void this.checkLiveHarness()
+			}, delayMs)
+		},
+		shutdown() {
+			if (this.closed) return
+			this.closed = true
+			if (activeSeatHubs.get(seatId) === this) activeSeatHubs.delete(seatId)
+			for (const t of this.bounceTimers) clearTimeout(t)
+			this.bounceTimers = []
+			if (this.harnessCheckTimer) clearTimeout(this.harnessCheckTimer)
+			this.harnessCheckTimer = null
+			if (this.harnessInterval) clearInterval(this.harnessInterval)
+			this.harnessInterval = null
+			if (!this.ptySock.destroyed) this.ptySock.destroy()
+			for (const c of Array.from(this.clients)) {
+				c.shutdown()
+			}
+		}
+	}
+
+	activeSeatHubs.set(seatId, hub)
+
+	ptySock.on('connect', () => {
+		const attachObj = {
+			control_token: token,
+			seat_id: seatId,
+			mode: 'raw_pty'
+		}
+		if (!observe && initialCols && initialRows) {
+			attachObj.cols = initialCols
+			attachObj.rows = initialRows
+		}
+		ptySock.write(encodePtyFrame(PtyFrameType.AuthAttach, Buffer.from(JSON.stringify(attachObj), 'utf8'), 0))
+	})
+
+	ptySock.on('data', (chunk) => {
+		let frames
+		try {
+			frames = ptyParser.push(chunk)
+		} catch (err) {
+			hub.broadcast({ type: 'error', message: err.message })
+			hub.shutdown()
+			return
+		}
+		for (const frame of frames) {
+			if (frame.frameType === PtyFrameType.AuthOk) {
+				hub.broadcast({ type: 'attached', seat_id: seatId, mode: 'raw_pty', features: ['ping'] })
+			} else if (frame.frameType === PtyFrameType.ScreenSnapshot) {
+				hub.ready = true
+				const decoded = decodeScreenSnapshotToAnsi(frame.payload)
+				if (decoded) {
+					hub.currentCols = decoded.cols
+					hub.currentRows = decoded.rows
+					for (const c of hub.clients) {
+						if (!c.initialized) {
+							c.initialized = true
+							c.ackCols = decoded.cols
+							c.ackRows = decoded.rows
+							c.send({
+								type: 'init',
+								cols: decoded.cols,
+								rows: decoded.rows,
+								cursor_x: decoded.cursorX,
+								cursor_y: decoded.cursorY,
+								data: decoded.ansi
+							})
+							c.flushQueue()
+						}
+					}
+				}
+				// Only resize PTY if the attaching client's size differs from the snapshot size;
+				// never force a redundant SIGWINCH bounce on initial load!
+				hub.recomputeGeometry(false)
+				if (hub.detectLiveProgram) {
+					void hub.checkLiveHarness()
+					if (!hub.harnessInterval) {
+						hub.harnessInterval = setInterval(() => void hub.checkLiveHarness(), 1500)
+					}
+				}
+			} else if (frame.frameType === PtyFrameType.PtyOutput) {
+				const text = frame.payload.toString('utf8')
+				hub.broadcast({ type: 'data', data: text })
+				if (hub.outputListeners.size > 0) {
+					for (const listener of Array.from(hub.outputListeners)) {
+						try {
+							listener(text)
+						} catch {
+							/* ignore */
+						}
+					}
+				}
+				const oscList = parseOsc7501FromRawChunk(text)
+				for (const st of oscList) {
+					hub.broadcast({ type: 'status', seat_id: seatId, status: st })
+				}
+				if (typeof hub.onRawOutput === 'function') {
+					hub.onRawOutput(seatId, text, oscList, hub.lastDetectedProgram)
+				}
+				if (text.includes('\x1b[?1049') || text.includes('\x1b]0;') || text.includes('\x1b]2;')) {
+					hub.scheduleHarnessCheck(120)
+				} else {
+					hub.scheduleHarnessCheck(500)
+				}
+			} else if (frame.frameType === PtyFrameType.StreamEof) {
+				hub.broadcast({ type: 'eof' })
+				hub.shutdown()
+			} else if (frame.frameType === PtyFrameType.Error) {
+				const errText = frame.payload.toString('utf8')
+				hub.broadcast({ type: 'error', message: errText })
+				if (/not found|unknown seat|missing seat/i.test(errText)) {
+					const reason = Buffer.from('Seat not found', 'utf8')
+					const closePayload = Buffer.allocUnsafe(2 + reason.length)
+					closePayload.writeUInt16BE(4004, 0)
+					reason.copy(closePayload, 2)
+					const closeFrame = encodeWsFrame(0x8, closePayload)
+					for (const cl of hub.clients) {
+						try {
+							if (!cl.socket.destroyed) cl.socket.write(closeFrame)
+						} catch {
+							/* ignore */
+						}
+					}
+				}
+				hub.shutdown()
+			}
+		}
+	})
+
+	ptySock.on('error', (err) => {
+		hub.broadcast({ type: 'error', message: `pty.sock error: ${err.message}` })
+		hub.shutdown()
+	})
+	ptySock.on('close', () => hub.shutdown())
+
+	return hub
+}
+
+/**
  * Handle a browser WebSocket upgrade for `/ws/raw?seat_id=<id>&cols=<c>&rows=<r>`
- * by attaching directly to `latticed`'s `pty.sock` in `raw_pty` mode.
+ * by attaching to the shared multiplexed `SeatHub` for `seatId`.
  */
 export function handleRawPtyWs(
 	req,
 	socket,
 	head,
-	{ seatId, cols = 120, rows = 36, runtimeDir = defaultRuntimeDir(), detectLiveProgram = null }
+	{
+		seatId,
+		cols = 120,
+		rows = 36,
+		observe = false,
+		runtimeDir = defaultRuntimeDir(),
+		detectLiveProgram = null,
+		onRawOutput = null,
+		onClientInput = null,
+		registerRevoke = null
+	}
 ) {
 	socket.setNoDelay(true)
 	const key = req.headers['sec-websocket-key']
@@ -525,170 +1098,163 @@ export function handleRawPtyWs(
 		`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
 	)
 
-	const ptySock = net.connect(path.join(runtimeDir, 'pty.sock'))
-	const ptyParser = new PtyFrameParser()
+	const cleanCols = Math.max(10, Math.min(500, Number(cols) || 120))
+	const cleanRows = Math.max(4, Math.min(200, Number(rows) || 36))
 	const wsParser = new WsFrameParser()
-	let closed = false
-	let currentCols = Math.max(10, Math.min(500, Number(cols) || 120))
-	let currentRows = Math.max(4, Math.min(200, Number(rows) || 36))
-	let bounceTimers = []
-	let lastDetectedProgram = null
-	let harnessCheckTimer = null
-	let harnessInterval = null
+	let unsubRevoke = null
 
-	const checkLiveHarness = async () => {
-		if (closed || !detectLiveProgram) return
-		try {
-			const prog = await detectLiveProgram(seatId)
-			if (prog && prog !== lastDetectedProgram) {
-				lastDetectedProgram = prog
-				sendWsText({ type: 'harness', seat_id: seatId, program: prog })
+	const hub = getOrCreateSeatHub({
+		seatId,
+		runtimeDir,
+		token,
+		initialCols: observe ? null : cleanCols,
+		initialRows: observe ? null : cleanRows,
+		observe,
+		detectLiveProgram,
+		onRawOutput
+	})
+	if (onClientInput && !hub.onClientInput) hub.onClientInput = onClientInput
+
+	const client = {
+		socket,
+		closed: false,
+		initialized: false,
+		observe: Boolean(observe),
+		wantCols: cleanCols,
+		wantRows: cleanRows,
+		ackCols: 0,
+		ackRows: 0,
+		activityStamp: observe ? 0 : ++globalActivitySeq,
+		joinedAt: Date.now(),
+		alive: true,
+		pingTimer: null,
+		queuedFrames: [],
+		send(obj) {
+			if (this.closed || socket.destroyed) return
+			try {
+				socket.write(encodeWsFrame(0x1, JSON.stringify(obj)))
+			} catch {
+				/* ignore */
 			}
-		} catch {
-			/* ignore transient /proc errors */
+		},
+		flushQueue() {
+			if (this.closed || socket.destroyed || this.queuedFrames.length === 0) return
+			const batch = this.queuedFrames
+			this.queuedFrames = []
+			for (const frame of batch) {
+				try {
+					socket.write(frame)
+				} catch {
+					break
+				}
+			}
+		},
+		shutdown() {
+			if (this.closed) return
+			this.closed = true
+			if (this.pingTimer) {
+				clearInterval(this.pingTimer)
+				this.pingTimer = null
+			}
+			unsubRevoke?.()
+			unsubRevoke = null
+			hub.clients.delete(this)
+			if (!socket.destroyed) socket.destroy()
+			if (hub.clients.size === 0) {
+				hub.shutdown()
+			} else {
+				// Immediately expand geometry back to remaining visible viewer(s)!
+				hub.recomputeGeometry(false)
+			}
 		}
 	}
 
-	const scheduleHarnessCheck = (delayMs = 250) => {
-		if (closed || !detectLiveProgram || harnessCheckTimer) return
-		harnessCheckTimer = setTimeout(() => {
-			harnessCheckTimer = null
-			void checkLiveHarness()
-		}, delayMs)
-	}
-
-	const sendPtyResize = (c, r) => {
-		if (closed || ptySock.destroyed) return
-		const payload = Buffer.allocUnsafe(4)
-		payload.writeUInt16BE(Math.max(10, Math.min(500, c)), 0)
-		payload.writeUInt16BE(Math.max(4, Math.min(200, r)), 2)
-		ptySock.write(encodePtyFrame(PtyFrameType.PtyResize, payload, 1))
-	}
-
-	const scheduleSigwinchBounce = () => {
-		for (const t of bounceTimers) clearTimeout(t)
-		bounceTimers = []
-		// Force a real TIOCSWINSZ change AFTER latticed has subscribed so full-screen / inline TUIs
-		// (Codex, OpenCode, Claude, Grok Build, AGY) always repaint edge-to-edge across the full window.
-		const targetCols = currentCols
-		const targetRows = currentRows
-		const bounceCols = targetCols > 12 ? targetCols - 1 : targetCols + 1
-		bounceTimers.push(
-			setTimeout(() => {
-				if (!closed && currentCols === targetCols && currentRows === targetRows) {
-					sendPtyResize(bounceCols, targetRows)
-				}
-			}, 25)
-		)
-		bounceTimers.push(
-			setTimeout(() => {
-				if (!closed && currentCols === targetCols && currentRows === targetRows) {
-					sendPtyResize(targetCols, targetRows)
-				}
-			}, 70)
-		)
-	}
-
-	const sendWsText = (obj) => {
-		if (closed || socket.destroyed) return
-		socket.write(encodeWsFrame(0x1, JSON.stringify(obj)))
-	}
-
-	const shutdown = () => {
-		if (closed) return
-		closed = true
-		for (const t of bounceTimers) clearTimeout(t)
-		bounceTimers = []
-		if (harnessCheckTimer) clearTimeout(harnessCheckTimer)
-		harnessCheckTimer = null
-		if (harnessInterval) clearInterval(harnessInterval)
-		harnessInterval = null
-		if (!ptySock.destroyed) ptySock.destroy()
-		if (!socket.destroyed) socket.destroy()
-	}
-
-	ptySock.on('connect', () => {
-		const attachPayload = Buffer.from(
-			JSON.stringify({
-				control_token: token,
-				seat_id: seatId,
-				mode: 'raw_pty',
-				cols: currentCols,
-				rows: currentRows
-			}),
-			'utf8'
-		)
-		ptySock.write(encodePtyFrame(PtyFrameType.AuthAttach, attachPayload, 0))
-	})
-
-	ptySock.on('data', (chunk) => {
-		let frames
-		try {
-			frames = ptyParser.push(chunk)
-		} catch (err) {
-			sendWsText({ type: 'error', message: err.message })
-			shutdown()
+	// Reap dead/sleeping browser sockets so a disconnected phone/tab never clamps live viewers
+	client.pingTimer = setInterval(() => {
+		if (client.closed || socket.destroyed) {
+			client.shutdown()
 			return
 		}
-		for (const frame of frames) {
-			if (frame.frameType === PtyFrameType.AuthOk) {
-				sendWsText({ type: 'attached', seat_id: seatId, mode: 'raw_pty' })
-			} else if (frame.frameType === PtyFrameType.ScreenSnapshot) {
-				const decoded = decodeScreenSnapshotToAnsi(frame.payload)
-				if (decoded) {
-					sendWsText({
-						type: 'init',
-						cols: decoded.cols,
-						rows: decoded.rows,
-						cursor_x: decoded.cursorX,
-						cursor_y: decoded.cursorY,
-						data: decoded.ansi
-					})
-				}
-				scheduleSigwinchBounce()
-				if (detectLiveProgram) {
-					void checkLiveHarness()
-					if (!harnessInterval) {
-						harnessInterval = setInterval(() => void checkLiveHarness(), 1500)
-					}
-				}
-			} else if (frame.frameType === PtyFrameType.PtyOutput) {
-				// Stream raw UTF-8/ANSI bytes immediately as a JSON data frame
-				const text = frame.payload.toString('utf8')
-				sendWsText({ type: 'data', data: text })
-				for (const st of parseOsc7501FromRawChunk(text)) {
-					sendWsText({ type: 'status', seat_id: seatId, status: st })
-				}
-				if (text.includes('\x1b[?1049') || text.includes('\x1b]0;') || text.includes('\x1b]2;')) {
-					scheduleHarnessCheck(120)
-				} else {
-					scheduleHarnessCheck(500)
-				}
-			} else if (frame.frameType === PtyFrameType.StreamEof) {
-				sendWsText({ type: 'eof' })
-				shutdown()
-			} else if (frame.frameType === PtyFrameType.Error) {
-				sendWsText({ type: 'error', message: frame.payload.toString('utf8') })
-				shutdown()
-			}
+		if (!client.alive) {
+			client.shutdown()
+			return
 		}
-	})
+		client.alive = false
+		try {
+			socket.write(encodeWsFrame(0x9, Buffer.alloc(0)))
+		} catch {
+			client.shutdown()
+		}
+	}, 20000)
+
+	hub.clients.add(client)
+
+	if (typeof registerRevoke === 'function') {
+		unsubRevoke = registerRevoke(() => {
+			try {
+				const reason = Buffer.from('Device access revoked', 'utf8')
+				const payload = Buffer.allocUnsafe(2 + reason.length)
+				payload.writeUInt16BE(1008, 0)
+				reason.copy(payload, 2)
+				if (!socket.destroyed) socket.write(encodeWsFrame(0x8, payload))
+			} catch {
+				/* ignore */
+			}
+			client.shutdown()
+		})
+	}
+
+	// If joining an already-active SeatHub (2nd+ user on the same tab!), fetch a read-only
+	// snapshot while queuing live output bytes, send `init`, flush queued bytes, then sync geometry!
+	if (hub.ready) {
+		client.send({ type: 'attached', seat_id: seatId, mode: 'raw_pty', features: ['ping'] })
+		void fetchReadOnlySnapshotAnsi(seatId, runtimeDir, token).then((decoded) => {
+			if (client.closed) return
+			client.initialized = true
+			if (decoded) {
+				client.ackCols = decoded.cols
+				client.ackRows = decoded.rows
+				client.send({
+					type: 'init',
+					cols: decoded.cols,
+					rows: decoded.rows,
+					cursor_x: decoded.cursorX,
+					cursor_y: decoded.cursorY,
+					data: decoded.ansi
+				})
+				client.flushQueue()
+				hub.recomputeGeometry(false)
+			} else {
+				client.flushQueue()
+				// Only resize PTY if the attaching client's size differs from the snapshot size;
+				// never force a redundant SIGWINCH bounce on initial load!
+				hub.recomputeGeometry(false)
+			}
+			if (hub.lastDetectedProgram) {
+				client.send({ type: 'harness', seat_id: seatId, program: hub.lastDetectedProgram })
+			}
+		})
+	}
 
 	const handleClientData = (chunk) => {
 		let frames
 		try {
 			frames = wsParser.push(chunk)
 		} catch {
-			shutdown()
+			client.shutdown()
 			return
 		}
 		for (const frame of frames) {
+			client.alive = true
 			if (frame.opcode === 0x8) {
-				shutdown()
+				client.shutdown()
 				return
 			}
 			if (frame.opcode === 0x9) {
 				if (!socket.destroyed) socket.write(encodeWsFrame(0x0a, frame.payload))
+				continue
+			}
+			if (frame.opcode === 0x0a) {
 				continue
 			}
 			if (frame.opcode !== 0x1) continue
@@ -698,23 +1264,59 @@ export function handleRawPtyWs(
 			} catch {
 				continue
 			}
-			if (ptySock.destroyed) continue
+			if (msg.type === 'ping') {
+				client.send({ type: 'pong', id: msg.id ?? null, ts: Date.now() })
+				continue
+			}
+			if (hub.closed || hub.ptySock.destroyed) continue
 			if ((msg.type === 'input' || msg.type === 'keys') && typeof msg.data === 'string') {
+				if (msg.data.charCodeAt(0) === 0x1b && TERMINAL_AUTO_RESPONSE_RE.test(msg.data)) {
+					continue
+				}
+				if (client.observe) {
+					// Hidden/observer tabs must never steal focus/geometry or inject stale input
+					continue
+				}
+				const wasWinner = hub.activeWinner === client
+				client.activityStamp = ++globalActivitySeq
 				const bytes = Buffer.from(msg.data, 'utf8')
 				if (bytes.length > 0 && bytes.length <= 256 * 1024) {
-					ptySock.write(encodePtyFrame(PtyFrameType.PtyInput, bytes, 1))
+					hub.ptySock.write(encodePtyFrame(PtyFrameType.PtyInput, bytes, 1))
+					if (typeof onClientInput === 'function') onClientInput(seatId, msg.data)
 					if (msg.data.includes('\r') || msg.data.includes('\n') || msg.data.includes('\x03') || msg.data.includes('\x04')) {
-						scheduleHarnessCheck(250)
+						hub.scheduleHarnessCheck(250)
 					}
 				}
+				// Only recompute geometry if this client wasn't already the active geometry owner
+				if (!wasWinner) {
+					hub.recomputeGeometry(false)
+				}
+			} else if (msg.type === 'focus') {
+				client.observe = false
+				if (typeof msg.cols === 'number' && typeof msg.rows === 'number') {
+					client.wantCols = Math.max(10, Math.min(500, Math.floor(msg.cols)))
+					client.wantRows = Math.max(4, Math.min(200, Math.floor(msg.rows)))
+				}
+				client.activityStamp = ++globalActivitySeq
+				hub.recomputeGeometry(false)
+			} else if (msg.type === 'observe') {
+				client.observe = Boolean(msg.observing)
+				if (typeof msg.cols === 'number' && typeof msg.rows === 'number') {
+					client.wantCols = Math.max(10, Math.min(500, Math.floor(msg.cols)))
+					client.wantRows = Math.max(4, Math.min(200, Math.floor(msg.rows)))
+				}
+				hub.recomputeGeometry(false)
 			} else if (msg.type === 'resize') {
-				const c = Math.max(10, Math.min(500, Math.floor(Number(msg.cols) || 120)))
-				const r = Math.max(4, Math.min(200, Math.floor(Number(msg.rows) || 36)))
-				currentCols = c
-				currentRows = r
-				for (const t of bounceTimers) clearTimeout(t)
-				bounceTimers = []
-				sendPtyResize(c, r)
+				client.observe = false
+				const nextCols = Math.max(10, Math.min(500, Math.floor(Number(msg.cols) || 120)))
+				const nextRows = Math.max(4, Math.min(200, Math.floor(Number(msg.rows) || 36)))
+				const sizeChanged = nextCols !== client.wantCols || nextRows !== client.wantRows
+				client.wantCols = nextCols
+				client.wantRows = nextRows
+				if (sizeChanged || msg.active) {
+					client.activityStamp = ++globalActivitySeq
+				}
+				hub.recomputeGeometry(false)
 			} else if (msg.type === 'scroll') {
 				const delta = Math.trunc(Number(msg.delta) || 0)
 				const c = Math.max(1, Math.min(500, Math.floor(Number(msg.col) || 1)))
@@ -723,21 +1325,15 @@ export function handleRawPtyWs(
 				payload.writeInt32BE(delta, 0)
 				payload.writeUInt16BE(c, 4)
 				payload.writeUInt16BE(r, 6)
-				ptySock.write(encodePtyFrame(PtyFrameType.PtyScroll, payload, 1))
+				hub.ptySock.write(encodePtyFrame(PtyFrameType.PtyScroll, payload, 1))
 			}
 		}
 	}
 
 	socket.on('data', handleClientData)
 	if (head && head.length > 0) handleClientData(head)
-
-	ptySock.on('error', (err) => {
-		sendWsText({ type: 'error', message: `pty.sock error: ${err.message}` })
-		shutdown()
-	})
-	ptySock.on('close', shutdown)
-	socket.on('error', shutdown)
-	socket.on('close', shutdown)
+	socket.on('error', () => client.shutdown())
+	socket.on('close', () => client.shutdown())
 }
 
 function decodeRowPlainText(buf, state) {
@@ -836,15 +1432,31 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 	const ptyParser = new PtyFrameParser()
 	const wsParser = new WsFrameParser()
 	let closed = false
+	let alive = true
 
 	const sendWsText = (obj) => {
 		if (closed || socket.destroyed) return
 		socket.write(encodeWsFrame(0x1, JSON.stringify(obj)))
 	}
 
+	const pingTimer = setInterval(() => {
+		if (closed || socket.destroyed || !alive) {
+			shutdown()
+			return
+		}
+		alive = false
+		try {
+			socket.write(encodeWsFrame(0x9, Buffer.alloc(0)))
+		} catch {
+			shutdown()
+		}
+	}, 20_000)
+	pingTimer.unref?.()
+
 	const shutdown = () => {
 		if (closed) return
 		closed = true
+		clearInterval(pingTimer)
 		if (!ptySock.destroyed) ptySock.destroy()
 		if (!socket.destroyed) socket.destroy()
 	}
@@ -903,6 +1515,7 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 			return
 		}
 		for (const frame of frames) {
+			alive = true
 			if (frame.opcode === 0x8) {
 				shutdown()
 				return
@@ -911,11 +1524,16 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 				if (!socket.destroyed) socket.write(encodeWsFrame(0x0a, frame.payload))
 				continue
 			}
+			if (frame.opcode === 0x0a) continue
 			if (frame.opcode !== 0x1) continue
 			let msg
 			try {
 				msg = JSON.parse(frame.payload.toString('utf8'))
 			} catch {
+				continue
+			}
+			if (msg.type === 'ping') {
+				sendWsText({ type: 'pong', id: msg.id ?? null, ts: Date.now() })
 				continue
 			}
 			if (ptySock.destroyed) continue

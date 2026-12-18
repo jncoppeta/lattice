@@ -13,15 +13,67 @@ const DEFAULT_PROFILE = process.env.LATTICE_OPENTUNNEL_PROFILE || 'lattice'
 let clientInstance = null
 let activeConnection = null
 let connectingPromise = null
+let intentionallyDisconnected = false
+let reconnectTimer = null
+let reconnectAttempts = 0
+let lastTargetPort = 7330
+const statusListeners = new Set()
+
 let state = {
 	profile: DEFAULT_PROFILE,
-	status: 'idle', // 'idle' | 'connecting' | 'connected' | 'error'
+	status: 'idle', // 'idle' | 'connecting' | 'reconnecting' | 'connected' | 'error'
 	stage: null,
 	hostname: null,
 	url: null,
 	tunnelId: null,
 	error: null,
 	updatedAt: null
+}
+
+function emitStatus() {
+	for (const fn of statusListeners) {
+		try {
+			fn({ ...state, connected: Boolean(activeConnection) && state.status === 'connected' })
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
+export function onHostOpenTunnelChange(fn) {
+	statusListeners.add(fn)
+	return () => statusListeners.delete(fn)
+}
+
+function scheduleAutoReconnect() {
+	if (intentionallyDisconnected || reconnectTimer) return
+	const delay = Math.round(Math.min(60_000, 1_500 * Math.pow(2, Math.min(reconnectAttempts, 6))) * (0.75 + Math.random() * 0.5))
+	reconnectAttempts += 1
+	state = { ...state, status: 'reconnecting', stage: `retrying-in-${Math.round(delay / 1000)}s`, updatedAt: Date.now() }
+	emitStatus()
+	reconnectTimer = setTimeout(() => {
+		reconnectTimer = null
+		if (intentionallyDisconnected) return
+		void establishHostOpenTunnel({ targetPort: lastTargetPort, regenerate: false }).catch(() => {
+			scheduleAutoReconnect()
+		})
+	}, delay)
+	reconnectTimer.unref?.()
+}
+
+export function onHostOpenTunnelWake() {
+	if (intentionallyDisconnected) return
+	if (!activeConnection && state.status === 'idle') return
+	if (reconnectTimer) {
+		clearTimeout(reconnectTimer)
+		reconnectTimer = null
+	}
+	reconnectAttempts = 0
+	if (!activeConnection && state.hostname) {
+		void establishHostOpenTunnel({ targetPort: lastTargetPort, regenerate: false }).catch(() => {
+			scheduleAutoReconnect()
+		})
+	}
 }
 
 function getClient() {
@@ -42,9 +94,9 @@ export async function getHostOpenTunnelStatus() {
 		const tunnelId = activeConnection?.tunnel?.id || stored?.id || state.tunnelId || null
 		return {
 			profile: state.profile,
-			status: activeConnection ? 'connected' : state.status,
+			status: state.status,
 			stage: state.stage,
-			connected: Boolean(activeConnection),
+			connected: Boolean(activeConnection) && state.status === 'connected',
 			has_identity: Boolean(stored || activeConnection),
 			tunnel_id: tunnelId,
 			hostname,
@@ -73,6 +125,12 @@ export async function getHostOpenTunnelStatus() {
 export async function establishHostOpenTunnel({ targetPort = 7330, regenerate = false } = {}) {
 	if (connectingPromise && !regenerate) {
 		return connectingPromise
+	}
+	intentionallyDisconnected = false
+	lastTargetPort = targetPort
+	if (reconnectTimer) {
+		clearTimeout(reconnectTimer)
+		reconnectTimer = null
 	}
 	const run = (async () => {
 		const client = getClient()
@@ -122,18 +180,22 @@ export async function establishHostOpenTunnel({ targetPort = 7330, regenerate = 
 					if (ev && typeof ev === 'object' && 'type' in ev) {
 						state.stage = String(ev.type)
 						state.updatedAt = Date.now()
-						if (ev.type === 'connected') state.status = 'connected'
-						else if (ev.type === 'disconnected' || ev.type === 'reconnecting') {
-							state.status = 'connecting'
+						if (ev.type === 'connected') {
+							reconnectAttempts = 0
+							state.status = 'connected'
+						} else if (ev.type === 'disconnected' || ev.type === 'reconnecting') {
+							state.status = 'reconnecting'
 						} else if (ev.type === 'stopped') {
 							if (activeConnection === conn) activeConnection = null
-							state.status = 'idle'
+							state.status = intentionallyDisconnected ? 'idle' : 'reconnecting'
 						}
+						emitStatus()
 					}
 				}
 			})
 
 			activeConnection = conn
+			reconnectAttempts = 0
 			state = {
 				...state,
 				status: 'connected',
@@ -144,11 +206,17 @@ export async function establishHostOpenTunnel({ targetPort = 7330, regenerate = 
 				error: null,
 				updatedAt: Date.now()
 			}
+			emitStatus()
 
 			conn.closed.catch(() => {}).finally(() => {
 				if (activeConnection === conn) {
 					activeConnection = null
-					if (state.status === 'connected') state.status = 'idle'
+					if (intentionallyDisconnected) {
+						state.status = 'idle'
+						emitStatus()
+					} else {
+						scheduleAutoReconnect()
+					}
 				}
 			})
 
@@ -174,6 +242,12 @@ export async function establishHostOpenTunnel({ targetPort = 7330, regenerate = 
 }
 
 export async function disconnectHostOpenTunnel({ removeIdentity = false } = {}) {
+	intentionallyDisconnected = true
+	if (reconnectTimer) {
+		clearTimeout(reconnectTimer)
+		reconnectTimer = null
+	}
+	reconnectAttempts = 0
 	if (activeConnection) {
 		try {
 			await activeConnection.close()
@@ -199,5 +273,6 @@ export async function disconnectHostOpenTunnel({ removeIdentity = false } = {}) 
 		error: null,
 		updatedAt: Date.now()
 	}
+	emitStatus()
 	return getHostOpenTunnelStatus()
 }

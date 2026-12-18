@@ -1,0 +1,180 @@
+<script lang="ts">
+	import { AlertTriangle, Laptop, Loader2, RefreshCw, WifiOff } from 'lucide-svelte';
+	import { lattice } from '$lib/state/lattice.svelte';
+
+	const RECONNECT_GRACE_MS = 2_500;
+	const RECOVERED_FLASH_MS = 2_000;
+
+	let nowTs = $state(Date.now());
+	let bannerWasVisible = $state(false);
+	let showRecovered = $state(false);
+	let retrying = $state(false);
+	let recoveredTimer: ReturnType<typeof setTimeout> | null = null;
+
+	// Live 1s ticker only while disconnected / reconnecting so countdown stays accurate
+	let comp = $derived(lattice.activeComputer);
+	let presenceDown = $derived(
+		lattice.presenceState === 'reconnecting' || lattice.presenceState === 'offline'
+	);
+	let computerDown = $derived(
+		comp.status === 'offline' ||
+			comp.status === 'reconnecting' ||
+			comp.status === 'degraded' ||
+			Boolean(lattice.activeComputerError)
+	);
+	let anyIssue = $derived(presenceDown || computerDown);
+
+	$effect(() => {
+		if (!anyIssue) return;
+		nowTs = Date.now();
+		const id = setInterval(() => {
+			nowTs = Date.now();
+		}, 1000);
+		return () => clearInterval(id);
+	});
+
+	let effectiveKind = $derived.by<'offline' | 'degraded' | 'reconnecting' | null>(() => {
+		if (lattice.presenceState === 'offline') return 'offline';
+		if (!comp.isLocal && comp.status === 'offline') return 'offline';
+		if (comp.status === 'degraded') return 'degraded';
+		if (lattice.activeComputerError && !comp.isLocal) return 'offline';
+		if (presenceDown || comp.status === 'reconnecting') {
+			// Skip grace window when switching to a remote machine that's already failing
+			if (!comp.isLocal && comp.status === 'reconnecting') return 'reconnecting';
+			const lostAt = lattice.presenceLostAt ?? nowTs;
+			if (nowTs - lostAt >= RECONNECT_GRACE_MS) return 'reconnecting';
+			return null;
+		}
+		if (lattice.activeComputerError) return 'degraded';
+		return null;
+	});
+
+	$effect(() => {
+		if (effectiveKind) {
+			bannerWasVisible = true;
+			showRecovered = false;
+			if (recoveredTimer) {
+				clearTimeout(recoveredTimer);
+				recoveredTimer = null;
+			}
+		} else if (bannerWasVisible && !anyIssue) {
+			bannerWasVisible = false;
+			showRecovered = true;
+			if (recoveredTimer) clearTimeout(recoveredTimer);
+			recoveredTimer = setTimeout(() => {
+				showRecovered = false;
+				recoveredTimer = null;
+			}, RECOVERED_FLASH_MS);
+		}
+	});
+
+	let retrySeconds = $derived.by(() => {
+		const deadline = !comp.isLocal && comp.retryDeadlineAt ? comp.retryDeadlineAt : lattice.presenceRetryAt;
+		if (!deadline) return null;
+		const sec = Math.ceil((deadline - nowTs) / 1000);
+		return sec > 0 ? sec : null;
+	});
+
+	let detailText = $derived.by(() => {
+		if (lattice.presenceState === 'offline') {
+			return lattice.presenceError || 'Network offline — waiting for connection';
+		}
+		if (!comp.isLocal && comp.lastError) return comp.lastError;
+		if (lattice.activeComputerError) return lattice.activeComputerError;
+		if (lattice.presenceError) return lattice.presenceError;
+		return null;
+	});
+
+	async function handleRetry() {
+		if (retrying) return;
+		retrying = true;
+		try {
+			await lattice.retryActiveConnection();
+		} finally {
+			setTimeout(() => {
+				retrying = false;
+			}, 400);
+		}
+	}
+</script>
+
+{#if effectiveKind}
+	<div
+		role="status"
+		aria-live="polite"
+		data-connection-banner={effectiveKind}
+		class="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] {effectiveKind ===
+		'offline'
+			? 'border-red-500/25 bg-red-950/45 text-red-200'
+			: effectiveKind === 'degraded'
+				? 'border-yellow-500/25 bg-yellow-950/35 text-yellow-200'
+				: 'border-amber-500/25 bg-amber-950/35 text-amber-200'}"
+	>
+		<div class="flex min-w-0 items-center gap-2">
+			{#if effectiveKind === 'offline'}
+				<WifiOff class="h-3.5 w-3.5 shrink-0 text-red-400" />
+			{:else if effectiveKind === 'degraded'}
+				<AlertTriangle class="h-3.5 w-3.5 shrink-0 text-yellow-400" />
+			{:else}
+				<Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-amber-400" />
+			{/if}
+
+			<span class="truncate font-medium">
+				{#if effectiveKind === 'offline'}
+					Connection lost to {comp.label}
+				{:else if effectiveKind === 'degraded'}
+					{comp.label}: bridge reachable, daemon offline
+				{:else}
+					Reconnecting to {comp.label}…
+				{/if}
+			</span>
+
+			{#if detailText}
+				<span class="hidden truncate font-mono text-[10px] opacity-80 sm:inline">
+					· {detailText}
+				</span>
+			{/if}
+
+			{#if retrySeconds !== null}
+				<span class="shrink-0 font-mono text-[10px] opacity-75">
+					(retry in {retrySeconds}s)
+				</span>
+			{/if}
+		</div>
+
+		<div class="flex shrink-0 items-center gap-1.5">
+			<button
+				type="button"
+				onclick={() => void handleRetry()}
+				disabled={retrying}
+				data-connection-retry
+				class="flex h-6 items-center gap-1 rounded border border-white/15 bg-white/10 px-2 text-[10px] font-medium text-ink transition-colors hover:bg-white/20 disabled:opacity-50"
+			>
+				<RefreshCw class="h-3 w-3 {retrying ? 'animate-spin' : ''}" />
+				Retry now
+			</button>
+
+			{#if !comp.isLocal}
+				<button
+					type="button"
+					onclick={() => lattice.useLocalComputer()}
+					data-connection-back-local
+					class="flex h-6 items-center gap-1 rounded border border-white/15 bg-black/25 px-2 text-[10px] font-medium text-ink-muted transition-colors hover:bg-black/40 hover:text-ink"
+				>
+					<Laptop class="h-3 w-3" />
+					Back to local
+				</button>
+			{/if}
+		</div>
+	</div>
+{:else if showRecovered}
+	<div
+		role="status"
+		aria-live="polite"
+		data-connection-banner="recovered"
+		class="flex shrink-0 items-center justify-center gap-1.5 border-b border-emerald-500/25 bg-emerald-950/40 px-3 py-1 text-[11px] font-medium text-emerald-300"
+	>
+		<span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+		Reconnected to {comp.label}
+	</div>
+{/if}

@@ -94,6 +94,8 @@ export interface Agent {
 	paneId: string;
 }
 
+export type MachineHealthStatus = 'connected' | 'reconnecting' | 'degraded' | 'offline';
+
 export interface Computer {
 	id: string;
 	label: string;
@@ -101,11 +103,18 @@ export interface Computer {
 	isLocal: boolean;
 	mode: 'local' | 'ssh' | 'opentunnel';
 	tunnelOpen?: boolean;
+	status?: MachineHealthStatus;
+	daemonOk?: boolean;
+	latencyMs?: number | null;
+	lastError?: string | null;
+	retryInMs?: number | null;
+	retryDeadlineAt?: number | null;
+	lastSeenAt?: number | null;
 }
 
 export interface HostOpenTunnelStatus {
 	profile: string;
-	status: 'idle' | 'connecting' | 'connected' | 'error';
+	status: 'idle' | 'connecting' | 'reconnecting' | 'connected' | 'error';
 	stage: string | null;
 	connected: boolean;
 	has_identity: boolean;
@@ -164,4 +173,57 @@ export interface PromptDialogState {
 export interface ToastItem {
 	id: string;
 	title: string;
+}
+
+export interface EnrolledDevice {
+	id: string;
+	label: string;
+	kind: 'phone' | 'computer';
+	color: string;
+	created_at: string | null;
+	last_seen_at: string | null;
+	current?: boolean;
+	online_sessions?: number;
+}
+
+export interface PairingCodeState {
+	active: boolean;
+	id?: string;
+	code?: string;
+	formatted_code?: string;
+	expires_at?: string;
+	pair_url?: string;
+	remaining_ms?: number;
+}
+
+export interface AuthMeState {
+	authenticated: boolean;
+	via: 'device' | 'local' | 'open' | null;
+	device: EnrolledDevice | null;
+	gate_closed: boolean;
+	pairing_required: boolean;
+}
+
+export interface PresenceViewer {
+	sessionId: string;
+	name: string;
+	color: string;
+	deviceId: string | null;
+	deviceLabel: string;
+	deviceKind: 'phone' | 'computer';
+	workspaceId: string;
+	tabId: string;
+	paneId: string;
+	target: string;
+	lens: PaneLens;
+	active: boolean;
+	connectedAt: string;
+}
+
+export interface ServerAgentStatus {
+	state: 'idle' | 'working' | 'blocked' | 'done' | 'error';
+	kind?: string;
+	message?: string;
+	program?: string;
+	updatedAt?: number;
 }
