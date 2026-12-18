@@ -110,6 +110,10 @@ export function extractClipboardFiles(
 		}
 	};
 
+	// `items` and `files` are two views of the SAME clipboard payload. Each `getAsFile()` /
+	// `files[i]` access mints a fresh File whose `lastModified` is "now", so cross-source dedupe by
+	// timestamp is unreliable (one image would intermittently upload twice). Use `items` when it
+	// yields any files and fall back to `files` only when it does not.
 	const items = clipboardData.items;
 	if (items && items.length > 0) {
 		for (let i = 0; i < items.length; i++) {
@@ -121,7 +125,7 @@ export function extractClipboardFiles(
 	}
 
 	const fileList = clipboardData.files;
-	if (fileList && fileList.length > 0) {
+	if (collected.length === 0 && fileList && fileList.length > 0) {
 		for (let i = 0; i < fileList.length; i++) {
 			pushFile(fileList[i]);
 		}

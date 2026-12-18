@@ -110,6 +110,26 @@ test('extractClipboardFiles and shouldPreferClipboardFiles handle images, files,
 	assert.equal(extracted[0].name, 'shot.png');
 	assert.equal(extracted[1].name, 'clipboard.webp');
 
+	// One pasted image is exposed twice. Each lookup stamps lastModified with "now",
+	// so a clock tick between them must not upload the image a second time.
+	const bytes = new Uint8Array([1, 2, 3, 4]);
+	const fromItems = new File([bytes], 'image.png', { type: 'image/png', lastModified: 1_700_000_000_000 });
+	const fromFiles = new File([bytes], 'image.png', { type: 'image/png', lastModified: 1_700_000_000_001 });
+	const once = extractClipboardFiles({
+		items: [{ kind: 'file', getAsFile: () => fromItems }],
+		files: [fromFiles]
+	});
+	assert.equal(once.length, 1);
+	assert.equal(once[0], fromItems);
+
+	// Screenshot tools that only fill `files` still attach that image.
+	const filesOnly = extractClipboardFiles({
+		items: [{ kind: 'string', getAsFile: () => null }],
+		files: [fromFiles]
+	});
+	assert.equal(filesOnly.length, 1);
+	assert.equal(filesOnly[0], fromFiles);
+
 	// Pure image paste
 	assert.equal(shouldPreferClipboardFiles({ getData: () => '' }, [png]), true);
 	// Browser "Copy image" with image URL or filename in text/plain
