@@ -17,6 +17,7 @@
 		MoreHorizontal,
 		Plus,
 		RefreshCw,
+		Repeat,
 		Rows2,
 		Server,
 		Settings,
@@ -893,6 +894,26 @@
 				onclick={() => {
 					settingsOpen = false;
 					metricsOpen = false;
+					void lattice.openWatchModal(lattice.activePane?.id || null);
+				}}
+				data-watch-modal-btn
+				class="relative flex h-7 w-7 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
+				aria-label="Timed watches and loops"
+				title="Timed watches & loops ({lattice.watches.filter((w) => w.status === 'running').length} active)"
+			>
+				<Repeat class="h-3.5 w-3.5" />
+				{#if lattice.watches.some((w) => w.status === 'running')}
+					<span
+						class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full {lattice.watchesGlobalEnabled ? 'bg-emerald-500' : 'bg-ink-dim'}"
+					></span>
+				{/if}
+			</button>
+
+			<button
+				type="button"
+				onclick={() => {
+					settingsOpen = false;
+					metricsOpen = false;
 					void lattice.openDevicesModal();
 				}}
 				class="flex h-7 w-7 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
@@ -932,6 +953,14 @@
 			<div
 				class="absolute bottom-11 left-2 z-40 w-52 rounded-md border border-border-strong bg-elevated p-1 text-xs shadow-xl"
 			>
+				<button
+					type="button"
+					onclick={() => runSetting(() => void lattice.openWatchModal(lattice.activePane?.id || null))}
+					class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-ink hover:bg-hover"
+				>
+					<Repeat class="h-3.5 w-3.5 text-ink-muted" />
+					<span>Timed watches &amp; loops</span>
+				</button>
 				<button
 					type="button"
 					onclick={() => runSetting(() => void lattice.openDevicesModal())}

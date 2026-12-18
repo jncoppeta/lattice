@@ -246,6 +246,7 @@
 			if (lattice.promptDialog) lattice.closePromptDialog();
 			if (lattice.managingComputerId) lattice.closeMachineModal();
 			if (lattice.devicesModalOpen) lattice.closeDevicesModal();
+			if (lattice.watchModalOpen) lattice.closeWatchModal();
 			if (lattice.paletteOpen) lattice.paletteOpen = false;
 			if (lattice.addComputerOpen) lattice.addComputerOpen = false;
 			if (lattice.isMobile && lattice.sidebarOpen) lattice.sidebarOpen = false;
@@ -719,6 +720,11 @@
 	{#if lattice.devicesModalOpen || lattice.pairingRequired}
 		{#await import('$lib/components/DevicesModal.svelte') then { default: DevicesModal }}
 			<DevicesModal />
+		{/await}
+	{/if}
+	{#if lattice.watchModalOpen}
+		{#await import('$lib/components/WatchModal.svelte') then { default: WatchModal }}
+			<WatchModal />
 		{/await}
 	{/if}
 	<PromptDialog />

@@ -9,6 +9,7 @@
 		MoreHorizontal,
 		Paperclip,
 		Plus,
+		Repeat,
 		User,
 		X,
 		ZoomIn,
@@ -66,6 +67,9 @@
 
 	let ownerWs = $derived(ws ?? lattice.activeWorkspace);
 	let ownerTab = $derived(tab ?? lattice.activeTab);
+	let paneWatches = $derived(lattice.watchesForSeat(pane.id));
+	let hasRunningWatch = $derived(paneWatches.some((w) => w.status === 'running'));
+	let totalWatchTicks = $derived(paneWatches.reduce((acc, w) => acc + (w.tick_count || 0), 0));
 
 	let terminalApi: TerminalPaneApi | null = null;
 	let fileInputEl: HTMLInputElement | null = null;
@@ -366,6 +370,24 @@
 					class="hidden shrink-0 rounded bg-elevated px-2 py-0.5 text-[11px] text-ink-muted hover:text-ink sm:inline-flex"
 				>
 					Use local
+				</button>
+			{/if}
+
+			{#if paneWatches.length > 0}
+				<button
+					type="button"
+					onclick={(e) => {
+						e.stopPropagation();
+						void lattice.openWatchModal(pane.id);
+					}}
+					data-pane-watch-pill
+					class="flex h-6 shrink-0 items-center gap-1 rounded border px-1.5 font-mono text-[10px] transition-colors {hasRunningWatch && lattice.watchesGlobalEnabled
+						? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/15'
+						: 'border-border-subtle bg-elevated text-ink-muted hover:text-ink'}"
+					title="{paneWatches.length} timed watch(es) on this pane — click to manage or toggle ON/OFF"
+				>
+					<Repeat class="h-3 w-3 shrink-0" />
+					<span>{totalWatchTicks}t</span>
 				</button>
 			{/if}
 

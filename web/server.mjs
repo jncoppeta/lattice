@@ -65,6 +65,15 @@ import { createDeviceRegistry } from './devices.mjs'
 import { createPresenceHub } from './presence.mjs'
 import { AgentStatusTracker, extractOscSignalsFromRawChunk } from './agent-status.mjs'
 import { createControlBus } from './control-bus.mjs'
+import { syncHarnessIntegrations } from './harness-integration.mjs'
+
+if (process.env.LATTICE_SKIP_HARNESS_SYNC !== '1') {
+	try {
+		syncHarnessIntegrations()
+	} catch {
+		/* non-fatal startup sync */
+	}
+}
 
 const bridge = new URL(process.env.LATTICE_BRIDGE_URL || 'http://127.0.0.1:7327')
 const bindHost = String(process.env.LATTICE_HOST || process.env.HOST || '127.0.0.1').trim() || '127.0.0.1'
@@ -499,7 +508,15 @@ const presence = createPresenceHub({
 	devices,
 	getAgentStatuses: () => agentStatus.snapshot(),
 	getMachineStates: () => (machineSupervisor ? machineSupervisor.snapshot() : {}),
-	getDags: () => (controlBusRef ? controlBusRef.getDagMap() : {})
+	getDags: () => (controlBusRef ? controlBusRef.getDagMap() : {}),
+	getWatches: () =>
+		controlBusRef
+			? {
+					global_enabled: controlBusRef.isWatchesEnabled(),
+					watches: controlBusRef.getWatches(),
+					kills: controlBusRef.getWatchKills()
+				}
+			: { global_enabled: true, watches: [], kills: [] }
 })
 machineSupervisor = createMachineSupervisor({
 	getMachines: () => readTunnels(),
@@ -1058,6 +1075,9 @@ const server = http.createServer(async (req, res) => {
 					rev: controlBus.getSessionRev(),
 					session: sessionDoc,
 					viewers: presence.snapshotViewers(),
+					watches: controlBus.getWatches(),
+					watchKills: controlBus.getWatchKills(),
+					watchesEnabled: controlBus.isWatchesEnabled(),
 					machines: {
 						local: {
 							id: 'local',

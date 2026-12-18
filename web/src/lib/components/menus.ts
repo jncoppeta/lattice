@@ -242,6 +242,11 @@ export function openPaneMenu(
 					onConfirm: (next) => lattice.renamePane(target, next)
 				});
 			}
+		},
+		{
+			id: 'pane-watch-loop',
+			label: 'Timed watch / loop…',
+			onSelect: () => void lattice.openWatchModal(pane.id)
 		}
 	];
 

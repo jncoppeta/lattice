@@ -52,6 +52,7 @@ import {
 } from './agent-comms.mjs'
 import { saveAttachment } from './attachments.mjs'
 import { createDagStore } from './dag-store.mjs'
+import { createWatchStore } from './watch-store.mjs'
 import {
 	clampSplitRatio,
 	closePaneInDoc,
@@ -420,6 +421,7 @@ export function createControlBus({
 		return next
 	}
 
+	let watchStore = null
 	// Per-agent 0ms Live Task DAG store (~2µs/mutation, standardized ~/.local/share/lattice/dags/<seat_id>.dag.json!)
 	const dagStore = createDagStore({
 		shouldEmitSnapshot: () => Boolean(presence && presence.snapshotViewers().length > 0),
@@ -428,6 +430,9 @@ export function createControlBus({
 				presence?.broadcastDagUpdate?.(ev)
 			}
 			const sum = ev.summary || ev.dag
+			if (watchStore && ev.seat_id && sum) {
+				watchStore.noteDagUpdate(ev.seat_id, sum)
+			}
 			if (eventSubscribers.size > 0 || sseSubscribers.size > 0) {
 				emitBusEvent({
 					kind: ev.event,
@@ -441,6 +446,72 @@ export function createControlBus({
 			}
 		}
 	})
+
+	// Native Shepard-grade + event-driven Timed Watch / Goal Loop Engine (`lattice.watch/v1`)
+	watchStore = createWatchStore({
+		resolvePane: async (seatId) => {
+			const doc = await getEnrichedSession({ fresh: false })
+			const flat = listFlatPanes(doc)
+			const pn = flat.find((x) => x.seat_id === seatId)
+			if (!pn) return null
+			const live = pn.live_program || pn.program || 'sh'
+			return { ...pn, is_agent: isCodingHarness(live) }
+		},
+		getLiveSeatIds: async () => {
+			const doc = await getEnrichedSession({ fresh: true, skipProc: true }).catch(() => null)
+			if (!doc || !Array.isArray(doc.workspaces) || doc.workspaces.length === 0) return []
+			return listFlatPanes(doc).map((pn) => pn.seat_id)
+		},
+		deliverPrompt: async (seatId, text, { pane }) => {
+			const live = String(pane?.live_program || pane?.program || 'sh').toLowerCase()
+			const isShell = ['sh', 'bash', 'zsh', 'fish', 'dash'].includes(live)
+			await tellSeat(seatId, text, {
+				raw: false,
+				submit: true,
+				settleMs: isShell ? 0 : 120,
+				isShell
+			})
+		},
+		readScreen: async (seatId, lines = 60) => {
+			const out = await readSeatScreenLines(seatId, { runtimeDir, lines }).catch(() => null)
+			return out?.lines || []
+		},
+		getDagForSeat: (seatId) => {
+			try {
+				return dagStore.getPaneDag(seatId, { format: 'full' })?.dag || null
+			} catch {
+				return null
+			}
+		},
+		onNotify: (n) => {
+			presence?.broadcastNotification?.({
+				id: `watch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+				seatId: n.seat_id || null,
+				target: n.target || null,
+				kind: n.kind || 'info',
+				headline: n.headline || 'Watch update',
+				title: n.title || '',
+				message: n.message || '',
+				ts: Date.now()
+			})
+		},
+		onChange: (ev) => {
+			presence?.broadcastWatchesUpdate?.(ev)
+			if (eventSubscribers.size > 0 || sseSubscribers.size > 0) {
+				emitBusEvent({
+					kind: ev.kind,
+					rev: ev.rev,
+					watch_id: ev.id || ev.watch_id || null
+				})
+			}
+		}
+	})
+
+	if (agentStatus && typeof agentStatus.subscribe === 'function') {
+		agentStatus.subscribe((seatId, st) => {
+			watchStore?.noteAgentStatusChange?.(seatId, st?.state)
+		})
+	}
 
 	/**
 	 * Lightweight projection of SessionDoc for WebUI HTTP/WS pushes: strips redundant `pane.screen`
@@ -597,6 +668,7 @@ export function createControlBus({
 						if (pmeta.cols) pane.cols = pmeta.cols
 						if (pmeta.rows) pane.rows = pmeta.rows
 						if (pmeta.name) pane.name = pmeta.name
+						if (pmeta.cwd) pane.cwd = pmeta.cwd
 					} else if (pane.name) {
 						// Seed layout-state meta if session.json already has a persisted pane name
 						paneLayoutMeta.set(pane.seat_id, { name: String(pane.name).trim() })
@@ -922,6 +994,8 @@ export function createControlBus({
 		saveSessionDoc(doc)
 		recordCurrentSessionMtime()
 		if (Array.isArray(result?.closed_seats)) {
+			// Immediately stop any active/paused watches targeting closed panes (0ms!)
+			watchStore?.noteSeatsClosed?.(result.closed_seats, 'target pane closed')
 			for (const sid of result.closed_seats) {
 				closeSeatHub(sid)
 				dagStore.deletePaneDag(sid)
@@ -1711,12 +1785,14 @@ export function createControlBus({
 				const wsId = wsObj.id
 				const program = normalizeHarnessAlias(p.program) || String(p.program || 'sh').trim() || 'sh'
 				const wsCwd = wsObj.cwd && wsObj.cwd !== '/' ? wsObj.cwd : ''
-				const effectiveCwd = String(p.cwd || '').trim() || wsCwd || os.homedir()
+				const explicitCwd = String(p.cwd || '').trim()
+				const effectiveCwd = explicitCwd || wsCwd || os.homedir()
+				const needsCustomCwd = Boolean(explicitCwd && explicitCwd !== wsCwd)
 				const beforeTabPids = new Set(listLatticedChildPids())
 				const res = await rpcClient.call('session.tab.open', {
 					workspace_id: wsId,
 					name: p.name || (program === 'sh' ? 'shell' : program),
-					program,
+					program: needsCustomCwd ? 'sh' : program,
 					cwd: effectiveCwd
 				})
 				recordCurrentSessionMtime()
@@ -1727,6 +1803,24 @@ export function createControlBus({
 				const seatId = res.seat_id || pane?.seat_id || null
 				if (seatId) {
 					await bindNewSeatPid(seatId, beforeTabPids)
+					if (needsCustomCwd) {
+						paneLayoutMeta.set(seatId, { ...(paneLayoutMeta.get(seatId) || {}), cwd: effectiveCwd })
+						if (pane) {
+							pane.cwd = effectiveCwd
+							pane.live_program = program
+						}
+						persistLayoutState()
+						const escapedCwd = effectiveCwd.replace(/'/g, "'\\''")
+						const launchCmd = program === 'sh' ? `cd '${escapedCwd}'\r` : `cd '${escapedCwd}' && exec ${program}\r`
+						await writeToSeatFast(seatId, Buffer.from(launchCmd, 'utf8'), { runtimeDir })
+						if (program !== 'sh') {
+							setTimeout(() => {
+								void getEnrichedSession({ fresh: true })
+									.then((d) => publishSessionChange('harness_changed', { seat_id: seatId }, { prebuiltDoc: d }))
+									.catch(() => {})
+							}, 900)
+						}
+					}
 				}
 				return {
 					docAfter: docInner,
@@ -1735,6 +1829,7 @@ export function createControlBus({
 						tab_id: res.tab_id,
 						pane_id: pane?.id || null,
 						seat_id: seatId,
+						cwd: effectiveCwd,
 						target: wsId && res.tab_id && pane?.id ? `${wsId}:${res.tab_id}:${pane.id}` : res.tab_id
 					}
 				}
@@ -2997,7 +3092,10 @@ export function createControlBus({
 					if (agents.length === 1) return resolvePaneTarget(doc, agents[0].seat_id)
 					const workingAgents = agents.filter((pn) => (agentStatus?.get(pn.seat_id)?.state || pn.state) === 'working')
 					if (workingAgents.length === 1) return resolvePaneTarget(doc, workingAgents[0].seat_id)
-					const hints = (workingAgents.length > 0 ? workingAgents : agents)
+					const callerCwd = String(p._caller_cwd || '').trim()
+					const cwdPeers = callerCwd ? agents.filter((pn) => pn.cwd === callerCwd) : []
+					const pool = cwdPeers.length > 0 ? cwdPeers : workingAgents.length > 0 ? workingAgents : agents
+					const hints = pool
 						.slice(0, 6)
 						.map((pn) => `-t ${pn.name || pn.tab_name || pn.target} (${pn.target})`)
 						.join(', ')
@@ -3015,6 +3113,16 @@ export function createControlBus({
 				return resolveTargetOrThrow(doc, q, getCaller()?.seat_id || null, { allowSelf: true })
 			}
 
+			const GENERIC_SHELL_NAMES = new Set(['shell', 'sh', 'bash', 'zsh', 'fish', 'dash'])
+			const agentLabelForPane = (pn) => {
+				const custom = String(pn.name || '').trim()
+				if (custom) return custom
+				const live = String(pn.live_program || pn.program || '').trim()
+				const tab = String(pn.tab_name || '').trim()
+				if (tab && !GENERIC_SHELL_NAMES.has(tab.toLowerCase())) return tab
+				return live || tab || 'shell'
+			}
+
 			if (method === 'dag.reset') {
 				const pane = resolveDagPane(p.target || p.seat_id || p.dag_id)
 				return dagStore.resetPaneDag(pane.seat_id, {
@@ -3023,7 +3131,7 @@ export function createControlBus({
 					meta: {
 						target: pane.target,
 						workspace_id: pane.workspace_id,
-						agent: pane.name || pane.tab_name || pane.live_program || pane.program
+						agent: agentLabelForPane(pane)
 					}
 				})
 			}
@@ -3038,7 +3146,7 @@ export function createControlBus({
 				return dagStore.clearPaneDag(pane.seat_id, {
 					target: pane.target,
 					workspace_id: pane.workspace_id,
-					agent: pane.name || pane.tab_name || pane.live_program || pane.program
+					agent: agentLabelForPane(pane)
 				})
 			}
 
@@ -3052,7 +3160,7 @@ export function createControlBus({
 					dstMeta: {
 						target: dstPane.target,
 						workspace_id: dstPane.workspace_id,
-						agent: dstPane.name || dstPane.tab_name || dstPane.live_program || dstPane.program
+						agent: agentLabelForPane(dstPane)
 					}
 				})
 			}
@@ -3071,7 +3179,7 @@ export function createControlBus({
 			const meta = {
 				target: pane.target,
 				workspace_id: pane.workspace_id,
-				agent: pane.name || pane.tab_name || pane.live_program || pane.program
+				agent: agentLabelForPane(pane)
 			}
 			if (method === 'dag.path') {
 				const d = dagStore.ensurePaneDag(pane.seat_id, meta)
@@ -3159,6 +3267,270 @@ export function createControlBus({
 			}
 		}
 
+		// ── Native Timed Goal Watches / Loops (`watch.*`) ──────────────────────
+		if (method.startsWith('watch.')) {
+			const doc = await getEnrichedSession()
+			const resolveWatchPane = (rawTarget, allowSelf = true) => {
+				const q = String(rawTarget || '').trim()
+				if (!q) throw new Error('target pane is required (see `lattice watch panes`)')
+				const caller = resolveCallerSeat(doc, p)
+				const resolved = resolveTargetOrThrow(doc, q, caller?.seat_id || null, { allowSelf })
+				const flat = listFlatPanes(doc)
+				const pn = flat.find((x) => x.seat_id === resolved.seat_id)
+				if (!pn) throw new Error(`unknown target pane: ${q}`)
+				return { ...pn, is_agent: isCodingHarness(pn.live_program || pn.program) }
+			}
+			const actorTag = () => {
+				const caller = resolveCallerSeat(doc, p)
+				return caller ? caller.target : String(p.actor || 'cli')
+			}
+
+			if (method === 'watch.panes' || method === 'watch.list_all') {
+				const flat = listFlatPanes(doc).map((pn) => {
+					const isAg = isCodingHarness(pn.live_program || pn.program)
+					return {
+						...pn,
+						is_agent: isAg,
+						hint: isAg
+							? `lattice watch start ${pn.name || pn.target} --goal "..." --message "..." --interval 3m`
+							: `launch agent first or pass --allow-shell (${pn.target})`
+					}
+				})
+				const q = String(p.search || p.query || '').trim()
+				if (q) {
+					const matches = flat
+						.map((pn) => ({ pn, score: fuzzyScorePane(pn, q) }))
+						.filter((x) => x.score >= 300)
+						.sort((a, b) => b.score - a.score)
+						.map((x) => ({ ...x.pn, match_score: x.score }))
+					return { query: q, panes_total: flat.length, matches }
+				}
+				return {
+					panes_total: flat.length,
+					workspaces: (doc.workspaces || []).map((ws) => ({
+						id: ws.id,
+						name: ws.name || ws.id,
+						cwd: ws.cwd || '',
+						tabs: (ws.tabs || []).map((tab) => ({
+							id: tab.id,
+							name: tab.name || tab.id,
+							panes: flat.filter((pn) => pn.workspace_id === ws.id && pn.tab_id === tab.id)
+						}))
+					})),
+					panes: flat
+				}
+			}
+
+			if (method === 'watch.start') {
+				const pane = resolveWatchPane(p.target || p.seat_id, true)
+				const watch = watchStore.startWatch({
+					id: p.id || '',
+					pane,
+					message: p.message || '',
+					steps: Array.isArray(p.steps) ? p.steps : [],
+					step_loop: p.step_loop || 'once',
+					goal: p.goal ?? null,
+					interval: p.interval ?? p.interval_secs ?? 600,
+					mode: p.on_idle ? 'on-idle' : p.mode || 'interval',
+					ttl: p.ttl ?? null,
+					max_ticks: p.max_ticks ?? null,
+					max_misses: p.max_misses ?? 5,
+					no_initial_tick: Boolean(p.no_initial_tick),
+					until_dag_done: Boolean(p.until_dag_done),
+					stop_on_regex: p.stop_on || p.stop_on_regex || null,
+					allow_shell: Boolean(p.allow_shell),
+					force: Boolean(p.force),
+					actor: actorTag()
+				})
+				return { ok: true, watch }
+			}
+
+			if (method === 'watch.set') {
+				const id = String(p.id || '').trim()
+				if (!id) throw new Error('watch id is required')
+				const updates = {
+					message: p.message,
+					steps: p.steps,
+					goal: p.goal,
+					clear_goal: Boolean(p.clear_goal),
+					interval: p.interval ?? p.interval_secs,
+					ttl: p.ttl,
+					clear_ttl: Boolean(p.clear_ttl),
+					max_ticks: p.max_ticks,
+					clear_max_ticks: Boolean(p.clear_max_ticks),
+					mode: p.on_idle ? 'on-idle' : p.mode,
+					until_dag_done: p.until_dag_done
+				}
+				if (p.target) {
+					updates.pane = resolveWatchPane(p.target, true)
+				}
+				return { ok: true, watch: watchStore.setWatch(id, updates, actorTag()) }
+			}
+
+			if (method === 'watch.pause') {
+				if (p.all) return watchStore.pauseAll(p.reason || 'paused all', actorTag())
+				return { ok: true, watch: watchStore.pauseWatch(String(p.id || '').trim(), p.reason || '', actorTag()) }
+			}
+			if (method === 'watch.resume') {
+				if (p.all) return watchStore.resumeAll(actorTag())
+				return { ok: true, watch: watchStore.resumeWatch(String(p.id || '').trim(), actorTag()) }
+			}
+			if (method === 'watch.stop') {
+				if (p.all) return watchStore.stopAll(p.reason || 'stopped all', actorTag())
+				return { ok: true, watch: watchStore.stopWatch(String(p.id || '').trim(), p.reason || '', actorTag()) }
+			}
+			if (method === 'watch.on' || method === 'watch.enable') {
+				if (p.all) return watchStore.resumeAll(actorTag())
+				const id = String(p.id || '').trim()
+				const existing = watchStore.getWatch(id)
+				const pane = p.target
+					? resolveWatchPane(p.target, true)
+					: existing
+						? resolveWatchPane(existing.target_seat_id, true)
+						: null
+				return { ok: true, watch: watchStore.enableWatch(id, { pane, actor: actorTag() }) }
+			}
+			if (method === 'watch.off' || method === 'watch.disable') {
+				if (p.all) return watchStore.pauseAll(p.reason || 'turned off', actorTag())
+				return { ok: true, watch: watchStore.pauseWatch(String(p.id || '').trim(), p.reason || 'turned off', actorTag()) }
+			}
+			if (method === 'watch.toggle') {
+				const id = String(p.id || '').trim()
+				const existing = watchStore.getWatch(id)
+				let pane = null
+				if (existing && existing.status !== 'running') {
+					pane = resolveWatchPane(p.target || existing.target_seat_id, true)
+				}
+				return { ok: true, watch: watchStore.toggleWatch(id, { pane, actor: actorTag() }) }
+			}
+			if (method === 'watch.global') {
+				if (p.enabled === undefined) {
+					return { ok: true, global_enabled: watchStore.isGlobalEnabled() }
+				}
+				return { ok: true, ...watchStore.setGlobalEnabled(Boolean(p.enabled), actorTag()) }
+			}
+			if (method === 'watch.remove' || method === 'watch.rm') {
+				return { ok: true, removed: watchStore.removeWatch(String(p.id || '').trim()) }
+			}
+			if (method === 'watch.once') {
+				const res = await watchStore.tickWatch(String(p.id || '').trim(), {
+					force: Boolean(p.force),
+					actor: actorTag()
+				})
+				return { ok: true, ...res }
+			}
+			if (method === 'watch.status') {
+				const flat = listFlatPanes(doc)
+				const bySeat = new Map(flat.map((pn) => [pn.seat_id, pn]))
+				const enrich = (w) => {
+					const pn = bySeat.get(w.target_seat_id)
+					let dagSum = null
+					try {
+						const d = dagStore.getPaneDag(w.target_seat_id, { format: 'compact' })
+						if (d && d.total > 0) dagSum = { state: d.state, done: d.done, total: d.total, pct: d.pct }
+					} catch {
+						/* ignore */
+					}
+					return {
+						...w,
+						live_agent_state: pn ? pn.state : 'missing',
+						live_target: pn ? pn.target : w.target,
+						live_dag: dagSum
+					}
+				}
+				if (p.id) {
+					const w = watchStore.getWatch(String(p.id).trim())
+					if (!w) throw new Error(`watch not found: ${p.id}`)
+					return { watch: enrich(w) }
+				}
+				return {
+					rev: watchStore.getRev(),
+					global_enabled: watchStore.isGlobalEnabled(),
+					watches: watchStore.snapshotWatches().map(enrich)
+				}
+			}
+			if (method === 'watch.jobs') {
+				const flat = listFlatPanes(doc)
+				const bySeat = new Map(flat.map((pn) => [pn.seat_id, pn]))
+				return {
+					rev: watchStore.getRev(),
+					global_enabled: watchStore.isGlobalEnabled(),
+					watches: watchStore.snapshotWatches().map((w) => ({
+						...w,
+						live_agent_state: bySeat.get(w.target_seat_id)?.state || 'missing'
+					})),
+					kills: watchStore.snapshotKills()
+				}
+			}
+			if (method === 'watch.logs') {
+				const id = String(p.id || '').trim()
+				if (!id) throw new Error('watch id is required')
+				return { id, events: watchStore.readLogs(id, { lines: Number(p.lines) || 50 }) }
+			}
+			if (method === 'watch.history') {
+				return { runs: watchStore.listHistory({ id: p.id || '', limit: Number(p.limit) || 50 }) }
+			}
+			if (method === 'watch.restart') {
+				const run = watchStore.findHistoryRun(p.ref || p.id || '')
+				const targetRef = p.target || run.target_seat_id || run.target
+				const pane = resolveWatchPane(targetRef, true)
+				const nextId = p.id || run.watch_id
+				const nextInterval = p.interval ?? run.interval_secs
+				const nextTtl = p.clear_ttl ? null : p.ttl ?? run.ttl_secs
+				const nextMaxTicks = p.clear_max_ticks ? null : p.max_ticks ?? run.max_ticks
+				if (p.dry_run) {
+					return {
+						dry_run: true,
+						restarted_from: run.run_id,
+						id: nextId,
+						target: pane.target,
+						interval_secs: nextInterval,
+						ttl_secs: nextTtl,
+						max_ticks: nextMaxTicks
+					}
+				}
+				const watch = watchStore.startWatch({
+					id: nextId,
+					pane,
+					message: run.message,
+					steps: run.steps || [],
+					step_loop: run.step_loop || 'once',
+					goal: run.goal ?? null,
+					interval: nextInterval,
+					mode: run.mode || 'interval',
+					ttl: nextTtl,
+					max_ticks: nextMaxTicks,
+					max_misses: run.max_misses ?? 5,
+					no_initial_tick: Boolean(run.no_initial_tick),
+					until_dag_done: Boolean(run.until_dag_done),
+					stop_on_regex: run.stop_on_regex || null,
+					allow_shell: Boolean(run.allow_shell),
+					force: Boolean(p.force),
+					source: `restart:${run.run_id}`,
+					actor: actorTag()
+				})
+				return { ok: true, restarted_from: run.run_id, watch }
+			}
+			if (method === 'watch.kill.schedule') {
+				const rec = watchStore.scheduleKill({
+					watchId: String(p.watch_id || p.id || '').trim(),
+					inDuration: p.in || p.in_duration || null,
+					atTimestamp: p.at || p.at_timestamp || null,
+					scheduleId: p.schedule_id || p.schedule || '',
+					reason: p.reason || '',
+					dryRun: Boolean(p.dry_run),
+					actor: actorTag()
+				})
+				return { ok: true, kill: rec }
+			}
+			if (method === 'watch.kill.list') {
+				return { kills: watchStore.snapshotKills() }
+			}
+			if (method === 'watch.kill.cancel') {
+				return { ok: true, kill: watchStore.cancelKill(String(p.schedule_id || p.id || '').trim(), actorTag()) }
+			}
+		}
+
 		// ── Fallback passthrough straight over persistent control.sock ─────────
 		return rpcClient.call(method, p)
 	}
@@ -3233,12 +3605,27 @@ export function createControlBus({
 		// external control.sock mutations (falls back to slow stat check only if fs.watch fails).
 		recordCurrentSessionMtime()
 		const checkExternalSessionFile = () => {
-			if (!presence || presence.snapshotViewers().length === 0) return
+			const hasViewers = Boolean(presence && presence.snapshotViewers().length > 0)
+			const hasActiveWatches = watchStore.snapshotWatches().some((w) => w.status === 'running' || w.status === 'paused')
+			if (!hasViewers && !hasActiveWatches) return
 			try {
 				const stat = fs.statSync(defaultSessionFile())
 				if (stat.mtimeMs !== lastSeenSessionMtimeMs) {
 					lastSeenSessionMtimeMs = stat.mtimeMs
-					void publishSessionChange('external_session_change', {})
+					if (hasViewers) {
+						void publishSessionChange('external_session_change', {})
+					}
+					if (hasActiveWatches) {
+						void getEnrichedSession({ fresh: true, skipProc: true })
+							.then((doc) => {
+								if (doc?.workspaces?.length > 0) {
+									const liveIds = listFlatPanes(doc).map((pn) => pn.seat_id)
+									watchStore.reconcileLiveSeats(liveIds)
+									dagStore.pruneClosedSeats(liveIds)
+								}
+							})
+							.catch(() => {})
+					}
 				}
 			} catch {
 				/* ignore */
@@ -3366,6 +3753,7 @@ export function createControlBus({
 				/* ignore */
 			}
 		}
+		watchStore?.close?.()
 		rpcClient.close()
 	}
 
@@ -3406,6 +3794,9 @@ export function createControlBus({
 		getDags: () => dagStore.listSnapshots(),
 		getDagMap: () => dagStore.snapshotMap(),
 		getDagTemplates: () => dagStore.listTemplates(),
+		getWatches: () => watchStore.snapshotWatches(),
+		getWatchKills: () => watchStore.snapshotKills(),
+		isWatchesEnabled: () => watchStore.isGlobalEnabled(),
 		rpcClient
 	}
 }

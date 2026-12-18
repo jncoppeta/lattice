@@ -254,3 +254,61 @@ export interface DagTemplateSummary {
 	node_count: number;
 	nodes: string[];
 }
+
+export interface WatchRecord {
+	id: string;
+	run_id?: string;
+	target_seat_id: string;
+	target: string;
+	target_label: string;
+	agent_kind?: string;
+	goal: string | null;
+	message: string;
+	steps?: string[];
+	step_index?: number;
+	step_loop?: 'once' | 'hold' | 'cycle';
+	interval_secs: number;
+	mode: 'interval' | 'on-idle';
+	ttl_secs: number | null;
+	deadline_at: number | null;
+	max_ticks: number | null;
+	max_misses: number;
+	no_initial_tick: boolean;
+	until_dag_done: boolean;
+	stop_on_regex: string | null;
+	allow_shell: boolean;
+	status: 'running' | 'paused' | 'stopped' | 'expired';
+	paused_reason?: string;
+	stopped_reason?: string;
+	tick_count: number;
+	skip_count?: number;
+	miss_streak: number;
+	last_result: string;
+	next_due_at: number;
+	due_in_secs?: number | null;
+	ttl_remaining_secs?: number | null;
+	live_agent_state?: string;
+	created_at: number;
+	updated_at: number;
+}
+
+export interface WatchKillRecord {
+	id: string;
+	watch_id: string;
+	fire_at: number;
+	fire_at_iso: string;
+	fires_in_secs?: number | null;
+	reason?: string;
+	status: string;
+}
+
+export interface WatchEventRecord {
+	ts: string;
+	epoch_ms: number;
+	event: string;
+	id: string;
+	actor: string;
+	reason?: string;
+	agent_status?: string;
+	tick?: number;
+}

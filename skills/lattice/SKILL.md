@@ -1,6 +1,6 @@
 ---
 name: lattice
-description: "Control Lattice workspaces, panes, cross-agent comms, and per-agent 0ms live task DAGs (templates, rework, cloning) via `lattice` CLI."
+description: "REQUIRED whenever the user asks to make, create, build, load, update, reset, or follow a DAG, task DAG, or workflow for yourself (even without mentioning Lattice) — NEVER just print an ASCII/Mermaid DAG diagram; manage your real live per-pane DAG via `lattice dag` so it renders in the Lattice DAG UI. Also controls Lattice workspaces, panes, tabs, and cross-agent comms via `lattice` CLI."
 ---
 
 # Lattice CLI (Zero-Filler Agent Manual)
@@ -39,5 +39,15 @@ Defaults to **your own pane's DAG**; pass `-t <your-label>` when multiple OpenCo
 - `lattice dag reset [-t <target>] [--empty]` — reset DAG back to fresh state (default: strips rework clones & resets all steps to `pending`; `--empty` wipes to blank DAG)
 - `lattice dag add "d:Extra>c"` / `lattice dag status [-t <target>]` / `lattice dag list` / `lattice dag templates`
 
+## Timed Goal Watches / Loops (`lattice watch` / `lattice loop`)
+Idle-gated repeating or multi-step prompts for long-running agents (fires ONLY when target is `idle`/`done`, never interrupts `working`/`blocked`, auto-stops on pane close):
+- `lattice watch panes [--search <q>]` — tree of workspaces/tabs/panes with targeting hints
+- `lattice watch start <target> --goal "<goal>" --message "<msg>" --interval 3m [--ttl 24h] [--max-ticks 20] [--on-idle] [--until-dag-done] [--stop-on "<regex>"] [--step "P1" --step "P2"]`
+- `lattice watch on|off|toggle <id>` / `lattice watch global on|off` / `lattice watch pause|resume|stop <id> [--reason "<evidence>"]`
+- `lattice watch set <id> --message "..." [--goal "..."|--clear-goal] [--interval 5m]` / `lattice watch once <id>`
+- `lattice watch status [<id>]` / `lattice watch jobs` / `lattice watch logs <id>` / `lattice watch history` / `lattice watch restart <id>`
+- `lattice watch kill <id> --in 1h | --at <RFC3339>` — safe instance-bound one-shot stop
+- **Self-service:** when a `[lattice-watch <id>] tick N` prompt arrives and the goal is verified complete, ALWAYS stop your own watch first: `lattice watch stop <id> --reason "<evidence>"`.
+
 ## Rules
-Build (`dag set`) or load (`dag use`) your DAG right away, record concise output on `pass`/`fail`, use `rework` to fix defects, use `batch` to minimize calls/tokens. Omit `--json` on routine DAG updates (default 1-line output uses ~15 tokens); use `--json` only when reading `use`/`ready` prompts or parsing JSON. Never restart `latticed`.
+**NEVER just print an ASCII/Mermaid DAG diagram in chat when asked to make/build/follow a DAG for yourself** — always run `lattice dag set` (or `lattice dag use`) matching the exact stages requested (do not invent extra unnecessary nodes). Call `lattice dag start <id>` before doing each step (or `batch "pass:a=ok,start:b"`) so real elapsed durations are recorded and the Lattice DAG viewer updates live. Record concise output on `pass`/`fail`, use `rework` to fix defects, omit `--json` on routine DAG updates (~15 tokens; use `--json` only when reading `use`/`ready` prompts or parsing JSON). Never restart `latticed`.

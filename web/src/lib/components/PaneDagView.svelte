@@ -1135,7 +1135,7 @@
 
 						<!-- Row 3: Duration · Status -->
 						<div class="flex items-center gap-1.5 font-mono text-[10px]">
-							{#if n.duration_ms !== null && n.duration_ms !== undefined}
+							{#if n.duration_ms !== null && n.duration_ms !== undefined && n.duration_ms > 0}
 								<span class="text-ink-dim">{formatDuration(n.duration_ms)}</span>
 								<span class="text-ink-dim">·</span>
 							{/if}

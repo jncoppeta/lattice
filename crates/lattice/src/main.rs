@@ -238,6 +238,12 @@ enum Commands {
         #[command(subcommand)]
         action: DagAction,
     },
+    /// Idle-gated repeating/staged goal prompts for long-running pane agents (`watch` / `loop`)
+    #[command(alias = "loop")]
+    Watch {
+        #[command(subcommand)]
+        action: WatchAction,
+    },
     /// Push a top-center notification pill with harness logo into all connected WebUI views
     Notify {
         /// Optional pane target (w:t:p, 1:2:1, name, seat_id, or 'current')
@@ -257,7 +263,7 @@ enum Commands {
     /// Inspect active Lattice bindings (Unix sockets, TCP bus, Web HTTP/UDS, named session)
     Bindings,
     /// Stream real-time NDJSON session & agent events over bus.sock (0ms polling)
-    #[command(alias = "watch")]
+    #[command(alias = "stream")]
     Events,
     /// Persistent NDJSON stdin <-> bus.sock RPC bridge (zero per-call process spawn overhead)
     Rpc {
@@ -1168,6 +1174,243 @@ enum SeatAction {
         /// Parent Seat ID (defaults to LATTICE_SEAT_ID when called from a worker Seat)
         #[arg(long)]
         seat_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum WatchAction {
+    /// Start an idle-gated repeating or multi-step timed goal prompt on a target pane
+    Start {
+        /// Target pane (label, partial name, harness, w:t:p, or seat_id; also accepts --target)
+        target_pos: Option<String>,
+        #[arg(long = "target", short = 't')]
+        target: Option<String>,
+        /// Optional watch ID ([a-z0-9][a-z0-9_-]{0,31}); defaults to slug of goal/message
+        #[arg(long)]
+        id: Option<String>,
+        /// Repeating prompt message (required unless --step or --message-file is passed)
+        #[arg(long, short = 'm')]
+        message: Option<String>,
+        /// Read message text from file
+        #[arg(long)]
+        message_file: Option<PathBuf>,
+        /// Multi-step staged prompts (repeatable `--step "P1" --step "P2"`)
+        #[arg(long = "step")]
+        steps: Vec<String>,
+        /// Step behavior after final step: once (stop) | hold (repeat last) | cycle (loop)
+        #[arg(long, default_value = "once")]
+        step_loop: String,
+        /// Optional goal header shown on every tick
+        #[arg(long, short = 'g')]
+        goal: Option<String>,
+        /// Read goal text from file
+        #[arg(long)]
+        goal_file: Option<PathBuf>,
+        /// Tick interval (e.g. 30s, 3m, 1h, or bare seconds; default 10m)
+        #[arg(long, short = 'i', default_value = "10m")]
+        interval: String,
+        /// Reactive mode: fire immediately when target agent becomes idle/done (respecting interval cooldown)
+        #[arg(long)]
+        on_idle: bool,
+        /// Deadline duration from start (e.g. 24h)
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Stop after N prompts sent
+        #[arg(long)]
+        max_ticks: Option<u64>,
+        /// Consecutive missing-agent ticks before expiring (default 5)
+        #[arg(long, default_value_t = 5)]
+        max_misses: u64,
+        /// Wait one full interval before first tick
+        #[arg(long)]
+        no_initial_tick: bool,
+        /// Auto-stop watch as soon as the target pane's Lattice DAG reaches 100% done
+        #[arg(long)]
+        until_dag_done: bool,
+        /// Auto-stop watch when target pane screen matches this regex
+        #[arg(long)]
+        stop_on: Option<String>,
+        /// Allow targeting a plain shell pane (default refuses shell-only panes)
+        #[arg(long)]
+        allow_shell: bool,
+        /// Replace an existing running/paused watch with the same ID
+        #[arg(long, short = 'f')]
+        force: bool,
+    },
+    /// Update a running/paused watch live (no restart)
+    Set {
+        /// Watch ID (positional or --id)
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+        #[arg(long, short = 'm')]
+        message: Option<String>,
+        #[arg(long)]
+        message_file: Option<PathBuf>,
+        #[arg(long, short = 'g')]
+        goal: Option<String>,
+        #[arg(long)]
+        clear_goal: bool,
+        #[arg(long, short = 'i')]
+        interval: Option<String>,
+        #[arg(long)]
+        ttl: Option<String>,
+        #[arg(long)]
+        clear_ttl: bool,
+        #[arg(long)]
+        max_ticks: Option<u64>,
+        #[arg(long)]
+        clear_max_ticks: bool,
+        #[arg(long, short = 't')]
+        target: Option<String>,
+        #[arg(long)]
+        on_idle: Option<bool>,
+        #[arg(long)]
+        until_dag_done: Option<bool>,
+    },
+    /// Pause a watch (or --all) without losing its config
+    Pause {
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+        #[arg(long, short = 'r')]
+        reason: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Resume a paused watch (or --all) immediately
+    Resume {
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Turn a watch ON (resumes paused or re-arms stopped watch; or --all)
+    #[command(alias = "enable")]
+    On {
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+        #[arg(long, short = 't')]
+        target: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Turn a watch OFF (pauses without losing config; or --all)
+    #[command(alias = "disable")]
+    Off {
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+        #[arg(long, short = 'r')]
+        reason: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Toggle a watch ON <-> OFF
+    Toggle {
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+    },
+    /// Global master switch for all timed loops (`on`, `off`, or omit to inspect)
+    Global {
+        /// Optional state: on | off
+        state: Option<String>,
+    },
+    /// Stop a watch cleanly (target agents call this with --reason evidence when goal is met)
+    Stop {
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+        #[arg(long, short = 'r')]
+        reason: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Trigger one idle-gated tick manually (--force overrides working, never blocked/paused)
+    Once {
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+        #[arg(long, short = 'f')]
+        force: bool,
+    },
+    /// Inspect one or all watches with live agent state and live DAG summary
+    #[command(alias = "ls", alias = "list")]
+    Status {
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+    },
+    /// List all watches AND scheduled kills together
+    Jobs,
+    /// Show append-only audit event history for a watch
+    Logs {
+        id_pos: Option<String>,
+        #[arg(long = "id")]
+        id: Option<String>,
+        #[arg(long, short = 'n', default_value_t = 30)]
+        lines: usize,
+    },
+    /// List historical run snapshots
+    History {
+        #[arg(long = "id")]
+        id: Option<String>,
+        #[arg(long, short = 'n', default_value_t = 30)]
+        limit: usize,
+    },
+    /// Restart a watch from history (re-applies TTL as a fresh duration)
+    Restart {
+        /// Run ID or watch ID
+        reference: String,
+        #[arg(long, short = 't')]
+        target: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, short = 'i')]
+        interval: Option<String>,
+        #[arg(long)]
+        ttl: Option<String>,
+        #[arg(long)]
+        clear_ttl: bool,
+        #[arg(long)]
+        max_ticks: Option<u64>,
+        #[arg(long)]
+        clear_max_ticks: bool,
+        #[arg(long, short = 'f')]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List all workspaces/tabs/panes with targeting hints (--search fuzzy-finds a pane)
+    #[command(alias = "list-all")]
+    Panes {
+        #[arg(long, short = 's')]
+        search: Option<String>,
+    },
+    /// Schedule, list, or cancel safe instance-bound one-shot watch stops
+    Kill {
+        /// Watch ID, or `list` / `cancel`
+        arg1: String,
+        /// Optional schedule ID (when arg1 is `cancel`) or duration/timestamp
+        arg2: Option<String>,
+        #[arg(long = "in")]
+        in_dur: Option<String>,
+        #[arg(long = "at")]
+        at_ts: Option<String>,
+        #[arg(long)]
+        schedule: Option<String>,
+        #[arg(long, short = 'r')]
+        reason: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove a stopped/expired watch entry from active state
+    #[command(alias = "delete")]
+    Rm {
+        id: String,
     },
 }
 
@@ -2658,6 +2901,405 @@ fn try_run_fast_bus_command(
             }
             return Ok(true);
         }
+        Commands::Watch { action } => {
+            let read_opt_file = |text: &Option<String>, file: &Option<PathBuf>| -> Result<Option<String>, Box<dyn std::error::Error>> {
+                if let Some(f) = file {
+                    return Ok(Some(std::fs::read_to_string(f)?));
+                }
+                Ok(text.clone())
+            };
+            let pick_id = |pos: &Option<String>, flag: &Option<String>| -> String {
+                flag.clone().or_else(|| pos.clone()).unwrap_or_default()
+            };
+            let (resp, kind) = match action {
+                WatchAction::Start {
+                    target_pos,
+                    target,
+                    id,
+                    message,
+                    message_file,
+                    steps,
+                    step_loop,
+                    goal,
+                    goal_file,
+                    interval,
+                    on_idle,
+                    ttl,
+                    max_ticks,
+                    max_misses,
+                    no_initial_tick,
+                    until_dag_done,
+                    stop_on,
+                    allow_shell,
+                    force,
+                } => {
+                    let tgt = target
+                        .clone()
+                        .or_else(|| target_pos.clone())
+                        .map(resolve_target_arg)
+                        .unwrap_or_default();
+                    let msg_val = read_opt_file(message, message_file)?;
+                    let goal_val = read_opt_file(goal, goal_file)?;
+                    (
+                        call_session_rpc_sync(
+                            bind,
+                            "watch.start",
+                            json!({
+                                "target": tgt,
+                                "id": id,
+                                "message": msg_val,
+                                "steps": steps,
+                                "step_loop": step_loop,
+                                "goal": goal_val,
+                                "interval": interval,
+                                "on_idle": on_idle,
+                                "ttl": ttl,
+                                "max_ticks": max_ticks,
+                                "max_misses": max_misses,
+                                "no_initial_tick": no_initial_tick,
+                                "until_dag_done": until_dag_done,
+                                "stop_on": stop_on,
+                                "allow_shell": allow_shell,
+                                "force": force
+                            }),
+                        )?,
+                        "watch",
+                    )
+                }
+                WatchAction::Set {
+                    id_pos,
+                    id,
+                    message,
+                    message_file,
+                    goal,
+                    clear_goal,
+                    interval,
+                    ttl,
+                    clear_ttl,
+                    max_ticks,
+                    clear_max_ticks,
+                    target,
+                    on_idle,
+                    until_dag_done,
+                } => {
+                    let msg_val = read_opt_file(message, message_file)?;
+                    (
+                        call_session_rpc_sync(
+                            bind,
+                            "watch.set",
+                            json!({
+                                "id": pick_id(id_pos, id),
+                                "message": msg_val,
+                                "goal": goal,
+                                "clear_goal": clear_goal,
+                                "interval": interval,
+                                "ttl": ttl,
+                                "clear_ttl": clear_ttl,
+                                "max_ticks": max_ticks,
+                                "clear_max_ticks": clear_max_ticks,
+                                "target": target.clone().map(resolve_target_arg),
+                                "on_idle": on_idle,
+                                "until_dag_done": until_dag_done
+                            }),
+                        )?,
+                        "watch",
+                    )
+                }
+                WatchAction::Pause { id_pos, id, reason, all } => (
+                    call_session_rpc_sync(bind, "watch.pause", json!({ "id": pick_id(id_pos, id), "reason": reason, "all": all }))?,
+                    if *all { "json" } else { "watch" },
+                ),
+                WatchAction::Resume { id_pos, id, all } => (
+                    call_session_rpc_sync(bind, "watch.resume", json!({ "id": pick_id(id_pos, id), "all": all }))?,
+                    if *all { "json" } else { "watch" },
+                ),
+                WatchAction::On { id_pos, id, target, all } => (
+                    call_session_rpc_sync(bind, "watch.on", json!({ "id": pick_id(id_pos, id), "target": target.clone().map(resolve_target_arg), "all": all }))?,
+                    if *all { "json" } else { "watch" },
+                ),
+                WatchAction::Off { id_pos, id, reason, all } => (
+                    call_session_rpc_sync(bind, "watch.off", json!({ "id": pick_id(id_pos, id), "reason": reason, "all": all }))?,
+                    if *all { "json" } else { "watch" },
+                ),
+                WatchAction::Toggle { id_pos, id } => (
+                    call_session_rpc_sync(bind, "watch.toggle", json!({ "id": pick_id(id_pos, id) }))?,
+                    "watch",
+                ),
+                WatchAction::Global { state } => {
+                    let enabled = state.as_deref().map(|s| matches!(s.to_lowercase().as_str(), "on" | "true" | "1" | "enable" | "enabled"));
+                    (
+                        call_session_rpc_sync(bind, "watch.global", json!({ "enabled": enabled }))?,
+                        "global",
+                    )
+                }
+                WatchAction::Stop { id_pos, id, reason, all } => (
+                    call_session_rpc_sync(bind, "watch.stop", json!({ "id": pick_id(id_pos, id), "reason": reason, "all": all }))?,
+                    if *all { "json" } else { "watch" },
+                ),
+                WatchAction::Once { id_pos, id, force } => (
+                    call_session_rpc_sync(bind, "watch.once", json!({ "id": pick_id(id_pos, id), "force": force }))?,
+                    "once",
+                ),
+                WatchAction::Status { id_pos, id } => {
+                    let wid = pick_id(id_pos, id);
+                    (
+                        call_session_rpc_sync(bind, "watch.status", json!({ "id": if wid.is_empty() { Value::Null } else { Value::String(wid) } }))?,
+                        "status",
+                    )
+                }
+                WatchAction::Jobs => (call_session_rpc_sync(bind, "watch.jobs", json!({}))?, "jobs"),
+                WatchAction::Logs { id_pos, id, lines } => (
+                    call_session_rpc_sync(bind, "watch.logs", json!({ "id": pick_id(id_pos, id), "lines": lines }))?,
+                    "logs",
+                ),
+                WatchAction::History { id, limit } => (
+                    call_session_rpc_sync(bind, "watch.history", json!({ "id": id, "limit": limit }))?,
+                    "history",
+                ),
+                WatchAction::Restart {
+                    reference,
+                    target,
+                    id,
+                    interval,
+                    ttl,
+                    clear_ttl,
+                    max_ticks,
+                    clear_max_ticks,
+                    force,
+                    dry_run,
+                } => (
+                    call_session_rpc_sync(
+                        bind,
+                        "watch.restart",
+                        json!({
+                            "ref": reference,
+                            "target": target.clone().map(resolve_target_arg),
+                            "id": id,
+                            "interval": interval,
+                            "ttl": ttl,
+                            "clear_ttl": clear_ttl,
+                            "max_ticks": max_ticks,
+                            "clear_max_ticks": clear_max_ticks,
+                            "force": force,
+                            "dry_run": dry_run
+                        }),
+                    )?,
+                    if *dry_run { "json" } else { "watch" },
+                ),
+                WatchAction::Panes { search } => (
+                    call_session_rpc_sync(bind, "watch.panes", json!({ "search": search }))?,
+                    "panes",
+                ),
+                WatchAction::Kill { arg1, arg2, in_dur, at_ts, schedule, reason, dry_run } => {
+                    if arg1 == "list" || arg1 == "ls" {
+                        (call_session_rpc_sync(bind, "watch.kill.list", json!({}))?, "kills")
+                    } else if arg1 == "cancel" || arg1 == "rm" {
+                        let sid = arg2.clone().unwrap_or_default();
+                        (call_session_rpc_sync(bind, "watch.kill.cancel", json!({ "schedule_id": sid }))?, "json")
+                    } else {
+                        let inferred_in = in_dur.clone().or_else(|| {
+                            arg2.as_ref().filter(|s| !s.contains('T') && !s.contains('-')).cloned()
+                        });
+                        let inferred_at = at_ts.clone().or_else(|| {
+                            arg2.as_ref().filter(|s| s.contains('T') || s.contains('-')).cloned()
+                        });
+                        (
+                            call_session_rpc_sync(
+                                bind,
+                                "watch.kill.schedule",
+                                json!({
+                                    "watch_id": arg1,
+                                    "in": inferred_in,
+                                    "at": inferred_at,
+                                    "schedule_id": schedule,
+                                    "reason": reason,
+                                    "dry_run": dry_run
+                                }),
+                            )?,
+                            "json",
+                        )
+                    }
+                }
+                WatchAction::Rm { id } => (call_session_rpc_sync(bind, "watch.remove", json!({ "id": id }))?, "json"),
+            };
+            if let Some(err) = resp.get("error") {
+                let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or("watch rpc error");
+                if json_mode {
+                    println!("{}", serde_json::to_string(&resp)?);
+                }
+                return Err(msg.to_string().into());
+            }
+            let out = resp.get("result").unwrap_or(&resp);
+            if json_mode || kind == "json" {
+                println!("{}", serde_json::to_string(out)?);
+            } else if kind == "global" {
+                let on = out["global_enabled"].as_bool().unwrap_or(true);
+                println!("Watches global loops: {}", if on { "ON" } else { "OFF" });
+            } else if kind == "watch" {
+                let w = out.get("watch").unwrap_or(out);
+                let id = w["id"].as_str().unwrap_or("");
+                let st = w["status"].as_str().unwrap_or("");
+                let tgt = w["target"].as_str().unwrap_or("");
+                let lbl = w["target_label"].as_str().unwrap_or("");
+                let iv = w["interval_secs"].as_u64().unwrap_or(0);
+                let ticks = w["tick_count"].as_u64().unwrap_or(0);
+                let mode = w["mode"].as_str().unwrap_or("interval");
+                let dag_flag = if w["until_dag_done"].as_bool().unwrap_or(false) { " until-dag-done" } else { "" };
+                println!("{id} [{st}] -> {lbl}({tgt}) every {iv}s ({mode}{dag_flag}) ticks={ticks}");
+            } else if kind == "once" {
+                let outcome = out["outcome"].as_str().unwrap_or("");
+                let w = out.get("watch").unwrap_or(out);
+                println!("{} -> {} (ticks={})", w["id"].as_str().unwrap_or(""), outcome, w["tick_count"].as_u64().unwrap_or(0));
+            } else if kind == "status" || kind == "jobs" {
+                let glob = out["global_enabled"].as_bool().unwrap_or(true);
+                if !glob {
+                    println!("(GLOBAL LOOPS: OFF — run `lattice watch global on` to resume)");
+                }
+                if let Some(w) = out.get("watch").filter(|v| v.is_object()) {
+                    println!(
+                        "{} [{}] target={}({}) agent={} ticks={} interval={}s mode={}",
+                        w["id"].as_str().unwrap_or(""),
+                        w["status"].as_str().unwrap_or(""),
+                        w["target_label"].as_str().unwrap_or(""),
+                        w["live_target"].as_str().or_else(|| w["target"].as_str()).unwrap_or(""),
+                        w["live_agent_state"].as_str().unwrap_or("?"),
+                        w["tick_count"].as_u64().unwrap_or(0),
+                        w["interval_secs"].as_u64().unwrap_or(0),
+                        w["mode"].as_str().unwrap_or("interval")
+                    );
+                    if let Some(g) = w["goal"].as_str() {
+                        println!("  goal: {g}");
+                    }
+                    println!("  message: {}", w["message"].as_str().unwrap_or(""));
+                    if let Some(r) = w["stopped_reason"].as_str().filter(|s| !s.is_empty()) {
+                        println!("  reason: {r}");
+                    }
+                } else if let Some(arr) = out.get("watches").and_then(|v| v.as_array()) {
+                    if arr.is_empty() {
+                        println!("No watches configured.");
+                    } else {
+                        for w in arr {
+                            let due = w["due_in_secs"].as_u64().map(|s| format!("in {s}s")).unwrap_or_else(|| "-".into());
+                            println!(
+                                "{:<18} {:<8} {:<16} {:<10} ticks={:<4} every {:<4}s due={:<7} {}",
+                                w["id"].as_str().unwrap_or(""),
+                                w["status"].as_str().unwrap_or(""),
+                                w["target_label"].as_str().unwrap_or(""),
+                                w["live_agent_state"].as_str().unwrap_or("?"),
+                                w["tick_count"].as_u64().unwrap_or(0),
+                                w["interval_secs"].as_u64().unwrap_or(0),
+                                due,
+                                w["goal"].as_str().or_else(|| w["message"].as_str()).unwrap_or("").chars().take(50).collect::<String>()
+                            );
+                        }
+                    }
+                }
+                if let Some(ks) = out.get("kills").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                    println!("Scheduled kills:");
+                    for k in ks {
+                        println!(
+                            "  {:<18} {:<10} watch={:<16} at={}",
+                            k["id"].as_str().unwrap_or(""),
+                            k["status"].as_str().unwrap_or(""),
+                            k["watch_id"].as_str().unwrap_or(""),
+                            k["fire_at_iso"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+            } else if kind == "logs" {
+                if let Some(arr) = out.get("events").and_then(|v| v.as_array()) {
+                    for ev in arr {
+                        println!(
+                            "{} {:<14} actor={:<10} {}",
+                            ev["ts"].as_str().unwrap_or(""),
+                            ev["event"].as_str().unwrap_or(""),
+                            ev["actor"].as_str().unwrap_or(""),
+                            ev.get("reason")
+                                .or_else(|| ev.get("agent_status"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                        );
+                    }
+                }
+            } else if kind == "history" {
+                if let Some(arr) = out.get("runs").and_then(|v| v.as_array()) {
+                    if arr.is_empty() {
+                        println!("No watch history.");
+                    } else {
+                        for r in arr {
+                            println!(
+                                "{:<28} target={:<12} every {:<4}s source={:<12} {}",
+                                r["run_id"].as_str().unwrap_or(""),
+                                r["target"].as_str().unwrap_or(""),
+                                r["interval_secs"].as_u64().unwrap_or(0),
+                                r["source"].as_str().unwrap_or(""),
+                                r["goal"].as_str().or_else(|| r["message"].as_str()).unwrap_or("").chars().take(48).collect::<String>()
+                            );
+                        }
+                    }
+                }
+            } else if kind == "kills" {
+                if let Some(arr) = out.get("kills").and_then(|v| v.as_array()) {
+                    if arr.is_empty() {
+                        println!("No scheduled kills.");
+                    } else {
+                        for k in arr {
+                            println!(
+                                "{:<18} {:<10} watch={:<16} at={}",
+                                k["id"].as_str().unwrap_or(""),
+                                k["status"].as_str().unwrap_or(""),
+                                k["watch_id"].as_str().unwrap_or(""),
+                                k["fire_at_iso"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                }
+            } else if kind == "panes" {
+                if let Some(matches) = out.get("matches").and_then(|v| v.as_array()) {
+                    for p in matches {
+                        let ag = if p["is_agent"].as_bool().unwrap_or(false) {
+                            format!("{} · {}", p["harness"].as_str().unwrap_or(""), p["state"].as_str().unwrap_or("idle"))
+                        } else {
+                            "no agent".to_string()
+                        };
+                        println!(
+                            "{:<10} [{}] {:<16} cwd={} — {}",
+                            p["target"].as_str().unwrap_or(""),
+                            ag,
+                            p["display_name"].as_str().unwrap_or(""),
+                            p["cwd"].as_str().unwrap_or(""),
+                            p["hint"].as_str().unwrap_or("")
+                        );
+                    }
+                } else if let Some(wss) = out.get("workspaces").and_then(|v| v.as_array()) {
+                    for ws in wss {
+                        println!("{} \"{}\"", ws["id"].as_str().unwrap_or(""), ws["name"].as_str().unwrap_or(""));
+                        if let Some(tabs) = ws.get("tabs").and_then(|v| v.as_array()) {
+                            for t in tabs {
+                                println!("  {} \"{}\"", t["id"].as_str().unwrap_or(""), t["name"].as_str().unwrap_or(""));
+                                if let Some(ps) = t.get("panes").and_then(|v| v.as_array()) {
+                                    for p in ps {
+                                        let ag = if p["is_agent"].as_bool().unwrap_or(false) {
+                                            format!("{} · {}", p["harness"].as_str().unwrap_or(""), p["state"].as_str().unwrap_or("idle"))
+                                        } else {
+                                            "no agent".to_string()
+                                        };
+                                        println!(
+                                            "    {} [{}] \"{}\" — {}",
+                                            p["target"].as_str().unwrap_or(""),
+                                            ag,
+                                            p["display_name"].as_str().unwrap_or(""),
+                                            p["hint"].as_str().unwrap_or("")
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(true);
+        }
         Commands::Machines { action } => {
             let resp = match action {
                 MachinesAction::List => call_session_rpc_sync(bind, "machines.list", json!({}))?,
@@ -2941,6 +3583,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Devices { .. }
         | Commands::Batch { .. }
         | Commands::Dag { .. }
+        | Commands::Watch { .. }
         | Commands::Notify { .. }
         | Commands::Bindings
         | Commands::Events

@@ -18,6 +18,9 @@ import type {
 	Tab,
 	TaskDag,
 	ToastItem,
+	WatchEventRecord,
+	WatchKillRecord,
+	WatchRecord,
 	WorkspaceItem
 } from '$lib/types';
 import { normalizeReportedApp, type Osc7501Status } from '$lib/terminal/osc7501';
@@ -280,6 +283,11 @@ export class LatticeStore {
 	viewers = $state<PresenceViewer[]>([]);
 	paneDags = $state<Record<string, TaskDag>>({});
 	dagTemplates = $state<DagTemplateSummary[]>([]);
+	watches = $state<WatchRecord[]>([]);
+	watchKills = $state<WatchKillRecord[]>([]);
+	watchesGlobalEnabled = $state(true);
+	watchModalOpen = $state(false);
+	watchModalTargetSeatId = $state<string | null>(null);
 	contextMenu = $state<ContextMenuState | null>(null);
 	promptDialog = $state<PromptDialogState | null>(null);
 	toast = $state<ToastItem | null>(null);
@@ -513,6 +521,9 @@ export class LatticeStore {
 					rev?: number;
 					session?: SessionDoc;
 					viewers?: PresenceViewer[];
+					watches?: WatchRecord[];
+					watchKills?: WatchKillRecord[];
+					watchesEnabled?: boolean;
 					machines?: { local?: { label?: string }; machines?: Array<Record<string, unknown>> };
 				};
 				if (boot.auth) {
@@ -529,6 +540,15 @@ export class LatticeStore {
 				}
 				if (Array.isArray(boot.viewers)) {
 					this.viewers = boot.viewers;
+				}
+				if (Array.isArray(boot.watches)) {
+					this.watches = boot.watches;
+				}
+				if (Array.isArray(boot.watchKills)) {
+					this.watchKills = boot.watchKills;
+				}
+				if (typeof boot.watchesEnabled === 'boolean') {
+					this.watchesGlobalEnabled = boot.watchesEnabled;
 				}
 				bootstrapped = true;
 			}
@@ -612,7 +632,20 @@ export class LatticeStore {
 						if (msg.paneDags && typeof msg.paneDags === 'object') {
 							this.paneDags = msg.paneDags;
 						}
+						if (msg.watches && typeof msg.watches === 'object') {
+							if (Array.isArray(msg.watches.watches)) this.watches = msg.watches.watches;
+							if (Array.isArray(msg.watches.kills)) this.watchKills = msg.watches.kills;
+							if (typeof msg.watches.global_enabled === 'boolean') {
+								this.watchesGlobalEnabled = msg.watches.global_enabled;
+							}
+						}
 						this.publishPresenceView(true);
+					} else if (msg.type === 'watches_update') {
+						if (Array.isArray(msg.watches)) this.watches = msg.watches;
+						if (Array.isArray(msg.kills)) this.watchKills = msg.kills;
+						if (typeof msg.global_enabled === 'boolean') {
+							this.watchesGlobalEnabled = msg.global_enabled;
+						}
 					} else if (msg.type === 'presence' && Array.isArray(msg.viewers)) {
 						this.viewers = msg.viewers;
 					} else if (msg.type === 'pane_dag_update' && msg.seat_id) {
@@ -1076,6 +1109,78 @@ export class LatticeStore {
 
 	closeDevicesModal() {
 		this.devicesModalOpen = false;
+	}
+
+	watchesForSeat(seatId: string): WatchRecord[] {
+		return this.watches.filter(
+			(w) => w.target_seat_id === seatId && (w.status === 'running' || w.status === 'paused')
+		);
+	}
+
+	async openWatchModal(seatId: string | null = null) {
+		this.watchModalTargetSeatId = seatId;
+		this.watchModalOpen = true;
+		await this.refreshWatches();
+	}
+
+	closeWatchModal() {
+		this.watchModalOpen = false;
+	}
+
+	async refreshWatches() {
+		try {
+			const res = (await this.rpc('watch.jobs', {})) as {
+				global_enabled?: boolean;
+				watches?: WatchRecord[];
+				kills?: WatchKillRecord[];
+			};
+			if (Array.isArray(res?.watches)) this.watches = res.watches;
+			if (Array.isArray(res?.kills)) this.watchKills = res.kills;
+			if (typeof res?.global_enabled === 'boolean') this.watchesGlobalEnabled = res.global_enabled;
+		} catch {
+			/* ignore */
+		}
+	}
+
+	async startWatch(params: Record<string, unknown>) {
+		const res = await this.rpc('watch.start', params);
+		await this.refreshWatches();
+		this.showToast('Timed watch started');
+		return res;
+	}
+
+	async toggleWatch(id: string) {
+		await this.rpc('watch.toggle', { id });
+		await this.refreshWatches();
+	}
+
+	async stopWatch(id: string, reason = 'stopped from UI') {
+		await this.rpc('watch.stop', { id, reason });
+		await this.refreshWatches();
+	}
+
+	async removeWatch(id: string) {
+		await this.rpc('watch.remove', { id });
+		await this.refreshWatches();
+	}
+
+	async triggerWatchOnce(id: string, force = false) {
+		const res = (await this.rpc('watch.once', { id, force })) as { outcome?: string };
+		await this.refreshWatches();
+		this.showToast(`Watch ${id}: ${res?.outcome || 'ticked'}`);
+		return res;
+	}
+
+	async setWatchesGlobal(enabled: boolean) {
+		await this.rpc('watch.global', { enabled });
+		this.watchesGlobalEnabled = enabled;
+		await this.refreshWatches();
+		this.showToast(enabled ? 'All watch loops turned ON' : 'All watch loops turned OFF');
+	}
+
+	async fetchWatchLogs(id: string, lines = 40): Promise<WatchEventRecord[]> {
+		const res = (await this.rpc('watch.logs', { id, lines })) as { events?: WatchEventRecord[] };
+		return Array.isArray(res?.events) ? res.events : [];
 	}
 
 	async loadEnrolledDevices() {
