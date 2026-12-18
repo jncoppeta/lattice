@@ -3,7 +3,6 @@ import test from 'node:test';
 import {
 	decodeOsc52Payload,
 	extractClipboardFiles,
-	formatChatAttachmentPrompt,
 	formatFileSize,
 	formatTerminalAttachmentPaths,
 	normalizeCopiedNewlines,
@@ -40,17 +39,6 @@ test('quotePosixPaths quotes spaces/apostrophes and rejects newlines', () => {
 		"'/tmp/a b/c'\\''d.png' '/tmp/x.png' "
 	);
 	assert.throws(() => quotePosixPaths(['/tmp/bad\npath.png']));
-});
-
-test('formatChatAttachmentPrompt appends @path mentions with trailing space', () => {
-	assert.equal(
-		formatChatAttachmentPrompt('describe this', ['/repo/.lattice/attachments/a.png']),
-		'describe this @/repo/.lattice/attachments/a.png '
-	);
-	assert.equal(
-		formatChatAttachmentPrompt('', ['/repo/.lattice/attachments/a.png']),
-		'@/repo/.lattice/attachments/a.png '
-	);
 });
 
 test('decodeOsc52Payload decodes UTF-8 base64 and ignores queries', () => {
@@ -103,21 +91,6 @@ test('formatTerminalAttachmentPaths leaves safe paths unquoted and quotes spaces
 		"'/tmp/my file/a'\\''b.pdf' /tmp/ok.json "
 	);
 	assert.throws(() => formatTerminalAttachmentPaths(['/tmp/evil\nrm -rf /']));
-});
-
-test('formatChatAttachmentPrompt adapts cleanly for Grok/Codex vs OpenCode/Claude/AGY', () => {
-	assert.equal(
-		formatChatAttachmentPrompt('inspect this', ['/repo/.lattice/attachments/a.png'], 'opencode'),
-		'inspect this @/repo/.lattice/attachments/a.png '
-	);
-	assert.equal(
-		formatChatAttachmentPrompt('inspect this', ['/repo/.lattice/attachments/a.png'], 'grok'),
-		'inspect this /repo/.lattice/attachments/a.png '
-	);
-	assert.equal(
-		formatChatAttachmentPrompt('inspect this', ['/repo/.lattice/attachments/a.png'], 'codex'),
-		'inspect this /repo/.lattice/attachments/a.png '
-	);
 });
 
 test('extractClipboardFiles and shouldPreferClipboardFiles handle images, files, URLs, and spreadsheet text', () => {

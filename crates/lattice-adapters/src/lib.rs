@@ -126,6 +126,16 @@ lattice harness delete <name>
 lattice orchestrator status
 lattice orchestrator switch <profile_name>
 lattice orchestrator restart
+# Peer-to-Peer Multi-Agent Communication Across Tabs & Workspaces (Zero Target IDs Needed!)
+# Lattice automatically detects your calling pane and excludes yourself on fuzzy targets.
+lattice agents                         # List all live coding agents across tabs/workspaces (--all includes shells)
+lattice whoami                         # See your own target & available peer agents
+lattice find [query]                   # Fuzzy-find agents by harness, tab name, workspace, cwd, or `other`
+lattice ask <agent> "<question>"       # Ask codex/opencode/claude/grok/other/tab-name & get clean reply
+lattice tell <agent> "<message>"       # Async message (auto-stamps sender & `lattice reply` hint)
+lattice reply "<answer>"               # Instant <1ms reply back to whoever last messaged you
+lattice inbox [--clear]                # Read messages sent to your pane
+lattice agent open <codex|opencode|claude|grok|agy> [--name "<tab>"] [--wait-ready]
 ```
 
 Keep responses concise, direct, and grounded in verified CLI output.

@@ -40,6 +40,12 @@
 	import { loadXtermBundle } from '$lib/terminal/xterm-loader';
 	import { parseOsc7501Payload } from '$lib/terminal/osc7501';
 	import { SyncOutputCoalescer, isTerminalAutoResponse } from '$lib/terminal/sync-output';
+	import {
+		applyHeldDraftInput,
+		attachMobileImeGuard,
+		isAndroidOrTouchIme,
+		type MobileImeGuardController
+	} from '$lib/terminal/android-ime';
 	import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
 
 	export interface TerminalPaneApi {
@@ -49,7 +55,6 @@
 		focus: () => void;
 		getVisibleText: () => string;
 		sendRawInput: (data: string) => void;
-		sendChatPrompt: (text: string, opts?: { isShell?: boolean }) => void;
 		retryNow: () => void;
 	}
 
@@ -57,16 +62,12 @@
 		pane,
 		visible,
 		focused,
-		mode = 'terminal',
-		onToggleLens,
 		onAttachClick,
 		onReadyApi
 	}: {
 		pane: Pane;
 		visible: boolean;
 		focused: boolean;
-		mode?: 'terminal' | 'chat';
-		onToggleLens?: () => void;
 		onAttachClick?: () => void;
 		onReadyApi?: (api: TerminalPaneApi | null) => void;
 	} = $props();
@@ -96,17 +97,16 @@
 	let copyFromBarFn: (() => void) | null = null;
 	let pasteFromBarFn: (() => Promise<void>) | null = null;
 	let visibleRef = $derived(visible);
-	let modeRef = $derived(mode);
 
 	$effect(() => {
 		const isVis = visible;
-		const shouldFocus = isVis && focused && mode === 'terminal' && !lattice.isMobile;
+		const shouldFocus = isVis && focused && !lattice.isMobile;
 		if (setObservingFn || shouldFocus) {
 			// Run post-paint so switching tabs commits on the VERY FIRST animation frame with
 			// zero synchronous layout/focus/WS blocking!
 			requestAnimationFrame(() => {
 				setObservingFn?.(!isVis);
-				if (shouldFocus && visibleRef && focused && modeRef === 'terminal' && !lattice.isMobile) {
+				if (shouldFocus && visibleRef && focused && !lattice.isMobile) {
 					focusFn?.();
 				}
 			});
@@ -114,8 +114,12 @@
 	});
 
 	$effect(() => {
-		if (visible && focused && mode === 'terminal' && focusFn && !lattice.isMobile) {
-			focusFn();
+		if (visible && focused && focusFn && !lattice.isMobile) {
+			requestAnimationFrame(() => {
+				if (visibleRef && focused && !lattice.isMobile) {
+					focusFn?.();
+				}
+			});
 		}
 	});
 
@@ -221,17 +225,42 @@
 		let resizeObserver: ResizeObserver | null = null;
 		let mouseSelection: TuiMouseSelectionController | null = null;
 		let touchScroll: TouchScrollController | null = null;
+		let imeGuard: MobileImeGuardController | null = null;
 		let term: import('@xterm/xterm').Terminal | null = null;
 		let fitAddon: import('@xterm/addon-fit').FitAddon | null = null;
 		let outputCoalescer: SyncOutputCoalescer | null = null;
 		let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 		let lastSentSize = { cols: 0, rows: 0 };
 		let authoritativeSize = { cols: 0, rows: 0 };
+		let pendingGeometry: { cols: number; rows: number } | null = null;
 		let lastFittedHost = { w: 0, h: 0 };
 		let lastObservingSent: boolean | null = null;
+		let hasReceivedInit = false;
+		let initWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+		let initWatchdogRetries = 0;
 		let dirtyWhileHidden = false;
+		let renderedVisibleOnce = false;
 		let isReplaying = false;
 		let extraCleanup: (() => void) | null = null;
+
+		const clearInitWatchdog = () => {
+			if (initWatchdogTimer) {
+				clearTimeout(initWatchdogTimer);
+				initWatchdogTimer = null;
+			}
+		};
+
+		const armInitWatchdog = (delayMs = 650) => {
+			clearInitWatchdog();
+			if (disposed || hasReceivedInit || initWatchdogRetries >= 3) return;
+			initWatchdogTimer = setTimeout(() => {
+				initWatchdogTimer = null;
+				if (disposed || hasReceivedInit || !wsClient?.isOpen) return;
+				initWatchdogRetries += 1;
+				sendJson({ type: 'resync' });
+				armInitWatchdog(900);
+			}, delayMs);
+		};
 
 		/**
 		 * Re-sync client-side xterm DEC private mouse/paste modes when reattaching to an
@@ -258,15 +287,10 @@
 
 		const sendInput = (data: string) => {
 			if (!data) return;
-			// Never silently drop user typing while disconnected or probing a half-open socket;
-			// hold printable text cleanly (stripping Enter so commands never auto-execute on recovery).
+			// Never silently drop user typing while genuinely disconnected;
+			// handle Backspace cleanly and strip control chars so heldDraft never shows ▯ boxes.
 			if (!wsClient?.isOpen) {
-				if (!data.startsWith('\x1b')) {
-					const clean = data.replace(/[\r\n]+/g, ' ');
-					if (clean) {
-						heldDraft = (heldDraft + clean).slice(-4096);
-					}
-				}
+				heldDraft = applyHeldDraftInput(heldDraft, data);
 				return;
 			}
 			sendJson({ type: 'input', data });
@@ -364,10 +388,19 @@
 			const paths: string[] = [];
 			try {
 				for (const file of files) {
+					const showProgress = (file.size || 0) >= 1024 * 1024;
+					let lastShownPct = -1;
 					const uploaded = await uploadAttachmentFile(file, {
 						prefix: lattice.apiPrefix(),
 						cwd: pane.cwd,
-						seatId: pane.id
+						seatId: pane.id,
+						onProgress: (pct) => {
+							if (!showProgress || pct >= 100) return;
+							if (pct - lastShownPct >= 15 || lastShownPct < 0) {
+								lastShownPct = pct;
+								lattice.showToast(`Uploading ${file.name || 'file'} (${pct}%)`);
+							}
+						}
 					});
 					paths.push(uploaded.path);
 				}
@@ -523,18 +556,38 @@
 				onStateChange: (snap) => {
 					if (disposed) return;
 					wsState = snap.state;
-					connected = snap.state === 'open';
+					connected = snap.state === 'open' || snap.state === 'probing';
 				},
 				onOpen: ({ reconnected }) => {
 					if (disposed || !term) return;
 					connected = true;
 					paneEnded = false;
-					if (isEffectivelyVisible()) {
+					if (reconnected) {
+						hasReceivedInit = false;
+						initWatchdogRetries = 0;
+					}
+					armInitWatchdog(650);
+					const currentlyVisible = isEffectivelyVisible();
+					if (currentlyVisible) {
 						if (reconnected) {
 							lastFittedHost = { w: 0, h: 0 };
 							scheduleFitDebounced(40);
 						} else {
 							fitNow(false);
+						}
+						// If the tab connected while hidden (`&observe=1`) and became visible before `onOpen`,
+						// explicitly clear observing mode on the server so input & geometry are never stuck!
+						if (lastObservingSent !== false) {
+							const c = lastSentSize.cols || term.cols;
+							const r = lastSentSize.rows || term.rows;
+							if (sendJson({ type: 'observe', observing: false, cols: c, rows: r })) {
+								lastObservingSent = false;
+							}
+						}
+					} else if (lastObservingSent !== true) {
+						// Tab became hidden while WS was still connecting: tell server immediately
+						if (sendJson({ type: 'observe', observing: true })) {
+							lastObservingSent = true;
 						}
 					}
 				},
@@ -543,6 +596,10 @@
 					try {
 						const msg = JSON.parse(raw);
 						if (msg.type === 'init' && typeof msg.data === 'string') {
+							hasReceivedInit = true;
+							initWatchdogRetries = 0;
+							clearInitWatchdog();
+							pendingGeometry = null;
 							outputCoalescer?.reset();
 							if (typeof msg.cols === 'number' && typeof msg.rows === 'number' && msg.cols >= 10 && msg.rows >= 4) {
 								authoritativeSize = { cols: msg.cols, rows: msg.rows };
@@ -553,19 +610,38 @@
 							isReplaying = true;
 							term.write(msg.data, () => {
 								isReplaying = false;
+								if (disposed || !term) return;
+								if (pendingGeometry) {
+									const g = pendingGeometry;
+									pendingGeometry = null;
+									authoritativeSize = g;
+									if (term.cols !== g.cols || term.rows !== g.rows) {
+										term.resize(g.cols, g.rows);
+									}
+								}
 								syncClientMouseModes(pane.agent);
-								if (term && term.rows > 0 && !isEffectivelyVisible()) {
-									dirtyWhileHidden = true;
+								if (term.rows > 0) {
+									if (isEffectivelyVisible()) {
+										dirtyWhileHidden = false;
+										term.refresh(0, term.rows - 1);
+									} else {
+										dirtyWhileHidden = true;
+									}
 								}
 							});
 						} else if (msg.type === 'geometry' && typeof msg.cols === 'number' && typeof msg.rows === 'number') {
 							const c = Math.max(10, Math.min(500, Math.floor(msg.cols)));
 							const r = Math.max(4, Math.min(200, Math.floor(msg.rows)));
 							authoritativeSize = { cols: c, rows: r };
-							if (term.cols !== c || term.rows !== r) {
+							if (isReplaying) {
+								// Defer resize until `init` write finishes so rows are never wiped mid-replay
+								pendingGeometry = { cols: c, rows: r };
+							} else if (term.cols !== c || term.rows !== r) {
 								outputCoalescer?.flushNow();
 								term.resize(c, r);
-								if (!isEffectivelyVisible()) {
+								if (isEffectivelyVisible()) {
+									if (term.rows > 0) term.refresh(0, term.rows - 1);
+								} else {
 									dirtyWhileHidden = true;
 								}
 							}
@@ -576,7 +652,6 @@
 							} else {
 								term.write(msg.data);
 							}
-							lattice.notePaneOutput(pane.id);
 						} else if (msg.type === 'harness' && typeof msg.program === 'string') {
 							lattice.updatePaneLiveProgram(pane.id, msg.program);
 							syncClientMouseModes(msg.program);
@@ -740,15 +815,6 @@
 				const key = event.key.toLowerCase();
 				const mod = event.ctrlKey || event.metaKey;
 
-				// Mod+Shift+J flips Chat <-> Terminal
-				if (mod && event.shiftKey && !event.altKey && key === 'j') {
-					if (event.type === 'keydown') {
-						event.preventDefault();
-						onToggleLens?.();
-					}
-					return false;
-				}
-
 				// Keep global Command Palette shortcut working
 				if (mod && !event.altKey && (key === 'k' || event.key === '.')) {
 					return false;
@@ -849,56 +915,54 @@
 				textarea.setAttribute('autocapitalize', 'off');
 				textarea.setAttribute('spellcheck', 'false');
 				textarea.setAttribute('enterkeyhint', 'send');
+				// Capture-phase Android/mobile IME guard prevents Samsung Keyboard & Gboard from
+				// re-composing or re-pasting already-typed text into xterm's textarea on every keystroke!
+				imeGuard = attachMobileImeGuard(host, textarea, {
+					isEnabled: () => (lattice.isMobile || isAndroidOrTouchIme()) && visibleRef && modeRef === 'terminal',
+					hasCtrlOrAltModifier: () => modifierLatch.held.ctrl || modifierLatch.held.alt,
+					handleModifierLetter: (letter) => {
+						const transformed = applyModifiersToData(
+							letter,
+							modifierLatch.held,
+							modifierLatch.locked
+						);
+						if (!transformed.consumed) return false;
+						sendInput(transformed.out);
+						modifierLatch = releaseLatched(modifierLatch);
+						return true;
+					},
+					onCommit: (data) => {
+						if (!visibleRef || isTerminalAutoResponse(data)) return;
+						if (hasActiveModifier(modifierLatch)) {
+							const transformed = applyModifiersToData(
+								data,
+								modifierLatch.held,
+								modifierLatch.locked
+							);
+							sendInput(transformed.out);
+							if (transformed.consumed) {
+								modifierLatch = releaseLatched(modifierLatch);
+							}
+							return;
+						}
+						sendInput(data);
+					}
+				});
 			}
 
-			// Ovis terminalTyping pattern: intercept single-letter mobile IME compositions
-			// immediately when Ctrl or Alt is latched (e.g. Gboard predictive text `c` -> \x03)
-			// so users don't have to press Space to trigger Ctrl+C / Ctrl+D / Ctrl+L.
-			let suppressNextCompositionEnd = false;
-			const onTextareaInputCapture = (event: Event) => {
-				if (!textarea) return;
-				const inputEv = event as InputEvent;
-				if (inputEv.inputType !== 'insertCompositionText') return;
-				if (!modifierLatch.held.ctrl && !modifierLatch.held.alt) return;
-				const text = inputEv.data ?? textarea.value ?? '';
-				if (text.length !== 1 || text.startsWith('\x1b')) return;
-				const transformed = applyModifiersToData(
-					text,
-					modifierLatch.held,
-					modifierLatch.locked
-				);
-				if (!transformed.consumed) return;
-				event.stopImmediatePropagation();
-				event.preventDefault();
-				sendInput(transformed.out);
-				modifierLatch = releaseLatched(modifierLatch);
-				textarea.value = '';
-				suppressNextCompositionEnd = true;
-				if (document.activeElement === textarea) {
-					textarea.blur();
-					textarea.focus({ preventScroll: true });
-				}
-			};
-			const onTextareaCompositionEndCapture = (event: CompositionEvent) => {
-				if (!suppressNextCompositionEnd) return;
-				suppressNextCompositionEnd = false;
-				if (textarea) textarea.value = '';
-				event.stopImmediatePropagation();
-			};
-			textarea?.addEventListener('input', onTextareaInputCapture, { capture: true });
-			textarea?.addEventListener('compositionend', onTextareaCompositionEndCapture, {
-				capture: true
-			});
-
 			const onTextareaFocus = () => {
-				if (!isVirtualKeyboardOpen()) {
-					softKeyboardOpen = true;
-				}
+				queueMicrotask(() => {
+					if (!disposed && !isVirtualKeyboardOpen()) {
+						softKeyboardOpen = true;
+					}
+				});
 			};
 			const onTextareaBlur = () => {
-				if (!isVirtualKeyboardOpen()) {
-					softKeyboardOpen = false;
-				}
+				queueMicrotask(() => {
+					if (!disposed && !isVirtualKeyboardOpen()) {
+						softKeyboardOpen = false;
+					}
+				});
 			};
 			textarea?.addEventListener('focus', onTextareaFocus);
 			textarea?.addEventListener('blur', onTextareaBlur);
@@ -926,24 +990,52 @@
 						term.options.cursorBlink = wantBlink;
 					}
 					if (!effectiveObs) {
-						const needsResize =
-							authoritativeSize.cols > 0 &&
-							(term.cols !== authoritativeSize.cols || term.rows !== authoritativeSize.rows);
-						if (dirtyWhileHidden || needsResize) {
-							dirtyWhileHidden = false;
-							// Defer DOM resize/repaint to after visibility paints so clicks never block synchronously!
-							requestAnimationFrame(() => {
-								if (!term || disposed || !isEffectivelyVisible()) return;
+						const needsRefresh = dirtyWhileHidden || !renderedVisibleOnce;
+						dirtyWhileHidden = false;
+						// Defer post-paint refresh + observe:false dimension check into rAF so tab switches
+						// perform ZERO forced synchronous layout (`host.clientWidth`) inside Svelte's $effect!
+						requestAnimationFrame(() => {
+							if (!term || disposed || !isEffectivelyVisible()) return;
+							outputCoalescer?.flushNow();
+							let resized = false;
+							if (
+								!isReplaying &&
+								authoritativeSize.cols > 0 &&
+								(term.cols !== authoritativeSize.cols || term.rows !== authoritativeSize.rows)
+							) {
+								term.resize(authoritativeSize.cols, authoritativeSize.rows);
+								resized = true;
+							}
+							if (term.rows > 0 && (needsRefresh || resized)) {
+								term.refresh(0, term.rows - 1);
+								renderedVisibleOnce = true;
+							}
+							if (wsClient?.isOpen && lastObservingSent !== false) {
+								const hostW = host.clientWidth;
+								const hostH = host.clientHeight;
+								let c = lastSentSize.cols || term.cols;
+								let r = lastSentSize.rows || term.rows;
 								if (
-									authoritativeSize.cols > 0 &&
-									(term.cols !== authoritativeSize.cols || term.rows !== authoritativeSize.rows)
+									hostW >= 40 &&
+									hostH >= 40 &&
+									(hostW !== lastFittedHost.w || hostH !== lastFittedHost.h || lastSentSize.cols === 0)
 								) {
-									term.resize(authoritativeSize.cols, authoritativeSize.rows);
+									const grid = measureProposedGrid(hostW, hostH);
+									if (grid) {
+										c = grid.cols;
+										r = grid.rows;
+										lastFittedHost = { w: hostW, h: hostH };
+									}
 								}
-								term.write('', () => {
-									if (term && !disposed && term.rows > 0) term.refresh(0, term.rows - 1);
-								});
-							});
+								lastSentSize = { cols: c, rows: r };
+								if (sendJson({ type: 'observe', observing: false, cols: c, rows: r })) {
+									lastObservingSent = false;
+								}
+							}
+						});
+						if (wsClient?.isOpen && !hasReceivedInit) {
+							sendJson({ type: 'resync' });
+							armInitWatchdog(750);
 						}
 					}
 				}
@@ -952,28 +1044,14 @@
 				}
 				wsClient?.notifyVisibility(!effectiveObs);
 				if (lastObservingSent === effectiveObs) return;
-				lastObservingSent = effectiveObs;
 				if (!wsClient?.isOpen) return;
 				if (effectiveObs) {
-					sendJson({ type: 'observe', observing: true });
+					if (sendJson({ type: 'observe', observing: true })) {
+						lastObservingSent = true;
+					}
 					return;
 				}
-				if (!term) return;
-				const hostW = host.clientWidth;
-				const hostH = host.clientHeight;
-				let c = lastSentSize.cols || term.cols;
-				let r = lastSentSize.rows || term.rows;
-				// Fast path: reuse cached proposed grid when host pixel size hasn't changed!
-				if (hostW >= 40 && hostH >= 40 && (hostW !== lastFittedHost.w || hostH !== lastFittedHost.h || lastSentSize.cols === 0)) {
-					const grid = measureProposedGrid(hostW, hostH);
-					if (grid) {
-						c = grid.cols;
-						r = grid.rows;
-						lastFittedHost = { w: hostW, h: hostH };
-					}
-				}
-				lastSentSize = { cols: c, rows: r };
-				sendJson({ type: 'observe', observing: false, cols: c, rows: r });
+				// Visible path sends `observe: false` inside the post-paint rAF above (0 forced reflow).
 			};
 			setObservingFn = updateObservingState;
 			const onDocVisibilityChange = () => {
@@ -1010,7 +1088,10 @@
 					ta.blur();
 				}
 			};
-			sendRawInputFn = sendInput;
+			sendRawInputFn = (data: string) => {
+				imeGuard?.clearBuffer();
+				sendInput(data);
+			};
 			pasteTextFn = pasteTextIntoTerminal;
 			attachFilesFn = attachFiles;
 			copyFromBarFn = () => {
@@ -1038,34 +1119,6 @@
 			});
 			resizeObserver.observe(host);
 
-			const sendChatPrompt = (text: string, opts?: { isShell?: boolean }) => {
-				if (!term || !text) return;
-				const isShell = Boolean(opts?.isShell);
-				if (isShell) {
-					if (text.includes('\n')) {
-						sendInput(prepareTerminalPaste(text, term.modes.bracketedPasteMode));
-						setTimeout(() => sendInput('\r'), 60);
-					} else {
-						sendInput(`${text}\r`);
-					}
-					return;
-				}
-				// For coding TUIs (OpenCode, Codex, Claude, Grok, AGY):
-				// - Slash commands (/help, /clear, /compact, /model, etc.) are sent cleanly
-				//   as text so the TUI's slash-command handler runs, followed by Enter after settle.
-				// - Regular & multi-line prompts (and @path attachments) use bracketed paste
-				//   (when enabled) + settle delay so the TUI never swallows the submitting Enter.
-				const isSlash = /^\/[^\s\r\n]+(?:\s[^\r\n]*)?$/.test(text);
-				if (isSlash) {
-					sendInput(text);
-					setTimeout(() => sendInput('\r'), 120);
-				} else {
-					const payload = prepareTerminalPaste(text, term.modes.bracketedPasteMode);
-					sendInput(payload);
-					setTimeout(() => sendInput('\r'), 110);
-				}
-			};
-
 			onReadyApi?.({
 				copySelection: async () => (await mouseSelection?.copySelection()) ?? false,
 				pasteFromClipboard,
@@ -1073,7 +1126,6 @@
 				focus: () => term?.focus(),
 				getVisibleText,
 				sendRawInput: sendInput,
-				sendChatPrompt,
 				retryNow: () => {
 					if (paneEnded) {
 						connectSocket();
@@ -1091,9 +1143,10 @@
 				}
 			});
 			connectSocket();
-			if (visibleRef && focused && modeRef === 'terminal' && !lattice.isMobile) term.focus();
+			if (visibleRef && focused && !lattice.isMobile) term.focus();
 
 			extraCleanup = () => {
+				clearInitWatchdog();
 				if (resizeDebounceTimer) {
 					clearTimeout(resizeDebounceTimer);
 					resizeDebounceTimer = null;
@@ -1105,10 +1158,8 @@
 				unsubKeyboardVis();
 				window.removeEventListener('resize', onWindowResize);
 				window.visualViewport?.removeEventListener('resize', onWindowResize);
-				textarea?.removeEventListener('input', onTextareaInputCapture, { capture: true });
-				textarea?.removeEventListener('compositionend', onTextareaCompositionEndCapture, {
-					capture: true
-				});
+				imeGuard?.dispose();
+				imeGuard = null;
 				textarea?.removeEventListener('focus', onTextareaFocus);
 				textarea?.removeEventListener('blur', onTextareaBlur);
 			};
@@ -1146,16 +1197,13 @@
 	}
 </script>
 
-<!-- Outer wrapper adapts cleanly between edge-to-edge Terminal mode and sleek windowed PTY Chat mode; inner host stays p-0 so FitAddon never clips the bottom row -->
+<!-- Full-bleed live PTY terminal; inner host stays p-0 so FitAddon never clips the bottom row -->
 <svelte:window onpaste={handleWindowPaste} />
 
 <div
-	class="relative flex min-h-0 flex-1 flex-col bg-canvas {mode === 'chat'
-		? 'px-2.5 pt-0.5 pb-1.5 sm:px-4 md:px-5 md:pt-1 md:pb-2'
-		: ''}"
+	class="relative flex min-h-0 flex-1 flex-col bg-canvas"
 	style={visible ? '' : 'visibility: hidden; pointer-events: none;'}
 	data-terminal-pane={pane.id}
-	data-terminal-mode={mode}
 	data-terminal-connected={connected ? 'true' : 'false'}
 	data-terminal-ws-state={wsState}
 	data-last-copied={lastAutoCopied}
@@ -1196,12 +1244,7 @@
 			</div>
 		</div>
 	{/if}
-	<div
-		class="relative flex min-h-0 flex-1 flex-col transition-all {mode === 'chat'
-			? 'overflow-hidden rounded-xl border border-white/[0.08] bg-[#0c0c0c] px-3 py-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.38)] ring-1 ring-inset ring-white/[0.02] sm:px-3.5 sm:py-2'
-			: 'px-2 pt-1 pb-2 md:px-3 md:pt-1.5 md:pb-2.5'}"
-		data-pty-window={mode === 'chat' ? 'framed' : 'full'}
-	>
+	<div class="relative flex min-h-0 flex-1 flex-col px-2 pt-1 pb-2 md:px-3 md:pt-1.5 md:pb-2.5">
 		<div
 			{@attach mountTerminal}
 			class="lattice-xterm min-h-0 w-full flex-1 overflow-hidden p-0"
@@ -1267,6 +1310,9 @@
 				</div>
 				<div class="flex items-center gap-1.5">
 					<textarea
+						{@attach (el) => {
+							requestAnimationFrame(() => el.focus());
+						}}
 						bind:value={pasteSheetText}
 						onpaste={handlePasteSheetPaste}
 						rows="1"
@@ -1286,7 +1332,7 @@
 		{/if}
 	</div>
 
-	{#if visible && focused && mode === 'terminal'}
+	{#if visible && focused}
 		<MobileKeyBar
 			latch={modifierLatch}
 			keyboardOpen={softKeyboardOpen}

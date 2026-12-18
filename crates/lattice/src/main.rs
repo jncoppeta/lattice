@@ -18,11 +18,21 @@ use serde_json::{Map, Value, json};
 #[command(
     name = "lattice",
     version,
-    about = "Lattice CLI & detachable TUI client (bare `lattice` auto-starts daemon + TUI)"
+    about = "Lattice CLI & detachable TUI client (bare `lattice` auto-starts daemon + TUI)",
+    after_help = "Multi-Agent Quickstart (zero target IDs needed — auto-detects who you are & excludes self):\n  lattice agents                       List all live coding agents across tabs/workspaces\n  lattice whoami                       Identify your own pane & list available peer agents\n  lattice ask <agent> \"<question>\"     Ask codex/opencode/claude/grok/other & get clean reply\n  lattice tell <agent> \"<message>\"     Send async message (recipient replies via `lattice reply`)\n  lattice reply \"<answer>\"             Instant <1ms reply back to whoever last messaged you\n  lattice inbox                        Read messages sent to your pane (--clear to drain)"
 )]
 struct Cli {
     #[arg(long, global = true)]
     runtime_dir: Option<PathBuf>,
+    /// Explicit Unix socket path override (bus.sock or control.sock; env: LATTICE_BUS_SOCKET / LATTICE_SOCKET)
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+    /// Named Lattice session/instance (env: LATTICE_SESSION, Herdr-style multi-session binding)
+    #[arg(long, global = true)]
+    session: Option<String>,
+    /// Forward workspace/tab/pane/batch commands to a saved remote SSH or OpenTunnel machine (by ID or label)
+    #[arg(long, global = true)]
+    machine: Option<String>,
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
     /// Coding harness to use if auto-starting latticed (codex | opencode | mock)
@@ -51,8 +61,92 @@ enum Commands {
     },
     /// Register the 3 built-in starter Agent Bundles into the local Bundle Registry
     InitExamples,
-    /// Ask the Orchestrator matcher which registered Agent Bundle matches your goal (CON-05)
-    Ask { request: String },
+    /// List all live coding agents across tabs/workspaces (marks you, peers first; --all includes shells)
+    #[command(alias = "ls")]
+    Agents {
+        /// Include plain shell panes in addition to coding harnesses
+        #[arg(long, short = 'a')]
+        all: bool,
+        /// Show only peer agents (exclude your own pane)
+        #[arg(long)]
+        peers: bool,
+    },
+    /// Identify your own Lattice pane and list peer agents you can message
+    Whoami,
+    /// Fuzzy-find agents/panes by harness, tab name, workspace, cwd, or `other` (auto-excludes self)
+    Find {
+        /// Optional query (e.g. codex, opencode, claude, grok, other, tab name, or cwd)
+        query: Option<String>,
+        /// Include plain shell panes
+        #[arg(long, short = 'a')]
+        all: bool,
+        /// Include your own pane in results
+        #[arg(long)]
+        include_self: bool,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Send a fast async message to another agent by natural name/harness/tab/target (zero IDs needed)
+    #[command(alias = "msg", alias = "send")]
+    Tell {
+        /// Target agent (e.g. codex, opencode, claude, grok, other, last, tab name, or w1:t2:p3)
+        target: String,
+        /// Message text to send
+        message: String,
+        #[arg(long)]
+        attach: Vec<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        no_header: bool,
+        #[arg(long)]
+        no_enter: bool,
+    },
+    /// Ask another agent & get its clean reply (`lattice ask codex "question"`), or match a Bundle with 1 arg
+    Ask {
+        /// Target agent (codex, opencode, other, w:t:p...) OR a 1-arg Bundle goal when message is omitted
+        target_or_request: String,
+        /// Question/prompt to send to the target agent (waits for clean extracted reply)
+        message: Option<String>,
+        #[arg(long)]
+        attach: Vec<String>,
+        #[arg(long)]
+        r#match: Option<String>,
+        #[arg(long)]
+        regex: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long, default_value_t = 120000)]
+        timeout: u64,
+    },
+    /// Instant <1ms reply back to whoever last messaged your pane (zero target ID needed)
+    Reply {
+        /// Reply message text
+        message: String,
+        /// Optional explicit recipient override (defaults to your last sender)
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        no_header: bool,
+    },
+    /// Read messages in your pane's inbox (or specify a target; --clear to drain)
+    Inbox {
+        /// Optional target pane (defaults to your own pane via whoami)
+        target: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Full Herdr-familiar agent command group (list, whoami, find, tell, ask, reply, wait, read, inbox, broadcast, open)
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
     /// Ping the running latticed daemon over control.sock
     Ping,
     /// Display daemon info, enabled adapters, and feature flags
@@ -101,6 +195,44 @@ enum Commands {
     Batch {
         /// JSON array of {method, params} ops (or omit to read from stdin)
         ops_json: Option<String>,
+    },
+    /// Push a top-center notification pill with harness logo into all connected WebUI views
+    Notify {
+        /// Optional pane target (w:t:p, 1:2:1, name, seat_id, or 'current')
+        target: String,
+        /// Notification message body
+        message: String,
+        /// Semantic kind: done | blocked | error | ended
+        #[arg(long, default_value = "done")]
+        kind: String,
+        #[arg(long)]
+        headline: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+    },
+    /// Inspect active Lattice bindings (Unix sockets, TCP bus, Web HTTP/UDS, named session)
+    Bindings,
+    /// Stream real-time NDJSON session & agent events over bus.sock (0ms polling)
+    #[command(alias = "watch")]
+    Events,
+    /// Persistent NDJSON stdin <-> bus.sock RPC bridge (zero per-call process spawn overhead)
+    Rpc {
+        #[arg(long)]
+        stdio: bool,
+    },
+    /// Native zero-overhead Rust MCP stdio tool server backed by one persistent bus.sock
+    Mcp {
+        /// Expose only read-only inspection tools
+        #[arg(long)]
+        read_only: bool,
+        /// Comma-separated allowlist of tool names
+        #[arg(long)]
+        only: Option<String>,
+        /// Comma-separated denylist of tool names
+        #[arg(long)]
+        exclude: Option<String>,
     },
     /// Manage persistent Seats, transcripts, FTS5 search, and cross-harness swaps
     Seat {
@@ -159,8 +291,30 @@ enum Commands {
         #[command(subcommand)]
         action: HarnessAction,
     },
+    /// Manage full declarative session state (export/apply workspaces, tabs, panes & panel sizes)
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
     /// Print CLI and IPC protocol versions
     Version,
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// Export the full declarative session state (workspaces, tabs, panes, layouts, panel sizes, UI)
+    #[command(alias = "export", alias = "get")]
+    State {
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// Apply a declarative session JSON file (or `-` for stdin), creating/updating workspaces, tabs, panes & sizes
+    Apply {
+        /// Path to JSON spec file, or `-` to read JSON from stdin
+        file: String,
+    },
+    /// Set persistent Web UI sidebar width in pixels (180..480)
+    Sidebar { width: u16 },
 }
 
 #[derive(Subcommand)]
@@ -407,7 +561,12 @@ enum WorkspaceAction {
     Move { workspace: String, direction: String },
     /// Close and remove a workspace and its panes
     #[command(alias = "rm", alias = "delete")]
-    Close { workspace: String },
+    Close {
+        workspace: String,
+        /// Force close even if another user is currently viewing this workspace
+        #[arg(long, short = 'f')]
+        force: bool,
+    },
     /// Focus a workspace in a specific WebUI session (or --all-viewers)
     Focus {
         workspace: String,
@@ -457,13 +616,31 @@ enum TabAction {
         #[arg(long)]
         to_workspace: Option<String>,
     },
-    /// Set tab pane layout (`single`, `split-h`, `split-v`)
-    Layout { target: String, layout: String },
+    /// Set tab pane layout (`single`, `split-h`, `split-v`) and persistent panel ratios
+    Layout {
+        target: String,
+        layout: Option<String>,
+        /// Comma-separated panel ratios or percentages (e.g. `70,30` or `0.65,0.35`)
+        #[arg(long)]
+        ratios: Option<String>,
+        /// Top horizontal split divider ratio (0.15..0.85 or 15..85)
+        #[arg(long)]
+        col: Option<f64>,
+        /// Bottom horizontal split divider ratio for 4-pane grid
+        #[arg(long)]
+        col_bottom: Option<f64>,
+        /// Vertical row split divider ratio for 3-4 pane grid
+        #[arg(long)]
+        row: Option<f64>,
+    },
     /// Close and remove a tab (accepts `<workspace> <tab>` or `<w:t>`)
     #[command(alias = "rm", alias = "delete")]
     Close {
         workspace_or_target: String,
         tab: Option<String>,
+        /// Force close even if another user is currently viewing this tab
+        #[arg(long, short = 'f')]
+        force: bool,
     },
     /// Focus a tab in a specific WebUI session (or --all-viewers)
     Focus {
@@ -635,16 +812,42 @@ enum PaneAction {
     },
     /// Run a command in a pane target (sends text + newline)
     Run { target: String, command: String },
-    /// Resize a pane target's PTY dimensions
+    /// Resize a pane's panel ratio, grid width/height, PTY cols/rows, or chat/terminal lens (persisted & synced to Web UI)
     Resize {
         target: String,
+        /// Target panel ratio or percentage (e.g. `0.7` or `70%`)
         #[arg(long)]
-        cols: u16,
+        ratio: Option<String>,
+        /// Target panel width ratio or percentage (e.g. `65%`)
         #[arg(long)]
-        rows: u16,
+        width: Option<String>,
+        /// Target panel height ratio or percentage (e.g. `60%`)
+        #[arg(long)]
+        height: Option<String>,
+        /// Relative panel adjustment (e.g. `+10%`, `-0.1`)
+        #[arg(long, allow_hyphen_values = true)]
+        delta: Option<String>,
+        /// Axis for `--delta` on 2x2 grids (`col` or `row`)
+        #[arg(long)]
+        axis: Option<String>,
+        /// Optional explicit PTY column count
+        #[arg(long)]
+        cols: Option<u16>,
+        /// Optional explicit PTY row count
+        #[arg(long)]
+        rows: Option<u16>,
+        /// Optional pane lens (`terminal` or `chat`)
+        #[arg(long)]
+        lens: Option<String>,
     },
-    /// Rename a pane/tab by w:t:p target
-    Rename { target: String, name: String },
+    /// Assign a permanent searchable label/name to a pane (or `--clear` to revert to auto harness name)
+    Rename {
+        target: String,
+        name: Option<String>,
+        /// Clear the permanent custom name so the pane auto-labels by its live harness
+        #[arg(long)]
+        clear: bool,
+    },
     /// Move a pane left/right within a split or to another workspace
     Move {
         target: String,
@@ -691,9 +894,135 @@ enum PaneAction {
     },
     /// Close a pane (and kill its PTY) by w:t:p target
     #[command(alias = "rm", alias = "delete")]
-    Close { target: String },
+    Close {
+        target: String,
+        /// Force close even if another user is currently viewing this pane/tab
+        #[arg(long, short = 'f')]
+        force: bool,
+    },
     /// Inspect live agent status (idle|working|blocked|done|error)
     Status { target: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum AgentAction {
+    /// List live coding agents across tabs/workspaces
+    #[command(alias = "ls")]
+    List {
+        #[arg(long, short = 'a')]
+        all: bool,
+        #[arg(long)]
+        peers: bool,
+    },
+    /// Identify your own pane and list peers
+    Whoami,
+    /// Fuzzy-find peer agents by harness, tab, workspace, or cwd
+    Find {
+        query: Option<String>,
+        #[arg(long, short = 'a')]
+        all: bool,
+        #[arg(long)]
+        include_self: bool,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Send an async message to an agent (auto-stamps sender & reply hint)
+    #[command(alias = "msg", alias = "send")]
+    Tell {
+        target: String,
+        message: String,
+        #[arg(long)]
+        attach: Vec<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        no_header: bool,
+        #[arg(long)]
+        no_enter: bool,
+    },
+    /// Ask an agent and return its clean extracted reply (harness-aware + <1ms direct reply bus)
+    #[command(alias = "prompt")]
+    Ask {
+        target: String,
+        message: String,
+        #[arg(long)]
+        attach: Vec<String>,
+        #[arg(long)]
+        r#match: Option<String>,
+        #[arg(long)]
+        regex: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long, default_value_t = 120000)]
+        timeout: u64,
+    },
+    /// Reply directly back to your last sender (<1ms bus wakeup if sender is waiting in ask)
+    Reply {
+        message: String,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        no_header: bool,
+    },
+    /// Wait for an agent to finish work or match output
+    Wait {
+        target: String,
+        #[arg(long)]
+        r#match: Option<String>,
+        #[arg(long)]
+        regex: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        idle: bool,
+        #[arg(long, default_value_t = 120000)]
+        timeout: u64,
+    },
+    /// Read screen text from an agent pane
+    Read {
+        target: String,
+        #[arg(long)]
+        lines: Option<usize>,
+    },
+    /// Read or clear an agent's inbox (defaults to your own pane)
+    Inbox {
+        target: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Broadcast a message to all peer agents (`peers`), a workspace, or comma-separated targets
+    Broadcast {
+        dest: String,
+        message: String,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        no_header: bool,
+    },
+    /// Open a new coding-agent tab (opencode, codex, claude, grok, agy, gemini)
+    #[command(alias = "spawn", alias = "start")]
+    Open {
+        /// Harness program: opencode | codex | claude | grok | agy | gemini
+        harness: String,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        focus: bool,
+        #[arg(long)]
+        wait_ready: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -960,14 +1289,1047 @@ fn parse_kv_inputs(pairs: &[String]) -> Result<Value, String> {
     Ok(Value::Object(map))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+struct BindContext {
+    runtime_dir: PathBuf,
+    bus_sock: PathBuf,
+    machine: Option<String>,
+}
+
+fn resolve_bind_context(cli: &Cli) -> Result<BindContext, Box<dyn std::error::Error>> {
+    let env_socket = std::env::var("LATTICE_BUS_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("LATTICE_SOCKET")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(PathBuf::from);
+    let explicit_socket = cli.socket.clone().or(env_socket);
+
+    let session_name = cli
+        .session
+        .clone()
+        .or_else(|| {
+            std::env::var("LATTICE_SESSION")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .filter(|s| s != "default");
+
+    let runtime_dir = if let Some(ref sock) = explicit_socket {
+        sock.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_runtime_dir)
+    } else if let Some(ref rd) = cli.runtime_dir {
+        rd.clone()
+    } else if let Some(ref sess) = session_name {
+        if !sess
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            || sess.len() > 64
+        {
+            return Err(format!("invalid session name: '{sess}'").into());
+        }
+        let state_base = std::env::var("XDG_STATE_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+                    .join(".local/state")
+            });
+        state_base.join("lattice/sessions").join(sess).join("run")
+    } else if let Ok(test_sess) = std::env::var("LATTICE_TEST_SESSION") {
+        if !test_sess.trim().is_empty() && std::env::var("LATTICE_ALLOW_LIVE").as_deref() != Ok("1") {
+            let uid = unsafe { libc::geteuid() };
+            PathBuf::from(format!("/tmp/lattice-test-{uid}-{test_sess}"))
+        } else {
+            default_runtime_dir()
+        }
+    } else {
+        default_runtime_dir()
+    };
+
+    let bus_sock = explicit_socket.unwrap_or_else(|| runtime_dir.join("bus.sock"));
+    Ok(BindContext {
+        runtime_dir,
+        bus_sock,
+        machine: cli.machine.clone(),
+    })
+}
+
+fn resolve_target_arg(raw: String) -> String {
+    if raw == "current" || raw == "--current" {
+        if let Ok(t) = std::env::var("LATTICE_TARGET")
+            && !t.trim().is_empty()
+        {
+            return t;
+        }
+        if let Ok(s) = std::env::var("LATTICE_SEAT_ID")
+            && !s.trim().is_empty()
+        {
+            return s;
+        }
+    }
+    raw
+}
+
+fn call_session_rpc_sync(
+    bind: &BindContext,
+    method: &str,
+    mut params: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(ref m) = bind.machine {
+            obj.insert("_machine".to_string(), Value::String(m.clone()));
+        }
+        obj.entry("_caller_pid".to_string())
+            .or_insert_with(|| Value::from(std::process::id()));
+        if let Ok(seat_id) = std::env::var("LATTICE_SEAT_ID")
+            && !seat_id.trim().is_empty()
+        {
+            obj.entry("_caller_seat_id".to_string())
+                .or_insert_with(|| Value::String(seat_id));
+        }
+    }
+
+    // Zero-Tokio-overhead synchronous UDS fast path (<1ms cold CLI startup!)
+    if let Ok(mut stream) = UnixStream::connect(&bind.bus_sock) {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let mut wire = serde_json::to_string(&req)?;
+        wire.push('\n');
+        stream.write_all(wire.as_bytes())?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n > 0 {
+            let parsed: Value = serde_json::from_str(line.trim())?;
+            return Ok(parsed);
+        }
+    }
+
+    // Headless fallback when bus.sock is not running: use lightweight single-thread Tokio -> control.sock
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let mut client = ControlClient::connect_and_auth_cli(&bind.runtime_dir, "cli").await?;
+        Ok(client.call(method, params).await?)
+    })
+}
+
+fn run_events_stream(bind: &BindContext) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(&bind.bus_sock)?;
+    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "events.subscribe", "params": {} });
+    let mut wire = serde_json::to_string(&req)?;
+    wire.push('\n');
+    stream.write_all(wire.as_bytes())?;
+    stream.flush()?;
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+fn run_rpc_stdio_bridge(bind: &BindContext) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let mut write_sock = UnixStream::connect(&bind.bus_sock)?;
+    let read_sock = write_sock.try_clone()?;
+    let reader_handle = std::thread::spawn(move || {
+        let reader = BufReader::new(read_sock);
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        for line in reader.lines().map_while(Result::ok) {
+            if !line.trim().is_empty() {
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            }
+        }
+    });
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        write_sock.write_all(line.as_bytes())?;
+        write_sock.write_all(b"\n")?;
+        write_sock.flush()?;
+    }
+    let _ = write_sock.shutdown(std::net::Shutdown::Write);
+    let _ = reader_handle.join();
+    Ok(())
+}
+
+fn run_rust_mcp_stdio(
+    bind: &BindContext,
+    read_only: bool,
+    only: Option<String>,
+    exclude: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashSet;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let all_tools: Vec<(&str, &str, bool, Value)> = vec![
+        ("lattice_list_panes", "session.pane.list", true, json!({
+            "name": "lattice_list_panes",
+            "description": "List all Lattice workspaces, tabs, panes, live harnesses, and agent states.",
+            "inputSchema": { "type": "object", "properties": {} }
+        })),
+        ("lattice_find_panes", "session.pane.find", true, json!({
+            "name": "lattice_find_panes",
+            "description": "Find panes/agents filtered by harness, state, workspace, cwd, or name.",
+            "inputSchema": { "type": "object", "properties": {
+                "harness": { "type": "string" }, "state": { "type": "string" },
+                "workspace": { "type": "string" }, "cwd": { "type": "string" }, "query": { "type": "string" }
+            }}
+        })),
+        ("lattice_read_pane", "session.pane.read", true, json!({
+            "name": "lattice_read_pane",
+            "description": "Read visible screen text from a pane target (w:t:p, 1:2:1, seat_id, or agent name).",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "lines": { "type": "number" } }, "required": ["target"] }
+        })),
+        ("lattice_machines_list", "machines.list", true, json!({
+            "name": "lattice_machines_list",
+            "description": "List local and remote OpenTunnel/SSH machines with live connection status.",
+            "inputSchema": { "type": "object", "properties": {} }
+        })),
+        ("lattice_bindings", "bindings.info", true, json!({
+            "name": "lattice_bindings",
+            "description": "Inspect active Lattice sockets, session name, and HTTP/UDS bindings.",
+            "inputSchema": { "type": "object", "properties": {} }
+        })),
+        ("lattice_tell_pane", "session.pane.tell", false, json!({
+            "name": "lattice_tell_pane",
+            "description": "Send a message/prompt to a pane or agent.",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "submit": { "type": "boolean" } }, "required": ["target", "message"] }
+        })),
+        ("lattice_ask_pane", "session.pane.ask", false, json!({
+            "name": "lattice_ask_pane",
+            "description": "Send a message to a pane/agent and wait (zero-polling) for match/regex/idle.",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "match": { "type": "string" }, "until": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target", "message"] }
+        })),
+        ("lattice_wait_pane", "session.pane.wait", true, json!({
+            "name": "lattice_wait_pane",
+            "description": "Wait (zero-polling) for a pane output pattern or status transition.",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "match": { "type": "string" }, "until": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target"] }
+        })),
+        ("lattice_workspace_open", "session.workspace.open", false, json!({
+            "name": "lattice_workspace_open",
+            "description": "Open/create a new Lattice workspace.",
+            "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "cwd": { "type": "string" }, "program": { "type": "string" } }, "required": ["name"] }
+        })),
+        ("lattice_tab_open", "session.tab.open", false, json!({
+            "name": "lattice_tab_open",
+            "description": "Open/create a new tab inside a workspace.",
+            "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "name": { "type": "string" }, "program": { "type": "string" } } }
+        })),
+        ("lattice_pane_split", "session.pane.split", false, json!({
+            "name": "lattice_pane_split",
+            "description": "Split a pane right or down with a new shell or harness.",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "direction": { "type": "string" }, "program": { "type": "string" } }, "required": ["target"] }
+        })),
+        ("lattice_attach_pane", "session.pane.attach", false, json!({
+            "name": "lattice_attach_pane",
+            "description": "Upload and attach local image(s)/file(s) into a pane.",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "file_paths": { "type": "array", "items": { "type": "string" } }, "message": { "type": "string" } }, "required": ["target", "file_paths"] }
+        })),
+        ("lattice_scroll_pane", "session.pane.scroll", false, json!({
+            "name": "lattice_scroll_pane",
+            "description": "Scroll a pane viewport up/down/top/bottom.",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "direction": { "type": "string" }, "steps": { "type": "number" } }, "required": ["target", "direction"] }
+        })),
+        ("lattice_agents", "agent.list", true, json!({
+            "name": "lattice_agents",
+            "description": "List all live coding agents across tabs/workspaces (marks your own pane, peers first).",
+            "inputSchema": { "type": "object", "properties": { "include_shells": { "type": "boolean" }, "peers_only": { "type": "boolean" } } }
+        })),
+        ("lattice_whoami", "agent.whoami", true, json!({
+            "name": "lattice_whoami",
+            "description": "Identify your own Lattice pane and list available peer agents & last sender.",
+            "inputSchema": { "type": "object", "properties": {} }
+        })),
+        ("lattice_agent_ask", "agent.ask", false, json!({
+            "name": "lattice_agent_ask",
+            "description": "Ask another agent by natural name (codex, opencode, claude, grok, other, tab name, or w:t:p) and return its clean extracted reply.",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target", "message"] }
+        })),
+        ("lattice_agent_tell", "agent.tell", false, json!({
+            "name": "lattice_agent_tell",
+            "description": "Send an async message to another agent by natural name (auto-stamps sender & reply hint).",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" } }, "required": ["target", "message"] }
+        })),
+        ("lattice_agent_reply", "agent.reply", false, json!({
+            "name": "lattice_agent_reply",
+            "description": "Instant <1ms reply back to whoever last messaged your pane (zero target ID needed).",
+            "inputSchema": { "type": "object", "properties": { "message": { "type": "string" }, "to": { "type": "string" } }, "required": ["message"] }
+        })),
+        ("lattice_notify", "notifications.push", false, json!({
+            "name": "lattice_notify",
+            "description": "Push a top-center notification pill to all connected WebUI views.",
+            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "kind": { "type": "string" } }, "required": ["message"] }
+        })),
+        ("lattice_batch", "session.batch", false, json!({
+            "name": "lattice_batch",
+            "description": "Execute multiple Lattice RPC ops atomically in one sub-ms bus round-trip.",
+            "inputSchema": { "type": "object", "properties": { "ops": { "type": "array", "items": { "type": "object" } } }, "required": ["ops"] }
+        })),
+    ];
+
+    let only_set: Option<HashSet<String>> = only.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
+    let exclude_set: HashSet<String> = exclude
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+
+    let enabled: Vec<(&str, &str, Value)> = all_tools
+        .into_iter()
+        .filter(|(name, _, is_ro, _)| {
+            if read_only && !is_ro { return false; }
+            if let Some(ref allow) = only_set && !allow.contains(*name) { return false; }
+            if exclude_set.contains(*name) { return false; }
+            true
+        })
+        .map(|(n, m, _, schema)| (n, m, schema))
+        .collect();
+
+    // ONE persistent warm bus.sock connection for the entire MCP server lifetime!
+    let mut bus = UnixStream::connect(&bind.bus_sock)?;
+    let mut bus_reader = BufReader::new(bus.try_clone()?);
+    let mut seq: u64 = 0;
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() { continue; }
+        let Ok(req) = serde_json::from_str::<Value>(&line) else { continue; };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+        if method == "initialize" {
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "lattice", "version": env!("CARGO_PKG_VERSION") }
+                }
+            });
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+            continue;
+        }
+        if method == "notifications/initialized" { continue; }
+        if method == "tools/list" {
+            let schemas: Vec<Value> = enabled.iter().map(|(_, _, s)| s.clone()).collect();
+            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": schemas } });
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+            continue;
+        }
+        if method == "tools/call" {
+            let tool_name = req["params"]["name"].as_str().unwrap_or("");
+            let mut tool_args = req["params"]["arguments"].clone();
+            if !tool_args.is_object() { tool_args = json!({}); }
+            if let Some(obj) = tool_args.as_object_mut() {
+                if let Some(ref m) = bind.machine {
+                    obj.insert("_machine".to_string(), Value::String(m.clone()));
+                }
+                obj.entry("_caller_pid".to_string())
+                    .or_insert_with(|| Value::from(std::process::id()));
+            }
+            let rpc_method = enabled.iter().find(|(n, _, _)| *n == tool_name).map(|(_, m, _)| *m);
+            let reply = match rpc_method {
+                Some(m) => {
+                    seq += 1;
+                    let bus_req = json!({ "jsonrpc": "2.0", "id": seq, "method": m, "params": tool_args });
+                    let mut wire = serde_json::to_string(&bus_req)?;
+                    wire.push('\n');
+                    bus.write_all(wire.as_bytes())?;
+                    bus.flush()?;
+                    let mut resp_line = String::new();
+                    bus_reader.read_line(&mut resp_line)?;
+                    let parsed: Value = serde_json::from_str(resp_line.trim()).unwrap_or_else(|_| json!({"error":{"message":"invalid bus reply"}}));
+                    if let Some(err) = parsed.get("error") {
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": err.to_string() }] } })
+                    } else {
+                        let res = parsed.get("result").unwrap_or(&parsed);
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": res.to_string() }] } })
+                    }
+                }
+                None => json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": format!("unknown or disabled tool: {tool_name}") }] } }),
+            };
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+            continue;
+        }
+        if let Some(req_id) = id {
+            let reply = json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32601, "message": format!("method not found: {method}") } });
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn format_agent_roster_human(out: &Value) {
+    if let Some(self_obj) = out.get("self").filter(|v| v.is_object()) {
+        let custom_name = self_obj["name"].as_str().unwrap_or("");
+        let name_part = if custom_name.is_empty() {
+            String::new()
+        } else {
+            format!("name=\"{custom_name}\", ")
+        };
+        println!(
+            "YOU: {} ({}{}, tab=\"{}\", ws=\"{}\", {})",
+            self_obj["target"].as_str().unwrap_or(""),
+            name_part,
+            self_obj["harness"].as_str().unwrap_or(""),
+            self_obj["tab_name"].as_str().unwrap_or(""),
+            self_obj["workspace_name"].as_str().unwrap_or(""),
+            self_obj["state"].as_str().unwrap_or("idle"),
+        );
+    }
+    let list = out
+        .get("agents")
+        .or_else(|| out.get("matches"))
+        .or_else(|| out.get("peers"))
+        .and_then(|v| v.as_array());
+    let Some(items) = list else {
+        println!("{}", serde_json::to_string_pretty(out).unwrap_or_default());
+        return;
+    };
+    if items.is_empty() {
+        println!("No matching live agents found. Use `lattice agent open <codex|opencode|claude|grok>` to start one.");
+        return;
+    }
+    println!("{:<12} {:<18} {:<10} {:<14} {:<14} {:<9} {}", "TARGET", "NAME", "HARNESS", "TAB", "WORKSPACE", "STATE", "CWD");
+    for item in items {
+        let is_self = item["is_self"].as_bool().unwrap_or(false);
+        let target = item["target"].as_str().unwrap_or("");
+        let name = item["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("-");
+        let harness = item["harness"].as_str().unwrap_or("");
+        let tab = item["tab_name"].as_str().unwrap_or("");
+        let ws = item["workspace_name"].as_str().unwrap_or("");
+        let state = item["state"].as_str().unwrap_or("idle");
+        let cwd = item["cwd"].as_str().unwrap_or("");
+        let mark = if is_self { " (you)" } else { "" };
+        println!("{target:<12} {name:<18} {harness:<10} {tab:<14} {ws:<14} {state:<9} {cwd}{mark}");
+    }
+}
+
+fn print_agent_result(resp: &Value, json_mode: bool, kind: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(err) = resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("rpc error");
+        if json_mode {
+            eprintln!("{}", serde_json::to_string_pretty(resp)?);
+        } else {
+            eprintln!("error: {msg}");
+        }
+        return Err(msg.into());
+    }
+    let out = resp.get("result").unwrap_or(resp);
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(out)?);
+        return Ok(());
+    }
+    match kind {
+        "list" | "find" => format_agent_roster_human(out),
+        "whoami" => {
+            if out["in_lattice_pane"].as_bool().unwrap_or(false) {
+                format_agent_roster_human(out);
+            } else {
+                println!("Not running inside a Lattice pane (external CLI caller).");
+                if let Some(peers) = out["peers"].as_array() {
+                    if !peers.is_empty() {
+                        format_agent_roster_human(out);
+                    }
+                }
+            }
+            if let Some(last) = out.get("last_sender").filter(|v| v.is_object()) {
+                println!(
+                    "LAST SENDER: {} ({}) — reply with `lattice reply \"<msg>\"`",
+                    last["target"].as_str().unwrap_or(""),
+                    last["harness"].as_str().unwrap_or("")
+                );
+            }
+        }
+        "tell" => {
+            println!(
+                "Sent to {} ({}, tab=\"{}\")",
+                out["harness"].as_str().unwrap_or("agent"),
+                out["target"].as_str().unwrap_or(""),
+                out["tab_name"].as_str().unwrap_or("")
+            );
+        }
+        "reply" => {
+            let woken = out["woken_waiters"].as_u64().unwrap_or(0);
+            let via = out["via"].as_str().unwrap_or("bus");
+            println!(
+                "Replied to {} (via={via}{})",
+                out["target"].as_str().unwrap_or("sender"),
+                if woken > 0 { ", instant ask wakeup" } else { "" }
+            );
+        }
+        "ask" => {
+            let target = out["target"].as_str().unwrap_or("");
+            let harness = out["harness"].as_str().unwrap_or("agent");
+            let dur_ms = out["duration_ms"].as_u64().unwrap_or(0);
+            let reason = out["reason"].as_str().unwrap_or("idle");
+            let reply = out["reply"].as_str().unwrap_or("").trim();
+            println!("[{harness} {target} · {:.1}s · {reason}]", (dur_ms as f64) / 1000.0);
+            if !reply.is_empty() {
+                println!("{reply}");
+            } else {
+                println!("(no text diff captured; use `lattice agent read {target}` to inspect full screen)");
+            }
+        }
+        "inbox" => {
+            if let Some(msgs) = out["messages"].as_array() {
+                if msgs.is_empty() {
+                    println!("Inbox empty ({}).", out["target"].as_str().unwrap_or("self"));
+                } else {
+                    for m in msgs {
+                        println!(
+                            "[{}] {}: {}",
+                            m["ts"].as_str().unwrap_or(""),
+                            m["from"].as_str().unwrap_or("agent"),
+                            m["message"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(out)?);
+            }
+        }
+        "read" => {
+            println!("{}", out["text"].as_str().unwrap_or(""));
+        }
+        _ => {
+            println!("{}", serde_json::to_string_pretty(out)?);
+        }
+    }
+    Ok(())
+}
+
+fn try_run_fast_bus_command(
+    bind: &BindContext,
+    command: &Commands,
+    json_mode: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    match command {
+        Commands::Agents { all, peers } => {
+            let resp = call_session_rpc_sync(
+                bind,
+                "agent.list",
+                json!({ "include_shells": all, "peers_only": peers }),
+            )?;
+            print_agent_result(&resp, json_mode, "list")?;
+            return Ok(true);
+        }
+        Commands::Whoami => {
+            let resp = call_session_rpc_sync(bind, "agent.whoami", json!({}))?;
+            print_agent_result(&resp, json_mode, "whoami")?;
+            return Ok(true);
+        }
+        Commands::Find { query, all, include_self, workspace, state } => {
+            let resp = call_session_rpc_sync(
+                bind,
+                "agent.find",
+                json!({
+                    "query": query,
+                    "include_shells": all,
+                    "include_self": include_self,
+                    "workspace": workspace,
+                    "state": state,
+                }),
+            )?;
+            print_agent_result(&resp, json_mode, "find")?;
+            return Ok(true);
+        }
+        Commands::Tell { target, message, attach, from, raw, no_header, no_enter } => {
+            let t = resolve_target_arg(target.clone());
+            let resp = if !attach.is_empty() {
+                call_session_rpc_sync(bind, "session.pane.attach", json!({
+                    "target": t,
+                    "file_paths": attach,
+                    "message": message,
+                    "mode": "chat",
+                    "submit": !no_enter
+                }))?
+            } else {
+                call_session_rpc_sync(bind, "agent.tell", json!({
+                    "target": t,
+                    "message": message,
+                    "from": from,
+                    "raw": raw,
+                    "no_header": no_header,
+                    "submit": !no_enter
+                }))?
+            };
+            print_agent_result(&resp, json_mode, "tell")?;
+            return Ok(true);
+        }
+        Commands::Ask { target_or_request, message, attach, r#match, regex, until, raw, timeout } => {
+            let Some(msg) = message else {
+                return Ok(false); // 1-arg form falls through to Bundle Orchestrator matcher
+            };
+            let t = resolve_target_arg(target_or_request.clone());
+            let resp = if !attach.is_empty() {
+                let _ = call_session_rpc_sync(bind, "session.pane.attach", json!({
+                    "target": t,
+                    "file_paths": attach,
+                    "message": msg,
+                    "mode": "chat",
+                    "submit": true
+                }))?;
+                call_session_rpc_sync(bind, "agent.wait", json!({
+                    "target": t,
+                    "match": r#match,
+                    "regex": regex,
+                    "until": until,
+                    "idle": r#match.is_none() && regex.is_none() && until.is_none(),
+                    "timeout_ms": timeout
+                }))?
+            } else {
+                call_session_rpc_sync(bind, "agent.ask", json!({
+                    "target": t,
+                    "message": msg,
+                    "match": r#match,
+                    "regex": regex,
+                    "until": until,
+                    "raw": raw,
+                    "timeout_ms": timeout
+                }))?
+            };
+            print_agent_result(&resp, json_mode, "ask")?;
+            return Ok(true);
+        }
+        Commands::Reply { message, to, no_header } => {
+            let resp = call_session_rpc_sync(
+                bind,
+                "agent.reply",
+                json!({ "message": message, "to": to, "no_header": no_header }),
+            )?;
+            print_agent_result(&resp, json_mode, "reply")?;
+            return Ok(true);
+        }
+        Commands::Inbox { target, clear } => {
+            let resp = call_session_rpc_sync(
+                bind,
+                "agent.inbox",
+                json!({ "target": target.clone().map(resolve_target_arg), "clear": clear }),
+            )?;
+            print_agent_result(&resp, json_mode, "inbox")?;
+            return Ok(true);
+        }
+        Commands::Agent { action } => {
+            let (resp, kind) = match action {
+                AgentAction::List { all, peers } => (
+                    call_session_rpc_sync(bind, "agent.list", json!({ "include_shells": all, "peers_only": peers }))?,
+                    "list",
+                ),
+                AgentAction::Whoami => (call_session_rpc_sync(bind, "agent.whoami", json!({}))?, "whoami"),
+                AgentAction::Find { query, all, include_self, workspace, state } => (
+                    call_session_rpc_sync(bind, "agent.find", json!({
+                        "query": query,
+                        "include_shells": all,
+                        "include_self": include_self,
+                        "workspace": workspace,
+                        "state": state,
+                    }))?,
+                    "find",
+                ),
+                AgentAction::Tell { target, message, attach, from, raw, no_header, no_enter } => {
+                    let t = resolve_target_arg(target.clone());
+                    let r = if !attach.is_empty() {
+                        call_session_rpc_sync(bind, "session.pane.attach", json!({ "target": t, "file_paths": attach, "message": message, "mode": "chat", "submit": !no_enter }))?
+                    } else {
+                        call_session_rpc_sync(bind, "agent.tell", json!({ "target": t, "message": message, "from": from, "raw": raw, "no_header": no_header, "submit": !no_enter }))?
+                    };
+                    (r, "tell")
+                }
+                AgentAction::Ask { target, message, attach, r#match, regex, until, raw, timeout } => {
+                    let t = resolve_target_arg(target.clone());
+                    let r = if !attach.is_empty() {
+                        let _ = call_session_rpc_sync(bind, "session.pane.attach", json!({ "target": t, "file_paths": attach, "message": message, "mode": "chat", "submit": true }))?;
+                        call_session_rpc_sync(bind, "agent.wait", json!({ "target": t, "match": r#match, "regex": regex, "until": until, "idle": r#match.is_none() && regex.is_none() && until.is_none(), "timeout_ms": timeout }))?
+                    } else {
+                        call_session_rpc_sync(bind, "agent.ask", json!({ "target": t, "message": message, "match": r#match, "regex": regex, "until": until, "raw": raw, "timeout_ms": timeout }))?
+                    };
+                    (r, "ask")
+                }
+                AgentAction::Reply { message, to, no_header } => (
+                    call_session_rpc_sync(bind, "agent.reply", json!({ "message": message, "to": to, "no_header": no_header }))?,
+                    "reply",
+                ),
+                AgentAction::Wait { target, r#match, regex, until, idle, timeout } => (
+                    call_session_rpc_sync(bind, "agent.wait", json!({ "target": resolve_target_arg(target.clone()), "match": r#match, "regex": regex, "until": until, "idle": idle, "timeout_ms": timeout }))?,
+                    "ask",
+                ),
+                AgentAction::Read { target, lines } => (
+                    call_session_rpc_sync(bind, "agent.read", json!({ "target": resolve_target_arg(target.clone()), "lines": lines }))?,
+                    "read",
+                ),
+                AgentAction::Inbox { target, clear } => (
+                    call_session_rpc_sync(bind, "agent.inbox", json!({ "target": target.clone().map(resolve_target_arg), "clear": clear }))?,
+                    "inbox",
+                ),
+                AgentAction::Broadcast { dest, message, from, raw, no_header } => {
+                    let is_list = dest.contains(',') || dest.contains(':');
+                    let params = if is_list {
+                        let targets: Vec<String> = dest.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                        json!({ "targets": targets, "message": message, "from": from, "raw": raw, "no_header": no_header })
+                    } else {
+                        json!({ "workspace": dest, "message": message, "from": from, "raw": raw, "no_header": no_header })
+                    };
+                    (call_session_rpc_sync(bind, "agent.broadcast", params)?, "json")
+                }
+                AgentAction::Open { harness, workspace, name, cwd, focus, wait_ready } => (
+                    call_session_rpc_sync(bind, "agent.open", json!({
+                        "harness": harness,
+                        "workspace": workspace,
+                        "name": name,
+                        "cwd": cwd,
+                        "focus": focus,
+                        "wait_ready": wait_ready
+                    }))?,
+                    "json",
+                ),
+            };
+            print_agent_result(&resp, json_mode, kind)?;
+            return Ok(true);
+        }
+        Commands::Version => {
+            println!("lattice {} (protocol={})", env!("CARGO_PKG_VERSION"), PROTOCOL_VERSION);
+            return Ok(true);
+        }
+        Commands::Bindings => {
+            let resp = call_session_rpc_sync(bind, "bindings.info", json!({}))?;
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Notify { target, message, kind, headline, title, harness } => {
+            let resp = call_session_rpc_sync(
+                bind,
+                "notifications.push",
+                json!({
+                    "target": resolve_target_arg(target.clone()),
+                    "message": message,
+                    "kind": kind,
+                    "headline": headline,
+                    "title": title,
+                    "harness": harness,
+                }),
+            )?;
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Events => {
+            run_events_stream(bind)?;
+            return Ok(true);
+        }
+        Commands::Rpc { .. } => {
+            run_rpc_stdio_bridge(bind)?;
+            return Ok(true);
+        }
+        Commands::Mcp { read_only, only, exclude } => {
+            run_rust_mcp_stdio(bind, *read_only, only.clone(), exclude.clone())?;
+            return Ok(true);
+        }
+        Commands::Presence => {
+            let resp = call_session_rpc_sync(bind, "presence.list", json!({}))?;
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Batch { ops_json } => {
+            let raw = match ops_json {
+                Some(s) => s.clone(),
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+            };
+            let ops: Value = serde_json::from_str(raw.trim())?;
+            let resp = call_session_rpc_sync(bind, "session.batch", json!({ "ops": ops }))?;
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Machines { action } => {
+            let resp = match action {
+                MachinesAction::List => call_session_rpc_sync(bind, "machines.list", json!({}))?,
+                MachinesAction::Status { id } => call_session_rpc_sync(bind, "machines.status", json!({ "id": id }))?,
+                MachinesAction::Reconnect { id } => call_session_rpc_sync(bind, "machines.reconnect", json!({ "id": id }))?,
+                MachinesAction::Rename { id, label } => call_session_rpc_sync(bind, "machines.rename", json!({ "id": id, "label": label }))?,
+                MachinesAction::Remove { id } => call_session_rpc_sync(bind, "machines.remove", json!({ "id": id }))?,
+            };
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Devices { action } => {
+            let resp = match action {
+                DevicesAction::List => call_session_rpc_sync(bind, "devices.list", json!({}))?,
+                DevicesAction::Pair => call_session_rpc_sync(bind, "devices.pair", json!({}))?,
+                DevicesAction::Cancel { id } => call_session_rpc_sync(bind, "devices.cancel", json!({ "id": id }))?,
+                DevicesAction::Rename { id, label } => call_session_rpc_sync(bind, "devices.rename", json!({ "id": id, "label": label }))?,
+                DevicesAction::Revoke { id } => call_session_rpc_sync(bind, "devices.revoke", json!({ "id": id }))?,
+            };
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Session { action } => {
+            let resp = match action {
+                SessionAction::State { fresh } => {
+                    call_session_rpc_sync(bind, "session.state", json!({ "fresh": fresh }))?
+                }
+                SessionAction::Apply { file } => {
+                    let raw = if file == "-" {
+                        let mut buf = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                        buf
+                    } else {
+                        std::fs::read_to_string(file)?
+                    };
+                    let spec: serde_json::Value = serde_json::from_str(&raw)?;
+                    call_session_rpc_sync(bind, "session.apply", json!({ "spec": spec }))?
+                }
+                SessionAction::Sidebar { width } => {
+                    call_session_rpc_sync(bind, "session.ui.set", json!({ "sidebar_width": width }))?
+                }
+            };
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Workspace { action } => {
+            let resp = match action {
+                WorkspaceAction::List => call_session_rpc_sync(bind, "session.workspace.list", json!({}))?,
+                WorkspaceAction::Get { workspace } => call_session_rpc_sync(bind, "session.workspace.get", json!({ "workspace_id": workspace }))?,
+                WorkspaceAction::Open { name, cwd, program, focus, session } => call_session_rpc_sync(
+                    bind,
+                    "session.workspace.open",
+                    json!({ "name": name, "cwd": cwd, "program": program, "focus": focus, "session_id": session }),
+                )?,
+                WorkspaceAction::Rename { workspace, name } => call_session_rpc_sync(bind, "session.workspace.rename", json!({ "workspace_id": workspace, "name": name }))?,
+                WorkspaceAction::Move { workspace, direction } => call_session_rpc_sync(bind, "session.workspace.move", json!({ "workspace_id": workspace, "direction": direction }))?,
+                WorkspaceAction::Close { workspace, force } => call_session_rpc_sync(
+                    bind,
+                    "session.workspace.close",
+                    json!({ "workspace_id": workspace, "force": force }),
+                )?,
+                WorkspaceAction::Focus { workspace, session, all_viewers } => call_session_rpc_sync(bind, "session.workspace.focus", json!({ "workspace_id": workspace, "session_id": session, "all_viewers": all_viewers }))?,
+            };
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Tab { action } => {
+            let resp = match action {
+                TabAction::List { workspace } => call_session_rpc_sync(bind, "session.tab.list", json!({ "workspace_id": workspace }))?,
+                TabAction::Get { target } => call_session_rpc_sync(bind, "session.tab.get", json!({ "target": target }))?,
+                TabAction::Open { workspace, name, program, cwd, focus, session } => call_session_rpc_sync(
+                    bind,
+                    "session.tab.open",
+                    json!({ "workspace_id": workspace, "name": name, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
+                )?,
+                TabAction::Rename { workspace_or_target, tab_or_name, name } => {
+                    let params = match name {
+                        Some(n) => json!({ "workspace_id": workspace_or_target, "tab_id": tab_or_name, "name": n }),
+                        None => json!({ "workspace_id": "", "tab_id": workspace_or_target, "name": tab_or_name }),
+                    };
+                    call_session_rpc_sync(bind, "session.tab.rename", params)?
+                }
+                TabAction::Move { workspace, tab, direction, to_workspace } => call_session_rpc_sync(
+                    bind,
+                    "session.tab.move",
+                    json!({ "workspace_id": workspace, "tab_id": tab, "direction": direction, "target_workspace_id": to_workspace }),
+                )?,
+                TabAction::Layout { target, layout, ratios, col, col_bottom, row } => call_session_rpc_sync(
+                    bind,
+                    "session.tab.layout",
+                    json!({
+                        "target": target,
+                        "layout": layout,
+                        "ratios": ratios,
+                        "col": col,
+                        "col_bottom": col_bottom,
+                        "row": row
+                    }),
+                )?,
+                TabAction::Close { workspace_or_target, tab, force } => {
+                    let params = match tab {
+                        Some(t) => json!({ "workspace_id": workspace_or_target, "tab_id": t, "force": force }),
+                        None => json!({ "workspace_id": "", "tab_id": workspace_or_target, "force": force }),
+                    };
+                    call_session_rpc_sync(bind, "session.tab.close", params)?
+                }
+                TabAction::Focus { target, session, all_viewers } => call_session_rpc_sync(bind, "session.tab.focus", json!({ "target": target, "session_id": session, "all_viewers": all_viewers }))?,
+            };
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Pane { action } => {
+            let resp = match action {
+                PaneAction::List => call_session_rpc_sync(bind, "session.pane.list", json!({}))?,
+                PaneAction::Get { target } => call_session_rpc_sync(bind, "session.pane.get", json!({ "target": resolve_target_arg(target.clone()) }))?,
+                PaneAction::Find { harness, state, workspace, cwd, name, query } => call_session_rpc_sync(
+                    bind,
+                    "session.pane.find",
+                    json!({ "harness": harness, "state": state, "workspace": workspace, "cwd": cwd, "name": name, "query": query }),
+                )?,
+                PaneAction::Open { target, workspace, tab, program, cwd, focus, session } => call_session_rpc_sync(
+                    bind,
+                    "session.pane.open",
+                    json!({ "target": target.clone().map(resolve_target_arg), "workspace_id": workspace, "tab_id": tab, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
+                )?,
+                PaneAction::Split { target, direction, program, cwd, focus, session } => call_session_rpc_sync(
+                    bind,
+                    "session.pane.split",
+                    json!({ "target": resolve_target_arg(target.clone()), "direction": direction, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
+                )?,
+                PaneAction::Read { target, lines } => call_session_rpc_sync(bind, "session.pane.read", json!({ "target": resolve_target_arg(target.clone()), "lines": lines }))?,
+                PaneAction::Tell { target, message, attach, from, raw, no_enter, expect, if_state } => {
+                    let t = resolve_target_arg(target.clone());
+                    if !attach.is_empty() {
+                        call_session_rpc_sync(bind, "session.pane.attach", json!({ "target": t, "file_paths": attach, "message": message, "mode": "chat", "submit": !no_enter }))?
+                    } else {
+                        call_session_rpc_sync(bind, "session.pane.tell", json!({ "target": t, "message": message, "from": from, "raw": raw, "submit": !no_enter, "expect": expect, "if_state": if_state }))?
+                    }
+                }
+                PaneAction::Ask { target, message, attach, r#match, regex, until, timeout } => {
+                    let t = resolve_target_arg(target.clone());
+                    if !attach.is_empty() {
+                        let _ = call_session_rpc_sync(bind, "session.pane.attach", json!({ "target": t, "file_paths": attach, "message": message, "mode": "chat", "submit": true }))?;
+                        call_session_rpc_sync(bind, "session.pane.wait", json!({ "target": t, "match": r#match, "regex": regex, "until": until, "idle": r#match.is_none() && regex.is_none() && until.is_none(), "timeout_ms": timeout }))?
+                    } else {
+                        call_session_rpc_sync(bind, "session.pane.ask", json!({ "target": t, "message": message, "match": r#match, "regex": regex, "until": until, "timeout_ms": timeout }))?
+                    }
+                }
+                PaneAction::Wait { target, r#match, regex, until, idle, timeout } => call_session_rpc_sync(
+                    bind,
+                    "session.pane.wait",
+                    json!({ "target": resolve_target_arg(target.clone()), "match": r#match, "regex": regex, "until": until, "idle": idle, "timeout_ms": timeout }),
+                )?,
+                PaneAction::Broadcast { dest, message, from, raw, no_enter } => {
+                    let is_list = dest.contains(',') || dest.contains(':');
+                    let params = if is_list {
+                        let targets: Vec<String> = dest.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                        json!({ "targets": targets, "message": message, "from": from, "raw": raw, "submit": !no_enter })
+                    } else {
+                        json!({ "workspace": dest, "message": message, "from": from, "raw": raw, "submit": !no_enter })
+                    };
+                    call_session_rpc_sync(bind, "session.pane.broadcast", params)?
+                }
+                PaneAction::Inbox { target, clear } => call_session_rpc_sync(bind, "session.pane.inbox", json!({ "target": target.clone().map(resolve_target_arg), "clear": clear }))?,
+                PaneAction::Attach { target, files, message, mode, submit } => {
+                    let has_msg = message.as_ref().is_some_and(|m| !m.trim().is_empty());
+                    call_session_rpc_sync(bind, "session.pane.attach", json!({
+                        "target": resolve_target_arg(target.clone()),
+                        "file_paths": files,
+                        "message": message.clone().unwrap_or_default(),
+                        "mode": mode.clone().unwrap_or_else(|| if has_msg { "chat".into() } else { "terminal".into() }),
+                        "submit": *submit || has_msg,
+                    }))?
+                }
+                PaneAction::Scroll { target, direction, steps } => call_session_rpc_sync(bind, "session.pane.scroll", json!({ "target": resolve_target_arg(target.clone()), "direction": direction, "steps": steps }))?,
+                PaneAction::SendText { target, text, bracketed, enter } => call_session_rpc_sync(bind, "session.pane.send_text", json!({ "target": resolve_target_arg(target.clone()), "text": text, "bracketed": bracketed, "enter": enter }))?,
+                PaneAction::SendKeys { target, keys } => call_session_rpc_sync(bind, "session.pane.send_keys", json!({ "target": resolve_target_arg(target.clone()), "keys": keys }))?,
+                PaneAction::Run { target, command } => call_session_rpc_sync(bind, "session.pane.run", json!({ "target": resolve_target_arg(target.clone()), "command": command }))?,
+                PaneAction::Resize { target, ratio, width, height, delta, axis, cols, rows, lens } => call_session_rpc_sync(
+                    bind,
+                    "session.pane.resize",
+                    json!({
+                        "target": resolve_target_arg(target.clone()),
+                        "ratio": ratio,
+                        "width": width,
+                        "height": height,
+                        "delta": delta,
+                        "axis": axis,
+                        "cols": cols,
+                        "rows": rows,
+                        "lens": lens
+                    }),
+                )?,
+                PaneAction::Rename { target, name, clear } => call_session_rpc_sync(
+                    bind,
+                    "session.pane.rename",
+                    json!({
+                        "target": resolve_target_arg(target.clone()),
+                        "name": name.clone().unwrap_or_default(),
+                        "clear": *clear || name.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
+                    }),
+                )?,
+                PaneAction::Move { target, direction, to_workspace, index } => call_session_rpc_sync(bind, "session.pane.move", json!({ "target": resolve_target_arg(target.clone()), "direction": direction, "target_workspace_id": to_workspace, "index": index }))?,
+                PaneAction::Swap { target_a, target_b } => call_session_rpc_sync(bind, "session.pane.swap", json!({ "target": resolve_target_arg(target_a.clone()), "other": resolve_target_arg(target_b.clone()) }))?,
+                PaneAction::Focus { target, session, all_viewers } => call_session_rpc_sync(bind, "session.pane.focus", json!({ "target": resolve_target_arg(target.clone()), "session_id": session, "all_viewers": all_viewers }))?,
+                PaneAction::Zoom { target, mode } => call_session_rpc_sync(bind, "session.pane.zoom", json!({ "target": resolve_target_arg(target.clone()), "mode": mode }))?,
+                PaneAction::Clear { target } => call_session_rpc_sync(bind, "session.pane.clear", json!({ "target": resolve_target_arg(target.clone()) }))?,
+                PaneAction::Interrupt { target } => call_session_rpc_sync(bind, "session.pane.interrupt", json!({ "target": resolve_target_arg(target.clone()) }))?,
+                PaneAction::Kill { target, signal } => call_session_rpc_sync(bind, "session.pane.kill", json!({ "target": resolve_target_arg(target.clone()), "signal": signal }))?,
+                PaneAction::Restart { target, program, cwd } => call_session_rpc_sync(bind, "session.pane.restart", json!({ "target": resolve_target_arg(target.clone()), "program": program, "cwd": cwd }))?,
+                PaneAction::Close { target, force } => call_session_rpc_sync(
+                    bind,
+                    "session.pane.close",
+                    json!({ "target": resolve_target_arg(target.clone()), "force": force }),
+                )?,
+                PaneAction::Status { target } => {
+                    let params = match target {
+                        Some(t) => json!({ "target": resolve_target_arg(t.clone()) }),
+                        None => json!({}),
+                    };
+                    call_session_rpc_sync(bind, "session.pane.status", params)?
+                }
+            };
+            print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        _ => return Ok(false),
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if cli.skill {
         print!("{LATTICE_ORCHESTRATOR_SKILL}");
         return Ok(());
     }
-    let runtime_dir = cli.runtime_dir.unwrap_or_else(default_runtime_dir);
+    let bind = resolve_bind_context(&cli)?;
+    if let Some(ref cmd) = cli.command
+        && try_run_fast_bus_command(&bind, cmd, cli.json)?
+    {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main(cli, bind.runtime_dir))
+}
+
+async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 
     let command = match cli.command {
         None | Some(Commands::Attach) => {
@@ -983,14 +2345,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     match command {
-        Commands::Attach => unreachable!(),
-        Commands::Version => {
-            println!(
-                "lattice {} (protocol={})",
-                env!("CARGO_PKG_VERSION"),
-                PROTOCOL_VERSION
-            );
-        }
+        Commands::Attach
+        | Commands::Version
+        | Commands::Agents { .. }
+        | Commands::Whoami
+        | Commands::Find { .. }
+        | Commands::Tell { .. }
+        | Commands::Reply { .. }
+        | Commands::Inbox { .. }
+        | Commands::Agent { .. }
+        | Commands::Workspace { .. }
+        | Commands::Tab { .. }
+        | Commands::Pane { .. }
+        | Commands::Machines { .. }
+        | Commands::Presence
+        | Commands::Devices { .. }
+        | Commands::Batch { .. }
+        | Commands::Notify { .. }
+        | Commands::Bindings
+        | Commands::Events
+        | Commands::Rpc { .. }
+        | Commands::Mcp { .. } => unreachable!(),
         Commands::Orchestrator { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {
@@ -1054,7 +2429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let resp = client.call("registry.register_examples", json!({})).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
-        Commands::Ask { request } => {
+        Commands::Ask { target_or_request: request, .. } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = client
                 .call("orchestrator.suggest", json!({ "request": request }))
@@ -1872,679 +3247,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
-        Commands::Workspace { action } => {
-            let resp = match action {
-                WorkspaceAction::List => {
-                    call_session_rpc(&runtime_dir, "session.workspace.list", json!({})).await?
-                }
-                WorkspaceAction::Get { workspace } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.workspace.get",
-                        json!({ "workspace_id": workspace }),
-                    )
-                    .await?
-                }
-                WorkspaceAction::Open {
-                    name,
-                    cwd,
-                    program,
-                    focus,
-                    session,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.workspace.open",
-                        json!({
-                            "name": name,
-                            "cwd": cwd,
-                            "program": program,
-                            "focus": focus,
-                            "session_id": session,
-                        }),
-                    )
-                    .await?
-                }
-                WorkspaceAction::Rename { workspace, name } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.workspace.rename",
-                        json!({ "workspace_id": workspace, "name": name }),
-                    )
-                    .await?
-                }
-                WorkspaceAction::Move {
-                    workspace,
-                    direction,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.workspace.move",
-                        json!({ "workspace_id": workspace, "direction": direction }),
-                    )
-                    .await?
-                }
-                WorkspaceAction::Close { workspace } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.workspace.close",
-                        json!({ "workspace_id": workspace }),
-                    )
-                    .await?
-                }
-                WorkspaceAction::Focus {
-                    workspace,
-                    session,
-                    all_viewers,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.workspace.focus",
-                        json!({
-                            "workspace_id": workspace,
-                            "session_id": session,
-                            "all_viewers": all_viewers,
-                        }),
-                    )
-                    .await?
-                }
-            };
-            print_session_rpc_result(&resp)?;
-        }
-        Commands::Tab { action } => {
-            let resp = match action {
-                TabAction::List { workspace } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.tab.list",
-                        json!({ "workspace_id": workspace }),
-                    )
-                    .await?
-                }
-                TabAction::Get { target } => {
-                    call_session_rpc(&runtime_dir, "session.tab.get", json!({ "target": target }))
-                        .await?
-                }
-                TabAction::Open {
-                    workspace,
-                    name,
-                    program,
-                    cwd,
-                    focus,
-                    session,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.tab.open",
-                        json!({
-                            "workspace_id": workspace,
-                            "name": name,
-                            "program": program,
-                            "cwd": cwd,
-                            "focus": focus,
-                            "session_id": session,
-                        }),
-                    )
-                    .await?
-                }
-                TabAction::Rename {
-                    workspace_or_target,
-                    tab_or_name,
-                    name,
-                } => {
-                    let params = match name {
-                        Some(n) => json!({
-                            "workspace_id": workspace_or_target,
-                            "tab_id": tab_or_name,
-                            "name": n,
-                        }),
-                        None => json!({
-                            "workspace_id": "",
-                            "tab_id": workspace_or_target,
-                            "name": tab_or_name,
-                        }),
-                    };
-                    call_session_rpc(&runtime_dir, "session.tab.rename", params).await?
-                }
-                TabAction::Move {
-                    workspace,
-                    tab,
-                    direction,
-                    to_workspace,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.tab.move",
-                        json!({
-                            "workspace_id": workspace,
-                            "tab_id": tab,
-                            "direction": direction,
-                            "target_workspace_id": to_workspace,
-                        }),
-                    )
-                    .await?
-                }
-                TabAction::Layout { target, layout } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.tab.layout",
-                        json!({ "target": target, "layout": layout }),
-                    )
-                    .await?
-                }
-                TabAction::Close {
-                    workspace_or_target,
-                    tab,
-                } => {
-                    let params = match tab {
-                        Some(t) => json!({ "workspace_id": workspace_or_target, "tab_id": t }),
-                        None => json!({ "workspace_id": "", "tab_id": workspace_or_target }),
-                    };
-                    call_session_rpc(&runtime_dir, "session.tab.close", params).await?
-                }
-                TabAction::Focus {
-                    target,
-                    session,
-                    all_viewers,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.tab.focus",
-                        json!({
-                            "target": target,
-                            "session_id": session,
-                            "all_viewers": all_viewers,
-                        }),
-                    )
-                    .await?
-                }
-            };
-            print_session_rpc_result(&resp)?;
-        }
-        Commands::Pane { action } => {
-            let resp = match action {
-                PaneAction::List => {
-                    call_session_rpc(&runtime_dir, "session.pane.list", json!({})).await?
-                }
-                PaneAction::Get { target } => {
-                    call_session_rpc(&runtime_dir, "session.pane.get", json!({ "target": target }))
-                        .await?
-                }
-                PaneAction::Find {
-                    harness,
-                    state,
-                    workspace,
-                    cwd,
-                    name,
-                    query,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.find",
-                        json!({
-                            "harness": harness,
-                            "state": state,
-                            "workspace": workspace,
-                            "cwd": cwd,
-                            "name": name,
-                            "query": query,
-                        }),
-                    )
-                    .await?
-                }
-                PaneAction::Open {
-                    target,
-                    workspace,
-                    tab,
-                    program,
-                    cwd,
-                    focus,
-                    session,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.open",
-                        json!({
-                            "target": target,
-                            "workspace_id": workspace,
-                            "tab_id": tab,
-                            "program": program,
-                            "cwd": cwd,
-                            "focus": focus,
-                            "session_id": session,
-                        }),
-                    )
-                    .await?
-                }
-                PaneAction::Split {
-                    target,
-                    direction,
-                    program,
-                    cwd,
-                    focus,
-                    session,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.split",
-                        json!({
-                            "target": target,
-                            "direction": direction,
-                            "program": program,
-                            "cwd": cwd,
-                            "focus": focus,
-                            "session_id": session,
-                        }),
-                    )
-                    .await?
-                }
-                PaneAction::Read { target, lines } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.read",
-                        json!({ "target": target, "lines": lines }),
-                    )
-                    .await?
-                }
-                PaneAction::Tell {
-                    target,
-                    message,
-                    attach,
-                    from,
-                    raw,
-                    no_enter,
-                    expect,
-                    if_state,
-                } => {
-                    if !attach.is_empty() {
-                        call_session_rpc(
-                            &runtime_dir,
-                            "session.pane.attach",
-                            json!({
-                                "target": target,
-                                "file_paths": attach,
-                                "message": message,
-                                "mode": "chat",
-                                "submit": !no_enter,
-                            }),
-                        )
-                        .await?
-                    } else {
-                        call_session_rpc(
-                            &runtime_dir,
-                            "session.pane.tell",
-                            json!({
-                                "target": target,
-                                "message": message,
-                                "from": from,
-                                "raw": raw,
-                                "submit": !no_enter,
-                                "expect": expect,
-                                "if_state": if_state,
-                            }),
-                        )
-                        .await?
-                    }
-                }
-                PaneAction::Ask {
-                    target,
-                    message,
-                    attach,
-                    r#match,
-                    regex,
-                    until,
-                    timeout,
-                } => {
-                    if !attach.is_empty() {
-                        let _ = call_session_rpc(
-                            &runtime_dir,
-                            "session.pane.attach",
-                            json!({
-                                "target": target,
-                                "file_paths": attach,
-                                "message": message,
-                                "mode": "chat",
-                                "submit": true,
-                            }),
-                        )
-                        .await?;
-                        call_session_rpc(
-                            &runtime_dir,
-                            "session.pane.wait",
-                            json!({
-                                "target": target,
-                                "match": r#match,
-                                "regex": regex,
-                                "until": until,
-                                "idle": r#match.is_none() && regex.is_none() && until.is_none(),
-                                "timeout_ms": timeout,
-                            }),
-                        )
-                        .await?
-                    } else {
-                        call_session_rpc(
-                            &runtime_dir,
-                            "session.pane.ask",
-                            json!({
-                                "target": target,
-                                "message": message,
-                                "match": r#match,
-                                "regex": regex,
-                                "until": until,
-                                "timeout_ms": timeout,
-                            }),
-                        )
-                        .await?
-                    }
-                }
-                PaneAction::Wait {
-                    target,
-                    r#match,
-                    regex,
-                    until,
-                    idle,
-                    timeout,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.wait",
-                        json!({
-                            "target": target,
-                            "match": r#match,
-                            "regex": regex,
-                            "until": until,
-                            "idle": idle,
-                            "timeout_ms": timeout,
-                        }),
-                    )
-                    .await?
-                }
-                PaneAction::Broadcast {
-                    dest,
-                    message,
-                    from,
-                    raw,
-                    no_enter,
-                } => {
-                    let is_list = dest.contains(',') || dest.contains(':');
-                    let params = if is_list {
-                        let targets: Vec<String> = dest
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        json!({
-                            "targets": targets,
-                            "message": message,
-                            "from": from,
-                            "raw": raw,
-                            "submit": !no_enter,
-                        })
-                    } else {
-                        json!({
-                            "workspace": dest,
-                            "message": message,
-                            "from": from,
-                            "raw": raw,
-                            "submit": !no_enter,
-                        })
-                    };
-                    call_session_rpc(&runtime_dir, "session.pane.broadcast", params).await?
-                }
-                PaneAction::Inbox { target, clear } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.inbox",
-                        json!({ "target": target, "clear": clear }),
-                    )
-                    .await?
-                }
-                PaneAction::Attach {
-                    target,
-                    files,
-                    message,
-                    mode,
-                    submit,
-                } => {
-                    let has_msg = message.as_ref().is_some_and(|m| !m.trim().is_empty());
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.attach",
-                        json!({
-                            "target": target,
-                            "file_paths": files,
-                            "message": message.unwrap_or_default(),
-                            "mode": mode.unwrap_or_else(|| if has_msg { "chat".into() } else { "terminal".into() }),
-                            "submit": submit || has_msg,
-                        }),
-                    )
-                    .await?
-                }
-                PaneAction::Scroll {
-                    target,
-                    direction,
-                    steps,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.scroll",
-                        json!({ "target": target, "direction": direction, "steps": steps }),
-                    )
-                    .await?
-                }
-                PaneAction::SendText {
-                    target,
-                    text,
-                    bracketed,
-                    enter,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.send_text",
-                        json!({
-                            "target": target,
-                            "text": text,
-                            "bracketed": bracketed,
-                            "enter": enter,
-                        }),
-                    )
-                    .await?
-                }
-                PaneAction::SendKeys { target, keys } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.send_keys",
-                        json!({ "target": target, "keys": keys }),
-                    )
-                    .await?
-                }
-                PaneAction::Run { target, command } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.run",
-                        json!({ "target": target, "command": command }),
-                    )
-                    .await?
-                }
-                PaneAction::Resize { target, cols, rows } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.resize",
-                        json!({ "target": target, "cols": cols, "rows": rows }),
-                    )
-                    .await?
-                }
-                PaneAction::Rename { target, name } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.rename",
-                        json!({ "target": target, "name": name }),
-                    )
-                    .await?
-                }
-                PaneAction::Move {
-                    target,
-                    direction,
-                    to_workspace,
-                    index,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.move",
-                        json!({
-                            "target": target,
-                            "direction": direction,
-                            "target_workspace_id": to_workspace,
-                            "index": index,
-                        }),
-                    )
-                    .await?
-                }
-                PaneAction::Swap { target_a, target_b } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.swap",
-                        json!({ "target": target_a, "other": target_b }),
-                    )
-                    .await?
-                }
-                PaneAction::Focus {
-                    target,
-                    session,
-                    all_viewers,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.focus",
-                        json!({
-                            "target": target,
-                            "session_id": session,
-                            "all_viewers": all_viewers,
-                        }),
-                    )
-                    .await?
-                }
-                PaneAction::Zoom { target, mode } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.zoom",
-                        json!({ "target": target, "mode": mode }),
-                    )
-                    .await?
-                }
-                PaneAction::Clear { target } => {
-                    call_session_rpc(&runtime_dir, "session.pane.clear", json!({ "target": target }))
-                        .await?
-                }
-                PaneAction::Interrupt { target } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.interrupt",
-                        json!({ "target": target }),
-                    )
-                    .await?
-                }
-                PaneAction::Kill { target, signal } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.kill",
-                        json!({ "target": target, "signal": signal }),
-                    )
-                    .await?
-                }
-                PaneAction::Restart {
-                    target,
-                    program,
-                    cwd,
-                } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "session.pane.restart",
-                        json!({ "target": target, "program": program, "cwd": cwd }),
-                    )
-                    .await?
-                }
-                PaneAction::Close { target } => {
-                    call_session_rpc(&runtime_dir, "session.pane.close", json!({ "target": target }))
-                        .await?
-                }
-                PaneAction::Status { target } => {
-                    let params = match target {
-                        Some(t) => json!({ "target": t }),
-                        None => json!({}),
-                    };
-                    call_session_rpc(&runtime_dir, "session.pane.status", params).await?
-                }
-            };
-            print_session_rpc_result(&resp)?;
-        }
-        Commands::Machines { action } => {
-            let resp = match action {
-                MachinesAction::List => {
-                    call_session_rpc(&runtime_dir, "machines.list", json!({})).await?
-                }
-                MachinesAction::Status { id } => {
-                    call_session_rpc(&runtime_dir, "machines.status", json!({ "id": id })).await?
-                }
-                MachinesAction::Reconnect { id } => {
-                    call_session_rpc(&runtime_dir, "machines.reconnect", json!({ "id": id })).await?
-                }
-                MachinesAction::Rename { id, label } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "machines.rename",
-                        json!({ "id": id, "label": label }),
-                    )
-                    .await?
-                }
-                MachinesAction::Remove { id } => {
-                    call_session_rpc(&runtime_dir, "machines.remove", json!({ "id": id })).await?
-                }
-            };
-            print_session_rpc_result(&resp)?;
-        }
-        Commands::Presence => {
-            let resp = call_session_rpc(&runtime_dir, "presence.list", json!({})).await?;
-            print_session_rpc_result(&resp)?;
-        }
-        Commands::Devices { action } => {
-            let resp = match action {
-                DevicesAction::List => {
-                    call_session_rpc(&runtime_dir, "devices.list", json!({})).await?
-                }
-                DevicesAction::Pair => {
-                    call_session_rpc(&runtime_dir, "devices.pair", json!({})).await?
-                }
-                DevicesAction::Cancel { id } => {
-                    call_session_rpc(&runtime_dir, "devices.cancel", json!({ "id": id })).await?
-                }
-                DevicesAction::Rename { id, label } => {
-                    call_session_rpc(
-                        &runtime_dir,
-                        "devices.rename",
-                        json!({ "id": id, "label": label }),
-                    )
-                    .await?
-                }
-                DevicesAction::Revoke { id } => {
-                    call_session_rpc(&runtime_dir, "devices.revoke", json!({ "id": id })).await?
-                }
-            };
-            print_session_rpc_result(&resp)?;
-        }
-        Commands::Batch { ops_json } => {
-            let raw = match ops_json {
-                Some(s) => s,
-                None => {
-                    let mut buf = String::new();
-                    std::io::stdin().read_to_string(&mut buf)?;
-                    buf
-                }
-            };
-            let ops: Value = serde_json::from_str(raw.trim())?;
-            let resp = call_session_rpc(&runtime_dir, "session.batch", json!({ "ops": ops })).await?;
-            print_session_rpc_result(&resp)?;
-        }
         Commands::Harness { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {
@@ -2590,6 +3292,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Session { .. } => {
+            unreachable!("session commands are handled by the fast bus.sock path");
         }
     }
     Ok(())
@@ -2641,43 +3346,6 @@ fn load_bundle_import_sources(
         return Ok(results);
     }
     Ok(vec![(path.display().to_string(), fs::read_to_string(path)?)])
-}
-
-async fn call_session_rpc(
-    runtime_dir: &Path,
-    method: &str,
-    params: Value,
-) -> Result<Value, Box<dyn std::error::Error>> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
-
-    // Prefer bus.sock (sub-ms, full Herdr+Ovis+WebUI feature parity, instant live WebUI push sync).
-    let bus_sock = runtime_dir.join("bus.sock");
-    if let Ok(stream) = UnixStream::connect(&bus_sock).await {
-        let (read_half, mut write_half) = stream.into_split();
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
-        let mut wire = serde_json::to_string(&req)?;
-        wire.push('\n');
-        write_half.write_all(wire.as_bytes()).await?;
-        write_half.flush().await?;
-
-        let mut reader = BufReader::new(read_half);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n > 0 {
-            let parsed: Value = serde_json::from_str(line.trim())?;
-            return Ok(parsed);
-        }
-    }
-
-    // Headless fallback: talk directly to latticed over control.sock
-    let mut client = ControlClient::connect_and_auth_cli(runtime_dir, "cli").await?;
-    Ok(client.call(method, params).await?)
 }
 
 fn print_session_rpc_result(resp: &Value) -> Result<(), Box<dyn std::error::Error>> {

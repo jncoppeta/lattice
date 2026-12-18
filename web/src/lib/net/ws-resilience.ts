@@ -144,7 +144,10 @@ export class ResilientWebSocket {
 	}
 
 	get isOpen(): boolean {
-		return this.state === 'open' && Boolean(this.ws && this.ws.readyState === 1);
+		return (
+			(this.state === 'open' || this.state === 'probing') &&
+			Boolean(this.ws && this.ws.readyState === 1)
+		);
 	}
 
 	setPingSupported(supported: boolean) {

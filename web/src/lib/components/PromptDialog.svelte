@@ -15,11 +15,13 @@
 	async function handleSubmit(e: Event) {
 		e.preventDefault();
 		const dialog = lattice.promptDialog;
+		if (!dialog || busy) return;
+		const isConfirm = dialog.mode === 'confirm';
 		const trimmed = draft.trim();
-		if (!dialog || !trimmed || busy) return;
+		if (!isConfirm && !dialog.allowEmpty && !trimmed) return;
 		busy = true;
 		try {
-			await dialog.onConfirm(trimmed);
+			await dialog.onConfirm(isConfirm ? 'confirm' : trimmed);
 			lattice.closePromptDialog();
 		} catch (err) {
 			lattice.showToast(err instanceof Error ? err.message : 'action failed');
@@ -31,6 +33,7 @@
 
 {#if lattice.promptDialog}
 	{@const dialog = lattice.promptDialog}
+	{@const isConfirm = dialog.mode === 'confirm'}
 	<div
 		class="fixed inset-0 z-50 flex items-center justify-center px-4"
 		role="dialog"
@@ -60,19 +63,28 @@
 			</div>
 
 			<form onsubmit={handleSubmit} class="flex flex-col gap-4 p-4">
-				<div class="flex flex-col gap-1.5">
-					<label for="prompt-dialog-input" class="text-xs font-medium text-ink-muted">
-						{dialog.label}
-					</label>
-					<input
-						id="prompt-dialog-input"
-						{@attach bindInput}
-						type="text"
-						bind:value={draft}
-						placeholder={dialog.placeholder || ''}
-						class="h-8 rounded border border-border-strong bg-canvas px-2.5 text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
-					/>
-				</div>
+				{#if isConfirm}
+					<p class="text-xs leading-relaxed text-ink-muted" data-confirm-description>
+						{dialog.description || dialog.label}
+					</p>
+				{:else}
+					<div class="flex flex-col gap-1.5">
+						<label for="prompt-dialog-input" class="text-xs font-medium text-ink-muted">
+							{dialog.label}
+						</label>
+						{#if dialog.description}
+							<p class="text-[11px] leading-snug text-ink-dim">{dialog.description}</p>
+						{/if}
+						<input
+							id="prompt-dialog-input"
+							{@attach bindInput}
+							type="text"
+							bind:value={draft}
+							placeholder={dialog.placeholder || ''}
+							class="h-8 rounded border border-border-strong bg-canvas px-2.5 text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
+						/>
+					</div>
+				{/if}
 
 				<div class="flex items-center justify-end gap-2">
 					<button
@@ -84,10 +96,13 @@
 					</button>
 					<button
 						type="submit"
-						disabled={!draft.trim() || busy}
-						class="h-8 rounded border border-border-strong bg-elevated px-3.5 text-xs font-medium text-ink hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+						disabled={(!isConfirm && !dialog.allowEmpty && !draft.trim()) || busy}
+						data-prompt-confirm
+						class="h-8 rounded border px-3.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40 {dialog.danger
+							? 'border-rose-500/60 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30'
+							: 'border-border-strong bg-elevated text-ink hover:bg-hover'}"
 					>
-						{dialog.confirmLabel || 'Save'}
+						{dialog.confirmLabel || (isConfirm ? 'Confirm' : 'Save')}
 					</button>
 				</div>
 			</form>

@@ -23,8 +23,14 @@
 	}
 
 	function handleWindowPointerDown(e: PointerEvent) {
-		if (!lattice.contextMenu) return;
+		const menu = lattice.contextMenu;
+		if (!menu) return;
 		if (menuEl && e.target instanceof Node && menuEl.contains(e.target)) return;
+		// Let the toggle button that opened this menu cleanly close it on click (prevents close-then-reopen flicker)
+		if (menu.sourceId && e.target instanceof Element) {
+			const toggleBtn = e.target.closest('[data-menu-toggle-id]');
+			if (toggleBtn?.getAttribute('data-menu-toggle-id') === menu.sourceId) return;
+		}
 		lattice.closeContextMenu();
 	}
 

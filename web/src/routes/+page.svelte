@@ -2,7 +2,6 @@
 	import { ZoomIn, ZoomOut } from 'lucide-svelte';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import PaneView from '$lib/components/PaneView.svelte';
-	import Composer from '$lib/components/Composer.svelte';
 	import CommandPalette from '$lib/components/CommandPalette.svelte';
 	import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
@@ -11,6 +10,7 @@
 	import OpenTunnelModal from '$lib/components/OpenTunnelModal.svelte';
 	import PromptDialog from '$lib/components/PromptDialog.svelte';
 	import Toast from '$lib/components/Toast.svelte';
+	import AgentNotifications from '$lib/components/AgentNotifications.svelte';
 	import type { Tab, WorkspaceItem } from '$lib/types';
 	import { attachViewportTracker } from '$lib/terminal/viewport';
 	import { lattice } from '$lib/state/lattice.svelte';
@@ -18,11 +18,19 @@
 	let splitRootEl: HTMLDivElement | null = null;
 	let activeDragHandle = $state<string | null>(null);
 
-	// Split ratios: horizontal top/bottom splits, vertical row split, and custom stacked vertical ratios
-	let colRatio = $state(0.5);
-	let colRatioBottom = $state(0.5);
-	let rowRatio = $state(0.5);
+	// Live drag overrides (cleared on pointer-up once persisted to session layout-state)
+	let dragGridOverrides = $state<Record<string, { col: number; col_bottom: number; row: number }>>({});
 	let customStackRatios = $state<Record<string, number[]>>({});
+
+	function getGridRatios(tabKey: string, tab: Tab): { col: number; col_bottom: number; row: number } {
+		const live = dragGridOverrides[tabKey];
+		if (live) return live;
+		return {
+			col: tab.gridRatios?.col ?? (tab.ratios && tab.ratios.length >= 2 ? clampRatio(tab.ratios[0]) : 0.5),
+			col_bottom: tab.gridRatios?.col_bottom ?? 0.5,
+			row: tab.gridRatios?.row ?? 0.5
+		};
+	}
 
 	function bindSplitRoot(el: HTMLDivElement) {
 		splitRootEl = el;
@@ -46,9 +54,10 @@
 		return Math.max(0.15, Math.min(0.85, v));
 	}
 
-	function getStackRatios(tabKey: string, count: number): number[] {
-		const saved = customStackRatios[tabKey];
-		if (saved && saved.length === count) return saved;
+	function getStackRatios(tabKey: string, tab: Tab, count: number): number[] {
+		const live = customStackRatios[tabKey];
+		if (live && live.length === count) return live;
+		if (tab.ratios && tab.ratios.length === count) return tab.ratios;
 		return Array.from({ length: count }, () => 1 / Math.max(1, count));
 	}
 
@@ -62,10 +71,11 @@
 		const startW = lattice.sidebarWidth;
 
 		const onMove = (ev: PointerEvent) => {
-			lattice.setSidebarWidth(startW + (ev.clientX - startX));
+			lattice.setSidebarWidth(startW + (ev.clientX - startX), false);
 		};
 		const onUp = () => {
 			activeDragHandle = null;
+			lattice.setSidebarWidth(lattice.sidebarWidth, true);
 			window.removeEventListener('pointermove', onMove);
 			window.removeEventListener('pointerup', onUp);
 			window.removeEventListener('pointercancel', onUp);
@@ -78,47 +88,52 @@
 	function startSplitResize(
 		e: PointerEvent,
 		axis: 'col-top' | 'col-bottom' | 'row' | 'stack',
+		wsId: string,
+		tab: Tab,
 		stackIndex = 0,
-		tabKey = '',
 		paneCount = 2
 	) {
 		if (e.button !== 0 || !splitRootEl) return;
 		e.preventDefault();
+		const tabKey = `${wsId}:${tab.id}`;
 		const el = e.currentTarget as HTMLElement;
 		el.setPointerCapture(e.pointerId);
 		activeDragHandle = `${axis}-${stackIndex}`;
 		const containerRect = splitRootEl.getBoundingClientRect();
 		const startX = e.clientX;
 		const startY = e.clientY;
-		const baseStack = axis === 'stack' ? getStackRatios(tabKey, paneCount) : [];
+		const baseGrid = getGridRatios(tabKey, tab);
+		const baseStack = axis === 'stack' ? getStackRatios(tabKey, tab, paneCount) : [];
 		const startVal =
 			axis === 'col-top'
-				? colRatio
+				? baseGrid.col
 				: axis === 'col-bottom'
-					? colRatioBottom
+					? baseGrid.col_bottom
 					: axis === 'row'
-						? rowRatio
+						? baseGrid.row
 						: (baseStack[stackIndex] ?? 0.5);
 		const startNext = axis === 'stack' ? (baseStack[stackIndex + 1] ?? 0.5) : 0;
 
 		const onMove = (ev: PointerEvent) => {
-			if (axis === 'col-top') {
-				const delta = (ev.clientX - startX) / Math.max(1, containerRect.width);
-				colRatio = clampRatio(startVal + delta);
-			} else if (axis === 'col-bottom') {
-				const delta = (ev.clientX - startX) / Math.max(1, containerRect.width);
-				colRatioBottom = clampRatio(startVal + delta);
-			} else if (axis === 'row') {
-				const delta = (ev.clientY - startY) / Math.max(1, containerRect.height);
-				rowRatio = clampRatio(startVal + delta);
-			} else if (axis === 'stack' && tabKey) {
+			if (axis === 'col-top' || axis === 'col-bottom' || axis === 'row') {
+				const cur = dragGridOverrides[tabKey] ?? baseGrid;
+				const next = { ...cur };
+				if (axis === 'col-top') {
+					next.col = clampRatio(startVal + (ev.clientX - startX) / Math.max(1, containerRect.width));
+				} else if (axis === 'col-bottom') {
+					next.col_bottom = clampRatio(startVal + (ev.clientX - startX) / Math.max(1, containerRect.width));
+				} else {
+					next.row = clampRatio(startVal + (ev.clientY - startY) / Math.max(1, containerRect.height));
+				}
+				dragGridOverrides = { ...dragGridOverrides, [tabKey]: next };
+			} else if (axis === 'stack') {
 				const delta = (ev.clientY - startY) / Math.max(1, containerRect.height);
 				const pairTotal = startVal + startNext;
 				const nextA = Math.max(0.12, Math.min(pairTotal - 0.12, startVal + delta));
 				const nextB = pairTotal - nextA;
 				const copy = baseStack.slice();
-				copy[stackIndex] = nextA;
-				copy[stackIndex + 1] = nextB;
+				copy[stackIndex] = Math.round(nextA * 1000) / 1000;
+				copy[stackIndex + 1] = Math.round(nextB * 1000) / 1000;
 				customStackRatios = { ...customStackRatios, [tabKey]: copy };
 			}
 		};
@@ -128,6 +143,26 @@
 			window.removeEventListener('pointermove', onMove);
 			window.removeEventListener('pointerup', onUp);
 			window.removeEventListener('pointercancel', onUp);
+			if (axis === 'stack') {
+				const finalStack = customStackRatios[tabKey];
+				if (finalStack) {
+					lattice.saveTabSplitRatios(wsId, tab.id, { ratios: finalStack });
+					const next = { ...customStackRatios };
+					delete next[tabKey];
+					customStackRatios = next;
+				}
+			} else {
+				const finalGrid = dragGridOverrides[tabKey];
+				if (finalGrid) {
+					lattice.saveTabSplitRatios(wsId, tab.id, {
+						gridRatios: finalGrid,
+						...(paneCount === 2 ? { ratios: [finalGrid.col, Math.round((1 - finalGrid.col) * 1000) / 1000] } : {})
+					});
+					const next = { ...dragGridOverrides };
+					delete next[tabKey];
+					dragGridOverrides = next;
+				}
+			}
 		};
 		window.addEventListener('pointermove', onMove);
 		window.addEventListener('pointerup', onUp);
@@ -135,10 +170,7 @@
 	}
 
 	function handleGlobalKeydown(e: KeyboardEvent) {
-		if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') {
-			e.preventDefault();
-			lattice.toggleActivePaneLens();
-		} else if ((e.ctrlKey || e.metaKey) && (e.key === '.' || e.key.toLowerCase() === 'k')) {
+		if ((e.ctrlKey || e.metaKey) && (e.key === '.' || e.key.toLowerCase() === 'k')) {
 			e.preventDefault();
 			lattice.paletteOpen = !lattice.paletteOpen;
 		} else if (e.key === 'Escape') {
@@ -209,7 +241,7 @@
 				tabindex="-1"
 				data-resize-handle="sidebar"
 				onpointerdown={startSidebarResize}
-				ondblclick={() => lattice.setSidebarWidth(240)}
+				ondblclick={() => lattice.setSidebarWidth(240, true)}
 				title="Drag to resize sidebar (double-click to reset)"
 				class="group relative z-10 w-1 shrink-0 cursor-col-resize bg-border-subtle transition-colors hover:bg-sky-400/60 {activeDragHandle ===
 				'sidebar'
@@ -243,20 +275,25 @@
 			<div {@attach bindSplitRoot} class="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
 				{#each mountedTabEntries as entry (entry.key)}
 					{@const isEntryActive = entry.key === activeTabKey}
-					{@const tabPanes =
-						lattice.isMobile && entry.tab.panes.length > 1
+					{@const zoomedTarget = entry.tab.zoomedPane
+						? entry.tab.panes.find((p) => p.id === entry.tab.zoomedPane)
+						: undefined}
+					{@const tabPanes = zoomedTarget
+						? [zoomedTarget]
+						: lattice.isMobile && entry.tab.panes.length > 1
 							? [
 									entry.tab.panes.find((p) => p.id === entry.tab.activePaneId) ??
 										entry.tab.panes[0]
 								]
 							: entry.tab.panes}
-					{@const ratios = getStackRatios(entry.key, tabPanes.length)}
+					{@const grid = getGridRatios(entry.key, entry.tab)}
+					{@const ratios = getStackRatios(entry.key, entry.tab, tabPanes.length)}
 					<div
 						data-tab-layer={entry.key}
 						data-tab-layer-active={isEntryActive ? 'true' : 'false'}
 						style={isEntryActive
-							? ''
-							: 'visibility: hidden; pointer-events: none;'}
+							? 'contain: strict;'
+							: 'visibility: hidden; pointer-events: none; contain: strict;'}
 						class="absolute inset-0 flex min-h-0 min-w-0 overflow-hidden {isEntryActive
 							? 'z-10'
 							: 'z-0'}"
@@ -268,7 +305,7 @@
 									ws={entry.ws}
 									tab={entry.tab}
 									layerActive={isEntryActive}
-									focused={isEntryActive && pane.id === entry.tab.activePaneId}
+									focused={isEntryActive}
 									canClose={entry.tab.panes.length > 1}
 								/>
 							{/each}
@@ -284,11 +321,14 @@
 											tabindex="-1"
 											data-resize-handle="split-row"
 											onpointerdown={(e) =>
-												startSplitResize(e, 'stack', idx - 1, entry.key, tabPanes.length)}
+												startSplitResize(e, 'stack', entry.ws.id, entry.tab, idx - 1, tabPanes.length)}
 											ondblclick={() => {
 												const copy = { ...customStackRatios };
 												delete copy[entry.key];
 												customStackRatios = copy;
+												lattice.saveTabSplitRatios(entry.ws.id, entry.tab.id, {
+													ratios: Array.from({ length: tabPanes.length }, () => 1 / tabPanes.length)
+												});
 											}}
 											title="Drag to resize vertically (double-click to reset)"
 											class="relative z-10 h-1 shrink-0 cursor-row-resize bg-border-subtle transition-colors hover:bg-sky-400/60 {activeDragHandle ===
@@ -318,7 +358,7 @@
 							<!-- 2-pane side-by-side split with draggable vertical divider line -->
 							<div class="flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden">
 								<div
-									style="flex: {colRatio} 1 0%;"
+									style="flex: {grid.col} 1 0%;"
 									class="flex min-h-0 min-w-0 overflow-hidden"
 								>
 									<PaneView
@@ -336,8 +376,12 @@
 									aria-label="Resize panes horizontally"
 									tabindex="-1"
 									data-resize-handle="split-col"
-									onpointerdown={(e) => startSplitResize(e, 'col-top')}
-									ondblclick={() => (colRatio = 0.5)}
+									onpointerdown={(e) => startSplitResize(e, 'col-top', entry.ws.id, entry.tab, 0, 2)}
+									ondblclick={() =>
+										lattice.saveTabSplitRatios(entry.ws.id, entry.tab.id, {
+											gridRatios: { ...grid, col: 0.5 },
+											ratios: [0.5, 0.5]
+										})}
 									title="Drag to resize horizontally (double-click to reset)"
 									class="relative z-10 w-1 shrink-0 cursor-col-resize bg-border-subtle transition-colors hover:bg-sky-400/60 {activeDragHandle ===
 									'col-top-0'
@@ -347,7 +391,7 @@
 									<div class="absolute inset-y-0 -left-1 -right-1"></div>
 								</div>
 								<div
-									style="flex: {1 - colRatio} 1 0%;"
+									style="flex: {1 - grid.col} 1 0%;"
 									class="flex min-h-0 min-w-0 overflow-hidden"
 								>
 									<PaneView
@@ -364,11 +408,11 @@
 							<!-- 3-4 pane 2x2 layout with draggable horizontal AND vertical split lines -->
 							<div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
 								<div
-									style="flex: {rowRatio} 1 0%;"
+									style="flex: {grid.row} 1 0%;"
 									class="flex min-h-0 min-w-0 flex-row overflow-hidden"
 								>
 									<div
-										style="flex: {colRatio} 1 0%;"
+										style="flex: {grid.col} 1 0%;"
 										class="flex min-h-0 min-w-0 overflow-hidden"
 									>
 										<PaneView
@@ -386,8 +430,11 @@
 										aria-label="Resize top panes horizontally"
 										tabindex="-1"
 										data-resize-handle="split-col"
-										onpointerdown={(e) => startSplitResize(e, 'col-top')}
-										ondblclick={() => (colRatio = 0.5)}
+										onpointerdown={(e) => startSplitResize(e, 'col-top', entry.ws.id, entry.tab, 0, tabPanes.length)}
+										ondblclick={() =>
+											lattice.saveTabSplitRatios(entry.ws.id, entry.tab.id, {
+												gridRatios: { ...grid, col: 0.5 }
+											})}
 										class="relative z-10 w-1 shrink-0 cursor-col-resize bg-border-subtle transition-colors hover:bg-sky-400/60 {activeDragHandle ===
 										'col-top-0'
 											? 'bg-sky-400/80'
@@ -396,7 +443,7 @@
 										<div class="absolute inset-y-0 -left-1 -right-1"></div>
 									</div>
 									<div
-										style="flex: {1 - colRatio} 1 0%;"
+										style="flex: {1 - grid.col} 1 0%;"
 										class="flex min-h-0 min-w-0 overflow-hidden"
 									>
 										<PaneView
@@ -416,8 +463,11 @@
 									aria-label="Resize pane rows vertically"
 									tabindex="-1"
 									data-resize-handle="split-row"
-									onpointerdown={(e) => startSplitResize(e, 'row')}
-									ondblclick={() => (rowRatio = 0.5)}
+									onpointerdown={(e) => startSplitResize(e, 'row', entry.ws.id, entry.tab, 0, tabPanes.length)}
+									ondblclick={() =>
+										lattice.saveTabSplitRatios(entry.ws.id, entry.tab.id, {
+											gridRatios: { ...grid, row: 0.5 }
+										})}
 									class="relative z-10 h-1 shrink-0 cursor-row-resize bg-border-subtle transition-colors hover:bg-sky-400/60 {activeDragHandle ===
 									'row-0'
 										? 'bg-sky-400/80'
@@ -427,7 +477,7 @@
 								</div>
 
 								<div
-									style="flex: {1 - rowRatio} 1 0%;"
+									style="flex: {1 - grid.row} 1 0%;"
 									class="flex min-h-0 min-w-0 flex-row overflow-hidden"
 								>
 									{#if tabPanes.length === 3}
@@ -441,7 +491,7 @@
 										/>
 									{:else}
 										<div
-											style="flex: {colRatioBottom} 1 0%;"
+											style="flex: {grid.col_bottom} 1 0%;"
 											class="flex min-h-0 min-w-0 overflow-hidden"
 										>
 											<PaneView
@@ -459,8 +509,11 @@
 											aria-label="Resize bottom panes horizontally"
 											tabindex="-1"
 											data-resize-handle="split-col"
-											onpointerdown={(e) => startSplitResize(e, 'col-bottom')}
-											ondblclick={() => (colRatioBottom = 0.5)}
+											onpointerdown={(e) => startSplitResize(e, 'col-bottom', entry.ws.id, entry.tab, 0, tabPanes.length)}
+											ondblclick={() =>
+												lattice.saveTabSplitRatios(entry.ws.id, entry.tab.id, {
+													gridRatios: { ...grid, col_bottom: 0.5 }
+												})}
 											class="relative z-10 w-1 shrink-0 cursor-col-resize bg-border-subtle transition-colors hover:bg-sky-400/60 {activeDragHandle ===
 											'col-bottom-0'
 												? 'bg-sky-400/80'
@@ -469,7 +522,7 @@
 											<div class="absolute inset-y-0 -left-1 -right-1"></div>
 										</div>
 										<div
-											style="flex: {1 - colRatioBottom} 1 0%;"
+											style="flex: {1 - grid.col_bottom} 1 0%;"
 											class="flex min-h-0 min-w-0 overflow-hidden"
 										>
 											<PaneView
@@ -488,10 +541,6 @@
 					</div>
 				{/each}
 			</div>
-
-			{#if lattice.activePane.lens === 'chat'}
-				<Composer />
-			{/if}
 
 			<!-- Clean theme-matched bottom frame bar aligned with sidebar utility bar -->
 			<footer
@@ -544,5 +593,6 @@
 	<DevicesModal />
 	<PromptDialog />
 	<ContextMenu />
+	<AgentNotifications />
 	<Toast />
 </div>

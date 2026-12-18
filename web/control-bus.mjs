@@ -21,32 +21,51 @@ import path from 'node:path'
 import {
 	closeSeatHub,
 	defaultRuntimeDir,
+	getActiveSeatHub,
 	parseOsc7501FromRawChunk,
+	readControlTokenCached,
 	readSeatScreenLines,
 	resolvePaneTarget,
 	subscribeSeatOutput,
 	writeToSeatFast
 } from './pty-raw.mjs'
 import {
+	detectHarnessFromScreen,
 	enrichSessionWithLiveHarnesses,
+	exportSeatPids,
+	findSeatIdForCallerPid,
 	forgetSeatPid,
 	getSeatPid,
 	listLatticedChildPids,
+	loadSeededSeatPids,
 	recordSeatPid
 } from './harness-detect.mjs'
+import { evaluateHarnessStatus, extractOscSignalsFromRawChunk } from './agent-status.mjs'
+import {
+	buildAgentRoster,
+	extractCleanReply,
+	fuzzyScorePane,
+	isCodingHarness,
+	normalizeHarnessAlias,
+	resolveSmartAgentTarget
+} from './agent-comms.mjs'
 import { saveAttachment } from './attachments.mjs'
 import {
+	clampSplitRatio,
 	closePaneInDoc,
 	closeTabInDoc,
 	closeWorkspaceInDoc,
 	defaultSessionFile,
+	loadLayoutState,
 	loadSessionDoc,
 	movePaneInDoc,
 	moveTabInDoc,
 	moveWorkspaceInDoc,
+	normalizeRatios,
 	renamePaneInDoc,
 	renameTabInDoc,
 	renameWorkspaceInDoc,
+	saveLayoutState,
 	saveSessionDoc
 } from './session-store.mjs'
 
@@ -132,7 +151,7 @@ export class PersistentControlRpc {
 	}
 
 	readToken() {
-		return fs.readFileSync(path.join(this.runtimeDir, 'control.token'), 'utf8').trim()
+		return readControlTokenCached(this.runtimeDir)
 	}
 
 	_reset(err) {
@@ -342,6 +361,8 @@ export function createControlBus({
 	presence = null,
 	agentStatus = null,
 	machines = null,
+	forwardToMachine = null,
+	getBindingsInfo = null,
 	onInboxMessage = null,
 	getInbox = null,
 	clearInbox = null
@@ -350,15 +371,48 @@ export function createControlBus({
 	let sessionRev = 0
 	let cachedDoc = null
 	let cachedDocAt = 0
-	const SESSION_CACHE_TTL_MS = 450
-	/** @type {Map<string, { layout?: string, ratios?: number[], zoomedPane?: string | null }>} */
-	const tabLayoutMeta = new Map()
+	let bgRefreshInFlight = false
+	let lastProcEnrichAt = 0
+	const SESSION_CACHE_TTL_MS = 800
+	const PROC_ENRICH_MIN_INTERVAL_MS = 600
+	const initialLayoutState = loadLayoutState()
+	loadSeededSeatPids(initialLayoutState.seat_pids)
+	/** @type {Map<string, { layout?: string, ratios?: number[], grid_ratios?: { col: number, col_bottom: number, row: number }, zoomedPane?: string | null }>} */
+	const tabLayoutMeta = new Map(Object.entries(initialLayoutState.tabs || {}))
+	/** @type {Map<string, { lens?: string, cols?: number, rows?: number, name?: string }>} */
+	const paneLayoutMeta = new Map(Object.entries(initialLayoutState.panes || {}))
+	const uiLayoutMeta = {
+		sidebar_width: Number(initialLayoutState.ui?.sidebar_width) || 240
+	}
+
+	function persistLayoutState() {
+		try {
+			saveLayoutState({
+				version: 1,
+				ui: { ...uiLayoutMeta },
+				tabs: Object.fromEntries(tabLayoutMeta.entries()),
+				panes: Object.fromEntries(paneLayoutMeta.entries()),
+				seat_pids: exportSeatPids()
+			})
+		} catch {
+			/* ignore persistence errors in read-only test dirs */
+		}
+	}
 	/** @type {Set<net.Socket>} */
 	const eventSubscribers = new Set()
 	/** @type {Set<Function>} */
 	const sseSubscribers = new Set()
+	/** @type {Map<string, { seat_id: string, target: string, harness: string, ts: number }>} */
+	const lastSenderBySeat = new Map()
+	/** @type {Map<string, Set<{ callerSeatId: string | null, resolve: Function }>>} */
+	const pendingReplyWaiters = new Map()
 	let busServer = null
+	let busTcpServer = null
+	let busSockActivePath = ''
+	let busTcpActiveAddr = null
+	let sessionFileWatcher = null
 	let sessionFileWatchTimer = null
+	let sessionWatchDebounce = null
 	let lastSeenSessionMtimeMs = 0
 
 	function resolveWorkspaceInDoc(doc, query, allowDefault = false) {
@@ -429,19 +483,60 @@ export function createControlBus({
 		'session.pane.move'
 	])
 
-	function attachLayoutAndStatus(doc) {
+	function copyPrevLiveHints(prevDoc, nextDoc) {
+		if (!prevDoc?.workspaces || !nextDoc?.workspaces) return
+		const prevBySeat = new Map()
+		for (const ws of prevDoc.workspaces) {
+			for (const tab of ws.tabs || []) {
+				for (const pn of tab.panes || []) {
+					if (pn.seat_id) prevBySeat.set(pn.seat_id, pn)
+				}
+			}
+		}
+		for (const ws of nextDoc.workspaces) {
+			for (const tab of ws.tabs || []) {
+				for (const pn of tab.panes || []) {
+					const old = prevBySeat.get(pn.seat_id)
+					if (!old) continue
+					if (!pn.live_program && old.live_program) pn.live_program = old.live_program
+					if (pn.shell_busy === undefined && old.shell_busy !== undefined) pn.shell_busy = old.shell_busy
+					if (!pn.screen && old.screen) pn.screen = old.screen
+				}
+			}
+		}
+	}
+
+	function attachLayoutAndStatus(doc, { runProcScan = true, screenHints = null } = {}) {
 		if (!doc || !Array.isArray(doc.workspaces)) return doc
-		enrichSessionWithLiveHarnesses(doc)
+		const now = Date.now()
+		if (!cachedDoc || (runProcScan && now - lastProcEnrichAt >= PROC_ENRICH_MIN_INTERVAL_MS)) {
+			enrichSessionWithLiveHarnesses(doc, { screenHints })
+			lastProcEnrichAt = now
+		} else {
+			copyPrevLiveHints(cachedDoc, doc)
+		}
+		doc.ui = { ...uiLayoutMeta }
 		for (const ws of doc.workspaces) {
 			for (const tab of ws.tabs || []) {
 				const meta = tabLayoutMeta.get(`${ws.id}:${tab.id}`)
 				if (meta) {
 					if (meta.layout) tab.layout = meta.layout
-					if (meta.ratios) tab.ratios = meta.ratios
+					if (Array.isArray(meta.ratios) && meta.ratios.length > 0) tab.ratios = meta.ratios
+					if (meta.grid_ratios) tab.grid_ratios = { ...meta.grid_ratios }
 					if (meta.zoomedPane !== undefined) tab.zoomed_pane = meta.zoomedPane
 				}
 				for (const pane of tab.panes || []) {
 					if (!pane.seat_id) continue
+					const pmeta = paneLayoutMeta.get(pane.seat_id)
+					if (pmeta) {
+						if (pmeta.lens) pane.lens = pmeta.lens
+						if (pmeta.cols) pane.cols = pmeta.cols
+						if (pmeta.rows) pane.rows = pmeta.rows
+						if (pmeta.name) pane.name = pmeta.name
+					} else if (pane.name) {
+						// Seed layout-state meta if session.json already has a persisted pane name
+						paneLayoutMeta.set(pane.seat_id, { name: String(pane.name).trim() })
+					}
 					if (agentStatus) {
 						agentStatus.evaluate(pane.seat_id, {
 							program: pane.live_program || pane.program || 'sh',
@@ -456,13 +551,56 @@ export function createControlBus({
 		return doc
 	}
 
-	async function getEnrichedSession({ fresh = false } = {}) {
+	function scheduleBackgroundRefresh() {
+		if (bgRefreshInFlight) return
+		bgRefreshInFlight = true
+		void rpcClient
+			.call('session.get', {})
+			.then((doc) => {
+				cachedDoc = attachLayoutAndStatus(doc, { runProcScan: true })
+				cachedDocAt = Date.now()
+			})
+			.catch(() => {})
+			.finally(() => {
+				bgRefreshInFlight = false
+			})
+	}
+
+	async function getEnrichedSession({ fresh = false, skipProc = false } = {}) {
 		const now = Date.now()
-		if (!fresh && cachedDoc && now - cachedDocAt < SESSION_CACHE_TTL_MS) {
+		if (!fresh && cachedDoc) {
+			if (now - cachedDocAt >= SESSION_CACHE_TTL_MS) {
+				scheduleBackgroundRefresh()
+			}
 			return cachedDoc
 		}
 		const doc = await rpcClient.call('session.get', {})
-		cachedDoc = attachLayoutAndStatus(doc)
+		// For panes whose daemon-recorded program is `sh` and have no cached screen lines in `session.get`,
+		// cheaply read their live screen (0.04ms via seatScreenPool) so legacy/remote seats immediately
+		// reflect live coding harnesses launched inside shells!
+		let screenHints = null
+		if (!skipProc && Array.isArray(doc?.workspaces)) {
+			for (const ws of doc.workspaces) {
+				for (const tab of ws.tabs || []) {
+					for (const pn of tab.panes || []) {
+						if (!pn.seat_id) continue
+						const hasDaemonScreen = Array.isArray(pn.screen) && pn.screen.length > 0
+						if (!hasDaemonScreen) {
+							const lines = await readSeatScreenLines(pn.seat_id, { runtimeDir }).catch(() => [])
+							if (lines.length > 0) {
+								pn.screen = lines
+								const hint = detectHarnessFromScreen(lines)
+								if (hint) {
+									if (!screenHints) screenHints = new Map()
+									screenHints.set(pn.seat_id, hint)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		cachedDoc = attachLayoutAndStatus(doc, { runProcScan: !skipProc, screenHints })
 		cachedDocAt = Date.now()
 		return cachedDoc
 	}
@@ -499,14 +637,21 @@ export function createControlBus({
 		}
 	}
 
-	async function publishSessionChange(kind, details = {}, { focusTarget = null } = {}) {
-		invalidateSessionCache()
+	async function publishSessionChange(kind, details = {}, { focusTarget = null, prebuiltDoc = null } = {}) {
 		sessionRev += 1
+		let doc = prebuiltDoc
+		if (doc) {
+			cachedDoc = attachLayoutAndStatus(doc, { runProcScan: false })
+			cachedDocAt = Date.now()
+			doc = cachedDoc
+		} else {
+			invalidateSessionCache()
+		}
 		const event = { kind, rev: sessionRev, ...details }
 		emitBusEvent(event)
 		if (presence && typeof presence.broadcastSessionSnapshot === 'function') {
 			try {
-				const doc = await getEnrichedSession({ fresh: true })
+				if (!doc) doc = await getEnrichedSession({ fresh: true, skipProc: true })
 				presence.broadcastSessionSnapshot(doc, { rev: sessionRev, event, focusTarget })
 			} catch {
 				/* ignore transient daemon error */
@@ -527,6 +672,8 @@ export function createControlBus({
 				for (let pi = 0; pi < panes.length; pi++) {
 					const pane = panes[pi]
 					const st = pane.agent_status || agentStatus?.get(pane.seat_id) || { state: 'idle' }
+					const customName = String(pane.name || '').trim()
+					const liveProg = pane.live_program || pane.program || 'sh'
 					items.push({
 						target: `${ws.id}:${tab.id}:${pane.id}`,
 						position: `${wi + 1}:${ti + 1}:${pi + 1}`,
@@ -536,8 +683,11 @@ export function createControlBus({
 						tab_name: tab.name || tab.id,
 						pane_id: pane.id,
 						seat_id: pane.seat_id,
+						name: customName,
+						display_name: customName || liveProg,
+						harness: String(liveProg).toLowerCase(),
 						program: pane.program || 'sh',
-						live_program: pane.live_program || pane.program || 'sh',
+						live_program: liveProg,
 						state: st.state || 'idle',
 						status_message: st.message || null,
 						cwd: pane.cwd || ws.cwd || '',
@@ -549,8 +699,54 @@ export function createControlBus({
 		return items
 	}
 
+	function assertNoOtherViewersForClose(doc, method, params = {}) {
+		if (params.force === true || params.force === 'true' || params.force === 1) return
+		if (!presence || typeof presence.getOtherViewersFor !== 'function') return
+		const excludeSessionId = params.session_id ? String(params.session_id) : null
+		let others = []
+		if (method === 'session.workspace.close') {
+			const ws = resolveWorkspaceInDoc(doc, params.workspace_id || params.workspace, false)
+			if (!ws) return
+			others = presence.getOtherViewersFor({ workspaceId: ws.id, excludeSessionId })
+		} else if (method === 'session.tab.close') {
+			const resolved = resolveTabInDoc(doc, params.workspace_id || params.workspace, params.tab_id || params.tab)
+			if (!resolved) return
+			others = presence.getOtherViewersFor({
+				workspaceId: resolved.ws.id,
+				tabId: resolved.tab.id,
+				excludeSessionId
+			})
+		} else if (method === 'session.pane.close') {
+			const resolved = resolvePaneTarget(doc, params.target || params.seat_id)
+			if (!resolved) return
+			others = presence.getOtherViewersFor({
+				workspaceId: resolved.workspace_id,
+				tabId: resolved.tab_id,
+				seatId: resolved.seat_id,
+				excludeSessionId
+			})
+		}
+		if (others.length > 0) {
+			const names = others.map((v) => v.name).join(', ')
+			const err = new Error(
+				`Cannot close — currently viewed by ${names}. Wait for them to leave or use Force close.`
+			)
+			err.code = 'VIEWER_CONFLICT'
+			err.status = 409
+			err.viewers = others
+			throw err
+		}
+	}
+
 	function runLocalDocMutation(method, params = {}) {
 		const doc = loadSessionDoc()
+		if (
+			method === 'session.workspace.close' ||
+			method === 'session.tab.close' ||
+			method === 'session.pane.close'
+		) {
+			assertNoOtherViewersForClose(doc, method, params)
+		}
 		const wsIdFor = (q) => resolveWorkspaceInDoc(doc, q, false)?.id || q
 		const targetWsIdFor = (q) => (q ? resolveWorkspaceInDoc(doc, q, false)?.id || q : undefined)
 		let result
@@ -601,9 +797,19 @@ export function createControlBus({
 				)
 				break
 			}
-			case 'session.pane.rename':
-				result = renamePaneInDoc(doc, params.target || params.seat_id, params.name)
+			case 'session.pane.rename': {
+				const clear = Boolean(params.clear) || String(params.name ?? '').trim() === ''
+				result = renamePaneInDoc(doc, params.target || params.seat_id, params.name ?? '', { clear })
+				if (result?.seat_id) {
+					const prevMeta = { ...(paneLayoutMeta.get(result.seat_id) || {}) }
+					if (clear || !result.name) delete prevMeta.name
+					else prevMeta.name = result.name
+					if (Object.keys(prevMeta).length > 0) paneLayoutMeta.set(result.seat_id, prevMeta)
+					else paneLayoutMeta.delete(result.seat_id)
+					persistLayoutState()
+				}
 				break
+			}
 			case 'session.pane.close':
 				result = closePaneInDoc(doc, params.target || params.seat_id)
 				break
@@ -622,6 +828,7 @@ export function createControlBus({
 		if (Array.isArray(result?.closed_seats)) {
 			for (const sid of result.closed_seats) {
 				closeSeatHub(sid)
+				paneLayoutMeta.delete(sid)
 				const pid = forgetSeatPid(sid)
 				if (pid) {
 					try {
@@ -631,8 +838,9 @@ export function createControlBus({
 					}
 				}
 			}
+			persistLayoutState()
 		}
-		return result
+		return { result, doc }
 	}
 
 	async function tellSeat(seatId, message, { raw = false, submit = true, settleMs = 60, isShell = false } = {}) {
@@ -655,8 +863,78 @@ export function createControlBus({
 		return { bytes: res.bytes + 1, submitted: true, via: res.via }
 	}
 
+	function resolveCallerSeat(doc, params = {}) {
+		const explicit = String(params._caller_seat_id || params.caller_seat_id || '').trim()
+		if (explicit) {
+			const exact = resolvePaneTarget(doc, explicit)
+			if (exact) return exact
+		}
+		const callerPid = Number(params._caller_pid || params.caller_pid)
+		if (Number.isInteger(callerPid) && callerPid > 1) {
+			const sid = findSeatIdForCallerPid(callerPid, doc)
+			if (sid) {
+				const exact = resolvePaneTarget(doc, sid)
+				if (exact) return exact
+			}
+		}
+		return null
+	}
+
+	function resolveTargetOrThrow(doc, rawTarget, callerSeatId = null, { allowSelf = false } = {}) {
+		const lastSenderSeatId = callerSeatId ? lastSenderBySeat.get(callerSeatId)?.seat_id || null : null
+		const res = resolveSmartAgentTarget(doc, rawTarget, {
+			callerSeatId,
+			lastSenderSeatId,
+			agentStatus,
+			allowSelf
+		})
+		if (!res.resolved) {
+			const err = new Error(res.error || `unknown pane target: ${rawTarget}`)
+			if (res.ambiguous) {
+				err.code = 'AMBIGUOUS_TARGET'
+				err.candidates = res.candidates
+			}
+			throw err
+		}
+		return res.resolved
+	}
+
+	function registerReplyWaiter(targetSeatId, callerSeatId, resolveFn) {
+		let set = pendingReplyWaiters.get(targetSeatId)
+		if (!set) {
+			set = new Set()
+			pendingReplyWaiters.set(targetSeatId, set)
+		}
+		const entry = { callerSeatId: callerSeatId || null, resolve: resolveFn }
+		set.add(entry)
+		return () => {
+			set.delete(entry)
+			if (set.size === 0) pendingReplyWaiters.delete(targetSeatId)
+		}
+	}
+
+	function wakeReplyWaiters(fromSeatId, toSeatId, message) {
+		const set = pendingReplyWaiters.get(fromSeatId)
+		if (!set || set.size === 0) return 0
+		let woken = 0
+		for (const waiter of Array.from(set)) {
+			if (!toSeatId || !waiter.callerSeatId || waiter.callerSeatId === toSeatId) {
+				set.delete(waiter)
+				woken++
+				try {
+					waiter.resolve(message)
+				} catch {
+					/* ignore */
+				}
+			}
+		}
+		if (set.size === 0) pendingReplyWaiters.delete(fromSeatId)
+		return woken
+	}
+
 	/**
-	 * Zero-polling event-driven wait on a seat's live output stream + AgentStatusTracker.
+	 * Zero-polling, harness-aware event-driven wait on a seat's live output stream,
+	 * `AgentStatusTracker`, live `libghostty-vt` screen evaluation, and `<1ms` direct `reply` bus.
 	 */
 	function waitSeat(
 		seatId,
@@ -666,35 +944,67 @@ export function createControlBus({
 			idle = false,
 			until = '',
 			includeExisting = false,
-			timeoutMs = 30000,
-			settleMs = 800
+			timeoutMs = 120000,
+			settleMs = 800,
+			program = '',
+			beforeLines = null,
+			sentMessage = '',
+			callerSeatId = null
 		} = {}
 	) {
 		return new Promise(async (resolve) => {
+			const startedAt = Date.now()
+			const prog = String(program || '').trim().toLowerCase()
+			const harnessMode = isCodingHarness(prog)
 			const re = regex ? new RegExp(regex) : null
 			const targetUntil = String(until || (idle ? 'idle' : '')).toLowerCase()
 			let accumulated = ''
 			let sawOutput = false
+			let sawWorking = false
+			let nudgedEnter = false
 			let lastOsc = null
+			let lastOscTitle = ''
+			let lastOscProgress = ''
 			let finished = false
 			let settleTimer = null
-			let statusPoll = null
+			let checkTimer = null
+			let confirmTimer = null
+			let unsubStatus = null
 			let unsubOutput = null
+			let unsubReply = null
+			let checkInFlight = false
 
-			const finish = async (reason) => {
+			const finish = async (reason, directReplyText = null) => {
 				if (finished) return
 				finished = true
 				clearTimeout(timeoutTimer)
 				if (settleTimer) clearTimeout(settleTimer)
-				if (statusPoll) clearInterval(statusPoll)
+				if (checkTimer) clearTimeout(checkTimer)
+				if (confirmTimer) clearTimeout(confirmTimer)
+				unsubStatus?.()
 				unsubOutput?.()
+				unsubReply?.()
 				const lines = await readSeatScreenLines(seatId, { runtimeDir }).catch(() => [])
+				const cleanReply =
+					directReplyText !== null
+						? String(directReplyText).trim()
+						: extractCleanReply(beforeLines || [], lines, sentMessage, prog)
 				resolve({
 					ok: reason !== 'timeout',
 					reason,
+					from_reply_bus: directReplyText !== null,
+					duration_ms: Date.now() - startedAt,
 					status: lastOsc || agentStatus?.get(seatId) || null,
+					reply: cleanReply || stripAnsi(accumulated).trim(),
 					output: stripAnsi(accumulated).trim(),
 					lines
+				})
+			}
+
+			// Fast-path: if target agent calls `lattice reply "..."`, resolve in <1ms!
+			if (targetUntil && targetUntil !== 'working') {
+				unsubReply = registerReplyWaiter(seatId, callerSeatId, (replyText) => {
+					void finish('direct_reply', replyText)
 				})
 			}
 
@@ -706,16 +1016,141 @@ export function createControlBus({
 				}
 			}
 
+			const runHarnessCheck = async () => {
+				if (finished || checkInFlight || !harnessMode || !targetUntil) return
+				checkInFlight = true
+				try {
+					const lines = await readSeatScreenLines(seatId, { runtimeDir }).catch(() => [])
+					const ev = evaluateHarnessStatus({
+						program: prog,
+						screenLines: lines,
+						oscTitle: lastOscTitle,
+						oscProgress: lastOscProgress,
+						osc7501: lastOsc,
+						shellBusy: false
+					})
+					agentStatus?.evaluate(seatId, {
+						program: prog,
+						screenLines: lines,
+						shellBusy: false
+					})
+					if (finished) return
+					if (ev.state === 'working') {
+						sawWorking = true
+						if (confirmTimer) {
+							clearTimeout(confirmTimer)
+							confirmTimer = null
+						}
+						if (targetUntil === 'working') {
+							void finish('status:working')
+							return
+						}
+						// Re-check in 500ms in case spinner clears quietly
+						if (checkTimer) clearTimeout(checkTimer)
+						checkTimer = setTimeout(() => void runHarnessCheck(), 500)
+						return
+					}
+					if (ev.state === 'blocked') {
+						if (targetUntil === 'blocked' || targetUntil === 'idle' || targetUntil === 'done') {
+							void finish('status:blocked')
+							return
+						}
+					}
+					if (ev.state === 'idle' || ev.state === 'done') {
+						if (targetUntil === 'idle' || targetUntil === 'done') {
+							const elapsed = Date.now() - startedAt
+							const extracted = beforeLines ? extractCleanReply(beforeLines, lines, sentMessage, prog) : ''
+							if (sawWorking) {
+								// Confirmed working -> settled! Short 380ms confirm guard that re-checks live
+								// screen state (0.04ms) so mid-tool pauses never abort `lattice ask` early!
+								if (!confirmTimer) {
+									confirmTimer = setTimeout(async () => {
+										confirmTimer = null
+										if (finished) return
+										const verifyLines = await readSeatScreenLines(seatId, { runtimeDir }).catch(() => lines)
+										const verifyEv = evaluateHarnessStatus({
+											program: prog,
+											screenLines: verifyLines,
+											oscTitle: lastOscTitle,
+											oscProgress: lastOscProgress,
+											osc7501: lastOsc,
+											shellBusy: false
+										})
+										if (verifyEv.state === 'working') {
+											if (checkTimer) clearTimeout(checkTimer)
+											checkTimer = setTimeout(() => void runHarnessCheck(), 450)
+											return
+										}
+										void finish(verifyEv.state === 'done' ? 'status:done' : 'status:idle')
+									}, 380)
+								}
+								return
+							}
+							// Ultra-fast model completed before a spinner frame was sampled
+							if (ev.visibleIdle && extracted.length > 0 && elapsed >= 900) {
+								if (!confirmTimer) {
+									confirmTimer = setTimeout(() => {
+										confirmTimer = null
+										void finish('settled_reply')
+									}, 250)
+								}
+								return
+							}
+							// Auto-nudge Enter ONCE if the pasted prompt is still sitting unsubmitted on the input line
+							if (
+								!nudgedEnter &&
+								!sawWorking &&
+								sentMessage &&
+								elapsed >= 1200 &&
+								ev.visibleIdle !== false
+							) {
+								const firstLine = String(sentMessage).trim().split(/\r?\n/)[0].slice(0, 40)
+								const tail = lines.slice(-10).join('\n')
+								if (firstLine.length >= 4 && tail.includes(firstLine) && extracted.length === 0) {
+									nudgedEnter = true
+									void writeToSeatFast(seatId, Buffer.from('\r', 'utf8'), { runtimeDir }).catch(() => {})
+								}
+							}
+							// Still waiting for LLM first token / working transition — do NOT settle prematurely!
+							const maxInitialWait = Math.min(8000, Math.max(3000, Number(timeoutMs) / 3))
+							if (elapsed < maxInitialWait) {
+								if (checkTimer) clearTimeout(checkTimer)
+								checkTimer = setTimeout(() => void runHarnessCheck(), 400)
+								return
+							}
+							// Fallback settle after maxInitialWait if output was observed
+							if (sawOutput) {
+								void finish('idle')
+							} else {
+								if (checkTimer) clearTimeout(checkTimer)
+								checkTimer = setTimeout(() => void runHarnessCheck(), 500)
+							}
+						}
+					}
+				} finally {
+					checkInFlight = false
+				}
+			}
+
 			const resetSettle = () => {
 				if (!targetUntil || targetUntil === 'working') return
+				if (confirmTimer) {
+					clearTimeout(confirmTimer)
+					confirmTimer = null
+				}
+				if (harnessMode) {
+					if (checkTimer) clearTimeout(checkTimer)
+					checkTimer = setTimeout(() => void runHarnessCheck(), 320)
+					return
+				}
 				if (settleTimer) clearTimeout(settleTimer)
 				if (!sawOutput) return
 				settleTimer = setTimeout(() => {
 					void finish(targetUntil || 'idle')
-				}, Math.max(100, Number(settleMs) || 800))
+				}, Math.max(120, Number(settleMs) || 650))
 			}
 
-			const timeoutTimer = setTimeout(() => void finish('timeout'), Math.max(100, Number(timeoutMs) || 30000))
+			const timeoutTimer = setTimeout(() => void finish('timeout'), Math.max(200, Number(timeoutMs) || 120000))
 
 			unsubOutput = subscribeSeatOutput(
 				seatId,
@@ -723,11 +1158,23 @@ export function createControlBus({
 					if (finished) return
 					accumulated += chunk
 					sawOutput = true
+					const oscSig = extractOscSignalsFromRawChunk(chunk)
+					if (oscSig.title) lastOscTitle = oscSig.title
+					if (oscSig.progress) lastOscProgress = oscSig.progress
 					for (const st of parseOsc7501FromRawChunk(chunk)) {
 						lastOsc = st
+						if (st.state === 'working') sawWorking = true
 						if (targetUntil && (st.state === targetUntil || (targetUntil === 'idle' && (st.state === 'done' || st.state === 'blocked')))) {
-							void finish(`osc7501:${st.state}`)
-							return
+							if (!harnessMode || sawWorking || st.state === 'done' || st.state === 'blocked') {
+								// Brief 90ms yield so libghostty-vt finishes flushing the final rendered reply line
+								if (!confirmTimer) {
+									confirmTimer = setTimeout(() => {
+										confirmTimer = null
+										void finish(`osc7501:${st.state}`)
+									}, 90)
+								}
+								return
+							}
 						}
 					}
 					const plain = stripAnsi(accumulated)
@@ -740,21 +1187,85 @@ export function createControlBus({
 				{ runtimeDir }
 			)
 
-			if (targetUntil && agentStatus) {
-				statusPoll = setInterval(() => {
-					if (finished) return
-					const cur = agentStatus.get(seatId)
-					if (!cur) return
-					if (cur.state === targetUntil || (sawOutput && targetUntil === 'idle' && (cur.state === 'done' || cur.state === 'blocked'))) {
-						void finish(`status:${cur.state}`)
+			if (targetUntil && agentStatus && typeof agentStatus.subscribe === 'function') {
+				unsubStatus = agentStatus.subscribe(seatId, (cur) => {
+					if (finished || !cur) return
+					if (cur.state === 'working') {
+						sawWorking = true
+						if (confirmTimer) {
+							clearTimeout(confirmTimer)
+							confirmTimer = null
+						}
 					}
-				}, 80)
+					if (
+						cur.state === targetUntil ||
+						(sawOutput && targetUntil === 'idle' && (cur.state === 'done' || cur.state === 'blocked'))
+					) {
+						if (harnessMode && (targetUntil === 'idle' || targetUntil === 'done')) {
+							// For coding harnesses, verify live screen state through `runHarnessCheck()` (0.04ms via seatScreenPool)
+							// so a transient tool/subprocess state flap never aborts `lattice ask` mid-turn!
+							if (sawWorking || cur.state === 'done' || cur.state === 'blocked') {
+								void runHarnessCheck()
+							}
+						} else if (!harnessMode || sawWorking || cur.state === 'done' || cur.state === 'blocked' || targetUntil === 'working') {
+							void finish(`status:${cur.state}`)
+						}
+					}
+				})
+			}
+
+			// Kick off initial harness check after 450ms in case output was silent or already working
+			if (harnessMode && targetUntil) {
+				checkTimer = setTimeout(() => void runHarnessCheck(), 450)
 			}
 		})
 	}
 
 	async function dispatch(method, params = {}) {
 		const p = params && typeof params === 'object' ? params : {}
+
+		// Remote machine forwarding (`--machine <id-or-label>` Herdr parity)
+		if (p._machine && forwardToMachine) {
+			const machineRef = String(p._machine).trim()
+			const { _machine, ...cleanParams } = p
+			return forwardToMachine(machineRef, method, cleanParams)
+		}
+
+		// ── Notifications & Bindings Discovery ─────────────────────────────────
+		if (method === 'notifications.push') {
+			const doc = await getEnrichedSession()
+			const r = p.target || p.seat_id ? resolvePaneTarget(doc, p.target || p.seat_id) : null
+			const notification = {
+				seat_id: r?.seat_id || p.seat_id || '',
+				workspace_id: r?.workspace_id || p.workspace_id || '',
+				workspace_name: r?.workspace_name || p.workspace_name || '',
+				tab_id: r?.tab_id || p.tab_id || '',
+				title: p.title || r?.tab_name || 'Lattice',
+				target: r?.target || p.target || '',
+				harness: p.harness || (r?.live_program === 'sh' ? 'terminal' : r?.live_program) || 'terminal',
+				model: p.model || r?.live_program || 'Agent',
+				kind: p.kind || 'done',
+				headline: p.headline || '',
+				message: p.message || p.detail || 'Finished work',
+				duration_ms: p.duration_ms ?? null,
+				hold_ms: p.hold_ms ?? undefined
+			}
+			presence?.broadcastNotification(notification)
+			emitBusEvent({ kind: 'agent_notification', notification })
+			return { ok: true, notification }
+		}
+
+		if (method === 'bindings.info') {
+			return {
+				runtime_dir: runtimeDir,
+				session: process.env.LATTICE_SESSION || 'default',
+				control_sock: path.join(runtimeDir, 'control.sock'),
+				pty_sock: path.join(runtimeDir, 'pty.sock'),
+				bus_sock: busSockActivePath || path.join(runtimeDir, 'bus.sock'),
+				bus_tcp: busTcpActiveAddr,
+				...(getBindingsInfo ? getBindingsInfo() : {})
+			}
+		}
 
 		// ── Atomic Batch Execution (`$0.field` interpolation) ──────────────────
 		if (method === 'session.batch' || method === 'batch') {
@@ -878,29 +1389,44 @@ export function createControlBus({
 				panes = panes.filter((x) => x.cwd.toLowerCase().includes(c))
 			}
 			if (p.name || p.query) {
-				const q = String(p.name || p.query).toLowerCase()
-				panes = panes.filter(
-					(x) =>
-						x.tab_name.toLowerCase().includes(q) ||
-						x.workspace_name.toLowerCase().includes(q) ||
-						x.live_program.toLowerCase().includes(q) ||
-						x.target.toLowerCase().includes(q)
-				)
+				const q = String(p.name || p.query).trim()
+				panes = panes
+					.map((x) => ({ item: x, score: fuzzyScorePane(x, q) }))
+					.filter((x) => x.score >= 360)
+					.sort((a, b) => b.score - a.score)
+					.map((x) => ({ ...x.item, match_score: x.score }))
 			}
 			return { rev: sessionRev, count: panes.length, panes }
 		}
 
 		// ── Workspace / Tab / Pane Creation (via persistent control.sock) ──────
+		async function bindNewSeatPid(seatId, beforePids) {
+			if (!seatId) return null
+			for (let attempt = 0; attempt < 6; attempt++) {
+				const after = listLatticedChildPids()
+				const spawned = after.filter((pid) => !beforePids.has(pid))
+				if (spawned.length > 0) {
+					const newest = spawned[spawned.length - 1]
+					recordSeatPid(seatId, newest)
+					persistLayoutState()
+					return newest
+				}
+				await new Promise((r) => setTimeout(r, 15))
+			}
+			return null
+		}
+
 		if (method === 'session.workspace.open' || method === 'session.workspace.create') {
-			const beforePids = new Set(listLatticedChildPids())
+			const beforeWsPids = new Set(listLatticedChildPids())
 			const res = await rpcClient.call('session.workspace.open', {
 				name: p.name || 'workspace',
 				...(p.cwd ? { cwd: p.cwd } : {})
 			})
-			let doc = await getEnrichedSession({ fresh: true })
+			let doc = await getEnrichedSession({ fresh: true, skipProc: true })
 			let ws = (doc.workspaces || []).find((w) => w.id === res.workspace_id)
-			// If daemon created an empty workspace with no initial tab, open a default tab+pane automatically
+			let spawnBefore = beforeWsPids
 			if (ws && (!ws.tabs || ws.tabs.length === 0)) {
+				spawnBefore = new Set(listLatticedChildPids())
 				const initProg = p.program || 'sh'
 				await rpcClient.call('session.tab.open', {
 					workspace_id: res.workspace_id,
@@ -908,16 +1434,14 @@ export function createControlBus({
 					program: initProg,
 					...(p.cwd ? { cwd: p.cwd } : {})
 				})
-				doc = await getEnrichedSession({ fresh: true })
+				doc = await getEnrichedSession({ fresh: true, skipProc: true })
 				ws = (doc.workspaces || []).find((w) => w.id === res.workspace_id)
 			}
 			const tab = ws?.tabs?.[0]
 			const pane = tab?.panes?.[0]
-			const afterPids = listLatticedChildPids().filter((pid) => !beforePids.has(pid))
-			if (pane?.seat_id && afterPids.length >= 1) {
-				recordSeatPid(pane.seat_id, afterPids[afterPids.length - 1])
+			if (pane?.seat_id) {
+				await bindNewSeatPid(pane.seat_id, spawnBefore)
 			}
-			// If a non-shell program was requested and initial pane is still sh, launch it cleanly
 			if (pane?.seat_id && p.program && p.program !== 'sh' && (pane.program || 'sh') === 'sh') {
 				await writeToSeatFast(pane.seat_id, Buffer.from(`${p.program}\r`, 'utf8'), { runtimeDir })
 			}
@@ -930,32 +1454,31 @@ export function createControlBus({
 				target: ws && tab && pane ? `${ws.id}:${tab.id}:${pane.id}` : res.workspace_id
 			}
 			const focusTarget = p.focus && p.session_id ? { sessionId: p.session_id, workspaceId: full.workspace_id, tabId: full.tab_id, paneId: full.seat_id } : null
-			await publishSessionChange('workspace_created', full, { focusTarget })
+			await publishSessionChange('workspace_created', full, { focusTarget, prebuiltDoc: doc })
 			return full
 		}
 
 		if (method === 'session.tab.open' || method === 'session.tab.create') {
-			const beforePids = new Set(listLatticedChildPids())
 			const docBefore = await getEnrichedSession()
 			const wsObj = resolveWorkspaceInDoc(docBefore, p.workspace_id || p.workspace, true)
 			if (!wsObj) throw new Error(`unknown workspace: ${p.workspace_id || p.workspace}`)
 			const wsId = wsObj.id
 			const program = p.program || 'sh'
+			const beforeTabPids = new Set(listLatticedChildPids())
 			const res = await rpcClient.call('session.tab.open', {
 				workspace_id: wsId,
 				name: p.name || (program === 'sh' ? 'shell' : program),
 				program,
 				...(p.cwd ? { cwd: p.cwd } : {})
 			})
-			const afterPids = listLatticedChildPids().filter((pid) => !beforePids.has(pid))
 			recordCurrentSessionMtime()
-			const docAfter = await getEnrichedSession({ fresh: true })
+			const docAfter = await getEnrichedSession({ fresh: true, skipProc: true })
 			const ws = (docAfter.workspaces || []).find((w) => w.id === wsId)
 			const tab = ws?.tabs?.find((t) => t.id === res.tab_id)
 			const pane = tab?.panes?.[0]
 			const seatId = res.seat_id || pane?.seat_id || null
-			if (seatId && afterPids.length >= 1) {
-				recordSeatPid(seatId, afterPids[afterPids.length - 1])
+			if (seatId) {
+				await bindNewSeatPid(seatId, beforeTabPids)
 			}
 			const full = {
 				workspace_id: wsId,
@@ -965,12 +1488,11 @@ export function createControlBus({
 				target: wsId && res.tab_id && pane?.id ? `${wsId}:${res.tab_id}:${pane.id}` : res.tab_id
 			}
 			const focusTarget = p.focus && p.session_id ? { sessionId: p.session_id, workspaceId: full.workspace_id, tabId: full.tab_id, paneId: full.seat_id } : null
-			await publishSessionChange('tab_created', full, { focusTarget })
+			await publishSessionChange('tab_created', full, { focusTarget, prebuiltDoc: docAfter })
 			return full
 		}
 
 		if (method === 'session.pane.open' || method === 'session.pane.split') {
-			const beforePids = new Set(listLatticedChildPids())
 			const docBefore = await getEnrichedSession()
 			let wsId = ''
 			let tabId = ''
@@ -999,24 +1521,35 @@ export function createControlBus({
 				tabId = tabMatch.tab.id
 			}
 			const program = p.program || 'sh'
+			const beforePanePids = new Set(listLatticedChildPids())
 			const res = await rpcClient.call('session.pane.open', {
 				workspace_id: wsId,
 				tab_id: tabId,
 				program,
 				...(p.cwd ? { cwd: p.cwd } : {})
 			})
-			const afterPids = listLatticedChildPids().filter((pid) => !beforePids.has(pid))
 			recordCurrentSessionMtime()
-			if (res.seat_id && afterPids.length >= 1) {
-				recordSeatPid(res.seat_id, afterPids[afterPids.length - 1])
+			if (res.seat_id) {
+				await bindNewSeatPid(res.seat_id, beforePanePids)
 			}
 			if (method === 'session.pane.split' || p.direction) {
 				const dir = String(p.direction || 'right').toLowerCase()
-				const layout = dir === 'down' || dir === 'vertical' || dir === 'v' ? 'split-v' : 'split-h'
+				const isVert = dir === 'down' || dir === 'vertical' || dir === 'v'
 				const prevMeta = tabLayoutMeta.get(`${wsId}:${tabId}`) || {}
+				const prevWs = (docBefore.workspaces || []).find((w) => w.id === wsId)
+				const prevTab = (prevWs?.tabs || []).find((t) => t.id === tabId)
+				const prevCount = (prevTab?.panes || []).length
+				// Preserve 2x2 grid (`split-h`) when splitting downward on an already side-by-side tab
+				const layout =
+					isVert && prevCount >= 2 && (prevMeta.layout === 'split-h' || !prevMeta.layout)
+						? 'split-h'
+						: isVert
+							? 'split-v'
+							: 'split-h'
 				tabLayoutMeta.set(`${wsId}:${tabId}`, { ...prevMeta, layout })
+				persistLayoutState()
 			}
-			const docAfter = await getEnrichedSession({ fresh: true })
+			const docAfter = await getEnrichedSession({ fresh: true, skipProc: true })
 			const resolvedNew = res.seat_id ? resolvePaneTarget(docAfter, res.seat_id) : null
 			const full = {
 				workspace_id: wsId,
@@ -1026,31 +1559,337 @@ export function createControlBus({
 				target: resolvedNew?.target || res.seat_id
 			}
 			const focusTarget = p.focus && p.session_id ? { sessionId: p.session_id, workspaceId: full.workspace_id, tabId: full.tab_id, paneId: full.seat_id } : null
-			await publishSessionChange('pane_created', full, { focusTarget })
+			await publishSessionChange('pane_created', full, { focusTarget, prebuiltDoc: docAfter })
 			return full
 		}
 
-		// ── Layout / Swap / Zoom / Focus ───────────────────────────────────────
+		// ── Layout / Panel Sizing / Declarative Session State / Swap / Zoom / Focus ──
+		if (method === 'session.ui.set') {
+			if (p.sidebar_width !== undefined) {
+				uiLayoutMeta.sidebar_width = Math.round(Math.max(180, Math.min(480, Number(p.sidebar_width) || 240)))
+			}
+			persistLayoutState()
+			await publishSessionChange('ui_changed', { ...uiLayoutMeta })
+			return { ok: true, ui: { ...uiLayoutMeta } }
+		}
+
 		if (method === 'session.tab.layout') {
 			const doc = await getEnrichedSession()
 			let wsId = p.workspace_id
 			let tabId = p.tab_id
 			if (p.target && (!wsId || !tabId)) {
 				const r = resolvePaneTarget(doc, p.target)
-				if (!r) throw new Error(`unknown target: ${p.target}`)
-				wsId = r.workspace_id
-				tabId = r.tab_id
+				if (r) {
+					wsId = r.workspace_id
+					tabId = r.tab_id
+				} else {
+					const tm = resolveTabInDoc(doc, '', p.target, false)
+					if (!tm) throw new Error(`unknown target: ${p.target}`)
+					wsId = tm.ws.id
+					tabId = tm.tab.id
+				}
 			}
+			const tm = resolveTabInDoc(doc, wsId || '', tabId || '', false)
+			if (tm) {
+				wsId = tm.ws.id
+				tabId = tm.tab.id
+			}
+			if (!wsId || !tabId) throw new Error('workspace_id and tab_id (or target) required')
+			const paneCount = tm?.tab?.panes?.length || 0
 			const key = `${wsId}:${tabId}`
 			const prev = tabLayoutMeta.get(key) || {}
+			const prevGrid = prev.grid_ratios || { col: 0.5, col_bottom: 0.5, row: 0.5 }
+			const nextGrid = { ...prevGrid }
+			if (p.grid_ratios && typeof p.grid_ratios === 'object') {
+				if (p.grid_ratios.col !== undefined) nextGrid.col = clampSplitRatio(p.grid_ratios.col)
+				if (p.grid_ratios.col_bottom !== undefined) nextGrid.col_bottom = clampSplitRatio(p.grid_ratios.col_bottom)
+				if (p.grid_ratios.row !== undefined) nextGrid.row = clampSplitRatio(p.grid_ratios.row)
+			}
+			if (p.col !== undefined) nextGrid.col = clampSplitRatio(p.col)
+			if (p.col_bottom !== undefined) nextGrid.col_bottom = clampSplitRatio(p.col_bottom)
+			if (p.row !== undefined) nextGrid.row = clampSplitRatio(p.row)
+
+			const hasGridChange =
+				p.col !== undefined ||
+				p.col_bottom !== undefined ||
+				p.row !== undefined ||
+				Boolean(p.grid_ratios && typeof p.grid_ratios === 'object')
+			const inferredLayout =
+				p.layout
+					? String(p.layout)
+					: hasGridChange && paneCount >= 2 && prev.layout === 'split-v'
+						? 'split-h'
+						: undefined
+
 			const next = {
 				...prev,
-				...(p.layout ? { layout: String(p.layout) } : {}),
-				...(Array.isArray(p.ratios) ? { ratios: p.ratios.map(Number) } : {})
+				...(inferredLayout ? { layout: inferredLayout } : {}),
+				...(p.ratios !== undefined ? { ratios: normalizeRatios(p.ratios, paneCount) } : {}),
+				grid_ratios: nextGrid,
+				...(p.zoomed_pane !== undefined ? { zoomedPane: p.zoomed_pane || null } : {})
+			}
+			if (next.ratios && next.ratios.length >= 2 && !p.grid_ratios && p.col === undefined) {
+				next.grid_ratios.col = clampSplitRatio(next.ratios[0])
 			}
 			tabLayoutMeta.set(key, next)
+			persistLayoutState()
 			await publishSessionChange('tab_layout_changed', { workspace_id: wsId, tab_id: tabId, ...next })
 			return { workspace_id: wsId, tab_id: tabId, ...next }
+		}
+
+		if (method === 'session.pane.resize') {
+			const doc = await getEnrichedSession()
+			const r = resolvePaneTarget(doc, p.target || p.seat_id)
+			if (!r) throw new Error(`unknown pane target: ${p.target || p.seat_id}`)
+			const ws = doc.workspaces.find((w) => w.id === r.workspace_id)
+			const tab = ws?.tabs.find((t) => t.id === r.tab_id)
+			const panes = tab?.panes || []
+			const paneIdx = panes.findIndex((pn) => pn.seat_id === r.seat_id)
+			const key = `${r.workspace_id}:${r.tab_id}`
+			const prevTab = tabLayoutMeta.get(key) || {}
+			const prevGrid = { col: 0.5, col_bottom: 0.5, row: 0.5, ...(prevTab.grid_ratios || {}) }
+			let nextTab = { ...prevTab, grid_ratios: { ...prevGrid } }
+
+			const parseVal = (raw) => {
+				if (raw === undefined || raw === null || raw === '') return null
+				const s = String(raw).trim()
+				const isPct = s.endsWith('%')
+				const n = Number(isPct ? s.slice(0, -1) : s)
+				if (!Number.isFinite(n)) return null
+				return isPct || (n > 1 && n <= 100) ? n / 100 : n
+			}
+
+			const ratioVal = parseVal(p.ratio ?? p.width)
+			const heightVal = parseVal(p.height)
+			const deltaVal = parseVal(p.delta)
+
+			if (panes.length >= 2 && (ratioVal !== null || heightVal !== null || deltaVal !== null)) {
+				const layout = nextTab.layout || tab?.layout || 'split-h'
+				if (layout === 'split-v') {
+					const cur = normalizeRatios(nextTab.ratios, panes.length)
+					const targetSize =
+						ratioVal ?? heightVal ?? clampSplitRatio((cur[paneIdx] ?? 1 / panes.length) + (deltaVal ?? 0), 0.12, 0.88)
+					const clamped = clampSplitRatio(targetSize, 0.12, 0.88)
+					const rest = Math.max(0.12, 1 - clamped)
+					const otherSum = cur.reduce((acc, v, i) => (i === paneIdx ? acc : acc + v), 0) || 1
+					nextTab.ratios = cur.map((v, i) =>
+						i === paneIdx ? clamped : Math.round(((v / otherSum) * rest) * 1000) / 1000
+					)
+				} else if (panes.length === 2) {
+					const base = paneIdx === 0 ? prevGrid.col : 1 - prevGrid.col
+					const desired = ratioVal ?? (deltaVal !== null ? base + deltaVal : base)
+					const col = paneIdx === 0 ? clampSplitRatio(desired) : clampSplitRatio(1 - desired)
+					nextTab.grid_ratios.col = col
+					nextTab.ratios = [col, Math.round((1 - col) * 1000) / 1000]
+				} else {
+					// 3-4 pane 2x2 grid: paneIdx 0=top-left, 1=top-right, 2=bottom-left, 3=bottom-right
+					if (ratioVal !== null || (deltaVal !== null && p.axis !== 'row' && p.axis !== 'vertical')) {
+						const isBottom = paneIdx >= 2 && panes.length === 4
+						const curCol = isBottom ? prevGrid.col_bottom : prevGrid.col
+						const isLeft = paneIdx % 2 === 0
+						const base = isLeft ? curCol : 1 - curCol
+						const desired = ratioVal ?? base + (deltaVal ?? 0)
+						const nextCol = isLeft ? clampSplitRatio(desired) : clampSplitRatio(1 - desired)
+						if (isBottom) nextTab.grid_ratios.col_bottom = nextCol
+						else nextTab.grid_ratios.col = nextCol
+					}
+					if (heightVal !== null || (deltaVal !== null && (p.axis === 'row' || p.axis === 'vertical'))) {
+						const isTop = paneIdx < 2
+						const base = isTop ? prevGrid.row : 1 - prevGrid.row
+						const desired = heightVal ?? base + (deltaVal ?? 0)
+						nextTab.grid_ratios.row = isTop ? clampSplitRatio(desired) : clampSplitRatio(1 - desired)
+					}
+				}
+				tabLayoutMeta.set(key, nextTab)
+			}
+
+			const prevPane = paneLayoutMeta.get(r.seat_id) || {}
+			const nextPane = { ...prevPane }
+			if (p.lens === 'chat' || p.lens === 'terminal') {
+				nextPane.lens = p.lens
+			}
+			const colsNum = p.cols !== undefined ? Math.max(10, Math.min(500, Math.floor(Number(p.cols)))) : null
+			const rowsNum = p.rows !== undefined ? Math.max(4, Math.min(200, Math.floor(Number(p.rows)))) : null
+			if (colsNum && Number.isFinite(colsNum)) nextPane.cols = colsNum
+			if (rowsNum && Number.isFinite(rowsNum)) nextPane.rows = rowsNum
+			if (Object.keys(nextPane).length > 0) {
+				paneLayoutMeta.set(r.seat_id, nextPane)
+			}
+			if (colsNum || rowsNum) {
+				const hub = getActiveSeatHub(r.seat_id)
+				if (hub) {
+					hub.sendPtyResize(colsNum || hub.currentCols || 120, rowsNum || hub.currentRows || 36, false)
+				}
+			}
+			persistLayoutState()
+			await publishSessionChange('pane_resized', {
+				target: r.target,
+				seat_id: r.seat_id,
+				workspace_id: r.workspace_id,
+				tab_id: r.tab_id,
+				layout: nextTab,
+				pane: nextPane
+			})
+			return {
+				ok: true,
+				target: r.target,
+				seat_id: r.seat_id,
+				layout: nextTab.layout || tab?.layout || (panes.length > 1 ? 'split-h' : 'single'),
+				ratios: nextTab.ratios || null,
+				grid_ratios: nextTab.grid_ratios,
+				lens: nextPane.lens || null,
+				cols: nextPane.cols || null,
+				rows: nextPane.rows || null
+			}
+		}
+
+		if (method === 'session.state' || method === 'session.export') {
+			const doc = await getEnrichedSession({ fresh: Boolean(p.fresh) })
+			return {
+				version: 1,
+				rev: sessionRev,
+				ui: { ...uiLayoutMeta },
+				workspaces: (doc.workspaces || []).map((ws) => ({
+					id: ws.id,
+					name: ws.name || ws.id,
+					cwd: ws.cwd || '',
+					tabs: (ws.tabs || []).map((tab) => ({
+						id: tab.id,
+						target: `${ws.id}:${tab.id}`,
+						name: tab.name || tab.id,
+						layout: tab.layout || ((tab.panes || []).length > 1 ? 'split-h' : 'single'),
+						ratios: tab.ratios || null,
+						grid_ratios: tab.grid_ratios || { col: 0.5, col_bottom: 0.5, row: 0.5 },
+						zoomed_pane: tab.zoomed_pane || null,
+						panes: (tab.panes || []).map((pn) => ({
+							id: pn.id,
+							seat_id: pn.seat_id,
+							target: `${ws.id}:${tab.id}:${pn.id}`,
+							program: pn.live_program || pn.program || 'sh',
+							cwd: pn.cwd || ws.cwd || '',
+							lens: pn.lens || 'terminal',
+							cols: pn.cols || null,
+							rows: pn.rows || null,
+							state: pn.agent_status?.state || 'idle'
+						}))
+					}))
+				}))
+			}
+		}
+
+		if (method === 'session.apply') {
+			const spec = p.spec && typeof p.spec === 'object' ? p.spec : p
+			if (!spec || !Array.isArray(spec.workspaces)) {
+				throw new Error('session.apply requires { workspaces: [...] }')
+			}
+			if (spec.ui?.sidebar_width !== undefined) {
+				uiLayoutMeta.sidebar_width = Math.round(Math.max(180, Math.min(480, Number(spec.ui.sidebar_width) || 240)))
+			}
+			const applied = { workspaces: [], tabs: 0, panes: 0 }
+			let doc = await getEnrichedSession({ fresh: true })
+
+			for (const wsSpec of spec.workspaces) {
+				const wsName = String(wsSpec.name || wsSpec.id || 'workspace').trim()
+				let wsObj =
+					(doc.workspaces || []).find(
+						(w) => (wsSpec.id && w.id === wsSpec.id) || (w.name || '').toLowerCase() === wsName.toLowerCase()
+					) || null
+				let createdWsFresh = false
+				if (!wsObj) {
+					const openedWs = await dispatch('session.workspace.open', {
+						name: wsName,
+						cwd: wsSpec.cwd || undefined,
+						program: wsSpec.tabs?.[0]?.panes?.[0]?.program || 'sh'
+					})
+					doc = await getEnrichedSession({ fresh: true })
+					wsObj = (doc.workspaces || []).find((w) => w.id === openedWs.workspace_id)
+					createdWsFresh = true
+				}
+				if (!wsObj) continue
+				applied.workspaces.push({ id: wsObj.id, name: wsObj.name })
+
+				const tabSpecs = Array.isArray(wsSpec.tabs) ? wsSpec.tabs : []
+				for (let ti = 0; ti < tabSpecs.length; ti++) {
+					const tSpec = tabSpecs[ti]
+					const tName = String(tSpec.name || `tab-${ti + 1}`).trim()
+					let tabObj =
+						(wsObj.tabs || []).find(
+							(t) => (tSpec.id && t.id === tSpec.id) || (t.name || '').toLowerCase() === tName.toLowerCase()
+						) || null
+					// Reuse the workspace's initial default tab for tab 0 when freshly created
+					if (!tabObj && createdWsFresh && ti === 0 && wsObj.tabs?.[0]) {
+						tabObj = wsObj.tabs[0]
+						if (tabObj.name !== tName) {
+							await dispatch('session.tab.rename', { workspace_id: wsObj.id, tab_id: tabObj.id, name: tName })
+						}
+					}
+					const paneSpecs = Array.isArray(tSpec.panes) && tSpec.panes.length > 0 ? tSpec.panes : [{ program: 'sh' }]
+					if (!tabObj) {
+						const openedTab = await dispatch('session.tab.open', {
+							workspace_id: wsObj.id,
+							name: tName,
+							program: paneSpecs[0].program || 'sh',
+							cwd: paneSpecs[0].cwd || wsSpec.cwd || undefined
+						})
+						doc = await getEnrichedSession({ fresh: true })
+						wsObj = (doc.workspaces || []).find((w) => w.id === wsObj.id)
+						tabObj = wsObj?.tabs?.find((t) => t.id === openedTab.tab_id) || null
+					}
+					if (!tabObj) continue
+					applied.tabs += 1
+
+					// Ensure declared split panes exist (up to 4 per tab)
+					const targetCount = Math.min(4, paneSpecs.length)
+					while ((tabObj.panes || []).length < targetCount) {
+						const nextSpec = paneSpecs[(tabObj.panes || []).length] || { program: 'sh' }
+						await dispatch('session.pane.open', {
+							workspace_id: wsObj.id,
+							tab_id: tabObj.id,
+							program: nextSpec.program || 'sh',
+							cwd: nextSpec.cwd || wsSpec.cwd || undefined
+						})
+						doc = await getEnrichedSession({ fresh: true })
+						wsObj = (doc.workspaces || []).find((w) => w.id === wsObj.id)
+						tabObj = wsObj?.tabs?.find((t) => t.id === tabObj.id) || null
+						if (!tabObj) break
+					}
+					if (!tabObj) continue
+
+					// Apply layout + ratios + grid_ratios + zoomed_pane
+					const layoutKey = `${wsObj.id}:${tabObj.id}`
+					const nextMeta = {
+						layout: tSpec.layout || (tabObj.panes.length > 1 ? 'split-h' : 'single'),
+						...(tSpec.ratios ? { ratios: normalizeRatios(tSpec.ratios, tabObj.panes.length) } : {}),
+						grid_ratios: {
+							col: clampSplitRatio(tSpec.grid_ratios?.col ?? (Array.isArray(tSpec.ratios) ? tSpec.ratios[0] : 0.5)),
+							col_bottom: clampSplitRatio(tSpec.grid_ratios?.col_bottom ?? 0.5),
+							row: clampSplitRatio(tSpec.grid_ratios?.row ?? 0.5)
+						},
+						zoomedPane: tSpec.zoomed_pane || null
+					}
+					tabLayoutMeta.set(layoutKey, nextMeta)
+
+					// Apply per-pane lens, cols, rows, and optional startup command
+					for (let pi = 0; pi < Math.min(paneSpecs.length, tabObj.panes.length); pi++) {
+						const pSpec = paneSpecs[pi]
+						const pn = tabObj.panes[pi]
+						applied.panes += 1
+						const pMeta = { ...(paneLayoutMeta.get(pn.seat_id) || {}) }
+						if (pSpec.lens === 'chat' || pSpec.lens === 'terminal') pMeta.lens = pSpec.lens
+						if (pSpec.cols) pMeta.cols = Math.max(10, Math.min(500, Math.floor(Number(pSpec.cols))))
+						if (pSpec.rows) pMeta.rows = Math.max(4, Math.min(200, Math.floor(Number(pSpec.rows))))
+						if (Object.keys(pMeta).length > 0) paneLayoutMeta.set(pn.seat_id, pMeta)
+						if (pSpec.command) {
+							await writeToSeatFast(pn.seat_id, Buffer.from(`${pSpec.command}\r`, 'utf8'), { runtimeDir })
+						}
+					}
+				}
+			}
+
+			persistLayoutState()
+			const finalDoc = await getEnrichedSession({ fresh: true })
+			await publishSessionChange('session_applied', applied, { prebuiltDoc: finalDoc })
+			return { ok: true, applied }
 		}
 
 		if (method === 'session.pane.swap') {
@@ -1085,6 +1924,7 @@ export function createControlBus({
 			else if (mode === 'off') zoomedPane = null
 			else zoomedPane = zoomedPane === r.seat_id ? null : r.seat_id
 			tabLayoutMeta.set(key, { ...prev, zoomedPane })
+			persistLayoutState()
 			await publishSessionChange('pane_zoom_changed', { target: r.target, seat_id: r.seat_id, zoomed: zoomedPane === r.seat_id })
 			return { target: r.target, seat_id: r.seat_id, zoomed: zoomedPane === r.seat_id }
 		}
@@ -1116,8 +1956,10 @@ export function createControlBus({
 
 		// ── Local Session Mutations (rename / move / close) ────────────────────
 		if (LOCAL_DOC_MUTATIONS.has(method)) {
-			const result = runLocalDocMutation(method, p)
-			await publishSessionChange(method.replace('session.', '').replace('.', '_'), result)
+			const { result, doc } = runLocalDocMutation(method, p)
+			await publishSessionChange(method.replace('session.', '').replace('.', '_'), result, {
+				prebuiltDoc: doc
+			})
 			return result
 		}
 
@@ -1178,7 +2020,7 @@ export function createControlBus({
 				program: p.program || r.program || 'sh',
 				cwd: p.cwd || r.cwd || undefined
 			})
-			await dispatch('session.pane.close', { target: r.seat_id })
+			await dispatch('session.pane.close', { target: r.seat_id, force: true })
 			return { restarted_from: r.target, ...opened }
 		}
 
@@ -1218,10 +2060,195 @@ export function createControlBus({
 			return { target: r.target, seat_id: r.seat_id, ...res }
 		}
 
-		if (method === 'session.pane.tell') {
+		// ── First-Class Zero-ID Multi-Agent Discovery & Messaging (`agent.*`) ───
+		if (method === 'agent.list' || method === 'agent.roster') {
+			const doc = await getEnrichedSession({ fresh: Boolean(p.fresh) })
+			const caller = resolveCallerSeat(doc, p)
+			const all = buildAgentRoster(doc, {
+				callerSeatId: caller?.seat_id || null,
+				agentStatus,
+				getInbox,
+				getSeatPid
+			})
+			let agents = p.include_shells ? all : all.filter((x) => x.is_agent)
+			if (p.peers_only && caller) {
+				agents = agents.filter((x) => x.seat_id !== caller.seat_id)
+			}
+			return {
+				rev: sessionRev,
+				self: caller
+					? all.find((x) => x.seat_id === caller.seat_id) || caller
+					: null,
+				agents,
+				panes: all,
+				peer_count: all.filter((x) => x.is_agent && (!caller || x.seat_id !== caller.seat_id)).length
+			}
+		}
+
+		if (method === 'agent.whoami') {
+			const doc = await getEnrichedSession({ fresh: Boolean(p.fresh) })
+			const caller = resolveCallerSeat(doc, p)
+			const all = buildAgentRoster(doc, {
+				callerSeatId: caller?.seat_id || null,
+				agentStatus,
+				getInbox,
+				getSeatPid
+			})
+			const self = caller ? all.find((x) => x.seat_id === caller.seat_id) || caller : null
+			const peers = all.filter((x) => x.is_agent && (!caller || x.seat_id !== caller.seat_id))
+			const lastSender = caller ? lastSenderBySeat.get(caller.seat_id) || null : null
+			return {
+				rev: sessionRev,
+				in_lattice_pane: Boolean(self),
+				self,
+				peers,
+				last_sender: lastSender,
+				inbox_count: self ? self.inbox_count : 0
+			}
+		}
+
+		if (method === 'agent.find') {
+			const doc = await getEnrichedSession({ fresh: Boolean(p.fresh) })
+			const caller = resolveCallerSeat(doc, p)
+			const all = buildAgentRoster(doc, {
+				callerSeatId: caller?.seat_id || null,
+				agentStatus,
+				getInbox,
+				getSeatPid
+			})
+			const q = String(p.query || p.target || p.harness || '').trim().replace(/^@+/, '')
+			let matches = p.include_self ? all : all.filter((x) => !caller || x.seat_id !== caller.seat_id)
+			if (p.workspace) {
+				const w = String(p.workspace).toLowerCase()
+				matches = matches.filter((x) => x.workspace_id.toLowerCase() === w || x.workspace_name.toLowerCase() === w)
+			}
+			if (p.state) {
+				const s = String(p.state).toLowerCase()
+				matches = matches.filter((x) => x.state.toLowerCase() === s)
+			}
+			if (q && q.toLowerCase() !== 'all' && q.toLowerCase() !== '*') {
+				const lower = q.toLowerCase()
+				if (lower === 'other' || lower === 'peer') {
+					matches = matches.filter((x) => x.is_agent)
+				} else {
+					matches = matches
+						.map((x) => ({ item: x, score: fuzzyScorePane(x, q) }))
+						.filter((x) => x.score >= 360)
+						.sort((a, b) => {
+							if (b.score !== a.score) return b.score - a.score
+							if (a.item.is_agent !== b.item.is_agent) return a.item.is_agent ? -1 : 1
+							return 0
+						})
+						.map((x) => ({ ...x.item, match_score: x.score }))
+				}
+			} else if (!p.include_shells) {
+				matches = matches.filter((x) => x.is_agent)
+			}
+			return { rev: sessionRev, self: caller?.target || null, count: matches.length, matches }
+		}
+
+		if (method === 'agent.open' || method === 'agent.spawn') {
+			const prog = normalizeHarnessAlias(p.harness || p.program || 'opencode') || String(p.harness || p.program || 'opencode')
+			const opened = await dispatch('session.tab.open', {
+				workspace_id: p.workspace_id || p.workspace || undefined,
+				name: p.name || prog,
+				program: prog,
+				cwd: p.cwd || undefined,
+				focus: Boolean(p.focus),
+				session_id: p.session_id
+			})
+			if (p.wait_ready && opened?.seat_id) {
+				const ready = await waitSeat(opened.seat_id, {
+					idle: true,
+					program: prog,
+					timeoutMs: Number(p.timeout_ms) || 25000,
+					settleMs: 1200
+				})
+				return { ...opened, ready: ready.ok, status: ready.status }
+			}
+			return opened
+		}
+
+		if (method === 'agent.reply' || method === 'session.pane.reply') {
 			const doc = await getEnrichedSession()
-			const r = resolvePaneTarget(doc, p.target || p.seat_id)
-			if (!r) throw new Error(`unknown pane target: ${p.target || p.seat_id}`)
+			const caller = resolveCallerSeat(doc, p)
+			const msg = String(p.message || '').trim()
+			if (!msg) throw new Error('reply message is required')
+			const explicitTo = String(p.target || p.to || '').trim()
+			let recipient = null
+			if (explicitTo) {
+				recipient = resolveTargetOrThrow(doc, explicitTo, caller?.seat_id || null)
+			} else if (caller && lastSenderBySeat.has(caller.seat_id)) {
+				const last = lastSenderBySeat.get(caller.seat_id)
+				recipient = resolvePaneTarget(doc, last.seat_id)
+			} else {
+				// If only one pending waiter exists globally (e.g. external CLI caller), wake it
+				if (caller && pendingReplyWaiters.has(caller.seat_id)) {
+					const woken = wakeReplyWaiters(caller.seat_id, null, msg)
+					if (woken > 0) {
+						return { ok: true, woken_waiters: woken, from: caller.target, message: msg, via: 'reply_bus' }
+					}
+				}
+				throw new Error('no recent sender to reply to — specify --to <agent-or-target>')
+			}
+			if (!recipient) throw new Error('reply target is no longer open')
+
+			// 1. Always wake any synchronous `lattice ask` waiter in <1ms!
+			const woken = caller ? wakeReplyWaiters(caller.seat_id, recipient.seat_id, msg) : 0
+			const entry = {
+				id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+				kind: 'reply',
+				from: caller ? `${caller.live_program || caller.program} (${caller.target})` : p.from || 'agent',
+				from_seat_id: caller?.seat_id || null,
+				from_target: caller?.target || null,
+				to: recipient.target,
+				seat_id: recipient.seat_id,
+				message: msg,
+				ts: new Date().toISOString()
+			}
+			if (caller) {
+				lastSenderBySeat.set(recipient.seat_id, {
+					seat_id: caller.seat_id,
+					target: caller.target,
+					harness: caller.live_program || caller.program || 'agent',
+					ts: Date.now()
+				})
+			}
+			onInboxMessage?.(recipient.seat_id, entry)
+			emitBusEvent({ kind: 'agent_reply', ...entry })
+
+			// 2. If nobody was synchronously waiting in `ask` (async `tell` conversation), inject into recipient's PTY!
+			let delivered = null
+			if (woken === 0 && p.deliver_pty !== false) {
+				const recipProg = (recipient.live_program || recipient.program || 'sh').toLowerCase()
+				const isShell = ['sh', 'bash', 'zsh', 'fish', 'dash'].includes(recipProg)
+				const header =
+					!isShell && caller && p.no_header !== true
+						? `[reply from ${caller.live_program || caller.program} (${caller.target})]: `
+						: ''
+				delivered = await tellSeat(recipient.seat_id, `${header}${msg}`, {
+					raw: Boolean(p.raw),
+					submit: p.submit !== false,
+					settleMs: isShell ? 0 : 40,
+					isShell
+				})
+			}
+			return {
+				ok: true,
+				target: recipient.target,
+				seat_id: recipient.seat_id,
+				woken_waiters: woken,
+				via: woken > 0 ? 'reply_bus' : delivered?.via || 'inbox',
+				entry
+			}
+		}
+
+		if (method === 'session.pane.tell' || method === 'agent.tell') {
+			const doc = await getEnrichedSession()
+			const caller = resolveCallerSeat(doc, p)
+			const r = resolveTargetOrThrow(doc, p.target || p.seat_id, caller?.seat_id || null, {
+				allowSelf: Boolean(p.allow_self)
+			})
 			if (p.if_state) {
 				const curState = agentStatus?.get(r.seat_id)?.state || 'idle'
 				const allowed = String(p.if_state).toLowerCase().split(',')
@@ -1235,98 +2262,176 @@ export function createControlBus({
 					throw new Error(`expect_mismatch: screen does not contain "${p.expect}"`)
 				}
 			}
-			const isShell = ['sh', 'bash', 'zsh'].includes((r.live_program || r.program || 'sh').toLowerCase())
-			const delivery = await tellSeat(r.seat_id, p.message, {
+			const targetProg = (r.live_program || r.program || 'sh').toLowerCase()
+			const isShell = ['sh', 'bash', 'zsh', 'fish', 'dash'].includes(targetProg)
+			const rawMsg = String(p.message || '')
+			// For async `tell` between coding harnesses, optionally include a tiny sender tag so
+			// the recipient immediately knows who sent it and can answer in 1 shot via `lattice reply`!
+			const shouldAddHeader =
+				!isShell &&
+				!p.raw &&
+				p.no_header !== true &&
+				p._from_ask !== true &&
+				Boolean(caller) &&
+				!rawMsg.startsWith('[')
+			const wireMsg = shouldAddHeader
+				? `[from ${caller.live_program || caller.program} ${caller.target} — reply via: lattice reply "<msg>"]: ${rawMsg}`
+				: rawMsg
+
+			const delivery = await tellSeat(r.seat_id, wireMsg, {
 				raw: Boolean(p.raw),
 				submit: p.submit !== false,
-				settleMs: p.settle_ms !== undefined ? Number(p.settle_ms) : isShell ? 0 : 60,
+				settleMs: p.settle_ms !== undefined ? Number(p.settle_ms) : isShell ? 0 : 140,
 				isShell
 			})
+			const fromLabel =
+				p.from ||
+				(caller ? `${caller.live_program || caller.program} (${caller.target})` : 'agent')
 			const entry = {
 				id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-				from: p.from || 'agent',
+				from: fromLabel,
+				from_seat_id: caller?.seat_id || null,
+				from_target: caller?.target || null,
 				to: r.target,
 				seat_id: r.seat_id,
-				message: String(p.message || ''),
+				message: rawMsg,
 				metadata: p.metadata || null,
 				ts: new Date().toISOString()
 			}
+			if (caller && caller.seat_id !== r.seat_id) {
+				lastSenderBySeat.set(r.seat_id, {
+					seat_id: caller.seat_id,
+					target: caller.target,
+					harness: caller.live_program || caller.program || 'agent',
+					ts: Date.now()
+				})
+			}
 			onInboxMessage?.(r.seat_id, entry)
 			emitBusEvent({ kind: 'pane_inbox', ...entry })
-			return { ok: true, delivered: delivery, entry }
+			return {
+				ok: true,
+				target: r.target,
+				seat_id: r.seat_id,
+				harness: targetProg,
+				tab_name: r.tab_name,
+				delivered: delivery,
+				entry
+			}
 		}
 
-		if (method === 'session.pane.wait') {
+		if (method === 'session.pane.wait' || method === 'agent.wait') {
 			const doc = await getEnrichedSession()
-			const r = resolvePaneTarget(doc, p.target || p.seat_id)
-			if (!r) throw new Error(`unknown pane target: ${p.target || p.seat_id}`)
+			const caller = resolveCallerSeat(doc, p)
+			const r = resolveTargetOrThrow(doc, p.target || p.seat_id, caller?.seat_id || null, {
+				allowSelf: true
+			})
 			const res = await waitSeat(r.seat_id, {
 				match: p.match || '',
 				regex: p.regex || '',
-				idle: Boolean(p.idle),
+				idle: Boolean(p.idle) || (!p.match && !p.regex && !p.until),
 				until: p.until || '',
 				includeExisting: Boolean(p.include_existing),
-				timeoutMs: p.timeout_ms || 30000,
-				settleMs: p.settle_ms || 800
+				timeoutMs: p.timeout_ms || 120000,
+				settleMs: p.settle_ms || 800,
+				program: r.live_program || r.program || 'sh',
+				callerSeatId: caller?.seat_id || null
 			})
-			return { target: r.target, seat_id: r.seat_id, ...res }
+			return { target: r.target, seat_id: r.seat_id, harness: r.live_program || r.program, ...res }
 		}
 
-		if (method === 'session.pane.ask') {
+		if (method === 'session.pane.ask' || method === 'agent.ask') {
 			const doc = await getEnrichedSession()
-			const r = resolvePaneTarget(doc, p.target || p.seat_id)
-			if (!r) throw new Error(`unknown pane target: ${p.target || p.seat_id}`)
-			// Subscribe BEFORE writing so zero response bytes are ever missed!
+			const caller = resolveCallerSeat(doc, p)
+			const r = resolveTargetOrThrow(doc, p.target || p.seat_id, caller?.seat_id || null, {
+				allowSelf: Boolean(p.allow_self)
+			})
+			const targetProg = (r.live_program || r.program || 'sh').toLowerCase()
+			// Snapshot screen BEFORE sending so we can extract a clean, noise-free reply diff!
+			const beforeLines = await readSeatScreenLines(r.seat_id, { runtimeDir }).catch(() => [])
+			// Subscribe BEFORE writing so zero response bytes or <1ms direct replies are ever missed!
 			const waitPromise = waitSeat(r.seat_id, {
 				match: p.match || '',
 				regex: p.regex || '',
 				idle: !p.match && !p.regex && !p.until,
 				until: p.until || '',
-				timeoutMs: p.timeout_ms || 30000,
-				settleMs: p.settle_ms || 1000
+				timeoutMs: p.timeout_ms || 120000,
+				settleMs: p.settle_ms || 800,
+				program: targetProg,
+				beforeLines,
+				sentMessage: String(p.message || ''),
+				callerSeatId: caller?.seat_id || null
 			})
 			const sent = await dispatch('session.pane.tell', {
 				target: r.seat_id,
 				message: p.message,
-				from: p.from || 'agent',
+				from: p.from || (caller ? `${caller.live_program || caller.program} (${caller.target})` : 'agent'),
+				_caller_seat_id: caller?.seat_id || undefined,
+				_from_ask: true,
 				raw: Boolean(p.raw),
 				submit: true,
 				if_state: p.if_state,
 				expect: p.expect
 			})
 			const awaited = await waitPromise
-			return { target: r.target, seat_id: r.seat_id, sent, ...awaited }
+			return {
+				target: r.target,
+				seat_id: r.seat_id,
+				harness: targetProg,
+				tab_name: r.tab_name,
+				workspace_name: r.workspace_name,
+				sent,
+				...awaited
+			}
 		}
 
-		if (method === 'session.pane.broadcast') {
+		if (method === 'agent.read') {
 			const doc = await getEnrichedSession()
+			const caller = resolveCallerSeat(doc, p)
+			const r = resolveTargetOrThrow(doc, p.target || p.seat_id, caller?.seat_id || null, { allowSelf: true })
+			const lines = await readSeatScreenLines(r.seat_id, { runtimeDir })
+			const trimmed = lines.slice()
+			while (trimmed.length > 0 && trimmed[trimmed.length - 1] === '') trimmed.pop()
+			const maxLines = p.lines ? Math.max(1, Number(p.lines)) : 0
+			const sliced = maxLines > 0 ? trimmed.slice(-maxLines) : trimmed
+			return { target: r.target, seat_id: r.seat_id, harness: r.live_program || r.program, lines: sliced, text: sliced.join('\n') }
+		}
+
+		if (method === 'session.pane.broadcast' || method === 'agent.broadcast') {
+			const doc = await getEnrichedSession()
+			const caller = resolveCallerSeat(doc, p)
 			let targets = []
 			if (Array.isArray(p.targets) && p.targets.length > 0) {
 				for (const t of p.targets) {
-					const r = resolvePaneTarget(doc, t)
+					const r = resolveSmartAgentTarget(doc, t, { callerSeatId: caller?.seat_id || null, agentStatus }).resolved
 					if (r) targets.push(r)
 				}
+			} else if (p.workspace === 'all' || p.workspace === 'peers' || p.peers_only) {
+				const roster = buildAgentRoster(doc, { callerSeatId: caller?.seat_id || null, agentStatus })
+				targets = roster.filter((x) => x.is_agent && (!caller || x.seat_id !== caller.seat_id))
 			} else if (p.workspace) {
 				const w = String(p.workspace).toLowerCase()
 				for (const ws of doc.workspaces || []) {
 					if (ws.id.toLowerCase() !== w && (ws.name || '').toLowerCase() !== w) continue
 					for (const tab of ws.tabs || []) {
 						for (const pn of tab.panes || []) {
+							if (caller && pn.seat_id === caller.seat_id && !p.include_self) continue
 							const r = resolvePaneTarget(doc, pn.seat_id)
 							if (r) targets.push(r)
 						}
 					}
 				}
 			} else {
-				throw new Error('broadcast requires workspace or targets[]')
+				throw new Error('broadcast requires workspace, peers, or targets[]')
 			}
 			const deliveries = await Promise.all(
 				targets.map(async (r) => {
 					const res = await dispatch('session.pane.tell', {
 						target: r.seat_id,
 						message: p.message,
-						from: p.from || 'broadcast',
+						from: p.from || (caller ? `${caller.live_program || caller.program} (${caller.target})` : 'broadcast'),
+						_caller_seat_id: caller?.seat_id || undefined,
 						raw: Boolean(p.raw),
+						no_header: p.no_header,
 						submit: p.submit !== false
 					})
 					return { target: r.target, seat_id: r.seat_id, ...res.delivered }
@@ -1335,11 +2440,12 @@ export function createControlBus({
 			return { count: deliveries.length, deliveries }
 		}
 
-		if (method === 'session.pane.inbox') {
+		if (method === 'session.pane.inbox' || method === 'agent.inbox') {
 			const doc = await getEnrichedSession()
-			if (p.target) {
-				const r = resolvePaneTarget(doc, p.target)
-				if (!r) throw new Error(`unknown pane target: ${p.target}`)
+			const caller = resolveCallerSeat(doc, p)
+			const targetArg = p.target || (method === 'agent.inbox' && caller ? caller.seat_id : null)
+			if (targetArg) {
+				const r = resolveTargetOrThrow(doc, targetArg, caller?.seat_id || null, { allowSelf: true })
 				const messages = getInbox ? getInbox(r.seat_id) : []
 				if (p.clear && clearInbox) clearInbox(r.seat_id)
 				return { target: r.target, seat_id: r.seat_id, messages }
@@ -1491,9 +2597,10 @@ export function createControlBus({
 	 * so CLI & agent bursts run at ~0.15-0.4ms per operation without HTTP or TCP overhead.
 	 */
 	function startBusSocket() {
-		const sockPath = path.join(runtimeDir, 'bus.sock')
+		const sockPath = process.env.LATTICE_BUS_SOCKET || path.join(runtimeDir, 'bus.sock')
+		busSockActivePath = sockPath
 		try {
-			fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 })
+			fs.mkdirSync(path.dirname(sockPath), { recursive: true, mode: 0o700 })
 		} catch {
 			/* ignore */
 		}
@@ -1503,7 +2610,8 @@ export function createControlBus({
 			/* ignore */
 		}
 
-		busServer = net.createServer((socket) => {
+		const attachSocketHandler = (socket) => {
+			socket.setNoDelay?.(true)
 			let buf = ''
 			socket.on('data', (chunk) => {
 				buf += chunk.toString('utf8')
@@ -1521,7 +2629,9 @@ export function createControlBus({
 			socket.on('error', () => {
 				eventSubscribers.delete(socket)
 			})
-		})
+		}
+
+		busServer = net.createServer(attachSocketHandler)
 
 		busServer.listen(sockPath, () => {
 			try {
@@ -1533,23 +2643,59 @@ export function createControlBus({
 		busServer.on('error', () => {
 			/* ignore non-fatal socket error */
 		})
-		// Watch session.json so even external control.sock mutations (bypassing bus.sock)
-		// immediately invalidate cache and push session_snapshot to all connected WebUI browsers!
+
+		// Optional TCP binding for containers / remote NDJSON clients (`LATTICE_BUS_TCP=127.0.0.1:7331`)
+		const busTcpSpec = String(process.env.LATTICE_BUS_TCP || '').trim()
+		if (busTcpSpec) {
+			const lastColon = busTcpSpec.lastIndexOf(':')
+			const tcpHost = lastColon > 0 ? busTcpSpec.slice(0, lastColon) : '127.0.0.1'
+			const tcpPort = lastColon > 0 ? Number(busTcpSpec.slice(lastColon + 1)) : Number(busTcpSpec)
+			if (Number.isFinite(tcpPort) && tcpPort > 0) {
+				busTcpServer = net.createServer(attachSocketHandler)
+				busTcpServer.listen(tcpPort, tcpHost, () => {
+					busTcpActiveAddr = `${tcpHost}:${tcpPort}`
+				})
+				busTcpServer.on('error', () => {})
+			}
+		}
+		// Kernel inotify (`fs.watch`) on session.json directory: 0% idle CPU, instant push on
+		// external control.sock mutations (falls back to slow stat check only if fs.watch fails).
 		recordCurrentSessionMtime()
-		if (!sessionFileWatchTimer) {
-			sessionFileWatchTimer = setInterval(() => {
-				if (!presence || presence.snapshotViewers().length === 0) return
-				try {
-					const stat = fs.statSync(defaultSessionFile())
-					if (stat.mtimeMs !== lastSeenSessionMtimeMs) {
-						lastSeenSessionMtimeMs = stat.mtimeMs
-						void publishSessionChange('external_session_change', {})
-					}
-				} catch {
-					/* ignore */
+		const checkExternalSessionFile = () => {
+			if (!presence || presence.snapshotViewers().length === 0) return
+			try {
+				const stat = fs.statSync(defaultSessionFile())
+				if (stat.mtimeMs !== lastSeenSessionMtimeMs) {
+					lastSeenSessionMtimeMs = stat.mtimeMs
+					void publishSessionChange('external_session_change', {})
 				}
-			}, 400)
-			sessionFileWatchTimer.unref?.()
+			} catch {
+				/* ignore */
+			}
+		}
+		if (!sessionFileWatcher) {
+			try {
+				const sessionFile = defaultSessionFile()
+				const sessionDir = path.dirname(sessionFile)
+				const sessionBase = path.basename(sessionFile)
+				fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 })
+				sessionFileWatcher = fs.watch(sessionDir, { persistent: false }, (_eventType, filename) => {
+					if (filename && filename !== sessionBase) return
+					if (sessionWatchDebounce) clearTimeout(sessionWatchDebounce)
+					sessionWatchDebounce = setTimeout(() => {
+						sessionWatchDebounce = null
+						checkExternalSessionFile()
+					}, 25)
+				})
+				sessionFileWatcher.on('error', () => {
+					/* ignore transient watch errors */
+				})
+			} catch {
+				if (!sessionFileWatchTimer) {
+					sessionFileWatchTimer = setInterval(checkExternalSessionFile, 1500)
+					sessionFileWatchTimer.unref?.()
+				}
+			}
 		}
 		return sockPath
 	}
@@ -1619,6 +2765,18 @@ export function createControlBus({
 	}
 
 	function shutdown() {
+		if (sessionWatchDebounce) {
+			clearTimeout(sessionWatchDebounce)
+			sessionWatchDebounce = null
+		}
+		if (sessionFileWatcher) {
+			try {
+				sessionFileWatcher.close()
+			} catch {
+				/* ignore */
+			}
+			sessionFileWatcher = null
+		}
 		if (sessionFileWatchTimer) {
 			clearInterval(sessionFileWatchTimer)
 			sessionFileWatchTimer = null
@@ -1630,13 +2788,44 @@ export function createControlBus({
 				/* ignore */
 			}
 		}
+		if (busTcpServer) {
+			try {
+				busTcpServer.close()
+			} catch {
+				/* ignore */
+			}
+		}
 		rpcClient.close()
+	}
+
+	async function notifyProgramChanged(seatId, liveProgram) {
+		if (!seatId || !liveProgram) return
+		const prog = String(liveProgram).trim().toLowerCase()
+		let changed = false
+		if (cachedDoc?.workspaces) {
+			for (const ws of cachedDoc.workspaces) {
+				for (const tab of ws.tabs || []) {
+					for (const pn of tab.panes || []) {
+						if (pn.seat_id === seatId) {
+							if (pn.live_program !== prog) {
+								pn.live_program = prog
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if (changed && cachedDoc) {
+			await publishSessionChange('pane_harness_changed', { seat_id: seatId, live_program: prog }, { prebuiltDoc: cachedDoc })
+		}
 	}
 
 	return {
 		dispatch,
 		getEnrichedSession,
 		publishSessionChange,
+		notifyProgramChanged,
 		startBusSocket,
 		subscribeSse,
 		shutdown,

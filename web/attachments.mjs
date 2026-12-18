@@ -1,10 +1,17 @@
 /**
- * Image & file attachment storage for Lattice (Ovis pattern).
+ * High-speed, zero-copy image, video & file attachment storage for Lattice.
  *
- * Files are written into `<pane cwd>/.lattice/attachments/` with an exclusive
- * `.gitignore` (`*\n`) so attachments stay inside the workspace (avoiding agent
- * read-permission prompts) while remaining invisible to `git status`.
- * If `cwd` is `/` or non-writable, falls back cleanly to `<tmpdir>/lattice-attachments/`.
+ * Supports lossless passthrough up to 512 MiB across every format coding harnesses accept
+ * (images, videos MP4/MOV/WebM/MKV, audio, PDFs, archives, code/data files):
+ *   - Direct binary streaming (`saveAttachmentStream`) — zero base64 bloat, zero RAM spikes
+ *   - Chunked binary uploads (`startChunkedUpload` / `appendUploadChunk` / `finishChunkedUpload`)
+ *     using 512 KiB binary frames so multi-hundred-MB videos & screenshots sail cleanly through
+ *     any reverse proxy (including Nginx default 1m limits, OpenTunnel, Cloudflare, etc.)
+ *   - Backward-compatible JSON base64 (`saveAttachment`) for legacy callers
+ *
+ * Files are written into `<pane cwd>/.lattice/attachments/` with an exclusive `.gitignore`
+ * (`*\n`) so attachments stay inside the workspace (avoiding agent read-permission prompts)
+ * while remaining invisible to `git status`. Falls back cleanly to `<tmpdir>/lattice-attachments/`.
  */
 
 import crypto from 'node:crypto'
@@ -12,7 +19,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-export const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024 // 32 MiB
+export const MAX_ATTACHMENT_BYTES = 512 * 1024 * 1024 // 512 MiB lossless passthrough
+export const DEFAULT_UPLOAD_CHUNK_BYTES = 512 * 1024 // 512 KiB (safely under 1m Nginx proxy defaults)
 
 const RASTER_EXT = {
 	'image/png': 'png',
@@ -32,6 +40,8 @@ const EXT_TO_MIME = {
 	avif: 'image/avif',
 	heic: 'image/heic',
 	heif: 'image/heif',
+	tiff: 'image/tiff',
+	tif: 'image/tiff',
 	ico: 'image/x-icon',
 	pdf: 'application/pdf',
 	txt: 'text/plain',
@@ -64,27 +74,27 @@ const EXT_TO_MIME = {
 	wav: 'audio/wav',
 	ogg: 'audio/ogg',
 	m4a: 'audio/mp4',
+	aac: 'audio/aac',
+	flac: 'audio/flac',
+	opus: 'audio/opus',
 	mp4: 'video/mp4',
+	m4v: 'video/mp4',
+	mov: 'video/quicktime',
 	webm: 'video/webm',
-	zip: 'application/zip'
-}
-
-export function detectDocumentMime(buf) {
-	if (!Buffer.isBuffer(buf) || buf.length < 4) return null
-	// PDF: %PDF-
-	if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') {
-		return 'application/pdf'
-	}
-	// BMP: BM
-	if (buf[0] === 0x42 && buf[1] === 0x4d && buf.length >= 26) {
-		return 'image/bmp'
-	}
-	// SVG: leading whitespace/XML declaration followed by <svg
-	const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart()
-	if (/^(?:<\?xml[^>]*>\s*)?(?:<!DOCTYPE\s+svg[^>]*>\s*)?<svg[\s>]/i.test(head)) {
-		return 'image/svg+xml'
-	}
-	return null
+	mkv: 'video/x-matroska',
+	avi: 'video/x-msvideo',
+	'3gp': 'video/3gpp',
+	zip: 'application/zip',
+	gz: 'application/gzip',
+	tgz: 'application/gzip',
+	tar: 'application/x-tar',
+	'7z': 'application/x-7z-compressed',
+	docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+	xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+	pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+	parquet: 'application/vnd.apache.parquet',
+	sqlite: 'application/x-sqlite3',
+	db: 'application/x-sqlite3'
 }
 
 export class AttachmentError extends Error {
@@ -95,12 +105,51 @@ export class AttachmentError extends Error {
 	}
 }
 
+export function detectDocumentMime(buf) {
+	if (!Buffer.isBuffer(buf) || buf.length < 4) return null
+	if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+		return 'application/pdf'
+	}
+	if (buf[0] === 0x42 && buf[1] === 0x4d && buf.length >= 26) {
+		return 'image/bmp'
+	}
+	// ISO BMFF video/image containers (`....ftyp`)
+	if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+		const brand = buf.subarray(8, 12).toString('ascii').toLowerCase()
+		if (brand.startsWith('qt')) return 'video/quicktime'
+		if (brand === 'avif' || brand === 'avis') return 'image/avif'
+		if (brand === 'heic' || brand === 'heix' || brand === 'mif1') return 'image/heic'
+		if (brand === 'm4a ') return 'audio/mp4'
+		return 'video/mp4'
+	}
+	// EBML (WebM / Matroska): 1A 45 DF A3
+	if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+		const headStr = buf.subarray(0, Math.min(buf.length, 64)).toString('latin1').toLowerCase()
+		return headStr.includes('webm') ? 'video/webm' : 'video/x-matroska'
+	}
+	// RIFF WAVE / AVI
+	if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF') {
+		const tag = buf.subarray(8, 12).toString('ascii')
+		if (tag === 'WAVE') return 'audio/wav'
+		if (tag === 'AVI ') return 'video/x-msvideo'
+	}
+	// FLAC / OGG / GZIP
+	if (buf.subarray(0, 4).toString('ascii') === 'fLaC') return 'audio/flac'
+	if (buf.subarray(0, 4).toString('ascii') === 'OggS') return 'audio/ogg'
+	if (buf[0] === 0x1f && buf[1] === 0x8b) return 'application/gzip'
+	// SVG: leading whitespace/XML declaration followed by <svg
+	const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart()
+	if (/^(?:<\?xml[^>]*>\s*)?(?:<!DOCTYPE\s+svg[^>]*>\s*)?<svg[\s>]/i.test(head)) {
+		return 'image/svg+xml'
+	}
+	return null
+}
+
 /**
  * Magic-byte detection for PNG, JPEG, GIF, and WebP.
  */
 export function detectRasterMime(buf) {
 	if (!Buffer.isBuffer(buf) || buf.length < 12) return null
-	// PNG: 89 50 4E 47 0D 0A 1A 0A
 	if (
 		buf[0] === 0x89 &&
 		buf[1] === 0x50 &&
@@ -113,16 +162,13 @@ export function detectRasterMime(buf) {
 	) {
 		return 'image/png'
 	}
-	// JPEG: FF D8 FF
 	if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
 		return 'image/jpeg'
 	}
-	// GIF: GIF87a or GIF89a
 	const gif = buf.subarray(0, 6).toString('ascii')
 	if (gif === 'GIF87a' || gif === 'GIF89a') {
 		return 'image/gif'
 	}
-	// WebP: RIFF....WEBP
 	if (
 		buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
 		buf.subarray(8, 12).toString('ascii') === 'WEBP'
@@ -182,30 +228,10 @@ export function resolveAttachmentDir(cwd) {
 	return tryPrepareDir(fallback, false)
 }
 
-// Opaque ID -> { path, mime, name } registry for preview serving (never serves arbitrary paths)
-const registry = new Map()
-const MAX_REGISTRY = 256
-
-export function saveAttachment({ cwd, contentType, dataBase64, name }) {
-	if (typeof dataBase64 !== 'string' || dataBase64.length === 0) {
-		throw new AttachmentError('empty_attachment', 'attachment is empty', 400)
-	}
-	const maxB64 = Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 + 16
-	if (dataBase64.length > maxB64) {
-		throw new AttachmentError('attachment_too_large', `file exceeds ${MAX_ATTACHMENT_BYTES} bytes`, 413)
-	}
-
-	const data = Buffer.from(dataBase64, 'base64')
-	if (data.length === 0) {
-		throw new AttachmentError('empty_attachment', 'attachment is empty', 400)
-	}
-	if (data.length > MAX_ATTACHMENT_BYTES) {
-		throw new AttachmentError('attachment_too_large', `file exceeds ${MAX_ATTACHMENT_BYTES} bytes`, 413)
-	}
-
+function classifyAndNameAttachment(headBuf, { name, contentType }) {
 	const claimed = String(contentType || '').toLowerCase().split(';')[0].trim()
-	const detected = detectRasterMime(data)
-	const detectedDoc = detected ? null : detectDocumentMime(data)
+	const detected = detectRasterMime(headBuf)
+	const detectedDoc = detected ? null : detectDocumentMime(headBuf)
 	const claimsRaster = claimed in RASTER_EXT
 
 	if (claimsRaster && !detected) {
@@ -232,34 +258,63 @@ export function saveAttachment({ cwd, contentType, dataBase64, name }) {
 		filename = `${prefix}-${stamp}-${id}.${RASTER_EXT[detected]}`
 		mime = detected
 	} else {
-		const ext =
-			sanitized.ext !== 'bin'
-				? sanitized.ext
-				: detectedDoc === 'application/pdf'
-					? 'pdf'
-					: detectedDoc === 'image/svg+xml'
-						? 'svg'
-						: detectedDoc === 'image/bmp'
-							? 'bmp'
-							: 'bin'
+		const docExtMap = {
+			'application/pdf': 'pdf',
+			'image/svg+xml': 'svg',
+			'image/bmp': 'bmp',
+			'video/mp4': 'mp4',
+			'video/quicktime': 'mov',
+			'video/webm': 'webm',
+			'video/x-matroska': 'mkv',
+			'audio/wav': 'wav',
+			'audio/flac': 'flac',
+			'audio/ogg': 'ogg'
+		}
+		const ext = sanitized.ext !== 'bin' ? sanitized.ext : docExtMap[detectedDoc] || 'bin'
 		filename = `${sanitized.base}-${stamp}-${id}.${ext}`
-		const inferredMime =
+		mime =
 			detectedDoc ||
 			(claimed && claimed !== 'application/octet-stream' ? claimed : EXT_TO_MIME[ext]) ||
 			'application/octet-stream'
-		mime = inferredMime
 	}
+	return { id, filename, mime }
+}
 
-	const dir = resolveAttachmentDir(cwd)
-	const filePath = path.join(dir, filename)
-	fs.writeFileSync(filePath, data, { flag: 'wx', mode: 0o600 })
+// Opaque ID -> { path, mime, name, size } registry for preview serving (never serves arbitrary paths)
+const registry = new Map()
+const MAX_REGISTRY = 256
 
-	registry.set(id, { path: filePath, mime, name: name || filename })
+function registerAttachment(id, info) {
+	registry.set(id, info)
 	if (registry.size > MAX_REGISTRY) {
 		const oldest = registry.keys().next().value
 		if (oldest) registry.delete(oldest)
 	}
+}
 
+export function saveAttachment({ cwd, contentType, dataBase64, name }) {
+	if (typeof dataBase64 !== 'string' || dataBase64.length === 0) {
+		throw new AttachmentError('empty_attachment', 'attachment is empty', 400)
+	}
+	const maxB64 = Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 + 16
+	if (dataBase64.length > maxB64) {
+		throw new AttachmentError('attachment_too_large', `file exceeds ${MAX_ATTACHMENT_BYTES} bytes`, 413)
+	}
+
+	const data = Buffer.from(dataBase64, 'base64')
+	if (data.length === 0) {
+		throw new AttachmentError('empty_attachment', 'attachment is empty', 400)
+	}
+	if (data.length > MAX_ATTACHMENT_BYTES) {
+		throw new AttachmentError('attachment_too_large', `file exceeds ${MAX_ATTACHMENT_BYTES} bytes`, 413)
+	}
+
+	const { id, filename, mime } = classifyAndNameAttachment(data.subarray(0, 512), { name, contentType })
+	const dir = resolveAttachmentDir(cwd)
+	const filePath = path.join(dir, filename)
+	fs.writeFileSync(filePath, data, { flag: 'wx', mode: 0o600 })
+
+	registerAttachment(id, { path: filePath, mime, name: name || filename, size: data.length })
 	return {
 		id,
 		path: filePath,
@@ -268,6 +323,220 @@ export function saveAttachment({ cwd, contentType, dataBase64, name }) {
 		mime,
 		size: data.length
 	}
+}
+
+/**
+ * Single-shot zero-copy raw binary stream upload directly to disk (zero base64 overhead).
+ */
+export async function saveAttachmentStream(readable, { cwd, contentType, name } = {}) {
+	const dir = resolveAttachmentDir(cwd)
+	const tmpPath = path.join(dir, `.upload-${crypto.randomBytes(8).toString('hex')}.tmp`)
+	const headChunks = []
+	let headBytes = 0
+	let totalBytes = 0
+	const ws = fs.createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 })
+	const cleanupTmp = () => {
+		try {
+			ws.destroy()
+		} catch {
+			/* ignore */
+		}
+		try {
+			fs.unlinkSync(tmpPath)
+		} catch {
+			/* ignore */
+		}
+	}
+
+	try {
+		for await (const chunk of readable) {
+			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+			if (buf.length === 0) continue
+			totalBytes += buf.length
+			if (totalBytes > MAX_ATTACHMENT_BYTES) {
+				throw new AttachmentError(
+					'attachment_too_large',
+					`file exceeds ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MiB limit`,
+					413
+				)
+			}
+			if (headBytes < 512) {
+				const take = buf.subarray(0, Math.min(buf.length, 512 - headBytes))
+				headChunks.push(take)
+				headBytes += take.length
+			}
+			if (!ws.write(buf)) {
+				await new Promise((resolve, reject) => {
+					ws.once('drain', resolve)
+					ws.once('error', reject)
+				})
+			}
+		}
+		await new Promise((resolve, reject) => {
+			ws.end((err) => (err ? reject(err) : resolve()))
+		})
+		if (totalBytes === 0) {
+			throw new AttachmentError('empty_attachment', 'attachment is empty', 400)
+		}
+		const headBuf = Buffer.concat(headChunks)
+		const { id, filename, mime } = classifyAndNameAttachment(headBuf, { name, contentType })
+		const finalPath = path.join(dir, filename)
+		fs.renameSync(tmpPath, finalPath)
+		registerAttachment(id, { path: finalPath, mime, name: name || filename, size: totalBytes })
+		return {
+			id,
+			path: finalPath,
+			url: `/api/attachments/${id}`,
+			name: name || filename,
+			mime,
+			size: totalBytes
+		}
+	} catch (err) {
+		cleanupTmp()
+		throw err
+	}
+}
+
+// Active chunked binary uploads (uploadId -> session)
+const activeUploads = new Map()
+const UPLOAD_IDLE_TTL_MS = 10 * 60 * 1000
+
+function reapStaleUploads() {
+	const cutoff = Date.now() - UPLOAD_IDLE_TTL_MS
+	for (const [uid, sess] of activeUploads.entries()) {
+		if (sess.updatedAt < cutoff) {
+			abortChunkedUpload(uid)
+		}
+	}
+}
+
+export function startChunkedUpload({ cwd, name, contentType, totalSize = 0 } = {}) {
+	reapStaleUploads()
+	const declared = Number(totalSize) || 0
+	if (declared > MAX_ATTACHMENT_BYTES) {
+		throw new AttachmentError(
+			'attachment_too_large',
+			`file exceeds ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MiB limit`,
+			413
+		)
+	}
+	const dir = resolveAttachmentDir(cwd)
+	const uploadId = crypto.randomBytes(12).toString('hex')
+	const tmpPath = path.join(dir, `.chunked-${uploadId}.tmp`)
+	const fd = fs.openSync(tmpPath, 'wx', 0o600)
+	activeUploads.set(uploadId, {
+		uploadId,
+		dir,
+		tmpPath,
+		fd,
+		name: String(name || 'file'),
+		contentType: String(contentType || 'application/octet-stream'),
+		received: 0,
+		headChunks: [],
+		headBytes: 0,
+		updatedAt: Date.now()
+	})
+	return {
+		upload_id: uploadId,
+		chunk_bytes: DEFAULT_UPLOAD_CHUNK_BYTES,
+		max_bytes: MAX_ATTACHMENT_BYTES
+	}
+}
+
+export async function appendUploadChunkStream(uploadId, readable, expectedOffset = null) {
+	const sess = activeUploads.get(uploadId)
+	if (!sess) {
+		throw new AttachmentError('upload_not_found', 'upload session not found or expired', 404)
+	}
+	if (expectedOffset !== null && Number.isFinite(expectedOffset) && expectedOffset !== sess.received) {
+		throw new AttachmentError(
+			'offset_mismatch',
+			`expected offset ${sess.received}, got ${expectedOffset}`,
+			409
+		)
+	}
+	sess.updatedAt = Date.now()
+	let chunkTotal = 0
+	for await (const raw of readable) {
+		const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+		if (buf.length === 0) continue
+		if (sess.received + buf.length > MAX_ATTACHMENT_BYTES) {
+			abortChunkedUpload(uploadId)
+			throw new AttachmentError(
+				'attachment_too_large',
+				`file exceeds ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MiB limit`,
+				413
+			)
+		}
+		fs.writeSync(sess.fd, buf, 0, buf.length, sess.received)
+		if (sess.headBytes < 512) {
+			const take = buf.subarray(0, Math.min(buf.length, 512 - sess.headBytes))
+			sess.headChunks.push(Buffer.from(take))
+			sess.headBytes += take.length
+		}
+		sess.received += buf.length
+		chunkTotal += buf.length
+	}
+	sess.updatedAt = Date.now()
+	return { ok: true, upload_id: uploadId, received: sess.received, chunk_bytes: chunkTotal }
+}
+
+export function finishChunkedUpload(uploadId) {
+	const sess = activeUploads.get(uploadId)
+	if (!sess) {
+		throw new AttachmentError('upload_not_found', 'upload session not found or expired', 404)
+	}
+	activeUploads.delete(uploadId)
+	try {
+		fs.closeSync(sess.fd)
+	} catch {
+		/* ignore */
+	}
+	try {
+		if (sess.received === 0) {
+			throw new AttachmentError('empty_attachment', 'attachment is empty', 400)
+		}
+		const headBuf = Buffer.concat(sess.headChunks)
+		const { id, filename, mime } = classifyAndNameAttachment(headBuf, {
+			name: sess.name,
+			contentType: sess.contentType
+		})
+		const finalPath = path.join(sess.dir, filename)
+		fs.renameSync(sess.tmpPath, finalPath)
+		registerAttachment(id, { path: finalPath, mime, name: sess.name || filename, size: sess.received })
+		return {
+			id,
+			path: finalPath,
+			url: `/api/attachments/${id}`,
+			name: sess.name || filename,
+			mime,
+			size: sess.received
+		}
+	} catch (err) {
+		try {
+			fs.unlinkSync(sess.tmpPath)
+		} catch {
+			/* ignore */
+		}
+		throw err
+	}
+}
+
+export function abortChunkedUpload(uploadId) {
+	const sess = activeUploads.get(uploadId)
+	if (!sess) return false
+	activeUploads.delete(uploadId)
+	try {
+		fs.closeSync(sess.fd)
+	} catch {
+		/* ignore */
+	}
+	try {
+		fs.unlinkSync(sess.tmpPath)
+	} catch {
+		/* ignore */
+	}
+	return true
 }
 
 export function getRegisteredAttachment(id) {

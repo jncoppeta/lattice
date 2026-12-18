@@ -3,12 +3,10 @@
 		ClipboardPaste,
 		GripVertical,
 		Menu,
-		MessageSquare,
 		MoreHorizontal,
 		PanelLeft,
 		Paperclip,
 		Plus,
-		SquareTerminal,
 		User,
 		X,
 		ZoomIn,
@@ -43,15 +41,9 @@
 	let fileInputEl: HTMLInputElement | null = null;
 	let dropHover = $state(false);
 
-	let isTerminalMode = $derived(pane.lens === 'terminal');
-
 	let paneIdx = $derived(ownerTab.panes.findIndex((p) => p.id === pane.id));
 
 	let paneTarget = $derived(`${ownerWs.code}:${ownerTab.code}:${pane.code}`);
-
-	function toggleLens() {
-		lattice.setPaneLens(pane.id, isTerminalMode ? 'chat' : 'terminal');
-	}
 
 	function bindFileInput(el: HTMLInputElement) {
 		fileInputEl = el;
@@ -151,7 +143,6 @@
 <div
 	role="region"
 	aria-label="Workspace pane"
-	data-pane-lens={pane.lens}
 	data-pane-target={paneTarget}
 	oncontextmenu={handlePaneHeaderMenu}
 	ondragover={handlePaneDragOver}
@@ -204,7 +195,11 @@
 			</span>
 			<span class="hidden text-ink-dim sm:inline">/</span>
 			<span class="min-w-0 truncate font-medium text-ink sm:font-normal sm:text-ink-muted">
-				{ownerTab.title}
+				{pane.name
+					? pane.name
+					: pane.harness !== 'terminal' && /^(shell|sh|terminal)$/i.test(ownerTab.title.trim())
+						? pane.model
+						: ownerTab.title}
 			</span>
 			<span
 				class="hidden shrink-0 font-mono text-[10px] text-ink-dim opacity-0 transition-opacity group-hover:opacity-100 md:inline"
@@ -355,40 +350,25 @@
 				</div>
 			{/if}
 
-			<button
-				type="button"
-				onclick={(e) => {
-					e.stopPropagation();
-					toggleLens();
-				}}
-				data-lens-toggle
-				class="flex h-6 items-center gap-1.5 rounded px-1.5 text-[11px] text-ink-muted transition-colors hover:bg-hover hover:text-ink sm:px-2"
-				title={isTerminalMode
-					? 'Switch to Chat mode (Ctrl+Shift+J)'
-					: 'Switch to Terminal mode (Ctrl+Shift+J)'}
-				aria-label={isTerminalMode ? 'Switch to Chat mode' : 'Switch to Terminal mode'}
-			>
-				{#if isTerminalMode}
-					<MessageSquare class="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-					<span class="hidden md:inline">Chat</span>
-				{:else}
-					<SquareTerminal class="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-					<span class="hidden md:inline">Terminal</span>
-				{/if}
-			</button>
-
-			<span
-				class="hidden items-center gap-1.5 pl-0.5 text-[11px] text-ink-dim sm:flex"
-				data-pane-harness={pane.harness}
-			>
-				<HarnessIcon harness={pane.harness} class="h-3.5 w-3.5" />
-				<span class="hidden lg:inline">{pane.model}</span>
-			</span>
+			{#if pane.harness !== 'terminal'}
+				<span
+					class="hidden items-center gap-1.5 pl-0.5 text-[11px] text-ink-dim sm:flex"
+					data-pane-harness={pane.harness}
+				>
+					<HarnessIcon harness={pane.harness} class="h-3.5 w-3.5" />
+					<span class="hidden lg:inline">{pane.model}</span>
+				</span>
+			{/if}
 
 			<button
 				type="button"
 				onclick={(e) => {
 					e.stopPropagation();
+					const toggleId = `pane-menu:${pane.id}`;
+					if (lattice.contextMenu?.sourceId === toggleId) {
+						lattice.closeContextMenu();
+						return;
+					}
 					const rect = e.currentTarget.getBoundingClientRect();
 					openPaneMenu(
 						new MouseEvent('contextmenu', { clientX: rect.left, clientY: rect.bottom + 4 }),
@@ -398,14 +378,17 @@
 						paneIdx >= 0 ? paneIdx : 0,
 						{
 							onAttachImage: () => fileInputEl?.click(),
-							onPaste: () => void terminalApi?.pasteFromClipboard()
+							onPaste: () => void terminalApi?.pasteFromClipboard(),
+							sourceId: toggleId
 						}
 					);
 				}}
 				class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
 				aria-label="Pane actions"
+				aria-expanded={lattice.contextMenu?.sourceId === `pane-menu:${pane.id}`}
 				title="Pane actions"
 				data-pane-menu-btn
+				data-menu-toggle-id="pane-menu:{pane.id}"
 			>
 				{#if lattice.isMobile}
 					<Menu class="h-3.5 w-3.5" />
@@ -431,15 +414,13 @@
 		</div>
 	</div>
 
-	<!-- Single persistent live PTY viewport shared seamlessly by both Terminal mode (full-bleed) and Chat mode (framed window + composer below) -->
+	<!-- Live full-bleed PTY terminal viewport -->
 	<div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
 		{#if pane.id !== 'pending'}
 			<TerminalPane
 				{pane}
-				mode={isTerminalMode ? 'terminal' : 'chat'}
 				visible={layerActive}
 				focused={focused && layerActive}
-				onToggleLens={toggleLens}
 				onAttachClick={() => fileInputEl?.click()}
 				onReadyApi={(api) => {
 					terminalApi = api;

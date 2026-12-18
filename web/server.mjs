@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
@@ -14,24 +13,25 @@ import {
 import {
 	AttachmentError,
 	MAX_ATTACHMENT_BYTES,
+	abortChunkedUpload,
+	appendUploadChunkStream,
+	finishChunkedUpload,
 	getRegisteredAttachment,
-	saveAttachment
+	saveAttachment,
+	saveAttachmentStream,
+	startChunkedUpload
 } from './attachments.mjs'
 import {
-	PtyFrameParser,
-	PtyFrameType,
 	defaultRuntimeDir,
-	encodePtyFrame,
 	handleRawPtyWs,
 	handleScreenStateWs,
+	readSeatScreenLines,
 	resolvePaneTarget
 } from './pty-raw.mjs'
 import {
-	detectLiveSeatPrograms,
-	enrichSessionWithLiveHarnesses,
-	forgetSeatPid,
-	listLatticedChildPids,
-	recordSeatPid
+	detectHarnessFromScreen,
+	detectLiveSeatProgramFast,
+	detectLiveSeatPrograms
 } from './harness-detect.mjs'
 import {
 	disconnectHostOpenTunnel,
@@ -42,26 +42,26 @@ import {
 } from './opentunnel-host.mjs'
 import { createMachineSupervisor } from './machine-supervisor.mjs'
 import { createWakeDetector } from './wake-detector.mjs'
-import {
-	closePaneInDoc,
-	closeTabInDoc,
-	closeWorkspaceInDoc,
-	loadSessionDoc,
-	movePaneInDoc,
-	moveTabInDoc,
-	moveWorkspaceInDoc,
-	renamePaneInDoc,
-	renameTabInDoc,
-	renameWorkspaceInDoc,
-	saveSessionDoc
-} from './session-store.mjs'
 import { createDeviceRegistry } from './devices.mjs'
 import { createPresenceHub } from './presence.mjs'
 import { AgentStatusTracker, extractOscSignalsFromRawChunk } from './agent-status.mjs'
 import { createControlBus } from './control-bus.mjs'
 
 const bridge = new URL(process.env.LATTICE_BRIDGE_URL || 'http://127.0.0.1:7327')
+const bindHost = String(process.env.LATTICE_HOST || process.env.HOST || '127.0.0.1').trim() || '127.0.0.1'
 const port = Number(process.env.PORT || 7330)
+const webSocketPath =
+	process.env.LATTICE_WEB_SOCKET === '0' || process.env.LATTICE_WEB_SOCKET === 'off'
+		? ''
+		: process.env.LATTICE_WEB_SOCKET || path.join(defaultRuntimeDir(), 'web.sock')
+
+function classifyBindScope(host) {
+	if (host === '127.0.0.1' || host === '::1' || host === 'localhost') return 'loopback'
+	if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) || /^fd7a:115c:a1e0:/i.test(host)) return 'tailnet'
+	if (host === '0.0.0.0' || host === '::') return 'all'
+	return 'lan'
+}
+const bindScope = classifyBindScope(bindHost)
 const tunnelFile =
 	process.env.LATTICE_TUNNELS ||
 	path.join(process.env.HOME || '/tmp', '.local/state/lattice/web/tunnels.json')
@@ -249,22 +249,6 @@ async function readBody(req, maxBytes = 4 * 1024 * 1024) {
 	return Buffer.concat(chunks)
 }
 
-async function fetchLocalSessionDoc() {
-	try {
-		const res = await fetch(new URL('/api/rpc', bridge), {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ method: 'session.get', params: {} }),
-			signal: AbortSignal.timeout(1500)
-		})
-		if (!res.ok) return null
-		const body = await res.json().catch(() => null)
-		return body?.result ?? null
-	} catch {
-		return null
-	}
-}
-
 function proxyRequest(req, res, target, body, machineId = null) {
 	const lib = target.protocol === 'https:' ? https : http
 	const agent = target.protocol === 'https:' ? httpsAgent : httpAgent
@@ -353,64 +337,6 @@ function tunnelTarget(id, suffix, query) {
 	return new URL(`${protocol}://${tunnel.endpoint}${pathName}${queryText}`)
 }
 
-const LOCAL_SESSION_METHODS = new Set([
-	'session.workspace.rename',
-	'session.workspace.close',
-	'session.workspace.move',
-	'session.tab.rename',
-	'session.tab.close',
-	'session.tab.move',
-	'session.pane.rename',
-	'session.pane.close',
-	'session.pane.move'
-])
-
-function runLocalSessionMutation(method, params = {}) {
-	const doc = loadSessionDoc()
-	let result
-	switch (method) {
-		case 'session.workspace.rename':
-			result = renameWorkspaceInDoc(doc, params.workspace_id, params.name)
-			break
-		case 'session.workspace.close':
-			result = closeWorkspaceInDoc(doc, params.workspace_id)
-			break
-		case 'session.workspace.move':
-			result = moveWorkspaceInDoc(doc, params.workspace_id, params.direction ?? params.index)
-			break
-		case 'session.tab.rename':
-			result = renameTabInDoc(doc, params.workspace_id, params.tab_id, params.name)
-			break
-		case 'session.tab.close':
-			result = closeTabInDoc(doc, params.workspace_id, params.tab_id)
-			break
-		case 'session.tab.move':
-			result = moveTabInDoc(doc, params.workspace_id, params.tab_id, {
-				targetWorkspaceId: params.target_workspace_id,
-				direction: params.direction,
-				index: params.index
-			})
-			break
-		case 'session.pane.rename':
-			result = renamePaneInDoc(doc, params.target || params.seat_id, params.name)
-			break
-		case 'session.pane.close':
-			result = closePaneInDoc(doc, params.target || params.seat_id)
-			break
-		case 'session.pane.move':
-			result = movePaneInDoc(doc, params.target || params.seat_id, {
-				targetWorkspaceId: params.target_workspace_id,
-				direction: params.direction,
-				index: params.index !== undefined ? Number(params.index) : undefined
-			})
-			break
-		default:
-			throw new Error(`unsupported method ${method}`)
-	}
-	saveSessionDoc(doc)
-	return result
-}
-
 async function probeBridgeHealth(baseUrl, timeoutMs = 1500) {
 	const t0 = performance.now()
 	try {
@@ -442,61 +368,6 @@ function pushInboxMessage(seatId, entry) {
 	list.push(entry)
 	if (list.length > 100) list.splice(0, list.length - 100)
 	paneInbox.set(seatId, list)
-}
-
-function sendPtyMessageDirect(seatId, message, { raw = false, submit = true, settleMs = 100 } = {}) {
-	return new Promise((resolve, reject) => {
-		const runtimeDir = defaultRuntimeDir()
-		let token
-		try {
-			token = fs.readFileSync(path.join(runtimeDir, 'control.token'), 'utf8').trim()
-		} catch (err) {
-			reject(err)
-			return
-		}
-		const sock = net.connect(path.join(runtimeDir, 'pty.sock'))
-		const parser = new PtyFrameParser()
-		const clean = String(message || '')
-		const body = raw
-			? clean
-			: `\x1b[200~${clean.replace(/\x1b\[20[01]~/g, '').replace(/\r?\n/g, '\r')}\x1b[201~`
-		sock.on('connect', () => {
-			const payload = Buffer.from(
-				JSON.stringify({ control_token: token, seat_id: seatId, mode: 'raw_pty' })
-			)
-			sock.write(encodePtyFrame(PtyFrameType.AuthAttach, payload, 0))
-		})
-		sock.on('data', (chunk) => {
-			for (const frame of parser.push(chunk)) {
-				if (frame.frameType === PtyFrameType.AuthOk) {
-					sock.write(encodePtyFrame(PtyFrameType.PtyInput, Buffer.from(body, 'utf8'), 1))
-					if (!submit) {
-						setTimeout(() => {
-							sock.destroy()
-							resolve({ bytes: Buffer.byteLength(body, 'utf8'), submitted: false })
-						}, 20)
-					} else {
-						setTimeout(() => {
-							if (!sock.destroyed) {
-								sock.write(encodePtyFrame(PtyFrameType.PtyInput, Buffer.from('\r', 'utf8'), 1))
-							}
-							setTimeout(() => {
-								sock.destroy()
-								resolve({ bytes: Buffer.byteLength(body, 'utf8') + 1, submitted: true })
-							}, 20)
-						}, settleMs)
-					}
-					return
-				}
-				if (frame.frameType === PtyFrameType.Error) {
-					sock.destroy()
-					reject(new Error(frame.payload.toString('utf8')))
-					return
-				}
-			}
-		})
-		sock.on('error', reject)
-	})
 }
 
 const serverBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
@@ -586,6 +457,36 @@ const controlBus = createControlBus({
 			return { removed }
 		}
 	},
+	forwardToMachine: async (machineRef, method, params) => {
+		const q = String(machineRef || '').trim().toLowerCase()
+		if (!q || q === 'local') {
+			return controlBus.dispatch(method, params)
+		}
+		const list = readTunnels()
+		const m = list.find(
+			(item) => item.id.toLowerCase() === q || String(item.label || '').toLowerCase() === q
+		)
+		if (!m) throw new Error(`unknown remote machine: ${machineRef}`)
+		const target = tunnelTarget(m.id, '/api/rpc', '')
+		if (!target) throw new Error(`machine ${machineRef} has no active tunnel endpoint`)
+		const res = await fetch(target, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ method, params }),
+			signal: AbortSignal.timeout(15000)
+		})
+		const body = await res.json().catch(() => ({}))
+		if (!res.ok || body.error) {
+			throw new Error(body?.error?.message || body?.error || `remote HTTP ${res.status}`)
+		}
+		return body.result ?? body
+	},
+	getBindingsInfo: () => ({
+		web_http: `http://${bindHost}:${port}`,
+		web_sock: webSocketPath || null,
+		bind_host: bindHost,
+		bind_scope: bindScope
+	}),
 	onInboxMessage: (seatId, entry) => pushInboxMessage(seatId, entry),
 	getInbox: (seatId) => {
 		if (!seatId) {
@@ -602,12 +503,67 @@ const controlBus = createControlBus({
 })
 controlBus.startBusSocket()
 
+// Adaptive Event-Driven Status Monitor:
+// - 450ms cadence while any seat is working/blocked or had live PTY activity within 6s
+// - Relaxes to 8000ms idle safety sweep when 0 seats are working and no PTY bytes moved
+// - Sleeps completely (0 timer wakeups) when 0 viewers are connected; wakes in 160ms on PTY activity
 let statusPollInFlight = false
-async function pollAgentStatuses() {
+let statusMonitorTimer = null
+let lastPtyActivityAt = 0
+let lastPolledPtyActivityAt = -1
+let lastStatusPollAt = 0
+
+function noteLivePtyActivity() {
+	lastPtyActivityAt = Date.now()
+	if (presence.snapshotViewers().length > 0 && !statusPollInFlight) {
+		scheduleStatusMonitor(160)
+	}
+}
+
+function nextStatusDelayMs() {
+	const recentlyActive = Date.now() - lastPtyActivityAt < 6000
+	if (agentStatus.hasWorkingSeats() || recentlyActive) return 450
+	return 8000
+}
+
+function scheduleStatusMonitor(overrideMs = null) {
+	if (presence.snapshotViewers().length === 0) {
+		if (statusMonitorTimer) {
+			clearTimeout(statusMonitorTimer)
+			statusMonitorTimer = null
+		}
+		return
+	}
+	const delay = overrideMs ?? nextStatusDelayMs()
+	if (statusMonitorTimer) {
+		if (overrideMs === null) return
+		clearTimeout(statusMonitorTimer)
+	}
+	statusMonitorTimer = setTimeout(async () => {
+		statusMonitorTimer = null
+		await pollAgentStatuses()
+		scheduleStatusMonitor()
+	}, delay)
+	statusMonitorTimer.unref?.()
+}
+
+async function pollAgentStatuses({ force = false } = {}) {
 	if (statusPollInFlight) return agentStatus.snapshot()
+	const now = Date.now()
+	if (
+		!force &&
+		lastStatusPollAt > 0 &&
+		lastPtyActivityAt === lastPolledPtyActivityAt &&
+		!agentStatus.hasWorkingSeats() &&
+		now - lastStatusPollAt < 7500
+	) {
+		return agentStatus.snapshot()
+	}
 	statusPollInFlight = true
 	try {
 		const doc = await controlBus.getEnrichedSession({ fresh: true })
+		lastPolledPtyActivityAt = lastPtyActivityAt
+		lastStatusPollAt = Date.now()
 		if (!doc || !Array.isArray(doc.workspaces)) return agentStatus.snapshot()
 		const validSeats = new Set()
 		for (const ws of doc.workspaces) {
@@ -625,30 +581,6 @@ async function pollAgentStatuses() {
 	} finally {
 		statusPollInFlight = false
 	}
-}
-
-setInterval(() => {
-	if (presence.snapshotViewers().length > 0) {
-		void pollAgentStatuses()
-	}
-}, 650)
-
-function attachAgentStatusesToSessionDoc(doc) {
-	if (!doc || !Array.isArray(doc.workspaces)) return doc
-	for (const ws of doc.workspaces) {
-		for (const tab of ws.tabs || []) {
-			for (const pane of tab.panes || []) {
-				if (!pane.seat_id) continue
-				agentStatus.evaluate(pane.seat_id, {
-					program: pane.live_program || pane.program || 'sh',
-					screenLines: Array.isArray(pane.screen) ? pane.screen : [],
-					shellBusy: Boolean(pane.shell_busy)
-				})
-				pane.agent_status = agentStatus.get(pane.seat_id)
-			}
-		}
-	}
-	return doc
 }
 
 function publicOriginForRequest(req) {
@@ -792,7 +724,7 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/status' && req.method === 'GET') {
-			const statuses = await pollAgentStatuses()
+			const statuses = await pollAgentStatuses({ force: true })
 			sendJson(res, 200, { statuses })
 			return
 		}
@@ -810,9 +742,7 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/panes' && req.method === 'GET') {
-			const doc = attachAgentStatusesToSessionDoc(
-				enrichSessionWithLiveHarnesses((await fetchLocalSessionDoc()) || loadSessionDoc())
-			)
+			const doc = await controlBus.getEnrichedSession()
 			const viewers = presence.snapshotViewers()
 			const panes = []
 			const workspaces = doc?.workspaces || []
@@ -857,7 +787,7 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
-			const doc = enrichSessionWithLiveHarnesses((await fetchLocalSessionDoc()) || loadSessionDoc())
+			const doc = await controlBus.getEnrichedSession()
 			const resolved = resolvePaneTarget(doc, payload.target || payload.seat_id)
 			if (!resolved) {
 				sendJson(res, 404, { error: `pane target '${payload.target || payload.seat_id}' not found` })
@@ -910,7 +840,7 @@ const server = http.createServer(async (req, res) => {
 		if (url.pathname === '/api/pane/inbox' && req.method === 'GET') {
 			const targetParam = url.searchParams.get('target') || url.searchParams.get('seat_id') || ''
 			const clear = url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true'
-			const doc = enrichSessionWithLiveHarnesses((await fetchLocalSessionDoc()) || loadSessionDoc())
+			const doc = await controlBus.getEnrichedSession()
 			const resolved = resolvePaneTarget(doc, targetParam)
 			if (!resolved) {
 				sendJson(res, 404, { error: `pane target '${targetParam}' not found` })
@@ -926,6 +856,76 @@ const server = http.createServer(async (req, res) => {
 			})
 			return
 		}
+		// Zero-copy single-shot raw binary streaming upload (`POST /api/attachments/raw`)
+		if (url.pathname === '/api/attachments/raw' && req.method === 'POST') {
+			let cwd = url.searchParams.get('cwd') || ''
+			const targetRef = url.searchParams.get('target') || url.searchParams.get('seat_id') || ''
+			if (!cwd && targetRef) {
+				const doc = await controlBus.getEnrichedSession()
+				const resolved = resolvePaneTarget(doc, targetRef)
+				if (resolved) cwd = resolved.cwd
+			}
+			const rawName = url.searchParams.get('name') || String(req.headers['x-file-name'] || 'file')
+			let name = rawName
+			try {
+				name = decodeURIComponent(rawName)
+			} catch {
+				/* keep rawName */
+			}
+			const contentType =
+				url.searchParams.get('content_type') ||
+				String(req.headers['x-file-type'] || req.headers['content-type'] || 'application/octet-stream')
+			const saved = await saveAttachmentStream(req, { cwd, name, contentType })
+			sendJson(res, 201, saved)
+			return
+		}
+		// Chunked binary streaming upload (512 KiB chunks: lossless up to 512 MiB through ANY 1m proxy!)
+		if (url.pathname === '/api/attachments/upload/start' && req.method === 'POST') {
+			const raw = await readBody(req, 64 * 1024)
+			let payload
+			try {
+				payload = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			let cwd = payload.cwd || ''
+			if (!cwd && (payload.target || payload.seat_id)) {
+				const doc = await controlBus.getEnrichedSession()
+				const resolved = resolvePaneTarget(doc, payload.target || payload.seat_id)
+				if (resolved) cwd = resolved.cwd
+			}
+			const started = startChunkedUpload({
+				cwd,
+				name: payload.name,
+				contentType: payload.content_type || payload.contentType || '',
+				totalSize: payload.size ?? payload.total_size ?? 0
+			})
+			sendJson(res, 201, started)
+			return
+		}
+		const chunkUploadMatch = url.pathname.match(/^\/api\/attachments\/upload\/([a-f0-9]{24})(?:\/(finish))?$/)
+		if (chunkUploadMatch) {
+			const uploadId = chunkUploadMatch[1]
+			const sub = chunkUploadMatch[2] || ''
+			if (!sub && req.method === 'PUT') {
+				const offsetParam = url.searchParams.get('offset')
+				const expectedOffset = offsetParam !== null ? Number(offsetParam) : null
+				const out = await appendUploadChunkStream(uploadId, req, expectedOffset)
+				sendJson(res, 200, out)
+				return
+			}
+			if (sub === 'finish' && req.method === 'POST') {
+				const saved = finishChunkedUpload(uploadId)
+				sendJson(res, 201, saved)
+				return
+			}
+			if (!sub && req.method === 'DELETE') {
+				abortChunkedUpload(uploadId)
+				sendJson(res, 200, { ok: true })
+				return
+			}
+		}
 		if (url.pathname === '/api/attachments' && req.method === 'POST') {
 			const maxBody = Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 + 1024 * 1024
 			const raw = await readBody(req, maxBody)
@@ -938,7 +938,7 @@ const server = http.createServer(async (req, res) => {
 			}
 			let cwd = payload.cwd
 			if (!cwd && (payload.target || payload.seat_id)) {
-				const doc = await fetchLocalSessionDoc()
+				const doc = await controlBus.getEnrichedSession()
 				const resolved = resolvePaneTarget(doc, payload.target || payload.seat_id)
 				if (resolved) cwd = resolved.cwd
 			}
@@ -958,14 +958,37 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 404, { error: 'attachment not found' })
 				return
 			}
-			const bytes = fs.readFileSync(item.path)
+			const stat = fs.statSync(item.path)
+			const total = stat.size
+			const rangeHeader = String(req.headers.range || '')
+			if (rangeHeader.startsWith('bytes=')) {
+				const [sStr, eStr] = rangeHeader.slice(6).split('-')
+				const start = sStr ? Math.max(0, Number(sStr)) : 0
+				const end = eStr ? Math.min(total - 1, Number(eStr)) : total - 1
+				if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+					res.writeHead(416, { 'content-range': `bytes */${total}` })
+					res.end()
+					return
+				}
+				res.writeHead(206, {
+					'content-type': item.mime,
+					'content-length': end - start + 1,
+					'content-range': `bytes ${start}-${end}/${total}`,
+					'accept-ranges': 'bytes',
+					'cache-control': 'private, no-store',
+					'x-content-type-options': 'nosniff'
+				})
+				fs.createReadStream(item.path, { start, end }).pipe(res)
+				return
+			}
 			res.writeHead(200, {
 				'content-type': item.mime,
-				'content-length': bytes.length,
+				'content-length': total,
+				'accept-ranges': 'bytes',
 				'cache-control': 'private, no-store',
 				'x-content-type-options': 'nosniff'
 			})
-			res.end(bytes)
+			fs.createReadStream(item.path).pipe(res)
 			return
 		}
 		if (url.pathname === '/api/machines' && req.method === 'GET') {
@@ -1204,7 +1227,12 @@ const server = http.createServer(async (req, res) => {
 						out.push({
 							jsonrpc: '2.0',
 							id,
-							error: { code: -32000, message: err instanceof Error ? err.message : 'rpc error' }
+							error: {
+								code: err?.code === 'VIEWER_CONFLICT' ? -32009 : -32000,
+								reason: err?.code === 'VIEWER_CONFLICT' ? 'viewer_conflict' : undefined,
+								viewers: err?.viewers,
+								message: err instanceof Error ? err.message : 'rpc error'
+							}
 						})
 					}
 				}
@@ -1215,10 +1243,16 @@ const server = http.createServer(async (req, res) => {
 				const result = await controlBus.dispatch(parsed.method, parsed.params || {})
 				sendJson(res, 200, { jsonrpc: '2.0', id: parsed.id ?? 1, result })
 			} catch (err) {
-				sendJson(res, 400, {
+				const isConflict = err?.code === 'VIEWER_CONFLICT' || err?.status === 409
+				sendJson(res, isConflict ? 409 : 400, {
 					jsonrpc: '2.0',
 					id: parsed.id ?? 1,
-					error: { code: -32000, message: err instanceof Error ? err.message : 'rpc failed' }
+					error: {
+						code: isConflict ? -32009 : -32000,
+						reason: isConflict ? 'viewer_conflict' : undefined,
+						viewers: err?.viewers,
+						message: err instanceof Error ? err.message : 'rpc failed'
+					}
 				})
 			}
 			return
@@ -1434,6 +1468,7 @@ server.on('upgrade', async (req, socket, head) => {
 	}
 	if (url.pathname === '/ws/presence') {
 		presence.handleUpgrade(req, socket, head, auth)
+		scheduleStatusMonitor(150)
 		return
 	}
 	const machine = url.pathname.match(/^\/api\/machines\/([^/]+)\/(ws(?:\/raw)?)$/)
@@ -1448,7 +1483,7 @@ server.on('upgrade', async (req, socket, head) => {
 		let seatId = url.searchParams.get('seat_id') || ''
 		const targetParam = url.searchParams.get('target') || ''
 		if (!seatId && targetParam) {
-			const doc = await fetchLocalSessionDoc()
+			const doc = await controlBus.getEnrichedSession()
 			const resolved = resolvePaneTarget(doc, targetParam)
 			seatId = resolved?.seat_id || targetParam
 		}
@@ -1459,7 +1494,7 @@ server.on('upgrade', async (req, socket, head) => {
 		let seatId = url.searchParams.get('seat_id') || ''
 		const targetParam = url.searchParams.get('target') || ''
 		if (!seatId && targetParam) {
-			const doc = await fetchLocalSessionDoc()
+			const doc = await controlBus.getEnrichedSession()
 			const resolved = resolvePaneTarget(doc, targetParam)
 			seatId = resolved?.seat_id || targetParam
 		}
@@ -1472,11 +1507,22 @@ server.on('upgrade', async (req, socket, head) => {
 			rows,
 			observe,
 			detectLiveProgram: async (sid) => {
-				const doc = loadSessionDoc()
+				const fast = detectLiveSeatProgramFast(sid)
+				if (fast && fast.live_program && fast.live_program !== 'sh') return fast.live_program
+				// Screen-assisted check (0.04ms via seatScreenPool): handles legacy seats & remote/nested harnesses!
+				const lines = await readSeatScreenLines(sid).catch(() => [])
+				const screenProg = detectHarnessFromScreen(lines)
+				if (screenProg) return screenProg
+				if (fast) return fast.live_program
+				const doc = await controlBus.getEnrichedSession()
 				const map = detectLiveSeatPrograms(doc)
 				return map.get(sid)?.live_program || null
 			},
+			onHarnessChange: (sid, prog) => {
+				void controlBus.notifyProgramChanged(sid, prog)
+			},
 			onRawOutput: (sid, text, oscList, prog) => {
+				noteLivePtyActivity()
 				const signals = extractOscSignalsFromRawChunk(text)
 				const latestOsc7501 = oscList && oscList.length > 0 ? oscList[oscList.length - 1] : null
 				if (latestOsc7501 || signals.title !== null || signals.progress !== null) {
@@ -1489,6 +1535,7 @@ server.on('upgrade', async (req, socket, head) => {
 				}
 			},
 			onClientInput: (sid) => {
+				noteLivePtyActivity()
 				agentStatus.markSeen(sid)
 			},
 			registerRevoke:
@@ -1504,10 +1551,39 @@ server.on('upgrade', async (req, socket, head) => {
 machineSupervisor.startMonitor()
 wakeDetector.start()
 
+let webUdsServer = null
+if (webSocketPath) {
+	try {
+		fs.mkdirSync(path.dirname(webSocketPath), { recursive: true, mode: 0o700 })
+		fs.unlinkSync(webSocketPath)
+	} catch {
+		/* ignore */
+	}
+	webUdsServer = http.createServer((req, res) => server.emit('request', req, res))
+	webUdsServer.on('upgrade', (req, socket, head) => server.emit('upgrade', req, socket, head))
+	webUdsServer.listen(webSocketPath, () => {
+		try {
+			fs.chmodSync(webSocketPath, 0o600)
+		} catch {
+			/* ignore */
+		}
+	})
+	webUdsServer.on('error', () => {})
+}
+
 const shutdownAll = () => {
+	if (statusMonitorTimer) {
+		clearTimeout(statusMonitorTimer)
+		statusMonitorTimer = null
+	}
 	wakeDetector.stop()
 	machineSupervisor.stopAll()
 	controlBus.shutdown()
+	try {
+		webUdsServer?.close()
+	} catch {
+		/* ignore */
+	}
 }
 process.on('SIGINT', () => {
 	shutdownAll()
@@ -1521,6 +1597,8 @@ process.on('exit', () => {
 	machineSupervisor.stopAll()
 })
 
-server.listen(port, '127.0.0.1', () => {
-	console.log(`lattice ui http://127.0.0.1:${port}`)
+server.listen(port, bindHost, () => {
+	console.log(
+		`lattice ui http://${bindHost}:${port} (scope=${bindScope}${webSocketPath ? `, uds=${webSocketPath}` : ''})`
+	)
 })

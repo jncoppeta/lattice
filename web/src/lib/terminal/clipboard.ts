@@ -65,31 +65,6 @@ export function formatTerminalAttachmentPaths(paths: readonly string[]): string 
 	return formatted.length > 0 ? `${formatted.join(' ')} ` : '';
 }
 
-/**
- * Format file attachments for Chat mode delivery:
- * - OpenCode / Claude / AGY / Gemini: `@<path>` mentions with trailing space so TUI `@`-file popups close cleanly.
- * - Grok Build / Codex: clean unquoted `<path>` (or POSIX-quoted if spaces) so TUIs natively parse `[Image #1]` and file paths.
- */
-export function formatChatAttachmentPrompt(
-	text: string,
-	paths: readonly string[],
-	harness?: string
-): string {
-	const rawMode = harness === 'grok' || harness === 'codex';
-	const mentions = paths
-		.filter((p) => p && !CONTROL_CHAR_RE.test(p))
-		.map((p) => {
-			if (rawMode) {
-				return SAFE_UNQUOTED_PATH_RE.test(p) ? p : `'${p.replaceAll("'", "'\\''")}'`;
-			}
-			return `@${p}`;
-		});
-	const trimmed = text.trim();
-	if (mentions.length === 0) return trimmed;
-	if (!trimmed) return `${mentions.join(' ')} `;
-	return `${trimmed} ${mentions.join(' ')} `;
-}
-
 const MIME_TO_EXT: Record<string, string> = {
 	'image/png': 'png',
 	'image/jpeg': 'jpg',
@@ -375,26 +350,103 @@ function fileToBase64(file: Blob): Promise<string> {
 	});
 }
 
+const DIRECT_RAW_LIMIT_BYTES = 512 * 1024; // 512 KiB (safely under Nginx 1m proxy default)
+
 export async function uploadAttachmentFile(
 	file: File,
-	opts: { prefix: string; cwd?: string; seatId?: string; target?: string }
+	opts: {
+		prefix: string;
+		cwd?: string;
+		seatId?: string;
+		target?: string;
+		onProgress?: (percent: number) => void;
+	}
 ): Promise<UploadedAttachment> {
-	const dataBase64 = await fileToBase64(file);
-	const res = await fetch(`${opts.prefix}api/attachments`, {
+	const name = file.name || 'image.png';
+	const contentType = file.type || 'application/octet-stream';
+
+	// Fast path (<= 512 KiB): single-shot zero-copy raw binary stream (no base64 bloat)
+	if (file.size <= DIRECT_RAW_LIMIT_BYTES) {
+		const qs = new URLSearchParams();
+		if (opts.cwd) qs.set('cwd', opts.cwd);
+		if (opts.seatId) qs.set('seat_id', opts.seatId);
+		if (opts.target) qs.set('target', opts.target);
+		qs.set('name', name);
+		qs.set('content_type', contentType);
+		const res = await fetch(`${opts.prefix}api/attachments/raw?${qs.toString()}`, {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/octet-stream',
+				'x-file-name': encodeURIComponent(name),
+				'x-file-type': contentType
+			},
+			body: file
+		});
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) {
+			throw new Error(body.error || res.statusText || 'Attachment upload failed');
+		}
+		opts.onProgress?.(100);
+		return body as UploadedAttachment;
+	}
+
+	// Large-file path (> 512 KiB up to 512 MiB: HD screenshots, videos, PDFs, archives):
+	// Streams lossless 512 KiB binary chunks straight to disk — sails through any 1m Nginx/proxy!
+	const startRes = await fetch(`${opts.prefix}api/attachments/upload/start`, {
 		method: 'POST',
 		headers: { 'content-type': 'application/json' },
 		body: JSON.stringify({
 			cwd: opts.cwd || '',
 			seat_id: opts.seatId || '',
 			target: opts.target || '',
-			name: file.name || 'image.png',
-			content_type: file.type || 'application/octet-stream',
-			data_base64: dataBase64
+			name,
+			content_type: contentType,
+			size: file.size
 		})
 	});
-	const body = await res.json().catch(() => ({}));
-	if (!res.ok) {
-		throw new Error(body.error || res.statusText || 'Attachment upload failed');
+	const startBody = (await startRes.json().catch(() => ({}))) as {
+		upload_id?: string;
+		chunk_bytes?: number;
+		error?: string;
+	};
+	if (!startRes.ok || !startBody.upload_id) {
+		throw new Error(startBody.error || startRes.statusText || 'Failed to start upload');
 	}
-	return body as UploadedAttachment;
+	const uploadId = startBody.upload_id;
+	const chunkBytes = Math.min(DIRECT_RAW_LIMIT_BYTES, Math.max(64 * 1024, startBody.chunk_bytes || DIRECT_RAW_LIMIT_BYTES));
+
+	try {
+		let offset = 0;
+		while (offset < file.size) {
+			const end = Math.min(file.size, offset + chunkBytes);
+			const slice = file.slice(offset, end);
+			const putRes = await fetch(
+				`${opts.prefix}api/attachments/upload/${uploadId}?offset=${offset}`,
+				{
+					method: 'PUT',
+					headers: { 'content-type': 'application/octet-stream' },
+					body: slice
+				}
+			);
+			const putBody = (await putRes.json().catch(() => ({}))) as { error?: string };
+			if (!putRes.ok) {
+				throw new Error(putBody.error || putRes.statusText || 'Chunk upload failed');
+			}
+			offset = end;
+			opts.onProgress?.(Math.min(99, Math.round((offset / file.size) * 100)));
+		}
+
+		const finishRes = await fetch(`${opts.prefix}api/attachments/upload/${uploadId}/finish`, {
+			method: 'POST'
+		});
+		const finishBody = await finishRes.json().catch(() => ({}));
+		if (!finishRes.ok) {
+			throw new Error(finishBody.error || finishRes.statusText || 'Failed to finalize upload');
+		}
+		opts.onProgress?.(100);
+		return finishBody as UploadedAttachment;
+	} catch (err) {
+		void fetch(`${opts.prefix}api/attachments/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
+		throw err;
+	}
 }

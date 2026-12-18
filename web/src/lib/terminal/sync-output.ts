@@ -53,6 +53,7 @@ export class SyncOutputCoalescer {
 	private syncTail = '';
 	private cancelFrame: (() => void) | null = null;
 	private holdTimer: ReturnType<typeof setTimeout> | null = null;
+	private lastFlushAt = 0;
 	private disposed = false;
 
 	private readonly onFlush: (data: string) => void;
@@ -126,7 +127,24 @@ export class SyncOutputCoalescer {
 			this.holdTimer = null;
 		}
 
-		// Coalesce into a single write per animation frame (eliminating mid-frame DOM thrash)
+		// Zero-delay interactive echo fast-path: if the stream has been quiet (>20ms) and a small
+		// plain-text chunk (no ESC sequences, like typed keystroke echo) arrives, flush immediately
+		// instead of waiting up to 16ms for the next animation frame; escape/DEC-2026 frames and
+		// subsequent burst chunks coalesce cleanly via rAF!
+		const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+		if (
+			!completedSyncFrame &&
+			!this.cancelFrame &&
+			this.chunks.length === 1 &&
+			chunk.length <= 256 &&
+			!chunk.includes('\x1b') &&
+			now - this.lastFlushAt > 20
+		) {
+			this.flushNow();
+			return;
+		}
+
+		// Coalesce burst chunks into a single write per animation frame (eliminating mid-frame DOM thrash)
 		if (completedSyncFrame || !this.cancelFrame) {
 			if (!this.cancelFrame) {
 				this.cancelFrame = this.scheduleFrame(() => {
@@ -153,6 +171,7 @@ export class SyncOutputCoalescer {
 		const payload = this.chunks.length === 1 ? this.chunks[0] : this.chunks.join('');
 		this.chunks = [];
 		this.bufferedChars = 0;
+		this.lastFlushAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
 		this.onFlush(payload);
 	}
 

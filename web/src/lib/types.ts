@@ -1,50 +1,15 @@
-export type PaneKind = 'chat' | 'shell';
-export type PaneLens = 'chat' | 'terminal';
-export type ViewMode = 'chat' | 'terminal' | 'split';
+export type PaneKind = 'agent' | 'shell';
 export type PaneLayout = 'single' | 'split-h' | 'split-v';
 export type AgentState = 'working' | 'active' | 'blocked' | 'done' | 'error' | 'idle';
 export type HarnessKind = 'claude' | 'codex' | 'opencode' | 'grok' | 'agy' | 'gemini' | 'terminal';
-
-export interface AttachmentRef {
-	id: string;
-	name: string;
-	url: string;
-	path: string;
-	mime: string;
-}
-
-export interface TraceStep {
-	id: string;
-	label: string;
-	kind: 'ran' | 'explored' | 'thought' | 'edit';
-	detail?: string;
-	diffStat?: string;
-	status: 'ok' | 'running';
-}
-
-export interface StreamEntry {
-	id: string;
-	type: 'user' | 'trace' | 'assistant' | 'terminal' | 'system';
-	timestamp: string;
-	content?: string;
-	attachments?: AttachmentRef[];
-	steps?: TraceStep[];
-	command?: string;
-	exitCode?: number;
-	codeBlock?: {
-		filename: string;
-		language: string;
-		code: string;
-	};
-	agentLabel?: string;
-}
 
 export interface Pane {
 	id: string;
 	code: string;
 	title: string;
+	/** Optional permanent user-assigned label for this pane (persisted across restarts). */
+	name?: string;
 	kind: PaneKind;
-	lens: PaneLens;
 	agent: string;
 	harness: HarnessKind;
 	model: string;
@@ -52,11 +17,13 @@ export interface Pane {
 	status: 'idle' | 'thinking' | 'blocked' | 'done' | 'error';
 	statusMessage?: string;
 	statusProgress?: number;
-	thinkingElapsed: number;
-	tokensUsed: number;
-	tokensLimit: number;
-	entries: StreamEntry[];
 	seat?: string;
+}
+
+export interface TabGridRatios {
+	col: number;
+	col_bottom: number;
+	row: number;
 }
 
 export interface Tab {
@@ -65,6 +32,9 @@ export interface Tab {
 	title: string;
 	kind: PaneKind;
 	layout: PaneLayout;
+	ratios?: number[];
+	gridRatios?: TabGridRatios;
+	zoomedPane?: string | null;
 	panes: Pane[];
 	activePaneId: string;
 }
@@ -82,6 +52,7 @@ export interface WorkspaceItem {
 export interface Agent {
 	id: string;
 	name: string;
+	customName?: string;
 	computerId: string;
 	kind: 'shell' | 'agent';
 	harness: HarnessKind;
@@ -158,6 +129,7 @@ export interface ContextMenuState {
 	y: number;
 	title?: string;
 	subtitle?: string;
+	sourceId?: string;
 	items: ContextMenuItem[];
 }
 
@@ -165,8 +137,12 @@ export interface PromptDialogState {
 	title: string;
 	label: string;
 	value: string;
+	mode?: 'prompt' | 'confirm';
+	description?: string;
+	danger?: boolean;
 	placeholder?: string;
 	confirmLabel?: string;
+	allowEmpty?: boolean;
 	onConfirm: (value: string) => void | Promise<void>;
 }
 
@@ -215,7 +191,6 @@ export interface PresenceViewer {
 	tabId: string;
 	paneId: string;
 	target: string;
-	lens: PaneLens;
 	active: boolean;
 	connectedAt: string;
 }

@@ -5,7 +5,7 @@
 
 {#if lattice.toast}
 	<div
-		class="pointer-events-auto fixed left-1/2 top-12 z-50 -translate-x-1/2"
+		class="pointer-events-auto fixed bottom-14 left-1/2 z-40 -translate-x-1/2"
 		role="status"
 		aria-live="polite"
 	>

@@ -307,7 +307,7 @@
 								onclick={(e) => {
 									e.stopPropagation();
 									expandedWorkspaces[ws.id] = true;
-									void lattice.createTab('shell', 'shell', 'sh', 'terminal', ws.id);
+									void lattice.createTab('shell', 'shell', 'sh', ws.id);
 								}}
 								data-ws-new-tab={ws.id}
 								class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-dim opacity-0 transition-opacity hover:bg-hover hover:text-ink group-hover:opacity-100 {isWsActive
@@ -374,7 +374,13 @@
 															class="h-3 w-3 shrink-0 text-ink-dim"
 														/>
 													{/if}
-													<span class="truncate text-[11px] font-medium">{tab.title}</span>
+													<span class="truncate text-[11px] font-medium">
+														{tab.panes.length === 1 &&
+														/^(shell|sh|terminal)$/i.test(tab.title.trim()) &&
+														(tab.panes[0]?.name || tab.panes[0]?.harness !== 'terminal')
+															? tab.panes[0].name || tab.panes[0].model
+															: tab.title}
+													</span>
 												</button>
 											</div>
 
@@ -436,8 +442,9 @@
 													{@const isPaneActive = isTabActive && pane.id === tab.activePaneId}
 													{@const paneTarget = `${ws.code}:${tab.code}:${pane.code}`}
 													{@const st = paneStateOf(pane.status)}
-													{@const agentLabel =
-														tab.panes.length > 1
+													{@const agentLabel = pane.name
+														? pane.name
+														: tab.panes.length > 1
 															? `${pane.model === 'Terminal' ? 'shell' : pane.model} ${idx + 1}`
 															: pane.model === 'Terminal'
 																? 'shell'

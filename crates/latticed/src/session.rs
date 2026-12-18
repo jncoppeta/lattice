@@ -343,7 +343,17 @@ fn spawn_new_panes(pty: &PtyManager, tabs: &[Tab]) {
 }
 
 fn spawn_panes(pty: &PtyManager, panes: &[Pane]) {
+    let runtime_dir = lattice_ipc::default_runtime_dir();
+    let bus_sock = runtime_dir.join("bus.sock");
+    let ctrl_sock = runtime_dir.join("control.sock");
     for pane in panes {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("LATTICE_ENV".to_string(), "1".to_string());
+        env.insert("LATTICE_SEAT_ID".to_string(), pane.seat_id.clone());
+        env.insert("LATTICE_PANE_ID".to_string(), pane.id.clone());
+        env.insert("LATTICE_RUNTIME_DIR".to_string(), runtime_dir.display().to_string());
+        env.insert("LATTICE_BUS_SOCKET".to_string(), bus_sock.display().to_string());
+        env.insert("LATTICE_SOCKET_PATH".to_string(), ctrl_sock.display().to_string());
         let spec = PtySpawnSpec {
             seat_id: pane.seat_id.clone(),
             program: pane.program.clone(),
@@ -351,7 +361,7 @@ fn spawn_panes(pty: &PtyManager, panes: &[Pane]) {
             cwd: PathBuf::from(if pane.cwd.is_empty() { default_cwd() } else { pane.cwd.clone() }),
             cols: 100,
             rows: 30,
-            env: Default::default(),
+            env,
             env_remove: Vec::new(),
         };
         if pty.spawn(spec).is_ok() && !pane.screen.is_empty() {

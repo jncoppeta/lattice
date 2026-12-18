@@ -77,3 +77,33 @@ test('SyncOutputCoalescer handles BSU/ESU escape sequence split across chunk bou
 	assert.equal(flushed[0], '\x1b[?2026hBODY\x1b[?2026l')
 	coalescer.dispose()
 })
+
+test('SyncOutputCoalescer flushes quiet plain-text keystroke echo in 0ms without delaying rAF', () => {
+	const flushed = []
+	let frameCb = null
+	const coalescer = new SyncOutputCoalescer({
+		onFlush: (d) => flushed.push(d),
+		scheduleFrame: (cb) => {
+			frameCb = cb
+			return () => {
+				frameCb = null
+			}
+		}
+	})
+
+	// Plain keystroke echo after idle flushes immediately (0ms)
+	coalescer.push('a')
+	assert.equal(flushed.length, 1)
+	assert.equal(flushed[0], 'a')
+	assert.equal(frameCb, null)
+
+	// Immediate follow-up burst within 20ms coalesces into a single rAF flush
+	coalescer.push('b')
+	coalescer.push('c')
+	assert.equal(flushed.length, 1)
+	assert.ok(frameCb)
+	frameCb()
+	assert.equal(flushed.length, 2)
+	assert.equal(flushed[1], 'bc')
+	coalescer.dispose()
+})

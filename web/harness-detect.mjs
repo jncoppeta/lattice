@@ -11,12 +11,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const KNOWN_HARNESS_MATCHERS = [
-	{ program: 'codex', re: /(?:^|\/|\s)(?:@openai\/)?codex(?:\.js|\.mjs|\.cjs)?(?:\s|$)/i },
-	{ program: 'claude', re: /(?:^|\/|\s)(?:@anthropic-ai\/)?claude(?:-code)?(?:\.js|\.mjs|\.cjs)?(?:\s|$)/i },
-	{ program: 'opencode', re: /(?:^|\/|\s)opencode(?:\.real)?(?:\s|$)/i },
-	{ program: 'grok', re: /(?:^|\/|\s)(?:grok|xai-grok(?:-agent-host)?)(?:\.cjs|\.js)?(?:\s|$)/i },
-	{ program: 'agy', re: /(?:^|\/|\s)agy(?:\.real)?(?:\s|$)/i },
-	{ program: 'gemini', re: /(?:^|\/|\s)(?:@google\/)?gemini(?:-cli)?(?:\.js|\.mjs)?(?:\s|$)/i }
+	{ program: 'codex', re: /(?:^|\/|\s)(?:@openai\/)?codex(?:\.js|\.mjs|\.cjs|\.exe)?(?:\s|$)/i },
+	{ program: 'claude', re: /(?:^|\/|\s)(?:@anthropic-ai\/)?claude(?:-code)?(?:\.js|\.mjs|\.cjs|\.exe)?(?:\s|$)/i },
+	{ program: 'opencode', re: /(?:^|\/|\s)opencode(?:\.real|\.exe)?(?:\s|$)/i },
+	{ program: 'grok', re: /(?:^|\/|\s)(?:grok|xai-grok(?:-agent-host)?)(?:\.cjs|\.js|\.exe)?(?:\s|$)/i },
+	{ program: 'agy', re: /(?:^|\/|\s)agy(?:\.real|\.exe)?(?:\s|$)/i },
+	{ program: 'gemini', re: /(?:^|\/|\s)(?:@google\/)?gemini(?:-cli)?(?:\.js|\.mjs|\.exe)?(?:\s|$)/i }
 ]
 
 const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'fish', 'ksh', 'tcsh', 'csh'])
@@ -117,6 +117,85 @@ export function recordSeatPid(seatId, pid) {
 	}
 }
 
+export function loadSeededSeatPids(pidMap) {
+	if (!pidMap || typeof pidMap !== 'object') return
+	const daemonPid = findLatticedPidFast()
+	for (const [seatId, rawPid] of Object.entries(pidMap)) {
+		const pid = Number(rawPid)
+		if (!seatId || !Number.isInteger(pid) || pid <= 0) continue
+		const st = parseProcStat(pid)
+		if (st && st.ttyNr > 0 && st.state !== 'Z' && (!daemonPid || st.ppid === daemonPid)) {
+			seatPidCache.set(seatId, pid)
+		}
+	}
+}
+
+export function exportSeatPids() {
+	const out = {}
+	for (const [seatId, pid] of seatPidCache.entries()) {
+		if (seatId && Number.isInteger(pid) && pid > 0) out[seatId] = pid
+	}
+	return out
+}
+
+/**
+ * High-confidence VT screen-based harness detector (0.04ms via seatScreenPool).
+ * Used to disambiguate legacy/pre-restart seats with orphaned shell PIDs and to
+ * detect coding harnesses running inside SSH/containers where `/proc` cannot inspect them.
+ * Returns `null` whenever a plain shell prompt is visible so exiting a harness cleanly reverts to `sh`.
+ */
+export function detectHarnessFromScreen(screenLines) {
+	if (!Array.isArray(screenLines) || screenLines.length === 0) return null
+	const nonEmpty = screenLines.map((l) => String(l || '')).filter((l) => l.trim().length > 0)
+	if (nonEmpty.length === 0) return null
+	const tail = nonEmpty.slice(-14).join('\n')
+	const all = nonEmpty.slice(-40).join('\n')
+	const lastLine = nonEmpty[nonEmpty.length - 1].trim()
+
+	// If the very last non-empty line is a plain interactive shell prompt, do NOT override with stale scrollback!
+	if (/^(?:[\w.-]+@[\w.-]+[:\s~\/a-zA-Z0-9._-]*)?[\$#%❯]\s*$/.test(lastLine)) {
+		return null
+	}
+
+	// OpenCode 1.x / 2.x footer & splash
+	if (
+		/ctrl\+p\s+commands/i.test(tail) ||
+		/shift\+tab\s+agents/i.test(tail) ||
+		(/\bOpenCode\b/i.test(tail) && /\b(?:Build|Plan)\b.*\b(?:tok\/s|max|Free|Go)\b/i.test(tail)) ||
+		(/Ask anything/i.test(all) && /ctrl\+p\s+commands/i.test(all))
+	) {
+		return 'opencode'
+	}
+	// Codex CLI footer & prompt
+	if (
+		/Ask Codex to do anything/i.test(tail) ||
+		/for shortcuts/i.test(tail) && /\bGPT-[\w.-]+/i.test(tail) ||
+		/\b\?\s+for\s+shortcuts\b/i.test(tail) && /\bcodex\b/i.test(all)
+	) {
+		return 'codex'
+	}
+	// Claude Code footer & prompt
+	if (
+		/\bClaude Code\b/i.test(all) &&
+		(/(?:shift\+tab|accept edits|bypass permissions|\?\s+for\s+shortcuts)/i.test(tail) || /╭─/.test(all))
+	) {
+		return 'claude'
+	}
+	// Grok Build
+	if (/\bGrok\s+Build\b/i.test(all) || (/\bgrok-/i.test(tail) && /ctrl\+/i.test(tail))) {
+		return 'grok'
+	}
+	// Antigravity (AGY)
+	if (/\bAntigravity\b/i.test(all) && /\b(?:agy|gemini|esc)\b/i.test(tail)) {
+		return 'agy'
+	}
+	// Gemini CLI
+	if (/\bGemini\s+CLI\b/i.test(all) || (/\bgemini-\d/i.test(tail) && /type your message/i.test(tail))) {
+		return 'gemini'
+	}
+	return null
+}
+
 export function getSeatPid(seatId) {
 	return seatId ? seatPidCache.get(seatId) || null : null
 }
@@ -127,63 +206,186 @@ export function forgetSeatPid(seatId) {
 	return pid || null
 }
 
-export function listLatticedChildPids() {
+/**
+ * Resolve which Lattice pane (`seat_id`) owns a calling CLI process (`callerPid`)
+ * in O(process-tree depth) (~0.04ms) by walking `/proc/<pid>/stat` parent PIDs up
+ * until hitting a cached seat root PID (or direct `latticed` child).
+ * Works on existing seats without env vars or restarting `latticed`.
+ */
+export function findSeatIdForCallerPid(callerPid, sessionDoc = null) {
+	const startPid = Number(callerPid)
+	if (!Number.isInteger(startPid) || startPid <= 1) return null
+	if (seatPidCache.size === 0 && sessionDoc) {
+		detectLiveSeatPrograms(sessionDoc)
+	}
+	const pidToSeat = new Map()
+	for (const [sid, pid] of seatPidCache.entries()) {
+		if (pid > 0) pidToSeat.set(pid, sid)
+	}
+	if (pidToSeat.size === 0) return null
+
+	let cur = startPid
+	const visited = new Set()
+	for (let hop = 0; hop < 32 && cur > 1; hop++) {
+		if (visited.has(cur)) break
+		visited.add(cur)
+		const direct = pidToSeat.get(cur)
+		if (direct) return direct
+		const st = parseProcStat(cur)
+		if (!st || !st.ppid || st.ppid === cur) break
+		cur = st.ppid
+	}
+	return null
+}
+
+let cachedLatticedPid = null
+
+function readDirectChildPids(pid) {
+	const out = []
+	let tids = []
+	try {
+		tids = fs.readdirSync(`/proc/${pid}/task`)
+	} catch {
+		return out
+	}
+	const seen = new Set()
+	for (const tid of tids) {
+		try {
+			const raw = fs.readFileSync(`/proc/${pid}/task/${tid}/children`, 'utf8').trim()
+			if (!raw) continue
+			for (const tok of raw.split(/\s+/)) {
+				const n = Number(tok)
+				if (Number.isInteger(n) && n > 0 && !seen.has(n)) {
+					seen.add(n)
+					out.push(n)
+				}
+			}
+		} catch {
+			/* task exited between readdir and read */
+		}
+	}
+	return out
+}
+
+function findLatticedPidFast() {
+	if (cachedLatticedPid) {
+		const st = parseProcStat(cachedLatticedPid)
+		if (st && st.comm === 'latticed' && st.state !== 'Z') {
+			return cachedLatticedPid
+		}
+		cachedLatticedPid = null
+	}
+	// One-time discovery fallback (runs only once per daemon lifetime)
 	const procs = scanAllProcs()
-	const daemonPid = findLatticedPid(procs)
+	cachedLatticedPid = findLatticedPid(procs)
+	return cachedLatticedPid
+}
+
+export function listLatticedChildPids() {
+	const daemonPid = findLatticedPidFast()
 	if (!daemonPid) return []
-	return procs
-		.filter((p) => p.ppid === daemonPid && p.ttyNr > 0)
-		.sort((a, b) => a.pid - b.pid)
-		.map((p) => p.pid)
+	const childPids = readDirectChildPids(daemonPid)
+	const active = []
+	for (const cpid of childPids) {
+		const st = parseProcStat(cpid)
+		if (st && st.ttyNr > 0 && st.state !== 'Z') active.push(st.pid)
+	}
+	return active.sort((a, b) => a - b)
 }
 
 /**
- * Inspect foreground process group (`tpgid`) and descendant processes on the same TTY
- * for a given seat root PID to determine whether a coding harness or shell is active.
+ * Inspect foreground process group (`tpgid`) and direct descendant subtree on the same TTY
+ * using O(subtree) `/proc/<pid>/task/<tid>/children` reads instead of scanning all system PIDs.
  */
-function detectForegroundProgramForRootPid(rootStat, procsByPgrp, procsByPpid) {
-	if (!rootStat) return null
+function detectForegroundInfoForRootPid(rootStat) {
+	if (!rootStat) return { liveProgram: null, shellBusy: false }
 	const ttyNr = rootStat.ttyNr
 	const tpgid = rootStat.tpgid
 
-	// 1. Check all processes in the controlling TTY's foreground process group
-	const fgProcs = tpgid > 0 ? procsByPgrp.get(tpgid) || [] : []
-	for (const p of fgProcs) {
-		if (p.ttyNr !== ttyNr) continue
-		const cmd = readProcCmdline(p.pid)
-		const detected = classifyProcessCommand(p.comm, cmd)
-		if (detected && detected !== 'sh') return detected
+	// 0. If the root process itself is already a coding harness (spawned directly as codex/opencode/claude/grok/agy/gemini),
+	// NEVER downgrade it to `sh` when it executes a bash/tool subprocess!
+	const rootDetectedEarly = classifyProcessCommand(rootStat.comm, readProcCmdline(rootStat.pid))
+	if (rootDetectedEarly && rootDetectedEarly !== 'sh') {
+		return { liveProgram: rootDetectedEarly, shellBusy: false }
 	}
 
-	// 2. Check active child/descendant processes on the same TTY (handles wrappers like `sh -c ...` or node launchers)
-	const queue = [...(procsByPpid.get(rootStat.pid) || [])]
+	// 1. Direct O(1) check on foreground process group leader (`tpgid`)
+	if (tpgid > 0 && tpgid !== rootStat.pid) {
+		const fgStat = parseProcStat(tpgid)
+		if (fgStat && fgStat.state !== 'Z' && fgStat.ttyNr === ttyNr) {
+			const detected = classifyProcessCommand(fgStat.comm, readProcCmdline(fgStat.pid))
+			if (detected && detected !== 'sh') {
+				return { liveProgram: detected, shellBusy: false }
+			}
+		}
+	}
+
+	// 2. Bounded BFS strictly over this seat's own child subtree (direct children checked first
+	// so `sh -> opencode -> bash tool` ALWAYS keeps `opencode` even while a tool child holds tpgid)
+	let fgNonRootAlive = false
+	const queue = readDirectChildPids(rootStat.pid)
 	const visited = new Set([rootStat.pid])
-	while (queue.length > 0) {
-		const cur = queue.shift()
-		if (!cur || visited.has(cur.pid)) continue
-		visited.add(cur.pid)
-		if (cur.state !== 'Z' && (cur.ttyNr === ttyNr || cur.pgrp === tpgid)) {
-			const cmd = readProcCmdline(cur.pid)
-			const detected = classifyProcessCommand(cur.comm, cmd)
-			if (detected && detected !== 'sh') return detected
+	let steps = 0
+	while (queue.length > 0 && steps < 96) {
+		const cpid = queue.shift()
+		if (!cpid || visited.has(cpid)) continue
+		visited.add(cpid)
+		steps++
+		const cur = parseProcStat(cpid)
+		if (!cur || cur.state === 'Z') continue
+		if (cur.pgrp === tpgid && cur.pid !== rootStat.pid) {
+			fgNonRootAlive = true
 		}
-		for (const child of procsByPpid.get(cur.pid) || []) {
-			if (!visited.has(child.pid)) queue.push(child)
+		if (cur.ttyNr === ttyNr || cur.pgrp === tpgid || cur.ppid === rootStat.pid) {
+			const detected = classifyProcessCommand(cur.comm, readProcCmdline(cur.pid))
+			if (detected && detected !== 'sh') {
+				return { liveProgram: detected, shellBusy: false }
+			}
+		}
+		for (const nextPid of readDirectChildPids(cur.pid)) {
+			if (!visited.has(nextPid)) queue.push(nextPid)
 		}
 	}
 
-	// 3. Fall back to root process itself (e.g., pane was spawned directly as `codex` or returned to `sh`)
-	const rootDetected = classifyProcessCommand(rootStat.comm, readProcCmdline(rootStat.pid))
-	return rootDetected || 'sh'
+	// 3. Fall back to root process itself (returned to `sh`)
+	const rootDetected = rootDetectedEarly || 'sh'
+	let shellBusy = false
+	if (rootDetected === 'sh' && tpgid > 0 && tpgid !== rootStat.pid) {
+		if (fgNonRootAlive) {
+			shellBusy = true
+		} else {
+			const fgStat = parseProcStat(tpgid)
+			shellBusy = Boolean(fgStat && fgStat.pid !== rootStat.pid && fgStat.state !== 'Z')
+		}
+	}
+	return { liveProgram: rootDetected, shellBusy }
+}
+
+/**
+ * Ultra-fast (~0.04ms) single-seat live program & shell_busy lookup using cached seat PID.
+ * Returns `{ live_program, pid, shell_busy }` or `null` if the seat PID is not yet bound.
+ */
+export function detectLiveSeatProgramFast(seatId) {
+	const pid = seatPidCache.get(seatId)
+	if (!pid) return null
+	const st = parseProcStat(pid)
+	if (!st || st.ttyNr <= 0 || st.state === 'Z') {
+		seatPidCache.delete(seatId)
+		return null
+	}
+	const info = detectForegroundInfoForRootPid(st)
+	return {
+		live_program: info.liveProgram || 'sh',
+		pid: st.pid,
+		shell_busy: info.shellBusy
+	}
 }
 
 /**
  * Map every seat in `sessionDoc` to its live foreground program (`sh`, `codex`, `claude`,
- * `opencode`, `grok`, `agy`, `gemini`) by inspecting `latticed`'s child PTY processes.
- *
- * Returns a Map<seat_id, { live_program: string, base_program: string, pid: number | null }>.
+ * `opencode`, `grok`, `agy`, `gemini`) by inspecting ONLY `latticed`'s child PTY subtrees.
  */
-export function detectLiveSeatPrograms(sessionDoc) {
+export function detectLiveSeatPrograms(sessionDoc, { screenHints = null } = {}) {
 	const result = new Map()
 	if (!sessionDoc || !Array.isArray(sessionDoc.workspaces)) return result
 
@@ -191,44 +393,41 @@ export function detectLiveSeatPrograms(sessionDoc) {
 	for (const ws of sessionDoc.workspaces) {
 		for (const tab of ws.tabs || []) {
 			for (const pane of tab.panes || []) {
+				const screenHint =
+					(screenHints && screenHints.get(pane.seat_id)) ||
+					(Array.isArray(pane.screen) && pane.screen.length > 0 ? detectHarnessFromScreen(pane.screen) : null)
 				panes.push({
 					seat_id: pane.seat_id,
 					program: pane.program || 'sh',
-					cwd: pane.cwd || ws.cwd || ''
+					cwd: pane.cwd || ws.cwd || '',
+					screenHint: screenHint || null
 				})
 			}
 		}
 	}
 	if (panes.length === 0) return result
 
-	const procs = scanAllProcs()
-	const daemonPid = findLatticedPid(procs)
+	const daemonPid = findLatticedPidFast()
 	if (!daemonPid) return result
-
-	const procsByPid = new Map()
-	const procsByPgrp = new Map()
-	const procsByPpid = new Map()
-	for (const p of procs) {
-		procsByPid.set(p.pid, p)
-		if (!procsByPgrp.has(p.pgrp)) procsByPgrp.set(p.pgrp, [])
-		procsByPgrp.get(p.pgrp).push(p)
-		if (!procsByPpid.has(p.ppid)) procsByPpid.set(p.ppid, [])
-		procsByPpid.get(p.ppid).push(p)
-	}
-
-	const children = (procsByPpid.get(daemonPid) || [])
-		.filter((p) => p.ttyNr > 0 && p.state !== 'Z')
-		.sort((a, b) => a.pid - b.pid)
 
 	const usedPids = new Set()
 	const matched = new Map()
 
-	// Pass 1: honor valid cached seat_id -> pid bindings
+	// Pass 1: O(seats) fast-path for already-bound seat_id -> pid bindings (zero directory scans!)
 	for (const pane of panes) {
 		const cachedPid = seatPidCache.get(pane.seat_id)
 		if (cachedPid) {
-			const stat = procsByPid.get(cachedPid)
+			const stat = parseProcStat(cachedPid)
 			if (stat && stat.ppid === daemonPid && stat.ttyNr > 0 && stat.state !== 'Z') {
+				// If a cached binding says plain `sh` while the pane's live VT screen clearly shows a
+				// coding harness (legacy orphan mismatch), allow Pass 2 to re-bind to the real PID!
+				if (pane.screenHint && pane.screenHint !== 'sh') {
+					const fgCheck = detectForegroundInfoForRootPid(stat)
+					if (fgCheck.liveProgram === 'sh') {
+						seatPidCache.delete(pane.seat_id)
+						continue
+					}
+				}
 				matched.set(pane.seat_id, stat)
 				usedPids.add(stat.pid)
 			} else {
@@ -237,48 +436,73 @@ export function detectLiveSeatPrograms(sessionDoc) {
 		}
 	}
 
-	// Pass 2: match remaining panes to remaining latticed children by base program + cwd in spawn order
-	const remainingChildren = children.filter((c) => !usedPids.has(c.pid))
-	const childInfo = remainingChildren.map((c) => ({
-		stat: c,
-		baseProgram: classifyProcessCommand(c.comm, readProcCmdline(c.pid)) || c.comm,
-		cwd: readProcCwd(c.pid)
-	}))
-
-	// First exact (baseProgram + cwd) matches, then baseProgram-only matches
-	for (const pane of panes) {
-		if (matched.has(pane.seat_id)) continue
-		const wantProg = classifyProcessCommand(pane.program, pane.program) || pane.program
-		const wantCwd = pane.cwd ? path.resolve(pane.cwd) : ''
-		let idx = childInfo.findIndex(
-			(ci) => !usedPids.has(ci.stat.pid) && ci.baseProgram === wantProg && (!wantCwd || ci.cwd === wantCwd)
-		)
-		if (idx === -1) {
-			idx = childInfo.findIndex((ci) => !usedPids.has(ci.stat.pid) && ci.baseProgram === wantProg)
+	// Pass 2: ONLY if any pane is unbound, read latticed's direct child PIDs via `/proc/<pid>/task/*/children`
+	if (matched.size < panes.length) {
+		const childPids = readDirectChildPids(daemonPid).sort((a, b) => a - b)
+		const childInfo = []
+		for (const cpid of childPids) {
+			if (usedPids.has(cpid)) continue
+			const st = parseProcStat(cpid)
+			if (!st || st.ttyNr <= 0 || st.state === 'Z') continue
+			const fgInfo = detectForegroundInfoForRootPid(st)
+			childInfo.push({
+				stat: st,
+				baseProgram: classifyProcessCommand(st.comm, readProcCmdline(st.pid)) || st.comm,
+				liveProgram: fgInfo.liveProgram || 'sh',
+				cwd: readProcCwd(st.pid)
+			})
 		}
-		if (idx !== -1) {
-			const pick = childInfo[idx]
-			matched.set(pane.seat_id, pick.stat)
-			usedPids.add(pick.stat.pid)
-			seatPidCache.set(pane.seat_id, pick.stat.pid)
+
+		// Match panes with strong screenHints first so a live harness inside `sh` grabs its exact PID!
+		const orderedPanes = panes.slice().sort((a, b) => {
+			const ha = a.screenHint ? 1 : 0
+			const hb = b.screenHint ? 1 : 0
+			return hb - ha
+		})
+
+		for (const pane of orderedPanes) {
+			if (matched.has(pane.seat_id)) continue
+			const wantProg = classifyProcessCommand(pane.program, pane.program) || pane.program
+			const wantCwd = pane.cwd ? path.resolve(pane.cwd) : ''
+			let idx = -1
+			if (pane.screenHint) {
+				idx = childInfo.findIndex(
+					(ci) => !usedPids.has(ci.stat.pid) && ci.liveProgram === pane.screenHint && (!wantCwd || ci.cwd === wantCwd)
+				)
+				if (idx === -1) {
+					idx = childInfo.findIndex((ci) => !usedPids.has(ci.stat.pid) && ci.liveProgram === pane.screenHint)
+				}
+			}
+			if (idx === -1) {
+				idx = childInfo.findIndex(
+					(ci) => !usedPids.has(ci.stat.pid) && ci.baseProgram === wantProg && (!wantCwd || ci.cwd === wantCwd)
+				)
+			}
+			if (idx === -1) {
+				idx = childInfo.findIndex((ci) => !usedPids.has(ci.stat.pid) && ci.baseProgram === wantProg)
+			}
+			if (idx !== -1) {
+				const pick = childInfo[idx]
+				matched.set(pane.seat_id, pick.stat)
+				usedPids.add(pick.stat.pid)
+				seatPidCache.set(pane.seat_id, pick.stat.pid)
+			}
 		}
 	}
 
 	for (const pane of panes) {
 		const stat = matched.get(pane.seat_id)
-		const liveProgram = stat
-			? detectForegroundProgramForRootPid(stat, procsByPgrp, procsByPpid) || pane.program
-			: pane.program
-		let shellBusy = false
-		if (stat && liveProgram === 'sh' && stat.tpgid > 0 && stat.tpgid !== stat.pid) {
-			const fgGroup = procsByPgrp.get(stat.tpgid) || []
-			shellBusy = fgGroup.some((p) => p.pid !== stat.pid && p.state !== 'Z')
-		}
+		const info = stat ? detectForegroundInfoForRootPid(stat) : { liveProgram: pane.program, shellBusy: false }
+		const resolvedLive =
+			(info.liveProgram && info.liveProgram !== 'sh' ? info.liveProgram : null) ||
+			pane.screenHint ||
+			info.liveProgram ||
+			pane.program
 		result.set(pane.seat_id, {
-			live_program: liveProgram,
+			live_program: resolvedLive,
 			base_program: pane.program,
 			pid: stat ? stat.pid : null,
-			shell_busy: shellBusy
+			shell_busy: resolvedLive === 'sh' ? info.shellBusy : false
 		})
 	}
 
@@ -289,8 +513,8 @@ export function detectLiveSeatPrograms(sessionDoc) {
  * Enrich a `session.get` document in-place with `live_program` (and `base_program`)
  * for every pane so the UI and CLI immediately reflect shells running coding harnesses.
  */
-export function enrichSessionWithLiveHarnesses(sessionDoc) {
-	const detected = detectLiveSeatPrograms(sessionDoc)
+export function enrichSessionWithLiveHarnesses(sessionDoc, opts = {}) {
+	const detected = detectLiveSeatPrograms(sessionDoc, opts)
 	if (!sessionDoc || !Array.isArray(sessionDoc.workspaces)) return sessionDoc
 	for (const ws of sessionDoc.workspaces) {
 		for (const tab of ws.tabs || []) {

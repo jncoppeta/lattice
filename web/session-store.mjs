@@ -29,6 +29,73 @@ export function saveSessionDoc(doc, filePath = defaultSessionFile()) {
 	fs.renameSync(tmp, filePath)
 }
 
+export function defaultLayoutStateFile() {
+	return path.join(path.dirname(defaultSessionFile()), 'layout-state.json')
+}
+
+export function loadLayoutState(filePath = defaultLayoutStateFile()) {
+	try {
+		const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+		return {
+			version: 1,
+			ui: raw?.ui && typeof raw.ui === 'object' ? raw.ui : { sidebar_width: 240 },
+			tabs: raw?.tabs && typeof raw.tabs === 'object' ? raw.tabs : {},
+			panes: raw?.panes && typeof raw.panes === 'object' ? raw.panes : {},
+			seat_pids: raw?.seat_pids && typeof raw.seat_pids === 'object' ? raw.seat_pids : {}
+		}
+	} catch {
+		return { version: 1, ui: { sidebar_width: 240 }, tabs: {}, panes: {}, seat_pids: {} }
+	}
+}
+
+export function saveLayoutState(state, filePath = defaultLayoutStateFile()) {
+	fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
+	const tmp = `${filePath}.tmp`
+	const payload = {
+		version: 1,
+		ui: state?.ui && typeof state.ui === 'object' ? state.ui : { sidebar_width: 240 },
+		tabs: state?.tabs && typeof state.tabs === 'object' ? state.tabs : {},
+		panes: state?.panes && typeof state.panes === 'object' ? state.panes : {},
+		seat_pids: state?.seat_pids && typeof state.seat_pids === 'object' ? state.seat_pids : {}
+	}
+	fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 })
+	fs.renameSync(tmp, filePath)
+}
+
+export function clampSplitRatio(v, min = 0.15, max = 0.85) {
+	const n = Number(v)
+	if (!Number.isFinite(n)) return 0.5
+	const normalized = n > 1 && n <= 100 ? n / 100 : n
+	return Math.round(Math.max(min, Math.min(max, normalized)) * 1000) / 1000
+}
+
+export function normalizeRatios(raw, count = 0) {
+	let list = Array.isArray(raw)
+		? raw.map(Number)
+		: typeof raw === 'string'
+			? raw
+					.split(/[,\s:/]+/)
+					.filter(Boolean)
+					.map((s) => Number(s.replace(/%$/, '')))
+			: []
+	list = list.filter((n) => Number.isFinite(n) && n > 0)
+	if (list.length === 0) {
+		if (count > 0) return Array.from({ length: count }, () => Math.round((1 / count) * 1000) / 1000)
+		return []
+	}
+	const sum = list.reduce((a, b) => a + b, 0)
+	let norm = list.map((n) => Math.max(0.12, Math.min(0.88, n / sum)))
+	const normSum = norm.reduce((a, b) => a + b, 0)
+	norm = norm.map((n) => Math.round((n / normSum) * 1000) / 1000)
+	if (count > 0 && norm.length !== count) {
+		while (norm.length < count) norm.push(1 / count)
+		if (norm.length > count) norm = norm.slice(0, count)
+		const s2 = norm.reduce((a, b) => a + b, 0)
+		norm = norm.map((n) => Math.round((n / s2) * 1000) / 1000)
+	}
+	return norm
+}
+
 export function renameWorkspaceInDoc(doc, workspaceId, rawName) {
 	const name = String(rawName || '').trim().slice(0, 80)
 	if (!name) throw new Error('workspace name is required')
@@ -135,16 +202,28 @@ export function closeTabInDoc(doc, workspaceId, tabId) {
 	return { ok: true, workspace_id: ws.id, tab_id: tabId, closed_seats: seats }
 }
 
-export function renamePaneInDoc(doc, rawTarget, rawName) {
-	const name = String(rawName || '').trim().slice(0, 80)
-	if (!name) throw new Error('pane name is required')
+export function renamePaneInDoc(doc, rawTarget, rawName, { clear = false } = {}) {
+	const name = String(rawName ?? '').trim().slice(0, 80)
+	if (!clear && !name) throw new Error('pane name is required (or pass clear: true to reset to auto)')
 	const resolved = resolvePaneTarget(doc, rawTarget)
 	if (!resolved) throw new Error(`pane target '${rawTarget}' not found`)
 	const ws = doc.workspaces.find((w) => w.id === resolved.workspace_id)
 	const tab = ws?.tabs.find((t) => t.id === resolved.tab_id)
-	if (!tab) throw new Error(`pane target '${rawTarget}' not found`)
-	tab.name = name
-	return { ok: true, target: resolved.target, tab_id: tab.id, name }
+	const pane = tab?.panes?.find((pn) => pn.id === resolved.pane_id || pn.seat_id === resolved.seat_id)
+	if (!tab || !pane) throw new Error(`pane target '${rawTarget}' not found`)
+	if (clear || !name) {
+		delete pane.name
+	} else {
+		pane.name = name
+	}
+	return {
+		ok: true,
+		target: resolved.target,
+		seat_id: resolved.seat_id,
+		pane_id: pane.id,
+		tab_id: tab.id,
+		name: pane.name || ''
+	}
 }
 
 export function closePaneInDoc(doc, rawTarget) {

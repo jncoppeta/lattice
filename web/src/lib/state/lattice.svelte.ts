@@ -1,6 +1,5 @@
 import type {
 	Agent,
-	AttachmentRef,
 	AuthMeState,
 	Computer,
 	ComputerStatus,
@@ -12,30 +11,24 @@ import type {
 	Pane,
 	PaneKind,
 	PaneLayout,
-	PaneLens,
 	PresenceViewer,
 	PromptDialogState,
 	ServerAgentStatus,
-	StreamEntry,
 	Tab,
 	ToastItem,
-	ViewMode,
 	WorkspaceItem
 } from '$lib/types';
-import {
-	hydrateShellEntries,
-	isShellProgram,
-	trimScreenLines,
-	updateShellTurn,
-	type ActiveShellTurn
-} from '$lib/state/stream';
-import {
-	formatChatAttachmentPrompt,
-	formatTerminalAttachmentPaths,
-	prepareTerminalPaste
-} from '$lib/terminal/clipboard';
 import { normalizeReportedApp, type Osc7501Status } from '$lib/terminal/osc7501';
 import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
+import {
+	createNotificationTracker,
+	DEFAULT_HOLD_MS,
+	initAgentChimeAudio,
+	playAgentChime,
+	upsertNotification,
+	type AgentNotification,
+	type AgentNotificationKind
+} from '$lib/terminal/notifications';
 
 export interface HarnessPreset {
 	harness: HarnessKind;
@@ -56,30 +49,40 @@ export const HARNESS_PRESETS: HarnessPreset[] = [
 type SessionPane = {
 	id: string;
 	seat_id: string;
+	name?: string;
 	cwd?: string;
 	program?: string;
 	live_program?: string;
 	base_program?: string;
+	cols?: number;
+	rows?: number;
 	agent_status?: ServerAgentStatus;
-	screen?: string[];
 };
-type SessionTab = { id: string; name?: string; panes?: SessionPane[] };
+type SessionTab = {
+	id: string;
+	name?: string;
+	layout?: PaneLayout;
+	ratios?: number[];
+	grid_ratios?: { col: number; col_bottom: number; row: number };
+	zoomed_pane?: string | null;
+	panes?: SessionPane[];
+};
 type SessionWorkspace = { id: string; name?: string; cwd?: string; tabs?: SessionTab[] };
-
-function nowTime(): string {
-	return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-}
+type SessionDoc = {
+	ui?: { sidebar_width?: number };
+	workspaces?: SessionWorkspace[];
+};
 
 function harnessOf(program: string): { harness: HarnessKind; model: string; kind: PaneKind } {
 	const norm = String(program || 'sh').trim().toLowerCase();
 	if (norm === 'gemini') {
-		return { harness: 'gemini', model: 'Gemini', kind: 'chat' };
+		return { harness: 'gemini', model: 'Gemini', kind: 'agent' };
 	}
 	const preset = HARNESS_PRESETS.find((item) => item.program === norm);
 	if (!preset || preset.harness === 'terminal') {
 		return { harness: 'terminal', model: 'Terminal', kind: 'shell' };
 	}
-	return { harness: preset.harness, model: preset.model, kind: 'chat' };
+	return { harness: preset.harness, model: preset.model, kind: 'agent' };
 }
 
 const DEFAULT_PROGRAM_TITLES = new Set([
@@ -122,25 +125,6 @@ function normalizeHostToken(mode: 'ssh' | 'opentunnel', raw: string): string {
 	}
 	const noUser = text.includes('@') ? text.slice(text.lastIndexOf('@') + 1) : text;
 	return noUser.split(':')[0];
-}
-
-function loadSavedLens(computerId: string, seatId: string): PaneLens | null {
-	if (typeof window === 'undefined') return null;
-	try {
-		const raw = window.localStorage.getItem(`lattice:lens:${computerId}:${seatId}`);
-		return raw === 'chat' || raw === 'terminal' ? raw : null;
-	} catch {
-		return null;
-	}
-}
-
-function saveLens(computerId: string, seatId: string, lens: PaneLens) {
-	if (typeof window === 'undefined') return;
-	try {
-		window.localStorage.setItem(`lattice:lens:${computerId}:${seatId}`, lens);
-	} catch {
-		/* ignore storage quota errors */
-	}
 }
 
 function loadSavedSelection(): { workspaceId?: string; tabId?: string; paneId?: string } | null {
@@ -209,16 +193,11 @@ function blankWorkspace(): WorkspaceItem {
 		code: 'p',
 		title: 'connecting',
 		kind: 'shell',
-		lens: 'terminal',
 		agent: 'lattice',
 		harness: 'terminal',
 		model: 'Terminal',
 		cwd: '',
-		status: 'idle',
-		thinkingElapsed: 0,
-		tokensUsed: 0,
-		tokensLimit: 0,
-		entries: []
+		status: 'idle'
 	};
 	const tab: Tab = {
 		id: 'pending',
@@ -247,7 +226,6 @@ export class LatticeStore {
 		{ id: 'local', label: 'This computer', tunnelId: 'loopback', isLocal: true, mode: 'local' }
 	]);
 	activeComputerId = $state('local');
-	viewMode = $state<ViewMode>('terminal');
 	sidebarOpen = $state(typeof window === 'undefined' ? true : window.innerWidth > 768);
 	sidebarWidth = $state(
 		typeof window === 'undefined'
@@ -295,6 +273,7 @@ export class LatticeStore {
 	contextMenu = $state<ContextMenuState | null>(null);
 	promptDialog = $state<PromptDialogState | null>(null);
 	toast = $state<ToastItem | null>(null);
+	agentNotifications = $state<AgentNotification[]>([]);
 	mountedTabKeys = $state<string[]>([]);
 	presenceState = $state<WsConnState>('idle');
 	presenceLostAt = $state<number | null>(null);
@@ -305,8 +284,10 @@ export class LatticeStore {
 
 	private static readonly MAX_MOUNTED_TABS = 12;
 	private mountedTabLastUsed = new Map<string, number>();
+	private notifTracker = createNotificationTracker();
 	private prewarmScheduled = false;
 	private lastSessionRev = -1;
+	private sessionRevWaiters = new Set<() => void>();
 	private refreshSeq = 0;
 	private presenceClient: ResilientWebSocket | null = null;
 	private presencePublishQueued = false;
@@ -315,21 +296,15 @@ export class LatticeStore {
 	private refreshInterval: ReturnType<typeof setInterval> | null = null;
 
 	private toastTimer: ReturnType<typeof setTimeout> | null = null;
-	private sockets = new Map<string, WebSocket>();
 	private terminalApis = new Map<
 		string,
 		{
 			sendRawInput: (data: string) => void;
-			sendChatPrompt: (text: string, opts?: { isShell?: boolean }) => void;
+			getVisibleText: () => string;
 			focus: () => void;
 			retryNow?: () => void;
 		}
 	>();
-	private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
-	private screenBuffers = new Map<string, string[]>();
-	private activeTurns = new Map<string, ActiveShellTurn>();
-	private thinkingTimers = new Map<string, ReturnType<typeof setInterval>>();
-	private tuiSettleTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private seq = 0;
 	private refreshing = false;
 
@@ -360,14 +335,21 @@ export class LatticeStore {
 		for (const ws of this.workspaces) {
 			for (const tab of ws.tabs) {
 				for (const [idx, pane] of tab.panes.entries()) {
+					const customName = pane.name?.trim() || '';
 					const baseLabel =
-						pane.harness !== 'terminal' && isDefaultProgramTitle(tab.title)
+						customName ||
+						(pane.harness !== 'terminal' && isDefaultProgramTitle(tab.title)
 							? pane.model
-							: tab.title || pane.agent;
-					const label = tab.panes.length > 1 ? `${baseLabel} ${idx + 1}` : baseLabel;
+							: tab.title || pane.agent);
+					const label = customName
+						? customName
+						: tab.panes.length > 1
+							? `${baseLabel} ${idx + 1}`
+							: baseLabel;
 					list.push({
 						id: pane.id,
 						name: label,
+						customName: customName || undefined,
 						computerId: ws.computerId,
 						kind: pane.kind === 'shell' ? 'shell' : 'agent',
 						harness: pane.harness,
@@ -410,7 +392,7 @@ export class LatticeStore {
 		return computer.isLocal ? '/' : `/api/machines/${computer.id}/`;
 	}
 
-	private async rpc(method: string, params: Record<string, string> = {}) {
+	private async rpc(method: string, params: Record<string, unknown> = {}) {
 		const res = await fetch(`${this.apiPrefix()}api/rpc`, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
@@ -418,22 +400,76 @@ export class LatticeStore {
 			signal: AbortSignal.timeout(10_000)
 		});
 		const text = await res.text();
-		let body: { error?: { message?: string } | string; result?: unknown } = {};
+		let body: {
+			error?: { message?: string; reason?: string; viewers?: PresenceViewer[] } | string;
+			result?: unknown;
+		} = {};
 		try {
 			body = text ? JSON.parse(text) : {};
 		} catch {
 			if (!res.ok) throw new Error(`Remote bridge error (HTTP ${res.status})`);
 			throw new Error('Unexpected non-JSON response from bridge');
 		}
-		if (!res.ok) {
-			const msg = typeof body.error === 'string' ? body.error : body.error?.message || res.statusText;
-			throw new Error(msg || `HTTP ${res.status}`);
-		}
-		if (body.error) {
-			const msg = typeof body.error === 'string' ? body.error : body.error?.message || 'rpc error';
-			throw new Error(msg);
+		if (!res.ok || body.error) {
+			const errObj = typeof body.error === 'object' && body.error ? body.error : null;
+			const msg =
+				typeof body.error === 'string'
+					? body.error
+					: errObj?.message || res.statusText || 'rpc error';
+			const err = new Error(msg || `HTTP ${res.status}`) as Error & {
+				reason?: string;
+				viewers?: PresenceViewer[];
+				status?: number;
+			};
+			if (errObj?.reason) err.reason = errObj.reason;
+			if (Array.isArray(errObj?.viewers)) err.viewers = errObj.viewers;
+			err.status = res.status;
+			throw err;
 		}
 		return body.result;
+	}
+
+	private ensureFallbackRefreshLoop() {
+		// Zero-polling push drives all live updates via /ws/presence (`session_snapshot`).
+		// Only poll as a degraded-WS fallback if the presence WebSocket is offline.
+		if (!this.refreshInterval) {
+			this.refreshInterval = setInterval(() => {
+				if (!this.presenceClient?.isOpen) {
+					void this.refresh({ silent: true });
+				}
+			}, 30000);
+		}
+	}
+
+	/**
+	 * Avoid redundant HTTP `session.get` double-fetches after mutations on local host:
+	 * `/ws/presence` already pushes the authoritative `session_snapshot` in ~1.6ms.
+	 * Falls back cleanly to `refresh()` on remote hosts or if push does not arrive within 80ms.
+	 */
+	private async syncAfterMutation(prevRev: number) {
+		if (!this.activeComputer.isLocal || !this.presenceClient?.isOpen) {
+			await this.refresh();
+			return;
+		}
+		if (this.lastSessionRev > prevRev) return;
+		await new Promise<void>((resolve) => {
+			let settled = false;
+			const done = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				this.sessionRevWaiters.delete(onRev);
+				resolve();
+			};
+			const onRev = () => {
+				if (this.lastSessionRev > prevRev) done();
+			};
+			const timer = setTimeout(done, 80);
+			this.sessionRevWaiters.add(onRev);
+		});
+		if (this.lastSessionRev <= prevRev) {
+			await this.refresh();
+		}
 	}
 
 	async connect() {
@@ -451,16 +487,9 @@ export class LatticeStore {
 
 		await this.loadComputers();
 		await this.refresh();
+		initAgentChimeAudio();
 		this.connectPresence();
-		// Zero-polling push drives all live updates via /ws/presence (`session_snapshot`).
-		// Only poll as a degraded-WS fallback if the presence WebSocket is offline.
-		if (!this.refreshInterval) {
-			this.refreshInterval = setInterval(() => {
-				if (!this.presenceClient?.isOpen) {
-					void this.refresh({ silent: true });
-				}
-			}, 30000);
-		}
+		this.ensureFallbackRefreshLoop();
 	}
 
 	async checkAuth(): Promise<AuthMeState | null> {
@@ -516,7 +545,7 @@ export class LatticeStore {
 							this.viewers = msg.viewers;
 						}
 						if (msg.statuses && typeof msg.statuses === 'object') {
-							this.applyServerAgentStatuses(msg.statuses);
+							this.applyServerAgentStatuses(msg.statuses, true);
 						}
 						if (msg.machines && typeof msg.machines === 'object') {
 							this.applyServerMachineStates(msg.machines);
@@ -525,7 +554,9 @@ export class LatticeStore {
 					} else if (msg.type === 'presence' && Array.isArray(msg.viewers)) {
 						this.viewers = msg.viewers;
 					} else if (msg.type === 'agent_statuses' && msg.statuses && typeof msg.statuses === 'object') {
-						this.applyServerAgentStatuses(msg.statuses);
+						this.applyServerAgentStatuses(msg.statuses, false);
+					} else if (msg.type === 'agent_notification' && msg.notification) {
+						this.receivePushedNotification(msg.notification);
 					} else if (msg.type === 'machine_states' && msg.machines && typeof msg.machines === 'object') {
 						this.applyServerMachineStates(msg.machines);
 					} else if (msg.type === 'session_snapshot' && msg.doc && Array.isArray(msg.doc.workspaces)) {
@@ -536,6 +567,7 @@ export class LatticeStore {
 							this.activeComputerError = null;
 							this.applySessionDoc(msg.doc, msg.focus || null);
 						}
+						for (const fn of Array.from(this.sessionRevWaiters)) fn();
 					}
 				} catch {
 					/* ignore malformed presence frame */
@@ -637,7 +669,7 @@ export class LatticeStore {
 		const pane = this.activePane;
 		if (!workspace || workspace.id === 'pending') return;
 		const active = typeof document === 'undefined' ? true : document.visibilityState === 'visible';
-		const key = `${workspace.id}|${tab.id}|${pane.id}|${pane.lens}|${active ? 1 : 0}`;
+		const key = `${workspace.id}|${tab.id}|${pane.id}|${active ? 1 : 0}`;
 		if (!force && key === this.lastPublishedPresenceKey) return;
 		this.lastPublishedPresenceKey = key;
 		saveSelection(workspace.id, tab.id, pane.id);
@@ -647,7 +679,6 @@ export class LatticeStore {
 			tabId: tab.id,
 			paneId: pane.id,
 			target: `${workspace.code}:${tab.code}:${pane.code}`,
-			lens: pane.lens,
 			active
 		});
 	}
@@ -677,6 +708,46 @@ export class LatticeStore {
 		if (this.presenceClient?.isOpen) {
 			this.presenceClient.sendJson({ type: 'rename', name: clean });
 		}
+	}
+
+	otherViewersOnWorkspace(workspaceId: string): PresenceViewer[] {
+		const myId = this.selfPresence?.sessionId;
+		return this.viewers.filter((v) => v.workspaceId === workspaceId && v.sessionId !== myId);
+	}
+
+	otherViewersOnTab(workspaceId: string, tabId: string): PresenceViewer[] {
+		return this.viewersForTab(workspaceId, tabId, false);
+	}
+
+	otherViewersOnPane(workspaceId: string, tabId: string, paneId: string): PresenceViewer[] {
+		const myId = this.selfPresence?.sessionId;
+		return this.viewers.filter(
+			(v) =>
+				v.sessionId !== myId &&
+				(v.paneId === paneId || (v.workspaceId === workspaceId && v.tabId === tabId))
+		);
+	}
+
+	promptForceClose(opts: {
+		kind: 'workspace' | 'tab' | 'pane';
+		label: string;
+		viewers: { name: string }[];
+		onForce: () => Promise<void>;
+	}) {
+		const names =
+			opts.viewers.length > 0 ? opts.viewers.map((v) => v.name).join(', ') : 'another viewer';
+		this.openPromptDialog({
+			mode: 'confirm',
+			danger: true,
+			title: `Force close ${opts.kind}?`,
+			label: `Force close ${opts.label}`,
+			value: 'confirm',
+			description: `${names} ${opts.viewers.length === 1 ? 'is' : 'are'} currently viewing "${opts.label}". Normal close is blocked until they leave. Only force close if their session is stuck.`,
+			confirmLabel: 'Force close',
+			onConfirm: async () => {
+				await opts.onForce();
+			}
+		});
 	}
 
 	viewersForTab(workspaceId: string, tabId: string, includeSelf = true): PresenceViewer[] {
@@ -709,34 +780,126 @@ export class LatticeStore {
 		this.showToast(`Jumped to ${viewer.name}`);
 	}
 
-	applyServerAgentStatuses(statuses: Record<string, ServerAgentStatus>) {
+	private findPaneLocation(seatId: string): { ws: WorkspaceItem; tab: Tab; pane: Pane } | null {
+		for (const ws of this.workspaces) {
+			for (const tab of ws.tabs) {
+				for (const pane of tab.panes) {
+					if (pane.id === seatId) return { ws, tab, pane };
+				}
+			}
+		}
+		return null;
+	}
+
+	private handleNotificationTransition(
+		seatId: string,
+		nextState: 'idle' | 'working' | 'blocked' | 'done' | 'error',
+		opts: { message?: string; kind?: string; isInitialSeed?: boolean } = {}
+	) {
+		if (opts.isInitialSeed) {
+			this.notifTracker.seed(seatId, nextState);
+			return;
+		}
+		const loc = this.findPaneLocation(seatId);
+		if (!loc) return;
+		const isActivePane =
+			this.activeWorkspaceId === loc.ws.id &&
+			this.activeTab.id === loc.tab.id &&
+			this.activePane.id === loc.pane.id;
+		const res = this.notifTracker.evaluate({
+			seatId,
+			workspaceId: loc.ws.id,
+			workspaceName: loc.ws.name,
+			tabId: loc.tab.id,
+			tabTitle: loc.pane.name || loc.tab.title,
+			target: `${loc.ws.code}:${loc.tab.code}:${loc.pane.code}`,
+			harness: loc.pane.harness,
+			model: loc.pane.model,
+			nextState,
+			message: opts.message,
+			kind: opts.kind,
+			isActivePane,
+			isShell: loc.pane.kind === 'shell'
+		});
+		if (res.dismissBlockedSeatId) {
+			this.agentNotifications = this.agentNotifications.filter(
+				(n) => !(n.seatId === res.dismissBlockedSeatId && n.kind === 'blocked')
+			);
+		}
+		if (res.emit) {
+			this.pushAgentNotification(res.emit);
+		}
+	}
+
+	pushAgentNotification(notif: AgentNotification) {
+		this.agentNotifications = upsertNotification(this.agentNotifications, notif);
+		playAgentChime(notif.kind, `${notif.seatId}:${notif.kind}`);
+	}
+
+	receivePushedNotification(raw: Record<string, unknown>) {
+		const seatId = String(raw.seat_id || raw.seatId || '');
+		const loc = seatId ? this.findPaneLocation(seatId) : null;
+		const kind = (['done', 'blocked', 'error', 'ended'].includes(String(raw.kind || ''))
+			? String(raw.kind)
+			: 'done') as AgentNotificationKind;
+		const now = Date.now();
+		this.pushAgentNotification({
+			id: `notif-push-${now}-${Math.random().toString(36).slice(2, 6)}`,
+			seatId: seatId || `custom-${now}`,
+			workspaceId: String(raw.workspace_id || loc?.ws.id || ''),
+			workspaceName: String(raw.workspace_name || loc?.ws.name || ''),
+			tabId: String(raw.tab_id || loc?.tab.id || ''),
+			tabTitle: String(raw.title || loc?.pane.name || loc?.tab.title || 'Lattice'),
+			target: String(raw.target || (loc ? `${loc.ws.code}:${loc.tab.code}:${loc.pane.code}` : '')),
+			harness: (raw.harness as HarnessKind) || loc?.pane.harness || 'terminal',
+			model: String(raw.model || loc?.pane.model || 'Agent'),
+			kind,
+			headline:
+				String(raw.headline || '') ||
+				(kind === 'done'
+					? 'Finished work'
+					: kind === 'blocked'
+						? 'Needs your input'
+						: kind === 'error'
+							? 'Attention needed'
+							: 'Session ended'),
+			detail: String(raw.message || raw.detail || 'Ready'),
+			durationMs: typeof raw.duration_ms === 'number' ? raw.duration_ms : null,
+			createdAt: now,
+			holdMs: typeof raw.hold_ms === 'number' ? raw.hold_ms : DEFAULT_HOLD_MS[kind],
+			revision: 1
+		});
+	}
+
+	dismissAgentNotification(id: string) {
+		this.agentNotifications = this.agentNotifications.filter((n) => n.id !== id);
+	}
+
+	applyServerAgentStatuses(statuses: Record<string, ServerAgentStatus>, isInitialSeed = false) {
 		for (const [seatId, st] of Object.entries(statuses)) {
 			const pane = this.findPane(seatId);
 			if (!pane || !st) continue;
 			if (st.state === 'working') {
-				if (pane.status !== 'thinking') {
-					pane.status = 'thinking';
-					pane.thinkingElapsed = 0;
-					this.startThinkingTimer(seatId, performance.now());
-				}
+				pane.status = 'thinking';
 				pane.statusMessage = st.message || undefined;
 			} else if (st.state === 'blocked') {
-				this.stopThinkingTimer(seatId);
 				pane.status = 'blocked';
 				pane.statusMessage = st.message || st.kind || 'needs input';
 			} else if (st.state === 'done') {
-				this.stopThinkingTimer(seatId);
 				pane.status = 'done';
 				pane.statusMessage = st.message || undefined;
 			} else if (st.state === 'error') {
-				this.stopThinkingTimer(seatId);
 				pane.status = 'error';
 				pane.statusMessage = st.message || 'error';
 			} else if (st.state === 'idle') {
-				this.stopThinkingTimer(seatId);
 				pane.status = 'idle';
 				pane.statusMessage = undefined;
 			}
+			this.handleNotificationTransition(seatId, st.state, {
+				message: st.message,
+				kind: st.kind,
+				isInitialSeed
+			});
 		}
 	}
 
@@ -806,22 +969,15 @@ export class LatticeStore {
 		await this.checkAuth();
 		this.showToast(`Enrolled ${body.device?.label || 'device'}`);
 		// Reconnect presence with enrolled device color & load workspaces
-		if (this.presenceSocket) {
-			this.presenceSocket.close();
-			this.presenceSocket = null;
+		if (this.presenceClient) {
+			this.presenceClient.dispose();
+			this.presenceClient = null;
 		}
 		await this.loadComputers();
 		await this.refresh();
+		initAgentChimeAudio();
 		this.connectPresence();
-		// Zero-polling push drives all live updates via /ws/presence (`session_snapshot`).
-		// Only poll as a degraded-WS fallback if the presence WebSocket is offline.
-		if (!this.refreshInterval) {
-			this.refreshInterval = setInterval(() => {
-				if (!this.presenceClient?.isOpen) {
-					void this.refresh({ silent: true });
-				}
-			}, 30000);
-		}
+		this.ensureFallbackRefreshLoop();
 		return body.device as EnrolledDevice;
 	}
 
@@ -979,13 +1135,25 @@ export class LatticeStore {
 	}
 
 	private applySessionDoc(
-		doc: { workspaces?: SessionWorkspace[] } | null | undefined,
+		doc: SessionDoc | null | undefined,
 		explicitFocus: { workspaceId?: string; tabId?: string; paneId?: string } | null
 	) {
 		const incoming: SessionWorkspace[] = doc?.workspaces || [];
 		if (incoming.length === 0) return;
-		const prev = new Map(this.workspaces.map((ws) => [ws.id, ws]));
-		this.workspaces = incoming.map((ws) => this.mapWorkspace(ws, prev.get(ws.id)));
+		if (typeof doc?.ui?.sidebar_width === 'number' && Number.isFinite(doc.ui.sidebar_width)) {
+			const serverW = Math.round(Math.max(180, Math.min(480, doc.ui.sidebar_width)));
+			if (serverW !== this.sidebarWidth) {
+				this.sidebarWidth = serverW;
+			}
+		}
+		const prevById = new Map(this.workspaces.map((ws) => [ws.id, ws]));
+		const nextWorkspaces = incoming.map((ws) => this.reconcileWorkspace(ws, prevById.get(ws.id)));
+		const sameWsOrder =
+			nextWorkspaces.length === this.workspaces.length &&
+			nextWorkspaces.every((w, i) => w === this.workspaces[i]);
+		if (!sameWsOrder) {
+			this.workspaces = nextWorkspaces;
+		}
 		if (!this.restoredSessionSelection) {
 			this.restoredSessionSelection = true;
 			const savedSel = loadSavedSelection();
@@ -1012,52 +1180,116 @@ export class LatticeStore {
 			this.pruneMountedTabs();
 			this.touchMountedTab(this.activeWorkspace.id, this.activeTab.id);
 			this.schedulePrewarmOtherWorkspaces();
-			this.syncViewModeFromPane();
 			this.schedulePresencePublish();
 		}
 	}
 
-	private mapWorkspace(ws: SessionWorkspace, prev: WorkspaceItem | undefined): WorkspaceItem {
-		const tabs = (ws.tabs || []).map((tab) => this.mapTab(ws, tab, prev));
-		const active = tabs.find((tab) => tab.id === prev?.activeTabId) ?? tabs[0];
+	/**
+	 * Granular in-place structural reconciliation: preserves existing Svelte `$state` proxy
+	 * identities for untouched workspaces, tabs, and panes so background `session_snapshot`
+	 * broadcasts cause ZERO reactive churn on unaffected TerminalPanes.
+	 */
+	private reconcileWorkspace(ws: SessionWorkspace, prev: WorkspaceItem | undefined): WorkspaceItem {
+		const nextName = ws.name || ws.id;
+		const nextPath = ws.cwd || '';
+		if (prev) {
+			const prevTabsById = new Map(prev.tabs.map((t) => [t.id, t]));
+			const nextTabs = (ws.tabs || []).map((t) => this.reconcileTab(t, prevTabsById.get(t.id)));
+			const sameTabOrder =
+				nextTabs.length === prev.tabs.length &&
+				nextTabs.every((t, i) => t === prev.tabs[i]);
+			if (!sameTabOrder) prev.tabs = nextTabs;
+			if (prev.name !== nextName) prev.name = nextName;
+			if (prev.path !== nextPath) prev.path = nextPath;
+			if (prev.computerId !== this.activeComputerId) prev.computerId = this.activeComputerId;
+			if (!prev.tabs.some((t) => t.id === prev.activeTabId) && prev.tabs[0]) {
+				prev.activeTabId = prev.tabs[0].id;
+			}
+			return prev;
+		}
+		const tabs = (ws.tabs || []).map((tab) => this.reconcileTab(tab, undefined));
 		return {
 			id: ws.id,
 			code: ws.id,
-			name: ws.name || ws.id,
+			name: nextName,
 			computerId: this.activeComputerId,
-			path: ws.cwd || '',
+			path: nextPath,
 			tabs,
-			activeTabId: active.id
+			activeTabId: tabs[0]?.id ?? ''
 		};
 	}
 
-	private mapTab(ws: SessionWorkspace, tab: SessionTab, prevWs: WorkspaceItem | undefined): Tab {
-		const prevTab = prevWs?.tabs.find((item) => item.id === tab.id);
-		const panes = (tab.panes || []).map((pane) => this.mapPane(pane, prevTab));
-		const active = panes.find((pane) => pane.id === prevTab?.activePaneId) ?? panes[0];
-		const kind: PaneKind = panes.some((pane) => pane.kind === 'chat') ? 'chat' : 'shell';
+	private reconcileTab(tab: SessionTab, prevTab: Tab | undefined): Tab {
+		const prevPanesById = prevTab ? new Map(prevTab.panes.map((p) => [p.id, p])) : null;
+		const nextPanes = (tab.panes || []).map((pane) =>
+			this.reconcilePane(pane, prevPanesById?.get(pane.seat_id))
+		);
+		const kind: PaneKind = nextPanes.some((pane) => pane.kind === 'agent') ? 'agent' : 'shell';
 		const rawTitle = tab.name || tab.id;
-		const primary = panes[0];
+		const primary = nextPanes[0];
 		const dynamicTitle =
-			panes.length === 1 && primary && isDefaultProgramTitle(rawTitle)
+			nextPanes.length === 1 && primary && isDefaultProgramTitle(rawTitle)
 				? displayLabelForProgram(primary.agent)
 				: rawTitle;
+		const serverLayout =
+			tab.layout === 'single' || tab.layout === 'split-h' || tab.layout === 'split-v'
+				? tab.layout
+				: undefined;
+		const nextLayout = serverLayout ?? prevTab?.layout ?? (nextPanes.length > 1 ? 'split-h' : 'single');
+		const nextGrid = tab.grid_ratios
+			? {
+					col: tab.grid_ratios.col ?? 0.5,
+					col_bottom: tab.grid_ratios.col_bottom ?? 0.5,
+					row: tab.grid_ratios.row ?? 0.5
+				}
+			: prevTab?.gridRatios;
+		const nextZoomed = tab.zoomed_pane !== undefined ? tab.zoomed_pane : prevTab?.zoomedPane ?? null;
+
+		if (prevTab) {
+			const samePaneOrder =
+				nextPanes.length === prevTab.panes.length &&
+				nextPanes.every((p, i) => p === prevTab.panes[i]);
+			if (!samePaneOrder) prevTab.panes = nextPanes;
+			if (prevTab.title !== dynamicTitle) prevTab.title = dynamicTitle;
+			if (prevTab.kind !== kind) prevTab.kind = kind;
+			if (prevTab.layout !== nextLayout) prevTab.layout = nextLayout;
+			if (Array.isArray(tab.ratios)) {
+				const sameRatios =
+					Array.isArray(prevTab.ratios) &&
+					prevTab.ratios.length === tab.ratios.length &&
+					prevTab.ratios.every((v, i) => v === tab.ratios![i]);
+				if (!sameRatios) prevTab.ratios = tab.ratios;
+			}
+			if (nextGrid) {
+				const pg = prevTab.gridRatios;
+				if (!pg || pg.col !== nextGrid.col || pg.col_bottom !== nextGrid.col_bottom || pg.row !== nextGrid.row) {
+					prevTab.gridRatios = nextGrid;
+				}
+			}
+			if (prevTab.zoomedPane !== nextZoomed) prevTab.zoomedPane = nextZoomed;
+			if (!prevTab.panes.some((p) => p.id === prevTab.activePaneId) && prevTab.panes[0]) {
+				prevTab.activePaneId = prevTab.panes[0].id;
+			}
+			return prevTab;
+		}
+
 		return {
 			id: tab.id,
 			code: tab.id,
 			title: dynamicTitle,
 			kind,
-			layout: prevTab?.layout ?? (panes.length > 1 ? 'split-h' : 'single'),
-			panes,
-			activePaneId: active?.id ?? ''
+			layout: nextLayout,
+			ratios: Array.isArray(tab.ratios) ? tab.ratios : undefined,
+			gridRatios: nextGrid,
+			zoomedPane: nextZoomed,
+			panes: nextPanes,
+			activePaneId: nextPanes[0]?.id ?? ''
 		};
 	}
 
-	private mapPane(pane: SessionPane, prevTab: Tab | undefined): Pane {
+	private reconcilePane(pane: SessionPane, prev: Pane | undefined): Pane {
 		const program = pane.live_program || pane.program || 'sh';
 		const info = harnessOf(program);
-		const prev = prevTab?.panes.find((item) => item.id === pane.seat_id);
-
 		const serverState = pane.agent_status?.state;
 		const mappedStatus: Pane['status'] =
 			serverState === 'working'
@@ -1070,68 +1302,36 @@ export class LatticeStore {
 							? 'error'
 							: 'idle';
 
-		// Preserve existing pane transcript, lens, and live state across background refreshes
-		// while dynamically reflecting live foreground harness transitions (sh <-> codex/opencode/grok/claude/agy)
 		if (prev) {
-			return {
-				...prev,
-				code: pane.id || prev.code,
-				cwd: pane.cwd || prev.cwd,
-				seat: pane.seat_id,
-				agent: program,
-				harness: info.harness,
-				model: info.model,
-				kind: info.kind,
-				status: serverState ? mappedStatus : prev.status,
-				statusMessage: pane.agent_status?.message || prev.statusMessage
-			};
+			const nextCode = pane.id || prev.code;
+			const nextCwd = pane.cwd || prev.cwd;
+			const nextName = pane.name?.trim() || undefined;
+			const nextStatus = serverState ? mappedStatus : prev.status;
+			const nextMsg = pane.agent_status?.message || prev.statusMessage;
+			if (prev.code !== nextCode) prev.code = nextCode;
+			if (prev.name !== nextName) prev.name = nextName;
+			if (prev.cwd !== nextCwd) prev.cwd = nextCwd;
+			if (prev.agent !== program) prev.agent = program;
+			if (prev.harness !== info.harness) prev.harness = info.harness;
+			if (prev.model !== info.model) prev.model = info.model;
+			if (prev.kind !== info.kind) prev.kind = info.kind;
+			if (prev.status !== nextStatus) prev.status = nextStatus;
+			if (prev.statusMessage !== nextMsg) prev.statusMessage = nextMsg;
+			return prev;
 		}
-
-		const rawLines = pane.screen ?? [];
-		if (!this.screenBuffers.has(pane.seat_id) && rawLines.length > 0) {
-			this.screenBuffers.set(pane.seat_id, trimScreenLines(rawLines));
-		}
-
-		let entries: StreamEntry[] = [];
-		if (rawLines.length > 0) {
-			if (isShellProgram(program)) {
-				entries = hydrateShellEntries(pane.seat_id, rawLines);
-			} else {
-				const text = trimScreenLines(rawLines).join('\n');
-				if (text) {
-					entries = [
-						{
-							id: `${pane.seat_id}-screen`,
-							type: 'terminal',
-							timestamp: '',
-							command: program,
-							content: text
-						}
-					];
-				}
-			}
-		}
-
-		// Default to Terminal mode on desktop (like Ovis), respecting any user-picked lens
-		const savedLens = loadSavedLens(this.activeComputerId, pane.seat_id);
-		const lens: PaneLens = savedLens ?? 'terminal';
 
 		return {
 			id: pane.seat_id,
 			code: pane.id || pane.seat_id,
 			title: pane.seat_id,
+			name: pane.name?.trim() || undefined,
 			kind: info.kind,
-			lens,
 			agent: program,
 			harness: info.harness,
 			model: info.model,
 			cwd: pane.cwd || '',
 			status: mappedStatus,
 			statusMessage: pane.agent_status?.message || undefined,
-			thinkingElapsed: 0,
-			tokensUsed: 0,
-			tokensLimit: 0,
-			entries,
 			seat: pane.seat_id
 		};
 	}
@@ -1228,28 +1428,35 @@ export class LatticeStore {
 			pane.status = 'idle';
 			pane.statusMessage = undefined;
 			pane.statusProgress = undefined;
+			this.handleNotificationTransition(seatId, 'idle', { message: osc.message });
 		} else if (osc.state === 'working') {
 			pane.status = 'thinking';
 			pane.statusMessage = osc.message;
 			pane.statusProgress = osc.progress;
+			this.handleNotificationTransition(seatId, 'working', { message: osc.message });
 		} else if (osc.state === 'blocked') {
 			pane.status = 'blocked';
 			pane.statusMessage = osc.message || osc.kind || 'needs input';
 			pane.statusProgress = undefined;
+			this.handleNotificationTransition(seatId, 'blocked', {
+				message: osc.message,
+				kind: osc.kind
+			});
 		} else if (osc.state === 'done') {
 			pane.status = 'done';
 			pane.statusMessage = osc.message;
 			pane.statusProgress = 100;
+			this.handleNotificationTransition(seatId, 'done', { message: osc.message });
 		} else if (osc.state === 'error') {
 			pane.status = 'error';
 			pane.statusMessage = osc.message || 'error';
 			pane.statusProgress = undefined;
+			this.handleNotificationTransition(seatId, 'error', { message: osc.message });
 		}
 	}
 
 	/**
 	 * Immediately promote or revert a pane when a shell launches or exits a coding harness.
-	 * Preserves the user's current Chat/Terminal lens (Ovis `usePaneLens` stability pattern).
 	 */
 	updatePaneLiveProgram(seatId: string, rawProgram: string) {
 		const program = String(rawProgram || 'sh').trim().toLowerCase() || 'sh';
@@ -1263,7 +1470,7 @@ export class LatticeStore {
 				pane.harness = info.harness;
 				pane.model = info.model;
 				pane.kind = info.kind;
-				tab.kind = tab.panes.some((p) => p.kind === 'chat') ? 'chat' : 'shell';
+				tab.kind = tab.panes.some((p) => p.kind === 'agent') ? 'agent' : 'shell';
 				if (tab.panes.length === 1 && isDefaultProgramTitle(tab.title)) {
 					tab.title = displayLabelForProgram(program);
 				}
@@ -1272,7 +1479,7 @@ export class LatticeStore {
 		}
 	}
 
-	setSidebarWidth(px: number) {
+	setSidebarWidth(px: number, persist = false) {
 		const clamped = Math.round(Math.max(180, Math.min(480, px)));
 		this.sidebarWidth = clamped;
 		if (typeof window !== 'undefined') {
@@ -1281,6 +1488,9 @@ export class LatticeStore {
 			} catch {
 				/* ignore */
 			}
+		}
+		if (persist) {
+			void this.rpc('session.ui.set', { sidebar_width: clamped }).catch(() => {});
 		}
 	}
 
@@ -1313,7 +1523,32 @@ export class LatticeStore {
 		const tab = ws?.tabs.find((t) => t.id === tabId);
 		if (!tab) return;
 		tab.layout = layout;
-		this.syncViewModeFromPane();
+		void this.rpc('session.tab.layout', { workspace_id: workspaceId, tab_id: tabId, layout }).catch(() => {});
+	}
+
+	saveTabSplitRatios(
+		workspaceId: string,
+		tabId: string,
+		patch: {
+			layout?: PaneLayout;
+			ratios?: number[];
+			gridRatios?: { col: number; col_bottom: number; row: number };
+		}
+	) {
+		const ws = this.workspaces.find((w) => w.id === workspaceId);
+		const tab = ws?.tabs.find((t) => t.id === tabId);
+		if (tab) {
+			if (patch.layout) tab.layout = patch.layout;
+			if (patch.ratios) tab.ratios = patch.ratios;
+			if (patch.gridRatios) tab.gridRatios = { ...patch.gridRatios };
+		}
+		void this.rpc('session.tab.layout', {
+			workspace_id: workspaceId,
+			tab_id: tabId,
+			...(patch.layout ? { layout: patch.layout } : {}),
+			...(patch.ratios ? { ratios: patch.ratios } : {}),
+			...(patch.gridRatios ? { grid_ratios: patch.gridRatios } : {})
+		}).catch(() => {});
 	}
 
 	syncViewportWidth(width: number) {
@@ -1322,173 +1557,6 @@ export class LatticeStore {
 			this.isMobile = mobile;
 			if (mobile) this.sidebarOpen = false;
 		}
-	}
-
-	private startThinkingTimer(seat: string, startedAt: number) {
-		this.stopThinkingTimer(seat);
-		const timer = setInterval(() => {
-			const pane = this.findPane(seat);
-			if (!pane || pane.status !== 'thinking') {
-				this.stopThinkingTimer(seat);
-				return;
-			}
-			pane.thinkingElapsed = (performance.now() - startedAt) / 1000;
-		}, 100);
-		this.thinkingTimers.set(seat, timer);
-	}
-
-	private stopThinkingTimer(seat: string) {
-		const timer = this.thinkingTimers.get(seat);
-		if (timer) {
-			clearInterval(timer);
-			this.thinkingTimers.delete(seat);
-		}
-	}
-
-	private handleScreenUpdate(seat: string, isInitialSnapshot: boolean) {
-		const pane = this.findPane(seat);
-		if (!pane) return;
-		const lines = this.screenBuffers.get(seat) ?? [];
-
-		if (isShellProgram(pane.agent)) {
-			const turn = this.activeTurns.get(seat);
-			if (turn) {
-				const res = updateShellTurn(turn, lines);
-				if (res.changed) {
-					const entry = pane.entries.find((item) => item.id === turn.responseEntryId);
-					if (entry) {
-						entry.content = res.content;
-					}
-					if (res.done) {
-						pane.status = 'done';
-						pane.thinkingElapsed = (performance.now() - turn.startedAt) / 1000;
-						this.stopThinkingTimer(seat);
-						this.activeTurns.delete(seat);
-					}
-				}
-				return;
-			}
-
-			if (isInitialSnapshot && pane.entries.length === 0) {
-				const hydrated = hydrateShellEntries(seat, lines);
-				if (hydrated.length > 0) {
-					pane.entries = hydrated;
-				}
-			}
-			return;
-		}
-
-		// Non-shell interactive TUI / agent pane in Chat mode
-		const text = trimScreenLines(lines).join('\n');
-		const screenId = `${seat}-screen`;
-		let entry = pane.entries.find((item) => item.id === screenId);
-		if (!entry) {
-			if (text) {
-				pane.entries.push({
-					id: screenId,
-					type: 'terminal',
-					timestamp: nowTime(),
-					command: pane.agent,
-					content: text
-				});
-			}
-		} else {
-			entry.content = text;
-		}
-
-		if (!isInitialSnapshot && pane.status === 'thinking') {
-			const prevSettle = this.tuiSettleTimers.get(seat);
-			if (prevSettle) clearTimeout(prevSettle);
-			this.tuiSettleTimers.set(
-				seat,
-				setTimeout(() => {
-					const p = this.findPane(seat);
-					if (p && p.status === 'thinking') {
-						p.status = 'done';
-						this.stopThinkingTimer(seat);
-					}
-					this.tuiSettleTimers.delete(seat);
-				}, 350)
-			);
-		}
-	}
-
-	/**
-	 * Screen-state WebSocket used by Chat mode for lightweight turn extraction and diffs.
-	 * Terminal mode maintains its own direct `/ws/raw` stream inside `TerminalPane.svelte`.
-	 */
-	attach(pane: Pane | undefined) {
-		if (!pane || pane.id === 'pending' || typeof window === 'undefined') return;
-		const seat = pane.id;
-		const existing = this.sockets.get(seat);
-		if (
-			existing &&
-			(existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)
-		) {
-			return;
-		}
-		const pendingReconnect = this.reconnectTimers.get(seat);
-		if (pendingReconnect) {
-			clearTimeout(pendingReconnect);
-			this.reconnectTimers.delete(seat);
-		}
-
-		const computerIdAtConnect = this.activeComputerId;
-		const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-		const path = `${this.apiPrefix()}ws?seat_id=${encodeURIComponent(seat)}`;
-		const socket = new WebSocket(`${proto}//${location.host}/${path.replace(/^\//, '')}`);
-		this.sockets.set(seat, socket);
-
-		let sawFirstSnapshot = false;
-		socket.addEventListener('message', (ev) => {
-			try {
-				const msg = JSON.parse(String(ev.data));
-				if (msg.type === 'snapshot' && Array.isArray(msg.lines)) {
-					const lines = msg.lines.map((line: string) => String(line).replace(/\s+$/, ''));
-					this.screenBuffers.set(seat, lines);
-					const isInitial = !sawFirstSnapshot;
-					sawFirstSnapshot = true;
-					this.handleScreenUpdate(seat, isInitial);
-				} else if (msg.type === 'diff' && Array.isArray(msg.rows_changed)) {
-					const buf = this.screenBuffers.get(seat) ?? [];
-					for (const change of msg.rows_changed) {
-						const row = Number(change.row);
-						if (!Number.isInteger(row) || row < 0) continue;
-						while (buf.length <= row) buf.push('');
-						buf[row] = String(change.text ?? '').replace(/\s+$/, '');
-					}
-					this.screenBuffers.set(seat, buf);
-					this.handleScreenUpdate(seat, false);
-				} else if (msg.type === 'output' && typeof msg.data === 'string') {
-					const buf = this.screenBuffers.get(seat) ?? [];
-					const joined = `${buf.join('\n')}${msg.data}`;
-					this.screenBuffers.set(seat, joined.split('\n').map((l) => l.replace(/\s+$/, '')));
-					this.handleScreenUpdate(seat, false);
-				} else if (msg.type === 'error') {
-					this.showToast(msg.message || 'seat error');
-				}
-			} catch {
-				/* ignore malformed frame */
-			}
-		});
-
-		socket.addEventListener('close', () => {
-			if (this.sockets.get(seat) === socket) {
-				this.sockets.delete(seat);
-				if (this.activeComputerId === computerIdAtConnect) {
-					const active = this.findPane(seat);
-					if (active && active.lens === 'chat' && this.activeTab.panes.some((p) => p.id === seat)) {
-						const t = setTimeout(() => {
-							this.reconnectTimers.delete(seat);
-							if (this.activeComputerId === computerIdAtConnect) {
-								this.attach(this.findPane(seat));
-							}
-						}, 500);
-						this.reconnectTimers.set(seat, t);
-					}
-				}
-			}
-		});
 	}
 
 	showToast(title: string) {
@@ -1526,7 +1594,6 @@ export class LatticeStore {
 		if (paneChanged && targetPane) targetTab.activePaneId = targetPane.id;
 
 		this.touchMountedTab(ws.id, targetTab.id);
-		this.syncViewModeFromPane();
 
 		if (wsChanged || tabChanged || paneChanged) {
 			this.schedulePresencePublish();
@@ -1551,42 +1618,6 @@ export class LatticeStore {
 
 	focusAgent(agent: Agent) {
 		this.commitSelection(agent.workspaceId, agent.tabId, agent.paneId);
-	}
-
-	private syncViewModeFromPane() {
-		const tab = this.activeTab;
-		const pane = this.activePane;
-		if (!tab || !pane) return;
-		const next: ViewMode = tab.panes.length > 1 && tab.layout !== 'single' ? 'split' : pane.lens;
-		if (this.viewMode !== next) this.viewMode = next;
-	}
-
-	setPaneLens(paneId: string, lens: PaneLens) {
-		const pane = this.findPane(paneId);
-		if (!pane) return;
-		pane.lens = lens;
-		saveLens(this.activeComputerId, pane.id, lens);
-		this.syncViewModeFromPane();
-		this.publishPresenceView();
-	}
-
-	toggleActivePaneLens() {
-		const pane = this.activePane;
-		if (!pane || pane.id === 'pending') return;
-		const next: PaneLens = pane.lens === 'terminal' ? 'chat' : 'terminal';
-		this.setPaneLens(pane.id, next);
-		this.showToast(next === 'terminal' ? 'Terminal mode' : 'Chat mode');
-	}
-
-	setViewMode(mode: ViewMode) {
-		if (mode === 'split') {
-			this.viewMode = 'split';
-			if (this.activeTab.panes.length === 1) void this.addPane('split-h');
-			else this.activeTab.layout = 'split-h';
-			return;
-		}
-		// Flip the active pane's lens directly (Ovis behavior — same live PTY, instant flip)
-		this.setPaneLens(this.activePane.id, mode);
 	}
 
 	getTargetCode(workspaceId: string, tabId?: string, paneId?: string): string {
@@ -1617,8 +1648,9 @@ export class LatticeStore {
 		const trimmed = name.trim();
 		if (!trimmed) return;
 		try {
+			const prevRev = this.lastSessionRev;
 			await this.rpc('session.workspace.open', { name: trimmed });
-			await this.refresh();
+			await this.syncAfterMutation(prevRev);
 			const created = this.workspaces.find((ws) => ws.name === trimmed);
 			if (created) this.selectWorkspace(created.id);
 			this.showToast(`Created ${trimmed}`);
@@ -1628,10 +1660,9 @@ export class LatticeStore {
 	}
 
 	async createTab(
-		kind: PaneKind = 'chat',
+		kind: PaneKind = 'agent',
 		customTitle?: string,
 		programOverride?: string,
-		initialLens?: PaneLens,
 		workspaceIdOverride?: string
 	): Promise<void> {
 		const targetWsId = workspaceIdOverride || this.activeWorkspace.id;
@@ -1639,17 +1670,15 @@ export class LatticeStore {
 		const preset = HARNESS_PRESETS.find((p) => p.program === program);
 		const name = customTitle?.trim() || (preset ? preset.label : kind === 'shell' ? 'shell' : program);
 		try {
-			const created = await this.rpc('session.tab.open', {
+			const prevRev = this.lastSessionRev;
+			const created = (await this.rpc('session.tab.open', {
 				workspace_id: targetWsId,
 				name,
 				program
-			});
-			await this.refresh();
+			})) as { tab_id?: string };
+			await this.syncAfterMutation(prevRev);
 			if (created.tab_id) {
 				this.selectTab(targetWsId, created.tab_id);
-				if (initialLens && this.activePane) {
-					this.setPaneLens(this.activePane.id, initialLens);
-				}
 			}
 			this.showToast(`Opened ${name}`);
 		} catch (err) {
@@ -1661,8 +1690,9 @@ export class LatticeStore {
 		const trimmed = name.trim();
 		if (!trimmed) return;
 		try {
+			const prevRev = this.lastSessionRev;
 			await this.rpc('session.workspace.rename', { workspace_id: workspaceId, name: trimmed });
-			await this.refresh();
+			await this.syncAfterMutation(prevRev);
 			this.showToast(`Renamed workspace to ${trimmed}`);
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not rename workspace');
@@ -1671,24 +1701,51 @@ export class LatticeStore {
 
 	async moveWorkspace(workspaceId: string, direction: 'up' | 'down') {
 		try {
+			const prevRev = this.lastSessionRev;
 			await this.rpc('session.workspace.move', { workspace_id: workspaceId, direction });
-			await this.refresh();
+			await this.syncAfterMutation(prevRev);
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not move workspace');
 		}
 	}
 
-	async closeWorkspace(workspaceId: string) {
+	async closeWorkspace(workspaceId: string, opts: { force?: boolean } = {}) {
 		if (this.workspaces.length <= 1) {
 			this.showToast('Cannot close the last workspace');
 			return;
 		}
+		const ws = this.workspaces.find((w) => w.id === workspaceId);
+		const others = this.otherViewersOnWorkspace(workspaceId);
+		if (!opts.force && others.length > 0) {
+			this.showToast(`In use by ${others.map((v) => v.name).join(', ')} — wait or Force close`);
+			this.promptForceClose({
+				kind: 'workspace',
+				label: ws?.name || workspaceId,
+				viewers: others,
+				onForce: () => this.closeWorkspace(workspaceId, { force: true })
+			});
+			return;
+		}
 		try {
-			await this.rpc('session.workspace.close', { workspace_id: workspaceId });
-			await this.refresh();
-			this.showToast('Closed workspace');
+			const prevRev = this.lastSessionRev;
+			await this.rpc('session.workspace.close', {
+				workspace_id: workspaceId,
+				session_id: this.selfPresence?.sessionId || '',
+				force: Boolean(opts.force)
+			});
+			await this.syncAfterMutation(prevRev);
+			this.showToast(opts.force ? 'Force-closed workspace' : 'Closed workspace');
 		} catch (err) {
-			this.showToast(err instanceof Error ? err.message : 'could not close workspace');
+			const e = err as Error & { reason?: string; viewers?: PresenceViewer[] };
+			if (!opts.force && (e.reason === 'viewer_conflict' || e.status === 409)) {
+				this.promptForceClose({
+					kind: 'workspace',
+					label: ws?.name || workspaceId,
+					viewers: e.viewers || others,
+					onForce: () => this.closeWorkspace(workspaceId, { force: true })
+				});
+			}
+			this.showToast(e instanceof Error ? e.message : 'could not close workspace');
 		}
 	}
 
@@ -1696,12 +1753,13 @@ export class LatticeStore {
 		const trimmed = name.trim();
 		if (!trimmed) return;
 		try {
+			const prevRev = this.lastSessionRev;
 			await this.rpc('session.tab.rename', {
 				workspace_id: workspaceId,
 				tab_id: tabId,
 				name: trimmed
 			});
-			await this.refresh();
+			await this.syncAfterMutation(prevRev);
 			this.showToast(`Renamed to ${trimmed}`);
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not rename tab');
@@ -1714,11 +1772,12 @@ export class LatticeStore {
 		opts: { direction?: 'left' | 'right'; targetWorkspaceId?: string }
 	) {
 		try {
+			const prevRev = this.lastSessionRev;
 			const params: Record<string, string> = { workspace_id: workspaceId, tab_id: tabId };
 			if (opts.direction) params.direction = opts.direction;
 			if (opts.targetWorkspaceId) params.target_workspace_id = opts.targetWorkspaceId;
 			await this.rpc('session.tab.move', params);
-			await this.refresh();
+			await this.syncAfterMutation(prevRev);
 			if (opts.targetWorkspaceId) {
 				this.selectTab(opts.targetWorkspaceId, tabId);
 				const dst = this.workspaces.find((w) => w.id === opts.targetWorkspaceId);
@@ -1729,15 +1788,43 @@ export class LatticeStore {
 		}
 	}
 
-	async closeTab(workspaceId?: string, tabId?: string) {
+	async closeTab(workspaceId?: string, tabId?: string, opts: { force?: boolean } = {}) {
 		const wsId = workspaceId ?? this.activeWorkspace.id;
 		const tId = tabId ?? this.activeTab.id;
+		const ws = this.workspaces.find((w) => w.id === wsId);
+		const tab = ws?.tabs.find((t) => t.id === tId);
+		const others = this.otherViewersOnTab(wsId, tId);
+		if (!opts.force && others.length > 0) {
+			this.showToast(`In use by ${others.map((v) => v.name).join(', ')} — wait or Force close`);
+			this.promptForceClose({
+				kind: 'tab',
+				label: tab?.title || tId,
+				viewers: others,
+				onForce: () => this.closeTab(wsId, tId, { force: true })
+			});
+			return;
+		}
 		try {
-			await this.rpc('session.tab.close', { workspace_id: wsId, tab_id: tId });
-			await this.refresh();
-			this.showToast('Closed tab');
+			const prevRev = this.lastSessionRev;
+			await this.rpc('session.tab.close', {
+				workspace_id: wsId,
+				tab_id: tId,
+				session_id: this.selfPresence?.sessionId || '',
+				force: Boolean(opts.force)
+			});
+			await this.syncAfterMutation(prevRev);
+			this.showToast(opts.force ? 'Force-closed tab' : 'Closed tab');
 		} catch (err) {
-			this.showToast(err instanceof Error ? err.message : 'could not close tab');
+			const e = err as Error & { reason?: string; viewers?: PresenceViewer[] };
+			if (!opts.force && (e.reason === 'viewer_conflict' || e.status === 409)) {
+				this.promptForceClose({
+					kind: 'tab',
+					label: tab?.title || tId,
+					viewers: e.viewers || others,
+					onForce: () => this.closeTab(wsId, tId, { force: true })
+				});
+			}
+			this.showToast(e instanceof Error ? e.message : 'could not close tab');
 		}
 	}
 
@@ -1750,14 +1837,14 @@ export class LatticeStore {
 		const paneKind = kind ?? 'shell';
 		const program = programOverride || (paneKind === 'shell' ? 'sh' : this.preferred.program);
 		try {
-			const created = await this.rpc('session.pane.open', {
+			const prevRev = this.lastSessionRev;
+			const created = (await this.rpc('session.pane.open', {
 				workspace_id: this.activeWorkspace.id,
 				tab_id: tab.id,
 				program
-			});
+			})) as { seat_id?: string };
 			tab.layout = layout === 'single' ? 'split-h' : layout;
-			this.viewMode = 'split';
-			await this.refresh();
+			await this.syncAfterMutation(prevRev);
 			if (created.seat_id) this.focusPane(this.activeWorkspace.id, tab.id, created.seat_id);
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not open pane');
@@ -1766,11 +1853,15 @@ export class LatticeStore {
 
 	async renamePane(target: string, name: string) {
 		const trimmed = name.trim();
-		if (!trimmed) return;
 		try {
-			await this.rpc('session.pane.rename', { target, name: trimmed });
-			await this.refresh();
-			this.showToast(`Renamed to ${trimmed}`);
+			const prevRev = this.lastSessionRev;
+			await this.rpc('session.pane.rename', {
+				target,
+				name: trimmed,
+				clear: trimmed.length === 0
+			});
+			await this.syncAfterMutation(prevRev);
+			this.showToast(trimmed ? `Named pane "${trimmed}"` : 'Reset pane to auto harness name');
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'could not rename pane');
 		}
@@ -1781,6 +1872,7 @@ export class LatticeStore {
 		opts: { direction?: 'left' | 'right'; targetWorkspaceId?: string; index?: number }
 	) {
 		try {
+			const prevRev = this.lastSessionRev;
 			const params: Record<string, string> = { target };
 			if (opts.direction) params.direction = opts.direction;
 			if (opts.targetWorkspaceId) params.target_workspace_id = opts.targetWorkspaceId;
@@ -1788,7 +1880,7 @@ export class LatticeStore {
 				params.index = String(opts.index);
 			}
 			await this.rpc('session.pane.move', params);
-			await this.refresh();
+			await this.syncAfterMutation(prevRev);
 			if (opts.targetWorkspaceId) {
 				const dst = this.workspaces.find((w) => w.id === opts.targetWorkspaceId);
 				this.showToast(`Moved pane to ${dst?.name ?? opts.targetWorkspaceId}`);
@@ -1798,40 +1890,68 @@ export class LatticeStore {
 		}
 	}
 
-	async closePane(paneId?: string) {
+	async closePane(paneId?: string, opts: { force?: boolean } = {}) {
 		const target = paneId ?? this.activePane.id;
+		const loc =
+			this.findPaneLocation(target) ||
+			(() => {
+				for (const ws of this.workspaces) {
+					for (const tab of ws.tabs) {
+						for (const p of tab.panes) {
+							if (`${ws.code}:${tab.code}:${p.code}` === target) return { ws, tab, pane: p };
+						}
+					}
+				}
+				return null;
+			})();
+		const others = loc
+			? this.otherViewersOnPane(loc.ws.id, loc.tab.id, loc.pane.id)
+			: this.viewersForPane(target, false);
+		const label = loc ? loc.tab.title : target;
+		if (!opts.force && others.length > 0) {
+			this.showToast(`In use by ${others.map((v) => v.name).join(', ')} — wait or Force close`);
+			this.promptForceClose({
+				kind: loc && loc.tab.panes.length <= 1 ? 'tab' : 'pane',
+				label,
+				viewers: others,
+				onForce: () => this.closePane(target, { force: true })
+			});
+			return;
+		}
 		try {
-			await this.rpc('session.pane.close', { target });
-			const socket = this.sockets.get(target);
-			if (socket) {
-				socket.close();
-				this.sockets.delete(target);
-			}
-			await this.refresh();
-			this.showToast('Closed pane');
+			const prevRev = this.lastSessionRev;
+			await this.rpc('session.pane.close', {
+				target,
+				session_id: this.selfPresence?.sessionId || '',
+				force: Boolean(opts.force)
+			});
+			await this.syncAfterMutation(prevRev);
+			this.showToast(opts.force ? 'Force-closed pane' : 'Closed pane');
 		} catch (err) {
-			this.showToast(err instanceof Error ? err.message : 'could not close pane');
+			const e = err as Error & { reason?: string; viewers?: PresenceViewer[] };
+			if (!opts.force && (e.reason === 'viewer_conflict' || e.status === 409)) {
+				this.promptForceClose({
+					kind: loc && loc.tab.panes.length <= 1 ? 'tab' : 'pane',
+					label,
+					viewers: e.viewers || others,
+					onForce: () => this.closePane(target, { force: true })
+				});
+			}
+			this.showToast(e instanceof Error ? e.message : 'could not close pane');
 		}
 	}
 
 	clearPane(paneId?: string) {
 		const pane = paneId ? this.activeTab.panes.find((item) => item.id === paneId) : this.activePane;
 		if (!pane) return;
-		this.activeTurns.delete(pane.id);
-		this.stopThinkingTimer(pane.id);
-		pane.status = 'idle';
-		pane.entries = [];
-		this.showToast('Cleared the local transcript');
+		this.sendPaneRawInput(pane.id, '\x0c');
+		this.showToast('Cleared terminal');
 	}
 
 	async copyScreen(paneId?: string, overrideText?: string) {
 		const pane = paneId ? this.activeTab.panes.find((item) => item.id === paneId) : this.activePane;
 		if (!pane) return;
-		const rawBuf = this.screenBuffers.get(pane.id);
-		const text =
-			overrideText ||
-			(rawBuf && rawBuf.length > 0 ? trimScreenLines(rawBuf).join('\n') : '') ||
-			pane.entries.map((entry) => entry.content || '').filter(Boolean).join('\n');
+		const text = overrideText || this.terminalApis.get(pane.id)?.getVisibleText() || '';
 		try {
 			await navigator.clipboard.writeText(text);
 			this.showToast(`Copied ${pane.code}`);
@@ -1842,14 +1962,6 @@ export class LatticeStore {
 
 	selectComputer(computerId: string) {
 		if (!this.computers.some((computer) => computer.id === computerId)) return;
-		for (const timer of this.reconnectTimers.values()) clearTimeout(timer);
-		this.reconnectTimers.clear();
-		for (const timer of this.thinkingTimers.values()) clearInterval(timer);
-		this.thinkingTimers.clear();
-		for (const socket of this.sockets.values()) socket.close();
-		this.sockets.clear();
-		this.screenBuffers.clear();
-		this.activeTurns.clear();
 		this.activeComputerId = computerId;
 		this.activeComputerError = null;
 		this.mountedTabKeys = [];
@@ -2005,15 +2117,16 @@ export class LatticeStore {
 	}
 
 	spawnAgent(agentName: string, kind: 'agent' | 'shell' = 'agent', programOverride?: string) {
-		void this.createTab(kind === 'shell' ? 'shell' : 'chat', agentName, programOverride);
+		void this.createTab(kind, agentName, programOverride);
 	}
 
 	registerTerminalApi(
 		seatId: string,
 		api: {
 			sendRawInput: (data: string) => void;
-			sendChatPrompt: (text: string, opts?: { isShell?: boolean }) => void;
+			getVisibleText: () => string;
 			focus: () => void;
+			retryNow?: () => void;
 		} | null
 	) {
 		if (!api) {
@@ -2023,101 +2136,9 @@ export class LatticeStore {
 		}
 	}
 
-	notePaneOutput(seatId: string, fastSettle = false) {
-		const pane = this.findPane(seatId);
-		if (!pane || pane.status !== 'thinking') return;
-		const existing = this.tuiSettleTimers.get(seatId);
-		if (existing) clearTimeout(existing);
-		const delay = fastSettle ? 650 : isShellProgram(pane.agent) ? 600 : 1200;
-		this.tuiSettleTimers.set(
-			seatId,
-			setTimeout(() => {
-				this.tuiSettleTimers.delete(seatId);
-				const current = this.findPane(seatId);
-				if (current && current.status === 'thinking') {
-					this.stopThinkingTimer(seatId);
-					current.status = 'idle';
-				}
-			}, delay)
-		);
-	}
-
 	sendPaneRawInput(seatId: string, data: string) {
 		if (!data) return;
-		const api = this.terminalApis.get(seatId);
-		if (api) {
-			api.sendRawInput(data);
-			return;
-		}
-		const socket = this.sockets.get(seatId);
-		if (socket && socket.readyState === WebSocket.OPEN) {
-			socket.send(JSON.stringify({ type: 'input', data }));
-		}
-	}
-
-	stopStreaming() {
-		const pane = this.activePane;
-		this.sendPaneRawInput(pane.id, '\u0003');
-		const settle = this.tuiSettleTimers.get(pane.id);
-		if (settle) {
-			clearTimeout(settle);
-			this.tuiSettleTimers.delete(pane.id);
-		}
-		this.activeTurns.delete(pane.id);
-		this.stopThinkingTimer(pane.id);
-		pane.status = 'idle';
-		this.showToast('Sent interrupt (^C)');
-	}
-
-	sendMessage(rawText: string, attachments: AttachmentRef[] = []) {
-		const text = rawText.trim();
-		if (!text && attachments.length === 0) return;
-		const pane = this.activePane;
-		const seat = pane.id;
-		const startedAt = performance.now();
-		const paths = attachments.map((a) => a.path);
-		const shellMode = isShellProgram(pane.agent);
-
-		const wireText =
-			paths.length > 0
-				? shellMode
-					? `${text ? `${text} ` : ''}${formatTerminalAttachmentPaths(paths).trimEnd()}`
-					: formatChatAttachmentPrompt(text, paths, pane.harness)
-				: text;
-
-		const isSlash = /^\/[^\s\r\n]+(?:\s[^\r\n]*)?$/.test(wireText);
-		pane.status = 'thinking';
-		pane.thinkingElapsed = 0;
-		this.startThinkingTimer(seat, startedAt);
-		this.notePaneOutput(seat, isSlash);
-
-		// Preferred fast path: send directly down the live /ws/raw PTY WebSocket (sub-ms RTT)
-		const liveApi = this.terminalApis.get(seat);
-		if (liveApi) {
-			liveApi.sendChatPrompt(wireText, { isShell: shellMode });
-			return;
-		}
-
-		// Fallback if TerminalPane hasn't mounted yet
-		this.attach(pane);
-		const socket = this.sockets.get(seat);
-		const send = () => {
-			if (!socket || socket.readyState !== WebSocket.OPEN) return;
-			if (shellMode) {
-				socket.send(JSON.stringify({ type: 'input', data: `${wireText}\r` }));
-			} else {
-				const isSlash = /^\/[^\s\r\n]+(?:\s[^\r\n]*)?$/.test(wireText);
-				const payload = isSlash ? wireText : prepareTerminalPaste(wireText, true);
-				socket.send(JSON.stringify({ type: 'input', data: payload }));
-				setTimeout(() => {
-					if (socket.readyState === WebSocket.OPEN) {
-						socket.send(JSON.stringify({ type: 'input', data: '\r' }));
-					}
-				}, 110);
-			}
-		};
-		if (socket && socket.readyState === WebSocket.OPEN) send();
-		else socket?.addEventListener('open', send, { once: true });
+		this.terminalApis.get(seatId)?.sendRawInput(data);
 	}
 }
 

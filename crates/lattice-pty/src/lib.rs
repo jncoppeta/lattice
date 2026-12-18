@@ -403,13 +403,28 @@ impl PtyManager {
             cmd.arg(arg);
         }
         cmd.cwd(&spec.cwd);
-        // Mandatory scrubbing of daemon control token (SEC-04) + profile-requested removals
+        // Mandatory scrubbing of daemon control token (SEC-04) + outer mux/server leakage
         cmd.env_remove("LATTICE_CONTROL_TOKEN");
+        for outer in [
+            "HERDR_ENV",
+            "HERDR_PANE_ID",
+            "HERDR_TAB_ID",
+            "HERDR_WORKSPACE_ID",
+            "HERDR_SOCKET_PATH",
+            "HERDR_BIN_PATH",
+            "PORT",
+            "HOST",
+        ] {
+            cmd.env_remove(outer);
+        }
         for k in &spec.env_remove {
             cmd.env_remove(k);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        cmd.env("LATTICE_ENV", "1");
+        cmd.env("TERM_PROGRAM", "lattice");
+        cmd.env("LATTICE_SEAT_ID", &spec.seat_id);
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }

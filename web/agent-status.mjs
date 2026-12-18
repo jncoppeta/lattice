@@ -128,6 +128,8 @@ export function evaluateHarnessStatus({
 		if (
 			/(?:press\s+)?(?:esc|ctrl\+c)\s+(?:again\s+)?to\s+interrupt/i.test(bottom12) ||
 			/\besc\s+interrupt\b/i.test(bottom12) ||
+			/\brunning\s+command\b/i.test(bottom12) ||
+			/\b\d+\s+shells?\b/i.test(bottom8) ||
 			/[■⬝▪▫]{4,}/.test(bottom8) ||
 			/^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S/m.test(bottom8)
 		) {
@@ -225,6 +227,8 @@ export function evaluateHarnessStatus({
 		if (
 			/action required/i.test(title) ||
 			/^\s*┃\s+[0-9a-z]+\s+\([●○]\)\s/m.test(recentText) ||
+			/no,\s*quit\b/i.test(recentText) ||
+			/trust\s+(?:this|the)\s+(?:folder|directory|workspace)/i.test(recentText) ||
 			(/:select/i.test(bottom2) && /ctrl\+o:yolo/i.test(bottom2) && /ctrl\+c:cancel/i.test(bottom2)) ||
 			(/tab:scrollback/i.test(bottom2) && /shift\+x:dismiss/i.test(bottom2))
 		) {
@@ -290,6 +294,45 @@ export class AgentStatusTracker {
 		this.onChange = onChange
 		/** @type {Map<string, any>} */
 		this.seats = new Map()
+		/** @type {Map<string, Set<Function>>} */
+		this.listeners = new Map()
+	}
+
+	/** Event-driven per-seat state subscription (eliminates 80ms polling in waitSeat). */
+	subscribe(seatId, fn) {
+		if (!seatId || typeof fn !== 'function') return () => {}
+		let set = this.listeners.get(seatId)
+		if (!set) {
+			set = new Set()
+			this.listeners.set(seatId, set)
+		}
+		set.add(fn)
+		return () => {
+			const cur = this.listeners.get(seatId)
+			if (!cur) return
+			cur.delete(fn)
+			if (cur.size === 0) this.listeners.delete(seatId)
+		}
+	}
+
+	_emitSeat(seatId) {
+		const set = this.listeners.get(seatId)
+		if (!set || set.size === 0) return
+		const st = this.get(seatId)
+		for (const fn of Array.from(set)) {
+			try {
+				fn(st)
+			} catch {
+				/* ignore listener errors */
+			}
+		}
+	}
+
+	hasWorkingSeats() {
+		for (const e of this.seats.values()) {
+			if (e.state === 'working' || e.state === 'blocked') return true
+		}
+		return false
 	}
 
 	_ensure(seatId) {
@@ -424,6 +467,7 @@ export class AgentStatusTracker {
 		entry.message = nextMsg
 		entry.kind = nextKind
 		entry.updatedAt = t
+		this._emitSeat(seatId)
 		this.onChange?.(this.snapshot())
 		return true
 	}

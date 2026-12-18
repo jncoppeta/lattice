@@ -187,6 +187,37 @@ export function createPresenceHub({ devices = null, getAgentStatuses = null, get
 		}))
 	}
 
+	function getOtherViewersFor({ workspaceId = null, tabId = null, seatId = null, excludeSessionId = null } = {}) {
+		const others = []
+		for (const c of clients.values()) {
+			if (c.closed || c.socket.destroyed) continue
+			if (excludeSessionId && c.sessionId === excludeSessionId) continue
+			let matches = false
+			if (seatId) {
+				// Any other viewer looking at this pane (or viewing the tab containing this pane)
+				matches =
+					c.paneId === seatId ||
+					(Boolean(workspaceId && tabId) && c.workspaceId === workspaceId && c.tabId === tabId)
+			} else if (tabId) {
+				matches = c.workspaceId === workspaceId && c.tabId === tabId
+			} else if (workspaceId) {
+				matches = c.workspaceId === workspaceId
+			}
+			if (matches) {
+				others.push({
+					sessionId: c.sessionId,
+					name: c.name,
+					color: c.color,
+					deviceLabel: c.deviceLabel,
+					workspaceId: c.workspaceId,
+					tabId: c.tabId,
+					paneId: c.paneId
+				})
+			}
+		}
+		return others
+	}
+
 	function countSessionsForDevice(deviceId) {
 		if (!deviceId) return 0
 		let n = 0
@@ -227,6 +258,10 @@ export function createPresenceHub({ devices = null, getAgentStatuses = null, get
 
 	function broadcastMachineStates(machines) {
 		broadcast({ type: 'machine_states', machines })
+	}
+
+	function broadcastNotification(notification) {
+		broadcast({ type: 'agent_notification', notification })
 	}
 
 	function broadcastSessionSnapshot(doc, { rev = 0, event = null, focusTarget = null } = {}) {
@@ -459,10 +494,12 @@ export function createPresenceHub({ devices = null, getAgentStatuses = null, get
 	return {
 		handleUpgrade,
 		snapshotViewers,
+		getOtherViewersFor,
 		countSessionsForDevice,
 		broadcastPresence,
 		broadcastStatuses,
 		broadcastMachineStates,
+		broadcastNotification,
 		broadcastSessionSnapshot,
 		broadcastSessionEvent
 	}

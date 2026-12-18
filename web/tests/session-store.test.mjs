@@ -97,7 +97,11 @@ test('tab rename, reorder, cross-workspace move, and close', () => {
 test('pane rename, reorder within split, move across workspace, and close via w:t:p', () => {
 	const doc = sampleDoc();
 	renamePaneInDoc(doc, 'w1:t2:p3', 'OpenCode Main');
-	assert.equal(doc.workspaces[0].tabs[1].name, 'OpenCode Main');
+	assert.equal(doc.workspaces[0].tabs[1].panes[0].name, 'OpenCode Main');
+	renamePaneInDoc(doc, 'w1:t2:p3', '', { clear: true });
+	assert.equal(doc.workspaces[0].tabs[1].panes[0].name, undefined);
+	renamePaneInDoc(doc, 'w1:t2:p3', 'OpenCode Main');
+	assert.equal(doc.workspaces[0].tabs[1].panes[0].name, 'OpenCode Main');
 
 	movePaneInDoc(doc, 'w1:t1:p2', { direction: 'left' });
 	assert.deepEqual(

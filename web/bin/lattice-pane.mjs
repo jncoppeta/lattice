@@ -14,12 +14,25 @@ import path from 'node:path'
 import readline from 'node:readline'
 import { defaultRuntimeDir } from '../pty-raw.mjs'
 
-const runtimeDir = defaultRuntimeDir()
-const busSockPath = path.join(runtimeDir, 'bus.sock')
+let activeMachine = null
+let activeBusSockPath = process.env.LATTICE_BUS_SOCKET || process.env.LATTICE_SOCKET || path.join(defaultRuntimeDir(), 'bus.sock')
+
+function configureBusTarget(flags) {
+	if (flags.socket) {
+		activeBusSockPath = path.resolve(String(flags.socket))
+	} else if (flags['runtime-dir'] || flags.session) {
+		activeBusSockPath = path.join(
+			defaultRuntimeDir({ runtimeDir: flags['runtime-dir'], session: flags.session }),
+			'bus.sock'
+		)
+	}
+	if (flags.machine) activeMachine = String(flags.machine)
+}
 
 function busCall(method, params = {}, timeoutMs = 35000) {
+	const wireParams = activeMachine ? { _machine: activeMachine, ...params } : params
 	return new Promise((resolve, reject) => {
-		const sock = net.connect(busSockPath)
+		const sock = net.connect(activeBusSockPath)
 		let buf = ''
 		let settled = false
 		const timer = setTimeout(() => {
@@ -40,7 +53,7 @@ function busCall(method, params = {}, timeoutMs = 35000) {
 		}
 
 		sock.on('connect', () => {
-			sock.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })}\n`)
+			sock.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: wireParams })}\n`)
 		})
 		sock.on('data', (chunk) => {
 			buf += chunk.toString('utf8')
@@ -56,7 +69,7 @@ function busCall(method, params = {}, timeoutMs = 35000) {
 			}
 		})
 		sock.on('error', (err) => {
-			done(new Error(`lattice bus unavailable (${busSockPath}): ${err.message}`))
+			done(new Error(`lattice bus unavailable (${activeBusSockPath}): ${err.message}`))
 		})
 	})
 }
@@ -138,7 +151,7 @@ function resolveCurrentFlag(target, flags) {
 
 function runWatchEvents() {
 	return new Promise((resolve, reject) => {
-		const sock = net.connect(busSockPath)
+		const sock = net.connect(activeBusSockPath)
 		let buf = ''
 		sock.on('connect', () => {
 			sock.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'events.subscribe', params: {} })}\n`)
@@ -168,7 +181,7 @@ function runWatchEvents() {
  */
 function runRpcStdio() {
 	return new Promise((resolve, reject) => {
-		const sock = net.connect(busSockPath)
+		const sock = net.connect(activeBusSockPath)
 		let sockBuf = ''
 		sock.on('data', (chunk) => {
 			sockBuf += chunk.toString('utf8')
@@ -381,10 +394,65 @@ const MCP_TOOL_MAP = {
 }
 
 /**
- * Native MCP stdio server (`lattice-pane mcp`) backed by a single persistent `bus.sock`.
+ * Native MCP stdio server (`lattice-pane mcp`) backed by ONE persistent pipelined `bus.sock` connection!
  */
 function runMcpStdio() {
 	return new Promise((resolve) => {
+		const pending = new Map()
+		let busSeq = 0
+		let busSock = null
+		let busBuf = ''
+
+		const ensureBus = () => {
+			if (busSock && !busSock.destroyed) return busSock
+			busSock = net.connect(activeBusSockPath)
+			busSock.setNoDelay?.(true)
+			busSock.on('data', (chunk) => {
+				busBuf += chunk.toString('utf8')
+				let nl
+				while ((nl = busBuf.indexOf('\n')) !== -1) {
+					const line = busBuf.slice(0, nl)
+					busBuf = busBuf.slice(nl + 1)
+					if (!line.trim()) continue
+					try {
+						const msg = JSON.parse(line)
+						const slot = pending.get(msg.id)
+						if (slot) {
+							pending.delete(msg.id)
+							if (msg.error) slot.reject(new Error(msg.error.message || 'rpc error'))
+							else slot.resolve(msg.result)
+						}
+					} catch {
+						/* ignore */
+					}
+				}
+			})
+			busSock.on('close', () => {
+				for (const slot of pending.values()) slot.reject(new Error('bus.sock closed'))
+				pending.clear()
+				busSock = null
+			})
+			busSock.on('error', (err) => {
+				for (const slot of pending.values()) slot.reject(err)
+				pending.clear()
+				busSock = null
+			})
+			return busSock
+		}
+
+		const persistentCall = (method, params = {}) =>
+			new Promise((res, rej) => {
+				const id = ++busSeq
+				const wireParams = activeMachine ? { _machine: activeMachine, ...params } : params
+				pending.set(id, { resolve: res, reject: rej })
+				try {
+					ensureBus().write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params: wireParams })}\n`)
+				} catch (err) {
+					pending.delete(id)
+					rej(err)
+				}
+			})
+
 		const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
 		const reply = (id, result, error = null) => {
 			const msg = error ? { jsonrpc: '2.0', id, error } : { jsonrpc: '2.0', id, result }
@@ -424,9 +492,9 @@ function runMcpStdio() {
 								: toolArgs.kind === 'tab'
 									? 'session.tab.close'
 									: 'session.pane.close'
-						res = await busCall(rpcMethod, toolArgs)
+						res = await persistentCall(rpcMethod, toolArgs)
 					} else if (MCP_TOOL_MAP[toolName]) {
-						res = await busCall(MCP_TOOL_MAP[toolName], toolArgs)
+						res = await persistentCall(MCP_TOOL_MAP[toolName], toolArgs)
 					} else {
 						throw new Error(`unknown tool: ${toolName}`)
 					}
@@ -443,7 +511,10 @@ function runMcpStdio() {
 				reply(id, null, { code: -32601, message: `method not found: ${method}` })
 			}
 		})
-		rl.on('close', () => resolve())
+		rl.on('close', () => {
+			busSock?.destroy()
+			resolve()
+		})
 	})
 }
 
@@ -498,6 +569,27 @@ async function main() {
 	}
 
 	const { flags, pos } = parseFlags(rawArgs.slice(1))
+	configureBusTarget(flags)
+
+	if (cmd === 'bindings') {
+		printOut(await busCall('bindings.info', {}))
+		return
+	}
+	if (cmd === 'notify') {
+		const target = resolveCurrentFlag(pos[0], flags)
+		const message = pos.slice(1).join(' ') || flags.message || 'Finished work'
+		printOut(
+			await busCall('notifications.push', {
+				target,
+				message,
+				kind: flags.kind || 'done',
+				headline: flags.headline || '',
+				title: flags.title || '',
+				harness: flags.harness || ''
+			})
+		)
+		return
+	}
 
 	if (cmd === 'events' || cmd === 'watch') {
 		await runWatchEvents()
@@ -856,8 +948,47 @@ async function main() {
 		return
 	}
 
+	if (cmd === 'resize') {
+		printOut(
+			await busCall('session.pane.resize', {
+				target: resolveCurrentFlag(pos[0], flags),
+				ratio: flags.ratio,
+				width: flags.width,
+				height: flags.height,
+				delta: flags.delta,
+				axis: flags.axis,
+				cols: flags.cols ? Number(flags.cols) : undefined,
+				rows: flags.rows ? Number(flags.rows) : undefined,
+				lens: flags.lens
+			})
+		)
+		return
+	}
+
+	if (cmd === 'session') {
+		const sub = pos[0] || 'state'
+		if (sub === 'state' || sub === 'export' || sub === 'get') {
+			printOut(await busCall('session.state', { fresh: Boolean(flags.fresh) }))
+		} else if (sub === 'apply') {
+			const src = pos[1] || '-'
+			const raw = src === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(src, 'utf8')
+			const spec = JSON.parse(raw)
+			printOut(await busCall('session.apply', { spec }))
+		} else if (sub === 'sidebar') {
+			printOut(await busCall('session.ui.set', { sidebar_width: Number(pos[1] || flags.width || 240) }))
+		} else {
+			throw new Error(`unknown session subcommand: ${sub}`)
+		}
+		return
+	}
+
 	if (cmd === 'close') {
-		printOut(await busCall('session.pane.close', { target: resolveCurrentFlag(pos[0], flags) }))
+		printOut(
+			await busCall('session.pane.close', {
+				target: resolveCurrentFlag(pos[0], flags),
+				force: Boolean(flags.force || flags.f)
+			})
+		)
 		return
 	}
 
@@ -894,7 +1025,12 @@ async function main() {
 				})
 			)
 		} else if (sub === 'close') {
-			printOut(await busCall('session.workspace.close', { workspace_id: pos[1] }))
+			printOut(
+				await busCall('session.workspace.close', {
+					workspace_id: pos[1],
+					force: Boolean(flags.force || flags.f)
+				})
+			)
 		} else if (sub === 'focus') {
 			printOut(
 				await busCall('session.workspace.focus', {
@@ -948,11 +1084,21 @@ async function main() {
 			printOut(
 				await busCall('session.tab.layout', {
 					target: pos[1],
-					layout: pos[2] || flags.layout
+					layout: pos[2] || flags.layout,
+					ratios: flags.ratios,
+					col: flags.col !== undefined ? Number(flags.col) : undefined,
+					col_bottom: flags['col-bottom'] !== undefined ? Number(flags['col-bottom']) : undefined,
+					row: flags.row !== undefined ? Number(flags.row) : undefined
 				})
 			)
 		} else if (sub === 'close') {
-			printOut(await busCall('session.tab.close', { workspace_id: pos[1], tab_id: pos[2] }))
+			printOut(
+				await busCall('session.tab.close', {
+					workspace_id: pos[1],
+					tab_id: pos[2],
+					force: Boolean(flags.force || flags.f)
+				})
+			)
 		} else if (sub === 'focus') {
 			printOut(
 				await busCall('session.tab.focus', {

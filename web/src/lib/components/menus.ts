@@ -7,6 +7,8 @@ export function openWorkspaceMenu(e: MouseEvent, ws: WorkspaceItem, idx: number)
 	const canMoveUp = idx > 0;
 	const canMoveDown = idx < lattice.workspaces.length - 1;
 	const canClose = lattice.workspaces.length > 1;
+	const otherViewers = lattice.otherViewersOnWorkspace(ws.id);
+	const blockedByViewers = otherViewers.length > 0;
 
 	const items: ContextMenuItem[] = [
 		{
@@ -14,7 +16,7 @@ export function openWorkspaceMenu(e: MouseEvent, ws: WorkspaceItem, idx: number)
 			label: 'New tab',
 			onSelect: () => {
 				lattice.selectWorkspace(ws.id);
-				void lattice.createTab('chat', undefined, undefined, 'terminal');
+				void lattice.createTab('shell');
 			}
 		},
 		{
@@ -46,12 +48,28 @@ export function openWorkspaceMenu(e: MouseEvent, ws: WorkspaceItem, idx: number)
 		{
 			id: 'ws-close',
 			label: 'Close workspace',
+			shortcut: blockedByViewers ? `In use (${otherViewers.length})` : undefined,
 			danger: true,
-			disabled: !canClose,
+			disabled: !canClose || blockedByViewers,
 			dividerBefore: true,
 			onSelect: () => lattice.closeWorkspace(ws.id)
 		}
 	];
+
+	if (canClose && blockedByViewers) {
+		items.push({
+			id: 'ws-force-close',
+			label: 'Force close workspace…',
+			danger: true,
+			onSelect: () =>
+				lattice.promptForceClose({
+					kind: 'workspace',
+					label: ws.name,
+					viewers: otherViewers,
+					onForce: () => lattice.closeWorkspace(ws.id, { force: true })
+				})
+		});
+	}
 
 	lattice.openContextMenu({
 		x: e.clientX,
@@ -68,7 +86,8 @@ export function openTabMenu(e: MouseEvent, ws: WorkspaceItem, tab: Tab, idx: num
 	const canMoveLeft = idx > 0;
 	const canMoveRight = idx < ws.tabs.length - 1;
 	const canClose = ws.tabs.length > 1 || lattice.workspaces.length > 1;
-	const primaryPane = tab.panes.find((p) => p.id === tab.activePaneId) ?? tab.panes[0];
+	const otherViewers = lattice.otherViewersOnTab(ws.id, tab.id);
+	const blockedByViewers = otherViewers.length > 0;
 	const otherWorkspaces = lattice.workspaces.filter((w) => w.id !== ws.id);
 
 	const items: ContextMenuItem[] = [
@@ -86,18 +105,6 @@ export function openTabMenu(e: MouseEvent, ws: WorkspaceItem, tab: Tab, idx: num
 			}
 		}
 	];
-
-	if (primaryPane) {
-		items.push({
-			id: 'tab-lens',
-			label: primaryPane.lens === 'terminal' ? 'Switch to Chat mode' : 'Switch to Terminal mode',
-			shortcut: 'Ctrl+Shift+J',
-			onSelect: () => {
-				lattice.selectTab(ws.id, tab.id);
-				lattice.setPaneLens(primaryPane.id, primaryPane.lens === 'terminal' ? 'chat' : 'terminal');
-			}
-		});
-	}
 
 	items.push(
 		{
@@ -144,11 +151,27 @@ export function openTabMenu(e: MouseEvent, ws: WorkspaceItem, tab: Tab, idx: num
 	items.push({
 		id: 'tab-close',
 		label: 'Close tab',
+		shortcut: blockedByViewers ? `In use (${otherViewers.length})` : undefined,
 		danger: true,
-		disabled: !canClose,
+		disabled: !canClose || blockedByViewers,
 		dividerBefore: true,
 		onSelect: () => lattice.closeTab(ws.id, tab.id)
 	});
+
+	if (canClose && blockedByViewers) {
+		items.push({
+			id: 'tab-force-close',
+			label: 'Force close tab…',
+			danger: true,
+			onSelect: () =>
+				lattice.promptForceClose({
+					kind: 'tab',
+					label: tab.title,
+					viewers: otherViewers,
+					onForce: () => lattice.closeTab(ws.id, tab.id, { force: true })
+				})
+		});
+	}
 
 	lattice.openContextMenu({
 		x: e.clientX,
@@ -165,7 +188,7 @@ export function openPaneMenu(
 	tab: Tab,
 	pane: Pane,
 	paneIdx: number,
-	extras?: { onAttachImage?: () => void; onPaste?: () => void }
+	extras?: { onAttachImage?: () => void; onPaste?: () => void; sourceId?: string }
 ) {
 	e.preventDefault();
 	e.stopPropagation();
@@ -174,6 +197,8 @@ export function openPaneMenu(
 	const canMoveRight = tab.panes.length > 1 && paneIdx < tab.panes.length - 1;
 	const canClose =
 		tab.panes.length > 1 || ws.tabs.length > 1 || lattice.workspaces.length > 1;
+	const otherViewers = lattice.otherViewersOnPane(ws.id, tab.id, pane.id);
+	const blockedByViewers = otherViewers.length > 0;
 	const otherWorkspaces = lattice.workspaces.filter((w) => w.id !== ws.id);
 
 	const items: ContextMenuItem[] = [
@@ -183,23 +208,18 @@ export function openPaneMenu(
 			onSelect: () => lattice.focusPane(ws.id, tab.id, pane.id)
 		},
 		{
-			id: 'pane-lens',
-			label: pane.lens === 'terminal' ? 'Switch to Chat mode' : 'Switch to Terminal mode',
-			shortcut: 'Ctrl+Shift+J',
-			onSelect: () => {
-				lattice.focusPane(ws.id, tab.id, pane.id);
-				lattice.setPaneLens(pane.id, pane.lens === 'terminal' ? 'chat' : 'terminal');
-			}
-		},
-		{
 			id: 'pane-rename',
-			label: 'Rename',
+			label: pane.name ? 'Rename pane label' : 'Assign pane name',
 			onSelect: () => {
+				const autoLabel = pane.model === 'Terminal' ? 'shell' : pane.model;
 				lattice.openPromptDialog({
-					title: 'Rename pane',
-					label: 'Name',
-					value: tab.title,
-					confirmLabel: 'Rename',
+					title: 'Assign permanent pane name',
+					label: 'Pane name / label',
+					description: `Persists across restarts and is searchable from CLI & palette. Leave blank to auto-label (${autoLabel}).`,
+					value: pane.name || '',
+					placeholder: `Auto (${autoLabel})`,
+					confirmLabel: 'Save',
+					allowEmpty: true,
 					onConfirm: (next) => lattice.renamePane(target, next)
 				});
 			}
@@ -319,17 +339,40 @@ export function openPaneMenu(
 		{
 			id: 'pane-close',
 			label: tab.panes.length > 1 ? 'Close pane' : 'Close tab / delete agent',
+			shortcut: blockedByViewers ? `In use (${otherViewers.length})` : undefined,
 			danger: true,
-			disabled: !canClose,
+			disabled: !canClose || blockedByViewers,
 			onSelect: () => lattice.closePane(target)
 		}
 	);
 
+	if (canClose && blockedByViewers) {
+		items.push({
+			id: 'pane-force-close',
+			label: tab.panes.length > 1 ? 'Force close pane…' : 'Force close tab…',
+			danger: true,
+			onSelect: () =>
+				lattice.promptForceClose({
+					kind: tab.panes.length > 1 ? 'pane' : 'tab',
+					label: tab.title,
+					viewers: otherViewers,
+					onForce: () => lattice.closePane(target, { force: true })
+				})
+		});
+	}
+
 	lattice.openContextMenu({
 		x: e.clientX,
 		y: e.clientY,
-		title: tab.panes.length > 1 ? `${tab.title} ${paneIdx + 1}` : tab.title,
+		title:
+			pane.name ||
+			(tab.panes.length > 1
+				? `${pane.model === 'Terminal' ? 'shell' : pane.model} ${paneIdx + 1}`
+				: /^(shell|sh|terminal)$/i.test(tab.title.trim()) && pane.harness !== 'terminal'
+					? pane.model
+					: tab.title),
 		subtitle: target,
+		sourceId: extras?.sourceId,
 		items
 	});
 }

@@ -5,7 +5,6 @@
 		Copy,
 		Folder,
 		Link2,
-		MessageSquare,
 		Search,
 		Terminal,
 		X
@@ -26,23 +25,12 @@
 		label: string;
 		hint: string;
 		group: string;
-		icon: 'workspace' | 'agent' | 'chat' | 'shell' | 'split' | 'copy' | 'tunnel';
+		icon: 'workspace' | 'agent' | 'shell' | 'split' | 'copy' | 'tunnel';
 		run: () => void;
 	}
 
 	let items = $derived.by(() => {
 		const list: CommandItem[] = [
-			{
-				id: 'act-toggle-lens',
-				label:
-					lattice.activePane.lens === 'terminal'
-						? 'Switch active pane to Chat mode'
-						: 'Switch active pane to Terminal TUI mode',
-				hint: 'Ctrl+Shift+J',
-				group: 'Actions',
-				icon: lattice.activePane.lens === 'terminal' ? 'chat' : 'shell',
-				run: () => lattice.toggleActivePaneLens()
-			},
 			...HARNESS_PRESETS.map((preset) => ({
 				id: `act-new-${preset.program}`,
 				label: `New ${preset.label} tab`,
@@ -51,10 +39,9 @@
 				icon: (preset.harness === 'terminal' ? 'shell' : 'agent') as CommandItem['icon'],
 				run: () =>
 					void lattice.createTab(
-						preset.harness === 'terminal' ? 'shell' : 'chat',
+						preset.harness === 'terminal' ? 'shell' : 'agent',
 						preset.label,
-						preset.program,
-						'terminal'
+						preset.program
 					)
 			})),
 			{
@@ -86,10 +73,14 @@
 		];
 
 		for (const agent of lattice.agents) {
+			const ws = lattice.workspaces.find((w) => w.id === agent.workspaceId);
+			const subtitle = [agent.model, ws?.name, lattice.getAgentTargetCode(agent)]
+				.filter(Boolean)
+				.join(' · ');
 			list.push({
 				id: `agent-${agent.id}`,
-				label: `Jump to agent: ${agent.name}`,
-				hint: lattice.getAgentTargetCode(agent),
+				label: agent.customName ? `${agent.customName} (${agent.model})` : `Jump to agent: ${agent.name}`,
+				hint: subtitle,
 				group: 'Agents',
 				icon: 'agent',
 				run: () => lattice.focusAgent(agent)
@@ -109,12 +100,29 @@
 
 		const q = query.trim().toLowerCase();
 		if (!q) return list;
-		return list.filter(
-			(item) =>
-				item.label.toLowerCase().includes(q) ||
-				item.hint.toLowerCase().includes(q) ||
-				item.group.toLowerCase().includes(q)
-		);
+		const scoreText = (hay: string): number => {
+			const h = hay.toLowerCase();
+			if (!h) return 0;
+			if (h === q) return 100;
+			if (h.startsWith(q)) return 85;
+			if (h.includes(q)) return 70;
+			const tokens = q.split(/\s+/).filter(Boolean);
+			if (tokens.length > 1 && tokens.every((t) => h.includes(t))) return 60;
+			let qi = 0;
+			const compact = q.replace(/\s+/g, '');
+			for (let i = 0; i < h.length && qi < compact.length; i++) {
+				if (h[i] === compact[qi]) qi++;
+			}
+			return qi === compact.length ? 45 : 0;
+		};
+		return list
+			.map((item) => ({
+				item,
+				score: Math.max(scoreText(item.label), scoreText(item.hint) * 0.9, scoreText(item.group) * 0.5)
+			}))
+			.filter((x) => x.score > 0)
+			.sort((a, b) => b.score - a.score)
+			.map((x) => x.item);
 	});
 
 	function execute(item: CommandItem) {
@@ -188,10 +196,8 @@
 									<Columns2 class="h-3.5 w-3.5 text-ink-muted" />
 								{:else if item.icon === 'copy'}
 									<Copy class="h-3.5 w-3.5 text-ink-muted" />
-								{:else if item.icon === 'tunnel'}
-									<Link2 class="h-3.5 w-3.5 text-ink-muted" />
 								{:else}
-									<MessageSquare class="h-3.5 w-3.5 text-ink-muted" />
+									<Link2 class="h-3.5 w-3.5 text-ink-muted" />
 								{/if}
 								<span>{item.label}</span>
 							</div>
