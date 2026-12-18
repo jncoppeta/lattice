@@ -6,7 +6,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use lattice_core::utc::UtcDateTime;
 use lattice_core::domain::{
     ArtifactRef, BUILTIN_HARNESS_PROFILES, BundleGraphCycleGuard, BundleGraphEdge,
     BundleGraphNode, BundleGraphSnapshot, BundleSummary, DurableMessage, HarnessProfile,
@@ -156,7 +156,7 @@ impl Storage {
         if current_ver < STORAGE_SCHEMA_VERSION {
             if existed && current_ver > 0 {
                 fs::create_dir_all(&backup_dir)?;
-                let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+                let ts = UtcDateTime::now().to_compact();
                 let backup_file = backup_dir.join(format!("lattice-v{current_ver}-{ts}.db"));
                 conn.execute(&format!("VACUUM INTO '{}'", backup_file.display()), [])?;
                 fs::set_permissions(&backup_file, fs::Permissions::from_mode(0o600))?;
@@ -2166,7 +2166,7 @@ impl Storage {
         schedule::delete_schedule_conn(&self.conn, schedule_id)
     }
 
-    pub fn list_due_schedules(&self, now: DateTime<Utc>) -> Result<Vec<CronSchedule>, StorageError> {
+    pub fn list_due_schedules(&self, now: UtcDateTime) -> Result<Vec<CronSchedule>, StorageError> {
         schedule::list_due_schedules_conn(&self.conn, now)
     }
 
@@ -2174,7 +2174,7 @@ impl Storage {
         &mut self,
         schedule_id: &str,
         run_id: &str,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
     ) -> Result<(), StorageError> {
         schedule::mark_schedule_triggered_conn(&self.conn, schedule_id, run_id, now)
     }
@@ -2254,7 +2254,7 @@ impl MemoryStore for Storage {
 }
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    UtcDateTime::now().to_rfc3339()
 }
 
 /// Derives a crisp 1-2 word task description from a Bundle Run's inputs for sidebar display.
@@ -2320,7 +2320,6 @@ fn summarize_run_task_short(inputs: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Timelike;
     use lattice_core::validate::SchemaRegistry;
 
     #[test]
@@ -2466,7 +2465,7 @@ mod tests {
 
         // Cron parser & schedule CRUD
         let parsed = ParsedCron::parse("0 */6 * * *").unwrap();
-        let next = parsed.next_after(Utc::now()).unwrap();
+        let next = parsed.next_after(UtcDateTime::now()).unwrap();
         assert_eq!(next.minute(), 0);
         assert!(ParsedCron::parse("bad cron").is_err());
 

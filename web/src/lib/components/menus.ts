@@ -1,0 +1,398 @@
+import type { Agent, Computer, ContextMenuItem, Pane, Tab, WorkspaceItem } from '$lib/types';
+import { lattice } from '$lib/state/lattice.svelte';
+
+export function openWorkspaceMenu(e: MouseEvent, ws: WorkspaceItem, idx: number) {
+	e.preventDefault();
+	e.stopPropagation();
+	const canMoveUp = idx > 0;
+	const canMoveDown = idx < lattice.workspaces.length - 1;
+	const canClose = lattice.workspaces.length > 1;
+
+	const items: ContextMenuItem[] = [
+		{
+			id: 'ws-new-tab',
+			label: 'New tab',
+			onSelect: () => {
+				lattice.selectWorkspace(ws.id);
+				void lattice.createTab('chat', undefined, undefined, 'terminal');
+			}
+		},
+		{
+			id: 'ws-rename',
+			label: 'Rename workspace',
+			onSelect: () => {
+				lattice.openPromptDialog({
+					title: 'Rename workspace',
+					label: 'Workspace name',
+					value: ws.name,
+					confirmLabel: 'Rename',
+					onConfirm: (next) => lattice.renameWorkspace(ws.id, next)
+				});
+			}
+		},
+		{
+			id: 'ws-move-up',
+			label: 'Move up',
+			disabled: !canMoveUp,
+			dividerBefore: true,
+			onSelect: () => lattice.moveWorkspace(ws.id, 'up')
+		},
+		{
+			id: 'ws-move-down',
+			label: 'Move down',
+			disabled: !canMoveDown,
+			onSelect: () => lattice.moveWorkspace(ws.id, 'down')
+		},
+		{
+			id: 'ws-close',
+			label: 'Close workspace',
+			danger: true,
+			disabled: !canClose,
+			dividerBefore: true,
+			onSelect: () => lattice.closeWorkspace(ws.id)
+		}
+	];
+
+	lattice.openContextMenu({
+		x: e.clientX,
+		y: e.clientY,
+		title: ws.name,
+		subtitle: ws.code,
+		items
+	});
+}
+
+export function openTabMenu(e: MouseEvent, ws: WorkspaceItem, tab: Tab, idx: number) {
+	e.preventDefault();
+	e.stopPropagation();
+	const canMoveLeft = idx > 0;
+	const canMoveRight = idx < ws.tabs.length - 1;
+	const canClose = ws.tabs.length > 1 || lattice.workspaces.length > 1;
+	const primaryPane = tab.panes.find((p) => p.id === tab.activePaneId) ?? tab.panes[0];
+	const otherWorkspaces = lattice.workspaces.filter((w) => w.id !== ws.id);
+
+	const items: ContextMenuItem[] = [
+		{
+			id: 'tab-rename',
+			label: 'Rename tab',
+			onSelect: () => {
+				lattice.openPromptDialog({
+					title: 'Rename tab',
+					label: 'Tab name',
+					value: tab.title,
+					confirmLabel: 'Rename',
+					onConfirm: (next) => lattice.renameTab(ws.id, tab.id, next)
+				});
+			}
+		}
+	];
+
+	if (primaryPane) {
+		items.push({
+			id: 'tab-lens',
+			label: primaryPane.lens === 'terminal' ? 'Switch to Chat mode' : 'Switch to Terminal mode',
+			shortcut: 'Ctrl+Shift+J',
+			onSelect: () => {
+				lattice.selectTab(ws.id, tab.id);
+				lattice.setPaneLens(primaryPane.id, primaryPane.lens === 'terminal' ? 'chat' : 'terminal');
+			}
+		});
+	}
+
+	items.push(
+		{
+			id: 'tab-split',
+			label: 'Split right',
+			dividerBefore: true,
+			onSelect: () => {
+				lattice.selectTab(ws.id, tab.id);
+				void lattice.addPane('split-h');
+			}
+		},
+		{
+			id: 'tab-move-left',
+			label: 'Move left',
+			disabled: !canMoveLeft,
+			dividerBefore: true,
+			onSelect: () => lattice.moveTab(ws.id, tab.id, { direction: 'left' })
+		},
+		{
+			id: 'tab-move-right',
+			label: 'Move right',
+			disabled: !canMoveRight,
+			onSelect: () => lattice.moveTab(ws.id, tab.id, { direction: 'right' })
+		}
+	);
+
+	if (otherWorkspaces.length > 0) {
+		items.push({
+			id: 'tab-move-ws-header',
+			label: '',
+			dividerBefore: true,
+			sectionLabel: 'Move to workspace'
+		});
+		for (const dst of otherWorkspaces) {
+			items.push({
+				id: `tab-move-ws-${dst.id}`,
+				label: dst.name,
+				shortcut: dst.code,
+				onSelect: () => lattice.moveTab(ws.id, tab.id, { targetWorkspaceId: dst.id })
+			});
+		}
+	}
+
+	items.push({
+		id: 'tab-close',
+		label: 'Close tab',
+		danger: true,
+		disabled: !canClose,
+		dividerBefore: true,
+		onSelect: () => lattice.closeTab(ws.id, tab.id)
+	});
+
+	lattice.openContextMenu({
+		x: e.clientX,
+		y: e.clientY,
+		title: tab.title,
+		subtitle: `${ws.code}:${tab.code}`,
+		items
+	});
+}
+
+export function openPaneMenu(
+	e: MouseEvent,
+	ws: WorkspaceItem,
+	tab: Tab,
+	pane: Pane,
+	paneIdx: number,
+	extras?: { onAttachImage?: () => void; onPaste?: () => void }
+) {
+	e.preventDefault();
+	e.stopPropagation();
+	const target = `${ws.code}:${tab.code}:${pane.code}`;
+	const canMoveLeft = tab.panes.length > 1 && paneIdx > 0;
+	const canMoveRight = tab.panes.length > 1 && paneIdx < tab.panes.length - 1;
+	const canClose =
+		tab.panes.length > 1 || ws.tabs.length > 1 || lattice.workspaces.length > 1;
+	const otherWorkspaces = lattice.workspaces.filter((w) => w.id !== ws.id);
+
+	const items: ContextMenuItem[] = [
+		{
+			id: 'pane-focus',
+			label: 'Focus pane',
+			onSelect: () => lattice.focusPane(ws.id, tab.id, pane.id)
+		},
+		{
+			id: 'pane-lens',
+			label: pane.lens === 'terminal' ? 'Switch to Chat mode' : 'Switch to Terminal mode',
+			shortcut: 'Ctrl+Shift+J',
+			onSelect: () => {
+				lattice.focusPane(ws.id, tab.id, pane.id);
+				lattice.setPaneLens(pane.id, pane.lens === 'terminal' ? 'chat' : 'terminal');
+			}
+		},
+		{
+			id: 'pane-rename',
+			label: 'Rename',
+			onSelect: () => {
+				lattice.openPromptDialog({
+					title: 'Rename pane',
+					label: 'Name',
+					value: tab.title,
+					confirmLabel: 'Rename',
+					onConfirm: (next) => lattice.renamePane(target, next)
+				});
+			}
+		}
+	];
+
+	if (extras?.onAttachImage || extras?.onPaste) {
+		if (extras.onAttachImage) {
+			items.push({
+				id: 'pane-attach-image',
+				label: 'Attach image…',
+				dividerBefore: true,
+				onSelect: extras.onAttachImage
+			});
+		}
+		if (extras.onPaste) {
+			items.push({
+				id: 'pane-paste',
+				label: 'Paste clipboard',
+				onSelect: extras.onPaste
+			});
+		}
+	}
+
+	if (tab.panes.length > 1) {
+		items.push({
+			id: 'pane-switch-header',
+			label: '',
+			dividerBefore: true,
+			sectionLabel: 'Switch split pane'
+		});
+		for (const [i, sibling] of tab.panes.entries()) {
+			items.push({
+				id: `pane-switch-${sibling.id}`,
+				label: `${sibling.model} (${i + 1}/${tab.panes.length})`,
+				disabled: sibling.id === pane.id,
+				onSelect: () => lattice.focusPane(ws.id, tab.id, sibling.id)
+			});
+		}
+	}
+
+	items.push(
+		{
+			id: 'pane-split-h',
+			label: 'Split right',
+			dividerBefore: true,
+			onSelect: () => {
+				lattice.focusPane(ws.id, tab.id, pane.id);
+				void lattice.addPane('split-h');
+			}
+		},
+		{
+			id: 'pane-split-v',
+			label: 'Split down',
+			onSelect: () => {
+				lattice.focusPane(ws.id, tab.id, pane.id);
+				void lattice.addPane('split-v');
+			}
+		}
+	);
+
+	if (tab.panes.length > 1) {
+		items.push({
+			id: 'pane-toggle-split-dir',
+			label:
+				tab.layout === 'split-v'
+					? 'Arrange side-by-side (horizontal)'
+					: 'Arrange stacked (vertical)',
+			onSelect: () => {
+				lattice.setTabLayout(ws.id, tab.id, tab.layout === 'split-v' ? 'split-h' : 'split-v');
+			}
+		});
+	}
+
+	if (tab.panes.length > 1) {
+		items.push(
+			{
+				id: 'pane-move-left',
+				label: 'Move pane left',
+				disabled: !canMoveLeft,
+				dividerBefore: true,
+				onSelect: () => lattice.movePane(target, { direction: 'left' })
+			},
+			{
+				id: 'pane-move-right',
+				label: 'Move pane right',
+				disabled: !canMoveRight,
+				onSelect: () => lattice.movePane(target, { direction: 'right' })
+			}
+		);
+	}
+
+	if (otherWorkspaces.length > 0) {
+		items.push({
+			id: 'pane-move-ws-header',
+			label: '',
+			dividerBefore: true,
+			sectionLabel: 'Move to workspace'
+		});
+		for (const dst of otherWorkspaces) {
+			items.push({
+				id: `pane-move-ws-${dst.id}`,
+				label: dst.name,
+				shortcut: dst.code,
+				onSelect: () => lattice.movePane(target, { targetWorkspaceId: dst.id })
+			});
+		}
+	}
+
+	items.push(
+		{
+			id: 'pane-clear',
+			label: 'Clear transcript',
+			dividerBefore: true,
+			onSelect: () => lattice.clearPane(pane.id)
+		},
+		{
+			id: 'pane-close',
+			label: tab.panes.length > 1 ? 'Close pane' : 'Close tab / delete agent',
+			danger: true,
+			disabled: !canClose,
+			onSelect: () => lattice.closePane(target)
+		}
+	);
+
+	lattice.openContextMenu({
+		x: e.clientX,
+		y: e.clientY,
+		title: tab.panes.length > 1 ? `${tab.title} ${paneIdx + 1}` : tab.title,
+		subtitle: target,
+		items
+	});
+}
+
+export function openAgentMenu(e: MouseEvent, agent: Agent) {
+	const ws = lattice.workspaces.find((w) => w.id === agent.workspaceId);
+	const tab = ws?.tabs.find((t) => t.id === agent.tabId);
+	const paneIdx = tab?.panes.findIndex((p) => p.id === agent.paneId) ?? -1;
+	const pane = paneIdx >= 0 && tab ? tab.panes[paneIdx] : undefined;
+	if (!ws || !tab || !pane) return;
+	openPaneMenu(e, ws, tab, pane, paneIdx);
+}
+
+export function openComputerMenu(e: MouseEvent, comp: Computer) {
+	e.preventDefault();
+	e.stopPropagation();
+	const isActive = comp.id === lattice.activeComputer.id;
+	const via = lattice.computerHoverLabel(comp);
+
+	const items: ContextMenuItem[] = [
+		{
+			id: 'comp-manage',
+			label: 'Manage connection…',
+			onSelect: () => lattice.openMachineModal(comp.id)
+		},
+		{
+			id: 'comp-switch',
+			label: isActive ? 'Currently active' : 'Switch to computer',
+			disabled: isActive,
+			onSelect: () => lattice.selectComputer(comp.id)
+		}
+	];
+
+	items.push({
+		id: 'comp-rename',
+		label: 'Rename machine',
+		dividerBefore: true,
+		onSelect: () => {
+			lattice.openPromptDialog({
+				title: 'Rename machine',
+				label: 'Machine name',
+				value: comp.label,
+				confirmLabel: 'Rename',
+				onConfirm: (next) => lattice.renameComputer(comp.id, next)
+			});
+		}
+	});
+
+	if (!comp.isLocal) {
+		items.push({
+			id: 'comp-remove',
+			label: 'Remove machine',
+			danger: true,
+			dividerBefore: true,
+			onSelect: () => lattice.removeComputer(comp.id)
+		});
+	}
+
+	lattice.openContextMenu({
+		x: e.clientX,
+		y: e.clientY,
+		title: comp.label,
+		subtitle: via,
+		items
+	});
+}

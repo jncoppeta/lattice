@@ -15,6 +15,7 @@ Because Lattice is currently at **v0.1 (pre-implementation)**, specifications ar
 | [`configuration.md`](./configuration.md) (+ [`schemas/global-config.v1.schema.json`](./schemas/global-config.v1.schema.json)) | Global `config.yaml` schema, Git worktree non-destructive handoff, container-free Linux/macOS OS sandboxing, typed secret refs & redaction ([ADR-0016](../decisions/0016-worktree-sandboxing-config-and-secrets.md)) | `OQ-08` resolved | **Draft v1 (Active)** |
 | [`telemetry-and-eval.md`](./telemetry-and-eval.md) (+ [`schemas/evaluation-policy.v1.schema.json`](./schemas/evaluation-policy.v1.schema.json)) | Local OpenTelemetry span/tag taxonomy (`bundle_id`, `bundle_version`), baseline replay non-regression gate, and tiered `SEC-03` Evaluator guardrails ([ADR-0017](../decisions/0017-telemetry-and-evaluation-guardrails.md)) | `OQ-11` resolved | **Draft v1 (Active)** |
 | [`cli-and-tui.md`](./cli-and-tui.md) | Daemon (`latticed`) & client (`lattice`) CLI flags, subcommands, TUI split-pane layout, live Bundle Graph view (`AT-10`), and keybindings ([ADR-0001](../decisions/0001-local-first-daemon-and-tui.md), [ADR-0019](../decisions/0019-pure-rust-terminal-emulation-stack.md)) | `OQ-01` resolved | **Draft v1 (Active)** |
+| [`web-bridge.md`](./web-bridge.md) | Optional `lattice-web` HTTP/WebSocket surface, browser admission, and SSH remote forward ([ADR-0021](../decisions/0021-optional-web-bridge.md)) | [ADR-0021](../decisions/0021-optional-web-bridge.md) | **Draft v1 (Active)** |
 
 ## Machine-Readable Schemas & Validated Examples
 

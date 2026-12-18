@@ -78,3 +78,24 @@ When optional remote replication is enabled (`ADR-0006`):
 | **Sandboxing implementation** | **Resolved ([ADR-0016](../decisions/0016-worktree-sandboxing-config-and-secrets.md)):** Container-free native OS sandboxing (Linux `bwrap`/Landlock, macOS Seatbelt) + harness passthrough, failing closed on `sandbox: strict`. | [ADR-0016](../decisions/0016-worktree-sandboxing-config-and-secrets.md) |
 | **Backup format & RPO/RTO targets** | Backup consistency format open (`OQ-09`); numerical RPO/RTO targets explicitly deferred. | `OQ-09` |
 | **Secret storage mechanism** | **Resolved ([ADR-0016](../decisions/0016-worktree-sandboxing-config-and-secrets.md)):** Typed references only (`env:`, `keychain:`, or separate `0600` secrets file); raw secrets rejected from config/DB and redacted before exports (`SEC-04`). | [ADR-0016](../decisions/0016-worktree-sandboxing-config-and-secrets.md) |
+| **Browser and remote attach** | **Resolved ([ADR-0021](../decisions/0021-optional-web-bridge.md)):** Optional same-UID `lattice-web` on loopback. Remotes use an SSH local forward. A container may reverse-proxy that port and does not receive the runtime directory. | [ADR-0021](../decisions/0021-optional-web-bridge.md) |
+
+---
+
+## 7.4 Optional Web Bridge
+
+`lattice-web` is not part of the required local topology in §7.1. When it is started, it runs on the same machine and as the same user as `latticed`:
+
+```text
+Browser -- HTTP / WebSocket --> lattice-web 127.0.0.1:7327
+                                  |  control.sock + pty.sock (same UID, control.token)
+                                  v
+                                latticed
+
+Browser on this PC -- HTTP / WebSocket --> lattice-web here
+                                             |  ssh -L 127.0.0.1:<local>:127.0.0.1:7327 user@other
+                                             v
+                                           lattice-web on the other PC --> latticed there
+```
+
+nginx or another reverse proxy may publish the loopback port. It forwards the WebSocket upgrade and does not mount `$XDG_RUNTIME_DIR/lattice`, `control.sock`, `pty.sock`, or `control.token`. With `X-Forwarded-For` set, callers must present `LATTICE_WEB_TOKEN`.

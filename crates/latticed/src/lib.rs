@@ -4,7 +4,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use lattice_core::utc::UtcDateTime;
+
+fn now_rfc3339() -> String {
+    UtcDateTime::now().to_rfc3339()
+}
 use lattice_adapters::{
     ActivityTracker, build_interactive_pty_command, discover_catalog_for_profile,
 };
@@ -28,6 +32,8 @@ use lattice_storage::{
     CronScheduleInput, MemoryInput, MemoryStore, Storage, StorageError,
 };
 use serde_json::{Value, json};
+
+mod session;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
@@ -135,7 +141,7 @@ impl RunningDaemon {
             engine,
             orchestrator,
             runtime_dir: runtime_dir.to_path_buf(),
-            started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            started_at: now_rfc3339(),
         };
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -165,7 +171,7 @@ impl RunningDaemon {
                         if !enabled {
                             continue;
                         }
-                        let now = Utc::now();
+                        let now = UtcDateTime::now();
                         let due = {
                             cron_state
                                 .store
@@ -204,6 +210,7 @@ impl RunningDaemon {
             }
         });
 
+        let mut cap_shutdown = shutdown_rx.clone();
         let control_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -222,6 +229,26 @@ impl RunningDaemon {
             }
             let _ = fs::remove_file(sock_cleanup);
             let _ = fs::remove_file(pid_cleanup);
+        });
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        session::restore(data_dir, &state.pty, &cwd);
+        let cap_pty = state.pty.clone();
+        let cap_data = data_dir.to_path_buf();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = cap_shutdown.changed() => {
+                        if *cap_shutdown.borrow() {
+                            session::capture(&cap_data, &cap_pty);
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => session::capture(&cap_data, &cap_pty),
+                }
+            }
         });
 
         Ok(Self {
@@ -396,9 +423,232 @@ async fn dispatch(
             json!({
                 "ok": true,
                 "protocol_version": PROTOCOL_VERSION,
-                "daemon_time": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "daemon_time": now_rfc3339(),
             }),
         ),
+        (ClientRole::Control, "session.get") => {
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            jsonrpc_ok(id, session::to_json(&session::load(&data)))
+        }
+        (ClientRole::Control, "session.workspace.open") => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            jsonrpc_ok(id, session::open_workspace(&data, &state.pty, name, cwd))
+        }
+        (ClientRole::Control, "session.workspace.rename") => {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::rename_workspace(&data, workspace_id, name) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control, "session.workspace.move") => {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+            let direction = params.get("direction").and_then(|v| v.as_str()).unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::move_workspace(&data, workspace_id, direction) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.workspace.close") => {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::close_workspace(&data, &state.pty, workspace_id) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
+            }
+        }
+        (ClientRole::Control, "session.tab.open") => {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::open_tab(&data, &state.pty, workspace_id, name, program) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.tab.rename") => {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+            let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::rename_tab(&data, workspace_id, tab_id, name) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control, "session.tab.move") => {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+            let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
+            let target_ws = params.get("target_workspace_id").and_then(|v| v.as_str());
+            let direction = params.get("direction").and_then(|v| v.as_str());
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::move_tab(&data, workspace_id, tab_id, target_ws, direction) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.tab.close") => {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+            let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::close_tab(&data, &state.pty, workspace_id, tab_id) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.open") => {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+            let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("sh");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::open_pane(&data, &state.pty, workspace_id, tab_id, cwd, program) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.list") => {
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            jsonrpc_ok(id, session::list_panes(&data, &state.pty))
+        }
+        (ClientRole::Control, "session.pane.get") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::get_pane(&data, &state.pty, target) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.read") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let lines = params
+                .get("lines")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::read_pane(&data, &state.pty, target, lines) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.send_text") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let bracketed = params
+                .get("bracketed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::send_text(&data, &state.pty, target, text, bracketed) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.send_keys") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let keys: Vec<String> = params
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::send_keys(&data, &state.pty, target, &keys) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.run") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let command = params.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::run_command(&data, &state.pty, target, command) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.resize") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(120) as u16;
+            let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(36) as u16;
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::resize_pane(&data, &state.pty, target, cols, rows) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.rename") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::rename_pane(&data, target, name) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.close") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::close_pane(&data, &state.pty, target) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
+            }
+        }
+        (ClientRole::Control, "session.pane.move") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let target_ws = params.get("target_workspace_id").and_then(|v| v.as_str());
+            let direction = params.get("direction").and_then(|v| v.as_str());
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::move_pane(&data, target, target_ws, direction) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
 
         // TUI / CLI Control RPCs
         (ClientRole::Control, "system.info") => {
@@ -1827,7 +2077,7 @@ async fn dispatch(
                     let _ = state.store.lock().unwrap().mark_schedule_triggered(
                         &sch.schedule_id,
                         &run_id,
-                        Utc::now(),
+                        UtcDateTime::now(),
                     );
                     let eng = state.engine.clone();
                     let rid = run_id.clone();
@@ -2131,7 +2381,7 @@ async fn dispatch(
                 source_seat_id: seat_id.clone(),
                 destination_seat_id: dest.to_string(),
                 msg_type: MessageType::Clarification,
-                timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                timestamp: now_rfc3339(),
                 delivery_status: DeliveryStatus::Queued,
                 idempotency_key: None,
                 parts: vec![Part::Text {

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
+use lattice_core::utc::UtcDateTime;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,12 +74,12 @@ impl ParsedCron {
         })
     }
 
-    pub fn matches(&self, dt: DateTime<Utc>) -> bool {
+    pub fn matches(&self, dt: UtcDateTime) -> bool {
         let min = dt.minute() as usize;
         let hour = dt.hour() as usize;
         let dom = dt.day() as usize;
         let month = dt.month() as usize;
-        let dow = dt.weekday().num_days_from_sunday() as usize;
+        let dow = dt.weekday_from_sunday() as usize;
         self.minutes.get(min).copied().unwrap_or(false)
             && self.hours.get(hour).copied().unwrap_or(false)
             && self.doms.get(dom).copied().unwrap_or(false)
@@ -88,34 +88,27 @@ impl ParsedCron {
     }
 
     /// Computes the next UTC minute strictly after `after` matching this cron expression (up to 366 days).
-    pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let mut cand = after
-            .with_second(0)?
-            .with_nanosecond(0)?
-            + Duration::minutes(1);
-        let limit = cand + Duration::days(366);
+    pub fn next_after(&self, after: UtcDateTime) -> Option<UtcDateTime> {
+        let mut cand = after.start_of_minute().checked_add_secs(60)?;
+        let limit = cand.checked_add_days(366)?;
         while cand <= limit {
             if !self.months[cand.month() as usize] {
-                cand += Duration::days(1);
-                cand = cand.with_hour(0)?.with_minute(0)?;
+                cand = cand.checked_add_days(1)?.with_hms(0, 0, 0)?;
                 continue;
             }
-            if !self.doms[cand.day() as usize]
-                || !self.dows[cand.weekday().num_days_from_sunday() as usize]
-            {
-                cand += Duration::days(1);
-                cand = cand.with_hour(0)?.with_minute(0)?;
+            if !self.doms[cand.day() as usize] || !self.dows[cand.weekday_from_sunday() as usize] {
+                cand = cand.checked_add_days(1)?.with_hms(0, 0, 0)?;
                 continue;
             }
             if !self.hours[cand.hour() as usize] {
-                cand += Duration::hours(1);
-                cand = cand.with_minute(0)?;
+                let advanced = cand.checked_add_secs(3600)?;
+                cand = advanced.with_hms(advanced.hour(), 0, 0)?;
                 continue;
             }
             if self.minutes[cand.minute() as usize] {
                 return Some(cand);
             }
-            cand += Duration::minutes(1);
+            cand = cand.checked_add_secs(60)?;
         }
         None
     }
@@ -183,8 +176,12 @@ fn parse_field_dow(field: &str) -> Result<Vec<bool>, String> {
     Ok(out)
 }
 
+fn rfc3339_secs(dt: UtcDateTime) -> String {
+    dt.to_rfc3339()
+}
+
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    UtcDateTime::now().to_rfc3339()
 }
 
 fn row_to_schedule(r: &rusqlite::Row<'_>) -> rusqlite::Result<CronSchedule> {
@@ -221,8 +218,8 @@ pub fn upsert_schedule_conn(
     }
     let parsed = ParsedCron::parse(&input.cron_expr).map_err(StorageError::Conflict)?;
     let next_run = parsed
-        .next_after(Utc::now())
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        .next_after(UtcDateTime::now())
+        .map(rfc3339_secs);
     let inputs_val = if input.inputs.is_object() {
         input.inputs
     } else {
@@ -318,8 +315,8 @@ pub fn set_schedule_enabled_conn(
     let next_run = if enabled {
         ParsedCron::parse(&cur.cron_expr)
             .ok()
-            .and_then(|p| p.next_after(Utc::now()))
-            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .and_then(|p| p.next_after(UtcDateTime::now()))
+            .map(rfc3339_secs)
     } else {
         cur.next_run_at
     };
@@ -345,9 +342,9 @@ pub fn delete_schedule_conn(conn: &Connection, schedule_id: &str) -> Result<bool
 
 pub fn list_due_schedules_conn(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
 ) -> Result<Vec<CronSchedule>, StorageError> {
-    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now_s = rfc3339_secs(now);
     let mut stmt = conn.prepare(
         "SELECT schedule_id, name, bundle_id, bundle_version, cron_expr, enabled, inputs_json,
                 harness_override, last_run_at, last_run_id, next_run_at, created_at, updated_at
@@ -363,14 +360,14 @@ pub fn mark_schedule_triggered_conn(
     conn: &Connection,
     schedule_id: &str,
     run_id: &str,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
 ) -> Result<(), StorageError> {
     let cur = get_schedule_conn(conn, schedule_id)?;
     let next_run = ParsedCron::parse(&cur.cron_expr)
         .ok()
         .and_then(|p| p.next_after(now))
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        .map(rfc3339_secs);
+    let now_s = rfc3339_secs(now);
     conn.execute(
         "UPDATE cron_schedules
          SET last_run_at = ?2, last_run_id = ?3, next_run_at = ?4, updated_at = ?2

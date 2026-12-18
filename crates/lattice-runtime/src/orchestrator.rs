@@ -3,7 +3,7 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use lattice_core::utc::UtcDateTime;
 use lattice_adapters::{
     ActivityTracker, AdapterInvocation, LATTICE_ORCHESTRATOR_SKILL, build_interactive_pty_command,
     run_adapter_turn,
@@ -512,7 +512,7 @@ fn push_msg(
         role: role.to_string(),
         content,
         harness: harness.to_string(),
-        timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        timestamp: UtcDateTime::now().to_rfc3339(),
         latency_ms,
         input_tokens,
         output_tokens,

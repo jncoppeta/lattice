@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use chrono::Utc;
+use lattice_core::utc::UtcDateTime;
 use lattice_adapters::{
     ActivityTracker, AdapterInvocation, AdapterOutcome, RecentTurn, build_interactive_pty_command,
     build_swap_handoff_packet, inspect_worktree, run_adapter_turn,
@@ -473,7 +473,7 @@ impl ExecutionEngine {
                 source_seat_id: "$orchestrator".to_string(),
                 destination_seat_id: sid.clone(),
                 msg_type: MessageType::Response,
-                timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                timestamp: UtcDateTime::now().to_rfc3339(),
                 delivery_status: DeliveryStatus::Queued,
                 idempotency_key: Some(format!("esc_resp:{record_id}")),
                 parts: vec![Part::Text {

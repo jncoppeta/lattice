@@ -30,6 +30,8 @@ Every architectural direction in [design_decisions.pdf](../sources/design_decisi
 | [ADR-0017](../decisions/0017-telemetry-and-evaluation-guardrails.md) | Local OpenTelemetry Taxonomy, Baseline Replay Gates, and Tiered Evaluator Guardrails | `accepted` | Standardized local OTel span/tag taxonomy (`bundle_id`, `bundle_version`, `run_id`, `seat_id`, `agent`, `correlation_id`), baseline replay non-regression gate, tiered Evaluator mutation guardrails (`SEC-03`) |
 | [ADR-0018](../decisions/0018-licensing-and-dependency-policy.md) | Project License and Dependency License Policy | `accepted` | Dual `MIT OR Apache-2.0` project license; permissive dependency allowlist (no GPL/AGPL copyleft) |
 | [ADR-0019](../decisions/0019-pure-rust-terminal-emulation-stack.md) | Pure-Rust v1 Terminal Emulation Stack (`TerminalEmulator` Trait) | `accepted` | `alacritty_terminal 0.26.0` + `portable-pty 0.9.0` + `ratatui 0.30.2` (Spike A verified); `libghostty-vt` retained as optional future backend |
+| [ADR-0020](../decisions/0020-semantic-memory-and-optional-cron-hotwash.md) | Local-First Hybrid Semantic Memory and Optional Cron Hotwash Runs | `accepted` | Optional semantic memory and cron hotwash stay off the required path (`CON-01`, `CON-10`) |
+| [ADR-0021](../decisions/0021-optional-web-bridge.md) | Optional Same-UID Web Bridge and SSH Remote Attach | `accepted` | `lattice-web` is the only browser peer of the sockets; remotes are SSH loopback forwards; a container may only reverse-proxy |
 
 ---
 

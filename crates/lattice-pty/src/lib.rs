@@ -601,6 +601,18 @@ impl PtyManager {
         Ok((snap, alive))
     }
 
+    /// Paint saved screen text into the emulator only. The seat process does not see it.
+    pub fn replay_history(&self, seat_id: &str, text: &str) {
+        let Some(inner) = self.seats.lock().unwrap().get(seat_id).cloned() else {
+            return;
+        };
+        let mut bytes = text.replace('\n', "\r\n");
+        if !bytes.ends_with("\r\n") {
+            bytes.push_str("\r\n");
+        }
+        inner.emulator.lock().unwrap().feed(bytes.as_bytes());
+    }
+
     pub fn is_alive(&self, seat_id: &str) -> bool {
         self.seats
             .lock()
@@ -747,6 +759,20 @@ async fn handle_pty_client(
         return Ok(());
     }
 
+    let mut rx = match pty_manager.subscribe(&attach.seat_id) {
+        Ok(rx) => rx,
+        Err(_) => {
+            let err = PtyFrame {
+                frame_type: PtyFrameType::Error,
+                flags: 0,
+                stream_id: 0,
+                payload: serde_json::to_vec(&json!({"code":"SEAT_NOT_FOUND","message":"no PTY for seat"}))?,
+            };
+            writer.write_all(&err.encode()?).await?;
+            return Ok(());
+        }
+    };
+
     if let (Some(c), Some(r)) = (attach.cols, attach.rows) {
         let _ = pty_manager.resize(&attach.seat_id, c, r);
     }
@@ -764,8 +790,6 @@ async fn handle_pty_client(
             return Ok(());
         }
     };
-
-    let mut rx = pty_manager.subscribe(&attach.seat_id)?;
     let ok = PtyFrame {
         frame_type: PtyFrameType::AuthOk,
         flags: 0,

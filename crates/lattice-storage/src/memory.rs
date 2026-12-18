@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use lattice_core::utc::UtcDateTime;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -102,7 +102,7 @@ pub trait MemoryStore {
 }
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    UtcDateTime::now().to_rfc3339()
 }
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
@@ -168,10 +168,10 @@ fn tokenize_keywords(text: &str) -> Vec<String> {
 }
 
 fn recency_score(updated_at: &str, kind: &str) -> f64 {
-    let Ok(dt) = DateTime::parse_from_rfc3339(updated_at) else {
+    let Some(dt) = UtcDateTime::parse_rfc3339(updated_at) else {
         return 0.5;
     };
-    let age_days = (Utc::now() - dt.with_timezone(&Utc)).num_hours().max(0) as f64 / 24.0;
+    let age_days = UtcDateTime::now().whole_hours_since(dt).max(0) as f64 / 24.0;
     // Episodic decays faster (14d half-life); semantic (90d) and procedural (180d) persist longer
     let half_life = match kind {
         "episodic" => 14.0,
@@ -230,8 +230,10 @@ pub fn upsert_memory_conn(conn: &Connection, mut input: MemoryInput) -> Result<M
         match input.retention_days {
             Some(0) => None,
             Some(days) => Some(
-                (Utc::now() + Duration::days(days as i64))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                UtcDateTime::now()
+                    .checked_add_days(days as i64)
+                    .map(|dt| dt.to_rfc3339())
+                    .unwrap_or_else(now_rfc3339),
             ),
             None => None,
         }

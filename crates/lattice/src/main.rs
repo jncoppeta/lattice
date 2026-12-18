@@ -67,6 +67,21 @@ enum Commands {
         #[command(subcommand)]
         action: RunAction,
     },
+    /// Manage session workspaces over control.sock (rename, move, close, create)
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+    /// Manage session tabs over control.sock (rename, move, close, create)
+    Tab {
+        #[command(subcommand)]
+        action: TabAction,
+    },
+    /// Control session panes over control.sock using Herdr-style w:t:p targeting
+    Pane {
+        #[command(subcommand)]
+        action: PaneAction,
+    },
     /// Manage persistent Seats, transcripts, FTS5 search, and cross-harness swaps
     Seat {
         #[command(subcommand)]
@@ -164,7 +179,7 @@ enum HarnessAction {
     Add {
         /// Custom profile name (e.g. codex-ravix, opencode-ravix, claude-sub)
         name: String,
-        /// Underlying coding harness provider: codex | opencode | claude | agy | mock
+        /// Underlying coding harness provider: codex | opencode | claude | grok | agy | mock
         #[arg(long)]
         provider: String,
         /// Auth mode: subscription (native login) or endpoint (custom inference endpoint)
@@ -345,6 +360,112 @@ enum RunAction {
     Cancel { run_id: String },
     /// Permanently delete a Bundle Run (cancels if active, cascades to child runs)
     Delete { run_id: String },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceAction {
+    /// Open a new workspace
+    Open {
+        name: String,
+        #[arg(long, default_value = "")]
+        cwd: String,
+    },
+    /// Rename a workspace
+    Rename { workspace_id: String, name: String },
+    /// Move a workspace up or down
+    Move { workspace_id: String, direction: String },
+    /// Close and remove a workspace and its panes
+    Close { workspace_id: String },
+}
+
+#[derive(Subcommand)]
+enum TabAction {
+    /// Open a new tab in a workspace
+    Open {
+        workspace_id: String,
+        #[arg(long, default_value = "shell")]
+        name: String,
+        #[arg(long, default_value = "sh")]
+        program: String,
+    },
+    /// Rename a tab
+    Rename {
+        workspace_id: String,
+        tab_id: String,
+        name: String,
+    },
+    /// Move a tab left/right or to another workspace
+    Move {
+        workspace_id: String,
+        tab_id: String,
+        #[arg(long)]
+        direction: Option<String>,
+        #[arg(long)]
+        to_workspace: Option<String>,
+    },
+    /// Close and remove a tab
+    Close { workspace_id: String, tab_id: String },
+}
+
+#[derive(Subcommand)]
+enum PaneAction {
+    /// List all session panes with their w:t:p target coordinates
+    List,
+    /// Show metadata for a pane target (e.g. w1:t1:p1, 1:1:1, or pane-1)
+    Get { target: String },
+    /// Open a new pane in a workspace/tab (e.g. codex, opencode, claude, grok, agy, sh)
+    Open {
+        #[arg(long, default_value = "")]
+        workspace: String,
+        #[arg(long, default_value = "")]
+        tab: String,
+        #[arg(long, default_value = "sh")]
+        program: String,
+        #[arg(long, default_value = "")]
+        cwd: String,
+    },
+    /// Read visible screen output from a pane target (w:t:p)
+    Read {
+        target: String,
+        #[arg(long)]
+        lines: Option<usize>,
+    },
+    /// Send literal text to a pane target (w:t:p)
+    SendText {
+        target: String,
+        text: String,
+        /// Wrap text in bracketed paste markers (\x1b[200~...\x1b[201~)
+        #[arg(long)]
+        bracketed: bool,
+    },
+    /// Send named key presses (Enter, Shift+Enter, Escape, Tab, Up, Down, Ctrl+C, ...) to a pane target (w:t:p)
+    SendKeys {
+        target: String,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Run a command in a pane target (sends text + newline)
+    Run { target: String, command: String },
+    /// Resize a pane target's PTY dimensions
+    Resize {
+        target: String,
+        #[arg(long)]
+        cols: u16,
+        #[arg(long)]
+        rows: u16,
+    },
+    /// Rename a pane/tab by w:t:p target
+    Rename { target: String, name: String },
+    /// Move a pane left/right within a split or to another workspace
+    Move {
+        target: String,
+        #[arg(long)]
+        direction: Option<String>,
+        #[arg(long)]
+        to_workspace: Option<String>,
+    },
+    /// Close a pane (and kill its PTY) by w:t:p target
+    Close { target: String },
 }
 
 #[derive(Subcommand)]
@@ -1487,6 +1608,200 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 EndpointAction::Delete { id } => {
                     client.call("endpoint.delete", json!({ "id": id })).await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Workspace { action } => {
+            let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+            let resp = match action {
+                WorkspaceAction::Open { name, cwd } => {
+                    client
+                        .call("session.workspace.open", json!({ "name": name, "cwd": cwd }))
+                        .await?
+                }
+                WorkspaceAction::Rename { workspace_id, name } => {
+                    client
+                        .call(
+                            "session.workspace.rename",
+                            json!({ "workspace_id": workspace_id, "name": name }),
+                        )
+                        .await?
+                }
+                WorkspaceAction::Move {
+                    workspace_id,
+                    direction,
+                } => {
+                    client
+                        .call(
+                            "session.workspace.move",
+                            json!({ "workspace_id": workspace_id, "direction": direction }),
+                        )
+                        .await?
+                }
+                WorkspaceAction::Close { workspace_id } => {
+                    client
+                        .call("session.workspace.close", json!({ "workspace_id": workspace_id }))
+                        .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Tab { action } => {
+            let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+            let resp = match action {
+                TabAction::Open {
+                    workspace_id,
+                    name,
+                    program,
+                } => {
+                    client
+                        .call(
+                            "session.tab.open",
+                            json!({ "workspace_id": workspace_id, "name": name, "program": program }),
+                        )
+                        .await?
+                }
+                TabAction::Rename {
+                    workspace_id,
+                    tab_id,
+                    name,
+                } => {
+                    client
+                        .call(
+                            "session.tab.rename",
+                            json!({ "workspace_id": workspace_id, "tab_id": tab_id, "name": name }),
+                        )
+                        .await?
+                }
+                TabAction::Move {
+                    workspace_id,
+                    tab_id,
+                    direction,
+                    to_workspace,
+                } => {
+                    client
+                        .call(
+                            "session.tab.move",
+                            json!({
+                                "workspace_id": workspace_id,
+                                "tab_id": tab_id,
+                                "direction": direction,
+                                "target_workspace_id": to_workspace,
+                            }),
+                        )
+                        .await?
+                }
+                TabAction::Close {
+                    workspace_id,
+                    tab_id,
+                } => {
+                    client
+                        .call(
+                            "session.tab.close",
+                            json!({ "workspace_id": workspace_id, "tab_id": tab_id }),
+                        )
+                        .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Pane { action } => {
+            let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+            let resp = match action {
+                PaneAction::List => client.call("session.pane.list", json!({})).await?,
+                PaneAction::Get { target } => {
+                    client
+                        .call("session.pane.get", json!({ "target": target }))
+                        .await?
+                }
+                PaneAction::Open {
+                    workspace,
+                    tab,
+                    program,
+                    cwd,
+                } => {
+                    client
+                        .call(
+                            "session.pane.open",
+                            json!({
+                                "workspace_id": workspace,
+                                "tab_id": tab,
+                                "program": program,
+                                "cwd": cwd,
+                            }),
+                        )
+                        .await?
+                }
+                PaneAction::Read { target, lines } => {
+                    client
+                        .call(
+                            "session.pane.read",
+                            json!({ "target": target, "lines": lines }),
+                        )
+                        .await?
+                }
+                PaneAction::SendText {
+                    target,
+                    text,
+                    bracketed,
+                } => {
+                    client
+                        .call(
+                            "session.pane.send_text",
+                            json!({ "target": target, "text": text, "bracketed": bracketed }),
+                        )
+                        .await?
+                }
+                PaneAction::SendKeys { target, keys } => {
+                    client
+                        .call(
+                            "session.pane.send_keys",
+                            json!({ "target": target, "keys": keys }),
+                        )
+                        .await?
+                }
+                PaneAction::Run { target, command } => {
+                    client
+                        .call(
+                            "session.pane.run",
+                            json!({ "target": target, "command": command }),
+                        )
+                        .await?
+                }
+                PaneAction::Resize { target, cols, rows } => {
+                    client
+                        .call(
+                            "session.pane.resize",
+                            json!({ "target": target, "cols": cols, "rows": rows }),
+                        )
+                        .await?
+                }
+                PaneAction::Rename { target, name } => {
+                    client
+                        .call("session.pane.rename", json!({ "target": target, "name": name }))
+                        .await?
+                }
+                PaneAction::Move {
+                    target,
+                    direction,
+                    to_workspace,
+                } => {
+                    client
+                        .call(
+                            "session.pane.move",
+                            json!({
+                                "target": target,
+                                "direction": direction,
+                                "target_workspace_id": to_workspace,
+                            }),
+                        )
+                        .await?
+                }
+                PaneAction::Close { target } => {
+                    client
+                        .call("session.pane.close", json!({ "target": target }))
+                        .await?
                 }
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);

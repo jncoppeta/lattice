@@ -58,6 +58,7 @@ flowchart TB
 | Building Block | Responsibility | Key Interfaces |
 | --- | --- | --- |
 | **TUI Client** | Separate attachable/detachable terminal client rendering panes: Orchestrator, active/historical Seats, **live Bundle Graph visualization** (step nodes, edges, parallel branches, cycle counters, nested run drill-down per [ADR-0012](../decisions/0012-nested-bundle-semantics-and-step-graph.md)), status indicators, artifact links, and pending approvals. | Connects to Daemon over local socket API; stateless with respect to execution truth. |
+| **Web Bridge** *(optional)* | Loopback HTTP/WebSocket process (`lattice-web`) that lets a browser list runs, answer escalations, and attach to a seat. A remote computer is an SSH local forward to that process. | Same-UID client of `control.sock` (`auth.hello` role `tui`) and `pty.sock`. Browsers never see the sockets or `control.token` ([ADR-0021](../decisions/0021-optional-web-bridge.md)). |
 
 ### B. Authoritative Daemon — Core Execution
 
@@ -106,5 +107,6 @@ Following graduation of [ADR-0008](../decisions/0008-proposed-implementation-sta
 | **`crates/lattice-runtime`** | Library | Deterministic Execution Engine (`agent`, `bundle`, `parallel` steps, template interpolation, handoff validation, runtime-enforced cycle guards), persistent coding-harness-backed `OrchestratorSeat` (`orchestrator:main` running `codex`/`opencode` with `LATTICE_ENV=1` and auto-bootstrap), Git worktree manager (`AT-05`), dormant per-run Coordinator & escalation resumption (`AT-06`), cross-harness Seat swap orchestration (`AT-04`), local OTel span emission, and native Evaluation + `SEC-03` guardrail diff verifier (`AT-09`). | Execution Engine, Coordinator, Orchestrator, Workspace Manager, Telemetry, Evaluation |
 | **`crates/latticed`** | Binary | Authoritative local background daemon initializing `0700`/`0600` runtime/data dirs, auto-bootstrapping the default coding-harness Orchestrator Seat, serving `control.sock` + `pty.sock`, managing Bundle Registry, Bundle Runs, Seats, escalations/approvals, traces, evaluations, and crash recovery (`AT-03`). | Lattice Daemon |
 | **`crates/lattice`** | Binary | Detachable CLI (`lattice --skill`, `orchestrator`, `bundle`, `run`, `seat`, `escalation`, `eval`) and 5-tab interactive Ratatui TUI (`Orchestrator` live native `codex`/`opencode` PTY, `Graph` sub-tabbed by runs with clickable 2D nodes -> live agent panes & per-tool icons `AT-10`, `Catalog` with in-TUI rename, `Escalations` & traces, `Settings` with live themes) plus arrow/mouse navigation and clean detach `AT-02`. | TUI / CLI Client |
+| **`crates/lattice-web`** | Binary | Optional loopback HTTP/WebSocket bridge. Speaks `control.sock` and `pty.sock` as the same user as `latticed` and proxies a remote bridge over an SSH local forward ([ADR-0021](../decisions/0021-optional-web-bridge.md)). | Web Bridge |
 
 *Historical validation prototypes remain isolated outside workspace members under `spikes/`.*

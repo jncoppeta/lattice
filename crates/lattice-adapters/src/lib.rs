@@ -5,7 +5,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+fn now_rfc3339() -> String {
+    lattice_core::utc::UtcDateTime::now().to_rfc3339()
+}
 use lattice_core::domain::{
     FidelityTier, LiveActivity, ResolvedHarnessConfig, resolve_harness_profile,
 };
@@ -163,7 +165,7 @@ impl ActivityTracker {
             tool_kind: tool_kind.to_string(),
             tool_detail: detail,
             tool_seq: next_seq,
-            updated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            updated_at: now_rfc3339(),
         };
         cur.insert(seat_id.to_string(), act.clone());
         drop(cur);
@@ -946,7 +948,7 @@ pub fn build_swap_handoff_packet(
             "dirty_files": w.dirty_files,
             "diff_artifact_id": null
         })),
-        "created_at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        "created_at": now_rfc3339()
     });
 
     (fidelity, packet)

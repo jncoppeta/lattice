@@ -7,6 +7,7 @@ This directory holds **task-oriented playbooks** for human engineers and future 
 | Guide | What It Covers | Status |
 | --- | --- | --- |
 | [`quickstart-mvp.md`](quickstart-mvp.md) | Building, running `latticed`, launching the detachable Ratatui TUI (`lattice`), trying mock & real `codex`/`opencode` Agent Bundles, escalations, harness swaps, worktrees, and local evaluation | **Ready (v1 MVP)** |
+| [`web-bridge.md`](web-bridge.md) | Running `lattice-web` against a local `latticed`, and attaching to a `lattice-web` already listening on another computer | **Ready** |
 
 ## Planned Modification Playbooks
 

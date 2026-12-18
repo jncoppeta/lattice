@@ -1,0 +1,192 @@
+{
+  "updated": "2026-12-17",
+  "how": "Add objects to work. Each needs a unique id and a requirement. When a task or test is verified, remove it from work and append a one-line result to done.",
+  "work": [
+    {
+      "id": "hardened-image",
+      "requirement": "Build the UI container with Depot as a small non-root image and check it for high vulnerabilities before it is the running image."
+    },
+    {
+      "id": "opentunnel-remote",
+      "requirement": "Replace SSH for remote computers. The operator pastes an OpenTunnel token once. The tunnel stays up on port 443, reconnects until closed, and the seat WebSocket streams through it as a real connection, not a poll."
+    },
+    {
+      "id": "post-quantum-gap",
+      "requirement": "Do not describe the OpenTunnel path as post-quantum. The protocol identity is P-256 ECDSA and the server handshake measured in its docs is X25519. Leave this item until a primary source adds a post-quantum or hybrid KEM for the tunnel."
+    },
+    {
+      "id": "rust-cli-rebuild-depot",
+      "requirement": "Rebuild and install the updated Rust latticed and lattice CLI binaries (w:t:p session.pane.*/session.workspace.*/session.tab.* RPCs and `lattice pane`/`workspace`/`tab` subcommands already implemented in crates/latticed, crates/lattice-web, and crates/lattice) once Depot unblocks ahash@0.8.17 (VULN_POLICY) or jsonschema is swapped."
+    }
+  ],
+  "done": [
+    {
+      "id": "herdr-ovis-research",
+      "result": "2026-12-17: reports/lattice-herdr-ovis-control.md. herdr-web-ui is the old name of Ovis. latticed owns the sockets; a same-user loopback bridge is the web peer."
+    },
+    {
+      "id": "adr-0021",
+      "result": "2026-12-17: ADR-0021 accepted. The web bridge is optional, loopback, and not the owner of PTYs."
+    },
+    {
+      "id": "latticed-service",
+      "result": "2026-12-17: latticed.service is active. Sockets are under ~/.local/state/lattice/run. Session layout code restores panes from the data directory."
+    },
+    {
+      "id": "bridge-health",
+      "result": "2026-12-17: lattice-web on 127.0.0.1:7327 returned {\"ok\":true,\"role\":\"drive\"}."
+    },
+    {
+      "id": "opentunnel-protocol",
+      "result": "2026-12-17: reports/opentunnel-lattice-remote.md, OpenTunnel dev 0c8b3f3 and npm 0.7.0. Token once, connect() keeps the wss bridge up, visitor WebSockets ride binary frames on port 443. Identity is P-256 ECDSA. No ML-KEM or hybrid KEM in the tree."
+    },
+    {
+      "id": "lui-dns",
+      "result": "2026-12-17: https://lui.omni-project.com proxies to 127.0.0.1:7327 with the wildcard cert. /api/health returned role drive."
+    },
+    {
+      "id": "browser-drive",
+      "result": "2026-12-17: Created workspace restore-check, tab chat, pane-4, sent echo lattice-still-ok, copy reported copied, paste reached the shell. No overlapping or horizontally cut controls at 1280x800 or 390x844. Screenshots in reports/lui-browser."
+    },
+    {
+      "id": "session-restore",
+      "result": "2026-12-17: systemctl restart latticed kept both workspaces and pane-4. Reattach showed lattice-still-ok."
+    },
+    {
+      "id": "hand-ui",
+      "result": "2026-12-17: The UI is crates/lattice-web/static/index.html, CSS and JS inline, no script src and no CDN. Removed the SvelteKit web/ tree. WebSocket handshake code in codec.rs is hand-written SHA-1 and base64."
+    },
+    {
+      "id": "chat-ui",
+      "result": "2026-12-17: https://lui.omni-project.com serves the SvelteKit 3 chat UI. Shell echo, a Claude tab, and a Codex tab reached the live daemon. Add computer supports SSH and an OpenTunnel hostname. Updated s3://mount-point-cloud-drive/svelte-kit-chat-ui-redesign.zip (48396 bytes)."
+    },
+    {
+      "id": "chat-pane-borderless",
+      "result": "2026-12-17: Redesigned PaneView.svelte + stream.ts to render a centered (max-w-3xl), borderless (0px) floating-text chat pane with chronological user->response turns preserved across refreshes."
+    },
+    {
+      "id": "ui-latency-fix",
+      "result": "2026-12-17: Handled WebSocket diff frames in lattice.svelte.ts and enabled TCP_NODELAY in web/server.mjs; browser E2E latency dropped from 3570.9ms to 4.2-12.1ms (WS proxy max 41.7ms -> 1.27ms)."
+    },
+    {
+      "id": "single-connection-method",
+      "result": "2026-12-17: Enforced one connection method per host (opentunnel vs ssh) in web/machines-policy.mjs, web/server.mjs, OpenTunnelModal.svelte, and Sidebar.svelte (409 on conflicting label, hostname, or daemon fingerprint; 11/11 unit tests + live API verified)."
+    },
+    {
+      "id": "ovis-research-plan",
+      "result": "2026-12-17: Completed deep code-level research on /home/jacksonjray/services/ovis and authored the 5-phase implementation plan artifact."
+    },
+    {
+      "id": "terminal-tui-mode",
+      "result": "2026-12-17: Implemented full-pane xterm.js TerminalPane.svelte streaming raw PTY bytes over /ws/raw (0.99ms RTT, full-color ANSI snapshot init, dynamic resize, zero chat chrome) with instant per-pane Chat <-> Terminal flip (Ctrl+Shift+J, TopBar, pane header) keeping PTY mounted underneath via content-visibility:hidden."
+    },
+    {
+      "id": "tui-harnesses",
+      "result": "2026-12-17: Added codex, opencode, claude, grok (Grok Build), agy, and sh presets/icons/launchers across TopBar, Sidebar, Composer, and CommandPalette; updated latticed.service PATH to include ~/.local/bin and ~/.grok/bin."
+    },
+    {
+      "id": "tui-copy-paste",
+      "result": "2026-12-17: Implemented Ovis-style mouse-tracking drag selection override + click replay, OSC 52 clipboard handler, Ctrl+Shift+C/Ctrl+C-with-selection copy, floating Copy pill, and sanitized bracketed paste in web/src/lib/terminal/{selection,clipboard}.ts."
+    },
+    {
+      "id": "image-attachments",
+      "result": "2026-12-17: Implemented POST/GET /api/attachments (32 MiB cap, PNG/JPEG/GIF/WebP magic-byte validation, <cwd>/.lattice/attachments/ with .gitignore and tmp fallback) with file picker, Ctrl+V paste, and drag-and-drop in both Terminal mode and Chat mode."
+    },
+    {
+      "id": "cli-wtp-targeting",
+      "result": "2026-12-17: Implemented Herdr-style w:t:p pane targeting in crates/latticed/src/{session,lib}.rs, crates/lattice-web/src/server.rs, crates/lattice/src/main.rs, web/pty-raw.mjs (/ws/raw?target=w:t:p), and live Unix-socket CLI web/bin/lattice-pane.mjs (verified list/run/read on w1:t3:p3 and 1:3:3). Rust binary rebuild tracked in rust-cli-rebuild-depot pending Depot ahash@0.8.17 policy."
+    },
+    {
+      "id": "tui-e2e-verification",
+      "result": "2026-12-17: Verified live in browser across OpenCode 2.6.1, Grok Build 2.0.21, and AGY 1.6.0: full-color Terminal TUI streaming, real mouse drag-select & copy out of each TUI, text paste into all 3 TUIs, 16x16 PNG image paste natively recognized by Grok Build as [Image #1], Chat mode image attach/send with thumbnails, and instant Chat <-> Terminal flip with zero disconnect (24/24 unit tests pass)."
+    },
+    {
+      "id": "tui-bottom-cutoff-fix",
+      "result": "2026-12-17: Moved padding to outer wrapper in TerminalPane.svelte, kept FitAddon host at p-0, added post-fit .xterm-screen height overflow clamp + document.fonts.ready refit. Verified visually on live Codex TUI (hostBottom=850, screenBottom=842, clippedPx=-8; full bottom status bar visible)."
+    },
+    {
+      "id": "tui-auto-copy-highlight",
+      "result": "2026-12-17: Removed both the floating Copy pill in TerminalPane.svelte and the header Copy icon in PaneView.svelte; enabled autoCopy=true by default in selection.ts with focus-preserving clipboard fallback. Verified live mouse drag-select copies highlighted text with 'Copied' toast and zero Copy buttons in DOM."
+    },
+    {
+      "id": "machine-modal-and-hover",
+      "result": "2026-12-17: Built MachineModal.svelte + GET /api/machines/{local,:id}/status + PATCH /api/machines/:id. Clicking any machine opens the modal with Connected via, Method, live status/latency, Rename, Switch, and Remove. Hover labels/tooltips show 'via opentunnel' / 'via ssh' / 'direct host'. Verified live with local, OpenTunnel, and SSH entries."
+    },
+    {
+      "id": "ovis-rightclick-management",
+      "result": "2026-12-17: Added ContextMenu.svelte, PromptDialog.svelte, menus.ts, web/session-store.mjs, web/bin/lattice-pane.mjs workspace/tab/pane rename/move/close commands, and synced Rust RPCs/CLI. Wired right-click menus across workspaces, tabs, panes, agents, and computers; verified rename, move, and close live in browser + 27/27 unit tests pass."
+    },
+    {
+      "id": "opentunnel-handshake-setup-modal",
+      "result": "2026-12-17: Built web/opentunnel-host.mjs (@opentunnel/client) + /api/opentunnel/host/{,connect,disconnect} + PATCH /api/machines/:id endpoint/ssh editing; updated MachineModal.svelte with OpenTunnel handshake setup ('Setup & establish OpenTunnel' / 'Generate new OpenTunnel' / Disconnect), 'Setup new connection', and remote 'Edit connection'. Verified live in modal screenshot."
+    },
+    {
+      "id": "terminal-full-window-resize",
+      "result": "2026-12-17: Fixed SIGWINCH subscribe-before-resize race in crates/lattice-pty/src/lib.rs and added post-init 1-col TIOCSWINSZ bounce in web/pty-raw.mjs + sidebar/window resize observers in TerminalPane.svelte. Verified Codex fills 100% of 1920x925 viewport (hostW=1652, screenW=1634, hostH=833, screenH=817)."
+    },
+    {
+      "id": "remove-topbar-mode-buttons",
+      "result": "2026-12-17: Removed Chat | Terminal | Split segmented control from TopBar.svelte; mode switching lives cleanly inside each pane header and context menu (verified topBarHasModeGroup=false)."
+    },
+    {
+      "id": "mobile-pinned-keyboard-bar",
+      "result": "2026-12-17: Deep-researched Ovis KeyBar/viewport/keys and implemented MobileKeyBar.svelte + keys.ts (3-state off->once->locked latch for Shift/Ctrl/Alt, repeat arrows, Esc, Tab, ^C, Copy, Paste, pinned Enter + Keyboard toggle) + viewport.ts (--app-height / data-keyboard). Verified live on 390x844 mobile (Shift tap1=once, tap2=locked, pinned at bottom=844)."
+    },
+    {
+      "id": "dynamic-shell-harness-detection",
+      "result": "2026-12-17: Built web/harness-detect.mjs inspecting /proc/<pid>/stat tpgid & descendants + live /ws/raw harness events in pty-raw.mjs + lattice.updatePaneLiveProgram(). Verified live E2E: fresh shell tab -> launched codex (UI & API dynamically flipped shell -> Codex) -> exited codex (UI & API reverted Codex -> shell), plus live detection of existing opencode sessions inside shell tabs."
+    },
+    {
+      "id": "mobile-plus-tab-and-collision-free-layout",
+      "result": "2026-12-17: Moved '+' button outside overflow-x-auto in TopBar.svelte (clicking '+' immediately opens a default shell tab, chevron picker beside it); Sidebar defaults closed as slide-over drawer on mobile; narrow/split mobile panes show solo focused pane with '1/2' switcher + compact Chat/Terminal icon + burger menu. Verified live on 390x844 (headerCollision=false, '+' added tab 5->6)."
+    },
+    {
+      "id": "resizable-dividers-and-pane-dnd",
+      "result": "2026-12-17: Added pointer-captured draggable resize handles on sidebar border and all horizontal/vertical split-pane borders (+page.svelte, double-click resets 50/50); added drag-and-drop to reorder panes and drop panes/tabs onto any workspace; wired right-click anywhere on a pane for Split right / Split down / Arrange side-by-side or stacked. Verified live E2E (sidebar 240->320, col 996/676, row 321/560, DnD moved tab w2->w1; 31/31 unit tests pass)."
+    },
+    {
+      "id": "slim-dark-scrollbars",
+      "result": "2026-12-17: Styled global native scrollbars (4px desktop / 2.5px mobile, transparent track, subtle pill thumb) and xterm v6 custom scrollable-element scrollbar (5px track / 3px pill slider on desktop, 3px / 2px on mobile, shadow removed) in web/src/app.css and TerminalPane.svelte. Verified live computed styles on desktop and mobile."
+    },
+    {
+      "id": "machine-modal-rotate-cleanup",
+      "result": "2026-12-17: Removed the 'active' badge, redundant bottom 'Setup new connection', and contradicting 'Not established' sub-card from MachineModal.svelte (leaving single 'Rotate / Generate new OpenTunnel' action); added click-outside backdrop dismissal across MachineModal, OpenTunnelModal, PromptDialog, and CommandPalette. Verified live with real mouse clicks."
+    },
+    {
+      "id": "wtp-target-accuracy-and-herdr-ipc",
+      "result": "2026-12-17: Deep-researched Herdr 0.9.5, herdr-core (hc 0.1.23), and Rex (OSC 7501/7577). Fixed positional-vs-ID targeting bug in web/pty-raw.mjs & crates/latticed/src/session.rs so canonical w:t:p (w1:t5:p6), 1-based visual positions (1:3:1, 2:1:2), Herdr 2-part handles (w1:p7), unique names (Codex), and seat_id all resolve accurately. Added Rex OSC 7501 status parsing (working/blocked/done/error/idle badges in Sidebar), upgraded lattice-pane CLI (/home/jacksonjray/.local/bin/lattice-pane) with tell/ask/wait (fresh-only default)/broadcast/inbox, and added /api/panes + /api/pane/message + /api/pane/inbox in web/server.mjs. Verified live E2E + 33/33 unit tests pass."
+    },
+    {
+      "id": "fast-workspace-switching",
+      "result": "2026-12-17: Replaced unmount-on-switch with a layered persistent tab pool (+page.svelte, lattice.svelte.ts) + pre-warmed active tabs of other workspaces + singleton xterm preloader (xterm-loader.ts) + cached host dimension check in TerminalPane.svelte. Verified live across 6 consecutive workspace switches: 0 WebSocket reconnects, alreadyConnected=true on every switch, 8.9-16.7ms (single animation frame)."
+    },
+    {
+      "id": "tui-panel-aware-copy-all-tuis",
+      "result": "2026-12-17: Restored client-side SGR mouse-tracking + bracketed-paste modes (1000+1002+1006+2004) on attach/reattach and dynamic harness transition for panel-aware TUIs (OpenCode, Codex) in TerminalPane.svelte + added Ovis-style ClipboardItem OSC 52 gesture reservation in selection.ts. Verified live across all 5 TUIs: OpenCode multi-line drag stayed strictly inside conversation panel (leakedSidebar=false, 230 chars clean story text via OSC 52), Codex copied 90 chars via native OSC 52, Claude/Grok Build/AGY copied cleanly via xterm auto-copy."
+    },
+    {
+      "id": "tui-chat-flip-preserve-pty-size",
+      "result": "2026-12-17: Served /ws screen_state directly over pty.sock in web/pty-raw.mjs (handleScreenStateWs) omitting cols/rows from AuthAttach so switching to Chat mode never forces hardcoded 100x30 PTY resizes. Verified live: OpenCode (201x43 before -> 201x43 after 4 flips) and Codex (201x43 -> 201x43) preserve exact PTY dimensions with zero double-rendering."
+    },
+    {
+      "id": "copy-preserve-paragraph-newlines",
+      "result": "2026-12-17: Added normalizeCopiedNewlines() and screen-verified restoreParagraphBreaks() in web/src/lib/terminal/clipboard.ts (wired into TerminalPane.svelte OSC 52 and selection.ts). Verified live on OpenCode 5-paragraph Mara story (879 chars, hasDoubleNewlines=true, paragraphCount=5, zero sidebar leakage) + 35/35 unit tests pass."
+    },
+    {
+      "id": "theme-matched-bottom-border",
+      "result": "2026-12-17: Added theme-matched h-9 border-t border-border-subtle bg-panel footer bar in +page.svelte seamlessly aligned with Sidebar's utility bar, displaying active target, model, and zoom controls. Verified visually on 1920x925."
+    },
+    {
+      "id": "mobile-zoom-controls",
+      "result": "2026-12-17: Added persisted terminalFontSize (8-22px) + zoomIn/zoomOut/resetZoom in lattice.svelte.ts, reactive fontSize + refit in TerminalPane.svelte, and compact ZoomOut/ZoomIn buttons beside the mobile burger menu in PaneView.svelte. Verified live on 390x844 (rows 37 -> 50 on zoom out, headerCollision=false)."
+    },
+    {
+      "id": "mobile-keybar-deep-audit-and-fix",
+      "result": "2026-12-17: Deep-researched Ovis KeyBar, terminalTyping, useKeyboardRequest, keyboardControl, and TerminalSelectOverlay; upgraded keys.ts (keydown encoder, Ctrl digit/symbol mapping, multi-char IME Shift-lock/Shift-once), viewport.ts (visualViewport keyboard visibility broadcaster for Android Back-button recovery), MobileKeyBar.svelte (scroll-safe hold-to-repeat arrows, touch inputmode='none' keyboard guard, scroll edge fades, dynamic Shift+Tab/Shift+Enter indicators, haptic taps), MobileSelectOverlay.svelte (native touch text selection + synchronous Copy/Copy all), and TerminalPane.svelte (IME insertCompositionText Ctrl/Alt interception, clipboard read->readText->inline paste sheet fallback). Verified all 37/37 unit tests and live 390x844 mobile E2E across Shift/Shift-lock, Ctrl+C (latched, IME, direct ^C), Ctrl-lock, Alt-lock, scroll-safe Arrows, Copy overlay, Paste fallback, and Keyboard toggle."
+    },
+    {
+      "id": "machine-modal-inline-rename",
+      "result": "2026-12-18: Added server-persisted local machine naming (PATCH /api/machines/local + local-machine.json + GET /api/machines & /api/machines/local/status) in web/server.mjs, inline header rename (pencil button / double-click with Enter/Escape) in MachineModal.svelte for both local and remote computers, and right-click Rename machine in menus.ts. Verified live E2E with reload persistence."
+    }
+  ]
+}

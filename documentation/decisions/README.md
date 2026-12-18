@@ -35,6 +35,8 @@ This directory stores Lattice's Architecture Decision Records following **MADR 4
 | [0017](./0017-telemetry-and-evaluation-guardrails.md) | Local OpenTelemetry Taxonomy, Baseline Replay Gates, and Tiered Evaluator Guardrails | `accepted` | 2026-12-10 |
 | [0018](./0018-licensing-and-dependency-policy.md) | Dual MIT / Apache-2.0 Project License and Permissive Dependency Policy | `accepted` | 2026-12-10 |
 | [0019](./0019-pure-rust-terminal-emulation-stack.md) | Pure-Rust v1 Terminal Emulation Stack Behind `TerminalEmulator` Trait | `accepted` | 2026-12-10 |
+| [0020](./0020-semantic-memory-and-optional-cron-hotwash.md) | Local-First Hybrid Semantic Memory and Optional Cron Hotwash Runs | `accepted` | 2026-12-11 |
+| [0021](./0021-optional-web-bridge.md) | Optional Same-UID Web Bridge and SSH Remote Attach | `accepted` | 2026-12-17 |
 
 ## How to Add or Supersede a Decision
 

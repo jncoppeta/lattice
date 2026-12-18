@@ -1,0 +1,152 @@
+<script lang="ts">
+	import { Link2, X } from 'lucide-svelte';
+	import { lattice } from '$lib/state/lattice.svelte';
+
+	let mode = $state<'ssh' | 'opentunnel'>('opentunnel');
+	let label = $state('');
+	let target = $state('');
+	let busy = $state(false);
+
+	let conflict = $derived(lattice.findComputerConflict(mode, label, target));
+	let conflictMessage = $derived.by(() => {
+		if (!conflict) return '';
+		const existingMethod = conflict.mode === 'opentunnel' ? 'OpenTunnel' : 'SSH';
+		const requestedMethod = mode === 'opentunnel' ? 'OpenTunnel' : 'SSH';
+		if (conflict.mode !== mode) {
+			return `Host "${conflict.label}" is already connected via ${existingMethod} and cannot also be connected via ${requestedMethod}. Disconnect ${existingMethod} first.`;
+		}
+		return `Host "${conflict.label}" is already connected via ${existingMethod}.`;
+	});
+
+	function focusOnMount(el: HTMLInputElement) {
+		el.focus();
+	}
+
+	function close() {
+		lattice.addComputerOpen = false;
+	}
+
+	async function handleSubmit(e: Event) {
+		e.preventDefault();
+		if (!label.trim() || !target.trim() || busy || conflict) return;
+		busy = true;
+		try {
+			await lattice.addComputer(mode, label, target);
+			label = '';
+			target = '';
+		} catch (err) {
+			lattice.showToast(err instanceof Error ? err.message : 'could not add computer');
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+{#if lattice.addComputerOpen}
+	<div
+		class="fixed inset-0 z-50 flex items-center justify-center px-4"
+		role="dialog"
+		aria-modal="true"
+		aria-label="Add computer"
+	>
+		<button
+			type="button"
+			tabindex="-1"
+			onclick={close}
+			aria-label="Close modal"
+			data-modal-backdrop
+			class="fixed inset-0 bg-black/70"
+		></button>
+		<div class="relative z-10 w-full max-w-md rounded-lg border border-border-strong bg-panel shadow-2xl">
+			<div class="flex items-center justify-between border-b border-border-subtle px-4 py-3">
+				<div class="flex items-center gap-2">
+					<Link2 class="h-4 w-4 text-ink-muted" />
+					<h2 class="text-sm font-medium text-ink">Add computer</h2>
+				</div>
+				<button
+					type="button"
+					onclick={close}
+					class="rounded p-1 text-ink-dim hover:bg-hover hover:text-ink"
+					aria-label="Close modal"
+				>
+					<X class="h-4 w-4" />
+				</button>
+			</div>
+
+			<form onsubmit={handleSubmit} class="flex flex-col gap-4 p-4">
+				<div class="flex gap-2">
+					<button
+						type="button"
+						onclick={() => (mode = 'opentunnel')}
+						class="h-8 flex-1 rounded border px-3 text-xs {mode === 'opentunnel'
+							? 'border-border-strong bg-elevated text-ink'
+							: 'border-border-subtle text-ink-muted'}"
+					>
+						OpenTunnel
+					</button>
+					<button
+						type="button"
+						onclick={() => (mode = 'ssh')}
+						class="h-8 flex-1 rounded border px-3 text-xs {mode === 'ssh'
+							? 'border-border-strong bg-elevated text-ink'
+							: 'border-border-subtle text-ink-muted'}"
+					>
+						SSH
+					</button>
+				</div>
+
+				<p class="text-[11px] leading-relaxed text-ink-dim">
+					One connection method per host. A host connected via OpenTunnel cannot also be connected via SSH.
+				</p>
+
+				<div class="flex flex-col gap-1.5">
+					<label for="computer-label" class="text-xs font-medium text-ink-muted">Name</label>
+					<input
+						id="computer-label"
+						{@attach focusOnMount}
+						type="text"
+						bind:value={label}
+						placeholder="lab"
+						class="h-8 rounded border border-border-strong bg-canvas px-2.5 text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
+					/>
+				</div>
+
+				<div class="flex flex-col gap-1.5">
+					<label for="computer-target" class="text-xs font-medium text-ink-muted">
+						{mode === 'ssh' ? 'SSH host' : 'OpenTunnel hostname'}
+					</label>
+					<input
+						id="computer-target"
+						type="text"
+						bind:value={target}
+						placeholder={mode === 'ssh' ? 'user@host' : 'id.opentunnel.xyz'}
+						class="h-8 rounded border border-border-strong bg-canvas px-2.5 font-mono text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
+					/>
+				</div>
+
+				{#if conflictMessage}
+					<p class="rounded bg-white/[0.04] px-2.5 py-2 text-[11px] leading-relaxed text-amber-300/90" role="alert">
+						{conflictMessage}
+					</p>
+				{/if}
+
+				<div class="flex items-center justify-end gap-2 pt-1">
+					<button
+						type="button"
+						onclick={close}
+						class="h-8 rounded border border-border-subtle px-3 text-xs text-ink-muted hover:bg-hover hover:text-ink"
+					>
+						Cancel
+					</button>
+					<button
+						type="submit"
+						disabled={!label.trim() || !target.trim() || busy || Boolean(conflict)}
+						class="h-8 rounded border border-border-strong bg-elevated px-3.5 text-xs font-medium text-ink hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+					>
+						{mode === 'ssh' ? 'Connect with SSH' : 'Connect tunnel'}
+					</button>
+				</div>
+			</form>
+		</div>
+	</div>
+{/if}

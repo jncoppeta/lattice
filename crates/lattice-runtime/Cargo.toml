@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-chrono.workspace = true
 lattice-adapters.workspace = true
 lattice-core.workspace = true
 lattice-pty.workspace = true
