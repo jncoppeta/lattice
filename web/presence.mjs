@@ -156,9 +156,12 @@ export function createPresenceHub({
 	devices = null,
 	getAgentStatuses = null,
 	getMachineStates = null,
+	getMachinesCatalog = null,
 	getDags = null,
 	getWatches = null,
-	getUsage = null
+	getUsage = null,
+	getBootId = null,
+	onBroadcast = null
 } = {}) {
 	/** @type {Map<string, any>} */
 	const clients = new Map()
@@ -248,6 +251,13 @@ export function createPresenceHub({
 	}
 
 	function broadcast(obj) {
+		if (typeof onBroadcast === 'function') {
+			try {
+				onBroadcast(obj)
+			} catch {
+				/* ignore */
+			}
+		}
 		const frame = encodeWsText(JSON.stringify(obj))
 		for (const c of clients.values()) {
 			if (c.closed || c.socket.destroyed) continue
@@ -271,14 +281,25 @@ export function createPresenceHub({
 		broadcast({ type: 'machine_states', machines })
 	}
 
+	function broadcastMachinesCatalog(catalog) {
+		if (!catalog) return
+		broadcast({ type: 'machines_catalog', catalog })
+	}
+
+	function broadcastDevicesUpdate(payload = {}) {
+		broadcast({ type: 'devices_update', ts: Date.now(), ...payload })
+	}
+
 	function broadcastNotification(notification) {
 		broadcast({ type: 'agent_notification', notification })
 	}
 
 	function broadcastSessionSnapshot(doc, { rev = 0, event = null, focusTarget = null } = {}) {
+		const bootId = typeof getBootId === 'function' ? getBootId() : null
 		if (!focusTarget || !focusTarget.sessionId) {
 			broadcast({
 				type: 'session_snapshot',
+				bootId,
 				rev,
 				doc,
 				event,
@@ -286,11 +307,26 @@ export function createPresenceHub({
 			})
 			return
 		}
+		if (typeof onBroadcast === 'function') {
+			try {
+				onBroadcast({
+					type: 'session_snapshot',
+					bootId,
+					rev,
+					doc,
+					event,
+					focus: null
+				})
+			} catch {
+				/* ignore */
+			}
+		}
 		// Targeted focus: every viewer gets the fresh workspace/tab/pane tree,
 		// while ONLY the explicitly targeted viewer session gets `focus` so nobody else's view changes!
 		for (const client of clients.values()) {
 			sendTo(client, {
 				type: 'session_snapshot',
+				bootId,
 				rev,
 				doc,
 				event,
@@ -498,6 +534,7 @@ export function createPresenceHub({
 		// Send assigned self identity + current viewers + current live agent statuses immediately
 		sendTo(client, {
 			type: 'hello',
+			bootId: typeof getBootId === 'function' ? getBootId() : null,
 			self: {
 				sessionId: client.sessionId,
 				name: client.name,
@@ -509,6 +546,7 @@ export function createPresenceHub({
 			viewers: snapshotViewers(),
 			statuses: typeof getAgentStatuses === 'function' ? getAgentStatuses() : {},
 			machines: typeof getMachineStates === 'function' ? getMachineStates() : {},
+			machinesCatalog: typeof getMachinesCatalog === 'function' ? getMachinesCatalog() : null,
 			paneDags: typeof getDags === 'function' ? getDags() : {},
 			watches: typeof getWatches === 'function' ? getWatches() : { watches: [], kills: [] },
 			usage: typeof getUsage === 'function' ? getUsage() : null
@@ -526,6 +564,8 @@ export function createPresenceHub({
 		broadcastPresence,
 		broadcastStatuses,
 		broadcastMachineStates,
+		broadcastMachinesCatalog,
+		broadcastDevicesUpdate,
 		broadcastNotification,
 		broadcastSessionSnapshot,
 		broadcastSessionEvent,

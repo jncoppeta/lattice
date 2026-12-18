@@ -112,6 +112,7 @@ function writeLocalMachineLabel(label) {
 	const clean = String(label || '').trim().slice(0, 80) || 'This computer'
 	fs.mkdirSync(path.dirname(localMachineFile), { recursive: true, mode: 0o700 })
 	fs.writeFileSync(localMachineFile, JSON.stringify({ label: clean }, null, 2), { mode: 0o600 })
+	broadcastMachinesCatalogNow()
 	return clean
 }
 
@@ -147,6 +148,7 @@ function writeTunnels(list) {
 	} catch {
 		tunnelsMtimeMs = -1
 	}
+	broadcastMachinesCatalogNow()
 }
 
 function nextTunnelId(list, prefix) {
@@ -506,6 +508,68 @@ function pushInboxMessage(seatId, entry) {
 const serverBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 const devices = createDeviceRegistry()
 let presenceRef = null
+const globalSseListeners = new Set()
+
+function emitGlobalSseEvent(ev) {
+	if (!ev || globalSseListeners.size === 0) return
+	for (const fn of Array.from(globalSseListeners)) {
+		try {
+			fn(ev)
+		} catch {
+			globalSseListeners.delete(fn)
+		}
+	}
+}
+
+function buildMachinesCatalogPayload() {
+	const saved = readTunnels()
+	const states = machineSupervisor ? machineSupervisor.snapshot() : {}
+	const extra = saved.map((item) => {
+		const mode = machineMode(item)
+		const rt = states[item.id]
+		return {
+			id: item.id,
+			label: item.label,
+			mode,
+			ssh: item.ssh,
+			tailcat: item.tailcat || (mode === 'tailcat' ? item.endpoint : undefined),
+			endpoint: item.tailcat || item.endpoint,
+			remote_port: item.remote_port || 7330,
+			enabled: true,
+			status: rt?.status || 'reconnecting',
+			tunnel_open: rt ? rt.tunnel_open : false,
+			daemon_ok: rt ? rt.daemon_ok : false,
+			latency_ms: rt?.latency_ms ?? null,
+			last_error: rt?.last_error ?? null,
+			retry_in_ms: rt?.retry_in_ms ?? null,
+			last_seen_at: rt?.last_seen_at ?? null
+		}
+	})
+	const localRt = states.local
+	return {
+		local: {
+			id: 'local',
+			label: readLocalMachineLabel(),
+			status: localRt?.status || 'connected',
+			daemon_ok: localRt ? localRt.daemon_ok : true,
+			latency_ms: localRt?.latency_ms ?? null,
+			last_error: localRt?.last_error ?? null,
+			last_seen_at: localRt?.last_seen_at ?? null
+		},
+		machines: extra
+	}
+}
+
+function broadcastMachinesCatalogNow() {
+	if (!presenceRef) return
+	presenceRef.broadcastMachinesCatalog(buildMachinesCatalogPayload())
+}
+
+function broadcastDevicesUpdateNow(action = 'updated') {
+	if (!presenceRef) return
+	presenceRef.broadcastDevicesUpdate({ action })
+}
+
 const usageService = createUsageService({
 	cacheFile: path.join(path.dirname(tunnelFile), 'usage-cache.json'),
 	onUpdate: (report) => presenceRef?.broadcastUsage(report)
@@ -517,8 +581,10 @@ let machineSupervisor = null
 let controlBusRef = null
 const presence = createPresenceHub({
 	devices,
+	getBootId: () => serverBootId,
 	getAgentStatuses: () => agentStatus.snapshot(),
 	getMachineStates: () => (machineSupervisor ? machineSupervisor.snapshot() : {}),
+	getMachinesCatalog: () => buildMachinesCatalogPayload(),
 	getDags: () => (controlBusRef ? controlBusRef.getDagMap() : {}),
 	getWatches: () =>
 		controlBusRef
@@ -528,14 +594,23 @@ const presence = createPresenceHub({
 					kills: controlBusRef.getWatchKills()
 				}
 			: { global_enabled: true, watches: [], kills: [] },
-	getUsage: () => usageService.cachedReport()
+	getUsage: () => usageService.cachedReport(),
+	onBroadcast: (msg) => {
+		// Mirror all live presence/machine/device/usage/status/dag/watch broadcasts onto SSE `/api/events`
+		// (skip `session_snapshot` since `controlBus.publishSessionChange` already emits it on SSE with `doc`)
+		if (!msg || msg.type === 'session_snapshot') return
+		emitGlobalSseEvent({ kind: msg.type, ...msg, boot_id: serverBootId, ts: Date.now() })
+	}
 })
 presenceRef = presence
 machineSupervisor = createMachineSupervisor({
 	getMachines: () => readTunnels(),
 	localBridgeUrl: 'local://latticed',
 	probeHealth: probeBridgeHealth,
-	onChange: (machines) => presence.broadcastMachineStates(machines),
+	onChange: (machines) => {
+		presence.broadcastMachineStates(machines)
+		broadcastMachinesCatalogNow()
+	},
 	hasViewers: () => presence.snapshotViewers().length > 0
 })
 const wakeDetector = createWakeDetector({
@@ -547,6 +622,7 @@ const wakeDetector = createWakeDetector({
 })
 onHostTailcatChange(() => {
 	void machineSupervisor.probeMachine('local')
+	broadcastMachinesCatalogNow()
 })
 
 async function addRemoteMachine(payload) {
@@ -1216,6 +1292,7 @@ const server = http.createServer(async (req, res) => {
 				200,
 				{
 					auth: reqAuth,
+					boot_id: serverBootId,
 					rev: controlBus.getSessionRev(),
 					session: sessionDoc,
 					viewers: presence.snapshotViewers(),
@@ -1258,6 +1335,7 @@ const server = http.createServer(async (req, res) => {
 		if (url.pathname === '/api/devices/pair/start' && req.method === 'POST') {
 			try {
 				const started = devices.startPairing()
+				broadcastDevicesUpdateNow('pair_started')
 				const origin = publicOriginForRequest(req)
 				res.setHeader('cache-control', 'no-store')
 				sendJson(res, 200, {
@@ -1279,7 +1357,9 @@ const server = http.createServer(async (req, res) => {
 			} catch {
 				payload = {}
 			}
-			sendJson(res, 200, devices.cancelPairing(payload))
+			const cancelled = devices.cancelPairing(payload)
+			broadcastDevicesUpdateNow('pair_cancelled')
+			sendJson(res, 200, cancelled)
 			return
 		}
 		const devMatch = url.pathname.match(/^\/api\/devices\/([a-f0-9]+)$/)
@@ -1291,6 +1371,7 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 404, { error: 'device not found' })
 				return
 			}
+			broadcastDevicesUpdateNow('updated')
 			sendJson(res, 200, { device: updated })
 			return
 		}
@@ -1300,6 +1381,7 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 404, { error: 'device not found' })
 				return
 			}
+			broadcastDevicesUpdateNow('revoked')
 			sendJson(res, 200, { revoked: true })
 			return
 		}
@@ -1713,18 +1795,27 @@ const server = http.createServer(async (req, res) => {
 				connection: 'keep-alive',
 				'x-accel-buffering': 'no'
 			})
-			res.write(`data: ${JSON.stringify({ kind: 'connected', rev: controlBus.getSessionRev(), ts: Date.now() })}\n\n`)
-			const unsub = controlBus.subscribeSse((ev) => {
+			const writeSse = (ev) => {
 				if (!res.writableEnded) {
 					res.write(`data: ${JSON.stringify(ev)}\n\n`)
 				}
+			}
+			writeSse({
+				kind: 'connected',
+				boot_id: serverBootId,
+				rev: controlBus.getSessionRev(),
+				machines: buildMachinesCatalogPayload(),
+				ts: Date.now()
 			})
+			const unsubBus = controlBus.subscribeSse((ev) => writeSse({ boot_id: serverBootId, ...ev }))
+			globalSseListeners.add(writeSse)
 			const keepalive = setInterval(() => {
 				if (!res.writableEnded) res.write(': ping\n\n')
 			}, 20000)
 			req.on('close', () => {
 				clearInterval(keepalive)
-				unsub()
+				unsubBus()
+				globalSseListeners.delete(writeSse)
 			})
 			return
 		}

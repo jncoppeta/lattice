@@ -104,6 +104,10 @@ export function attachTuiMouseSelection(
 	let stitchRaf: number | null = null;
 	let isInternalRepaint = false;
 	let stitchedSelectionText: string | null = null;
+	// Alt-screen highlights are pinned to screen rows (no scrollback). Snapshot the visible text
+	// under a finished highlight so we can drop it the moment the TUI scrolls/repaints underneath.
+	let committedAltSelection: string | null = null;
+	let altCheckRaf: number | null = null;
 
 	// Deferred ClipboardItem reservation for async OSC 52 replies arriving right after mouseup
 	let pendingOsc52: {
@@ -348,6 +352,7 @@ export function attachTuiMouseSelection(
 		drag = null;
 		nativeProgramPress = null;
 		stitchedSelectionText = null;
+		committedAltSelection = null;
 		if (!event.isTrusted) return;
 		if (!term.element?.contains(event.target as Node)) return;
 
@@ -444,7 +449,23 @@ export function attachTuiMouseSelection(
 			return;
 		}
 		const d = drag;
-		if (!d) return;
+		if (!d) {
+			// In alt-screen / TUI mouse-scrolling mode, xterm has no scrollback buffer so a
+			// completed highlight stays pinned to fixed screen rows while the TUI scrolls content
+			// underneath ("traveling highlight"). Clear selection on non-drag wheel scroll.
+			if (
+				event.deltaY !== 0 &&
+				term.hasSelection() &&
+				!hasLocalScrollback() &&
+				event.target instanceof Node &&
+				host.contains(event.target)
+			) {
+				stitchedSelectionText = null;
+				committedAltSelection = null;
+				term.clearSelection();
+			}
+			return;
+		}
 		if (!hasLocalScrollback() && !canSgrWheelScroll()) return;
 
 		event.preventDefault();
@@ -564,6 +585,9 @@ export function attachTuiMouseSelection(
 			return;
 		}
 
+		committedAltSelection =
+			!hasLocalScrollback() && term.hasSelection() ? term.getSelection() : null;
+
 		// Auto-copy highlighted text immediately inside the mouseup user gesture (copy-on-select)
 		if (opts.autoCopy !== false && (term.hasSelection() || stitchedSelectionText)) {
 			void copySelection();
@@ -587,6 +611,22 @@ export function attachTuiMouseSelection(
 
 	const writeParsedDisposable = term.onWriteParsed(() => {
 		const d = drag;
+		if (!d && committedAltSelection !== null && altCheckRaf === null) {
+			altCheckRaf = requestAnimationFrame(() => {
+				altCheckRaf = null;
+				if (drag || committedAltSelection === null) return;
+				if (!term.hasSelection() || hasLocalScrollback()) {
+					committedAltSelection = null;
+					return;
+				}
+				if (term.getSelection() !== committedAltSelection) {
+					// Content moved under the pinned highlight (TUI scroll/repaint): drop it so it never "travels"
+					committedAltSelection = null;
+					stitchedSelectionText = null;
+					term.clearSelection();
+				}
+			});
+		}
 		if (!d || !d.stitcher || !d.scrolled) return;
 		if (stitchRaf !== null) return;
 		stitchRaf = requestAnimationFrame(() => {
@@ -601,6 +641,7 @@ export function attachTuiMouseSelection(
 		if (isInternalRepaint) return;
 		if (!term.hasSelection()) {
 			stitchedSelectionText = null;
+			committedAltSelection = null;
 		}
 		opts.onSelectionState?.(getEffectiveSelectionText());
 	});
@@ -619,6 +660,7 @@ export function attachTuiMouseSelection(
 		dispose: () => {
 			stopEdgeScroll();
 			cancelStitchRaf();
+			if (altCheckRaf !== null) cancelAnimationFrame(altCheckRaf);
 			cancelPendingOsc52();
 			writeParsedDisposable.dispose();
 			selDisposable.dispose();

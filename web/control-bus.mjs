@@ -809,13 +809,19 @@ export function createControlBus({
 			invalidateSessionCache()
 		}
 		const event = { kind, rev: sessionRev, ...details }
-		emitBusEvent(event)
-		if (presence && typeof presence.broadcastSessionSnapshot === 'function') {
+		let uiDoc = null
+		try {
+			if (!doc) doc = await getEnrichedSession({ fresh: true, skipProc: true })
+			uiDoc = stripScreensForUi(doc)
+		} catch {
+			/* ignore transient daemon error */
+		}
+		emitBusEvent(uiDoc ? { ...event, doc: uiDoc } : event)
+		if (uiDoc && presence && typeof presence.broadcastSessionSnapshot === 'function') {
 			try {
-				if (!doc) doc = await getEnrichedSession({ fresh: true, skipProc: true })
-				presence.broadcastSessionSnapshot(stripScreensForUi(doc), { rev: sessionRev, event, focusTarget })
+				presence.broadcastSessionSnapshot(uiDoc, { rev: sessionRev, event, focusTarget })
 			} catch {
-				/* ignore transient daemon error */
+				/* ignore transient broadcast error */
 			}
 		}
 		return sessionRev

@@ -313,9 +313,11 @@ export class LatticeStore {
 	private prewarmScheduled = false;
 	private lastSessionRev = -1;
 	private machineSessionRevs = new Map<string, number>();
+	private machineBootIds = new Map<string, string>();
 	private machineWorkspaces = new Map<string, WorkspaceItem[]>();
 	private remotePresenceClients = new Map<string, ResilientWebSocket>();
 	private remoteRefreshInFlight = new Set<string>();
+	private sseFallback: EventSource | null = null;
 	private sessionRevWaiters = new Set<() => void>();
 	private refreshSeq = 0;
 	private presenceClient: ResilientWebSocket | null = null;
@@ -508,6 +510,69 @@ export class LatticeStore {
 		return this.rpcFor(cid, method, params, signal);
 	}
 
+	private noteMachineBootId(computerId: string, bootId: unknown) {
+		if (typeof bootId !== 'string' || !bootId) return;
+		const cid = computerId || 'local';
+		const prev = this.machineBootIds.get(cid);
+		if (prev && prev !== bootId) {
+			// Daemon/web server restarted: reset monotonic rev floor so fresh snapshots are never dropped!
+			this.machineSessionRevs.set(cid, -1);
+			if (cid === 'local') this.lastSessionRev = -1;
+		}
+		this.machineBootIds.set(cid, bootId);
+	}
+
+	private startSseFallback() {
+		if (typeof window === 'undefined' || typeof EventSource === 'undefined' || this.pairingRequired) return;
+		if (this.sseFallback) return;
+		try {
+			const es = new EventSource('/api/events');
+			this.sseFallback = es;
+			es.onmessage = (ev) => {
+				try {
+					const msg = JSON.parse(ev.data);
+					if (!msg || typeof msg !== 'object') return;
+					if (msg.boot_id) this.noteMachineBootId('local', msg.boot_id);
+					if (msg.kind === 'connected') {
+						if (msg.machines) this.applyComputersPayload(msg.machines);
+					} else if (msg.kind === 'machines_catalog' && msg.catalog) {
+						this.applyComputersPayload(msg.catalog);
+					} else if (msg.kind === 'machine_states' && msg.machines) {
+						this.applyServerMachineStates(msg.machines);
+					} else if (msg.kind === 'devices_update') {
+						if (this.devicesModalOpen) void this.loadEnrolledDevices();
+					} else if (msg.kind === 'usage_update' && msg.usage && Array.isArray(msg.usage.providers)) {
+						this.applyUsageReport('local', msg.usage as UsageReport);
+					} else if (msg.kind === 'presence' && Array.isArray(msg.viewers)) {
+						this.viewers = msg.viewers;
+					} else if (msg.kind === 'agent_statuses' && msg.statuses) {
+						this.applyServerAgentStatuses(msg.statuses, false, 'local');
+					} else if (msg.doc && Array.isArray(msg.doc.workspaces)) {
+						const rev = typeof msg.rev === 'number' ? msg.rev : -1;
+						if (rev >= 0 && rev <= this.lastSessionRev) return;
+						if (rev >= 0) this.setMachineRev('local', rev);
+						this.applySessionDocFor('local', msg.doc, null);
+						for (const fn of Array.from(this.sessionRevWaiters)) fn();
+					}
+				} catch {
+					/* ignore malformed SSE frame */
+				}
+			};
+		} catch {
+			this.sseFallback = null;
+		}
+	}
+
+	private stopSseFallback() {
+		if (!this.sseFallback) return;
+		try {
+			this.sseFallback.close();
+		} catch {
+			/* ignore */
+		}
+		this.sseFallback = null;
+	}
+
 	private getMachineRev(computerId: string): number {
 		if (!computerId || computerId === 'local') return this.lastSessionRev;
 		return this.machineSessionRevs.get(computerId) ?? -1;
@@ -602,6 +667,7 @@ export class LatticeStore {
 			} else if (res.ok) {
 				const boot = (await res.json()) as {
 					auth?: AuthMeState;
+					boot_id?: string;
 					rev?: number;
 					session?: SessionDoc;
 					viewers?: PresenceViewer[];
@@ -615,6 +681,9 @@ export class LatticeStore {
 					this.authState = boot.auth;
 					this.pairingRequired = Boolean(boot.auth.pairing_required && !boot.auth.authenticated);
 					if (this.pairingRequired) return;
+				}
+				if (boot.boot_id) {
+					this.noteMachineBootId('local', boot.boot_id);
 				}
 				if (boot.machines) {
 					this.applyComputersPayload(boot.machines);
@@ -694,10 +763,18 @@ export class LatticeStore {
 				this.presenceLostAt = snap.lostAt;
 				this.presenceRetryAt = snap.nextRetryAt;
 				this.presenceError = snap.lastError;
+				if (snap.state === 'open') {
+					this.stopSseFallback();
+				} else if (snap.state === 'reconnecting' || snap.state === 'offline') {
+					this.startSseFallback();
+				}
 			},
 			onOpen: ({ reconnected }) => {
+				this.stopSseFallback();
 				this.publishPresenceView(true);
 				if (reconnected) {
+					this.lastSessionRev = -1;
+					this.machineSessionRevs.set('local', -1);
 					// Resync computers + active workspace state after any connection outage
 					void this.loadComputers();
 					void this.refresh({ silent: true });
@@ -707,6 +784,7 @@ export class LatticeStore {
 				try {
 					const msg = JSON.parse(raw);
 					if (msg.type === 'hello' && msg.self) {
+						if (msg.bootId) this.noteMachineBootId('local', msg.bootId);
 						this.selfPresence = msg.self;
 						savePresenceIdentity(msg.self.sessionId, msg.self.name);
 						if (Array.isArray(msg.viewers)) {
@@ -715,7 +793,9 @@ export class LatticeStore {
 						if (msg.statuses && typeof msg.statuses === 'object') {
 							this.applyServerAgentStatuses(msg.statuses, true);
 						}
-						if (msg.machines && typeof msg.machines === 'object') {
+						if (msg.machinesCatalog && typeof msg.machinesCatalog === 'object') {
+							this.applyComputersPayload(msg.machinesCatalog);
+						} else if (msg.machines && typeof msg.machines === 'object') {
 							this.applyServerMachineStates(msg.machines);
 						}
 						if (msg.paneDags && typeof msg.paneDags === 'object') {
@@ -732,6 +812,12 @@ export class LatticeStore {
 							this.applyUsageReport('local', msg.usage as UsageReport);
 						}
 						this.publishPresenceView(true);
+					} else if (msg.type === 'machines_catalog' && msg.catalog && typeof msg.catalog === 'object') {
+						this.applyComputersPayload(msg.catalog);
+					} else if (msg.type === 'devices_update') {
+						if (this.devicesModalOpen) {
+							void this.loadEnrolledDevices();
+						}
 					} else if (msg.type === 'usage_update' && msg.usage && Array.isArray(msg.usage.providers)) {
 						this.applyUsageReport('local', msg.usage as UsageReport);
 					} else if (msg.type === 'watches_update') {
@@ -757,6 +843,7 @@ export class LatticeStore {
 					} else if (msg.type === 'machine_states' && msg.machines && typeof msg.machines === 'object') {
 						this.applyServerMachineStates(msg.machines);
 					} else if (msg.type === 'session_snapshot' && msg.doc && Array.isArray(msg.doc.workspaces)) {
+						if (msg.bootId) this.noteMachineBootId('local', msg.bootId);
 						const rev = typeof msg.rev === 'number' ? msg.rev : -1;
 						if (rev >= 0 && rev <= this.lastSessionRev) return;
 						if (rev >= 0) this.setMachineRev('local', rev);
@@ -840,6 +927,9 @@ export class LatticeStore {
 			},
 			supportsPing: true,
 			onOpen: ({ reconnected }) => {
+				if (reconnected) {
+					this.machineSessionRevs.set(computerId, -1);
+				}
 				if (reconnected || !this.machineWorkspaces.has(computerId)) {
 					void this.refreshMachine(computerId, { silent: true });
 				}
@@ -848,6 +938,7 @@ export class LatticeStore {
 				try {
 					const msg = JSON.parse(raw);
 					if (msg.type === 'hello') {
+						if (msg.bootId) this.noteMachineBootId(computerId, msg.bootId);
 						if (msg.statuses && typeof msg.statuses === 'object') {
 							this.applyServerAgentStatuses(msg.statuses, true, computerId);
 						}
@@ -877,6 +968,7 @@ export class LatticeStore {
 					} else if (msg.type === 'agent_notification' && msg.notification) {
 						this.receivePushedNotification(msg.notification, computerId);
 					} else if (msg.type === 'session_snapshot' && msg.doc && Array.isArray(msg.doc.workspaces)) {
+						if (msg.bootId) this.noteMachineBootId(computerId, msg.bootId);
 						const rev = typeof msg.rev === 'number' ? msg.rev : -1;
 						const curRev = this.getMachineRev(computerId);
 						if (rev >= 0 && rev <= curRev) return;
