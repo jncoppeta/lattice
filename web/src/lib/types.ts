@@ -312,3 +312,59 @@ export interface WatchEventRecord {
 	agent_status?: string;
 	tick?: number;
 }
+
+export type UsageWindowKind = 'session' | 'day' | 'week' | 'month';
+export type UsageHarnessKind = HarnessKind | 'cursor' | 'copilot' | 'devin' | 'kimi';
+
+export interface UsageWindow {
+	kind: UsageWindowKind;
+	scope: string | null;
+	used_percent: number;
+	resets_at: string | null;
+	starts_at: string | null;
+}
+
+export interface UsageCredits {
+	kind: 'spend' | 'balance';
+	currency?: string;
+	used?: number | null;
+	limit?: number | null;
+	used_percent?: number | null;
+	balance?: number | null;
+	unlimited?: boolean;
+}
+
+export interface UsageResets {
+	available: number;
+	expires_at: string | null;
+}
+
+export interface ProviderUsage {
+	id: string;
+	name: string;
+	harness: UsageHarnessKind;
+	installed: boolean;
+	key: string;
+	account: string | null;
+	plan: string | null;
+	windows: UsageWindow[];
+	credits?: UsageCredits | null;
+	resets?: UsageResets | null;
+	problem: 'expired' | 'rate_limited' | 'failed' | 'locked' | null;
+	failure?: 'upstream' | 'timeout' | 'bad_response' | 'network' | null;
+	checked_at: string | null;
+}
+
+export interface InstalledHarnessSummary {
+	id: string;
+	name: string;
+	harness: UsageHarnessKind;
+	installed: boolean;
+	has_usage: boolean;
+}
+
+export interface UsageReport {
+	server_time: string;
+	providers: ProviderUsage[];
+	installed_harnesses: InstalledHarnessSummary[];
+}

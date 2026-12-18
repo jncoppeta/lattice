@@ -63,6 +63,7 @@ import { createMachineSupervisor } from './machine-supervisor.mjs'
 import { createWakeDetector } from './wake-detector.mjs'
 import { createDeviceRegistry } from './devices.mjs'
 import { createPresenceHub } from './presence.mjs'
+import { createUsageService } from './usage-metrics.mjs'
 import { AgentStatusTracker, extractOscSignalsFromRawChunk } from './agent-status.mjs'
 import { createControlBus } from './control-bus.mjs'
 import { syncHarnessIntegrations } from './harness-integration.mjs'
@@ -499,6 +500,7 @@ function pushInboxMessage(seatId, entry) {
 
 const serverBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 const devices = createDeviceRegistry()
+const usageService = createUsageService()
 const agentStatus = new AgentStatusTracker({
 	onChange: (statuses) => presence.broadcastStatuses(statuses)
 })
@@ -1165,6 +1167,13 @@ const server = http.createServer(async (req, res) => {
 		if (url.pathname === '/api/status' && req.method === 'GET') {
 			const statuses = await pollAgentStatuses({ force: true })
 			sendJson(res, 200, { statuses })
+			return
+		}
+		if (url.pathname === '/api/usage' && req.method === 'GET') {
+			const forceRefresh = url.searchParams.get('refresh') === '1'
+			const cachedOnly = url.searchParams.get('cached') === '1'
+			const report = cachedOnly ? usageService.cachedReport() : await usageService.report(forceRefresh)
+			sendJson(res, 200, report)
 			return
 		}
 		if (url.pathname === '/api/pane/seen' && req.method === 'POST') {

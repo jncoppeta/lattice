@@ -27,6 +27,7 @@
 		X
 	} from 'lucide-svelte';
 	import HarnessIcon from '$lib/components/HarnessIcon.svelte';
+	import UsageMetricsPopover from '$lib/components/UsageMetricsPopover.svelte';
 	import {
 		openAgentMenu,
 		openComputerMenu,
@@ -146,10 +147,6 @@
 		lattice.spawnAgent(agentNameInput, kind, agentProgram);
 		agentNameInput = '';
 		newAgentOpen = false;
-	}
-
-	function formatTokens(n: number): string {
-		return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
 	}
 
 	function runSetting(fn: () => void) {
@@ -866,11 +863,13 @@
 					metricsOpen = !metricsOpen;
 					settingsOpen = false;
 				}}
+				data-usage-metrics-btn
+				aria-expanded={metricsOpen}
 				class="flex h-7 w-7 items-center justify-center rounded transition-colors {metricsOpen
 					? 'bg-elevated text-ink'
 					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
-				aria-label="Metrics"
-				title="Metrics"
+				aria-label="Usage Metrics"
+				title="Usage Metrics"
 			>
 				<BarChart3 class="h-3.5 w-3.5" />
 			</button>
@@ -1004,36 +1003,6 @@
 			</div>
 		{/if}
 
-		{#if metricsOpen}
-			<div
-				class="absolute bottom-11 left-2 z-40 w-56 rounded-md border border-border-strong bg-elevated p-3 text-xs shadow-xl"
-			>
-				<div class="mb-2 text-[10px] font-semibold tracking-wider text-ink-dim uppercase">
-					Session metrics
-				</div>
-				<div class="flex flex-col gap-1.5 font-mono text-[11px]">
-					<div class="flex justify-between">
-						<span class="text-ink-muted">Target</span>
-						<span class="text-ink">{lattice.activeTargetCode}</span>
-					</div>
-					<div class="flex justify-between">
-						<span class="text-ink-muted">Viewers</span>
-						<span class="text-ink">{lattice.viewers.length}</span>
-					</div>
-					<div class="flex justify-between">
-						<span class="text-ink-muted">Agents</span>
-						<span class="text-ink">{lattice.agents.length}</span>
-					</div>
-					<div class="flex justify-between">
-						<span class="text-ink-muted">Working</span>
-						<span class="text-ink">{lattice.workingAgentsCount}</span>
-					</div>
-					<div class="flex justify-between">
-						<span class="text-ink-muted">Tokens</span>
-						<span class="text-ink">{formatTokens(lattice.totalTokensUsed)}</span>
-					</div>
-				</div>
-			</div>
-		{/if}
+		<UsageMetricsPopover open={metricsOpen} onClose={() => (metricsOpen = false)} />
 	</div>
 </aside>

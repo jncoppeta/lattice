@@ -1,12 +1,12 @@
 <script lang="ts">
-	import type { HarnessKind } from '$lib/types';
+	import type { UsageHarnessKind } from '$lib/types';
 
 	let {
 		harness,
 		class: className = 'h-3.5 w-3.5',
 		branded = false
 	}: {
-		harness: HarnessKind;
+		harness: UsageHarnessKind;
 		class?: string;
 		branded?: boolean;
 	} = $props();
@@ -109,6 +109,79 @@
 		<path
 			d="M12 2.5C12.7 8.1 15.9 11.3 21.5 12C15.9 12.7 12.7 15.9 12 21.5C11.3 15.9 8.1 12.7 2.5 12C8.1 11.3 11.3 8.1 12 2.5Z"
 			fill={branded ? `url(#${uid}-gem)` : 'currentColor'}
+		/>
+	</svg>
+{:else if harness === 'cursor'}
+	<!-- Cursor isometric cube pointer mark -->
+	<svg
+		viewBox="0 0 24 24"
+		fill="none"
+		class={className}
+		aria-hidden="true"
+		data-harness-logo="cursor"
+	>
+		<path
+			d="M12 2.2 20.5 7.1v9.8L12 21.8 3.5 16.9V7.1L12 2.2Z"
+			stroke="currentColor"
+			stroke-width="1.8"
+			stroke-linejoin="round"
+		/>
+		<path
+			d="M12 2.2v9.8m0 0 8.5-4.9M12 12l-8.5-4.9M12 12v9.8"
+			stroke="currentColor"
+			stroke-width="1.5"
+			stroke-linecap="round"
+		/>
+	</svg>
+{:else if harness === 'copilot'}
+	<!-- GitHub Copilot visor mark -->
+	<svg
+		viewBox="0 0 24 24"
+		fill="none"
+		class={className}
+		aria-hidden="true"
+		data-harness-logo="copilot"
+	>
+		<path
+			d="M4.5 11.5c0-3.3 3.1-5.5 7.5-5.5s7.5 2.2 7.5 5.5v3.2c0 1.8-1.4 3.3-3.2 3.3H7.7c-1.8 0-3.2-1.5-3.2-3.3v-3.2Z"
+			stroke="currentColor"
+			stroke-width="1.8"
+		/>
+		<circle cx="9.2" cy="12.8" r="1.4" fill="currentColor" />
+		<circle cx="14.8" cy="12.8" r="1.4" fill="currentColor" />
+	</svg>
+{:else if harness === 'devin'}
+	<!-- Devin geometric diamond node mark -->
+	<svg
+		viewBox="0 0 24 24"
+		fill="none"
+		class={className}
+		aria-hidden="true"
+		data-harness-logo="devin"
+	>
+		<path
+			d="M12 3 21 12 12 21 3 12 12 3Z"
+			stroke="currentColor"
+			stroke-width="1.8"
+			stroke-linejoin="round"
+		/>
+		<circle cx="12" cy="12" r="2.6" fill="currentColor" />
+	</svg>
+{:else if harness === 'kimi'}
+	<!-- Kimi Code geometric K mark -->
+	<svg
+		viewBox="0 0 24 24"
+		fill="none"
+		class={className}
+		aria-hidden="true"
+		data-harness-logo="kimi"
+	>
+		<path
+			d="M6.5 4.5v15M17.5 4.5 9.5 12l8 7.5"
+			stroke="currentColor"
+			stroke-width="2.1"
+			stroke-linecap="round"
+			stroke-linejoin="round"
 		/>
 	</svg>
 {:else}
