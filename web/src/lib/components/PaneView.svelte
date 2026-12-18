@@ -6,7 +6,6 @@
 		GripVertical,
 		Menu,
 		MoreHorizontal,
-		PanelLeft,
 		Paperclip,
 		Plus,
 		User,
@@ -195,35 +194,24 @@
 			? 'ring-1 ring-inset ring-border-strong'
 			: ''}"
 >
-	<!-- Quiet borderless pane header (draggable to reorder or drop onto another workspace; right-click to split/manage) -->
+	<!-- Quiet borderless pane header (h-11 matches Sidebar brand header for exact Δy = 0 toggle pathing) -->
 	<div
 		role="presentation"
 		draggable="true"
 		ondragstart={handlePaneDragStart}
 		ondragend={handlePaneDragEnd}
 		oncontextmenu={handlePaneHeaderMenu}
-		class="group flex h-10 shrink-0 cursor-grab items-center justify-between gap-2 overflow-hidden bg-canvas px-2.5 active:cursor-grabbing sm:px-4"
+		class="lattice-pane-header group flex h-11 shrink-0 cursor-grab items-center justify-between gap-2 overflow-hidden bg-canvas pr-2.5 active:cursor-grabbing sm:pr-4 {lattice.isMobile
+			? 'pl-[44px]'
+			: !lattice.sidebarOpen && paneIdx <= 0
+				? 'pl-[48px]'
+				: 'pl-2.5 sm:pl-4'}"
 		data-pane-header
 	>
 		<div
 			class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs sm:gap-2"
 			title="{paneTarget} · drag to move, right-click to split or manage"
 		>
-			{#if (!lattice.sidebarOpen || lattice.isMobile) && (paneIdx <= 0 || lattice.isMobile)}
-				<button
-					type="button"
-					onclick={(e) => {
-						e.stopPropagation();
-						lattice.sidebarOpen = !lattice.sidebarOpen;
-					}}
-					data-sidebar-toggle
-					class="flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-muted transition-colors hover:bg-hover hover:text-ink"
-					aria-label="Open sidebar"
-					title="Open sidebar"
-				>
-					<PanelLeft class="h-3.5 w-3.5" />
-				</button>
-			{/if}
 			<GripVertical class="hidden h-3 w-3 shrink-0 text-ink-dim/60 group-hover:text-ink-muted sm:inline" />
 			<span class="hidden shrink-0 font-medium text-ink sm:inline">
 				{ownerWs.name}
@@ -251,17 +239,17 @@
 						e.stopPropagation();
 						void lattice.openDevicesModal();
 					}}
-					class="hidden h-6 items-center gap-1 rounded px-1.5 text-[10px] text-ink-muted hover:bg-hover hover:text-ink sm:flex"
+					class="hidden h-7 shrink-0 items-center gap-1 rounded px-1.5 text-[10px] text-ink-muted hover:bg-hover hover:text-ink sm:flex"
 					title="Active viewers & devices ({lattice.viewers.length} online)"
 					aria-label="Active viewers and devices"
 				>
-					<span class="flex items-center -space-x-1">
+					<span class="flex shrink-0 items-center -space-x-1">
 						{#each lattice.viewers.slice(0, 3) as v (v.sessionId)}
 							<span
-								class="flex h-4 w-4 items-center justify-center rounded-full border bg-canvas"
+								class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border bg-canvas"
 								style="color: {v.color}; border-color: {v.color}88;"
 							>
-								<User class="h-2.5 w-2.5" />
+								<User class="h-2.5 w-2.5 shrink-0" />
 							</span>
 						{/each}
 					</span>
@@ -276,11 +264,11 @@
 						void lattice.createTab('shell', 'shell', 'sh', 'terminal');
 					}}
 					data-new-tab-btn
-					class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+					class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
 					aria-label="New shell tab"
 					title="New shell tab"
 				>
-					<Plus class="h-3.5 w-3.5" />
+					<Plus class="h-4 w-4 shrink-0" />
 				</button>
 			{/if}
 			{#if lattice.isMobile && isNarrowSplit}
@@ -291,7 +279,7 @@
 						cycleSplitPane();
 					}}
 					data-mobile-pane-switcher
-					class="flex h-6 items-center rounded border border-border-subtle bg-elevated px-1.5 font-mono text-[10px] text-ink-muted hover:text-ink"
+					class="flex h-7 shrink-0 items-center rounded border border-border-subtle bg-elevated px-1.5 font-mono text-[10px] text-ink-muted hover:text-ink"
 					title="Switch split pane"
 					aria-label="Switch split pane"
 				>
@@ -306,7 +294,7 @@
 						e.stopPropagation();
 						lattice.useLocalComputer();
 					}}
-					class="hidden rounded bg-elevated px-2 py-0.5 text-[11px] text-ink-muted hover:text-ink sm:inline-flex"
+					class="hidden shrink-0 rounded bg-elevated px-2 py-0.5 text-[11px] text-ink-muted hover:text-ink sm:inline-flex"
 				>
 					Use local
 				</button>
@@ -322,16 +310,16 @@
 				}}
 				data-pane-explorer-toggle
 				aria-pressed={explorerOpen}
-				class="flex h-6 w-6 items-center justify-center rounded transition-colors {explorerOpen
+				class="flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors {explorerOpen
 					? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
 					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
 				title={explorerOpen ? 'Close file explorer (Esc)' : 'Browse files in pane directory'}
 				aria-label={explorerOpen ? 'Close file explorer' : 'Open file explorer'}
 			>
 				{#if explorerOpen}
-					<FolderOpen class="h-3.5 w-3.5" />
+					<FolderOpen class="h-4 w-4 shrink-0" />
 				{:else}
-					<Folder class="h-3.5 w-3.5" />
+					<Folder class="h-4 w-4 shrink-0" />
 				{/if}
 			</button>
 
@@ -351,11 +339,11 @@
 					fileInputEl?.click();
 				}}
 				data-terminal-attach-btn
-				class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+				class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
 				title="Attach image or file (or paste / drag-drop into terminal)"
 				aria-label="Attach image or file to terminal"
 			>
-				<Paperclip class="h-3.5 w-3.5" />
+				<Paperclip class="h-4 w-4 shrink-0" />
 			</button>
 			<button
 				type="button"
@@ -363,16 +351,16 @@
 					e.stopPropagation();
 					void terminalApi?.pasteFromClipboard();
 				}}
-				class="hidden h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink sm:flex"
+				class="hidden h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink sm:flex"
 				title="Paste clipboard text or image (Ctrl+Shift+V)"
 				aria-label="Paste into terminal"
 			>
-				<ClipboardPaste class="h-3.5 w-3.5" />
+				<ClipboardPaste class="h-4 w-4 shrink-0" />
 			</button>
 
 			{#if lattice.isMobile}
 				<div
-					class="flex items-center rounded border border-border-subtle bg-panel"
+					class="flex shrink-0 items-center rounded border border-border-subtle bg-panel"
 					role="group"
 					aria-label="Terminal zoom"
 					data-mobile-zoom
@@ -385,11 +373,11 @@
 						}}
 						disabled={lattice.terminalFontSize <= 8}
 						data-mobile-zoom-out
-						class="flex h-6 w-6 items-center justify-center text-ink-muted hover:text-ink disabled:opacity-35"
+						class="flex h-7 w-7 shrink-0 items-center justify-center text-ink-muted hover:text-ink disabled:opacity-35"
 						aria-label="Zoom out terminal"
 						title="Zoom out"
 					>
-						<ZoomOut class="h-3.5 w-3.5" />
+						<ZoomOut class="h-3.5 w-3.5 shrink-0" />
 					</button>
 					<button
 						type="button"
@@ -399,21 +387,21 @@
 						}}
 						disabled={lattice.terminalFontSize >= 22}
 						data-mobile-zoom-in
-						class="flex h-6 w-6 items-center justify-center border-l border-border-subtle text-ink-muted hover:text-ink disabled:opacity-35"
+						class="flex h-7 w-7 shrink-0 items-center justify-center border-l border-border-subtle text-ink-muted hover:text-ink disabled:opacity-35"
 						aria-label="Zoom in terminal"
 						title="Zoom in"
 					>
-						<ZoomIn class="h-3.5 w-3.5" />
+						<ZoomIn class="h-3.5 w-3.5 shrink-0" />
 					</button>
 				</div>
 			{/if}
 
 			{#if pane.harness !== 'terminal'}
 				<span
-					class="hidden items-center gap-1.5 pl-0.5 text-[11px] text-ink-dim sm:flex"
+					class="hidden shrink-0 items-center gap-1.5 pl-0.5 text-[11px] text-ink-dim sm:flex"
 					data-pane-harness={pane.harness}
 				>
-					<HarnessIcon harness={pane.harness} class="h-3.5 w-3.5" />
+					<HarnessIcon harness={pane.harness} class="h-3.5 w-3.5 shrink-0" />
 					<span class="hidden lg:inline">{pane.model}</span>
 				</span>
 			{/if}
@@ -443,7 +431,7 @@
 						}
 					);
 				}}
-				class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+				class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
 				aria-label="Pane actions"
 				aria-expanded={lattice.contextMenu?.sourceId === `pane-menu:${pane.id}`}
 				title="Pane actions"
@@ -451,9 +439,9 @@
 				data-menu-toggle-id="pane-menu:{pane.id}"
 			>
 				{#if lattice.isMobile}
-					<Menu class="h-3.5 w-3.5" />
+					<Menu class="h-4 w-4 shrink-0" />
 				{:else}
-					<MoreHorizontal class="h-3.5 w-3.5" />
+					<MoreHorizontal class="h-4 w-4 shrink-0" />
 				{/if}
 			</button>
 
@@ -464,11 +452,11 @@
 						e.stopPropagation();
 						void lattice.closePane(paneTarget);
 					}}
-					class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+					class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
 					title="Close pane"
 					aria-label="Close pane"
 				>
-					<X class="h-3.5 w-3.5" />
+					<X class="h-4 w-4 shrink-0" />
 				</button>
 			{/if}
 		</div>

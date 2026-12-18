@@ -15,7 +15,6 @@
 		Loader2,
 		Moon,
 		MoreHorizontal,
-		PanelLeft,
 		Plus,
 		RefreshCw,
 		Rows2,
@@ -166,13 +165,13 @@
 
 <aside
 	style={!lattice.isMobile ? `width: ${lattice.sidebarWidth}px;` : ''}
-	class="flex h-full w-64 max-w-[82vw] shrink-0 flex-col bg-panel select-none md:max-w-none"
+	class="flex h-full shrink-0 flex-col bg-panel select-none {lattice.isMobile ? 'w-full' : ''}"
 	aria-label="Workspaces, agents, and computers"
 	data-sidebar
 >
-	<!-- Sidebar top brand header (official Lattice Monolith Stair lockup, light & dark) -->
+	<!-- Sidebar top brand header (h-11 matches PaneView header height for exact Δy = 0 toggle alignment) -->
 	<div
-		class="flex shrink-0 items-center justify-between gap-2 px-3 pt-3.5 pb-2"
+		class="flex h-11 shrink-0 items-center justify-between gap-2 pl-3 pr-[44px]"
 		data-sidebar-brand-header
 	>
 		<div class="flex min-w-0 items-center">
@@ -184,7 +183,7 @@
 				width="86"
 				height="30"
 				decoding="async"
-				class="h-[26px] w-auto shrink-0 select-none"
+				class="h-[24px] w-auto shrink-0 select-none"
 				data-brand-lockup
 			/>
 		</div>
@@ -194,43 +193,34 @@
 				type="button"
 				onclick={() => void lattice.openDevicesModal()}
 				data-viewers-btn
-				class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+				class="flex h-7 shrink-0 items-center gap-1 rounded px-1.5 text-[11px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
 				title="Active viewers & enrolled devices ({lattice.viewers.length} online)"
 				aria-label="Active viewers and enrolled devices"
 			>
 				{#if lattice.viewers.length > 0}
-					<span class="flex items-center -space-x-1">
+					<span class="flex shrink-0 items-center -space-x-1">
 						{#each lattice.viewers.slice(0, 3) as v (v.sessionId)}
 							<span
-								class="flex h-4 w-4 items-center justify-center rounded-full border bg-canvas"
+								class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border bg-canvas"
 								style="color: {v.color}; border-color: {v.color}88;"
 							>
-								<User class="h-2.5 w-2.5" />
+								<User class="h-2.5 w-2.5 shrink-0" />
 							</span>
 						{/each}
 					</span>
 					{#if lattice.viewers.length > 1}
-						<span class="font-mono text-[10px] text-ink-muted">{lattice.viewers.length}</span>
+						<span class="shrink-0 font-mono text-[10px] text-ink-muted"
+							>{lattice.viewers.length}</span
+						>
 					{/if}
 				{:else}
-					<Users class="h-3.5 w-3.5" />
+					<Users class="h-3.5 w-3.5 shrink-0" />
 				{/if}
-			</button>
-
-			<button
-				type="button"
-				onclick={() => (lattice.sidebarOpen = !lattice.sidebarOpen)}
-				class="flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-hover hover:text-ink"
-				aria-label="Collapse sidebar"
-				title="Collapse sidebar"
-				data-sidebar-toggle
-			>
-				<PanelLeft class="h-3.5 w-3.5" />
 			</button>
 		</div>
 	</div>
 
-	<div class="flex flex-1 flex-col gap-5 overflow-y-auto px-2.5 pt-2 pb-3">
+	<div class="flex flex-1 flex-col gap-5 overflow-y-auto px-2.5 pt-2.5 pb-3">
 		<!-- WORKSPACES -> TABS (with viewer person icons) -> AGENTS/PANES -->
 		<section class="flex flex-col gap-1.5">
 			<div class="flex items-center justify-between px-1.5">

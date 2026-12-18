@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ZoomIn, ZoomOut } from 'lucide-svelte';
+	import { PanelLeft, ZoomIn, ZoomOut } from 'lucide-svelte';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import PaneView from '$lib/components/PaneView.svelte';
 	import CommandPalette from '$lib/components/CommandPalette.svelte';
@@ -17,6 +17,65 @@
 
 	let splitRootEl: HTMLDivElement | null = null;
 	let activeDragHandle = $state<string | null>(null);
+	let mobileDrawerDragX = $state<number | null>(null);
+	let mobileDrawerWidthPx = $state(268);
+	let mobileTouchStart: { x: number; y: number; at: number; locked: 'h' | 'v' | null } | null =
+		null;
+
+	function onMobileDrawerTouchStart(e: TouchEvent) {
+		if (!lattice.isMobile || !lattice.sidebarOpen || e.touches.length !== 1) return;
+		const t = e.touches[0];
+		const el = e.currentTarget as HTMLElement;
+		mobileDrawerWidthPx = Math.max(180, el.getBoundingClientRect().width || 268);
+		mobileTouchStart = { x: t.clientX, y: t.clientY, at: e.timeStamp, locked: null };
+	}
+
+	function onMobileDrawerTouchMove(e: TouchEvent) {
+		if (!mobileTouchStart || e.touches.length !== 1) return;
+		const t = e.touches[0];
+		const dx = t.clientX - mobileTouchStart.x;
+		const dy = t.clientY - mobileTouchStart.y;
+		if (!mobileTouchStart.locked) {
+			if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+			mobileTouchStart.locked = Math.abs(dx) > Math.abs(dy) * 1.25 && dx < 0 ? 'h' : 'v';
+		}
+		if (mobileTouchStart.locked === 'h') {
+			e.preventDefault();
+			mobileDrawerDragX = Math.max(-mobileDrawerWidthPx, Math.min(0, dx));
+		}
+	}
+
+	function onMobileDrawerTouchEnd(e: TouchEvent) {
+		if (!mobileTouchStart) return;
+		const drag = mobileDrawerDragX;
+		const elapsed = Math.max(1, e.timeStamp - mobileTouchStart.at);
+		mobileTouchStart = null;
+		mobileDrawerDragX = null;
+		if (drag !== null) {
+			const velocity = -drag / elapsed;
+			if (-drag > mobileDrawerWidthPx * 0.35 || velocity > 0.35) {
+				lattice.sidebarOpen = false;
+			}
+		}
+	}
+
+	let toggleTransform = $derived.by(() => {
+		if (lattice.isMobile) {
+			if (!lattice.sidebarOpen) return 'translate3d(10px, 0, 0)';
+			if (mobileDrawerDragX !== null) {
+				return `translate3d(calc(var(--lattice-drawer-w) - 38px + ${mobileDrawerDragX}px), 0, 0)`;
+			}
+			return 'translate3d(calc(var(--lattice-drawer-w) - 38px), 0, 0)';
+		}
+		const x = lattice.sidebarOpen ? Math.max(12, lattice.sidebarWidth - 38) : 12;
+		return `translate3d(${x}px, 0, 0)`;
+	});
+
+	let mobileScrimStyle = $derived(
+		mobileDrawerDragX !== null
+			? `opacity: ${Math.max(0, Math.min(1, 1 + mobileDrawerDragX / mobileDrawerWidthPx))};`
+			: ''
+	);
 
 	// Live drag overrides (cleared on pointer-up once persisted to session layout-state)
 	let dragGridOverrides = $state<Record<string, { col: number; col_bottom: number; row: number }>>({});
@@ -231,42 +290,101 @@
 		: ''}"
 >
 	<div class="relative flex min-h-0 flex-1 overflow-hidden">
-		{#if lattice.sidebarOpen && !lattice.isMobile}
-			<Sidebar />
-			<!-- Resizable sidebar divider line -->
-			<div
-				role="separator"
-				aria-orientation="vertical"
-				aria-label="Resize sidebar"
-				tabindex="-1"
-				data-resize-handle="sidebar"
-				onpointerdown={startSidebarResize}
-				ondblclick={() => lattice.setSidebarWidth(240, true)}
-				title="Drag to resize sidebar (double-click to reset)"
-				class="group relative z-10 w-1 shrink-0 cursor-col-resize bg-border-subtle transition-colors hover:bg-sky-400/60 {activeDragHandle ===
-				'sidebar'
-					? 'bg-sky-400/80'
-					: ''}"
-			>
-				<div class="absolute inset-y-0 -left-1 -right-1"></div>
-			</div>
-		{/if}
+		<!-- Single persistent collapse/expand button: constant top: 8px (Δy = 0) & locked 28x28 / 16x16 icon -->
+		<button
+			type="button"
+			onclick={() => (lattice.sidebarOpen = !lattice.sidebarOpen)}
+			style="transform: {toggleTransform};"
+			class="lattice-sidebar-toggle absolute top-2 left-0 z-[45] flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink {activeDragHandle ===
+				'sidebar' || mobileDrawerDragX !== null
+				? 'is-instant'
+				: ''}"
+			aria-label={lattice.sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
+			aria-expanded={lattice.sidebarOpen}
+			title={lattice.sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
+			data-sidebar-toggle
+		>
+			<PanelLeft class="h-4 w-4 shrink-0" />
+		</button>
 
-		{#if lattice.sidebarOpen && lattice.isMobile}
+		{#if !lattice.isMobile}
+			<!-- Desktop smooth sliding sidebar tray: rigid inner container prevents any icon/text squishing -->
 			<div
-				class="fixed inset-0 z-40 flex"
+				class={[
+					'lattice-sidebar-tray relative flex h-full shrink-0 justify-end overflow-hidden',
+					{
+						'is-open': lattice.sidebarOpen,
+						'is-resizing': activeDragHandle === 'sidebar'
+					}
+				]}
+				style="width: {lattice.sidebarOpen ? lattice.sidebarWidth + 1 : 0}px;"
+				aria-hidden={!lattice.sidebarOpen}
+				inert={!lattice.sidebarOpen}
+				data-sidebar-tray
+			>
+				<div class="flex h-full shrink-0" style="width: {lattice.sidebarWidth + 1}px;">
+					<Sidebar />
+					<!-- Resizable sidebar divider line -->
+					<div
+						role="separator"
+						aria-orientation="vertical"
+						aria-label="Resize sidebar"
+						tabindex="-1"
+						data-resize-handle="sidebar"
+						onpointerdown={startSidebarResize}
+						ondblclick={() => lattice.setSidebarWidth(240, true)}
+						title="Drag to resize sidebar (double-click to reset)"
+						class="group relative z-10 w-px shrink-0 cursor-col-resize bg-border-subtle transition-colors hover:bg-sky-400/60 {activeDragHandle ===
+						'sidebar'
+							? 'bg-sky-400/80'
+							: ''}"
+					>
+						<div class="absolute inset-y-0 -left-1.5 -right-1.5"></div>
+					</div>
+				</div>
+			</div>
+		{:else}
+			<!-- Mobile GPU-composited scrim + slide-over drawer (Ovis-grade smooth transition & swipe-to-close) -->
+			<button
+				type="button"
+				onclick={() => (lattice.sidebarOpen = false)}
+				style={mobileScrimStyle}
+				class={[
+					'lattice-mobile-scrim fixed inset-0 z-30 bg-black/55 backdrop-blur-[1px]',
+					{
+						'is-open': lattice.sidebarOpen,
+						'is-dragging': mobileDrawerDragX !== null
+					}
+				]}
+				aria-label="Close sidebar drawer"
+				aria-hidden={!lattice.sidebarOpen}
+				tabindex={lattice.sidebarOpen ? 0 : -1}
+				data-mobile-scrim
+			></button>
+
+			<div
 				role="dialog"
-				aria-modal="true"
+				aria-modal={lattice.sidebarOpen ? 'true' : undefined}
 				aria-label="Navigation drawer"
+				aria-hidden={!lattice.sidebarOpen}
+				inert={!lattice.sidebarOpen}
 				data-mobile-drawer
+				ontouchstart={onMobileDrawerTouchStart}
+				ontouchmove={onMobileDrawerTouchMove}
+				ontouchend={onMobileDrawerTouchEnd}
+				ontouchcancel={onMobileDrawerTouchEnd}
+				style={mobileDrawerDragX !== null
+					? `transform: translate3d(${mobileDrawerDragX}px, 0, 0);`
+					: ''}
+				class={[
+					'lattice-mobile-drawer fixed inset-y-0 left-0 z-40 flex h-full',
+					{
+						'is-open': lattice.sidebarOpen,
+						'is-dragging': mobileDrawerDragX !== null
+					}
+				]}
 			>
 				<Sidebar />
-				<button
-					type="button"
-					onclick={() => (lattice.sidebarOpen = false)}
-					class="flex-1 bg-black/60 backdrop-blur-[1px]"
-					aria-label="Close sidebar drawer"
-				></button>
 			</div>
 		{/if}
 

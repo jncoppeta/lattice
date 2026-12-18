@@ -40,6 +40,108 @@
 	--scrollbar-thumb-active: rgba(255, 255, 255, 0.36);
 }
 
+:root {
+	/* Ovis-inspired smooth drawer/tray motion tokens */
+	--lattice-tray-dur: 220ms;
+	--lattice-tray-ease: cubic-bezier(0.2, 0, 0, 1);
+	--lattice-drawer-w: min(80vw, 268px);
+}
+
+/* Desktop sliding sidebar tray: rigid inner frame glides cleanly out without squishing icons */
+.lattice-sidebar-tray {
+	visibility: hidden;
+	will-change: width;
+	transition:
+		width var(--lattice-tray-dur) var(--lattice-tray-ease),
+		visibility 0s linear var(--lattice-tray-dur);
+}
+
+.lattice-sidebar-tray.is-open {
+	visibility: visible;
+	transition:
+		width var(--lattice-tray-dur) var(--lattice-tray-ease),
+		visibility 0s linear 0s;
+}
+
+.lattice-sidebar-tray.is-resizing {
+	transition: none !important;
+}
+
+/* Mobile slide-over drawer + scrim (GPU-composited translate3d + opacity, Ovis pattern) */
+.lattice-mobile-drawer {
+	width: var(--lattice-drawer-w);
+	transform: translate3d(-100%, 0, 0);
+	visibility: hidden;
+	will-change: transform;
+	box-shadow: 0 0 40px rgba(0, 0, 0, 0.55);
+	transition:
+		transform var(--lattice-tray-dur) var(--lattice-tray-ease),
+		visibility 0s linear var(--lattice-tray-dur);
+}
+
+:root[data-theme='light'] .lattice-mobile-drawer {
+	box-shadow: 0 0 40px rgba(0, 0, 0, 0.18);
+}
+
+.lattice-mobile-drawer.is-open {
+	transform: translate3d(0, 0, 0);
+	visibility: visible;
+	transition:
+		transform var(--lattice-tray-dur) var(--lattice-tray-ease),
+		visibility 0s linear 0s;
+}
+
+.lattice-mobile-drawer.is-dragging {
+	transition: none !important;
+}
+
+.lattice-mobile-scrim {
+	opacity: 0;
+	pointer-events: none;
+	transition: opacity var(--lattice-tray-dur) var(--lattice-tray-ease);
+}
+
+.lattice-mobile-scrim.is-open {
+	opacity: 1;
+	pointer-events: auto;
+}
+
+.lattice-mobile-scrim.is-dragging {
+	transition: none !important;
+}
+
+/* Unified sidebar toggle button: glides on a constant Y-rail (Δy = 0) with locked icon size */
+.lattice-sidebar-toggle {
+	will-change: transform;
+	transition:
+		transform var(--lattice-tray-dur) var(--lattice-tray-ease),
+		background-color 120ms var(--lattice-tray-ease),
+		color 120ms var(--lattice-tray-ease);
+}
+
+.lattice-sidebar-toggle.is-instant {
+	transition:
+		background-color 120ms var(--lattice-tray-ease),
+		color 120ms var(--lattice-tray-ease) !important;
+}
+
+.lattice-pane-header {
+	transition: padding-left var(--lattice-tray-dur) var(--lattice-tray-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	:root {
+		--lattice-tray-dur: 0ms;
+	}
+	.lattice-sidebar-tray,
+	.lattice-mobile-drawer,
+	.lattice-mobile-scrim,
+	.lattice-sidebar-toggle,
+	.lattice-pane-header {
+		transition: none !important;
+	}
+}
+
 @layer base {
 	html,
 	body {
