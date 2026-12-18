@@ -353,7 +353,7 @@ const MCP_TOOLS = [
 	},
 	{
 		name: 'lattice_machines_list',
-		description: 'List local and remote OpenTunnel/SSH machines with live connection status, latency, and reconnect timers.',
+		description: 'List local and remote SSH/Tailcat machines with live connection status, latency, and reconnect timers.',
 		inputSchema: { type: 'object', properties: {} }
 	},
 	{
@@ -551,7 +551,7 @@ Workspace & Tab Commands:
   tab list|get|open|create|rename|move|close|layout|focus ...
 
 Presence, Devices, Machines & High-Speed Automation:
-  machines [list|status|reconnect|rename|remove] Manage remote OpenTunnel/SSH machines
+  machines [list|add|status|reconnect|rename|remove] Manage remote SSH/Tailcat machines
   presence | who                         List live connected UI viewers
   devices list|pair|cancel|rename|revoke Manage enrolled devices
   events | watch                         Stream live NDJSON events (0ms polling)

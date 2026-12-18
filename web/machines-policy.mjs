@@ -2,7 +2,7 @@
  * Host identity & single-connection-method policy for Lattice remote computers.
  *
  * Invariant: A remote host may only be connected by ONE method at a time
- * (`opentunnel` OR `ssh`, never both). If a host is connected via OpenTunnel,
+ * (`ssh` OR `tailcat`, never both). If a host is connected via Tailcat,
  * connecting it via SSH is refused (and vice versa) until the existing
  * connection is removed.
  */
@@ -26,25 +26,30 @@ export function normalizeSshHost(ssh) {
 	return colon > 0 ? withoutUser.slice(0, colon) : withoutUser;
 }
 
-export function normalizeEndpointHost(endpoint) {
-	const raw = String(endpoint || '').trim().toLowerCase();
+export function normalizeTailcatAddress(address) {
+	const raw = String(address || '').trim();
 	if (!raw) return '';
-	try {
-		const url = new URL(/^https?:\/\//.test(raw) ? raw : `https://${raw}`);
-		return url.hostname.toLowerCase();
-	} catch {
-		return raw.split('/')[0].split(':')[0];
-	}
+	// Strip accidental scheme if pasted with one; tailcat addresses are case-sensitive base58/base64url
+	const cleaned = raw.replace(/^[a-z]+:\/\//i, '').split('/')[0].trim();
+	// DNS names are case-insensitive; `tc...` addresses preserve case for exact comparison
+	return cleaned.startsWith('tc') ? cleaned : cleaned.toLowerCase();
+}
+
+export function normalizeEndpointHost(endpoint) {
+	return normalizeTailcatAddress(endpoint);
 }
 
 export function machineMode(machine) {
-	if (!machine || typeof machine !== 'object') return 'opentunnel';
-	return machine.mode === 'ssh' || machine.mode === 'direct' ? 'ssh' : 'opentunnel';
+	if (!machine || typeof machine !== 'object') return 'ssh';
+	if (machine.mode === 'tailcat' || machine.tailcat) return 'tailcat';
+	if (machine.mode === 'ssh' || machine.mode === 'direct' || machine.ssh) return 'ssh';
+	return 'tailcat';
 }
 
 export function machineHost(machine) {
 	if (!machine || typeof machine !== 'object') return '';
-	if (machine.endpoint) return normalizeEndpointHost(machine.endpoint);
+	if (machine.tailcat) return normalizeTailcatAddress(machine.tailcat);
+	if (machine.endpoint) return normalizeTailcatAddress(machine.endpoint);
 	if (machine.ssh) return normalizeSshHost(machine.ssh);
 	return '';
 }
@@ -53,7 +58,7 @@ export function machineHost(machine) {
  * Find any existing machine representing the same host as `candidate`.
  * Matches by:
  *   1. Normalized label (case-insensitive)
- *   2. Normalized host / endpoint hostname (ignoring user@ and :port)
+ *   2. Normalized host / Tailcat address
  *   3. Optional daemon_fingerprint (when both sides have a verified daemon id)
  */
 export function findHostConflict(existingList, candidate) {
@@ -83,8 +88,8 @@ export function findHostConflict(existingList, candidate) {
 export function conflictErrorMessage(conflict, requestedMode) {
 	const existingMode = machineMode(conflict.existing);
 	const existingName = conflict.existing.label || conflict.existing.id || 'host';
-	const existingLabel = existingMode === 'opentunnel' ? 'OpenTunnel' : 'SSH';
-	const requestedLabel = requestedMode === 'opentunnel' ? 'OpenTunnel' : 'SSH';
+	const existingLabel = existingMode === 'tailcat' ? 'Tailcat' : 'SSH';
+	const requestedLabel = requestedMode === 'tailcat' ? 'Tailcat' : 'SSH';
 
 	if (existingMode !== requestedMode) {
 		return `Host "${existingName}" is already connected via ${existingLabel} and cannot also be connected via ${requestedLabel}. Remove the ${existingLabel} connection first — only one connection method per host is allowed.`;
@@ -94,12 +99,12 @@ export function conflictErrorMessage(conflict, requestedMode) {
 
 /**
  * Returns true if an SSH entry should NOT be started because the same host
- * already has an OpenTunnel connection configured.
+ * already has a Tailcat connection configured.
  */
-export function isBlockedByOpenTunnel(allMachines, sshMachine) {
+export function isBlockedByTailcat(allMachines, sshMachine) {
 	if (machineMode(sshMachine) !== 'ssh') return false;
-	const opentunnels = (allMachines || []).filter(
-		(item) => item && item.id !== sshMachine.id && machineMode(item) === 'opentunnel'
+	const tailcats = (allMachines || []).filter(
+		(item) => item && item.id !== sshMachine.id && machineMode(item) === 'tailcat'
 	);
-	return findHostConflict(opentunnels, sshMachine) !== null;
+	return findHostConflict(tailcats, sshMachine) !== null;
 }

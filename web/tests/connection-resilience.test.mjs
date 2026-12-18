@@ -48,14 +48,39 @@ test('createWakeDetector detects forward wall-clock sleep jumps and ignores back
 	assert.equal(woke, 1)
 })
 
-test('createMachineSupervisor enforces 2-strike hysteresis, offline escalation, and instant recovery via retryNow', async () => {
+test('createMachineSupervisor supervises Tailcat/SSH tunnels with 2-strike hysteresis, offline escalation, and retryNow recovery', async () => {
 	let reachable = true
 	let daemonOk = true
 	let fakeNow = 100_000
 	const transitions = []
+	const spawned = []
+	const mockSpawn = (cmd, args) => {
+		spawned.push({ cmd, args })
+		const handlers = new Map()
+		return {
+			killed: false,
+			exitCode: null,
+			stderr: { on: () => {} },
+			on: (ev, fn) => handlers.set(ev, fn),
+			kill: function () {
+				this.killed = true
+				this.exitCode = 0
+			}
+		}
+	}
 	const sup = createMachineSupervisor({
-		getMachines: () => [{ id: 'ot1', label: 'remote-box', mode: 'opentunnel', endpoint: 'box.example.com', protocol: 'https' }],
+		getMachines: () => [
+			{
+				id: 'tc1',
+				label: 'remote-box',
+				mode: 'tailcat',
+				tailcat: 'tcMockAddr12345678901234567890',
+				local_port: 19331,
+				remote_port: 7330
+			}
+		],
 		localBridgeUrl: 'http://127.0.0.1:7327',
+		spawnFn: mockSpawn,
 		now: () => fakeNow,
 		probeHealth: async () => ({
 			reachable,
@@ -63,29 +88,41 @@ test('createMachineSupervisor enforces 2-strike hysteresis, offline escalation, 
 			latency_ms: reachable ? 12 : null
 		}),
 		onChange: (snap) => {
-			if (snap.ot1) transitions.push(snap.ot1.status)
+			if (snap.tc1) transitions.push(snap.tc1.status)
 		}
 	})
 
-	await sup.probeMachine('ot1')
-	assert.equal(sup.getState('ot1').status, 'connected')
+	await sup.startTailcatTunnel({
+		id: 'tc1',
+		label: 'remote-box',
+		mode: 'tailcat',
+		tailcat: 'tcMockAddr12345678901234567890',
+		local_port: 19331,
+		remote_port: 7330
+	})
+	assert.equal(spawned.length, 1)
+	assert.equal(spawned[0].args[0], 'forward')
+	assert.equal(spawned[0].args[2], 'tcMockAddr12345678901234567890')
+
+	await sup.probeMachine('tc1')
+	assert.equal(sup.getState('tc1').status, 'connected')
 
 	// Single transient failure enters `reconnecting` (not immediately `offline`)
 	reachable = false
 	daemonOk = false
-	await sup.probeMachine('ot1')
-	assert.equal(sup.getState('ot1').status, 'reconnecting')
+	await sup.probeMachine('tc1')
+	assert.equal(sup.getState('tc1').status, 'reconnecting')
 
 	// Sustained outage (>12s + 2nd failure) escalates to `offline`
 	fakeNow += 15_000
-	await sup.probeMachine('ot1')
-	assert.equal(sup.getState('ot1').status, 'offline')
+	await sup.probeMachine('tc1')
+	assert.equal(sup.getState('tc1').status, 'offline')
 
 	// Remote comes back online -> retryNow recovers immediately to `connected`
 	reachable = true
 	daemonOk = true
 	fakeNow += 3_000
-	const recovered = await sup.retryNow('ot1')
+	const recovered = await sup.retryNow('tc1')
 	assert.equal(recovered.status, 'connected')
 	assert.equal(recovered.daemon_ok, true)
 	assert.equal(recovered.last_error, null)

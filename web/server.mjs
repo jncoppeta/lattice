@@ -8,8 +8,9 @@ import { handler } from './build/handler.js'
 import {
 	conflictErrorMessage,
 	findHostConflict,
-	isBlockedByOpenTunnel,
-	machineMode
+	isBlockedByTailcat,
+	machineMode,
+	normalizeTailcatAddress
 } from './machines-policy.mjs'
 import {
 	AttachmentError,
@@ -53,12 +54,13 @@ import {
 	verifyDownloadTicket
 } from './fs-explorer.mjs'
 import {
-	disconnectHostOpenTunnel,
-	establishHostOpenTunnel,
-	getHostOpenTunnelStatus,
-	onHostOpenTunnelChange,
-	onHostOpenTunnelWake
-} from './opentunnel-host.mjs'
+	disconnectHostTailcat,
+	establishHostTailcat,
+	getHostTailcatStatus,
+	isValidTailcatTarget,
+	onHostTailcatChange,
+	onHostTailcatWake
+} from './tailcat-host.mjs'
 import { createMachineSupervisor } from './machine-supervisor.mjs'
 import { createWakeDetector } from './wake-detector.mjs'
 import { createDeviceRegistry } from './devices.mjs'
@@ -173,11 +175,11 @@ function allocPort(list) {
 	return p
 }
 
-function startSsh(machine, allMachines = readTunnels()) {
-	return machineSupervisor.startSshTunnel(machine, allMachines)
+function startTunnel(machine, allMachines = readTunnels()) {
+	return machineSupervisor.startTunnel(machine, allMachines)
 }
 
-function stopSsh(id) {
+function stopTunnel(id) {
 	machineSupervisor.stopMachine(id)
 }
 
@@ -203,23 +205,10 @@ async function waitForPort(p, timeoutMs = 1500) {
 	return false
 }
 
-function cleanEndpoint(raw) {
-	const text = String(raw).trim()
-	if (text.startsWith('rly_')) return null
-	const withScheme = /^https?:\/\//.test(text) ? text : `https://${text}`
-	let url
-	try {
-		url = new URL(withScheme)
-	} catch {
-		return null
-	}
-	const loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '::1'
-	if (url.protocol === 'http:' && !loopback) return null
-	if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
-	if (!url.hostname || url.hostname.length > 200 || url.username || url.password || url.pathname !== '/') {
-		return null
-	}
-	return { endpoint: url.host, protocol: url.protocol.replace(':', '') }
+function cleanTailcatTarget(raw) {
+	const cleaned = normalizeTailcatAddress(raw)
+	if (!cleaned || !isValidTailcatTarget(cleaned)) return null
+	return cleaned
 }
 
 async function probeDaemonFingerprint(baseUrl, timeoutMs = 1200) {
@@ -447,22 +436,19 @@ function tunnelTarget(id, suffix, query) {
 	const cleanSuffix = String(suffix || '').replace(/^\/+/, '')
 	const pathName = cleanSuffix ? `/${cleanSuffix}` : '/'
 	const queryText = query ? `?${query}` : ''
-	if (tunnel.mode === 'ssh') {
-		const needsWebPort =
-			cleanSuffix.startsWith('api/fs/') ||
-			cleanSuffix.startsWith('api/attachments/') ||
-			cleanSuffix === 'api/panes' ||
-			cleanSuffix === 'api/bootstrap' ||
-			cleanSuffix === 'api/rpc' ||
-			cleanSuffix === 'ws/raw' ||
-			cleanSuffix === 'ws/presence'
-		const effectivePort = needsWebPort
-			? machineSupervisor.getEffectiveWebLocalPort(id, tunnel.local_port)
-			: machineSupervisor.getEffectiveLocalPort(id, tunnel.local_port)
-		return new URL(`http://127.0.0.1:${effectivePort}${pathName}${queryText}`)
-	}
-	const protocol = tunnel.protocol === 'http' ? 'http' : 'https'
-	return new URL(`${protocol}://${tunnel.endpoint}${pathName}${queryText}`)
+	const needsWebPort =
+		cleanSuffix.startsWith('api/fs/') ||
+		cleanSuffix.startsWith('api/attachments/') ||
+		cleanSuffix === 'api/panes' ||
+		cleanSuffix === 'api/bootstrap' ||
+		cleanSuffix === 'api/rpc' ||
+		cleanSuffix === 'api/usage' ||
+		cleanSuffix === 'ws/raw' ||
+		cleanSuffix === 'ws/presence'
+	const effectivePort = needsWebPort
+		? machineSupervisor.getEffectiveWebLocalPort(id, tunnel.local_port)
+		: machineSupervisor.getEffectiveLocalPort(id, tunnel.local_port)
+	return new URL(`http://127.0.0.1:${effectivePort}${pathName}${queryText}`)
 }
 
 async function probeBridgeHealth(baseUrl, timeoutMs = 1500) {
@@ -530,24 +516,136 @@ machineSupervisor = createMachineSupervisor({
 const wakeDetector = createWakeDetector({
 	onWake: () => {
 		machineSupervisor.onHostWake()
-		onHostOpenTunnelWake()
+		onHostTailcatWake()
 	}
 })
-onHostOpenTunnelChange(() => {
+onHostTailcatChange(() => {
 	void machineSupervisor.probeMachine('local')
 })
+
+async function addRemoteMachine(payload) {
+	const list = readTunnels()
+	const upstreamMachines = await fetchUpstreamMachines()
+	const allExisting = [...upstreamMachines, ...list]
+	const label = String(payload.label || 'remote').trim().slice(0, 80)
+	if (!label) {
+		const err = new Error('label is required')
+		err.status = 400
+		throw err
+	}
+
+	const rawMode = String(payload.mode || '').trim().toLowerCase()
+	if (rawMode === 'opentunnel') {
+		const err = new Error('OpenTunnel has been removed; connect via ssh or tailcat instead')
+		err.status = 400
+		throw err
+	}
+
+	const mode = rawMode === 'tailcat' || (!rawMode && (payload.tailcat || payload.endpoint)) ? 'tailcat' : 'ssh'
+	const remotePort = Number(payload.remote_port) || 7330
+
+	if (mode === 'tailcat') {
+		const tailcatAddr = cleanTailcatTarget(payload.tailcat || payload.endpoint || payload.target || '')
+		if (!tailcatAddr) {
+			const err = new Error('Tailcat requires a valid tc... address or DNS name')
+			err.status = 400
+			throw err
+		}
+		const candidate = {
+			id: nextTunnelId(list, 'tc'),
+			label,
+			mode: 'tailcat',
+			tailcat: tailcatAddr,
+			endpoint: tailcatAddr,
+			remote_port: remotePort,
+			local_port: allocPort(list)
+		}
+		const preConflict = findHostConflict(allExisting, candidate)
+		if (preConflict) {
+			const err = new Error(conflictErrorMessage(preConflict, 'tailcat'))
+			err.status = 409
+			throw err
+		}
+		const next = [...list, candidate]
+		writeTunnels(next)
+		await startTunnel(candidate, allExisting)
+		const effectivePort = machineSupervisor.getEffectiveLocalPort(candidate.id, candidate.local_port)
+		if (await waitForPort(effectivePort, 3500)) {
+			const fingerprint = await probeDaemonFingerprint(`http://127.0.0.1:${effectivePort}`, 1500)
+			if (fingerprint) {
+				candidate.daemon_fingerprint = fingerprint
+				const fpConflict = findHostConflict(allExisting, candidate)
+				if (fpConflict) {
+					stopTunnel(candidate.id)
+					writeTunnels(list)
+					const err = new Error(conflictErrorMessage(fpConflict, 'tailcat'))
+					err.status = 409
+					throw err
+				}
+				writeTunnels([...list, candidate])
+			}
+		}
+		const live = await machineSupervisor.probeMachine(candidate.id)
+		return { ...candidate, ...(live || {}) }
+	}
+
+	const sshTarget = String(payload.ssh || payload.target || '').trim()
+	if (!validSsh(sshTarget)) {
+		const err = new Error('ssh target must be a valid host (e.g. user@host)')
+		err.status = 400
+		throw err
+	}
+	const candidate = {
+		id: nextTunnelId(list, 's'),
+		label,
+		mode: 'ssh',
+		ssh: sshTarget,
+		remote_port: remotePort,
+		local_port: allocPort(list)
+	}
+	const preConflict = findHostConflict(allExisting, candidate)
+	if (preConflict) {
+		const err = new Error(conflictErrorMessage(preConflict, 'ssh'))
+		err.status = 409
+		throw err
+	}
+	const next = [...list, candidate]
+	writeTunnels(next)
+	await startTunnel(candidate, allExisting)
+	const effectivePort = machineSupervisor.getEffectiveLocalPort(candidate.id, candidate.local_port)
+	if (await waitForPort(effectivePort, 2000)) {
+		const fingerprint = await probeDaemonFingerprint(`http://127.0.0.1:${effectivePort}`, 1000)
+		if (fingerprint) {
+			candidate.daemon_fingerprint = fingerprint
+			const fpConflict = findHostConflict(allExisting, candidate)
+			if (fpConflict) {
+				stopTunnel(candidate.id)
+				writeTunnels(list)
+				const err = new Error(conflictErrorMessage(fpConflict, 'ssh'))
+				err.status = 409
+				throw err
+			}
+			writeTunnels([...list, candidate])
+		}
+	}
+	const live = await machineSupervisor.probeMachine(candidate.id)
+	return { ...candidate, ...(live || {}) }
+}
+
 const controlBus = createControlBus({
 	devices,
 	presence,
 	agentStatus,
 	machines: {
-		list: () => {
+		list: async () => {
 			const list = readTunnels()
 			const snap = machineSupervisor.snapshot()
+			const hostTailcat = await getHostTailcatStatus()
 			return {
 				local: {
 					id: 'local',
 					label: readLocalMachineLabel(),
+					host_tailcat: hostTailcat,
 					...(snap.local || { status: 'connected', daemon_ok: true })
 				},
 				machines: list.map((m) => ({
@@ -556,21 +654,29 @@ const controlBus = createControlBus({
 				}))
 			}
 		},
+		add: (payload) => addRemoteMachine(payload || {}),
 		status: async (id) => {
 			if (id === 'local') {
-				const st = await machineSupervisor.probeMachine('local')
-				return { id: 'local', label: readLocalMachineLabel(), ...st }
+				const [st, hostTailcat] = await Promise.all([
+					machineSupervisor.probeMachine('local'),
+					getHostTailcatStatus()
+				])
+				return { id: 'local', label: readLocalMachineLabel(), host_tailcat: hostTailcat, ...st }
 			}
 			const list = readTunnels()
-			const m = list.find((item) => item.id === id)
+			const m = list.find((item) => item.id === id || String(item.label || '').toLowerCase() === String(id).toLowerCase())
 			if (!m) throw new Error(`unknown machine: ${id}`)
-			const st = await machineSupervisor.probeMachine(id)
+			const st = await machineSupervisor.probeMachine(m.id)
 			return { ...m, ...st }
 		},
 		reconnect: async (id) => {
 			if (!id) throw new Error('machine id required')
-			const st = await machineSupervisor.retryNow(id)
-			return { id, ...st }
+			const list = readTunnels()
+			const found = id === 'local' ? null : list.find((item) => item.id === id || String(item.label || '').toLowerCase() === String(id).toLowerCase())
+			const resolvedId = found ? found.id : id
+			if (resolvedId === 'local') onHostTailcatWake()
+			const st = await machineSupervisor.retryNow(resolvedId)
+			return { id: resolvedId, ...st }
 		},
 		rename: (id, label) => {
 			const clean = String(label || '').trim()
@@ -579,7 +685,7 @@ const controlBus = createControlBus({
 				return { id: 'local', label: writeLocalMachineLabel(clean) }
 			}
 			const list = readTunnels()
-			const m = list.find((item) => item.id === id)
+			const m = list.find((item) => item.id === id || String(item.label || '').toLowerCase() === String(id).toLowerCase())
 			if (!m) throw new Error(`unknown machine: ${id}`)
 			m.label = clean.slice(0, 80)
 			writeTunnels(list)
@@ -588,13 +694,22 @@ const controlBus = createControlBus({
 		remove: (id) => {
 			if (!id || id === 'local') throw new Error('cannot remove local machine')
 			const list = readTunnels()
-			const idx = list.findIndex((item) => item.id === id)
+			const idx = list.findIndex((item) => item.id === id || String(item.label || '').toLowerCase() === String(id).toLowerCase())
 			if (idx === -1) throw new Error(`unknown machine: ${id}`)
 			const [removed] = list.splice(idx, 1)
 			writeTunnels(list)
-			machineSupervisor.stopMachine(id)
+			machineSupervisor.stopMachine(removed.id)
 			return { removed }
-		}
+		},
+		tailcatStatus: () => getHostTailcatStatus(),
+		tailcatStart: ({ regenerate = false, target_port } = {}) =>
+			establishHostTailcat({
+				targetPort: Number(target_port) || port,
+				bridgePort: Number(bridge.port) || 7327,
+				regenerate: Boolean(regenerate)
+			}),
+		tailcatStop: ({ remove_identity = false } = {}) =>
+			disconnectHostTailcat({ removeIdentity: Boolean(remove_identity) })
 	},
 	forwardToMachine: async (machineRef, method, params) => {
 		const q = String(machineRef || '').trim().toLowerCase()
@@ -1463,7 +1578,8 @@ const server = http.createServer(async (req, res) => {
 					label: item.label,
 					mode,
 					ssh: item.ssh,
-					endpoint: item.endpoint,
+					tailcat: item.tailcat || (mode === 'tailcat' ? item.endpoint : undefined),
+					endpoint: item.tailcat || item.endpoint,
 					enabled: true,
 					status: rt?.status || 'reconnecting',
 					tunnel_open: rt ? rt.tunnel_open : false,
@@ -1474,9 +1590,9 @@ const server = http.createServer(async (req, res) => {
 					last_seen_at: rt?.last_seen_at ?? null
 				}
 			})
-			// Never expose an upstream SSH entry if the same host is connected via OpenTunnel
+			// Never expose an upstream SSH entry if the same host is connected via Tailcat
 			const filteredUpstream = upstreamMachines.filter(
-				(item) => !isBlockedByOpenTunnel(extra, item)
+				(item) => !isBlockedByTailcat(extra, item)
 			)
 			const localRt = states.local
 			sendJson(res, 200, {
@@ -1495,99 +1611,22 @@ const server = http.createServer(async (req, res) => {
 		}
 		if (url.pathname === '/api/machines' && req.method === 'POST') {
 			const payload = JSON.parse((await readBody(req)).toString() || '{}')
-			const list = readTunnels()
-			const upstreamMachines = await fetchUpstreamMachines()
-			const allExisting = [...upstreamMachines, ...list]
-			const label = String(payload.label || 'remote').trim().slice(0, 80)
-			if (!label) {
-				sendJson(res, 400, { error: 'label is required' })
-				return
+			try {
+				const created = await addRemoteMachine(payload)
+				sendJson(res, 201, created)
+			} catch (err) {
+				sendJson(res, err?.status || 400, {
+					error: err instanceof Error ? err.message : 'failed to add machine'
+				})
 			}
-
-			if (payload.mode === 'opentunnel') {
-				const endpoint = cleanEndpoint(payload.endpoint || '')
-				if (!endpoint) {
-					sendJson(res, 400, {
-						error: 'OpenTunnel needs the public hostname, for example the-id.opentunnel.xyz'
-					})
-					return
-				}
-				const candidate = {
-					id: nextTunnelId(list, 'ot'),
-					label,
-					mode: 'opentunnel',
-					endpoint: endpoint.endpoint,
-					protocol: endpoint.protocol
-				}
-				const preConflict = findHostConflict(allExisting, candidate)
-				if (preConflict) {
-					sendJson(res, 409, { error: conflictErrorMessage(preConflict, 'opentunnel') })
-					return
-				}
-				const probeUrl = `${endpoint.protocol}://${endpoint.endpoint}`
-				const fingerprint = await probeDaemonFingerprint(probeUrl)
-				if (fingerprint) {
-					candidate.daemon_fingerprint = fingerprint
-					const fpConflict = findHostConflict(allExisting, candidate)
-					if (fpConflict) {
-						sendJson(res, 409, { error: conflictErrorMessage(fpConflict, 'opentunnel') })
-						return
-					}
-				}
-				const next = [...list, candidate]
-				writeTunnels(next)
-				void machineSupervisor.probeMachine(candidate.id)
-				sendJson(res, 201, candidate)
-				return
-			}
-
-			if (!validSsh(payload.ssh)) {
-				sendJson(res, 400, { error: 'ssh target must be a host' })
-				return
-			}
-			const candidate = {
-				id: nextTunnelId(list, 's'),
-				label,
-				mode: 'ssh',
-				ssh: String(payload.ssh).trim(),
-				remote_port: Number(payload.remote_port) || 7330,
-				local_port: allocPort(list)
-			}
-			const preConflict = findHostConflict(allExisting, candidate)
-			if (preConflict) {
-				sendJson(res, 409, { error: conflictErrorMessage(preConflict, 'ssh') })
-				return
-			}
-			await startSsh(candidate, allExisting)
-			const effectivePort = machineSupervisor.getEffectiveLocalPort(candidate.id, candidate.local_port)
-			// If SSH tunnel opens quickly, check daemon fingerprint against existing OpenTunnel/SSH hosts
-			if (await waitForPort(effectivePort, 1000)) {
-				const fingerprint = await probeDaemonFingerprint(
-					`http://127.0.0.1:${effectivePort}`,
-					800
-				)
-				if (fingerprint) {
-					candidate.daemon_fingerprint = fingerprint
-					const fpConflict = findHostConflict(allExisting, candidate)
-					if (fpConflict) {
-						stopSsh(candidate.id)
-						sendJson(res, 409, { error: conflictErrorMessage(fpConflict, 'ssh') })
-						return
-					}
-				}
-			}
-			const next = [...list, candidate]
-			writeTunnels(next)
-			void machineSupervisor.probeMachine(candidate.id)
-			sendJson(res, 201, candidate)
 			return
 		}
-		if (url.pathname === '/api/opentunnel/host' && req.method === 'GET') {
-			const status = await getHostOpenTunnelStatus()
+		if (url.pathname === '/api/tailcat/host' && req.method === 'GET') {
+			const status = await getHostTailcatStatus()
 			sendJson(res, 200, status)
 			return
 		}
-		if (url.pathname === '/api/opentunnel/host/connect' && req.method === 'POST') {
+		if (url.pathname === '/api/tailcat/host/connect' && req.method === 'POST') {
 			const raw = await readBody(req)
 			let payload = {}
 			try {
@@ -1597,19 +1636,20 @@ const server = http.createServer(async (req, res) => {
 				return
 			}
 			try {
-				const status = await establishHostOpenTunnel({
-					targetPort: port,
+				const status = await establishHostTailcat({
+					targetPort: Number(payload.targetPort) || port,
+					bridgePort: Number(bridge.port) || 7327,
 					regenerate: Boolean(payload.regenerate)
 				})
 				sendJson(res, 200, status)
 			} catch (err) {
 				sendJson(res, 502, {
-					error: err instanceof Error ? err.message : 'OpenTunnel handshake failed'
+					error: err instanceof Error ? err.message : 'Tailcat startup failed'
 				})
 			}
 			return
 		}
-		if (url.pathname === '/api/opentunnel/host/disconnect' && req.method === 'POST') {
+		if (url.pathname === '/api/tailcat/host/disconnect' && req.method === 'POST') {
 			const raw = await readBody(req)
 			let payload = {}
 			try {
@@ -1617,7 +1657,7 @@ const server = http.createServer(async (req, res) => {
 			} catch {
 				payload = {}
 			}
-			const status = await disconnectHostOpenTunnel({
+			const status = await disconnectHostTailcat({
 				removeIdentity: Boolean(payload.removeIdentity)
 			})
 			sendJson(res, 200, status)
@@ -1729,31 +1769,26 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/machines/local/status' && req.method === 'GET') {
-			const [health, hostTunnel] = await Promise.all([
+			const [health, hostTailcat] = await Promise.all([
 				probeBridgeHealth(bridge),
-				getHostOpenTunnelStatus()
+				getHostTailcatStatus()
 			])
 			const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim()
 			const isLoopbackHost = /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(forwardedHost)
-			const isOpenTunnelHost = /opentunnel/i.test(forwardedHost) || Boolean(hostTunnel.connected)
-			const browserVia = isOpenTunnelHost
-				? `via opentunnel (${hostTunnel.hostname || forwardedHost})`
-				: isLoopbackHost || !forwardedHost
-					? 'direct host (loopback)'
-					: `via tunnel (${forwardedHost})`
+			const browserVia = isLoopbackHost || !forwardedHost
+				? 'direct host (loopback)'
+				: `via ${forwardedHost}`
 			sendJson(res, 200, {
 				id: 'local',
 				label: readLocalMachineLabel(),
-				mode: isOpenTunnelHost ? 'opentunnel' : 'local',
-				connected_via: hostTunnel.connected
-					? `via opentunnel (${hostTunnel.hostname})`
-					: isOpenTunnelHost
-						? `via opentunnel (${forwardedHost})`
-						: 'Direct host bridge (127.0.0.1:7327)',
+				mode: hostTailcat.connected ? 'tailcat' : 'local',
+				connected_via: hostTailcat.connected && hostTailcat.address
+					? `Direct host bridge + Tailcat (${hostTailcat.address.slice(0, 18)}…)`
+					: 'Direct host bridge (127.0.0.1:7327)',
 				browser_via: browserVia,
-				endpoint: hostTunnel.hostname || forwardedHost || '127.0.0.1:7327',
+				endpoint: hostTailcat.address || forwardedHost || '127.0.0.1:7327',
 				tunnel_open: health.reachable,
-				host_opentunnel: hostTunnel,
+				host_tailcat: hostTailcat,
 				...health
 			})
 			return
@@ -1772,7 +1807,7 @@ const server = http.createServer(async (req, res) => {
 		const machine = url.pathname.match(/^\/api\/machines\/([^/]+)(\/.*)?$/)
 		if (machine && req.method === 'POST' && machine[2] === '/reconnect') {
 			try {
-				if (machine[1] === 'local') onHostOpenTunnelWake()
+				if (machine[1] === 'local') onHostTailcatWake()
 				const state = await machineSupervisor.retryNow(machine[1])
 				sendJson(res, 200, state)
 			} catch (err) {
@@ -1785,26 +1820,24 @@ const server = http.createServer(async (req, res) => {
 			const saved = readTunnels().find((item) => item.id === id)
 			if (saved) {
 				const mode = machineMode(saved)
-				const effectivePort =
-					mode === 'ssh' ? machineSupervisor.getEffectiveLocalPort(saved.id, saved.local_port) : null
-				const targetUrl =
-					mode === 'ssh'
-						? `http://127.0.0.1:${effectivePort}`
-						: `${saved.protocol === 'http' ? 'http' : 'https'}://${saved.endpoint}`
-				const health = await probeBridgeHealth(targetUrl)
+				const effectivePort = machineSupervisor.getEffectiveLocalPort(saved.id, saved.local_port)
+				const targetUrl = `http://127.0.0.1:${effectivePort}`
+				const health = await probeBridgeHealth(targetUrl, mode === 'tailcat' ? 4000 : 1500)
+				const tailcatAddr = saved.tailcat || saved.endpoint || null
 				sendJson(res, 200, {
 					id: saved.id,
 					label: saved.label,
 					mode,
 					ssh: saved.ssh || null,
-					endpoint: saved.endpoint || null,
+					tailcat: mode === 'tailcat' ? tailcatAddr : null,
+					endpoint: tailcatAddr,
 					local_port: effectivePort || saved.local_port || null,
-					remote_port: saved.remote_port || null,
+					remote_port: saved.remote_port || 7330,
 					connected_via:
-						mode === 'opentunnel'
-							? `via opentunnel (${saved.endpoint})`
+						mode === 'tailcat'
+							? `via tailcat (${tailcatAddr})`
 							: `via ssh (${saved.ssh})`,
-					tunnel_open: mode === 'ssh' ? await portOpen(effectivePort) : health.reachable,
+					tunnel_open: await portOpen(effectivePort),
 					...health
 				})
 				return
@@ -1818,10 +1851,11 @@ const server = http.createServer(async (req, res) => {
 					label: upstream.label,
 					mode,
 					ssh: upstream.ssh || null,
-					endpoint: upstream.endpoint || null,
+					tailcat: upstream.tailcat || null,
+					endpoint: upstream.tailcat || upstream.endpoint || null,
 					connected_via:
-						mode === 'opentunnel'
-							? `via opentunnel (${upstream.endpoint || upstream.id})`
+						mode === 'tailcat'
+							? `via tailcat (${upstream.tailcat || upstream.endpoint || upstream.id})`
 							: `via ssh (${upstream.ssh || upstream.id})`,
 					tunnel_open: Boolean(upstream.tunnel_open ?? health.reachable),
 					...health
@@ -1851,21 +1885,20 @@ const server = http.createServer(async (req, res) => {
 				updated.label = newLabel
 			}
 			const mode = machineMode(existing)
-			let restartSsh = false
-			let endpointChanged = false
-			if (mode === 'opentunnel' && payload.endpoint !== undefined) {
-				const ep = cleanEndpoint(payload.endpoint)
-				if (!ep) {
+			let restartTunnel = false
+			if (mode === 'tailcat' && (payload.tailcat !== undefined || payload.endpoint !== undefined)) {
+				const tc = cleanTailcatTarget(payload.tailcat ?? payload.endpoint)
+				if (!tc) {
 					sendJson(res, 400, {
-						error: 'OpenTunnel needs a valid hostname, e.g. id.opentunnel.xyz'
+						error: 'Tailcat requires a valid tc... address or DNS name'
 					})
 					return
 				}
-				if (ep.endpoint !== existing.endpoint || ep.protocol !== existing.protocol) {
-					endpointChanged = true
+				if (tc !== (existing.tailcat || existing.endpoint)) {
+					restartTunnel = true
 				}
-				updated.endpoint = ep.endpoint
-				updated.protocol = ep.protocol
+				updated.tailcat = tc
+				updated.endpoint = tc
 			}
 			if (mode === 'ssh' && payload.ssh !== undefined) {
 				if (!validSsh(payload.ssh)) {
@@ -1874,7 +1907,7 @@ const server = http.createServer(async (req, res) => {
 				}
 				if (String(payload.ssh).trim() !== existing.ssh) {
 					updated.ssh = String(payload.ssh).trim()
-					restartSsh = true
+					restartTunnel = true
 				}
 			}
 			const upstream = await fetchUpstreamMachines()
@@ -1886,11 +1919,9 @@ const server = http.createServer(async (req, res) => {
 			}
 			list[idx] = updated
 			writeTunnels(list)
-			if (restartSsh) {
-				stopSsh(id)
-				void startSsh(updated, others)
-			} else if (endpointChanged) {
-				void machineSupervisor.retryNow(id)
+			if (restartTunnel) {
+				stopTunnel(id)
+				void startTunnel(updated, others)
 			}
 			sendJson(res, 200, updated)
 			return
@@ -1899,7 +1930,7 @@ const server = http.createServer(async (req, res) => {
 			const list = readTunnels()
 			const next = list.filter((item) => item.id !== machine[1])
 			if (next.length !== list.length) {
-				stopSsh(machine[1])
+				stopTunnel(machine[1])
 				writeTunnels(next)
 				sendJson(res, 200, { removed: true })
 				return
@@ -2078,6 +2109,7 @@ const shutdownAll = () => {
 	}
 	wakeDetector.stop()
 	machineSupervisor.stopAll()
+	void disconnectHostTailcat({ removeIdentity: false })
 	controlBus.shutdown()
 	try {
 		webUdsServer?.close()

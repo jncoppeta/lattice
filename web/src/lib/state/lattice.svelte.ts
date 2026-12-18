@@ -7,7 +7,7 @@ import type {
 	DagTemplateSummary,
 	EnrolledDevice,
 	HarnessKind,
-	HostOpenTunnelStatus,
+	HostTailcatStatus,
 	PairingCodeState,
 	Pane,
 	PaneKind,
@@ -118,18 +118,15 @@ function displayLabelForProgram(program: string): string {
 	return preset.label;
 }
 
-function normalizeHostToken(mode: 'ssh' | 'opentunnel', raw: string): string {
-	const text = raw.trim().toLowerCase();
+function normalizeHostToken(mode: 'ssh' | 'tailcat', raw: string): string {
+	const text = raw.trim();
 	if (!text) return '';
-	if (mode === 'opentunnel') {
-		try {
-			const url = new URL(/^https?:\/\//.test(text) ? text : `https://${text}`);
-			return url.hostname.toLowerCase();
-		} catch {
-			return text.split('/')[0].split(':')[0];
-		}
+	if (mode === 'tailcat') {
+		const cleaned = text.replace(/^[a-z]+:\/\//i, '').split('/')[0].trim();
+		return cleaned.startsWith('tc') ? cleaned : cleaned.toLowerCase();
 	}
-	const noUser = text.includes('@') ? text.slice(text.lastIndexOf('@') + 1) : text;
+	const lower = text.toLowerCase();
+	const noUser = lower.includes('@') ? lower.slice(lower.lastIndexOf('@') + 1) : lower;
 	return noUser.split(':')[0];
 }
 
@@ -1303,6 +1300,7 @@ export class LatticeStore {
 			label: string;
 			mode: string;
 			ssh?: string;
+			tailcat?: string;
 			endpoint?: string;
 			tunnel_open?: boolean;
 			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
@@ -1314,9 +1312,12 @@ export class LatticeStore {
 		}>).map((machine) => ({
 			id: machine.id,
 			label: machine.label,
-			tunnelId: machine.mode === 'ssh' ? machine.ssh || 'ssh' : machine.endpoint || 'opentunnel',
+			tunnelId:
+				machine.mode === 'ssh'
+					? machine.ssh || 'ssh'
+					: machine.tailcat || machine.endpoint || 'tailcat',
 			isLocal: false,
-			mode: machine.mode === 'ssh' ? 'ssh' : 'opentunnel',
+			mode: machine.mode === 'ssh' ? 'ssh' : 'tailcat',
 			tunnelOpen: machine.tunnel_open,
 			status: machine.status ?? (machine.tunnel_open ? 'connected' : 'offline'),
 			daemonOk: machine.daemon_ok,
@@ -1328,7 +1329,6 @@ export class LatticeStore {
 		}));
 		const host = typeof window !== 'undefined' ? window.location.host : '';
 		const isLoopback = !host || /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host);
-		const isOpenTunnel = /opentunnel/i.test(host);
 		const localLabel =
 			typeof body.local?.label === 'string' && body.local.label.trim()
 				? body.local.label.trim()
@@ -1339,7 +1339,7 @@ export class LatticeStore {
 				label: localLabel,
 				tunnelId: isLoopback ? '127.0.0.1:7327' : host,
 				isLocal: true,
-				mode: isOpenTunnel ? 'opentunnel' : 'local',
+				mode: 'local',
 				tunnelOpen: true,
 				status: body.local?.status ?? 'connected',
 				daemonOk: body.local?.daemon_ok ?? true,
@@ -1365,15 +1365,8 @@ export class LatticeStore {
 	}
 
 	computerHoverLabel(comp: Computer): string {
-		if (comp.mode === 'opentunnel') return 'via opentunnel';
+		if (comp.mode === 'tailcat') return 'via tailcat';
 		if (comp.mode === 'ssh') return 'via ssh';
-		if (comp.isLocal && typeof window !== 'undefined') {
-			const host = window.location.host;
-			if (/opentunnel/i.test(host)) return 'via opentunnel';
-			if (host && !/^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host)) {
-				return 'via opentunnel';
-			}
-		}
 		return 'direct host';
 	}
 
@@ -2364,7 +2357,7 @@ export class LatticeStore {
 		this.selectComputer('local');
 	}
 
-	findComputerConflict(mode: 'ssh' | 'opentunnel', label: string, target: string): Computer | null {
+	findComputerConflict(mode: 'ssh' | 'tailcat', label: string, target: string): Computer | null {
 		const normLabel = label.trim().toLowerCase();
 		const normTarget = normalizeHostToken(mode, target);
 		for (const comp of this.computers) {
@@ -2372,7 +2365,7 @@ export class LatticeStore {
 			if (normLabel && comp.label.trim().toLowerCase() === normLabel) {
 				return comp;
 			}
-			const existingMode = comp.mode === 'ssh' ? 'ssh' : 'opentunnel';
+			const existingMode = comp.mode === 'ssh' ? 'ssh' : 'tailcat';
 			const existingHost = normalizeHostToken(existingMode, comp.tunnelId);
 			if (normTarget && existingHost && normTarget === existingHost) {
 				return comp;
@@ -2381,14 +2374,14 @@ export class LatticeStore {
 		return null;
 	}
 
-	async addComputer(mode: 'ssh' | 'opentunnel', label: string, target: string) {
+	async addComputer(mode: 'ssh' | 'tailcat', label: string, target: string) {
 		const cleanLabel = label.trim();
 		const cleanTarget = target.trim();
 		if (!cleanLabel || !cleanTarget) return;
 		const conflict = this.findComputerConflict(mode, cleanLabel, cleanTarget);
 		if (conflict) {
-			const existingMethod = conflict.mode === 'opentunnel' ? 'OpenTunnel' : 'SSH';
-			const requestedMethod = mode === 'opentunnel' ? 'OpenTunnel' : 'SSH';
+			const existingMethod = conflict.mode === 'tailcat' ? 'Tailcat' : 'SSH';
+			const requestedMethod = mode === 'tailcat' ? 'Tailcat' : 'SSH';
 			throw new Error(
 				conflict.mode !== mode
 					? `Host "${conflict.label}" is already connected via ${existingMethod} and cannot also be connected via ${requestedMethod}. Remove the ${existingMethod} connection first.`
@@ -2398,7 +2391,7 @@ export class LatticeStore {
 		const body =
 			mode === 'ssh'
 				? { mode, label: cleanLabel, ssh: cleanTarget, remote_port: 7330 }
-				: { mode, label: cleanLabel, endpoint: cleanTarget };
+				: { mode, label: cleanLabel, tailcat: cleanTarget, remote_port: 7330 };
 		const res = await fetch('/api/machines', {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
@@ -2409,7 +2402,7 @@ export class LatticeStore {
 		this.addComputerOpen = false;
 		await this.loadComputers();
 		if (payload.id) this.selectComputer(payload.id);
-		this.showToast(mode === 'ssh' ? `SSH ${cleanLabel}` : `OpenTunnel ${cleanLabel}`);
+		this.showToast(mode === 'ssh' ? `SSH ${cleanLabel}` : `Tailcat ${cleanLabel}`);
 	}
 
 	async renameComputer(computerId: string, label: string) {
@@ -2418,7 +2411,7 @@ export class LatticeStore {
 
 	async updateComputerConnection(
 		computerId: string,
-		patch: { label?: string; endpoint?: string; ssh?: string }
+		patch: { label?: string; tailcat?: string; endpoint?: string; ssh?: string }
 	) {
 		const isLocal = computerId === 'local';
 		const payload = isLocal ? { label: patch.label } : patch;
@@ -2430,18 +2423,20 @@ export class LatticeStore {
 		const body = await res.json().catch(() => ({}));
 		if (!res.ok) throw new Error(body.error || res.statusText);
 		await this.loadComputers();
-		this.showToast(isLocal || (!patch.endpoint && !patch.ssh) ? 'Renamed machine' : 'Updated connection');
+		this.showToast(
+			isLocal || (!patch.tailcat && !patch.endpoint && !patch.ssh) ? 'Renamed machine' : 'Updated connection'
+		);
 	}
 
-	async getHostOpenTunnel(): Promise<HostOpenTunnelStatus> {
-		const res = await fetch('/api/opentunnel/host');
+	async getHostTailcat(): Promise<HostTailcatStatus> {
+		const res = await fetch('/api/tailcat/host');
 		const body = await res.json().catch(() => ({}));
 		if (!res.ok) throw new Error(body.error || res.statusText);
-		return body as HostOpenTunnelStatus;
+		return body as HostTailcatStatus;
 	}
 
-	async establishHostOpenTunnel(regenerate = false): Promise<HostOpenTunnelStatus> {
-		const res = await fetch('/api/opentunnel/host/connect', {
+	async establishHostTailcat(regenerate = false): Promise<HostTailcatStatus> {
+		const res = await fetch('/api/tailcat/host/connect', {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ regenerate })
@@ -2450,13 +2445,13 @@ export class LatticeStore {
 		if (!res.ok) throw new Error(body.error || res.statusText);
 		await this.loadComputers();
 		this.showToast(
-			body.hostname ? `OpenTunnel live: ${body.hostname}` : 'OpenTunnel established'
+			body.address ? `Tailcat live: ${String(body.address).slice(0, 20)}…` : 'Tailcat started'
 		);
-		return body as HostOpenTunnelStatus;
+		return body as HostTailcatStatus;
 	}
 
-	async disconnectHostOpenTunnel(removeIdentity = false): Promise<HostOpenTunnelStatus> {
-		const res = await fetch('/api/opentunnel/host/disconnect', {
+	async disconnectHostTailcat(removeIdentity = false): Promise<HostTailcatStatus> {
+		const res = await fetch('/api/tailcat/host/disconnect', {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ removeIdentity })
@@ -2464,8 +2459,8 @@ export class LatticeStore {
 		const body = await res.json().catch(() => ({}));
 		if (!res.ok) throw new Error(body.error || res.statusText);
 		await this.loadComputers();
-		this.showToast('Disconnected OpenTunnel');
-		return body as HostOpenTunnelStatus;
+		this.showToast('Disconnected Tailcat');
+		return body as HostTailcatStatus;
 	}
 
 	async getComputerStatus(computerId: string): Promise<ComputerStatus> {
@@ -2498,9 +2493,9 @@ export class LatticeStore {
 		}
 	}
 
-	addOpenTunnelComputer(label: string, tunnelId: string) {
-		void this.addComputer('opentunnel', label, tunnelId).catch((err) => {
-			this.showToast(err instanceof Error ? err.message : 'tunnel failed');
+	addTailcatComputer(label: string, tailcatAddr: string) {
+		void this.addComputer('tailcat', label, tailcatAddr).catch((err) => {
+			this.showToast(err instanceof Error ? err.message : 'tailcat failed');
 		});
 	}
 

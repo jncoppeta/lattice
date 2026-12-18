@@ -72,7 +72,7 @@ export interface Computer {
 	label: string;
 	tunnelId: string;
 	isLocal: boolean;
-	mode: 'local' | 'ssh' | 'opentunnel';
+	mode: 'local' | 'ssh' | 'tailcat';
 	tunnelOpen?: boolean;
 	status?: MachineHealthStatus;
 	daemonOk?: boolean;
@@ -83,30 +83,33 @@ export interface Computer {
 	lastSeenAt?: number | null;
 }
 
-export interface HostOpenTunnelStatus {
-	profile: string;
+export interface HostTailcatStatus {
+	key_name: string;
+	available: boolean;
+	binary?: string;
 	status: 'idle' | 'connecting' | 'reconnecting' | 'connected' | 'error';
 	stage: string | null;
 	connected: boolean;
 	has_identity: boolean;
-	tunnel_id: string | null;
-	hostname: string | null;
-	url: string | null;
+	address: string | null;
+	ports?: number[];
 	error: string | null;
+	updated_at?: number | null;
 }
 
 export interface ComputerStatus {
 	id: string;
 	label: string;
-	mode: 'local' | 'ssh' | 'opentunnel';
+	mode: 'local' | 'ssh' | 'tailcat';
 	ssh?: string | null;
+	tailcat?: string | null;
 	endpoint?: string | null;
 	local_port?: number | null;
 	remote_port?: number | null;
 	connected_via: string;
 	browser_via?: string;
 	tunnel_open?: boolean;
-	host_opentunnel?: HostOpenTunnelStatus;
+	host_tailcat?: HostTailcatStatus;
 	reachable: boolean;
 	daemon_ok: boolean;
 	latency_ms: number | null;

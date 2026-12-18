@@ -509,7 +509,7 @@ const BULK_ZIP_THRESHOLD = 7;
  * - 1..6 non-ZIP files: parallel bounded raw/chunked binary uploads inserting clean file paths.
  * - Single `.zip` file: uploaded via chunked binary stream + safely extracted on host with `MANIFEST.txt`.
  * - 7+ files (hundreds of documents or dropped folders): packed client-side into a single zero-compression
- *   STORE `.zip` and streamed in 1 chunked binary upload (20-50x faster over OpenTunnel/SSH), safely extracted
+ *   STORE `.zip` and streamed in 1 chunked binary upload (20-50x faster over Tailcat/SSH), safely extracted
  *   into `<cwd>/.lattice/attachments/bundle-<id>/` with `MANIFEST.txt` so harnesses read every file cleanly!
  */
 export async function uploadAttachmentBatch(

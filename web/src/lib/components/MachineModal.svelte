@@ -11,12 +11,12 @@
 		Trash2,
 		X
 	} from 'lucide-svelte';
-	import type { ComputerStatus, HostOpenTunnelStatus } from '$lib/types';
+	import type { ComputerStatus, HostTailcatStatus } from '$lib/types';
 	import { copyToClipboard } from '$lib/terminal/clipboard';
 	import { lattice } from '$lib/state/lattice.svelte';
 
 	let status = $state<ComputerStatus | null>(null);
-	let hostTunnel = $state<HostOpenTunnelStatus | null>(null);
+	let hostTailcat = $state<HostTailcatStatus | null>(null);
 	let loading = $state(false);
 	let error = $state('');
 	let editing = $state(false);
@@ -33,8 +33,8 @@
 		try {
 			const res = await lattice.getComputerStatus(computerId);
 			status = res;
-			if (computerId === 'local' && res.host_opentunnel) {
-				hostTunnel = res.host_opentunnel;
+			if (computerId === 'local' && res.host_tailcat) {
+				hostTailcat = res.host_tailcat;
 			}
 		} catch (err) {
 			status = null;
@@ -52,7 +52,7 @@
 		editLabel = comp.label;
 		editTarget = comp.tunnelId;
 		status = null;
-		hostTunnel = null;
+		hostTailcat = null;
 		handshakeError = '';
 		void loadStatus(comp.id);
 	}
@@ -94,7 +94,7 @@
 			const patch =
 				comp.mode === 'ssh'
 					? { label: editLabel.trim(), ssh: editTarget.trim() }
-					: { label: editLabel.trim(), endpoint: editTarget.trim() };
+					: { label: editLabel.trim(), tailcat: editTarget.trim() };
 			await lattice.updateComputerConnection(comp.id, patch);
 			editing = false;
 			await loadStatus(comp.id);
@@ -105,23 +105,23 @@
 		}
 	}
 
-	async function handleEstablishOpenTunnel(regenerate = false) {
+	async function handleEstablishTailcat(regenerate = false) {
 		if (handshakeBusy) return;
 		handshakeBusy = true;
 		handshakeError = '';
 		const poll = setInterval(() => {
 			void lattice
-				.getHostOpenTunnel()
+				.getHostTailcat()
 				.then((st) => {
-					hostTunnel = st;
+					hostTailcat = st;
 				})
 				.catch(() => {});
 		}, 400);
 		try {
-			hostTunnel = await lattice.establishHostOpenTunnel(regenerate);
+			hostTailcat = await lattice.establishHostTailcat(regenerate);
 			await loadStatus('local');
 		} catch (err) {
-			handshakeError = err instanceof Error ? err.message : 'OpenTunnel handshake failed';
+			handshakeError = err instanceof Error ? err.message : 'Tailcat startup failed';
 			lattice.showToast(handshakeError);
 		} finally {
 			clearInterval(poll);
@@ -129,23 +129,23 @@
 		}
 	}
 
-	async function handleDisconnectOpenTunnel() {
+	async function handleDisconnectTailcat() {
 		if (handshakeBusy) return;
 		handshakeBusy = true;
 		handshakeError = '';
 		try {
-			hostTunnel = await lattice.disconnectHostOpenTunnel(false);
+			hostTailcat = await lattice.disconnectHostTailcat(false);
 			await loadStatus('local');
 		} catch (err) {
-			handshakeError = err instanceof Error ? err.message : 'Could not disconnect OpenTunnel';
+			handshakeError = err instanceof Error ? err.message : 'Could not disconnect Tailcat';
 		} finally {
 			handshakeBusy = false;
 		}
 	}
 
-	async function handleCopyUrl(url: string) {
-		const ok = await copyToClipboard(url);
-		if (ok) lattice.showToast('Copied OpenTunnel URL');
+	async function handleCopyTailcatAddr(addr: string) {
+		const ok = await copyToClipboard(addr);
+		if (ok) lattice.showToast('Copied Tailcat address');
 	}
 
 	async function handleRemove() {
@@ -171,11 +171,7 @@
 	{@const comp = lattice.managingComputer}
 	{@const isActive = comp.id === lattice.activeComputer.id}
 	{@const hoverVia = lattice.computerHoverLabel(comp)}
-	{@const hasExistingTunnel = Boolean(
-		hostTunnel?.connected ||
-			hostTunnel?.has_identity ||
-			(status?.browser_via && status.browser_via.startsWith('via '))
-	)}
+	{@const hasExistingTailcat = Boolean(hostTailcat?.connected || hostTailcat?.has_identity)}
 	<div
 		{@attach attachModal}
 		class="fixed inset-0 z-50 flex items-center justify-center px-4"
@@ -308,17 +304,17 @@
 						</div>
 					{/if}
 
-					{#if comp.isLocal && hostTunnel?.url}
+					{#if comp.isLocal && hostTailcat?.address}
 						<div class="flex items-center justify-between gap-2">
-							<span class="text-ink-dim">OpenTunnel URL</span>
+							<span class="text-ink-dim">Tailcat address</span>
 							<div class="flex min-w-0 items-center gap-1">
-								<span class="truncate font-mono text-ink">{hostTunnel.url}</span>
+								<span class="truncate font-mono text-ink" data-host-tailcat-addr>{hostTailcat.address}</span>
 								<button
 									type="button"
-									onclick={() => hostTunnel?.url && void handleCopyUrl(hostTunnel.url)}
+									onclick={() => hostTailcat?.address && void handleCopyTailcatAddr(hostTailcat.address)}
 									class="shrink-0 rounded p-1 text-ink-dim hover:bg-hover hover:text-ink"
-									title="Copy OpenTunnel URL"
-									aria-label="Copy OpenTunnel URL"
+									title="Copy Tailcat address"
+									aria-label="Copy Tailcat address"
 								>
 									<Copy class="h-3 w-3" />
 								</button>
@@ -332,9 +328,9 @@
 						<span class="text-ink-dim">Current status</span>
 						<div class="flex items-center gap-2">
 							{#if handshakeBusy}
-								<span class="flex items-center gap-1.5 font-mono text-[11px] text-sky-300">
+								<span class="flex items-center gap-1.5 font-mono text-[11px] text-ink-muted">
 									<Loader2 class="h-3 w-3 animate-spin" />
-									{hostTunnel?.stage || 'handshaking…'}
+									{hostTailcat?.stage || 'connecting…'}
 								</span>
 							{:else if loading}
 								<span class="flex items-center gap-1.5 font-mono text-[11px] text-ink-muted">
@@ -412,13 +408,13 @@
 						</div>
 						<div class="flex flex-col gap-1">
 							<label for="edit-machine-target" class="text-[11px] text-ink-muted">
-								{comp.mode === 'ssh' ? 'SSH host' : 'OpenTunnel hostname'}
+								{comp.mode === 'ssh' ? 'SSH host' : 'Tailcat address'}
 							</label>
 							<input
 								id="edit-machine-target"
 								type="text"
 								bind:value={editTarget}
-								placeholder={comp.mode === 'ssh' ? 'user@host' : 'id.opentunnel.xyz'}
+								placeholder={comp.mode === 'ssh' ? 'user@host' : 'tc...'}
 								class="h-8 rounded border border-border-strong bg-panel px-2.5 font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
 							/>
 						</div>
@@ -476,21 +472,24 @@
 							<button
 								type="button"
 								disabled={handshakeBusy}
-								onclick={() => void handleEstablishOpenTunnel(hasExistingTunnel)}
-								data-opentunnel-rotate
+								onclick={() => void handleEstablishTailcat(Boolean(hostTailcat?.connected))}
+								data-tailcat-start
 								class="flex h-8 items-center gap-1.5 rounded border border-border-strong bg-elevated px-3 text-xs font-medium text-ink hover:bg-hover disabled:opacity-40"
 							>
 								<RefreshCw class="h-3 w-3 {handshakeBusy ? 'animate-spin' : ''}" />
-								{hasExistingTunnel
-									? 'Rotate / Generate new OpenTunnel'
-									: 'Generate new OpenTunnel'}
+								{hostTailcat?.connected
+									? 'Rotate Tailcat address'
+									: hasExistingTailcat
+										? 'Start Tailcat'
+										: 'Enable Tailcat'}
 							</button>
-							{#if hostTunnel?.connected}
+							{#if hostTailcat?.connected}
 								<button
 									type="button"
 									disabled={handshakeBusy}
-									onclick={() => void handleDisconnectOpenTunnel()}
-									class="flex h-8 items-center gap-1.5 rounded border border-red-500/30 bg-red-500/10 px-2.5 text-xs text-red-300 hover:bg-red-500/20 disabled:opacity-40"
+									onclick={() => void handleDisconnectTailcat()}
+									data-tailcat-stop
+									class="flex h-8 items-center gap-1.5 rounded border border-red-500/30 bg-red-500/10 px-2.5 text-xs text-red-400 hover:bg-red-500/20 disabled:opacity-40"
 								>
 									<PowerOff class="h-3 w-3" />
 									Disconnect

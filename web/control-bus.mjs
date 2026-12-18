@@ -3039,9 +3039,12 @@ export function createControlBus({
 			return { target: r.target, seat_id: r.seat_id, direction: dir, steps, ...res }
 		}
 
-		// ── Remote Machines & Connection Recovery ─────────────────────────────
+		// ── Remote Machines & Tailcat / SSH Tunnels ──────────────────────────
 		if (method === 'machines.list' && machines) {
 			return machines.list()
+		}
+		if (method === 'machines.add' && machines?.add) {
+			return machines.add(p)
 		}
 		if (method === 'machines.status' && machines) {
 			return machines.status(String(p.id || 'local'))
@@ -3054,6 +3057,15 @@ export function createControlBus({
 		}
 		if (method === 'machines.remove' && machines) {
 			return machines.remove(String(p.id || ''))
+		}
+		if (method === 'machines.tailcat.status' && machines?.tailcatStatus) {
+			return machines.tailcatStatus()
+		}
+		if (method === 'machines.tailcat.start' && machines?.tailcatStart) {
+			return machines.tailcatStart(p)
+		}
+		if (method === 'machines.tailcat.stop' && machines?.tailcatStop) {
+			return machines.tailcatStop(p)
 		}
 
 		// ── Presence & Devices ─────────────────────────────────────────────────

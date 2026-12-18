@@ -2,7 +2,7 @@
 	import { Link2, X } from 'lucide-svelte';
 	import { lattice } from '$lib/state/lattice.svelte';
 
-	let mode = $state<'ssh' | 'opentunnel'>('opentunnel');
+	let mode = $state<'ssh' | 'tailcat'>('ssh');
 	let label = $state('');
 	let target = $state('');
 	let busy = $state(false);
@@ -10,8 +10,8 @@
 	let conflict = $derived(lattice.findComputerConflict(mode, label, target));
 	let conflictMessage = $derived.by(() => {
 		if (!conflict) return '';
-		const existingMethod = conflict.mode === 'opentunnel' ? 'OpenTunnel' : 'SSH';
-		const requestedMethod = mode === 'opentunnel' ? 'OpenTunnel' : 'SSH';
+		const existingMethod = conflict.mode === 'tailcat' ? 'Tailcat' : 'SSH';
+		const requestedMethod = mode === 'tailcat' ? 'Tailcat' : 'SSH';
 		if (conflict.mode !== mode) {
 			return `Host "${conflict.label}" is already connected via ${existingMethod} and cannot also be connected via ${requestedMethod}. Disconnect ${existingMethod} first.`;
 		}
@@ -48,6 +48,7 @@
 		role="dialog"
 		aria-modal="true"
 		aria-label="Add computer"
+		data-add-computer-modal
 	>
 		<button
 			type="button"
@@ -77,26 +78,28 @@
 				<div class="flex gap-2">
 					<button
 						type="button"
-						onclick={() => (mode = 'opentunnel')}
-						class="h-8 flex-1 rounded border px-3 text-xs {mode === 'opentunnel'
-							? 'border-border-strong bg-elevated text-ink'
-							: 'border-border-subtle text-ink-muted'}"
-					>
-						OpenTunnel
-					</button>
-					<button
-						type="button"
 						onclick={() => (mode = 'ssh')}
+						data-mode-btn="ssh"
 						class="h-8 flex-1 rounded border px-3 text-xs {mode === 'ssh'
-							? 'border-border-strong bg-elevated text-ink'
+							? 'border-border-strong bg-elevated font-medium text-ink'
 							: 'border-border-subtle text-ink-muted'}"
 					>
 						SSH
 					</button>
+					<button
+						type="button"
+						onclick={() => (mode = 'tailcat')}
+						data-mode-btn="tailcat"
+						class="h-8 flex-1 rounded border px-3 text-xs {mode === 'tailcat'
+							? 'border-border-strong bg-elevated font-medium text-ink'
+							: 'border-border-subtle text-ink-muted'}"
+					>
+						Tailcat
+					</button>
 				</div>
 
 				<p class="text-[11px] leading-relaxed text-ink-dim">
-					One connection method per host. A host connected via OpenTunnel cannot also be connected via SSH.
+					One connection method per host. A host connected via Tailcat cannot also be connected via SSH.
 				</p>
 
 				<div class="flex flex-col gap-1.5">
@@ -106,26 +109,31 @@
 						{@attach focusOnMount}
 						type="text"
 						bind:value={label}
-						placeholder="lab"
+						placeholder="ai-server"
 						class="h-8 rounded border border-border-strong bg-canvas px-2.5 text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
 					/>
 				</div>
 
 				<div class="flex flex-col gap-1.5">
 					<label for="computer-target" class="text-xs font-medium text-ink-muted">
-						{mode === 'ssh' ? 'SSH host' : 'OpenTunnel hostname'}
+						{mode === 'ssh' ? 'SSH host' : 'Tailcat address'}
 					</label>
 					<input
 						id="computer-target"
 						type="text"
 						bind:value={target}
-						placeholder={mode === 'ssh' ? 'user@host' : 'id.opentunnel.xyz'}
+						placeholder={mode === 'ssh' ? 'user@host' : 'tc...'}
 						class="h-8 rounded border border-border-strong bg-canvas px-2.5 font-mono text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
 					/>
 				</div>
 
 				{#if conflictMessage}
-					<p class="rounded bg-white/[0.04] px-2.5 py-2 text-[11px] leading-relaxed text-amber-300/90" role="alert">
+					<p
+						class="rounded px-2.5 py-2 text-[11px] leading-relaxed {lattice.theme === 'light'
+							? 'bg-amber-50 text-amber-800'
+							: 'bg-white/[0.04] text-amber-300/90'}"
+						role="alert"
+					>
 						{conflictMessage}
 					</p>
 				{/if}
@@ -143,7 +151,7 @@
 						disabled={!label.trim() || !target.trim() || busy || Boolean(conflict)}
 						class="h-8 rounded border border-border-strong bg-elevated px-3.5 text-xs font-medium text-ink hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
 					>
-						{mode === 'ssh' ? 'Connect with SSH' : 'Connect tunnel'}
+						{mode === 'ssh' ? 'Connect with SSH' : 'Connect with Tailcat'}
 					</button>
 				</div>
 			</form>

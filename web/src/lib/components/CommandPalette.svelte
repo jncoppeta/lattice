@@ -70,8 +70,8 @@
 			},
 			{
 				id: 'act-tunnel',
-				label: 'Add computer (SSH or OpenTunnel)',
-				hint: 'opentunnel',
+				label: 'Add computer (SSH or Tailcat)',
+				hint: 'ssh / tailcat',
 				group: 'Actions',
 				icon: 'tunnel',
 				run: () => {

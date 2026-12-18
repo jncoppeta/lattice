@@ -845,7 +845,7 @@
 		</section>
 	</div>
 
-	<!-- Bottom-left utility bar (Settings, Metrics, OpenTunnel, Devices, Command Palette) -->
+	<!-- Bottom-left utility bar (Settings, Metrics, Computers, Devices, Command Palette) -->
 	<div class="relative flex h-9 shrink-0 items-center justify-between border-t border-border-subtle px-2">
 		<div class="flex items-center gap-1">
 			<button

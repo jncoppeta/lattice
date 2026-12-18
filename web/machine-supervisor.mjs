@@ -1,11 +1,13 @@
 /**
- * Supervised remote machine & SSH tunnel health engine (`web/machine-supervisor.mjs`).
+ * Supervised remote machine & SSH / Tailcat tunnel health engine (`web/machine-supervisor.mjs`).
  *
  * Combines Ovis + Herdr connection supervision patterns and improves on them:
  *   - Explicit per-machine state machine: `connected | reconnecting | degraded | offline`
  *   - 2-strike health hysteresis (transient single blips mark `reconnecting`, never falsely `offline`)
- *   - Supervised SSH tunnels with ConnectTimeout=10, ServerAliveInterval=10, ServerAliveCountMax=3,
- *     stderr error capture, dynamic port-occupied fallback, SIGTERM->SIGKILL teardown, and exit cleanup
+ *   - Supervised SSH tunnels (`ssh -N -T -L ...`) with ConnectTimeout=10, ServerAliveInterval=10,
+ *     ServerAliveCountMax=3, stderr error capture, dynamic port-occupied fallback, SIGTERM->SIGKILL teardown
+ *   - Supervised Tailcat tunnels (`tailcat forward --bind=127.0.0.1 <tc-addr> <local>:<remote>`)
+ *     with the exact same dynamic port allocation, stderr capture, backoff, wake recovery, and teardown
  *   - Exponential backoff with centered jitter + per-machine generation counters (zero stale-callback clobber)
  *   - Immediate `retryNow(id)` (2s rate-limit floor), `noteProxyFailure(id)`, and `onHostWake()` recovery
  *   - Real-time state snapshot push to `/ws/presence` whenever any machine transitions state
@@ -13,7 +15,8 @@
 
 import { spawn } from 'node:child_process'
 import net from 'node:net'
-import { isBlockedByOpenTunnel, machineMode } from './machines-policy.mjs'
+import { isBlockedByTailcat, machineMode } from './machines-policy.mjs'
+import { resolveTailcatBinary } from './tailcat-host.mjs'
 
 const OFFLINE_AFTER_MS = 12_000
 const RETRY_RATE_FLOOR_MS = 2_000
@@ -65,7 +68,7 @@ function isTcpPortOpen(port) {
 	})
 }
 
-async function waitForPortOpen(port, timeoutMs = 2000, shouldContinue = () => true) {
+async function waitForPortOpen(port, timeoutMs = 2500, shouldContinue = () => true) {
 	const deadline = Date.now() + timeoutMs
 	while (Date.now() < deadline) {
 		if (!shouldContinue()) return false
@@ -110,8 +113,8 @@ export function createMachineSupervisor({
 				lastManualRetryAt: 0,
 				probing: false,
 				probePromise: null,
-				sshChild: null,
-				sshStderr: '',
+				tunnelChild: null,
+				tunnelStderr: '',
 				runtimeLocalPort: null,
 				runtimeWebLocalPort: null
 			}
@@ -169,10 +172,7 @@ export function createMachineSupervisor({
 		const mode = machineMode(found)
 		const rt = runtimes.get(id)
 		const effectivePort = rt?.runtimeLocalPort || found.local_port
-		const baseUrl =
-			mode === 'ssh'
-				? `http://127.0.0.1:${effectivePort}`
-				: `${found.protocol === 'http' ? 'http' : 'https'}://${found.endpoint}`
+		const baseUrl = `http://127.0.0.1:${effectivePort}`
 		return { ...found, mode, baseUrl, effectivePort }
 	}
 
@@ -238,8 +238,8 @@ export function createMachineSupervisor({
 			if (stopped || rt.generation !== gen) return
 			const cfg = getMachineConfig(rt.id)
 			if (!cfg) return
-			if (cfg.mode === 'ssh' && !rt.sshChild) {
-				void startSshTunnel(cfg)
+			if ((cfg.mode === 'ssh' || cfg.mode === 'tailcat') && !rt.tunnelChild) {
+				void startTunnel(cfg)
 			} else {
 				void probeMachine(rt.id)
 			}
@@ -272,20 +272,28 @@ export function createMachineSupervisor({
 		if (prevKey !== nextKey) notifyChange()
 	}
 
+	async function startTunnel(machine, allMachines = null) {
+		const mode = machineMode(machine)
+		if (mode === 'tailcat') {
+			return startTailcatTunnel(machine)
+		}
+		return startSshTunnel(machine, allMachines)
+	}
+
 	async function startSshTunnel(machine, allMachines = null) {
 		const list = allMachines || getMachines()
-		if (isBlockedByOpenTunnel(list, machine)) {
+		if (isBlockedByTailcat(list, machine)) {
 			return false
 		}
 		const rt = ensureRuntime(machine.id, 'ssh')
 		rt.generation += 1
 		const gen = rt.generation
 		clearRetryTimer(rt)
-		if (rt.sshChild) {
-			killChild(rt.sshChild)
-			rt.sshChild = null
+		if (rt.tunnelChild) {
+			killChild(rt.tunnelChild)
+			rt.tunnelChild = null
 		}
-		rt.sshStderr = ''
+		rt.tunnelStderr = ''
 		rt.status = 'reconnecting'
 		rt.tunnelOpen = false
 		notifyChange()
@@ -342,24 +350,24 @@ export function createMachineSupervisor({
 		sshArgs.push(machine.ssh)
 
 		const child = spawnFn('ssh', sshArgs, { stdio: ['ignore', 'ignore', 'pipe'] })
-		rt.sshChild = child
+		rt.tunnelChild = child
 
 		child.stderr?.on('data', (chunk) => {
 			if (rt.generation !== gen) return
-			rt.sshStderr = (rt.sshStderr + chunk.toString('utf8')).slice(-2048)
+			rt.tunnelStderr = (rt.tunnelStderr + chunk.toString('utf8')).slice(-2048)
 		})
 
 		child.on('error', (err) => {
 			if (rt.generation !== gen) return
-			if (rt.sshChild === child) rt.sshChild = null
+			if (rt.tunnelChild === child) rt.tunnelChild = null
 			recordFailure(rt, `ssh spawn failed: ${err.message}`)
 		})
 
 		child.on('exit', (code, signal) => {
 			if (rt.generation !== gen) return
-			if (rt.sshChild === child) rt.sshChild = null
+			if (rt.tunnelChild === child) rt.tunnelChild = null
 			const detail =
-				rt.sshStderr
+				rt.tunnelStderr
 					.split('\n')
 					.map((l) => l.trim())
 					.filter(Boolean)
@@ -376,14 +384,103 @@ export function createMachineSupervisor({
 		return true
 	}
 
+	async function startTailcatTunnel(machine) {
+		const targetAddr = String(machine.tailcat || machine.endpoint || '').trim()
+		if (!targetAddr) return false
+
+		const rt = ensureRuntime(machine.id, 'tailcat')
+		rt.generation += 1
+		const gen = rt.generation
+		clearRetryTimer(rt)
+		if (rt.tunnelChild) {
+			killChild(rt.tunnelChild)
+			rt.tunnelChild = null
+		}
+		rt.tunnelStderr = ''
+		rt.status = 'reconnecting'
+		rt.tunnelOpen = false
+		notifyChange()
+
+		let localPort = machine.local_port
+		if (!localPort || !(await isPortBindable(localPort))) {
+			try {
+				localPort = await allocateFreePort()
+			} catch (err) {
+				if (rt.generation === gen) {
+					recordFailure(rt, `could not allocate local port: ${err.message}`)
+				}
+				return false
+			}
+		}
+		if (stopped || rt.generation !== gen) return false
+		rt.runtimeLocalPort = localPort
+
+		const remotePort = Number(machine.remote_port) || 7330
+		let webLocalPort = null
+		if (remotePort === 7327) {
+			try {
+				webLocalPort = await allocateFreePort()
+			} catch {
+				webLocalPort = null
+			}
+		}
+		if (stopped || rt.generation !== gen) return false
+		rt.runtimeWebLocalPort = webLocalPort
+
+		const bin = resolveTailcatBinary()
+		const tailcatArgs = [
+			'forward',
+			'--bind=127.0.0.1',
+			targetAddr,
+			`${localPort}:${remotePort}`
+		]
+		if (webLocalPort) {
+			tailcatArgs.push(`${webLocalPort}:7330`)
+		}
+
+		const child = spawnFn(bin, tailcatArgs, { stdio: ['ignore', 'ignore', 'pipe'] })
+		rt.tunnelChild = child
+
+		child.stderr?.on('data', (chunk) => {
+			if (rt.generation !== gen) return
+			rt.tunnelStderr = (rt.tunnelStderr + chunk.toString('utf8')).slice(-2048)
+		})
+
+		child.on('error', (err) => {
+			if (rt.generation !== gen) return
+			if (rt.tunnelChild === child) rt.tunnelChild = null
+			recordFailure(rt, `tailcat spawn failed: ${err.message}`)
+		})
+
+		child.on('exit', (code, signal) => {
+			if (rt.generation !== gen) return
+			if (rt.tunnelChild === child) rt.tunnelChild = null
+			const detail =
+				rt.tunnelStderr
+					.split('\n')
+					.map((l) => l.trim())
+					.filter(Boolean)
+					.slice(-1)[0] ||
+				(signal ? `tailcat terminated (${signal})` : `tailcat exited with code ${code ?? 'unknown'}`)
+			recordFailure(rt, detail)
+		})
+
+		// Tailcat DERP + WireGuard handshake takes ~0.5-1.5s; probe once ready
+		const probeTimer = setTimeout(() => {
+			if (!stopped && rt.generation === gen) void probeMachine(machine.id)
+		}, 900)
+		probeTimer.unref?.()
+		return true
+	}
+
 	function stopMachine(id) {
 		const rt = runtimes.get(id)
 		if (!rt) return
 		rt.generation += 1
 		clearRetryTimer(rt)
-		if (rt.sshChild) {
-			killChild(rt.sshChild)
-			rt.sshChild = null
+		if (rt.tunnelChild) {
+			killChild(rt.tunnelChild)
+			rt.tunnelChild = null
 		}
 		runtimes.delete(id)
 		notifyChange()
@@ -398,19 +495,20 @@ export function createMachineSupervisor({
 		rt.probing = true
 		const run = (async () => {
 			try {
-				if (cfg.mode === 'ssh' && !rt.sshChild) {
-					void startSshTunnel(cfg)
+				if ((cfg.mode === 'ssh' || cfg.mode === 'tailcat') && !rt.tunnelChild) {
+					void startTunnel(cfg)
 					return serializeRuntime(rt)
 				}
-				const health = await probeHealth(cfg.baseUrl, 3000)
+				const timeoutMs = cfg.mode === 'tailcat' ? 6000 : 3000
+				const health = await probeHealth(cfg.baseUrl, timeoutMs)
 				if (stopped || rt.generation !== gen) return serializeRuntime(rt)
 				if (health?.reachable) {
 					recordSuccess(rt, health)
 				} else {
 					const reason =
 						health?.error ||
-						(cfg.mode === 'opentunnel'
-							? `OpenTunnel endpoint unreachable (${cfg.endpoint})`
+						(cfg.mode === 'tailcat'
+							? `Tailcat tunnel unreachable (${cfg.tailcat || cfg.endpoint})`
 							: cfg.mode === 'ssh'
 								? `SSH tunnel bridge unreachable (${cfg.ssh})`
 								: 'Local host bridge unreachable')
@@ -453,14 +551,14 @@ export function createMachineSupervisor({
 		rt.lastManualRetryAt = t
 		rt.attempts = 0
 		clearRetryTimer(rt)
-		if (cfg.mode === 'ssh') {
-			const started = await startSshTunnel(cfg)
+		if (cfg.mode === 'ssh' || cfg.mode === 'tailcat') {
+			const started = await startTunnel(cfg)
 			if (started) {
 				const portToCheck = rt.runtimeLocalPort || cfg.local_port
-				await waitForPortOpen(portToCheck, 2000, () => !stopped && Boolean(rt.sshChild))
+				const waitMs = cfg.mode === 'tailcat' ? 4000 : 2000
+				await waitForPortOpen(portToCheck, waitMs, () => !stopped && Boolean(rt.tunnelChild))
 			}
 		} else {
-			// Wait for any in-flight stale probe or bump generation so changed endpoint probes fresh
 			rt.generation += 1
 			rt.probing = false
 			rt.probePromise = null
@@ -482,8 +580,8 @@ export function createMachineSupervisor({
 			clearRetryTimer(rt)
 			const cfg = getMachineConfig(rt.id)
 			if (!cfg) continue
-			if (cfg.mode === 'ssh') {
-				void startSshTunnel(cfg)
+			if (cfg.mode === 'ssh' || cfg.mode === 'tailcat') {
+				void startTunnel(cfg)
 			} else {
 				void probeMachine(rt.id)
 			}
@@ -497,7 +595,9 @@ export function createMachineSupervisor({
 		for (const item of list) {
 			const mode = machineMode(item)
 			ensureRuntime(item.id, mode)
-			if (mode === 'ssh' && !isBlockedByOpenTunnel(list, item)) {
+			if (mode === 'tailcat') {
+				void startTailcatTunnel(item)
+			} else if (mode === 'ssh' && !isBlockedByTailcat(list, item)) {
 				void startSshTunnel(item, list)
 			}
 		}
@@ -525,9 +625,9 @@ export function createMachineSupervisor({
 		for (const rt of runtimes.values()) {
 			rt.generation += 1
 			clearRetryTimer(rt)
-			if (rt.sshChild) {
-				killChild(rt.sshChild)
-				rt.sshChild = null
+			if (rt.tunnelChild) {
+				killChild(rt.tunnelChild)
+				rt.tunnelChild = null
 			}
 		}
 		runtimes.clear()
@@ -535,7 +635,9 @@ export function createMachineSupervisor({
 
 	return {
 		startMonitor,
+		startTunnel,
 		startSshTunnel,
+		startTailcatTunnel,
 		stopMachine,
 		probeMachine,
 		probeAll,

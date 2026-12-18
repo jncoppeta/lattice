@@ -708,8 +708,8 @@
 		{/await}
 	{/if}
 	{#if lattice.addComputerOpen}
-		{#await import('$lib/components/OpenTunnelModal.svelte') then { default: OpenTunnelModal }}
-			<OpenTunnelModal />
+		{#await import('$lib/components/AddComputerModal.svelte') then { default: AddComputerModal }}
+			<AddComputerModal />
 		{/await}
 	{/if}
 	{#if lattice.managingComputerId}

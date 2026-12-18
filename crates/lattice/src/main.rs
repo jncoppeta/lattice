@@ -31,7 +31,7 @@ struct Cli {
     /// Named Lattice session/instance (env: LATTICE_SESSION, Herdr-style multi-session binding)
     #[arg(long, global = true)]
     session: Option<String>,
-    /// Forward workspace/tab/pane/batch commands to a saved remote SSH or OpenTunnel machine (by ID or label)
+    /// Forward workspace/tab/pane/batch commands to a saved remote SSH or Tailcat machine (by ID or label)
     #[arg(long, global = true)]
     machine: Option<String>,
     #[arg(long, global = true)]
@@ -214,11 +214,17 @@ enum Commands {
         #[command(subcommand)]
         action: PaneAction,
     },
-    /// Manage local and remote OpenTunnel/SSH computers & connection recovery
+    /// Manage local and remote SSH/Tailcat computers & connection recovery
     #[command(alias = "machine")]
     Machines {
         #[command(subcommand)]
         action: MachinesAction,
+    },
+    /// Expose or join Lattice hosts over Tailcat (WireGuard + DERP, no account needed)
+    #[command(alias = "tc")]
+    Tailcat {
+        #[command(subcommand)]
+        action: TailcatAction,
     },
     /// List live connected WebUI viewers and their active tabs
     #[command(alias = "who")]
@@ -1094,8 +1100,22 @@ enum AgentAction {
 
 #[derive(Subcommand)]
 enum MachinesAction {
-    /// List local and remote OpenTunnel/SSH machines with live connection status
+    /// List local and remote SSH/Tailcat machines with live connection status
     List,
+    /// Connect a remote Lattice host via SSH (--ssh user@host) or Tailcat (--tailcat tc...)
+    Add {
+        /// Display name for this remote host (e.g. ai-server, lab)
+        label: String,
+        /// SSH target (e.g. user@host)
+        #[arg(long, conflicts_with = "tailcat")]
+        ssh: Option<String>,
+        /// Tailcat address (tc... or DNS name with tailcat= TXT record)
+        #[arg(long, alias = "tc", conflicts_with = "ssh")]
+        tailcat: Option<String>,
+        /// Remote Lattice port to forward (default: 7330)
+        #[arg(long, default_value_t = 7330)]
+        remote_port: u16,
+    },
     /// Probe live health and latency for a machine (`local` or remote ID)
     Status {
         #[arg(default_value = "local")]
@@ -1108,6 +1128,53 @@ enum MachinesAction {
     /// Remove a remote machine configuration
     #[command(alias = "rm", alias = "delete")]
     Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum TailcatAction {
+    /// Show live host Tailcat server status, tc... address, and binary availability
+    Status,
+    /// Start (or rotate) the host Tailcat server so remote Lattice clients can join
+    #[command(alias = "start", alias = "up", alias = "connect")]
+    Serve {
+        /// Rotate the host Tailcat key and generate a fresh tc... address
+        #[arg(long)]
+        regenerate: bool,
+        /// Local Lattice port to expose (default: 7330)
+        #[arg(long, default_value_t = 7330)]
+        port: u16,
+        /// Run tailcat serve directly in the foreground (headless host without WebUI server)
+        #[arg(long)]
+        standalone: bool,
+        /// Persistent tailcat key name for --standalone mode (default: lattice)
+        #[arg(long, default_value = "lattice")]
+        key: String,
+    },
+    /// Stop the host Tailcat server
+    #[command(alias = "down", alias = "disconnect")]
+    Stop {
+        /// Also delete the saved host Tailcat identity key
+        #[arg(long)]
+        remove_identity: bool,
+    },
+    /// Join a remote Lattice host over Tailcat (shorthand for `lattice machines add --tailcat`)
+    Join {
+        /// Display name for the remote host
+        label: String,
+        /// Remote host Tailcat address (tc...)
+        address: String,
+        /// Remote Lattice port to forward (default: 7330)
+        #[arg(long, default_value_t = 7330)]
+        remote_port: u16,
+    },
+    /// Ping a remote Tailcat address to verify direct/DERP WireGuard connectivity
+    Ping {
+        /// Remote Tailcat address (tc...)
+        address: String,
+        /// Keep pinging until a direct P2P path is established
+        #[arg(long)]
+        until_direct: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2022,8 +2089,38 @@ fn run_rust_mcp_stdio(
         })),
         ("lattice_machines_list", "machines.list", true, json!({
             "name": "lattice_machines_list",
-            "description": "List local and remote OpenTunnel/SSH machines with live connection status.",
+            "description": "List local and remote SSH/Tailcat machines with live connection status.",
             "inputSchema": { "type": "object", "properties": {} }
+        })),
+        ("lattice_machines_add", "machines.add", false, json!({
+            "name": "lattice_machines_add",
+            "description": "Connect a remote Lattice host via SSH or Tailcat.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["ssh", "tailcat"] },
+                    "ssh": { "type": "string" },
+                    "tailcat": { "type": "string" },
+                    "remote_port": { "type": "number" }
+                },
+                "required": ["label", "mode"]
+            }
+        })),
+        ("lattice_tailcat_status", "machines.tailcat.status", true, json!({
+            "name": "lattice_tailcat_status",
+            "description": "Inspect host Tailcat server status and tc... address.",
+            "inputSchema": { "type": "object", "properties": {} }
+        })),
+        ("lattice_tailcat_serve", "machines.tailcat.start", false, json!({
+            "name": "lattice_tailcat_serve",
+            "description": "Start or rotate the host Tailcat server to expose this Lattice host over WireGuard/DERP.",
+            "inputSchema": { "type": "object", "properties": { "regenerate": { "type": "boolean" }, "target_port": { "type": "number" } } }
+        })),
+        ("lattice_tailcat_stop", "machines.tailcat.stop", false, json!({
+            "name": "lattice_tailcat_stop",
+            "description": "Stop the host Tailcat server.",
+            "inputSchema": { "type": "object", "properties": { "remove_identity": { "type": "boolean" } } }
         })),
         ("lattice_bindings", "bindings.info", true, json!({
             "name": "lattice_bindings",
@@ -3303,12 +3400,146 @@ fn try_run_fast_bus_command(
         Commands::Machines { action } => {
             let resp = match action {
                 MachinesAction::List => call_session_rpc_sync(bind, "machines.list", json!({}))?,
+                MachinesAction::Add {
+                    label,
+                    ssh,
+                    tailcat,
+                    remote_port,
+                } => {
+                    let params = if let Some(tc_addr) = tailcat {
+                        json!({
+                            "label": label,
+                            "mode": "tailcat",
+                            "tailcat": tc_addr,
+                            "remote_port": remote_port
+                        })
+                    } else if let Some(ssh_host) = ssh {
+                        json!({
+                            "label": label,
+                            "mode": "ssh",
+                            "ssh": ssh_host,
+                            "remote_port": remote_port
+                        })
+                    } else {
+                        return Err("specify either --ssh <user@host> or --tailcat <tc-addr>".into());
+                    };
+                    call_session_rpc_sync(bind, "machines.add", params)?
+                }
                 MachinesAction::Status { id } => call_session_rpc_sync(bind, "machines.status", json!({ "id": id }))?,
                 MachinesAction::Reconnect { id } => call_session_rpc_sync(bind, "machines.reconnect", json!({ "id": id }))?,
                 MachinesAction::Rename { id, label } => call_session_rpc_sync(bind, "machines.rename", json!({ "id": id, "label": label }))?,
                 MachinesAction::Remove { id } => call_session_rpc_sync(bind, "machines.remove", json!({ "id": id }))?,
             };
             print_session_rpc_result(&resp)?;
+            return Ok(true);
+        }
+        Commands::Tailcat { action } => {
+            let resolve_tailcat_bin = || -> PathBuf {
+                if let Ok(explicit) = std::env::var("LATTICE_TAILCAT_BIN") {
+                    let p = PathBuf::from(explicit.trim());
+                    if p.exists() {
+                        return p;
+                    }
+                }
+                if let Ok(home) = std::env::var("HOME") {
+                    for rel in [".local/bin/tailcat", "go/bin/tailcat"] {
+                        let p = PathBuf::from(&home).join(rel);
+                        if p.exists() {
+                            return p;
+                        }
+                    }
+                }
+                for sys in ["/usr/local/bin/tailcat", "/usr/bin/tailcat"] {
+                    let p = PathBuf::from(sys);
+                    if p.exists() {
+                        return p;
+                    }
+                }
+                PathBuf::from("tailcat")
+            };
+            match action {
+                TailcatAction::Status => {
+                    let resp = call_session_rpc_sync(bind, "machines.tailcat.status", json!({}))?;
+                    print_session_rpc_result(&resp)?;
+                }
+                TailcatAction::Serve {
+                    regenerate,
+                    port,
+                    standalone,
+                    key,
+                } => {
+                    if *standalone {
+                        let bin = resolve_tailcat_bin();
+                        if *regenerate {
+                            let st = std::process::Command::new(&bin)
+                                .args(["genkey", "--force", &format!("--key={key}")])
+                                .status()?;
+                            if !st.success() {
+                                return Err("tailcat genkey failed".into());
+                            }
+                        }
+                        let serve_ports = if *port == 7327 {
+                            "7327".to_string()
+                        } else {
+                            format!("{port},7327")
+                        };
+                        let st = std::process::Command::new(&bin)
+                            .args(["--key", key, "--json", "serve", &serve_ports])
+                            .status()?;
+                        if !st.success() {
+                            return Err(format!("tailcat serve exited with {st}").into());
+                        }
+                    } else {
+                        let resp = call_session_rpc_sync(
+                            bind,
+                            "machines.tailcat.start",
+                            json!({ "regenerate": regenerate, "target_port": port }),
+                        )?;
+                        print_session_rpc_result(&resp)?;
+                    }
+                }
+                TailcatAction::Stop { remove_identity } => {
+                    let resp = call_session_rpc_sync(
+                        bind,
+                        "machines.tailcat.stop",
+                        json!({ "remove_identity": remove_identity }),
+                    )?;
+                    print_session_rpc_result(&resp)?;
+                }
+                TailcatAction::Join {
+                    label,
+                    address,
+                    remote_port,
+                } => {
+                    let resp = call_session_rpc_sync(
+                        bind,
+                        "machines.add",
+                        json!({
+                            "label": label,
+                            "mode": "tailcat",
+                            "tailcat": address,
+                            "remote_port": remote_port
+                        }),
+                    )?;
+                    print_session_rpc_result(&resp)?;
+                }
+                TailcatAction::Ping {
+                    address,
+                    until_direct,
+                } => {
+                    let bin = resolve_tailcat_bin();
+                    let mut cmd = std::process::Command::new(&bin);
+                    cmd.arg("ping");
+                    if *until_direct {
+                        cmd.arg("--until-direct");
+                    }
+                    cmd.arg(address);
+                    let st = cmd.status()?;
+                    if !st.success() {
+                        return Err(format!("tailcat ping failed ({st})").into());
+                    }
+                }
+            }
             return Ok(true);
         }
         Commands::Devices { action } => {
@@ -3579,6 +3810,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Tab { .. }
         | Commands::Pane { .. }
         | Commands::Machines { .. }
+        | Commands::Tailcat { .. }
         | Commands::Presence
         | Commands::Devices { .. }
         | Commands::Batch { .. }
