@@ -45,15 +45,21 @@ test('multi-user close protection blocks close when another viewer is present, a
 		}
 		fs.writeFileSync(sessionFile, JSON.stringify(initialDoc, null, 2))
 
-		// Fake live presence hub with two viewers: userA & userB
+		// Fake live presence hub with two viewers: userA & userB (active) plus same-device tab & hidden tab
 		let activeViewers = [
-			{ sessionId: 'sess-A', name: 'Calm Fox', workspaceId: 'w1', tabId: 't2', paneId: 'pane-2' },
-			{ sessionId: 'sess-B', name: 'Swift Otter', workspaceId: 'w1', tabId: 't2', paneId: 'pane-2' }
+			{ sessionId: 'sess-A', deviceId: 'dev-1', active: true, name: 'Calm Fox', workspaceId: 'w1', tabId: 't2', paneId: 'pane-2' },
+			{ sessionId: 'sess-B', deviceId: 'dev-2', active: true, name: 'Swift Otter', workspaceId: 'w1', tabId: 't2', paneId: 'pane-2' },
+			{ sessionId: 'sess-A-bg', deviceId: 'dev-1', active: true, name: 'Calm Fox Tab 2', workspaceId: 'w1', tabId: 't2', paneId: 'pane-2' },
+			{ sessionId: 'sess-C-hidden', deviceId: 'dev-3', active: false, name: 'Hidden Owl', workspaceId: 'w1', tabId: 't2', paneId: 'pane-2' }
 		]
 		const fakePresence = {
 			getOtherViewersFor({ workspaceId, tabId, seatId, excludeSessionId } = {}) {
+				const excl = excludeSessionId ? activeViewers.find((v) => v.sessionId === excludeSessionId) : null
+				const exclDev = excl?.deviceId || null
 				return activeViewers.filter((v) => {
+					if (v.active === false) return false
 					if (excludeSessionId && v.sessionId === excludeSessionId) return false
+					if (exclDev && v.deviceId && v.deviceId === exclDev) return false
 					if (seatId) return v.paneId === seatId || (v.workspaceId === workspaceId && v.tabId === tabId)
 					if (tabId) return v.workspaceId === workspaceId && v.tabId === tabId
 					if (workspaceId) return v.workspaceId === workspaceId

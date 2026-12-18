@@ -347,6 +347,10 @@
     {
       "id": "desktop-full-pane-dag-viewer",
       "result": "2026-12-18: Updated `web/src/lib/components/PaneView.svelte` so clicking the DAG button on desktop consumes the entire agent pane (matching mobile DAG and File Explorer, removing split-right divider state and eliminating PTY resize/SIGWINCH churn when toggling DAG). Verified live on Desktop 1280x800 (`paneW: 1039, dagW: 1039, dagH: 720, splitSep: false`, 0 errors) and 87/87 unit tests pass."
+    },
+    {
+      "id": "solo-close-vs-active-multi-user-force-close",
+      "result": "2026-12-18: Fixed false Force Close prompts/menu entries when the user is the only active viewer on a tab/pane/workspace in `web/src/lib/state/lattice.svelte.ts` (`isOtherBlockingViewer`) and `web/presence.mjs` (`getOtherViewersFor`): excludes self (including pre-hello bootstrap state), hidden/backgrounded browser tabs (`active === false`), and secondary tabs belonging to the same enrolled device (`deviceId !== 'local-host'`). Verified live 3-state transition in browser (solo -> normal 'Close tab / delete agent', 2 active users on same tab -> 'In use (1) / Force close tab…', 2nd user leaves -> back to normal Close) and 87/87 unit tests pass."
     }
   ]
 }

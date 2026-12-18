@@ -194,13 +194,17 @@ export function createPresenceHub({
 	}
 
 	function getOtherViewersFor({ workspaceId = null, tabId = null, seatId = null, excludeSessionId = null } = {}) {
+		const excludeClient = excludeSessionId ? clients.get(excludeSessionId) : null
+		const excludeDeviceId = excludeClient?.deviceId || null
 		const others = []
 		for (const c of clients.values()) {
 			if (c.closed || c.socket.destroyed) continue
+			if (c.active === false) continue
 			if (excludeSessionId && c.sessionId === excludeSessionId) continue
+			if (excludeDeviceId && excludeDeviceId !== 'local-host' && c.deviceId && c.deviceId === excludeDeviceId) continue
 			let matches = false
 			if (seatId) {
-				// Any other viewer looking at this pane (or viewing the tab containing this pane)
+				// Any other active viewer looking at this pane (or viewing the tab containing this pane)
 				matches =
 					c.paneId === seatId ||
 					(Boolean(workspaceId && tabId) && c.workspaceId === workspaceId && c.tabId === tabId)

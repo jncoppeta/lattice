@@ -879,20 +879,35 @@ export class LatticeStore {
 		}
 	}
 
-	otherViewersOnWorkspace(workspaceId: string): PresenceViewer[] {
+	private isOtherBlockingViewer(v: PresenceViewer): boolean {
 		const myId = this.selfPresence?.sessionId;
-		return this.viewers.filter((v) => v.workspaceId === workspaceId && v.sessionId !== myId);
+		// Before presence hello identifies self, never mistake our own session for another user
+		if (!myId) return false;
+		if (v.sessionId === myId) return false;
+		// Ignore hidden/backgrounded browser tabs (only actively viewing users block normal close)
+		if (v.active === false) return false;
+		// Multiple tabs on the same enrolled device belong to the same user
+		const myDeviceId = this.selfPresence?.deviceId;
+		if (myDeviceId && myDeviceId !== 'local-host' && v.deviceId && v.deviceId === myDeviceId) return false;
+		return true;
+	}
+
+	otherViewersOnWorkspace(workspaceId: string): PresenceViewer[] {
+		return this.viewers.filter(
+			(v) => v.workspaceId === workspaceId && this.isOtherBlockingViewer(v)
+		);
 	}
 
 	otherViewersOnTab(workspaceId: string, tabId: string): PresenceViewer[] {
-		return this.viewersForTab(workspaceId, tabId, false);
+		return this.viewers.filter(
+			(v) => v.workspaceId === workspaceId && v.tabId === tabId && this.isOtherBlockingViewer(v)
+		);
 	}
 
 	otherViewersOnPane(workspaceId: string, tabId: string, paneId: string): PresenceViewer[] {
-		const myId = this.selfPresence?.sessionId;
 		return this.viewers.filter(
 			(v) =>
-				v.sessionId !== myId &&
+				this.isOtherBlockingViewer(v) &&
 				(v.paneId === paneId || (v.workspaceId === workspaceId && v.tabId === tabId))
 		);
 	}
@@ -2249,7 +2264,7 @@ export class LatticeStore {
 			})();
 		const others = loc
 			? this.otherViewersOnPane(loc.ws.id, loc.tab.id, loc.pane.id)
-			: this.viewersForPane(target, false);
+			: this.viewers.filter((v) => v.paneId === target && this.isOtherBlockingViewer(v));
 		const label = loc ? loc.tab.title : target;
 		if (!opts.force && others.length > 0) {
 			this.showToast(`In use by ${others.map((v) => v.name).join(', ')} — wait or Force close`);
