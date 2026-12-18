@@ -1006,14 +1006,24 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				this.ptySock.write(encodePtyFrame(PtyFrameType.PtyResize, payload, 1))
 			}
 			// Keep every attached viewer's xterm grid matched to the authoritative PTY size
-			const frame = encodeWsFrame(0x1, JSON.stringify({ type: 'geometry', cols, rows }))
+			const visibleCount = Array.from(this.clients).filter((cl) => !cl.closed && !cl.observe).length
 			for (const cl of this.clients) {
 				if (cl.closed || cl.socket.destroyed) continue
-				if (cl.ackCols === cols && cl.ackRows === rows) continue
+				const isOwner = this.activeWinner === cl
+				if (cl.ackCols === cols && cl.ackRows === rows && cl.ackOwner === isOwner && cl.ackViewers === visibleCount) {
+					continue
+				}
 				cl.ackCols = cols
 				cl.ackRows = rows
+				cl.ackOwner = isOwner
+				cl.ackViewers = visibleCount
 				try {
-					cl.socket.write(frame)
+					cl.socket.write(
+						encodeWsFrame(
+							0x1,
+							JSON.stringify({ type: 'geometry', cols, rows, owner: isOwner, viewers: visibleCount })
+						)
+					)
 				} catch {
 					/* ignore */
 				}
@@ -1054,17 +1064,35 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 			} else if (this.currentCols && this.currentRows) {
 				// PTY size stayed unchanged: ensure every visible client's xterm grid matches
 				// the authoritative PTY geometry so co-viewers never drift or garble!
-				const frame = encodeWsFrame(
-					0x1,
-					JSON.stringify({ type: 'geometry', cols: this.currentCols, rows: this.currentRows })
-				)
+				const visibleCount = visible.length
 				for (const cl of visible) {
 					if (cl.closed || cl.socket.destroyed) continue
-					if (cl.ackCols === this.currentCols && cl.ackRows === this.currentRows) continue
+					const isOwner = this.activeWinner === cl
+					if (
+						cl.ackCols === this.currentCols &&
+						cl.ackRows === this.currentRows &&
+						cl.ackOwner === isOwner &&
+						cl.ackViewers === visibleCount
+					) {
+						continue
+					}
 					cl.ackCols = this.currentCols
 					cl.ackRows = this.currentRows
+					cl.ackOwner = isOwner
+					cl.ackViewers = visibleCount
 					try {
-						cl.socket.write(frame)
+						cl.socket.write(
+							encodeWsFrame(
+								0x1,
+								JSON.stringify({
+									type: 'geometry',
+									cols: this.currentCols,
+									rows: this.currentRows,
+									owner: isOwner,
+									viewers: visibleCount
+								})
+							)
+						)
 					} catch {
 						/* ignore */
 					}
@@ -1185,6 +1213,8 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 								rows: decoded.rows,
 								cursor_x: decoded.cursorX,
 								cursor_y: decoded.cursorY,
+								owner: !c.observe && hub.clients.size === 1,
+								viewers: Array.from(hub.clients).filter((cl) => !cl.closed && !cl.observe).length,
 								data: decoded.ansi
 							})
 							c.flushQueue()
@@ -1429,6 +1459,8 @@ export function handleRawPtyWs(
 					rows: decoded.rows,
 					cursor_x: decoded.cursorX,
 					cursor_y: decoded.cursorY,
+					owner: hub.activeWinner === client || !client.observe,
+					viewers: Array.from(hub.clients).filter((cl) => !cl.closed && !cl.observe).length,
 					data: decoded.ansi
 				})
 				client.flushQueue()
@@ -1489,8 +1521,9 @@ export function handleRawPtyWs(
 					continue
 				}
 				if (client.observe) {
-					// Hidden/observer tabs must never steal focus/geometry or inject stale input
-					continue
+					// Real non-auto-response user typing promotes a returning tab out of observe mode
+					// immediately so keystrokes after returning from a background tab are NEVER dropped.
+					client.observe = false
 				}
 				const wasWinner = hub.activeWinner === client
 				client.activityStamp = ++globalActivitySeq
@@ -1515,6 +1548,22 @@ export function handleRawPtyWs(
 				client.activityStamp = ++globalActivitySeq
 				hub.recomputeGeometry(false)
 			} else if (msg.type === 'resync') {
+				if (typeof msg.cols === 'number' && typeof msg.rows === 'number') {
+					client.observe = false
+					const nextCols = Math.max(10, Math.min(500, Math.floor(msg.cols)))
+					const nextRows = Math.max(4, Math.min(200, Math.floor(msg.rows)))
+					const resizedPty = nextCols !== hub.currentCols || nextRows !== hub.currentRows
+					client.wantCols = nextCols
+					client.wantRows = nextRows
+					client.activityStamp = ++globalActivitySeq
+					hub.recomputeGeometry(false)
+					if (resizedPty) {
+						setTimeout(() => {
+							if (!client.closed) sendFreshSnapshot()
+						}, 35)
+						continue
+					}
+				}
 				sendFreshSnapshot()
 			} else if (msg.type === 'observe') {
 				const wasObserving = client.observe

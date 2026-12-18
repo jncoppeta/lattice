@@ -141,21 +141,22 @@ test('saveAttachment handles PDF, SVG, JSON, CSV, Markdown, and rejects spoofed 
 	}
 });
 
-test('chunked binary upload streams multi-MB MP4 videos losslessly through 512 KiB chunks', async () => {
+test('chunked binary upload streams multi-MB MP4 videos losslessly through parallel 768 KiB chunks', async () => {
 	const {
 		startChunkedUpload,
 		appendUploadChunkStream,
-		finishChunkedUpload,
+		finishChunkedUploadAsync,
 		saveAttachmentStream,
 		detectDocumentMime
 	} = await import('../attachments.mjs');
 	const { Readable } = await import('node:stream');
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-att-chunk-'));
 	try {
-		// Construct a 2.2 MiB synthetic MP4 (`....ftypisom`) buffer
-		const totalSize = 2 * 1024 * 1024 + 200 * 1024;
+		// Construct a 2.4 MiB synthetic MP4 (`....ftypisom`) buffer with unique per-chunk markers
+		const totalSize = 2 * 1024 * 1024 + 400 * 1024;
 		const videoBuf = Buffer.alloc(totalSize, 0x42);
 		Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]).copy(videoBuf, 0);
+		for (let p = 512; p < totalSize; p += 4096) videoBuf[p] = p & 0xff;
 		assert.equal(detectDocumentMime(videoBuf.subarray(0, 64)), 'video/mp4');
 
 		const started = startChunkedUpload({
@@ -164,20 +165,25 @@ test('chunked binary upload streams multi-MB MP4 videos losslessly through 512 K
 			contentType: 'video/mp4',
 			totalSize
 		});
-		assert.equal(started.chunk_bytes, 512 * 1024);
+		assert.equal(started.chunk_bytes, 768 * 1024);
+		assert.equal(started.parallel, true);
 
-		let offset = 0;
-		while (offset < totalSize) {
-			const end = Math.min(totalSize, offset + started.chunk_bytes);
-			const res = await appendUploadChunkStream(
-				started.upload_id,
-				Readable.from([videoBuf.subarray(offset, end)]),
-				offset
-			);
-			assert.equal(res.received, end);
-			offset = end;
+		// Send chunks OUT OF ORDER concurrently (last chunk first!) to prove parallel pwrite & head capture
+		const chunks = [];
+		for (let offset = 0; offset < totalSize; offset += started.chunk_bytes) {
+			chunks.push({ offset, end: Math.min(totalSize, offset + started.chunk_bytes) });
 		}
-		const saved = finishChunkedUpload(started.upload_id);
+		chunks.reverse();
+		await Promise.all(
+			chunks.map(({ offset, end }) =>
+				appendUploadChunkStream(
+					started.upload_id,
+					Readable.from([videoBuf.subarray(offset, end)]),
+					offset
+				)
+			)
+		);
+		const saved = await finishChunkedUploadAsync(started.upload_id);
 		assert.equal(saved.mime, 'video/mp4');
 		assert.equal(saved.size, totalSize);
 		assert.ok(saved.path.endsWith('.mp4'));

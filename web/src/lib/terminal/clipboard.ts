@@ -356,7 +356,8 @@ function fileToBase64(file: Blob): Promise<string> {
 	});
 }
 
-const DIRECT_RAW_LIMIT_BYTES = 512 * 1024; // 512 KiB (safely under Nginx 1m proxy default)
+const DIRECT_RAW_LIMIT_BYTES = 768 * 1024; // 768 KiB (safely under Nginx 1m proxy default, 1 RTT)
+const ATTACHMENT_CHUNK_WORKERS = 4;
 
 export async function uploadAttachmentFile(
 	file: File,
@@ -426,25 +427,54 @@ export async function uploadAttachmentFile(
 	const chunkBytes = Math.min(DIRECT_RAW_LIMIT_BYTES, Math.max(64 * 1024, startBody.chunk_bytes || DIRECT_RAW_LIMIT_BYTES));
 
 	try {
-		let offset = 0;
-		while (offset < file.size) {
+		const offsets: number[] = [];
+		for (let off = 0; off < file.size; off += chunkBytes) {
+			offsets.push(off);
+		}
+		let nextIdx = 0;
+		let uploadedBytes = 0;
+		const workerCount = Math.min(ATTACHMENT_CHUNK_WORKERS, offsets.length);
+
+		const sendChunk = async (offset: number) => {
 			const end = Math.min(file.size, offset + chunkBytes);
 			const slice = file.slice(offset, end);
-			const putRes = await fetch(
-				`${opts.prefix}api/attachments/upload/${uploadId}?offset=${offset}`,
-				{
-					method: 'PUT',
-					headers: { 'content-type': 'application/octet-stream' },
-					body: slice
+			let lastErr: Error | null = null;
+			for (let attempt = 0; attempt < 2; attempt++) {
+				try {
+					const putRes = await fetch(
+						`${opts.prefix}api/attachments/upload/${uploadId}?offset=${offset}`,
+						{
+							method: 'PUT',
+							headers: { 'content-type': 'application/octet-stream' },
+							body: slice
+						}
+					);
+					const putBody = (await putRes.json().catch(() => ({}))) as { error?: string };
+					if (putRes.ok) {
+						uploadedBytes += end - offset;
+						opts.onProgress?.(Math.min(99, Math.round((uploadedBytes / file.size) * 100)));
+						return;
+					}
+					lastErr = new Error(putBody.error || putRes.statusText || 'Chunk upload failed');
+					if (putRes.status >= 400 && putRes.status < 500 && putRes.status !== 408 && putRes.status !== 429) {
+						throw lastErr;
+					}
+				} catch (err) {
+					lastErr = err instanceof Error ? err : new Error('Chunk upload failed');
+					if (attempt === 1) throw lastErr;
 				}
-			);
-			const putBody = (await putRes.json().catch(() => ({}))) as { error?: string };
-			if (!putRes.ok) {
-				throw new Error(putBody.error || putRes.statusText || 'Chunk upload failed');
 			}
-			offset = end;
-			opts.onProgress?.(Math.min(99, Math.round((offset / file.size) * 100)));
-		}
+			if (lastErr) throw lastErr;
+		};
+
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				while (nextIdx < offsets.length) {
+					const off = offsets[nextIdx++];
+					await sendChunk(off);
+				}
+			})
+		);
 
 		const finishRes = await fetch(
 			`${opts.prefix}api/attachments/upload/${uploadId}/finish${wantExtract ? '?extract_zip=1' : ''}`,
@@ -569,11 +599,11 @@ export async function uploadAttachmentBatch(
 		};
 	}
 
-	// Small batch (1..6 files): parallel bounded upload (up to 4 concurrent)
+	// Small batch (1..6 files): parallel bounded upload (up to 6 concurrent)
 	const results: UploadedAttachment[] = new Array(files.length);
 	let nextIdx = 0;
 	let completed = 0;
-	const concurrency = Math.min(4, files.length);
+	const concurrency = Math.min(6, files.length);
 
 	const worker = async () => {
 		while (true) {

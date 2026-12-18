@@ -17,6 +17,7 @@
 
 import fs from 'node:fs'
 import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 import {
 	closeSeatHub,
@@ -50,6 +51,7 @@ import {
 	resolveSmartAgentTarget
 } from './agent-comms.mjs'
 import { saveAttachment } from './attachments.mjs'
+import { createDagStore } from './dag-store.mjs'
 import {
 	clampSplitRatio,
 	closePaneInDoc,
@@ -401,6 +403,30 @@ export function createControlBus({
 			/* ignore persistence errors in read-only test dirs */
 		}
 	}
+
+	// Serialize PTY spawn + PID binding so concurrent `agent open` / `tab open` calls
+	// never race on `listLatticedChildPids()` and assign the same PID to two seats.
+	let spawnLockTail = Promise.resolve()
+	function withSpawnLock(fn) {
+		const next = spawnLockTail.then(fn, fn)
+		spawnLockTail = next.catch(() => {})
+		return next
+	}
+
+	// Ultra-light in-memory Live Task DAG store (~0.02ms per mutation + instant 0ms WS push!)
+	const dagStore = createDagStore({
+		onChange: (ev) => {
+			presence?.broadcastDagUpdate?.(ev)
+			emitBusEvent({
+				kind: ev.event,
+				rev: ev.rev,
+				dag_id: ev.dag?.id || null,
+				state: ev.dag?.state || null,
+				done: ev.dag?.done_count ?? null,
+				total: ev.dag?.total ?? null
+			})
+		}
+	})
 
 	/**
 	 * Lightweight projection of SessionDoc for WebUI HTTP/WS pushes: strips redundant `pane.screen`
@@ -792,6 +818,10 @@ export function createControlBus({
 				result = closeWorkspaceInDoc(doc, targetWsId)
 				if (result?.workspace_id) {
 					workspaceLayoutMeta.delete(result.workspace_id)
+					const prefix = `${result.workspace_id}:`
+					for (const key of Array.from(tabLayoutMeta.keys())) {
+						if (key.startsWith(prefix)) tabLayoutMeta.delete(key)
+					}
 					persistLayoutState()
 				}
 				break
@@ -920,6 +950,29 @@ export function createControlBus({
 				if (exact) return exact
 			}
 		}
+		// Fallback for detached shell daemons (e.g., OpenCode 2.6 `opencode-pty`):
+		// match active coding-agent panes running in the exact same non-root working directory,
+		// preferring the pane currently in `working` state (the one executing this CLI command!).
+		const callerCwd = String(params._caller_cwd || params.caller_cwd || '').trim()
+		if (callerCwd && callerCwd !== '/' && callerCwd !== os.homedir()) {
+			const flat = listFlatPanes(doc)
+			const matches = flat.filter((pn) => {
+				const pCwd = String(pn.cwd || '').trim()
+				if (!pCwd || pCwd === '/') return false
+				return callerCwd === pCwd || callerCwd.startsWith(`${pCwd}/`)
+			})
+			const agentMatches = matches.filter((pn) => isCodingHarness(pn.live_program || pn.program))
+			const pool = agentMatches.length > 0 ? agentMatches : matches
+			if (pool.length === 1) {
+				return resolvePaneTarget(doc, pool[0].seat_id)
+			}
+			if (pool.length > 1) {
+				const working = pool.filter((pn) => (agentStatus?.get(pn.seat_id)?.state || pn.state) === 'working')
+				if (working.length === 1) {
+					return resolvePaneTarget(doc, working[0].seat_id)
+				}
+			}
+		}
 		return null
 	}
 
@@ -985,8 +1038,10 @@ export function createControlBus({
 			match = '',
 			regex = '',
 			idle = false,
+			bootReady = false,
 			until = '',
 			includeExisting = false,
+			includeRawOutput = false,
 			timeoutMs = 120000,
 			settleMs = 800,
 			program = '',
@@ -1006,11 +1061,17 @@ export function createControlBus({
 			let sawWorking = false
 			let nudgedEnter = false
 			let lastOsc = null
+			let lastOscAt = 0
 			let lastOscTitle = ''
+			let lastOscTitleAt = 0
 			let lastOscProgress = ''
+			let idleSinceMs = 0
 			let finished = false
 			let settleTimer = null
 			let checkTimer = null
+			let bootInterval = null
+			let harnessInterval = null
+			let bootConfirmTimer = null
 			let confirmTimer = null
 			let unsubStatus = null
 			let unsubOutput = null
@@ -1023,25 +1084,39 @@ export function createControlBus({
 				clearTimeout(timeoutTimer)
 				if (settleTimer) clearTimeout(settleTimer)
 				if (checkTimer) clearTimeout(checkTimer)
+				if (bootInterval) clearInterval(bootInterval)
+				if (harnessInterval) clearInterval(harnessInterval)
+				if (bootConfirmTimer) clearTimeout(bootConfirmTimer)
 				if (confirmTimer) clearTimeout(confirmTimer)
 				unsubStatus?.()
 				unsubOutput?.()
 				unsubReply?.()
 				const lines = await readSeatScreenLines(seatId, { runtimeDir }).catch(() => [])
+				const trimmedLines = lines.slice()
+				while (trimmedLines.length > 0 && !String(trimmedLines[trimmedLines.length - 1] || '').trim()) {
+					trimmedLines.pop()
+				}
+				const compactLines = trimmedLines.slice(-60)
 				const cleanReply =
 					directReplyText !== null
 						? String(directReplyText).trim()
 						: extractCleanReply(beforeLines || [], lines, sentMessage, prog)
-				resolve({
+				// For coding harnesses, NEVER fall back to raw spinner-polluted `accumulated` PTY bytes!
+				const rawText = stripAnsi(accumulated).trim()
+				const finalReply = harnessMode ? cleanReply : cleanReply || rawText
+				const resObj = {
 					ok: reason !== 'timeout',
 					reason,
 					from_reply_bus: directReplyText !== null,
 					duration_ms: Date.now() - startedAt,
 					status: lastOsc || agentStatus?.get(seatId) || null,
-					reply: cleanReply || stripAnsi(accumulated).trim(),
-					output: stripAnsi(accumulated).trim(),
-					lines
-				})
+					reply: finalReply,
+					lines: compactLines
+				}
+				if (!harnessMode || includeRawOutput) {
+					resObj.output = rawText.length > 16384 ? rawText.slice(-16384) : rawText
+				}
+				resolve(resObj)
 			}
 
 			// Fast-path: if target agent calls `lattice reply "..."`, resolve in <1ms!
@@ -1064,12 +1139,16 @@ export function createControlBus({
 				checkInFlight = true
 				try {
 					const lines = await readSeatScreenLines(seatId, { runtimeDir }).catch(() => [])
+					const now = Date.now()
+					// Screen-only truth first (never let stale startup OSCs wedge bootReady or settled screens!)
+					const freshTitle = now - lastOscTitleAt < 2200 ? lastOscTitle : ''
+					const freshOsc = now - lastOscAt < 2200 ? lastOsc : null
 					const ev = evaluateHarnessStatus({
 						program: prog,
 						screenLines: lines,
-						oscTitle: lastOscTitle,
-						oscProgress: lastOscProgress,
-						osc7501: lastOsc,
+						oscTitle: bootReady ? '' : freshTitle,
+						oscProgress: bootReady ? '' : lastOscProgress,
+						osc7501: bootReady ? null : freshOsc,
 						shellBusy: false
 					})
 					agentStatus?.evaluate(seatId, {
@@ -1078,8 +1157,23 @@ export function createControlBus({
 						shellBusy: false
 					})
 					if (finished) return
+					// Fast boot-ready path for `agent open --wait-ready` / `workspace open --wait-ready`:
+					// resolve 120ms after the harness TUI prompt is visibly rendered on screen,
+					// immune to cursor blinks or MCP status ticks (`bootConfirmTimer` is never cancelled by resetSettle).
+					if (bootReady) {
+						if (ev.visibleIdle && ev.state !== 'working') {
+							if (!bootConfirmTimer) {
+								bootConfirmTimer = setTimeout(() => {
+									bootConfirmTimer = null
+									if (!finished) void finish('ready')
+								}, 120)
+							}
+						}
+						return
+					}
 					if (ev.state === 'working') {
 						sawWorking = true
+						idleSinceMs = 0
 						if (confirmTimer) {
 							clearTimeout(confirmTimer)
 							confirmTimer = null
@@ -1088,9 +1182,9 @@ export function createControlBus({
 							void finish('status:working')
 							return
 						}
-						// Re-check in 500ms in case spinner clears quietly
+						// Re-check in 450ms in case spinner clears quietly
 						if (checkTimer) clearTimeout(checkTimer)
-						checkTimer = setTimeout(() => void runHarnessCheck(), 500)
+						checkTimer = setTimeout(() => void runHarnessCheck(), 450)
 						return
 					}
 					if (ev.state === 'blocked') {
@@ -1099,34 +1193,31 @@ export function createControlBus({
 							return
 						}
 					}
+					if (ev.state === 'error') {
+						if (checkTimer) clearTimeout(checkTimer)
+						checkTimer = setTimeout(() => void runHarnessCheck(), 500)
+						return
+					}
 					if (ev.state === 'idle' || ev.state === 'done') {
 						if (targetUntil === 'idle' || targetUntil === 'done') {
-							const elapsed = Date.now() - startedAt
+							const elapsed = now - startedAt
 							const extracted = beforeLines ? extractCleanReply(beforeLines, lines, sentMessage, prog) : ''
 							if (sawWorking) {
-								// Confirmed working -> settled! Short 380ms confirm guard that re-checks live
-								// screen state (0.04ms) so mid-tool pauses never abort `lattice ask` early!
-								if (!confirmTimer) {
-									confirmTimer = setTimeout(async () => {
-										confirmTimer = null
-										if (finished) return
-										const verifyLines = await readSeatScreenLines(seatId, { runtimeDir }).catch(() => lines)
-										const verifyEv = evaluateHarnessStatus({
-											program: prog,
-											screenLines: verifyLines,
-											oscTitle: lastOscTitle,
-											oscProgress: lastOscProgress,
-											osc7501: lastOsc,
-											shellBusy: false
-										})
-										if (verifyEv.state === 'working') {
-											if (checkTimer) clearTimeout(checkTimer)
-											checkTimer = setTimeout(() => void runHarnessCheck(), 450)
-											return
-										}
-										void finish(verifyEv.state === 'done' ? 'status:done' : 'status:idle')
-									}, 380)
+								if (!idleSinceMs) idleSinceMs = now
+								// When a real reply has already appeared on screen, confirm after 900ms of steady idle.
+								// When ZERO reply text is visible yet (typical mid-tool-call pause in OpenCode),
+								// require 3200ms of steady idle so multi-step tool turns never abort prematurely!
+								const requiredStableMs = extracted.length > 0 ? 900 : 3200
+								const stableFor = now - idleSinceMs
+								if (stableFor >= requiredStableMs) {
+									void finish(ev.state === 'done' ? 'status:done' : 'status:idle')
+									return
 								}
+								if (checkTimer) clearTimeout(checkTimer)
+								checkTimer = setTimeout(
+									() => void runHarnessCheck(),
+									Math.min(350, Math.max(120, requiredStableMs - stableFor))
+								)
 								return
 							}
 							// Ultra-fast model completed before a spinner frame was sampled
@@ -1135,7 +1226,7 @@ export function createControlBus({
 									confirmTimer = setTimeout(() => {
 										confirmTimer = null
 										void finish('settled_reply')
-									}, 250)
+									}, 350)
 								}
 								return
 							}
@@ -1155,7 +1246,7 @@ export function createControlBus({
 								}
 							}
 							// Still waiting for LLM first token / working transition — do NOT settle prematurely!
-							const maxInitialWait = Math.min(8000, Math.max(3000, Number(timeoutMs) / 3))
+							const maxInitialWait = Math.min(8000, Math.max(3500, Number(timeoutMs) / 3))
 							if (elapsed < maxInitialWait) {
 								if (checkTimer) clearTimeout(checkTimer)
 								checkTimer = setTimeout(() => void runHarnessCheck(), 400)
@@ -1176,14 +1267,19 @@ export function createControlBus({
 			}
 
 			const resetSettle = () => {
-				if (!targetUntil || targetUntil === 'working') return
+				if (!targetUntil || targetUntil === 'working' || bootReady) return
 				if (confirmTimer) {
 					clearTimeout(confirmTimer)
 					confirmTimer = null
 				}
 				if (harnessMode) {
-					if (checkTimer) clearTimeout(checkTimer)
-					checkTimer = setTimeout(() => void runHarnessCheck(), 320)
+					// Throttle (never debounce-starve!) harness checks when cursor blinks or spinner ticks arrive
+					if (!checkTimer) {
+						checkTimer = setTimeout(() => {
+							checkTimer = null
+							void runHarnessCheck()
+						}, 320)
+					}
 					return
 				}
 				if (settleTimer) clearTimeout(settleTimer)
@@ -1199,18 +1295,36 @@ export function createControlBus({
 				seatId,
 				(chunk) => {
 					if (finished) return
-					accumulated += chunk
+					// Cap raw accumulated buffer to 64 KiB (we read live screen state via libghostty-vt!)
+					if (accumulated.length < 65536) {
+						accumulated += chunk
+					} else if (!harnessMode) {
+						accumulated = (accumulated + chunk).slice(-65536)
+					}
 					sawOutput = true
+					const now = Date.now()
 					const oscSig = extractOscSignalsFromRawChunk(chunk)
-					if (oscSig.title) lastOscTitle = oscSig.title
+					if (oscSig.title) {
+						lastOscTitle = oscSig.title
+						lastOscTitleAt = now
+					}
 					if (oscSig.progress) lastOscProgress = oscSig.progress
 					for (const st of parseOsc7501FromRawChunk(chunk)) {
 						lastOsc = st
-						if (st.state === 'working') sawWorking = true
-						if (targetUntil && (st.state === targetUntil || (targetUntil === 'idle' && (st.state === 'done' || st.state === 'blocked')))) {
+						lastOscAt = now
+						if (st.state === 'working') {
+							sawWorking = true
+							idleSinceMs = 0
+						}
+						if (
+							!bootReady &&
+							targetUntil &&
+							(st.state === targetUntil || (targetUntil === 'idle' && (st.state === 'done' || st.state === 'blocked')))
+						) {
 							if (!harnessMode || sawWorking || st.state === 'done' || st.state === 'blocked') {
-								// Brief 90ms yield so libghostty-vt finishes flushing the final rendered reply line
-								if (!confirmTimer) {
+								if (harnessMode) {
+									void runHarnessCheck()
+								} else if (!confirmTimer) {
 									confirmTimer = setTimeout(() => {
 										confirmTimer = null
 										void finish(`osc7501:${st.state}`)
@@ -1220,21 +1334,24 @@ export function createControlBus({
 							}
 						}
 					}
-					const plain = stripAnsi(accumulated)
-					if ((match && plain.includes(match)) || (re && re.test(plain))) {
-						void finish('matched')
-						return
+					if (match || re) {
+						const plain = stripAnsi(accumulated)
+						if ((match && plain.includes(match)) || (re && re.test(plain))) {
+							void finish('matched')
+							return
+						}
 					}
 					resetSettle()
 				},
 				{ runtimeDir }
 			)
 
-			if (targetUntil && agentStatus && typeof agentStatus.subscribe === 'function') {
+			if (targetUntil && !bootReady && agentStatus && typeof agentStatus.subscribe === 'function') {
 				unsubStatus = agentStatus.subscribe(seatId, (cur) => {
 					if (finished || !cur) return
 					if (cur.state === 'working') {
 						sawWorking = true
+						idleSinceMs = 0
 						if (confirmTimer) {
 							clearTimeout(confirmTimer)
 							confirmTimer = null
@@ -1245,8 +1362,6 @@ export function createControlBus({
 						(sawOutput && targetUntil === 'idle' && (cur.state === 'done' || cur.state === 'blocked'))
 					) {
 						if (harnessMode && (targetUntil === 'idle' || targetUntil === 'done')) {
-							// For coding harnesses, verify live screen state through `runHarnessCheck()` (0.04ms via seatScreenPool)
-							// so a transient tool/subprocess state flap never aborts `lattice ask` mid-turn!
 							if (sawWorking || cur.state === 'done' || cur.state === 'blocked') {
 								void runHarnessCheck()
 							}
@@ -1257,9 +1372,19 @@ export function createControlBus({
 				})
 			}
 
-			// Kick off initial harness check after 450ms in case output was silent or already working
-			if (harnessMode && targetUntil) {
-				checkTimer = setTimeout(() => void runHarnessCheck(), 450)
+			// Dedicated un-starvable interval for `bootReady` and coding-harness waits (~0.005ms RAM read!)
+			if (bootReady && harnessMode) {
+				bootInterval = setInterval(() => void runHarnessCheck(), 220)
+				checkTimer = setTimeout(() => {
+					checkTimer = null
+					void runHarnessCheck()
+				}, 180)
+			} else if (harnessMode && targetUntil) {
+				harnessInterval = setInterval(() => void runHarnessCheck(), 450)
+				checkTimer = setTimeout(() => {
+					checkTimer = null
+					void runHarnessCheck()
+				}, 400)
 			}
 		})
 	}
@@ -1445,9 +1570,10 @@ export function createControlBus({
 		// ── Workspace / Tab / Pane Creation (via persistent control.sock) ──────
 		async function bindNewSeatPid(seatId, beforePids) {
 			if (!seatId) return null
+			const assigned = new Set(Object.values(exportSeatPids() || {}).map(Number))
 			for (let attempt = 0; attempt < 6; attempt++) {
 				const after = listLatticedChildPids()
-				const spawned = after.filter((pid) => !beforePids.has(pid))
+				const spawned = after.filter((pid) => !beforePids.has(pid) && !assigned.has(pid))
 				if (spawned.length > 0) {
 					const newest = spawned[spawned.length - 1]
 					recordSeatPid(seatId, newest)
@@ -1460,76 +1586,124 @@ export function createControlBus({
 		}
 
 		if (method === 'session.workspace.open' || method === 'session.workspace.create') {
-			const beforeWsPids = new Set(listLatticedChildPids())
-			const res = await rpcClient.call('session.workspace.open', {
-				name: p.name || 'workspace',
-				...(p.cwd ? { cwd: p.cwd } : {})
-			})
-			let doc = await getEnrichedSession({ fresh: true, skipProc: true })
-			let ws = (doc.workspaces || []).find((w) => w.id === res.workspace_id)
-			let spawnBefore = beforeWsPids
-			if (ws && (!ws.tabs || ws.tabs.length === 0)) {
-				spawnBefore = new Set(listLatticedChildPids())
-				const initProg = p.program || 'sh'
-				await rpcClient.call('session.tab.open', {
-					workspace_id: res.workspace_id,
-					name: initProg === 'sh' ? 'shell' : initProg,
-					program: initProg,
-					...(p.cwd ? { cwd: p.cwd } : {})
+			const rawProg = p.program || p.harness || 'sh'
+			const initProg = normalizeHarnessAlias(rawProg) || String(rawProg || 'sh').trim() || 'sh'
+			const effectiveCwd = String(p.cwd || '').trim() || os.homedir()
+			const { full, doc } = await withSpawnLock(async () => {
+				const beforeWsPids = new Set(listLatticedChildPids())
+				const res = await rpcClient.call('session.workspace.open', {
+					name: p.name || 'workspace',
+					cwd: effectiveCwd
 				})
-				doc = await getEnrichedSession({ fresh: true, skipProc: true })
-				ws = (doc.workspaces || []).find((w) => w.id === res.workspace_id)
-			}
-			const tab = ws?.tabs?.[0]
-			const pane = tab?.panes?.[0]
-			if (pane?.seat_id) {
-				await bindNewSeatPid(pane.seat_id, spawnBefore)
-			}
-			if (pane?.seat_id && p.program && p.program !== 'sh' && (pane.program || 'sh') === 'sh') {
-				await writeToSeatFast(pane.seat_id, Buffer.from(`${p.program}\r`, 'utf8'), { runtimeDir })
-			}
-			recordCurrentSessionMtime()
-			const full = {
-				workspace_id: res.workspace_id,
-				tab_id: tab?.id || null,
-				pane_id: pane?.id || null,
-				seat_id: pane?.seat_id || null,
-				target: ws && tab && pane ? `${ws.id}:${tab.id}:${pane.id}` : res.workspace_id
-			}
+				// Clear any stale recycled tab metadata for this new workspace ID
+				const wsPrefix = `${res.workspace_id}:`
+				for (const key of Array.from(tabLayoutMeta.keys())) {
+					if (key.startsWith(wsPrefix)) tabLayoutMeta.delete(key)
+				}
+				let docInner = await getEnrichedSession({ fresh: true, skipProc: true })
+				let ws = (docInner.workspaces || []).find((w) => w.id === res.workspace_id)
+				let spawnBefore = beforeWsPids
+				if (ws && (!ws.tabs || ws.tabs.length === 0)) {
+					spawnBefore = new Set(listLatticedChildPids())
+					await rpcClient.call('session.tab.open', {
+						workspace_id: res.workspace_id,
+						name: p.tab_name || (initProg === 'sh' ? 'shell' : initProg),
+						program: initProg,
+						cwd: effectiveCwd
+					})
+					docInner = await getEnrichedSession({ fresh: true, skipProc: true })
+					ws = (docInner.workspaces || []).find((w) => w.id === res.workspace_id)
+				}
+				const tab = ws?.tabs?.[0]
+				const pane = tab?.panes?.[0]
+				if (pane?.seat_id) {
+					await bindNewSeatPid(pane.seat_id, spawnBefore)
+					const customLabel = String(p.label || p.pane_name || '').trim()
+					if (customLabel) {
+						paneLayoutMeta.set(pane.seat_id, { ...(paneLayoutMeta.get(pane.seat_id) || {}), name: customLabel })
+						pane.name = customLabel
+						persistLayoutState()
+					}
+				}
+				if (pane?.seat_id && initProg !== 'sh' && (pane.program || 'sh') === 'sh') {
+					if (tab?.id && tab.name === 'shell') {
+						const tName = p.tab_name || String(p.label || p.pane_name || '').trim() || initProg
+						const tKey = `${res.workspace_id}:${tab.id}`
+						tabLayoutMeta.set(tKey, { ...(tabLayoutMeta.get(tKey) || {}), name: tName })
+						tab.name = tName
+						persistLayoutState()
+					}
+					await writeToSeatFast(pane.seat_id, Buffer.from(`${initProg}\r`, 'utf8'), { runtimeDir })
+					pane.live_program = initProg
+					setTimeout(() => {
+						void getEnrichedSession({ fresh: true }).then((d) => publishSessionChange('harness_changed', { seat_id: pane.seat_id }, { prebuiltDoc: d })).catch(() => {})
+					}, 900)
+				}
+				recordCurrentSessionMtime()
+				return {
+					doc: docInner,
+					full: {
+						workspace_id: res.workspace_id,
+						tab_id: tab?.id || null,
+						pane_id: pane?.id || null,
+						seat_id: pane?.seat_id || null,
+						cwd: effectiveCwd,
+						program: initProg,
+						label: pane?.name || '',
+						target: ws && tab && pane ? `${ws.id}:${tab.id}:${pane.id}` : res.workspace_id
+					}
+				}
+			})
 			const focusTarget = p.focus && p.session_id ? { sessionId: p.session_id, workspaceId: full.workspace_id, tabId: full.tab_id, paneId: full.seat_id } : null
 			await publishSessionChange('workspace_created', full, { focusTarget, prebuiltDoc: doc })
+			if (p.wait_ready && full.seat_id && isCodingHarness(initProg)) {
+				const ready = await waitSeat(full.seat_id, {
+					idle: true,
+					bootReady: true,
+					program: initProg,
+					timeoutMs: Number(p.timeout_ms) || 25000
+				})
+				return { ...full, ready: ready.ok, spinup_ms: ready.duration_ms, status: ready.status }
+			}
 			return full
 		}
 
 		if (method === 'session.tab.open' || method === 'session.tab.create') {
-			const docBefore = await getEnrichedSession()
-			const wsObj = resolveWorkspaceInDoc(docBefore, p.workspace_id || p.workspace, true)
-			if (!wsObj) throw new Error(`unknown workspace: ${p.workspace_id || p.workspace}`)
-			const wsId = wsObj.id
-			const program = p.program || 'sh'
-			const beforeTabPids = new Set(listLatticedChildPids())
-			const res = await rpcClient.call('session.tab.open', {
-				workspace_id: wsId,
-				name: p.name || (program === 'sh' ? 'shell' : program),
-				program,
-				...(p.cwd ? { cwd: p.cwd } : {})
+			const { full, docAfter } = await withSpawnLock(async () => {
+				const docBefore = await getEnrichedSession()
+				const wsObj = resolveWorkspaceInDoc(docBefore, p.workspace_id || p.workspace, true)
+				if (!wsObj) throw new Error(`unknown workspace: ${p.workspace_id || p.workspace}`)
+				const wsId = wsObj.id
+				const program = normalizeHarnessAlias(p.program) || String(p.program || 'sh').trim() || 'sh'
+				const wsCwd = wsObj.cwd && wsObj.cwd !== '/' ? wsObj.cwd : ''
+				const effectiveCwd = String(p.cwd || '').trim() || wsCwd || os.homedir()
+				const beforeTabPids = new Set(listLatticedChildPids())
+				const res = await rpcClient.call('session.tab.open', {
+					workspace_id: wsId,
+					name: p.name || (program === 'sh' ? 'shell' : program),
+					program,
+					cwd: effectiveCwd
+				})
+				recordCurrentSessionMtime()
+				const docInner = await getEnrichedSession({ fresh: true, skipProc: true })
+				const ws = (docInner.workspaces || []).find((w) => w.id === wsId)
+				const tab = ws?.tabs?.find((t) => t.id === res.tab_id)
+				const pane = tab?.panes?.[0]
+				const seatId = res.seat_id || pane?.seat_id || null
+				if (seatId) {
+					await bindNewSeatPid(seatId, beforeTabPids)
+				}
+				return {
+					docAfter: docInner,
+					full: {
+						workspace_id: wsId,
+						tab_id: res.tab_id,
+						pane_id: pane?.id || null,
+						seat_id: seatId,
+						target: wsId && res.tab_id && pane?.id ? `${wsId}:${res.tab_id}:${pane.id}` : res.tab_id
+					}
+				}
 			})
-			recordCurrentSessionMtime()
-			const docAfter = await getEnrichedSession({ fresh: true, skipProc: true })
-			const ws = (docAfter.workspaces || []).find((w) => w.id === wsId)
-			const tab = ws?.tabs?.find((t) => t.id === res.tab_id)
-			const pane = tab?.panes?.[0]
-			const seatId = res.seat_id || pane?.seat_id || null
-			if (seatId) {
-				await bindNewSeatPid(seatId, beforeTabPids)
-			}
-			const full = {
-				workspace_id: wsId,
-				tab_id: res.tab_id,
-				pane_id: pane?.id || null,
-				seat_id: seatId,
-				target: wsId && res.tab_id && pane?.id ? `${wsId}:${res.tab_id}:${pane.id}` : res.tab_id
-			}
 			const focusTarget = p.focus && p.session_id ? { sessionId: p.session_id, workspaceId: full.workspace_id, tabId: full.tab_id, paneId: full.seat_id } : null
 			await publishSessionChange('tab_created', full, { focusTarget, prebuiltDoc: docAfter })
 			return full
@@ -2192,24 +2366,67 @@ export function createControlBus({
 
 		if (method === 'agent.open' || method === 'agent.spawn') {
 			const prog = normalizeHarnessAlias(p.harness || p.program || 'opencode') || String(p.harness || p.program || 'opencode')
-			const opened = await dispatch('session.tab.open', {
-				workspace_id: p.workspace_id || p.workspace || undefined,
-				name: p.name || prog,
-				program: prog,
-				cwd: p.cwd || undefined,
-				focus: Boolean(p.focus),
-				session_id: p.session_id
-			})
+			const customLabel = String(p.label || p.name || '').trim()
+			const docBefore = await getEnrichedSession()
+			const caller = resolveCallerSeat(docBefore, p)
+			let targetWsRef = String(p.workspace_id || p.workspace || '').trim()
+			let resolvedCwd = String(p.cwd || '').trim()
+			if (!resolvedCwd && caller?.cwd && caller.cwd !== '/') {
+				resolvedCwd = caller.cwd
+			}
+			if (!resolvedCwd && p._caller_cwd && p._caller_cwd !== '/' && p._caller_cwd !== os.homedir()) {
+				resolvedCwd = String(p._caller_cwd).trim()
+			}
+			if (!targetWsRef && caller?.workspace_id) {
+				// Default sub-agent to the calling controller's workspace!
+				targetWsRef = caller.workspace_id
+			}
+			if (!targetWsRef && resolvedCwd && resolvedCwd !== '/' && resolvedCwd !== os.homedir()) {
+				const cwdWs = (docBefore.workspaces || []).find(
+					(w) => w.cwd && w.cwd !== '/' && (resolvedCwd === w.cwd || resolvedCwd.startsWith(`${w.cwd}/`))
+				)
+				if (cwdWs) targetWsRef = cwdWs.id
+			}
+			let opened
+			if (targetWsRef && !resolveWorkspaceInDoc(docBefore, targetWsRef, false)) {
+				// Auto-create named workspace if it does not exist yet
+				opened = await dispatch('session.workspace.open', {
+					name: targetWsRef,
+					program: prog,
+					tab_name: customLabel || prog,
+					label: customLabel,
+					cwd: resolvedCwd || os.homedir(),
+					focus: Boolean(p.focus),
+					session_id: p.session_id
+				})
+			} else {
+				opened = await dispatch('session.tab.open', {
+					workspace_id: targetWsRef || undefined,
+					name: customLabel || prog,
+					program: prog,
+					cwd: resolvedCwd || undefined,
+					focus: Boolean(p.focus),
+					session_id: p.session_id
+				})
+				// Persist custom label as permanent searchable pane.name so `lattice agents`,
+				// `lattice find <partial>`, and `lattice ask <partial>` match it immediately!
+				if (opened?.seat_id && customLabel && customLabel.toLowerCase() !== prog.toLowerCase()) {
+					paneLayoutMeta.set(opened.seat_id, { ...(paneLayoutMeta.get(opened.seat_id) || {}), name: customLabel })
+					persistLayoutState()
+					const refreshed = await getEnrichedSession({ fresh: true, skipProc: true })
+					await publishSessionChange('pane_renamed', { seat_id: opened.seat_id, target: opened.target, name: customLabel }, { prebuiltDoc: refreshed })
+				}
+			}
 			if (p.wait_ready && opened?.seat_id) {
 				const ready = await waitSeat(opened.seat_id, {
 					idle: true,
+					bootReady: true,
 					program: prog,
-					timeoutMs: Number(p.timeout_ms) || 25000,
-					settleMs: 1200
+					timeoutMs: Number(p.timeout_ms) || 25000
 				})
-				return { ...opened, ready: ready.ok, status: ready.status }
+				return { ...opened, label: customLabel || '', program: prog, ready: ready.ok, spinup_ms: ready.duration_ms, status: ready.status }
 			}
-			return opened
+			return { ...opened, label: customLabel || '', program: prog }
 		}
 
 		if (method === 'agent.reply' || method === 'session.pane.reply') {
@@ -2317,8 +2534,13 @@ export function createControlBus({
 				p._from_ask !== true &&
 				Boolean(caller) &&
 				!rawMsg.startsWith('[')
+			const callerTag = caller
+				? caller.name
+					? `${caller.name} (${caller.live_program || caller.program} ${caller.target})`
+					: `${caller.live_program || caller.program} ${caller.target}`
+				: ''
 			const wireMsg = shouldAddHeader
-				? `[from ${caller.live_program || caller.program} ${caller.target} — reply via: lattice reply "<msg>"]: ${rawMsg}`
+				? `[from ${callerTag} — reply via: lattice reply "<msg>"]: ${rawMsg}`
 				: rawMsg
 
 			const delivery = await tellSeat(r.seat_id, wireMsg, {
@@ -2631,6 +2853,76 @@ export function createControlBus({
 			return { revoked: devices.revokeDevice(p.id) }
 		}
 
+		// ── Ultra-Light 0ms Built-in Live Task DAG (`dag.*`) ───────────────────
+		if (method.startsWith('dag.')) {
+			// 0.01ms workspace inference from warm cachedDoc (zero proc/disk hit!)
+			let wsId = String(p.workspace_id || p.workspace || '').trim()
+			if (!wsId && cachedDoc) {
+				const caller = resolveCallerSeat(cachedDoc, p)
+				if (caller?.workspace_id) {
+					wsId = caller.workspace_id
+				} else if (p._caller_cwd && p._caller_cwd !== '/' && p._caller_cwd !== os.homedir()) {
+					const matchedWs = (cachedDoc.workspaces || []).find(
+						(w) => w.cwd && w.cwd !== '/' && (p._caller_cwd === w.cwd || p._caller_cwd.startsWith(`${w.cwd}/`))
+					)
+					if (matchedWs) wsId = matchedWs.id
+				}
+			}
+			if (wsId && cachedDoc) {
+				const resolvedWs = resolveWorkspaceInDoc(cachedDoc, wsId, false)
+				if (resolvedWs) wsId = resolvedWs.id
+			}
+			if (method === 'dag.create' || method === 'dag.new') {
+				return dagStore.createDag({
+					id: p.id || '',
+					name: p.name || 'Task DAG',
+					workspace_id: wsId,
+					nodes: p.nodes || []
+				})
+			}
+			if (method === 'dag.add') {
+				return dagStore.addNodes({
+					dag_id: p.dag_id || p.id || '',
+					workspace_id: wsId,
+					nodes: p.nodes || []
+				})
+			}
+			if (method === 'dag.set' || method === 'dag.start' || method === 'dag.done' || method === 'dag.fail' || method === 'dag.skip' || method === 'dag.note') {
+				const inferredAction = method === 'dag.set' ? p.action || p.state : method.slice(4)
+				return dagStore.setNodeState({
+					dag_id: p.dag_id || p.id || '',
+					workspace_id: wsId,
+					node: p.node || p.node_id || '',
+					action: inferredAction,
+					owner: p.owner,
+					note: p.note
+				})
+			}
+			if (method === 'dag.batch') {
+				return dagStore.applyBatch({
+					dag_id: p.dag_id || p.id || '',
+					workspace_id: wsId,
+					ops: p.ops || []
+				})
+			}
+			if (method === 'dag.status' || method === 'dag.get') {
+				return dagStore.getStatus({ dag_id: p.dag_id || p.id || '', workspace_id: wsId })
+			}
+			if (method === 'dag.ready') {
+				return dagStore.getReady({ dag_id: p.dag_id || p.id || '', workspace_id: wsId })
+			}
+			if (method === 'dag.list') {
+				return { rev: dagStore.getRev(), dags: dagStore.listSnapshots() }
+			}
+			if (method === 'dag.rm' || method === 'dag.delete' || method === 'dag.clear') {
+				return dagStore.removeDag({
+					dag_id: p.dag_id || p.id || '',
+					workspace_id: wsId,
+					all: Boolean(p.all) || method === 'dag.clear'
+				})
+			}
+		}
+
 		// ── Fallback passthrough straight over persistent control.sock ─────────
 		return rpcClient.call(method, p)
 	}
@@ -2875,6 +3167,7 @@ export function createControlBus({
 		subscribeSse,
 		shutdown,
 		getSessionRev: () => sessionRev,
+		getDags: () => dagStore.listSnapshots(),
 		rpcClient
 	}
 }

@@ -251,7 +251,7 @@
 	role="toolbar"
 	aria-label="Mobile terminal keyboard shortcuts"
 	tabindex="-1"
-	class="mobile-key-bar flex shrink-0 items-center gap-1 border-t border-border-subtle bg-panel/95 px-1.5 py-1.5 backdrop-blur-sm select-none"
+	class="mobile-key-bar shrink-0 items-center gap-1 border-t border-border-subtle bg-panel/95 px-1.5 py-1.5 backdrop-blur-sm select-none"
 	data-mobile-key-bar
 	oncontextmenu={(e) => e.preventDefault()}
 >
@@ -589,7 +589,7 @@
 		padding-bottom: max(0.375rem, env(safe-area-inset-bottom, 0px));
 	}
 
-	@media (pointer: coarse), (max-width: 768px) {
+	@media (max-width: 768px) {
 		.mobile-key-bar {
 			display: flex;
 		}

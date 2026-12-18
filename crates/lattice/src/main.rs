@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::{Parser, Subcommand};
-use lattice_adapters::LATTICE_ORCHESTRATOR_SKILL;
 use lattice_core::PROTOCOL_VERSION;
 use lattice_core::validate::SchemaRegistry;
 use lattice_ipc::{ControlClient, default_runtime_dir};
 use serde_json::{Map, Value, json};
+
+const LATTICE_CLI_SKILL: &str = include_str!("../../../skills/lattice/SKILL.md");
 
 #[derive(Parser)]
 #[command(
@@ -122,7 +123,7 @@ enum Commands {
         until: Option<String>,
         #[arg(long)]
         raw: bool,
-        #[arg(long, default_value_t = 120000)]
+        #[arg(long, alias = "timeout-ms", default_value_t = 120000)]
         timeout: u64,
     },
     /// Instant <1ms reply back to whoever last messaged your pane (zero target ID needed)
@@ -141,6 +142,36 @@ enum Commands {
         target: Option<String>,
         #[arg(long)]
         clear: bool,
+    },
+    /// Read visible screen lines from an agent/pane by label, partial name, harness, or w:t:p
+    #[command(alias = "screen", alias = "peek")]
+    Read {
+        /// Target agent/pane label, partial name, harness, or w:t:p
+        target: String,
+        #[arg(long, short = 'n', default_value_t = 60)]
+        lines: usize,
+    },
+    /// Spawn a labeled coding-agent panel (shortcut for `lattice agent open`)
+    Spawn {
+        /// Coding harness to launch (opencode | codex | claude | grok | agy | sh)
+        #[arg(default_value = "opencode")]
+        harness: String,
+        /// Target workspace ID or name (defaults to your workspace)
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+        /// Permanent searchable pane label (e.g. Core-Builder, QA-Sub)
+        #[arg(long, short = 'n', alias = "label")]
+        name: Option<String>,
+        /// Working directory for the spawned agent
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        focus: bool,
+        /// Wait until the harness TUI prompt is visibly ready
+        #[arg(long)]
+        wait_ready: bool,
+        #[arg(long, alias = "timeout-ms", default_value_t = 25000)]
+        timeout: u64,
     },
     /// Full Herdr-familiar agent command group (list, whoami, find, tell, ask, reply, wait, read, inbox, broadcast, open)
     Agent {
@@ -195,6 +226,11 @@ enum Commands {
     Batch {
         /// JSON array of {method, params} ops (or omit to read from stdin)
         ops_json: Option<String>,
+    },
+    /// Ultra-light 0ms live task DAG (new, add, start, done, fail, skip, note, batch, status, ready, rm)
+    Dag {
+        #[command(subcommand)]
+        action: DagAction,
     },
     /// Push a top-center notification pill with harness logo into all connected WebUI views
     Notify {
@@ -542,16 +578,24 @@ enum WorkspaceAction {
     List,
     /// Show detailed metadata for a workspace (ID, position, or name)
     Get { workspace: String },
-    /// Open/create a new workspace with an initial tab and pane
+    /// Open/create a new workspace with an initial tab and pane (defaults cwd to $HOME)
     #[command(alias = "create", alias = "new")]
     Open {
         name: String,
         #[arg(long, default_value = "")]
         cwd: String,
-        #[arg(long)]
+        #[arg(long, alias = "harness")]
         program: Option<String>,
+        /// Permanent searchable pane label for the initial pane
+        #[arg(long, alias = "pane-name")]
+        label: Option<String>,
         #[arg(long)]
         focus: bool,
+        /// Wait until launched coding harness TUI prompt is visibly ready
+        #[arg(long)]
+        wait_ready: bool,
+        #[arg(long, alias = "timeout-ms", default_value_t = 25000)]
+        timeout: u64,
         #[arg(long)]
         session: Option<String>,
     },
@@ -588,11 +632,13 @@ enum TabAction {
     /// Open/create a new tab in a workspace (defaults to first workspace if omitted)
     #[command(alias = "create", alias = "new")]
     Open {
-        /// Workspace ID, 1-based index, or name (defaults to first workspace)
+        /// Workspace ID, 1-based index, or name (positional or --workspace)
         workspace: Option<String>,
-        #[arg(long)]
+        #[arg(long = "workspace", short = 'w')]
+        workspace_flag: Option<String>,
+        #[arg(long, alias = "label")]
         name: Option<String>,
-        #[arg(long, default_value = "sh")]
+        #[arg(long, alias = "harness", default_value = "sh")]
         program: String,
         #[arg(long, default_value = "")]
         cwd: String,
@@ -740,7 +786,7 @@ enum PaneAction {
         regex: Option<String>,
         #[arg(long)]
         until: Option<String>,
-        #[arg(long, default_value_t = 30000)]
+        #[arg(long, alias = "timeout-ms", default_value_t = 30000)]
         timeout: u64,
     },
     /// Wait (zero-polling) for pane output match or agent status transition
@@ -754,7 +800,7 @@ enum PaneAction {
         until: Option<String>,
         #[arg(long)]
         idle: bool,
-        #[arg(long, default_value_t = 30000)]
+        #[arg(long, alias = "timeout-ms", default_value_t = 30000)]
         timeout: u64,
     },
     /// Broadcast a message to a workspace or comma-separated pane targets
@@ -959,7 +1005,7 @@ enum AgentAction {
         until: Option<String>,
         #[arg(long)]
         raw: bool,
-        #[arg(long, default_value_t = 120000)]
+        #[arg(long, alias = "timeout-ms", default_value_t = 120000)]
         timeout: u64,
     },
     /// Reply directly back to your last sender (<1ms bus wakeup if sender is waiting in ask)
@@ -981,7 +1027,7 @@ enum AgentAction {
         until: Option<String>,
         #[arg(long)]
         idle: bool,
-        #[arg(long, default_value_t = 120000)]
+        #[arg(long, alias = "timeout-ms", default_value_t = 120000)]
         timeout: u64,
     },
     /// Read screen text from an agent pane
@@ -1007,14 +1053,15 @@ enum AgentAction {
         #[arg(long)]
         no_header: bool,
     },
-    /// Open a new coding-agent tab (opencode, codex, claude, grok, agy, gemini)
+    /// Open a new coding-agent tab (opencode, codex, claude, grok, agy, gemini); defaults to caller's workspace & cwd
     #[command(alias = "spawn", alias = "start")]
     Open {
         /// Harness program: opencode | codex | claude | grok | agy | gemini
         harness: String,
-        #[arg(long)]
+        #[arg(long, short = 'w')]
         workspace: Option<String>,
-        #[arg(long)]
+        /// Permanent searchable pane label (e.g. --name Backend-Worker)
+        #[arg(long, alias = "label")]
         name: Option<String>,
         #[arg(long)]
         cwd: Option<String>,
@@ -1022,6 +1069,8 @@ enum AgentAction {
         focus: bool,
         #[arg(long)]
         wait_ready: bool,
+        #[arg(long, alias = "timeout-ms", default_value_t = 25000)]
+        timeout: u64,
     },
 }
 
@@ -1107,6 +1156,123 @@ enum SeatAction {
         /// Parent Seat ID (defaults to LATTICE_SEAT_ID when called from a worker Seat)
         #[arg(long)]
         seat_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DagAction {
+    /// Create a live task DAG in one call (`lattice dag new "API" --nodes "db:Schema,api:Routes>db@Core,qa>api"`)
+    #[command(alias = "create", alias = "init")]
+    New {
+        /// DAG name/title
+        name: String,
+        /// Inline shorthand (`id:Title>dep1+dep2@Owner,...`) or JSON array
+        #[arg(long, short = 'n')]
+        nodes: Option<String>,
+        /// Optional positional nodes spec when --nodes is omitted
+        nodes_pos: Option<String>,
+        /// Optional workspace ID or name (auto-detected from caller)
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+        /// Optional explicit DAG ID
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Add nodes dynamically to an existing DAG
+    Add {
+        /// Inline shorthand (`e:Deploy>d@Ops,...`) or JSON array
+        nodes: String,
+        #[arg(long, short = 'd')]
+        dag: Option<String>,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+    },
+    /// Mark a DAG node running (aliases: run, claim)
+    #[command(alias = "run", alias = "claim")]
+    Start {
+        node: String,
+        #[arg(long, short = 'o')]
+        owner: Option<String>,
+        #[arg(long, short = 'm')]
+        note: Option<String>,
+        #[arg(long, short = 'd')]
+        dag: Option<String>,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+    },
+    /// Mark a DAG node done and immediately return newly unlocked `ready` nodes (aliases: ok, complete)
+    #[command(alias = "ok", alias = "complete")]
+    Done {
+        node: String,
+        #[arg(long, short = 'm')]
+        note: Option<String>,
+        #[arg(long, short = 'o')]
+        owner: Option<String>,
+        #[arg(long, short = 'd')]
+        dag: Option<String>,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+    },
+    /// Mark a DAG node failed (alias: err)
+    #[command(alias = "err")]
+    Fail {
+        node: String,
+        #[arg(long, short = 'm')]
+        note: Option<String>,
+        #[arg(long, short = 'd')]
+        dag: Option<String>,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+    },
+    /// Mark a DAG node skipped
+    Skip {
+        node: String,
+        #[arg(long, short = 'm')]
+        note: Option<String>,
+        #[arg(long, short = 'd')]
+        dag: Option<String>,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+    },
+    /// Attach a concise 1-line progress note to a DAG node
+    Note {
+        node: String,
+        note: String,
+        #[arg(long, short = 'd')]
+        dag: Option<String>,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+    },
+    /// Apply multiple transitions atomically in one call (`done:db=ok,start:api@Core,start:ui@UI`)
+    #[command(alias = "b")]
+    Batch {
+        ops: String,
+        #[arg(long, short = 'd')]
+        dag: Option<String>,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+    },
+    /// Show compact live DAG progress (aliases: ls, show, get)
+    #[command(alias = "ls", alias = "show", alias = "get")]
+    Status {
+        dag: Option<String>,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+    },
+    /// List only currently unblocked ready node IDs
+    Ready {
+        dag: Option<String>,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+    },
+    /// Remove a DAG (or --all to clear all DAGs)
+    #[command(alias = "clear", alias = "delete", alias = "reset")]
+    Rm {
+        dag: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
     },
 }
 
@@ -1389,6 +1555,13 @@ fn call_session_rpc_sync(
         }
         obj.entry("_caller_pid".to_string())
             .or_insert_with(|| Value::from(std::process::id()));
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd_str = cwd.to_string_lossy().to_string();
+            if !cwd_str.trim().is_empty() {
+                obj.entry("_caller_cwd".to_string())
+                    .or_insert_with(|| Value::String(cwd_str));
+            }
+        }
         if let Ok(seat_id) = std::env::var("LATTICE_SEAT_ID")
             && !seat_id.trim().is_empty()
         {
@@ -1563,6 +1736,41 @@ fn run_rust_mcp_stdio(
             "description": "List all live coding agents across tabs/workspaces (marks your own pane, peers first).",
             "inputSchema": { "type": "object", "properties": { "include_shells": { "type": "boolean" }, "peers_only": { "type": "boolean" } } }
         })),
+        ("lattice_find", "agent.find", true, json!({
+            "name": "lattice_find",
+            "description": "Fuzzy-find live agents/panes by partial label, tab, harness, or workspace.",
+            "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "workspace": { "type": "string" }, "include_shells": { "type": "boolean" } }, "required": ["query"] }
+        })),
+        ("lattice_workspace_open", "session.workspace.open", false, json!({
+            "name": "lattice_workspace_open",
+            "description": "Open a new workspace and optionally launch a labeled coding harness.",
+            "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "program": { "type": "string" }, "label": { "type": "string" }, "cwd": { "type": "string" }, "wait_ready": { "type": "boolean" } }, "required": ["name"] }
+        })),
+        ("lattice_agent_open", "agent.open", false, json!({
+            "name": "lattice_agent_open",
+            "description": "Spawn a new labeled coding-agent panel (opencode|codex|claude|grok|agy), defaulting to caller's workspace & cwd.",
+            "inputSchema": { "type": "object", "properties": { "harness": { "type": "string" }, "workspace": { "type": "string" }, "name": { "type": "string" }, "cwd": { "type": "string" }, "wait_ready": { "type": "boolean" } }, "required": ["harness"] }
+        })),
+        ("lattice_dag_new", "dag.create", false, json!({
+            "name": "lattice_dag_new",
+            "description": "Create a 0ms live task DAG using compact shorthand (`id:Title>dep1+dep2@Owner,...`).",
+            "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "nodes": { "type": "string" }, "workspace": { "type": "string" } }, "required": ["name", "nodes"] }
+        })),
+        ("lattice_dag_set", "dag.set", false, json!({
+            "name": "lattice_dag_set",
+            "description": "Transition a DAG node (start|done|fail|skip|note) and return unlocked ready nodes.",
+            "inputSchema": { "type": "object", "properties": { "node": { "type": "string" }, "action": { "type": "string" }, "owner": { "type": "string" }, "note": { "type": "string" }, "dag_id": { "type": "string" } }, "required": ["node", "action"] }
+        })),
+        ("lattice_dag_batch", "dag.batch", false, json!({
+            "name": "lattice_dag_batch",
+            "description": "Apply multiple DAG node transitions atomically (`done:a,start:b@Core`).",
+            "inputSchema": { "type": "object", "properties": { "ops": { "type": "string" }, "dag_id": { "type": "string" } }, "required": ["ops"] }
+        })),
+        ("lattice_dag_status", "dag.status", true, json!({
+            "name": "lattice_dag_status",
+            "description": "Show compact live DAG progress & ready nodes.",
+            "inputSchema": { "type": "object", "properties": { "dag_id": { "type": "string" } } }
+        })),
         ("lattice_whoami", "agent.whoami", true, json!({
             "name": "lattice_whoami",
             "description": "Identify your own Lattice pane and list available peer agents & last sender.",
@@ -1659,6 +1867,13 @@ fn run_rust_mcp_stdio(
                 }
                 obj.entry("_caller_pid".to_string())
                     .or_insert_with(|| Value::from(std::process::id()));
+                if let Ok(cwd) = std::env::current_dir() {
+                    let cwd_str = cwd.to_string_lossy().to_string();
+                    if !cwd_str.trim().is_empty() {
+                        obj.entry("_caller_cwd".to_string())
+                            .or_insert_with(|| Value::String(cwd_str));
+                    }
+                }
             }
             let rpc_method = enabled.iter().find(|(n, _, _)| *n == tool_name).map(|(_, m, _)| *m);
             let reply = match rpc_method {
@@ -1948,6 +2163,32 @@ fn try_run_fast_bus_command(
             print_agent_result(&resp, json_mode, "inbox")?;
             return Ok(true);
         }
+        Commands::Read { target, lines } => {
+            let resp = call_session_rpc_sync(
+                bind,
+                "agent.read",
+                json!({ "target": resolve_target_arg(target.clone()), "lines": lines }),
+            )?;
+            print_agent_result(&resp, json_mode, "read")?;
+            return Ok(true);
+        }
+        Commands::Spawn { harness, workspace, name, cwd, focus, wait_ready, timeout } => {
+            let resp = call_session_rpc_sync(
+                bind,
+                "agent.open",
+                json!({
+                    "harness": harness,
+                    "workspace": workspace,
+                    "name": name,
+                    "cwd": cwd,
+                    "focus": focus,
+                    "wait_ready": wait_ready,
+                    "timeout_ms": timeout
+                }),
+            )?;
+            print_agent_result(&resp, json_mode, "json")?;
+            return Ok(true);
+        }
         Commands::Agent { action } => {
             let (resp, kind) = match action {
                 AgentAction::List { all, peers } => (
@@ -2010,14 +2251,15 @@ fn try_run_fast_bus_command(
                     };
                     (call_session_rpc_sync(bind, "agent.broadcast", params)?, "json")
                 }
-                AgentAction::Open { harness, workspace, name, cwd, focus, wait_ready } => (
+                AgentAction::Open { harness, workspace, name, cwd, focus, wait_ready, timeout } => (
                     call_session_rpc_sync(bind, "agent.open", json!({
                         "harness": harness,
                         "workspace": workspace,
                         "name": name,
                         "cwd": cwd,
                         "focus": focus,
-                        "wait_ready": wait_ready
+                        "wait_ready": wait_ready,
+                        "timeout_ms": timeout
                     }))?,
                     "json",
                 ),
@@ -2081,6 +2323,92 @@ fn try_run_fast_bus_command(
             print_session_rpc_result(&resp)?;
             return Ok(true);
         }
+        Commands::Dag { action } => {
+            let (resp, mode) = match action {
+                DagAction::New { name, nodes, nodes_pos, workspace, id } => {
+                    let spec = nodes.clone().or_else(|| nodes_pos.clone()).unwrap_or_default();
+                    (
+                        call_session_rpc_sync(bind, "dag.create", json!({
+                            "name": name,
+                            "nodes": spec,
+                            "workspace": workspace,
+                            "id": id
+                        }))?,
+                        "summary",
+                    )
+                }
+                DagAction::Add { nodes, dag, workspace } => (
+                    call_session_rpc_sync(bind, "dag.add", json!({ "dag_id": dag, "workspace": workspace, "nodes": nodes }))?,
+                    "summary",
+                ),
+                DagAction::Start { node, owner, note, dag, workspace } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "start", "owner": owner, "note": note }))?,
+                    "summary",
+                ),
+                DagAction::Done { node, note, owner, dag, workspace } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "done", "owner": owner, "note": note }))?,
+                    "summary",
+                ),
+                DagAction::Fail { node, note, dag, workspace } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "fail", "note": note }))?,
+                    "summary",
+                ),
+                DagAction::Skip { node, note, dag, workspace } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "skip", "note": note }))?,
+                    "summary",
+                ),
+                DagAction::Note { node, note, dag, workspace } => (
+                    call_session_rpc_sync(bind, "dag.set", json!({ "dag_id": dag, "workspace": workspace, "node": node, "action": "note", "note": note }))?,
+                    "summary",
+                ),
+                DagAction::Batch { ops, dag, workspace } => (
+                    call_session_rpc_sync(bind, "dag.batch", json!({ "dag_id": dag, "workspace": workspace, "ops": ops }))?,
+                    "summary",
+                ),
+                DagAction::Status { dag, workspace } => (
+                    call_session_rpc_sync(bind, "dag.status", json!({ "dag_id": dag, "workspace": workspace }))?,
+                    "status",
+                ),
+                DagAction::Ready { dag, workspace } => (
+                    call_session_rpc_sync(bind, "dag.ready", json!({ "dag_id": dag, "workspace": workspace }))?,
+                    "ready",
+                ),
+                DagAction::Rm { dag, all, workspace } => (
+                    call_session_rpc_sync(bind, "dag.rm", json!({ "dag_id": dag, "workspace": workspace, "all": all }))?,
+                    "json",
+                ),
+            };
+            let out = resp.get("result").unwrap_or(&resp);
+            if json_mode || mode == "json" {
+                println!("{}", serde_json::to_string(out)?);
+            } else if mode == "status" {
+                if let Some(txt) = out.get("text").and_then(|v| v.as_str()) {
+                    println!("{txt}");
+                } else {
+                    println!("{}", serde_json::to_string(out)?);
+                }
+            } else if mode == "ready" {
+                let ids: Vec<&str> = out["ready"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                println!("{}", ids.join(" "));
+            } else {
+                let id = out["id"].as_str().unwrap_or("");
+                let name = out["name"].as_str().unwrap_or("");
+                let done = out["done"].as_u64().unwrap_or(0);
+                let total = out["total"].as_u64().unwrap_or(0);
+                let pct = out["pct"].as_u64().unwrap_or(0);
+                let state = out["state"].as_str().unwrap_or("");
+                let ready: Vec<&str> = out["ready"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let ready_part = if ready.is_empty() { String::new() } else { format!(" ready:{}", ready.join(",")) };
+                println!("{id} \"{name}\" [{done}/{total} {pct}% {state}]{ready_part}");
+            }
+            return Ok(true);
+        }
         Commands::Machines { action } => {
             let resp = match action {
                 MachinesAction::List => call_session_rpc_sync(bind, "machines.list", json!({}))?,
@@ -2130,10 +2458,10 @@ fn try_run_fast_bus_command(
             let resp = match action {
                 WorkspaceAction::List => call_session_rpc_sync(bind, "session.workspace.list", json!({}))?,
                 WorkspaceAction::Get { workspace } => call_session_rpc_sync(bind, "session.workspace.get", json!({ "workspace_id": workspace }))?,
-                WorkspaceAction::Open { name, cwd, program, focus, session } => call_session_rpc_sync(
+                WorkspaceAction::Open { name, cwd, program, label, focus, wait_ready, timeout, session } => call_session_rpc_sync(
                     bind,
                     "session.workspace.open",
-                    json!({ "name": name, "cwd": cwd, "program": program, "focus": focus, "session_id": session }),
+                    json!({ "name": name, "cwd": cwd, "program": program, "label": label, "focus": focus, "wait_ready": wait_ready, "timeout_ms": timeout, "session_id": session }),
                 )?,
                 WorkspaceAction::Rename { workspace, name } => call_session_rpc_sync(bind, "session.workspace.rename", json!({ "workspace_id": workspace, "name": name }))?,
                 WorkspaceAction::Move { workspace, direction } => call_session_rpc_sync(bind, "session.workspace.move", json!({ "workspace_id": workspace, "direction": direction }))?,
@@ -2151,10 +2479,10 @@ fn try_run_fast_bus_command(
             let resp = match action {
                 TabAction::List { workspace } => call_session_rpc_sync(bind, "session.tab.list", json!({ "workspace_id": workspace }))?,
                 TabAction::Get { target } => call_session_rpc_sync(bind, "session.tab.get", json!({ "target": target }))?,
-                TabAction::Open { workspace, name, program, cwd, focus, session } => call_session_rpc_sync(
+                TabAction::Open { workspace, workspace_flag, name, program, cwd, focus, session } => call_session_rpc_sync(
                     bind,
                     "session.tab.open",
-                    json!({ "workspace_id": workspace, "name": name, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
+                    json!({ "workspace_id": workspace_flag.as_ref().or(workspace.as_ref()), "name": name, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
                 )?,
                 TabAction::Rename { workspace_or_target, tab_or_name, name } => {
                     let params = match name {
@@ -2314,7 +2642,7 @@ fn try_run_fast_bus_command(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if cli.skill {
-        print!("{LATTICE_ORCHESTRATOR_SKILL}");
+        print!("{LATTICE_CLI_SKILL}");
         return Ok(());
     }
     let bind = resolve_bind_context(&cli)?;
@@ -2353,6 +2681,8 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Tell { .. }
         | Commands::Reply { .. }
         | Commands::Inbox { .. }
+        | Commands::Read { .. }
+        | Commands::Spawn { .. }
         | Commands::Agent { .. }
         | Commands::Workspace { .. }
         | Commands::Tab { .. }
@@ -2361,6 +2691,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Presence
         | Commands::Devices { .. }
         | Commands::Batch { .. }
+        | Commands::Dag { .. }
         | Commands::Notify { .. }
         | Commands::Bindings
         | Commands::Events

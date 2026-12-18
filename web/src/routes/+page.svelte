@@ -4,6 +4,7 @@
 	import PaneView from '$lib/components/PaneView.svelte';
 	import CommandPalette from '$lib/components/CommandPalette.svelte';
 	import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
+	import DagPanel from '$lib/components/DagPanel.svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
 	import DevicesModal from '$lib/components/DevicesModal.svelte';
 	import MachineModal from '$lib/components/MachineModal.svelte';
@@ -390,6 +391,7 @@
 
 		<main class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
 			<ConnectionBanner />
+			<DagPanel />
 			<div {@attach bindSplitRoot} class="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
 				{#each mountedTabEntries as entry (entry.key)}
 					{@const isEntryActive = entry.key === activeTabKey}

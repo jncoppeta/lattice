@@ -125,13 +125,15 @@ export function evaluateHarnessStatus({
 		) {
 			return { state: 'blocked', kind: 'permission', message: 'Permission required' }
 		}
+		const bottom14 = tailNonEmpty(screenLines, 14).join('\n')
 		if (
-			/(?:press\s+)?(?:esc|ctrl\+c)\s+(?:again\s+)?to\s+interrupt/i.test(bottom12) ||
-			/\besc\s+interrupt\b/i.test(bottom12) ||
-			/\brunning\s+command\b/i.test(bottom12) ||
+			/(?:press\s+)?(?:esc|ctrl\+c)\s+(?:again\s+)?to\s+interrupt/i.test(bottom14) ||
+			/\besc\s+interrupt\b/i.test(bottom14) ||
+			/press\s+ctrl\+b\s+to\s+move\s+running\s+work/i.test(bottom14) ||
+			/\brunning\s+(?:command|skill)\b/i.test(bottom14) ||
 			/\b\d+\s+shells?\b/i.test(bottom8) ||
 			/[■⬝▪▫]{4,}/.test(bottom8) ||
-			/^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S/m.test(bottom8)
+			/^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S/m.test(bottom14)
 		) {
 			return { state: 'working', message: '' }
 		}

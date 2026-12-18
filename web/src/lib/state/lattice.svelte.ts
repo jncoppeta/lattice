@@ -15,6 +15,7 @@ import type {
 	PromptDialogState,
 	ServerAgentStatus,
 	Tab,
+	TaskDag,
 	ToastItem,
 	WorkspaceItem
 } from '$lib/types';
@@ -276,6 +277,7 @@ export class LatticeStore {
 		deviceKind: 'phone' | 'computer';
 	} | null>(null);
 	viewers = $state<PresenceViewer[]>([]);
+	dags = $state<TaskDag[]>([]);
 	contextMenu = $state<ContextMenuState | null>(null);
 	promptDialog = $state<PromptDialogState | null>(null);
 	toast = $state<ToastItem | null>(null);
@@ -605,9 +607,14 @@ export class LatticeStore {
 						if (msg.machines && typeof msg.machines === 'object') {
 							this.applyServerMachineStates(msg.machines);
 						}
+						if (Array.isArray(msg.dags)) {
+							this.dags = msg.dags;
+						}
 						this.publishPresenceView(true);
 					} else if (msg.type === 'presence' && Array.isArray(msg.viewers)) {
 						this.viewers = msg.viewers;
+					} else if (msg.type === 'dag_update' && Array.isArray(msg.dags)) {
+						this.dags = msg.dags;
 					} else if (msg.type === 'agent_statuses' && msg.statuses && typeof msg.statuses === 'object') {
 						this.applyServerAgentStatuses(msg.statuses, false);
 					} else if (msg.type === 'agent_notification' && msg.notification) {
@@ -638,6 +645,11 @@ export class LatticeStore {
 			}
 		});
 		this.presenceClient.connect();
+	}
+
+	async removeDag(dagId: string) {
+		await this.rpc('dag.rm', { dag_id: dagId });
+		this.dags = this.dags.filter((d) => d.id !== dagId);
 	}
 
 	applyServerMachineStates(

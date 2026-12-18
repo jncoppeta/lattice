@@ -202,3 +202,35 @@ export interface ServerAgentStatus {
 	program?: string;
 	updatedAt?: number;
 }
+
+export interface TaskDagNode {
+	id: string;
+	title: string;
+	deps: string[];
+	owner: string;
+	state: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+	note: string;
+	layer: number;
+	ready?: boolean;
+	blocked?: boolean;
+	blocked_by_failure?: boolean;
+	started_at?: number | null;
+	finished_at?: number | null;
+	duration_ms?: number | null;
+}
+
+export interface TaskDag {
+	id: string;
+	name: string;
+	workspace_id: string;
+	state: 'pending' | 'running' | 'done' | 'failed';
+	done_count: number;
+	total: number;
+	pct: number;
+	ready: string[];
+	running: string[];
+	failed: string[];
+	created_at: number;
+	updated_at: number;
+	nodes: TaskDagNode[];
+}

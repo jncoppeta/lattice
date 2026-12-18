@@ -158,6 +158,9 @@ test('fuzzyScore and resolveSmartAgentTarget match custom pane names with partia
 	assert.equal(resolveSmartAgentTarget(doc, 'Auth Reviewer').resolved?.seat_id, 'pane-2')
 	// Multi-word partial match resolves cleanly
 	assert.equal(resolveSmartAgentTarget(doc, 'auth rev').resolved?.seat_id, 'pane-2')
+	// Partial pane label substring takes strict priority over unrelated workspace/cwd matches
+	doc.workspaces[0].tabs[0].panes[0].cwd = '/tmp/fleet-deploy-notes'
+	assert.equal(resolveSmartAgentTarget(doc, 'fleet').resolved?.seat_id, 'pane-4')
 	// Typo-tolerant match resolves cleanly
 	assert.equal(resolveSmartAgentTarget(doc, 'reveiwer').resolved?.seat_id, 'pane-2')
 	// Acronym/subsequence match resolves cleanly

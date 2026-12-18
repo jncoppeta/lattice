@@ -83,6 +83,7 @@
 	let selectOverlayText = $state<string | null>(null);
 	let pasteSheetOpen = $state(false);
 	let pasteSheetText = $state('');
+	let allowHorizontalScroll = $state(false);
 
 	let fitAndFocusFn: ((force?: boolean) => void) | null = null;
 	let refreshScreenFn: (() => void) | null = null;
@@ -258,7 +259,7 @@
 	}
 
 	function handleWindowPaste(event: ClipboardEvent) {
-		if (!visible || !focused || mode !== 'terminal') return;
+		if (!visible || !focused) return;
 		if (event.defaultPrevented || !event.clipboardData) return;
 		const target = event.target as HTMLElement | null;
 		if (
@@ -292,11 +293,13 @@
 		let term: import('@xterm/xterm').Terminal | null = null;
 		let fitAddon: import('@xterm/addon-fit').FitAddon | null = null;
 		let outputCoalescer: SyncOutputCoalescer | null = null;
+		let binaryDecoder = new TextDecoder('utf-8', { fatal: false });
 		let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 		let lastSentSize = { cols: 0, rows: 0 };
 		let authoritativeSize = { cols: 0, rows: 0 };
 		let pendingGeometry: { cols: number; rows: number } | null = null;
 		let lastFittedHost = { w: 0, h: 0 };
+		let lastReassertKey = '';
 		let lastObservingSent: boolean | null = null;
 		let hasReceivedInit = false;
 		let initWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
@@ -374,14 +377,29 @@
 			try {
 				const proposed = fitAddon.proposeDimensions();
 				if (!proposed || proposed.cols < 10 || proposed.rows < 4) return null;
-				const targetCols = proposed.cols;
+				let targetCols = proposed.cols;
 				let targetRows = proposed.rows;
-				// Read xterm's exact internal CSS cell height when available (immune to fractional
-				// DOM rounding drift during resize!), falling back to screenEl height / term.rows.
-				const coreCellH = Number(
-					(term as unknown as { _core?: { _renderService?: { dimensions?: { css?: { cell?: { height?: number } } } } } })
-						._core?._renderService?.dimensions?.css?.cell?.height || 0
-				);
+				// Read xterm's exact internal CSS cell width & height (immune to fractional DOM
+				// rounding drift and custom thin scrollbar widths so neither right-edge nor
+				// bottom-edge characters can ever clip during typing or resize!).
+				const cellDims = (
+					term as unknown as {
+						_core?: {
+							_renderService?: {
+								dimensions?: { css?: { cell?: { width?: number; height?: number } } };
+							};
+						};
+					}
+				)._core?._renderService?.dimensions?.css?.cell;
+				const coreCellW = Number(cellDims?.width || 0);
+				const coreCellH = Number(cellDims?.height || 0);
+				if (coreCellW > 1) {
+					// Reserve 6px for the custom 5px vertical scrollbar so the rightmost column never clips
+					const maxFitCols = Math.floor((hostW - 6) / coreCellW);
+					if (maxFitCols >= 10 && targetCols > maxFitCols) {
+						targetCols = maxFitCols;
+					}
+				}
 				if (coreCellH > 1) {
 					const maxFitRows = Math.floor(hostH / coreCellH);
 					if (maxFitRows >= 4 && targetRows > maxFitRows) {
@@ -390,13 +408,22 @@
 				} else {
 					const screenEl = term.element?.querySelector('.xterm-screen') as HTMLElement | null;
 					if (screenEl && term.rows > 0) {
-						const screenH = screenEl.getBoundingClientRect().height;
-						if (screenH > 0) {
-							const rowH = screenH / term.rows;
+						const rect = screenEl.getBoundingClientRect();
+						if (rect.height > 0) {
+							const rowH = rect.height / term.rows;
 							if (rowH > 1) {
 								const maxFitRows = Math.floor(hostH / rowH);
 								if (maxFitRows >= 4 && targetRows > maxFitRows) {
 									targetRows = maxFitRows;
+								}
+							}
+						}
+						if (rect.width > 0 && term.cols > 0) {
+							const colW = rect.width / term.cols;
+							if (colW > 1) {
+								const maxFitCols = Math.floor((hostW - 6) / colW);
+								if (maxFitCols >= 10 && targetCols > maxFitCols) {
+									targetCols = maxFitCols;
 								}
 							}
 						}
@@ -405,6 +432,40 @@
 				return { cols: targetCols, rows: targetRows };
 			} catch {
 				return null;
+			}
+		};
+
+		const syncOverflowAndReassert = (
+			serverCols: number,
+			serverRows: number,
+			owner: boolean,
+			viewers: number
+		) => {
+			if (!term || !isEffectivelyVisible()) return;
+			const hostW = host.clientWidth;
+			const hostH = host.clientHeight;
+			const localGrid = measureProposedGrid(hostW, hostH);
+			if (!localGrid) {
+				allowHorizontalScroll = false;
+				return;
+			}
+			// If passively co-viewing a wider peer's PTY, never clip the right half invisibly!
+			allowHorizontalScroll = serverCols > localGrid.cols;
+			// If we are the sole viewer or active owner and server geometry still disagrees with
+			// our exact viewport (e.g. after returning from a background tab or stale init snapshot),
+			// re-assert our exact grid once per (hostW, hostH, serverCols, serverRows) so half-panel
+			// clipping can never persist.
+			if ((owner || viewers <= 1) && (localGrid.cols !== serverCols || localGrid.rows !== serverRows)) {
+				const key = `${hostW}x${hostH}:${serverCols}x${serverRows}->${localGrid.cols}x${localGrid.rows}`;
+				if (lastReassertKey !== key && wsClient?.isOpen) {
+					lastReassertKey = key;
+					lastFittedHost = { w: hostW, h: hostH };
+					lastSentSize = { cols: localGrid.cols, rows: localGrid.rows };
+					lastObservingSent = false;
+					sendJson({ type: 'resize', cols: localGrid.cols, rows: localGrid.rows, active: true });
+				}
+			} else if (localGrid.cols === serverCols && localGrid.rows === serverRows) {
+				lastReassertKey = '';
 			}
 		};
 
@@ -424,8 +485,15 @@
 			const hostW = host.clientWidth;
 			const hostH = host.clientHeight;
 			if (hostW < 40 || hostH < 40) return;
-			// Fast path: host pixel dimensions unchanged -> zero layout reflow, zero WS frame!
-			if (!force && lastFittedHost.w === hostW && lastFittedHost.h === hostH && lastSentSize.cols > 0) {
+			// Fast path: host pixel dimensions AND live terminal grid already match -> zero reflow!
+			if (
+				!force &&
+				lastFittedHost.w === hostW &&
+				lastFittedHost.h === hostH &&
+				lastSentSize.cols > 0 &&
+				term.cols === lastSentSize.cols &&
+				term.rows === lastSentSize.rows
+			) {
 				return;
 			}
 			const grid = measureProposedGrid(hostW, hostH);
@@ -437,11 +505,17 @@
 			if (!connected && (term.cols !== targetCols || term.rows !== targetRows)) {
 				term.resize(targetCols, targetRows);
 			}
-			if (force || targetCols !== lastSentSize.cols || targetRows !== lastSentSize.rows) {
+			if (
+				force ||
+				targetCols !== lastSentSize.cols ||
+				targetRows !== lastSentSize.rows ||
+				term.cols !== targetCols ||
+				term.rows !== targetRows
+			) {
 				lastSentSize = { cols: targetCols, rows: targetRows };
 				if (wsClient?.isOpen) {
 					lastObservingSent = false;
-					sendJson({ type: 'resize', cols: targetCols, rows: targetRows });
+					sendJson({ type: 'resize', cols: targetCols, rows: targetRows, active: force });
 				}
 			}
 		};
@@ -638,6 +712,7 @@
 					if (reconnected) {
 						hasReceivedInit = false;
 						initWatchdogRetries = 0;
+						binaryDecoder = new TextDecoder('utf-8', { fatal: false });
 					}
 					armInitWatchdog(650);
 					const currentlyVisible = isEffectivelyVisible();
@@ -673,12 +748,16 @@
 							initWatchdogRetries = 0;
 							clearInitWatchdog();
 							pendingGeometry = null;
+							binaryDecoder = new TextDecoder('utf-8', { fatal: false });
 							outputCoalescer?.reset();
+							const initOwner = Boolean(msg.owner);
+							const initViewers = typeof msg.viewers === 'number' ? msg.viewers : 1;
 							if (typeof msg.cols === 'number' && typeof msg.rows === 'number' && msg.cols >= 10 && msg.rows >= 4) {
 								authoritativeSize = { cols: msg.cols, rows: msg.rows };
 								if (term.cols !== msg.cols || term.rows !== msg.rows) {
 									term.resize(msg.cols, msg.rows);
 								}
+								syncOverflowAndReassert(msg.cols, msg.rows, initOwner, initViewers);
 							}
 							isReplaying = true;
 							term.write(msg.data, () => {
@@ -705,6 +784,8 @@
 						} else if (msg.type === 'geometry' && typeof msg.cols === 'number' && typeof msg.rows === 'number') {
 							const c = Math.max(10, Math.min(500, Math.floor(msg.cols)));
 							const r = Math.max(4, Math.min(200, Math.floor(msg.rows)));
+							const geoOwner = Boolean(msg.owner);
+							const geoViewers = typeof msg.viewers === 'number' ? msg.viewers : 1;
 							authoritativeSize = { cols: c, rows: r };
 							if (isReplaying) {
 								// Defer resize until `init` write finishes so rows are never wiped mid-replay
@@ -718,6 +799,7 @@
 									dirtyWhileHidden = true;
 								}
 							}
+							syncOverflowAndReassert(c, r, geoOwner, geoViewers);
 						} else if (msg.type === 'data' && typeof msg.data === 'string') {
 							if (!isEffectivelyVisible()) dirtyWhileHidden = true;
 							if (outputCoalescer) {
@@ -754,7 +836,6 @@
 			const { Terminal, FitAddon, WebLinksAddon } = await loadXtermBundle();
 			if (disposed) return;
 
-			const binaryDecoder = new TextDecoder('utf-8', { fatal: false });
 			term = new Terminal({
 				fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
 				fontSize: lattice.terminalFontSize,
@@ -942,10 +1023,18 @@
 			});
 
 			const onHostPointerDown = () => {
-				if (!term || !wsClient?.isOpen || !isEffectivelyVisible()) return;
-				const c = lastSentSize.cols || term.cols;
-				const r = lastSentSize.rows || term.rows;
-				sendJson({ type: 'focus', cols: c, rows: r });
+				if (!term || !isEffectivelyVisible()) return;
+				const grid = measureProposedGrid(host.clientWidth, host.clientHeight);
+				const c = grid?.cols || lastSentSize.cols || term.cols;
+				const r = grid?.rows || lastSentSize.rows || term.rows;
+				if (grid) {
+					lastFittedHost = { w: host.clientWidth, h: host.clientHeight };
+					lastSentSize = { cols: c, rows: r };
+				}
+				if (wsClient?.isOpen) {
+					lastObservingSent = false;
+					sendJson({ type: 'focus', cols: c, rows: r });
+				}
 			};
 			host.addEventListener('pointerdown', onHostPointerDown, { passive: true });
 			host.addEventListener('paste', onPaste, { capture: true });
@@ -967,7 +1056,7 @@
 				// Capture-phase Android/mobile IME guard prevents Samsung Keyboard & Gboard from
 				// re-composing or re-pasting already-typed text into xterm's textarea on every keystroke!
 				imeGuard = attachMobileImeGuard(host, textarea, {
-					isEnabled: () => (lattice.isMobile || isAndroidOrTouchIme()) && visibleRef && modeRef === 'terminal',
+					isEnabled: () => (lattice.isMobile || isAndroidOrTouchIme()) && visibleRef,
 					hasCtrlOrAltModifier: () => modifierLatch.held.ctrl || modifierLatch.held.alt,
 					handleModifierLetter: (letter) => {
 						const transformed = applyModifiersToData(
@@ -1104,15 +1193,50 @@
 			};
 			setObservingFn = updateObservingState;
 			let docHiddenAt = 0;
+			const shouldAutoFocusDesktop = (): boolean => {
+				if (!visibleRef || !focused || lattice.isMobile) return false;
+				const active = document.activeElement as HTMLElement | null;
+				if (
+					active &&
+					active !== document.body &&
+					active !== term?.textarea &&
+					(active.tagName === 'INPUT' ||
+						active.tagName === 'TEXTAREA' ||
+						active.tagName === 'SELECT' ||
+						active.isContentEditable ||
+						Boolean(active.closest('[role="dialog"], [role="menu"]')))
+				) {
+					return false;
+				}
+				return true;
+			};
 			const recoverVisibleSurface = (forceResync: boolean) => {
 				if (!term || disposed || !visibleRef) return;
 				setThemeFn?.(useDarkTerminalRef ? 'dark' : 'light');
 				lastFittedHost = { w: 0, h: 0 };
-				fitNow(true);
+				lastReassertKey = '';
+				const grid = measureProposedGrid(host.clientWidth, host.clientHeight);
+				const c = grid?.cols || lastSentSize.cols || term.cols;
+				const r = grid?.rows || lastSentSize.rows || term.rows;
+				if (grid) {
+					lastFittedHost = { w: host.clientWidth, h: host.clientHeight };
+					lastSentSize = { cols: c, rows: r };
+				}
+				if (wsClient?.isOpen) {
+					lastObservingSent = false;
+					if (forceResync) {
+						sendJson({ type: 'resync', cols: c, rows: r });
+					} else {
+						sendJson({ type: 'observe', observing: false, cols: c, rows: r });
+						sendJson({ type: 'resize', cols: c, rows: r, active: true });
+					}
+				} else {
+					fitNow(true);
+				}
 				term.clearTextureAtlas?.();
 				if (term.rows > 0) term.refresh(0, term.rows - 1);
-				if (forceResync && wsClient?.isOpen) {
-					sendJson({ type: 'resync' });
+				if (shouldAutoFocusDesktop()) {
+					focusFn?.();
 				}
 			};
 			const onDocVisibilityChange = () => {
@@ -1126,6 +1250,14 @@
 				docHiddenAt = 0;
 				updateObservingState(!visibleRef);
 				if (visibleRef) {
+					// Immediately clear observing mode synchronously so the very first keystroke on return is never dropped
+					if (wsClient?.isOpen && lastObservingSent !== false) {
+						const c = lastSentSize.cols || term?.cols || 120;
+						const r = lastSentSize.rows || term?.rows || 36;
+						if (sendJson({ type: 'observe', observing: false, cols: c, rows: r })) {
+							lastObservingSent = false;
+						}
+					}
 					requestAnimationFrame(() => recoverVisibleSurface(awayMs >= 120));
 				}
 			};
@@ -1134,8 +1266,23 @@
 					requestAnimationFrame(() => recoverVisibleSurface(true));
 				}
 			};
+			const onWindowFocus = () => {
+				if (disposed || !term || !isEffectivelyVisible()) return;
+				if (wsClient?.isOpen && lastObservingSent !== false) {
+					const grid = measureProposedGrid(host.clientWidth, host.clientHeight);
+					const c = grid?.cols || lastSentSize.cols || term.cols;
+					const r = grid?.rows || lastSentSize.rows || term.rows;
+					if (sendJson({ type: 'observe', observing: false, cols: c, rows: r })) {
+						lastObservingSent = false;
+					}
+				}
+				if (shouldAutoFocusDesktop()) {
+					focusFn?.();
+				}
+			};
 			document.addEventListener('visibilitychange', onDocVisibilityChange);
 			window.addEventListener('pageshow', onPageShow);
+			window.addEventListener('focus', onWindowFocus);
 			syncMouseModesFn = syncClientMouseModes;
 			setFontSizeFn = (size: number) => {
 				if (!term || disposed) return;
@@ -1172,9 +1319,14 @@
 				const ta = term.textarea;
 				if (ta) {
 					ta.removeAttribute('inputmode');
-					// Re-focus cleanly so Android opens a fresh IME session after Back-button dismiss
+					// Only blur+refocus on mobile/touch to re-open Android IME after Back-button dismiss;
+					// on desktop, blurring an already-focused textarea causes flicker & dropped keys.
 					if (document.activeElement === ta) {
-						ta.blur();
+						if (lattice.isMobile || isAndroidOrTouchIme()) {
+							ta.blur();
+						} else {
+							return;
+						}
 					}
 					ta.focus({ preventScroll: true });
 				} else {
@@ -1256,6 +1408,7 @@
 				host.removeEventListener('pointerdown', onHostPointerDown);
 				document.removeEventListener('visibilitychange', onDocVisibilityChange);
 				window.removeEventListener('pageshow', onPageShow);
+				window.removeEventListener('focus', onWindowFocus);
 				unsubKeyboardVis();
 				window.removeEventListener('resize', onWindowResize);
 				window.visualViewport?.removeEventListener('resize', onWindowResize);
@@ -1349,7 +1502,9 @@
 	<div class="relative flex min-h-0 flex-1 flex-col px-2 pt-1 pb-2 md:px-3 md:pt-1.5 md:pb-2.5">
 		<div
 			{@attach mountTerminal}
-			class="lattice-xterm min-h-0 w-full flex-1 overflow-hidden p-0"
+			class="lattice-xterm min-h-0 w-full flex-1 p-0 {allowHorizontalScroll
+				? 'overflow-x-auto overflow-y-hidden'
+				: 'overflow-hidden'}"
 			aria-label="Interactive terminal"
 		></div>
 
@@ -1434,7 +1589,7 @@
 		{/if}
 	</div>
 
-	{#if visible && focused}
+	{#if lattice.isMobile && visible && focused}
 		<MobileKeyBar
 			latch={modifierLatch}
 			keyboardOpen={softKeyboardOpen}
@@ -1457,9 +1612,6 @@
 		height: 100%;
 		padding: 0;
 		touch-action: none;
-	}
-	.lattice-xterm :global(.xterm-viewport) {
-		background-color: #0c0c0c !important;
 	}
 	.lattice-xterm :global(.xterm-screen) {
 		text-spacing-trim: space-all;

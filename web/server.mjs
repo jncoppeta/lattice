@@ -16,7 +16,7 @@ import {
 	MAX_ATTACHMENT_BYTES,
 	abortChunkedUpload,
 	appendUploadChunkStream,
-	finishChunkedUpload,
+	finishChunkedUploadAsync,
 	getRegisteredAttachment,
 	saveAttachment,
 	saveAttachmentStream,
@@ -479,10 +479,12 @@ const agentStatus = new AgentStatusTracker({
 	onChange: (statuses) => presence.broadcastStatuses(statuses)
 })
 let machineSupervisor = null
+let controlBusRef = null
 const presence = createPresenceHub({
 	devices,
 	getAgentStatuses: () => agentStatus.snapshot(),
-	getMachineStates: () => (machineSupervisor ? machineSupervisor.snapshot() : {})
+	getMachineStates: () => (machineSupervisor ? machineSupervisor.snapshot() : {}),
+	getDags: () => (controlBusRef ? controlBusRef.getDags() : [])
 })
 machineSupervisor = createMachineSupervisor({
 	getMachines: () => readTunnels(),
@@ -604,6 +606,7 @@ const controlBus = createControlBus({
 		else paneInbox.clear()
 	}
 })
+controlBusRef = controlBus
 controlBus.startBusSocket()
 
 // Adaptive Event-Driven Status Monitor:
@@ -1315,7 +1318,7 @@ const server = http.createServer(async (req, res) => {
 				return
 			}
 			if (sub === 'finish' && req.method === 'POST') {
-				const saved = finishChunkedUpload(uploadId, {
+				const saved = await finishChunkedUploadAsync(uploadId, {
 					extractZip: url.searchParams.has('extract_zip')
 						? url.searchParams.get('extract_zip') === '1'
 						: undefined
@@ -1609,6 +1612,10 @@ const server = http.createServer(async (req, res) => {
 			} catch (err) {
 				sendJson(res, 400, { error: err instanceof Error ? err.message : 'batch failed' })
 			}
+			return
+		}
+		if (url.pathname === '/api/dags' && req.method === 'GET') {
+			sendJson(res, 200, { dags: controlBus.getDags() })
 			return
 		}
 		if (url.pathname === '/api/rpc' && req.method === 'POST') {

@@ -152,7 +152,7 @@ class SimpleWsParser {
 	}
 }
 
-export function createPresenceHub({ devices = null, getAgentStatuses = null, getMachineStates = null } = {}) {
+export function createPresenceHub({ devices = null, getAgentStatuses = null, getMachineStates = null, getDags = null } = {}) {
 	/** @type {Map<string, any>} */
 	const clients = new Map()
 
@@ -290,6 +290,10 @@ export function createPresenceHub({ devices = null, getAgentStatuses = null, get
 
 	function broadcastSessionEvent(event) {
 		broadcast({ type: 'session_event', event })
+	}
+
+	function broadcastDagUpdate(payload) {
+		broadcast({ type: 'dag_update', ...payload })
 	}
 
 	function handleUpgrade(req, socket, head, auth) {
@@ -484,7 +488,8 @@ export function createPresenceHub({ devices = null, getAgentStatuses = null, get
 			},
 			viewers: snapshotViewers(),
 			statuses: typeof getAgentStatuses === 'function' ? getAgentStatuses() : {},
-			machines: typeof getMachineStates === 'function' ? getMachineStates() : {}
+			machines: typeof getMachineStates === 'function' ? getMachineStates() : {},
+			dags: typeof getDags === 'function' ? getDags() : []
 		})
 		broadcastPresence()
 
@@ -501,6 +506,7 @@ export function createPresenceHub({ devices = null, getAgentStatuses = null, get
 		broadcastMachineStates,
 		broadcastNotification,
 		broadcastSessionSnapshot,
-		broadcastSessionEvent
+		broadcastSessionEvent,
+		broadcastDagUpdate
 	}
 }

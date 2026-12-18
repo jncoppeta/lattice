@@ -375,18 +375,31 @@ export function resolveSmartAgentTarget(
 		if (picked) return picked
 	}
 
-	// 8. Substring match on permanent pane name, tab name, harness, workspace name, or cwd (coding agents preferred)
-	const subMatches = pool.filter(
-		(p) =>
-			(p.name && p.name.toLowerCase().includes(lower)) ||
-			p.tab_name.toLowerCase().includes(lower) ||
-			p.harness.includes(lower) ||
-			p.workspace_name.toLowerCase().includes(lower) ||
-			p.cwd.toLowerCase().includes(lower)
+	// 8a. Substring match on permanent custom pane label (`pane.name`) first — highest partial-name priority!
+	const subPaneName = pool.filter((p) => p.name && p.name.toLowerCase().includes(lower))
+	if (subPaneName.length > 0) {
+		const subAgents = subPaneName.filter((p) => p.is_agent)
+		const picked = pickUnique(subAgents.length > 0 ? subAgents : subPaneName, raw)
+		if (picked) return picked
+	}
+
+	// 8b. Substring match on tab name or harness
+	const subTabOrHarness = pool.filter(
+		(p) => p.tab_name.toLowerCase().includes(lower) || p.harness.includes(lower)
 	)
-	if (subMatches.length > 0) {
-		const subAgents = subMatches.filter((p) => p.is_agent)
-		const picked = pickUnique(subAgents.length > 0 ? subAgents : subMatches, raw)
+	if (subTabOrHarness.length > 0) {
+		const subAgents = subTabOrHarness.filter((p) => p.is_agent)
+		const picked = pickUnique(subAgents.length > 0 ? subAgents : subTabOrHarness, raw)
+		if (picked) return picked
+	}
+
+	// 8c. Substring match on workspace name or cwd (coding agents preferred)
+	const subWsOrCwd = pool.filter(
+		(p) => p.workspace_name.toLowerCase().includes(lower) || p.cwd.toLowerCase().includes(lower)
+	)
+	if (subWsOrCwd.length > 0) {
+		const subAgents = subWsOrCwd.filter((p) => p.is_agent)
+		const picked = pickUnique(subAgents.length > 0 ? subAgents : subWsOrCwd, raw)
 		if (picked) return picked
 	}
 
@@ -458,7 +471,14 @@ const GLOBAL_CHROME_RE = [
 	/^\s*\d+%\s+used\s*$/i,
 	/^\s*[\d.]+%\s+cached?\s*$/i,
 	/^\s*▼\s*(?:mcp|lsp|todo|modified)/i,
-	/^\s*[•·]\s+\S+\s+(?:connected|error|disabled)\s*$/i
+	/^\s*[•·]\s+\S+\s+(?:connected|error|disabled)\s*$/i,
+	/^\s*press\s+ctrl\+b\s+to\s+move\s+running\s+work/i,
+	/^\s*jump\s+to\s+latest\s*[↓▾]?$/i,
+	/^\s*[+⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*\d+\s+(?:commands?|tools?)(?:,\s*\d+\s+(?:commands?|tools?))?\s*$/i,
+	/^\s*running\s+(?:skill|command)[….]*$/i,
+	/^[\s■⬝▪▫⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+$/,
+	/^\s*↓\s*\d+\s+shells?\b/i,
+	/^\s*\d+\.\d+\.\d+\s*$/
 ]
 
 function cleanLineForReply(line, program = '') {
