@@ -1132,7 +1132,7 @@ enum MachinesAction {
 
 #[derive(Subcommand)]
 enum TailcatAction {
-    /// Show live host Tailcat server status, tc... address, and binary availability
+    /// Show live host Tailcat server status, tc... address, and embedded engine version
     Status,
     /// Start (or rotate) the host Tailcat server so remote Lattice clients can join
     #[command(alias = "start", alias = "up", alias = "connect")]
@@ -1140,10 +1140,10 @@ enum TailcatAction {
         /// Rotate the host Tailcat key and generate a fresh tc... address
         #[arg(long)]
         regenerate: bool,
-        /// Local Lattice port to expose (default: 7330)
-        #[arg(long, default_value_t = 7330)]
-        port: u16,
-        /// Run tailcat serve directly in the foreground (headless host without WebUI server)
+        /// Local Lattice port(s) to expose (default: 7330, or comma-separated list with --standalone)
+        #[arg(long, default_value = "7330")]
+        port: String,
+        /// Run the native embedded Tailcat server directly in the foreground (no WebUI server required)
         #[arg(long)]
         standalone: bool,
         /// Persistent tailcat key name for --standalone mode (default: lattice)
@@ -1167,13 +1167,44 @@ enum TailcatAction {
         #[arg(long, default_value_t = 7330)]
         remote_port: u16,
     },
-    /// Ping a remote Tailcat address to verify direct/DERP WireGuard connectivity
+    /// Forward local TCP port(s) to a remote Tailcat address using the native embedded engine
+    Forward {
+        /// Local bind address (default: 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        /// Remote Tailcat address (tc...)
+        address: String,
+        /// Port mapping(s) in local:remote form (e.g. 17327:7330)
+        #[arg(required = true)]
+        mappings: Vec<String>,
+    },
+    /// Ping a remote Tailcat address natively to verify direct/DERP WireGuard connectivity
     Ping {
         /// Remote Tailcat address (tc...)
         address: String,
         /// Keep pinging until a direct P2P path is established
         #[arg(long)]
         until_direct: bool,
+        /// Timeout in milliseconds (default: 10000)
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: i64,
+    },
+    /// Parse a Tailcat address locally into public metadata JSON (no network access)
+    Parse {
+        /// Tailcat address (tc...)
+        address: String,
+    },
+    /// Generate or rotate a persistent Lattice Tailcat identity key natively
+    Genkey {
+        /// Key name or path (default: lattice)
+        #[arg(long, default_value = "lattice")]
+        key: String,
+        /// Overwrite an existing key
+        #[arg(long)]
+        force: bool,
+        /// Delete the saved key instead of generating one
+        #[arg(long)]
+        delete: bool,
     },
 }
 
@@ -3434,29 +3465,6 @@ fn try_run_fast_bus_command(
             return Ok(true);
         }
         Commands::Tailcat { action } => {
-            let resolve_tailcat_bin = || -> PathBuf {
-                if let Ok(explicit) = std::env::var("LATTICE_TAILCAT_BIN") {
-                    let p = PathBuf::from(explicit.trim());
-                    if p.exists() {
-                        return p;
-                    }
-                }
-                if let Ok(home) = std::env::var("HOME") {
-                    for rel in [".local/bin/tailcat", "go/bin/tailcat"] {
-                        let p = PathBuf::from(&home).join(rel);
-                        if p.exists() {
-                            return p;
-                        }
-                    }
-                }
-                for sys in ["/usr/local/bin/tailcat", "/usr/bin/tailcat"] {
-                    let p = PathBuf::from(sys);
-                    if p.exists() {
-                        return p;
-                    }
-                }
-                PathBuf::from("tailcat")
-            };
             match action {
                 TailcatAction::Status => {
                     let resp = call_session_rpc_sync(bind, "machines.tailcat.status", json!({}))?;
@@ -3469,31 +3477,15 @@ fn try_run_fast_bus_command(
                     key,
                 } => {
                     if *standalone {
-                        let bin = resolve_tailcat_bin();
-                        if *regenerate {
-                            let st = std::process::Command::new(&bin)
-                                .args(["genkey", "--force", &format!("--key={key}")])
-                                .status()?;
-                            if !st.success() {
-                                return Err("tailcat genkey failed".into());
-                            }
-                        }
-                        let serve_ports = if *port == 7327 {
-                            "7327".to_string()
-                        } else {
-                            format!("{port},7327")
-                        };
-                        let st = std::process::Command::new(&bin)
-                            .args(["--key", key, "--json", "serve", &serve_ports])
-                            .status()?;
-                        if !st.success() {
-                            return Err(format!("tailcat serve exited with {st}").into());
-                        }
+                        let key_path = lattice_tailcat::key_file_path(key);
+                        lattice_tailcat::serve(&key_path, *regenerate, port)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     } else {
+                        let target_port: u16 = port.split(',').next().unwrap_or("7330").trim().parse().unwrap_or(7330);
                         let resp = call_session_rpc_sync(
                             bind,
                             "machines.tailcat.start",
-                            json!({ "regenerate": regenerate, "target_port": port }),
+                            json!({ "regenerate": regenerate, "target_port": target_port }),
                         )?;
                         print_session_rpc_result(&resp)?;
                     }
@@ -3523,20 +3515,47 @@ fn try_run_fast_bus_command(
                     )?;
                     print_session_rpc_result(&resp)?;
                 }
+                TailcatAction::Forward {
+                    bind: bind_addr,
+                    address,
+                    mappings,
+                } => {
+                    let specs_csv = mappings.join(",");
+                    lattice_tailcat::forward(address, bind_addr, &specs_csv)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                }
                 TailcatAction::Ping {
                     address,
                     until_direct,
+                    timeout_ms,
                 } => {
-                    let bin = resolve_tailcat_bin();
-                    let mut cmd = std::process::Command::new(&bin);
-                    cmd.arg("ping");
-                    if *until_direct {
-                        cmd.arg("--until-direct");
-                    }
-                    cmd.arg(address);
-                    let st = cmd.status()?;
-                    if !st.success() {
-                        return Err(format!("tailcat ping failed ({st})").into());
+                    let res = lattice_tailcat::ping(address, *until_direct, *timeout_ms)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                TailcatAction::Parse { address } => {
+                    let res = lattice_tailcat::parse_address(address)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                TailcatAction::Genkey { key, force, delete } => {
+                    let key_path = lattice_tailcat::key_file_path(key);
+                    if *delete {
+                        if key_path.exists() {
+                            std::fs::remove_file(&key_path)?;
+                        }
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "deleted": true,
+                                "key_path": key_path,
+                                "engine": lattice_tailcat::version()
+                            }))?
+                        );
+                    } else {
+                        let res = lattice_tailcat::genkey(&key_path, *force)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                        println!("{}", serde_json::to_string_pretty(&res)?);
                     }
                 }
             }

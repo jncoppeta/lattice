@@ -995,6 +995,7 @@ dependencies = [
  "crossterm",
  "lattice-core",
  "lattice-ipc",
+ "lattice-tailcat",
  "libc",
  "ratatui",
  "serde",
@@ -1083,6 +1084,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "lattice-tailcat"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

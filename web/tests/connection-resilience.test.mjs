@@ -101,8 +101,9 @@ test('createMachineSupervisor supervises Tailcat/SSH tunnels with 2-strike hyste
 		remote_port: 7330
 	})
 	assert.equal(spawned.length, 1)
-	assert.equal(spawned[0].args[0], 'forward')
-	assert.equal(spawned[0].args[2], 'tcMockAddr12345678901234567890')
+	assert.equal(spawned[0].args[0], 'tailcat')
+	assert.equal(spawned[0].args[1], 'forward')
+	assert.equal(spawned[0].args[4], 'tcMockAddr12345678901234567890')
 
 	await sup.probeMachine('tc1')
 	assert.equal(sup.getState('tc1').status, 'connected')

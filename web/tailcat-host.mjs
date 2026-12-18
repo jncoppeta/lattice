@@ -1,13 +1,14 @@
 /**
  * Host Tailcat server manager (`web/tailcat-host.mjs`).
  *
- * Exposes this Lattice host over Tailscale's data plane (WireGuard + NAT traversal + DERP)
- * without requiring a Tailscale account or control plane, using the `tailcat` CLI:
- *   - Persistent server identity key (`tailcat genkey --key=lattice`) stored in
- *     `$XDG_CONFIG_HOME/tailcat/keys/lattice.private.json`
- *   - Supervised `tailcat --key=lattice --json serve <targetPort>,<bridgePort>`
- *   - Real-time JSON `listenAddr` parsing (`tc...`), automatic backoff reconnect on
- *     unexpected exit, and immediate recovery on host wake (`onHostTailcatWake`)
+ * 100% native via the embedded Tailcat WireGuard/DERP engine built directly inside
+ * the `lattice` CLI binary (`crates/lattice-tailcat`) — ZERO external `tailcat` binary,
+ * ZERO Tailscale account or control plane required.
+ *
+ * Uses:
+ *   - Persistent identity key at `$XDG_CONFIG_HOME/lattice/tailcat/<keyName>.json`
+ *   - `lattice tailcat serve --standalone --key <keyName> --port <targetPort> [--regenerate]`
+ *   - `lattice tailcat forward --bind 127.0.0.1 <tc-addr> <local>:<remote>` (in machine-supervisor)
  */
 
 import { execFile, spawn } from 'node:child_process'
@@ -17,15 +18,17 @@ import path from 'node:path'
 
 const DEFAULT_KEY_NAME = process.env.LATTICE_TAILCAT_KEY || 'lattice'
 
-export function resolveTailcatBinary() {
-	const explicit = String(process.env.LATTICE_TAILCAT_BIN || '').trim()
+export function resolveLatticeCliBinary() {
+	const explicit = String(process.env.LATTICE_BIN || '').trim()
 	if (explicit && fs.existsSync(explicit)) return explicit
 	const home = process.env.HOME || os.homedir()
+	const repoRoot = path.resolve(import.meta.dirname, '..')
 	const candidates = [
-		path.join(home, '.local', 'bin', 'tailcat'),
-		path.join(home, 'go', 'bin', 'tailcat'),
-		'/usr/local/bin/tailcat',
-		'/usr/bin/tailcat'
+		path.join(home, '.local', 'bin', 'lattice'),
+		path.join(repoRoot, 'target', 'release', 'lattice'),
+		path.join(repoRoot, 'target', 'debug', 'lattice'),
+		'/usr/local/bin/lattice',
+		'/usr/bin/lattice'
 	]
 	for (const p of candidates) {
 		try {
@@ -35,19 +38,18 @@ export function resolveTailcatBinary() {
 			/* try next */
 		}
 	}
-	return 'tailcat'
+	return 'lattice'
 }
 
 export function tailcatKeyPath(keyName = DEFAULT_KEY_NAME) {
 	const configBase =
 		process.env.XDG_CONFIG_HOME || path.join(process.env.HOME || os.homedir(), '.config')
-	return path.join(configBase, 'tailcat', 'keys', `${keyName}.private.json`)
+	return path.join(configBase, 'lattice', 'tailcat', `${keyName}.json`)
 }
 
 export function isValidTailcatTarget(raw) {
 	const s = String(raw || '').trim()
 	if (!s || s.length > 512 || s.startsWith('-')) return false
-	// Tailcat addresses start with `tc` (base58/base32/base64url chars) or are a DNS hostname with a tailcat= TXT record
 	if (/\s/.test(s)) return false
 	return /^[A-Za-z0-9._-]+$/.test(s) && /[A-Za-z0-9]/.test(s)
 }
@@ -56,7 +58,7 @@ function execFileAsync(bin, args, timeoutMs = 15_000) {
 	return new Promise((resolve, reject) => {
 		execFile(bin, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
 			if (err) {
-				const detail = String(stderr || stdout || err.message || 'tailcat command failed').trim()
+				const detail = String(stderr || stdout || err.message || 'lattice tailcat command failed').trim()
 				reject(new Error(detail))
 				return
 			}
@@ -70,7 +72,7 @@ let connectingPromise = null
 let intentionallyDisconnected = false
 let reconnectTimer = null
 let reconnectAttempts = 0
-let lastTargetPorts = [7330, 7327]
+let lastTargetPort = 7330
 let generation = 0
 const statusListeners = new Set()
 
@@ -79,7 +81,7 @@ let state = {
 	status: 'idle', // 'idle' | 'connecting' | 'reconnecting' | 'connected' | 'error'
 	stage: null,
 	address: null,
-	ports: [7330, 7327],
+	ports: [7330],
 	error: null,
 	updatedAt: null
 }
@@ -126,11 +128,12 @@ function hasSavedKey(keyName = state.keyName) {
 }
 
 function buildStatusSync() {
-	const bin = resolveTailcatBinary()
-	const available = bin !== 'tailcat' || Boolean(activeChild)
+	const bin = resolveLatticeCliBinary()
+	const available = bin !== 'lattice' || Boolean(activeChild)
 	return {
 		key_name: state.keyName,
 		available,
+		engine: 'lattice-native',
 		binary: bin,
 		status: state.status,
 		stage: state.stage,
@@ -173,8 +176,7 @@ function scheduleAutoReconnect() {
 		reconnectTimer = null
 		if (intentionallyDisconnected) return
 		void establishHostTailcat({
-			targetPort: lastTargetPorts[0] || 7330,
-			bridgePort: lastTargetPorts[1] || 7327,
+			targetPort: lastTargetPort,
 			regenerate: false
 		}).catch(() => {
 			scheduleAutoReconnect()
@@ -193,8 +195,7 @@ export function onHostTailcatWake() {
 	reconnectAttempts = 0
 	if (!activeChild && (state.address || hasSavedKey())) {
 		void establishHostTailcat({
-			targetPort: lastTargetPorts[0] || 7330,
-			bridgePort: lastTargetPorts[1] || 7327,
+			targetPort: lastTargetPort,
 			regenerate: false
 		}).catch(() => {
 			scheduleAutoReconnect()
@@ -202,34 +203,28 @@ export function onHostTailcatWake() {
 	}
 }
 
-export async function establishHostTailcat({
-	targetPort = 7330,
-	bridgePort = 7327,
-	regenerate = false
-} = {}) {
+export async function establishHostTailcat({ targetPort = 7330, regenerate = false } = {}) {
 	if (connectingPromise && !regenerate) {
 		return connectingPromise
 	}
 	intentionallyDisconnected = false
-	const ports = Array.from(
-		new Set([Number(targetPort) || 7330, Number(bridgePort) || 7327].filter((p) => p > 0 && p <= 65535))
-	)
-	lastTargetPorts = ports
+	const portNum = Number(targetPort) || 7330
+	lastTargetPort = portNum
 	if (reconnectTimer) {
 		clearTimeout(reconnectTimer)
 		reconnectTimer = null
 	}
 
 	const run = (async () => {
-		const bin = resolveTailcatBinary()
+		const bin = resolveLatticeCliBinary()
 		generation += 1
 		const gen = generation
 
 		state = {
 			...state,
 			status: 'connecting',
-			stage: 'starting',
-			ports,
+			stage: regenerate ? 'rotating-key' : 'binding-derp',
+			ports: [portNum],
 			error: null,
 			updatedAt: Date.now()
 		}
@@ -242,22 +237,17 @@ export async function establishHostTailcat({
 		}
 
 		try {
-			if (regenerate || !hasSavedKey(state.keyName)) {
-				state.stage = regenerate ? 'rotating-key' : 'generating-key'
-				state.updatedAt = Date.now()
-				emitStatus()
-				const genArgs = ['genkey', `--key=${state.keyName}`]
-				if (regenerate) genArgs.push('--force')
-				await execFileAsync(bin, genArgs, 15_000)
-			}
-			if (generation !== gen) return getHostTailcatStatus()
+			const args = [
+				'tailcat',
+				'serve',
+				'--standalone',
+				'--key',
+				state.keyName,
+				'--port',
+				String(portNum)
+			]
+			if (regenerate) args.push('--regenerate')
 
-			state.stage = 'binding-derp'
-			state.updatedAt = Date.now()
-			emitStatus()
-
-			const serveSpec = ports.join(',')
-			const args = ['--key', state.keyName, '--json', 'serve', serveSpec]
 			const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
 			activeChild = child
 
@@ -269,7 +259,7 @@ export async function establishHostTailcat({
 				const timer = setTimeout(() => {
 					if (settled) return
 					settled = true
-					reject(new Error(stderrBuf.trim() || 'tailcat serve timed out waiting for listenAddr'))
+					reject(new Error(stderrBuf.trim() || 'native tailcat serve timed out waiting for listenAddr'))
 				}, 20_000)
 				timer.unref?.()
 
@@ -312,7 +302,7 @@ export async function establishHostTailcat({
 				})
 
 				child.once('error', (err) => {
-					finishErr(`tailcat spawn failed: ${err.message}`)
+					finishErr(`lattice tailcat spawn failed: ${err.message}`)
 				})
 
 				child.once('exit', (code, signal) => {
@@ -322,7 +312,7 @@ export async function establishHostTailcat({
 							.map((l) => l.trim())
 							.filter(Boolean)
 							.slice(-1)[0] ||
-						(signal ? `tailcat terminated (${signal})` : `tailcat exited with code ${code ?? 'unknown'}`)
+						(signal ? `lattice tailcat terminated (${signal})` : `lattice tailcat exited with code ${code ?? 'unknown'}`)
 					finishErr(detail)
 				})
 			})
@@ -338,7 +328,7 @@ export async function establishHostTailcat({
 				status: 'connected',
 				stage: 'connected',
 				address: listenAddr,
-				ports,
+				ports: [portNum],
 				error: null,
 				updatedAt: Date.now()
 			}
@@ -357,7 +347,7 @@ export async function establishHostTailcat({
 					emitStatus()
 					return
 				}
-				state.error = signal ? `tailcat exited (${signal})` : `tailcat exited (${code ?? 'unknown'})`
+				state.error = signal ? `lattice tailcat exited (${signal})` : `lattice tailcat exited (${code ?? 'unknown'})`
 				scheduleAutoReconnect()
 			})
 
@@ -403,7 +393,7 @@ export async function disconnectHostTailcat({ removeIdentity = false } = {}) {
 	}
 	if (removeIdentity) {
 		try {
-			await execFileAsync(resolveTailcatBinary(), ['genkey', '--delete', `--key=${state.keyName}`], 5_000)
+			await execFileAsync(resolveLatticeCliBinary(), ['tailcat', 'genkey', '--delete', '--key', state.keyName], 5_000)
 			state.address = null
 		} catch {
 			/* ignore if key didn't exist */

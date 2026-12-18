@@ -10,6 +10,7 @@ clap.workspace = true
 crossterm.workspace = true
 lattice-core.workspace = true
 lattice-ipc.workspace = true
+lattice-tailcat.workspace = true
 libc.workspace = true
 ratatui.workspace = true
 serde.workspace = true

@@ -78,7 +78,6 @@ if (process.env.LATTICE_SKIP_HARNESS_SYNC !== '1') {
 	}
 }
 
-const bridge = new URL(process.env.LATTICE_BRIDGE_URL || 'http://127.0.0.1:7327')
 const bindHost = String(process.env.LATTICE_HOST || process.env.HOST || '127.0.0.1').trim() || '127.0.0.1'
 const port = Number(process.env.PORT || 7330)
 const webSocketPath =
@@ -233,16 +232,8 @@ async function probeDaemonFingerprint(baseUrl, timeoutMs = 1200) {
 }
 
 async function fetchUpstreamMachines() {
-	try {
-		const upstream = await fetch(new URL('/api/machines', bridge), {
-			signal: AbortSignal.timeout(2000)
-		})
-		if (!upstream.ok) return []
-		const body = await upstream.json()
-		return Array.isArray(body.machines) ? body.machines : []
-	} catch {
-		return []
-	}
+	// Lattice UI manages remote machines directly with latticed/CLI (zero lattice-web sidecar needed)
+	return []
 }
 
 const BROTLI_FAST_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } }
@@ -451,7 +442,34 @@ function tunnelTarget(id, suffix, query) {
 	return new URL(`http://127.0.0.1:${effectivePort}${pathName}${queryText}`)
 }
 
+async function probeLocalDaemonHealth() {
+	const t0 = performance.now()
+	try {
+		const info = await controlBus.dispatch('system.info', {})
+		const latencyMs = Math.round(performance.now() - t0)
+		return {
+			reachable: true,
+			daemon_ok: true,
+			latency_ms: latencyMs,
+			runtime_dir: info?.runtime_dir || defaultRuntimeDir(),
+			pid: info?.pid ?? null,
+			started_at: info?.started_at ?? null
+		}
+	} catch (err) {
+		return {
+			reachable: true,
+			daemon_ok: false,
+			latency_ms: Math.round(performance.now() - t0),
+			runtime_dir: defaultRuntimeDir(),
+			error: err instanceof Error ? err.message : 'latticed unreachable'
+		}
+	}
+}
+
 async function probeBridgeHealth(baseUrl, timeoutMs = 1500) {
+	if (!baseUrl || baseUrl === 'local://latticed') {
+		return probeLocalDaemonHealth()
+	}
 	const t0 = performance.now()
 	try {
 		const res = await fetch(new URL('/api/bridge', baseUrl), {
@@ -508,7 +526,7 @@ const presence = createPresenceHub({
 })
 machineSupervisor = createMachineSupervisor({
 	getMachines: () => readTunnels(),
-	localBridgeUrl: bridge,
+	localBridgeUrl: 'local://latticed',
 	probeHealth: probeBridgeHealth,
 	onChange: (machines) => presence.broadcastMachineStates(machines),
 	hasViewers: () => presence.snapshotViewers().length > 0
@@ -705,7 +723,6 @@ const controlBus = createControlBus({
 		tailcatStart: ({ regenerate = false, target_port } = {}) =>
 			establishHostTailcat({
 				targetPort: Number(target_port) || port,
-				bridgePort: Number(bridge.port) || 7327,
 				regenerate: Boolean(regenerate)
 			}),
 		tailcatStop: ({ remove_identity = false } = {}) =>
@@ -1621,6 +1638,16 @@ const server = http.createServer(async (req, res) => {
 			}
 			return
 		}
+		if (url.pathname === '/api/bridge' && req.method === 'GET') {
+			const health = await probeLocalDaemonHealth()
+			sendJson(res, 200, {
+				ok: health.daemon_ok,
+				protocol: 'lattice.ipc/v1',
+				via: 'direct-uds',
+				...health
+			})
+			return
+		}
 		if (url.pathname === '/api/tailcat/host' && req.method === 'GET') {
 			const status = await getHostTailcatStatus()
 			sendJson(res, 200, status)
@@ -1638,7 +1665,6 @@ const server = http.createServer(async (req, res) => {
 			try {
 				const status = await establishHostTailcat({
 					targetPort: Number(payload.targetPort) || port,
-					bridgePort: Number(bridge.port) || 7327,
 					regenerate: Boolean(payload.regenerate)
 				})
 				sendJson(res, 200, status)
@@ -1770,7 +1796,7 @@ const server = http.createServer(async (req, res) => {
 		}
 		if (url.pathname === '/api/machines/local/status' && req.method === 'GET') {
 			const [health, hostTailcat] = await Promise.all([
-				probeBridgeHealth(bridge),
+				probeLocalDaemonHealth(),
 				getHostTailcatStatus()
 			])
 			const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim()
@@ -1783,10 +1809,10 @@ const server = http.createServer(async (req, res) => {
 				label: readLocalMachineLabel(),
 				mode: hostTailcat.connected ? 'tailcat' : 'local',
 				connected_via: hostTailcat.connected && hostTailcat.address
-					? `Direct host bridge + Tailcat (${hostTailcat.address.slice(0, 18)}…)`
-					: 'Direct host bridge (127.0.0.1:7327)',
+					? `Direct Lattice daemon + Tailcat (${hostTailcat.address.slice(0, 18)}…)`
+					: 'Direct Lattice daemon (control.sock / pty.sock)',
 				browser_via: browserVia,
-				endpoint: hostTailcat.address || forwardedHost || '127.0.0.1:7327',
+				endpoint: hostTailcat.address || forwardedHost || `127.0.0.1:${port}`,
 				tunnel_open: health.reachable,
 				host_tailcat: hostTailcat,
 				...health
@@ -1838,26 +1864,6 @@ const server = http.createServer(async (req, res) => {
 							? `via tailcat (${tailcatAddr})`
 							: `via ssh (${saved.ssh})`,
 					tunnel_open: await portOpen(effectivePort),
-					...health
-				})
-				return
-			}
-			const upstream = (await fetchUpstreamMachines()).find((item) => item.id === id)
-			if (upstream) {
-				const mode = machineMode(upstream)
-				const health = await probeBridgeHealth(new URL(`/api/machines/${encodeURIComponent(id)}`, bridge))
-				sendJson(res, 200, {
-					id: upstream.id,
-					label: upstream.label,
-					mode,
-					ssh: upstream.ssh || null,
-					tailcat: upstream.tailcat || null,
-					endpoint: upstream.tailcat || upstream.endpoint || null,
-					connected_via:
-						mode === 'tailcat'
-							? `via tailcat (${upstream.tailcat || upstream.endpoint || upstream.id})`
-							: `via ssh (${upstream.ssh || upstream.id})`,
-					tunnel_open: Boolean(upstream.tunnel_open ?? health.reachable),
 					...health
 				})
 				return
@@ -1935,8 +1941,7 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 200, { removed: true })
 				return
 			}
-			// Fall through to upstream lattice-web DELETE if it lives in machines.json
-			proxyRequest(req, res, new URL(url.pathname + url.search, bridge), null)
+			sendJson(res, 404, { error: 'machine not found' })
 			return
 		}
 		if (machine) {
@@ -1952,7 +1957,7 @@ const server = http.createServer(async (req, res) => {
 			}
 		}
 		if (url.pathname.startsWith('/api/')) {
-			proxyRequest(req, res, new URL(url.pathname + url.search, bridge), null)
+			sendJson(res, 404, { error: `unknown api route: ${url.pathname}` })
 			return
 		}
 	} catch (err) {
@@ -2076,7 +2081,8 @@ server.on('upgrade', async (req, socket, head) => {
 		})
 		return
 	}
-	proxyUpgrade(req, socket, head, new URL(url.pathname + url.search, bridge))
+	socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+	socket.destroy()
 })
 
 machineSupervisor.startMonitor()

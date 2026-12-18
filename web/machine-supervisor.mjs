@@ -16,7 +16,7 @@
 import { spawn } from 'node:child_process'
 import net from 'node:net'
 import { isBlockedByTailcat, machineMode } from './machines-policy.mjs'
-import { resolveTailcatBinary } from './tailcat-host.mjs'
+import { resolveLatticeCliBinary } from './tailcat-host.mjs'
 
 const OFFLINE_AFTER_MS = 12_000
 const RETRY_RATE_FLOOR_MS = 2_000
@@ -427,10 +427,12 @@ export function createMachineSupervisor({
 		if (stopped || rt.generation !== gen) return false
 		rt.runtimeWebLocalPort = webLocalPort
 
-		const bin = resolveTailcatBinary()
+		const bin = resolveLatticeCliBinary()
 		const tailcatArgs = [
+			'tailcat',
 			'forward',
-			'--bind=127.0.0.1',
+			'--bind',
+			'127.0.0.1',
 			targetAddr,
 			`${localPort}:${remotePort}`
 		]
