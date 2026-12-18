@@ -40,4 +40,4 @@ Defaults to **your own pane's DAG**; pass `-t <your-label>` when multiple OpenCo
 - `lattice dag add "d:Extra>c"` / `lattice dag status [-t <target>]` / `lattice dag list` / `lattice dag templates`
 
 ## Rules
-Build (`dag set`) or load (`dag use`) your DAG right away, record concise output on `pass`/`fail`, use `rework` to fix defects, use `batch` to minimize calls/tokens. Never restart `latticed`.
+Build (`dag set`) or load (`dag use`) your DAG right away, record concise output on `pass`/`fail`, use `rework` to fix defects, use `batch` to minimize calls/tokens. Omit `--json` on routine DAG updates (default 1-line output uses ~15 tokens); use `--json` only when reading `use`/`ready` prompts or parsing JSON. Never restart `latticed`.

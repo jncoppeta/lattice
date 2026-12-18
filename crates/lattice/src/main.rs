@@ -1321,6 +1321,9 @@ enum DagAction {
         target: Option<String>,
         #[arg(long = "target", short = 't', alias = "for")]
         target_flag: Option<String>,
+        /// Include full verbose node timestamps/metadata in --json output
+        #[arg(long)]
+        full: bool,
     },
     /// List all live per-agent DAGs across the fleet (alias: ls)
     #[command(alias = "ls")]
@@ -1636,39 +1639,48 @@ fn call_session_rpc_sync(
         if let Some(ref m) = bind.machine {
             obj.insert("_machine".to_string(), Value::String(m.clone()));
         }
-        obj.entry("_caller_pid".to_string())
-            .or_insert_with(|| Value::from(std::process::id()));
-        if let Ok(cwd) = std::env::current_dir() {
-            let cwd_str = cwd.to_string_lossy().to_string();
-            if !cwd_str.trim().is_empty() {
-                obj.entry("_caller_cwd".to_string())
-                    .or_insert_with(|| Value::String(cwd_str));
+        // Skip getcwd() syscall when an explicit non-self target was passed (saves a syscall per CLI call!)
+        let explicit_target = obj
+            .get("target")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty() && !s.eq_ignore_ascii_case("self") && !s.eq_ignore_ascii_case("current"))
+            .unwrap_or(false);
+        if !explicit_target {
+            obj.entry("_caller_pid".to_string())
+                .or_insert_with(|| Value::from(std::process::id()));
+            if let Ok(cwd) = std::env::current_dir() {
+                let cwd_str = cwd.to_string_lossy().to_string();
+                if !cwd_str.trim().is_empty() {
+                    obj.entry("_caller_cwd".to_string())
+                        .or_insert_with(|| Value::String(cwd_str));
+                }
             }
-        }
-        if let Ok(seat_id) = std::env::var("LATTICE_SEAT_ID")
-            .or_else(|_| std::env::var("LATTICE_TARGET"))
-            && !seat_id.trim().is_empty()
-        {
-            obj.entry("_caller_seat_id".to_string())
-                .or_insert_with(|| Value::String(seat_id));
+            if let Ok(seat_id) = std::env::var("LATTICE_SEAT_ID")
+                .or_else(|_| std::env::var("LATTICE_TARGET"))
+                && !seat_id.trim().is_empty()
+            {
+                obj.entry("_caller_seat_id".to_string())
+                    .or_insert_with(|| Value::String(seat_id));
+            }
         }
     }
 
     // Zero-Tokio-overhead synchronous UDS fast path (<1ms cold CLI startup!)
     if let Ok(mut stream) = UnixStream::connect(&bind.bus_sock) {
+        let mut wire = Vec::with_capacity(256);
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
             "params": params,
         });
-        let mut wire = serde_json::to_string(&req)?;
-        wire.push('\n');
-        stream.write_all(wire.as_bytes())?;
+        serde_json::to_writer(&mut wire, &req)?;
+        wire.push(b'\n');
+        stream.write_all(&wire)?;
         stream.flush()?;
 
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
+        let mut line = String::with_capacity(256);
         let n = reader.read_line(&mut line)?;
         if n > 0 {
             let parsed: Value = serde_json::from_str(line.trim())?;
@@ -2412,6 +2424,7 @@ fn try_run_fast_bus_command(
             return Ok(true);
         }
         Commands::Dag { action } => {
+            let brief = !json_mode;
             let (resp, mode) = match action {
                 DagAction::New { name, nodes, nodes_pos, target } => {
                     let spec = nodes.clone().or_else(|| nodes_pos.clone()).unwrap_or_default();
@@ -2419,7 +2432,8 @@ fn try_run_fast_bus_command(
                         call_session_rpc_sync(bind, "dag.create", json!({
                             "title": name,
                             "nodes": spec,
-                            "target": target.clone().map(resolve_target_arg)
+                            "target": target.clone().map(resolve_target_arg),
+                            "brief": brief
                         }))?,
                         "summary",
                     )
@@ -2429,7 +2443,8 @@ fn try_run_fast_bus_command(
                         "template": template,
                         "target": target.clone().map(resolve_target_arg),
                         "title": title,
-                        "merge": merge
+                        "merge": merge,
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
@@ -2450,14 +2465,16 @@ fn try_run_fast_bus_command(
                     call_session_rpc_sync(bind, "dag.clone", json!({
                         "source": resolve_target_arg(source.clone()),
                         "target": target.clone().map(resolve_target_arg),
-                        "reset": !keep_state
+                        "reset": !keep_state,
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
                 DagAction::Add { nodes, target } => (
                     call_session_rpc_sync(bind, "dag.add", json!({
                         "target": target.clone().map(resolve_target_arg),
-                        "nodes": nodes
+                        "nodes": nodes,
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
@@ -2469,7 +2486,8 @@ fn try_run_fast_bus_command(
                         "after": after,
                         "rerun": rerun,
                         "prompt": prompt,
-                        "criteria": criteria
+                        "criteria": criteria,
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
@@ -2479,7 +2497,8 @@ fn try_run_fast_bus_command(
                         "node": node,
                         "action": "start",
                         "owner": owner,
-                        "note": note
+                        "note": note,
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
@@ -2489,7 +2508,8 @@ fn try_run_fast_bus_command(
                         "node": node,
                         "action": "done",
                         "result": result.clone().or_else(|| result_pos.clone()),
-                        "owner": owner
+                        "owner": owner,
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
@@ -2498,7 +2518,8 @@ fn try_run_fast_bus_command(
                         "target": target.clone().map(resolve_target_arg),
                         "node": node,
                         "action": "fail",
-                        "result": result.clone().or_else(|| result_pos.clone())
+                        "result": result.clone().or_else(|| result_pos.clone()),
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
@@ -2507,7 +2528,8 @@ fn try_run_fast_bus_command(
                         "target": target.clone().map(resolve_target_arg),
                         "node": node,
                         "action": "skip",
-                        "result": result
+                        "result": result,
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
@@ -2516,23 +2538,32 @@ fn try_run_fast_bus_command(
                         "target": target.clone().map(resolve_target_arg),
                         "node": node,
                         "action": "note",
-                        "result": result
+                        "result": result,
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
                 DagAction::Batch { ops, target } => (
                     call_session_rpc_sync(bind, "dag.batch", json!({
                         "target": target.clone().map(resolve_target_arg),
-                        "ops": ops
+                        "ops": ops,
+                        "brief": brief
                     }))?,
                     "summary",
                 ),
-                DagAction::Status { target, target_flag } => {
+                DagAction::Status { target, target_flag, full } => {
                     let t = target_flag.clone().or_else(|| target.clone()).map(resolve_target_arg);
-                    (call_session_rpc_sync(bind, "dag.status", json!({ "target": t }))?, "status")
+                    let fmt = if !json_mode {
+                        "text"
+                    } else if *full {
+                        "full"
+                    } else {
+                        "compact"
+                    };
+                    (call_session_rpc_sync(bind, "dag.status", json!({ "target": t, "format": fmt }))?, "status")
                 }
                 DagAction::List => (
-                    call_session_rpc_sync(bind, "dag.list", json!({}))?,
+                    call_session_rpc_sync(bind, "dag.list", json!({ "format": "summary" }))?,
                     "list",
                 ),
                 DagAction::Path { target, target_flag } => {
@@ -2541,12 +2572,13 @@ fn try_run_fast_bus_command(
                 }
                 DagAction::Ready { target, target_flag } => {
                     let t = target_flag.clone().or_else(|| target.clone()).map(resolve_target_arg);
-                    (call_session_rpc_sync(bind, "dag.ready", json!({ "target": t }))?, "ready")
+                    let fmt = if json_mode { "json" } else { "ids" };
+                    (call_session_rpc_sync(bind, "dag.ready", json!({ "target": t, "format": fmt }))?, "ready")
                 }
                 DagAction::Reset { target, target_flag, empty } => {
                     let t = target_flag.clone().or_else(|| target.clone()).map(resolve_target_arg);
                     (
-                        call_session_rpc_sync(bind, "dag.reset", json!({ "target": t, "empty": empty }))?,
+                        call_session_rpc_sync(bind, "dag.reset", json!({ "target": t, "empty": empty, "brief": brief }))?,
                         "summary",
                     )
                 }

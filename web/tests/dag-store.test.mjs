@@ -161,3 +161,63 @@ test('rework with --rerun auto supersedes blocked pending downstream nodes so co
 	assert.equal(emptied.state, 'empty')
 	assert.equal(emptied.total, 0)
 })
+
+test('token-efficient compact/brief/text/ids projections and lazy snapshot emission', () => {
+	const emitted = []
+	const store = createDagStore({
+		dagsDir: '',
+		templatesDir: '',
+		onChange: (ev) => emitted.push(ev),
+		shouldEmitSnapshot: () => false
+	})
+
+	// brief: true omits nodes & next arrays for ultra-compact wire payload
+	const loadedBrief = store.loadTemplate('pane-opt', 'code-review', {
+		brief: true,
+		meta: { target: 'w2:t1:p1', agent: 'FastAgent' }
+	})
+	assert.equal(loadedBrief.nodes, undefined)
+	assert.equal(loadedBrief.next, undefined)
+	assert.equal(loadedBrief.schema, undefined)
+	assert.equal(loadedBrief.total, 5)
+	assert.equal(emitted[emitted.length - 1].dag, null, 'must skip deep snapshotDag when 0 UI viewers exist')
+	assert.equal(emitted[emitted.length - 1].summary.total, 5)
+
+	const stepBrief = store.setNodeState('pane-opt', { node: 'scope', action: 'done', result: 'ok', brief: true })
+	assert.equal(stepBrief.node, undefined)
+	assert.equal(stepBrief.next, undefined)
+	assert.equal(stepBrief.done, 1)
+
+	const batchBrief = store.applyBatch('pane-opt', { ops: 'pass:correctness=ok, pass:tests=ok', brief: true })
+	assert.equal(batchBrief.applied, undefined)
+	assert.equal(batchBrief.done, 3)
+
+	// format: 'compact' vs 'full' byte reduction
+	const fullJson = JSON.stringify(store.getPaneDag('pane-opt', { format: 'full' }))
+	const compactObj = store.getPaneDag('pane-opt', { format: 'compact' })
+	const compactJson = JSON.stringify(compactObj)
+	assert.equal(compactObj.schema, undefined)
+	assert.equal(compactObj.file, undefined)
+	assert.equal(compactObj.nodes[0].note, undefined)
+	assert.equal(compactObj.nodes[0].started_at, undefined)
+	assert.ok(
+		compactJson.length < fullJson.length * 0.35,
+		`expected compact JSON (${compactJson.length}B) to be <35% of full (${fullJson.length}B)`
+	)
+
+	// format: 'text' omits dag completely
+	const textObj = store.getPaneDag('pane-opt', { format: 'text' })
+	assert.equal(textObj.dag, undefined)
+	assert.match(textObj.text, /FastAgent.*\[3\/5 60% running\]/)
+
+	// format: 'ids' on getReady returns only { ready }
+	const idsObj = store.getReady('pane-opt', { format: 'ids' })
+	assert.deepEqual(Object.keys(idsObj), ['ready'])
+	assert.deepEqual(idsObj.ready, ['security'])
+
+	// listSummaries omits nested nodes
+	const summaries = store.listSummaries()
+	assert.equal(summaries.length, 1)
+	assert.equal(summaries[0].nodes, undefined)
+	assert.equal(summaries[0].done_count, 3)
+})

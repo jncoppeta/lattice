@@ -128,6 +128,11 @@ export function readControlTokenCached(runtimeDir, forceReload = false) {
 	return tok
 }
 
+export function invalidateControlTokenCache(runtimeDir = null) {
+	if (!runtimeDir) tokenCache.clear()
+	else tokenCache.delete(path.join(runtimeDir, 'control.token'))
+}
+
 export function encodePtyFrame(frameType, payload, streamId = 1, flags = 0) {
 	const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload)
 	const out = Buffer.allocUnsafe(PTY_HEADER_LEN + buf.length)
@@ -653,7 +658,9 @@ function getOrOpenSeatWriter(seatId, runtimeDir) {
 						return
 					}
 					if (frame.frameType === PtyFrameType.Error) {
-						fail(new Error(frame.payload.toString('utf8')))
+						const errText = frame.payload.toString('utf8')
+						if (/auth|token|unauth/i.test(errText)) invalidateControlTokenCache(runtimeDir)
+						fail(new Error(errText))
 						return
 					}
 				}
@@ -1253,6 +1260,7 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				hub.shutdown()
 			} else if (frame.frameType === PtyFrameType.Error) {
 				const errText = frame.payload.toString('utf8')
+				if (/auth|token|unauth/i.test(errText)) invalidateControlTokenCache(runtimeDir)
 				hub.broadcast({ type: 'error', message: errText })
 				if (/not found|unknown seat|missing seat/i.test(errText)) {
 					const reason = Buffer.from('Seat not found', 'utf8')

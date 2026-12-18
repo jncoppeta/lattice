@@ -462,46 +462,81 @@ export function validateAndLayoutDag(nodes) {
 }
 
 export function computeDagDerived(dag) {
-	const byId = new Map((dag.nodes || []).map((n) => [n.id, n]))
-	const ready = []
-	const running = []
-	const done = []
-	const failed = []
+	const nodes = dag.nodes || []
+	const len = nodes.length
+	const byId = new Map()
+	let supersededIds = null
 
-	for (const n of dag.nodes || []) {
-		const depStates = (n.deps || []).map((d) => byId.get(d)?.state || 'pending')
-		const allDepsSatisfied = depStates.every((st) => st === 'done' || st === 'skipped' || (n.rework_of && st === 'failed'))
-		const anyDepFailed = !n.rework_of && depStates.some((st) => st === 'failed')
-		n.ready = n.state === 'pending' && allDepsSatisfied && !anyDepFailed
-		n.blocked = n.state === 'pending' && !n.ready
-		n.blocked_by_failure = n.state === 'pending' && anyDepFailed
-		if (n.ready) ready.push(n.id)
-		if (n.state === 'running') running.push(n.id)
-		if (n.state === 'done' || n.state === 'skipped') done.push(n.id)
-		if (n.state === 'failed') failed.push(n.id)
+	for (let i = 0; i < len; i++) {
+		const n = nodes[i]
+		byId.set(n.id, n)
+		if (n.rework_of) {
+			if (!supersededIds) supersededIds = new Set()
+			supersededIds.add(n.rework_of)
+		}
 	}
 
-	// Exclude any node superseded by a rework/rerun clone (failed OR downstream pending/blocked)
-	const supersededIds = new Set(
-		(dag.nodes || []).filter((n) => n.rework_of).map((n) => n.rework_of)
-	)
-	const activeNodes = (dag.nodes || []).filter((n) => !supersededIds.has(n.id))
-	const activeDone = activeNodes.filter((n) => n.state === 'done' || n.state === 'skipped').length
-	const activeFailed = activeNodes.filter((n) => n.state === 'failed').length
-	const total = activeNodes.length
+	const ready = []
+	const running = []
+	const failed = []
+	let activeTotal = 0
+	let activeDone = 0
+	let activeFailed = 0
+
+	for (let i = 0; i < len; i++) {
+		const n = nodes[i]
+		const st = n.state
+		if (st === 'pending') {
+			const deps = n.deps
+			let allSat = true
+			let anyFail = false
+			if (deps && deps.length > 0) {
+				const isRework = Boolean(n.rework_of)
+				for (let j = 0; j < deps.length; j++) {
+					const ds = byId.get(deps[j])?.state || 'pending'
+					if (ds === 'failed') {
+						if (!isRework) {
+							anyFail = true
+							allSat = false
+							break
+						}
+					} else if (ds !== 'done' && ds !== 'skipped') {
+						allSat = false
+					}
+				}
+			}
+			const isReady = allSat && !anyFail
+			n.ready = isReady
+			n.blocked = !isReady
+			n.blocked_by_failure = anyFail
+			if (isReady) ready.push(n.id)
+		} else {
+			n.ready = false
+			n.blocked = false
+			n.blocked_by_failure = false
+			if (st === 'running') running.push(n.id)
+			else if (st === 'failed') failed.push(n.id)
+		}
+
+		if (!supersededIds || !supersededIds.has(n.id)) {
+			activeTotal++
+			if (st === 'done' || st === 'skipped') activeDone++
+			else if (st === 'failed') activeFailed++
+		}
+	}
 
 	let state = 'empty'
-	if (total === 0) state = 'empty'
-	else if (activeDone === total) state = 'done'
+	if (activeTotal === 0) state = 'empty'
+	else if (activeDone === activeTotal) state = 'done'
 	else if (activeFailed > 0 && running.length === 0) state = 'failed'
 	else if (running.length > 0 || activeDone > 0) state = 'running'
 	else state = 'pending'
 
 	dag.state = state
 	dag.done_count = activeDone
-	dag.total = total
-	dag.total_nodes = (dag.nodes || []).length
-	dag.pct = total > 0 ? Math.round((activeDone / total) * 100) : 0
+	dag.total = activeTotal
+	dag.total_nodes = len
+	dag.pct = activeTotal > 0 ? Math.round((activeDone / activeTotal) * 100) : 0
 	dag.ready = ready
 	dag.running = running
 	dag.failed = failed
@@ -528,8 +563,16 @@ export function formatDagCompact(dag) {
 	const lines = [
 		`${hdrTarget}${tpl} "${dag.title || 'Task DAG'}" [${dag.done_count}/${dag.total} ${dag.pct}% ${dag.state}]${readyStr}${failStr}`
 	]
-	const sorted = [...dag.nodes].sort((a, b) => (a.layer || 0) - (b.layer || 0))
-	for (const n of sorted) {
+	// Avoid cloning + sorting when nodes are already in topological layer order (the common case)
+	let ordered = dag.nodes
+	for (let i = 1; i < ordered.length; i++) {
+		if ((ordered[i].layer || 0) < (ordered[i - 1].layer || 0)) {
+			ordered = [...dag.nodes].sort((a, b) => (a.layer || 0) - (b.layer || 0))
+			break
+		}
+	}
+	for (let i = 0; i < ordered.length; i++) {
+		const n = ordered[i]
 		const dep = n.deps?.length ? ` >${n.deps.join('+')}` : ''
 		const rw = n.rework_of ? ` ↻${n.rework_of}` : ''
 		const title = n.title && n.title !== n.id ? ` — ${n.title}` : ''
@@ -544,7 +587,8 @@ export function formatDagCompact(dag) {
 export function createDagStore({
 	dagsDir = defaultDagsDir(),
 	templatesDir = defaultDagTemplatesDir(),
-	onChange = null
+	onChange = null,
+	shouldEmitSnapshot = null
 } = {}) {
 	/** @type {Map<string, any>} seat_id -> AgentDag */
 	const bySeat = new Map()
@@ -607,39 +651,86 @@ export function createDagStore({
 	}
 
 	function nextReadyHints(d) {
-		const byId = new Map((d.nodes || []).map((n) => [n.id, n]))
-		return (d.ready || []).map((id) => {
-			const n = byId.get(id)
-			const item = { id, title: n?.title || id }
-			if (n?.prompt) item.prompt = n.prompt
-			if (n?.criteria) item.criteria = n.criteria
+		const readyIds = d.ready
+		if (!readyIds || readyIds.length === 0) return []
+		const nodes = d.nodes || []
+		const out = []
+		for (let i = 0; i < readyIds.length; i++) {
+			const id = readyIds[i]
+			let n = null
+			for (let j = 0; j < nodes.length; j++) {
+				if (nodes[j].id === id) {
+					n = nodes[j]
+					break
+				}
+			}
+			if (!n || (!n.prompt && !n.criteria)) continue
+			const item = { id }
+			if (n.title && n.title !== id) item.title = n.title
+			if (n.prompt) item.prompt = n.prompt
+			if (n.criteria) item.criteria = n.criteria
+			out.push(item)
+		}
+		return out
+	}
+
+	/**
+	 * Ultra-dense token-efficient DAG projection for CLI `--json` (`~6x` fewer tokens than full UI snapshot):
+	 * omits null timestamps, false flags, duplicate `note`, empty strings, and default `attempt: 1`.
+	 */
+	function compactDagForCli(d) {
+		const nodes = (d.nodes || []).map((n) => {
+			const item = { id: n.id, state: n.state || 'pending' }
+			if (n.title && n.title !== n.id) item.title = n.title
+			if (n.deps && n.deps.length > 0) item.deps = [...n.deps]
+			if (n.owner) item.owner = n.owner
+			if (n.rework_of) item.rework_of = n.rework_of
+			if (n.ready) item.ready = true
+			if (n.result || n.note) item.result = n.result || n.note
+			if (n.duration_ms != null) item.ms = n.duration_ms
 			return item
 		})
+		const out = {
+			target: d.target || d.seat_id,
+			...(d.agent ? { agent: d.agent } : {}),
+			...(d.template ? { template: d.template } : {}),
+			...(d.title ? { title: d.title } : {}),
+			state: d.state,
+			done: d.done_count,
+			total: d.total,
+			pct: d.pct,
+			...(d.ready.length > 0 ? { ready: [...d.ready] } : {}),
+			...(d.running.length > 0 ? { running: [...d.running] } : {}),
+			...(d.failed.length > 0 ? { failed: [...d.failed] } : {}),
+			nodes
+		}
+		return out
 	}
 
 	function compactReply(d, extra = {}) {
+		const brief = Boolean(extra.brief)
+		const includeNext = extra.include_next === true && !brief
 		const out = {
-			schema: DAG_SCHEMA_VERSION,
-			seat_id: d.seat_id,
 			target: d.target || d.seat_id,
-			agent: d.agent || '',
-			title: d.title || '',
+			...(d.agent ? { agent: d.agent } : {}),
+			...(d.title ? { title: d.title } : {}),
 			...(d.template ? { template: d.template } : {}),
 			state: d.state,
 			done: d.done_count,
 			total: d.total,
 			pct: d.pct,
-			ready: [...d.ready],
-			running: [...d.running],
+			...(d.ready.length > 0 ? { ready: [...d.ready] } : {}),
+			...(d.running.length > 0 ? { running: [...d.running] } : {}),
 			...(d.failed.length > 0 ? { failed: [...d.failed] } : {}),
-			file: d.file || dagFileFor(d.seat_id),
-			rev,
-			...extra
+			rev
 		}
-		// Include compact prompt/criteria hints for newly unlocked template steps (saves a round-trip!)
-		const hints = nextReadyHints(d).filter((h) => h.prompt || h.criteria)
-		if (hints.length > 0 && extra.include_next !== false) {
-			out.next = hints
+		for (const [k, v] of Object.entries(extra)) {
+			if (k === 'brief' || k === 'include_next' || v === undefined) continue
+			out[k] = v
+		}
+		if (includeNext) {
+			const hints = nextReadyHints(d)
+			if (hints.length > 0) out.next = hints
 		}
 		return out
 	}
@@ -651,7 +742,7 @@ export function createDagStore({
 		try {
 			fs.mkdirSync(dagsDir, { recursive: true })
 			const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 6)}`
-			fs.writeFileSync(tmp, JSON.stringify(snapshotDag(d)), 'utf8')
+			fs.writeFileSync(tmp, JSON.stringify(d), 'utf8')
 			fs.renameSync(tmp, file)
 			try {
 				lastWrittenMtime.set(seatId, fs.statSync(file).mtimeMs)
@@ -669,7 +760,7 @@ export function createDagStore({
 		const file = dagFileFor(seatId)
 		const d = bySeat.get(seatId)
 		if (!file || !d) return
-		const payload = JSON.stringify(snapshotDag(d))
+		const payload = JSON.stringify(d)
 		const prev = inFlightWrites.get(seatId) || Promise.resolve()
 		const job = prev
 			.then(async () => {
@@ -723,12 +814,18 @@ export function createDagStore({
 	function emitChange(eventKind, seatId, dag = null) {
 		rev += 1
 		if (dag) schedulePersist(seatId)
+		if (!onChange) return
+		// Skip deep node cloning when no browser/WS viewer is listening!
+		const needFullSnap = dag && (typeof shouldEmitSnapshot !== 'function' || shouldEmitSnapshot())
 		try {
-			onChange?.({
+			onChange({
 				rev,
 				event: eventKind,
 				seat_id: seatId,
-				dag: dag ? snapshotDag(dag) : null
+				dag: needFullSnap ? snapshotDag(dag) : null,
+				summary: dag
+					? { target: dag.target || dag.seat_id, state: dag.state, done_count: dag.done_count, total: dag.total }
+					: null
 			})
 		} catch {
 			/* ignore listener errors */
@@ -917,7 +1014,7 @@ export function createDagStore({
 		throw new Error(`unknown node "${q}" in ${dag.target || dag.seat_id} DAG (nodes: ${ids})`)
 	}
 
-	function setPlan(seatId, { title = '', nodes = [], template = null, meta = {} } = {}) {
+	function setPlan(seatId, { title = '', nodes = [], template = null, brief = false, meta = {} } = {}) {
 		const d = ensurePaneDag(seatId, meta)
 		const now = Date.now()
 		const parsedNodes = parseNodesSpec(nodes).map((n) => ({
@@ -935,11 +1032,20 @@ export function createDagStore({
 		computeDagDerived(d)
 		emitChange('pane_dag_update', d.seat_id, d)
 		return compactReply(d, {
-			nodes: d.nodes.map((n) => ({ id: n.id, deps: n.deps, layer: n.layer }))
+			brief,
+			...(brief
+				? {}
+				: {
+						nodes: d.nodes.map((n) => ({
+							id: n.id,
+							...(n.deps.length > 0 ? { deps: n.deps } : {}),
+							layer: n.layer
+						}))
+					})
 		})
 	}
 
-	function addNodes(seatId, { nodes = [], meta = {} } = {}) {
+	function addNodes(seatId, { nodes = [], brief = false, meta = {} } = {}) {
 		const d = ensurePaneDag(seatId, meta)
 		const incoming = parseNodesSpec(nodes).map((n) => ({
 			...n,
@@ -955,7 +1061,17 @@ export function createDagStore({
 		computeDagDerived(d)
 		emitChange('pane_dag_update', d.seat_id, d)
 		return compactReply(d, {
-			added: incoming.map((n) => ({ id: n.id, title: n.title, deps: n.deps, owner: n.owner || undefined }))
+			brief,
+			...(brief
+				? {}
+				: {
+						added: incoming.map((n) => ({
+							id: n.id,
+							...(n.title && n.title !== n.id ? { title: n.title } : {}),
+							...(n.deps.length > 0 ? { deps: n.deps } : {}),
+							...(n.owner ? { owner: n.owner } : {})
+						}))
+					})
 		})
 	}
 
@@ -1001,45 +1117,55 @@ export function createDagStore({
 		return n
 	}
 
-	function setNodeState(seatId, { node = '', action = '', owner, note, result, prompt, criteria, meta = {} } = {}) {
+	function setNodeState(
+		seatId,
+		{ node = '', action = '', owner, note, result, prompt, criteria, brief = false, meta = {} } = {}
+	) {
 		const d = ensurePaneDag(seatId, meta)
 		const updated = applyTransition(d, { action, node, owner, note, result, prompt, criteria })
 		d.updated_at = Date.now()
 		computeDagDerived(d)
 		emitChange('pane_dag_update', d.seat_id, d)
 		return compactReply(d, {
-			node: {
-				id: updated.id,
-				state: updated.state,
-				deps: updated.deps,
-				...(updated.owner ? { owner: updated.owner } : {}),
-				...(updated.duration_ms !== null ? { duration_ms: updated.duration_ms } : {})
-			}
+			brief,
+			...(brief
+				? {}
+				: {
+						node: {
+							id: updated.id,
+							state: updated.state,
+							...(updated.deps.length > 0 ? { deps: updated.deps } : {}),
+							...(updated.owner ? { owner: updated.owner } : {}),
+							...(updated.duration_ms !== null ? { duration_ms: updated.duration_ms } : {})
+						}
+					})
 		})
 	}
 
-	function applyBatch(seatId, { ops = [], meta = {} } = {}) {
+	function applyBatch(seatId, { ops = [], brief = false, meta = {} } = {}) {
 		const d = ensurePaneDag(seatId, meta)
 		const parsed = parseBatchOps(ops)
 		if (parsed.length === 0) throw new Error('batch requires at least one op')
-		for (const op of parsed) {
-			resolveNode(d, op.node)
-			normalizeStateAction(op.action)
+		for (let i = 0; i < parsed.length; i++) {
+			resolveNode(d, parsed[i].node)
+			normalizeStateAction(parsed[i].action)
 		}
-		const applied = []
-		for (const op of parsed) {
-			const updated = applyTransition(d, op)
-			applied.push({
-				id: updated.id,
-				state: updated.state,
-				deps: updated.deps,
-				...(updated.owner ? { owner: updated.owner } : {})
-			})
+		const applied = brief ? null : []
+		for (let i = 0; i < parsed.length; i++) {
+			const updated = applyTransition(d, parsed[i])
+			if (applied) {
+				applied.push({
+					id: updated.id,
+					state: updated.state,
+					...(updated.deps.length > 0 ? { deps: updated.deps } : {}),
+					...(updated.owner ? { owner: updated.owner } : {})
+				})
+			}
 		}
 		d.updated_at = Date.now()
 		computeDagDerived(d)
 		emitChange('pane_dag_update', d.seat_id, d)
-		return compactReply(d, { applied })
+		return compactReply(d, brief ? { brief: true } : { applied })
 	}
 
 	/**
@@ -1049,7 +1175,7 @@ export function createDagStore({
 	 */
 	function reworkNode(
 		seatId,
-		{ node = '', reason = '', after = '', rerun = [], prompt = '', criteria = '', meta = {} } = {}
+		{ node = '', reason = '', after = '', rerun = [], prompt = '', criteria = '', brief = false, meta = {} } = {}
 	) {
 		const d = ensurePaneDag(seatId, meta)
 		const orig = resolveNode(d, node)
@@ -1158,8 +1284,18 @@ export function createDagStore({
 		computeDagDerived(d)
 		emitChange('pane_dag_update', d.seat_id, d)
 		return compactReply(d, {
-			reworked: orig.id,
-			added: addedNodes.map((n) => ({ id: n.id, deps: n.deps, rework_of: n.rework_of, attempt: n.attempt }))
+			brief,
+			...(brief
+				? {}
+				: {
+						reworked: orig.id,
+						added: addedNodes.map((n) => ({
+							id: n.id,
+							deps: n.deps,
+							rework_of: n.rework_of,
+							attempt: n.attempt
+						}))
+					})
 		})
 	}
 
@@ -1265,7 +1401,7 @@ export function createDagStore({
 		validateAndLayoutDag(tpl.nodes)
 	}
 
-	function loadTemplate(seatId, templateId, { title = '', merge = false, meta = {} } = {}) {
+	function loadTemplate(seatId, templateId, { title = '', merge = false, brief = false, meta = {} } = {}) {
 		const tpl = getTemplate(templateId)
 		const d = ensurePaneDag(seatId, meta)
 		const now = Date.now()
@@ -1302,19 +1438,22 @@ export function createDagStore({
 		computeDagDerived(d)
 		emitChange('pane_dag_update', d.seat_id, d)
 		return compactReply(d, {
+			brief,
+			include_next: !brief,
 			loaded_template: tpl.id,
-			nodes: d.nodes.map((n) => ({
-				id: n.id,
-				title: n.title,
-				deps: n.deps,
-				layer: n.layer,
-				...(n.prompt ? { prompt: n.prompt } : {}),
-				...(n.criteria ? { criteria: n.criteria } : {})
-			}))
+			...(brief
+				? {}
+				: {
+						nodes: d.nodes.map((n) => ({
+							id: n.id,
+							...(n.title && n.title !== n.id ? { title: n.title } : {}),
+							...(n.deps.length > 0 ? { deps: n.deps } : {})
+						}))
+					})
 		})
 	}
 
-	function cloneDag(srcSeatId, dstSeatId, { reset = true, title = '', dstMeta = {} } = {}) {
+	function cloneDag(srcSeatId, dstSeatId, { reset = true, title = '', brief = false, dstMeta = {} } = {}) {
 		const src = ensurePaneDag(srcSeatId)
 		const dst = ensurePaneDag(dstSeatId, dstMeta)
 		const now = Date.now()
@@ -1339,8 +1478,8 @@ export function createDagStore({
 		computeDagDerived(dst)
 		emitChange('pane_dag_update', dst.seat_id, dst)
 		return compactReply(dst, {
-			cloned_from: src.target || src.seat_id,
-			reset: Boolean(reset)
+			brief,
+			...(brief ? {} : { cloned_from: src.target || src.seat_id, reset: Boolean(reset) })
 		})
 	}
 
@@ -1352,7 +1491,7 @@ export function createDagStore({
 		d.updated_at = Date.now()
 		computeDagDerived(d)
 		emitChange('pane_dag_update', d.seat_id, d)
-		return compactReply(d)
+		return compactReply(d, { brief: Boolean(meta.brief) })
 	}
 
 	/**
@@ -1362,8 +1501,8 @@ export function createDagStore({
 	 *   prompt, and criteria.
 	 * - `empty: true`: wipes the DAG completely back to an empty blank DAG.
 	 */
-	function resetPaneDag(seatId, { empty = false, meta = {} } = {}) {
-		if (empty) return clearPaneDag(seatId, meta)
+	function resetPaneDag(seatId, { empty = false, brief = false, meta = {} } = {}) {
+		if (empty) return clearPaneDag(seatId, { ...meta, brief })
 		const d = ensurePaneDag(seatId, meta)
 		const now = Date.now()
 		const baseNodes = (d.nodes || [])
@@ -1386,26 +1525,35 @@ export function createDagStore({
 		d.updated_at = now
 		computeDagDerived(d)
 		emitChange('pane_dag_update', d.seat_id, d)
-		return compactReply(d, { reset: true, empty: false })
+		return compactReply(d, brief ? { brief: true } : { reset: true, empty: false })
 	}
 
 	function getPaneDag(seatId, meta = {}) {
 		const d = ensurePaneDag(seatId, { ...meta, checkDisk: true })
+		const format = meta.format || 'full'
+		if (format === 'text') {
+			return { rev, text: formatDagCompact(d) }
+		}
+		if (format === 'compact') {
+			return compactDagForCli(d)
+		}
 		const snap = snapshotDag(d)
 		return { rev, dag: snap, text: formatDagCompact(snap) }
 	}
 
 	function getReady(seatId, meta = {}) {
 		const d = ensurePaneDag(seatId, { ...meta, checkDisk: true })
+		if (meta.format === 'ids') {
+			return { ready: [...d.ready] }
+		}
+		const hints = nextReadyHints(d)
 		return {
-			rev,
-			seat_id: d.seat_id,
 			target: d.target || d.seat_id,
 			state: d.state,
 			done: d.done_count,
 			total: d.total,
 			ready: [...d.ready],
-			next: nextReadyHints(d)
+			...(hints.length > 0 ? { next: hints } : {})
 		}
 	}
 
@@ -1421,6 +1569,22 @@ export function createDagStore({
 		return Array.from(bySeat.values())
 			.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
 			.map(snapshotDag)
+	}
+
+	function listSummaries() {
+		return Array.from(bySeat.values())
+			.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+			.map((d) => ({
+				target: d.target || d.seat_id,
+				...(d.agent ? { agent: d.agent } : {}),
+				...(d.template ? { template: d.template } : {}),
+				...(d.title ? { title: d.title } : {}),
+				state: d.state,
+				done_count: d.done_count,
+				total: d.total,
+				pct: d.pct,
+				...(d.ready.length > 0 ? { ready: [...d.ready] } : {})
+			}))
 	}
 
 	return {
@@ -1443,6 +1607,7 @@ export function createDagStore({
 		getReady,
 		snapshotMap,
 		listSnapshots,
+		listSummaries,
 		flushPersistSync,
 		dagFileFor,
 		getRev: () => rev

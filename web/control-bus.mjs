@@ -152,11 +152,18 @@ export class PersistentControlRpc {
 		this.pending = new Map()
 	}
 
-	readToken() {
-		return readControlTokenCached(this.runtimeDir)
+	readToken(forceReload = false) {
+		return readControlTokenCached(this.runtimeDir, forceReload)
 	}
 
-	_reset(err) {
+	_reset(err, reloadToken = false) {
+		if (reloadToken) {
+			try {
+				readControlTokenCached(this.runtimeDir, true)
+			} catch {
+				/* ignore */
+			}
+		}
 		if (this.sock && !this.sock.destroyed) {
 			try {
 				this.sock.destroy()
@@ -286,8 +293,8 @@ export class PersistentControlRpc {
 		try {
 			await this._ensureConnected()
 		} catch {
-			// Single retry on stale socket
-			this._reset()
+			// Reload control.token & retry once in case latticed restarted and rotated its token
+			this._reset(null, true)
 			await this._ensureConnected()
 		}
 		const id = ++this.nextId
@@ -413,19 +420,25 @@ export function createControlBus({
 		return next
 	}
 
-	// Per-agent 0ms Live Task DAG store (~0.02ms/mutation, standardized ~/.local/share/lattice/dags/<seat_id>.dag.json!)
+	// Per-agent 0ms Live Task DAG store (~2µs/mutation, standardized ~/.local/share/lattice/dags/<seat_id>.dag.json!)
 	const dagStore = createDagStore({
+		shouldEmitSnapshot: () => Boolean(presence && presence.snapshotViewers().length > 0),
 		onChange: (ev) => {
-			presence?.broadcastDagUpdate?.(ev)
-			emitBusEvent({
-				kind: ev.event,
-				rev: ev.rev,
-				seat_id: ev.seat_id || null,
-				target: ev.dag?.target || null,
-				state: ev.dag?.state || null,
-				done: ev.dag?.done_count ?? null,
-				total: ev.dag?.total ?? null
-			})
+			if (ev.dag !== null || ev.event === 'pane_dag_removed') {
+				presence?.broadcastDagUpdate?.(ev)
+			}
+			const sum = ev.summary || ev.dag
+			if (eventSubscribers.size > 0 || sseSubscribers.size > 0) {
+				emitBusEvent({
+					kind: ev.event,
+					rev: ev.rev,
+					seat_id: ev.seat_id || null,
+					target: sum?.target || null,
+					state: sum?.state || null,
+					done: sum?.done_count ?? null,
+					total: sum?.total ?? null
+				})
+			}
 		}
 	})
 
@@ -2957,6 +2970,9 @@ export function createControlBus({
 				const doc = cachedDoc || (await getEnrichedSession())
 				const liveIds = listFlatPanes(doc).map((pn) => pn.seat_id)
 				dagStore.pruneClosedSeats(liveIds)
+				if (p.format === 'summary' || p.format === 'compact') {
+					return { rev: dagStore.getRev(), dags: dagStore.listSummaries() }
+				}
 				return { rev: dagStore.getRev(), paneDags: dagStore.snapshotMap(), dags: dagStore.listSnapshots() }
 			}
 			const doc = cachedDoc || (await getEnrichedSession())
@@ -3003,6 +3019,7 @@ export function createControlBus({
 				const pane = resolveDagPane(p.target || p.seat_id || p.dag_id)
 				return dagStore.resetPaneDag(pane.seat_id, {
 					empty: Boolean(p.empty),
+					brief: Boolean(p.brief),
 					meta: {
 						target: pane.target,
 						workspace_id: pane.workspace_id,
@@ -3031,6 +3048,7 @@ export function createControlBus({
 				return dagStore.cloneDag(srcPane.seat_id, dstPane.seat_id, {
 					reset: p.reset !== false,
 					title: p.title || '',
+					brief: Boolean(p.brief),
 					dstMeta: {
 						target: dstPane.target,
 						workspace_id: dstPane.workspace_id,
@@ -3070,6 +3088,7 @@ export function createControlBus({
 					title: p.title || p.name || '',
 					nodes: p.nodes || [],
 					template: p.template ?? null,
+					brief: Boolean(p.brief),
 					meta
 				})
 			}
@@ -3077,6 +3096,7 @@ export function createControlBus({
 				return dagStore.loadTemplate(pane.seat_id, p.template || p.name, {
 					title: p.title || '',
 					merge: Boolean(p.merge),
+					brief: Boolean(p.brief),
 					meta
 				})
 			}
@@ -3087,7 +3107,7 @@ export function createControlBus({
 						: p.id
 							? [{ id: p.id, title: p.title || p.id, deps: p.deps || [], prompt: p.prompt || '', criteria: p.criteria || '' }]
 							: []
-				return dagStore.addNodes(pane.seat_id, { nodes: nodesArg, meta })
+				return dagStore.addNodes(pane.seat_id, { nodes: nodesArg, brief: Boolean(p.brief), meta })
 			}
 			if (method === 'dag.rework') {
 				return dagStore.reworkNode(pane.seat_id, {
@@ -3097,6 +3117,7 @@ export function createControlBus({
 					rerun: p.rerun || [],
 					prompt: p.prompt || '',
 					criteria: p.criteria || '',
+					brief: Boolean(p.brief),
 					meta
 				})
 			}
@@ -3117,17 +3138,24 @@ export function createControlBus({
 					result: p.result,
 					prompt: p.prompt,
 					criteria: p.criteria,
+					brief: Boolean(p.brief),
 					meta
 				})
 			}
 			if (method === 'dag.batch') {
-				return dagStore.applyBatch(pane.seat_id, { ops: p.ops || [], meta })
+				return dagStore.applyBatch(pane.seat_id, { ops: p.ops || [], brief: Boolean(p.brief), meta })
 			}
 			if (method === 'dag.status' || method === 'dag.get') {
-				return dagStore.getPaneDag(pane.seat_id, meta)
+				return dagStore.getPaneDag(pane.seat_id, {
+					...meta,
+					format: p.format || (p.compact ? 'compact' : p.text_only ? 'text' : 'full')
+				})
 			}
 			if (method === 'dag.ready') {
-				return dagStore.getReady(pane.seat_id, meta)
+				return dagStore.getReady(pane.seat_id, {
+					...meta,
+					format: p.format || 'json'
+				})
 			}
 		}
 
