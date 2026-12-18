@@ -533,7 +533,7 @@
 														>
 															<span class="flex min-w-0 items-center gap-1.5">
 																{#if st === 'working'}
-																	<Loader2 class="h-2.5 w-2.5 shrink-0 animate-spin text-sky-400" />
+																	<Loader2 class="h-2.5 w-2.5 shrink-0 animate-spin text-ink" />
 																{:else if st === 'blocked'}
 																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-amber-400" />
 																{:else if st === 'error'}
@@ -550,7 +550,7 @@
 																{#if st !== 'idle'}
 																	<span
 																		class="font-mono text-[9.5px] {st === 'working'
-																			? 'text-sky-300'
+																			? 'text-ink-muted'
 																			: st === 'blocked'
 																				? 'text-amber-300'
 																				: st === 'error'
@@ -618,7 +618,7 @@
 				<div class="flex items-center gap-1.5">
 					<h2 class="text-[10px] font-semibold tracking-wider text-ink-dim uppercase">Agents</h2>
 					{#if lattice.workingAgentsCount > 0}
-						<span class="font-mono text-[10px] text-sky-300">
+						<span class="font-mono text-[10px] text-ink-muted">
 							{lattice.workingAgentsCount}
 						</span>
 					{/if}
@@ -692,7 +692,7 @@
 					>
 						<div class="flex min-w-0 items-center gap-2">
 							{#if agent.state === 'working'}
-								<Loader2 class="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+								<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
 							{:else if agent.state === 'blocked'}
 								<CircleDot class="h-3 w-3 shrink-0 text-amber-400" />
 							{:else if agent.state === 'error'}
@@ -710,7 +710,7 @@
 						<div class="flex shrink-0 items-center gap-1.5 group-hover:hidden">
 							<span
 								class="font-mono text-[10px] {agent.state === 'working'
-									? 'text-sky-300'
+									? 'text-ink-muted'
 									: agent.state === 'blocked'
 										? 'text-amber-300'
 										: agent.state === 'error'
