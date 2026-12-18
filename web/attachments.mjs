@@ -18,6 +18,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 
 export const MAX_ATTACHMENT_BYTES = 512 * 1024 * 1024 // 512 MiB lossless passthrough
 export const DEFAULT_UPLOAD_CHUNK_BYTES = 512 * 1024 // 512 KiB (safely under 1m Nginx proxy defaults)
@@ -328,7 +329,7 @@ export function saveAttachment({ cwd, contentType, dataBase64, name }) {
 /**
  * Single-shot zero-copy raw binary stream upload directly to disk (zero base64 overhead).
  */
-export async function saveAttachmentStream(readable, { cwd, contentType, name } = {}) {
+export async function saveAttachmentStream(readable, { cwd, contentType, name, extractZip = false } = {}) {
 	const dir = resolveAttachmentDir(cwd)
 	const tmpPath = path.join(dir, `.upload-${crypto.randomBytes(8).toString('hex')}.tmp`)
 	const headChunks = []
@@ -383,7 +384,7 @@ export async function saveAttachmentStream(readable, { cwd, contentType, name } 
 		const finalPath = path.join(dir, filename)
 		fs.renameSync(tmpPath, finalPath)
 		registerAttachment(id, { path: finalPath, mime, name: name || filename, size: totalBytes })
-		return {
+		const out = {
 			id,
 			path: finalPath,
 			url: `/api/attachments/${id}`,
@@ -391,6 +392,11 @@ export async function saveAttachmentStream(readable, { cwd, contentType, name } 
 			mime,
 			size: totalBytes
 		}
+		if (extractZip && (mime === 'application/zip' || finalPath.toLowerCase().endsWith('.zip'))) {
+			const extracted = extractZipArchiveSafe(finalPath, path.join(dir, `bundle-${id}`))
+			Object.assign(out, extracted)
+		}
+		return out
 	} catch (err) {
 		cleanupTmp()
 		throw err
@@ -410,7 +416,7 @@ function reapStaleUploads() {
 	}
 }
 
-export function startChunkedUpload({ cwd, name, contentType, totalSize = 0 } = {}) {
+export function startChunkedUpload({ cwd, name, contentType, totalSize = 0, extractZip = false } = {}) {
 	reapStaleUploads()
 	const declared = Number(totalSize) || 0
 	if (declared > MAX_ATTACHMENT_BYTES) {
@@ -431,6 +437,7 @@ export function startChunkedUpload({ cwd, name, contentType, totalSize = 0 } = {
 		fd,
 		name: String(name || 'file'),
 		contentType: String(contentType || 'application/octet-stream'),
+		extractZip: Boolean(extractZip),
 		received: 0,
 		headChunks: [],
 		headBytes: 0,
@@ -481,7 +488,7 @@ export async function appendUploadChunkStream(uploadId, readable, expectedOffset
 	return { ok: true, upload_id: uploadId, received: sess.received, chunk_bytes: chunkTotal }
 }
 
-export function finishChunkedUpload(uploadId) {
+export function finishChunkedUpload(uploadId, { extractZip } = {}) {
 	const sess = activeUploads.get(uploadId)
 	if (!sess) {
 		throw new AttachmentError('upload_not_found', 'upload session not found or expired', 404)
@@ -504,7 +511,7 @@ export function finishChunkedUpload(uploadId) {
 		const finalPath = path.join(sess.dir, filename)
 		fs.renameSync(sess.tmpPath, finalPath)
 		registerAttachment(id, { path: finalPath, mime, name: sess.name || filename, size: sess.received })
-		return {
+		const out = {
 			id,
 			path: finalPath,
 			url: `/api/attachments/${id}`,
@@ -512,6 +519,12 @@ export function finishChunkedUpload(uploadId) {
 			mime,
 			size: sess.received
 		}
+		const wantExtract = extractZip !== undefined ? Boolean(extractZip) : Boolean(sess.extractZip)
+		if (wantExtract && (mime === 'application/zip' || finalPath.toLowerCase().endsWith('.zip'))) {
+			const extracted = extractZipArchiveSafe(finalPath, path.join(sess.dir, `bundle-${id}`))
+			Object.assign(out, extracted)
+		}
+		return out
 	} catch (err) {
 		try {
 			fs.unlinkSync(sess.tmpPath)
@@ -542,4 +555,138 @@ export function abortChunkedUpload(uploadId) {
 export function getRegisteredAttachment(id) {
 	if (!/^[a-f0-9]{12}$/.test(String(id || ''))) return null
 	return registry.get(id) ?? null
+}
+
+/**
+ * Pure-Node, Zip-Slip & Zip-Bomb protected ZIP extractor (supports STORE method 0 and DEFLATE method 8).
+ * Extracts all entries into `destDir` and writes a clean `MANIFEST.txt` so coding harnesses
+ * (OpenCode, Codex, Claude, Grok Build) can inspect hundreds of documents with zero prompt overflow.
+ */
+export function extractZipArchiveSafe(
+	zipPath,
+	destDir,
+	{ maxFiles = 2000, maxTotalBytes = 1024 * 1024 * 1024 } = {}
+) {
+	const buf = fs.readFileSync(zipPath)
+	// Locate End of Central Directory (EOCD, signature 0x06054b50) scanning backwards from tail
+	let eocdPos = -1
+	const minPos = Math.max(0, buf.length - 65557)
+	for (let i = buf.length - 22; i >= minPos; i--) {
+		if (buf.readUInt32LE(i) === 0x06054b50) {
+			eocdPos = i
+			break
+		}
+	}
+	if (eocdPos === -1) {
+		throw new AttachmentError('invalid_zip', 'invalid or truncated ZIP archive (missing EOCD)', 400)
+	}
+
+	const totalEntries = buf.readUInt16LE(eocdPos + 10)
+	const cdSize = buf.readUInt32LE(eocdPos + 12)
+	const cdOffset = buf.readUInt32LE(eocdPos + 16)
+	if (totalEntries > maxFiles) {
+		throw new AttachmentError('zip_too_many_files', `ZIP exceeds ${maxFiles} file limit`, 400)
+	}
+	if (cdOffset + cdSize > buf.length) {
+		throw new AttachmentError('invalid_zip', 'ZIP central directory out of bounds', 400)
+	}
+
+	const rootDir = path.resolve(destDir)
+	fs.mkdirSync(rootDir, { recursive: true, mode: 0o700 })
+
+	const extractedFiles = []
+	let totalWritten = 0
+	let pos = cdOffset
+
+	for (let idx = 0; idx < totalEntries; idx++) {
+		if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) {
+			throw new AttachmentError('invalid_zip', 'corrupt ZIP central directory entry', 400)
+		}
+		const method = buf.readUInt16LE(pos + 10)
+		const compSize = buf.readUInt32LE(pos + 20)
+		const uncompSize = buf.readUInt32LE(pos + 24)
+		const nameLen = buf.readUInt16LE(pos + 28)
+		const extraLen = buf.readUInt16LE(pos + 30)
+		const commentLen = buf.readUInt16LE(pos + 32)
+		const extAttrs = buf.readUInt32LE(pos + 38)
+		const localHeaderOffset = buf.readUInt32LE(pos + 42)
+		const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
+		pos += 46 + nameLen + extraLen + commentLen
+
+		// Skip directories, macOS AppleDouble junk, and symlinks (Unix mode 0o120000)
+		if (rawName.endsWith('/') || rawName.startsWith('__MACOSX/')) continue
+		const unixMode = (extAttrs >>> 16) & 0o170000
+		if (unixMode === 0o120000) continue
+
+		// Strict Zip-Slip path sanitization
+		const relSegments = rawName
+			.replace(/\\/g, '/')
+			.replace(/^[a-zA-Z]:/, '')
+			.replace(/^\/+/, '')
+			.split('/')
+			.filter((seg) => seg && seg !== '.' && seg !== '..')
+			.map((seg) => seg.replace(/[\x00-\x1f]/g, '_'))
+		if (relSegments.length === 0) continue
+
+		const relPath = relSegments.join('/')
+		const outPath = path.resolve(rootDir, relPath)
+		if (outPath !== rootDir && !outPath.startsWith(`${rootDir}${path.sep}`)) {
+			throw new AttachmentError('zip_slip', `unsafe archive path rejected: ${rawName}`, 400)
+		}
+
+		if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+			throw new AttachmentError('invalid_zip', 'corrupt ZIP local file header', 400)
+		}
+		const lfhNameLen = buf.readUInt16LE(localHeaderOffset + 26)
+		const lfhExtraLen = buf.readUInt16LE(localHeaderOffset + 28)
+		const dataStart = localHeaderOffset + 30 + lfhNameLen + lfhExtraLen
+		const dataEnd = dataStart + compSize
+		if (dataEnd > buf.length) {
+			throw new AttachmentError('invalid_zip', 'ZIP entry payload out of bounds', 400)
+		}
+		if (totalWritten + uncompSize > maxTotalBytes) {
+			throw new AttachmentError('zip_too_large', 'ZIP uncompressed size exceeds 1 GiB limit', 413)
+		}
+
+		const compSlice = buf.subarray(dataStart, dataEnd)
+		let payload
+		if (method === 0) {
+			payload = compSlice
+		} else if (method === 8) {
+			payload = zlib.inflateRawSync(compSlice, { maxOutputLength: maxTotalBytes - totalWritten })
+		} else {
+			throw new AttachmentError('unsupported_zip_method', `unsupported ZIP compression method ${method}`, 400)
+		}
+
+		totalWritten += payload.length
+		if (totalWritten > maxTotalBytes) {
+			throw new AttachmentError('zip_too_large', 'ZIP uncompressed size exceeds 1 GiB limit', 413)
+		}
+
+		fs.mkdirSync(path.dirname(outPath), { recursive: true, mode: 0o700 })
+		fs.writeFileSync(outPath, payload, { mode: 0o600 })
+		extractedFiles.push({
+			rel_path: relPath,
+			path: outPath,
+			size: payload.length
+		})
+	}
+
+	const manifestPath = path.join(rootDir, 'MANIFEST.txt')
+	const manifestLines = [
+		`Lattice Attachment Bundle (${extractedFiles.length} files, ${totalWritten} bytes)`,
+		`Directory: ${rootDir}`,
+		`Archive: ${zipPath}`,
+		'',
+		...extractedFiles.map((f, i) => `${i + 1}. ${f.rel_path} (${f.size} bytes) -> ${f.path}`)
+	]
+	fs.writeFileSync(manifestPath, `${manifestLines.join('\n')}\n`, { mode: 0o600 })
+
+	return {
+		extracted_dir: rootDir,
+		manifest_path: manifestPath,
+		file_count: extractedFiles.length,
+		total_extracted_bytes: totalWritten,
+		files: extractedFiles.slice(0, 50)
+	}
 }

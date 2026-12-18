@@ -197,3 +197,47 @@ test('chunked binary upload streams multi-MB MP4 videos losslessly through 512 K
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test('bulk STORE ZIP packing & safe server extraction handles 200 mixed-format documents and blocks Zip-Slip', async () => {
+	const { saveAttachmentStream } = await import('../attachments.mjs');
+	const { buildStoreZipBytes } = await import('../src/lib/terminal/zip-bundle.ts');
+	const { Readable } = await import('node:stream');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-att-bulk-'));
+	try {
+		const pngBytes = new Uint8Array(Buffer.from(PNG_1X1_B64, 'base64'));
+		const entries = [];
+		const exts = ['txt', 'md', 'json', 'csv', 'pdf', 'svg', 'png', 'ts'];
+		for (let i = 0; i < 200; i++) {
+			const ext = exts[i % exts.length];
+			const folder = `group-${Math.floor(i / 50) + 1}`;
+			let bytes;
+			if (ext === 'png') bytes = pngBytes;
+			else if (ext === 'pdf') bytes = new Uint8Array(Buffer.from(`%PDF-1.4\n%% doc ${i}\n%%EOF\n`));
+			else if (ext === 'json') bytes = new Uint8Array(Buffer.from(JSON.stringify({ idx: i, ok: true })));
+			else bytes = new Uint8Array(Buffer.from(`Document #${i} (${ext}) content line\n`));
+			entries.push({ path: `${folder}/doc-${String(i + 1).padStart(3, '0')}.${ext}`, bytes });
+		}
+		// Include a traversal attempt; sanitizer must keep it strictly inside destDir
+		entries.push({ path: '../../escape-attempt/evil.txt', bytes: new Uint8Array(Buffer.from('safe')) });
+
+		const zipBytes = buildStoreZipBytes(entries);
+		const saved = await saveAttachmentStream(Readable.from([Buffer.from(zipBytes)]), {
+			cwd: dir,
+			name: 'batch-201-files.zip',
+			contentType: 'application/zip',
+			extractZip: true
+		});
+
+		assert.equal(saved.file_count, 201);
+		assert.ok(saved.extracted_dir && fs.existsSync(saved.extracted_dir));
+		assert.ok(saved.manifest_path && fs.existsSync(saved.manifest_path));
+		const manifest = fs.readFileSync(saved.manifest_path, 'utf8');
+		assert.ok(manifest.includes('201 files'));
+		assert.ok(fs.existsSync(path.join(saved.extracted_dir, 'group-4/doc-200.ts')));
+		// Traversal attempt was safely confined inside extracted_dir, NOT outside!
+		assert.equal(fs.existsSync(path.join(dir, 'escape-attempt')), false);
+		assert.ok(fs.existsSync(path.join(saved.extracted_dir, 'escape-attempt/evil.txt')));
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});

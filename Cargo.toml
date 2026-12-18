@@ -48,3 +48,9 @@ lattice-ipc = { path = "crates/lattice-ipc" }
 lattice-pty = { path = "crates/lattice-pty", default-features = false }
 lattice-adapters = { path = "crates/lattice-adapters" }
 lattice-runtime = { path = "crates/lattice-runtime" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

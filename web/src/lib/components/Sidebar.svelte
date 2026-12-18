@@ -10,16 +10,18 @@
 		Copy,
 		Eraser,
 		Folder,
-		Grid2x2,
 		Laptop,
 		Link2,
 		Loader2,
+		Moon,
+		MoreHorizontal,
 		PanelLeft,
 		Plus,
 		RefreshCw,
 		Rows2,
 		Server,
 		Settings,
+		Sun,
 		User,
 		Users,
 		X
@@ -168,14 +170,23 @@
 	aria-label="Workspaces, agents, and computers"
 	data-sidebar
 >
-	<!-- Sidebar top brand header (borderless, Ovis-style breathing room) -->
+	<!-- Sidebar top brand header (official Lattice Monolith Stair lockup, light & dark) -->
 	<div
 		class="flex shrink-0 items-center justify-between gap-2 px-3 pt-3.5 pb-2"
 		data-sidebar-brand-header
 	>
-		<div class="flex min-w-0 items-center gap-2">
-			<Grid2x2 class="h-3.5 w-3.5 shrink-0 text-ink-muted" />
-			<span class="truncate text-[13px] font-semibold tracking-tight text-ink">Lattice</span>
+		<div class="flex min-w-0 items-center">
+			<img
+				src={lattice.theme === 'light'
+					? '/brand/lockup-horizontal-light.svg'
+					: '/brand/lockup-horizontal-dark.svg'}
+				alt="Lattice"
+				width="86"
+				height="30"
+				decoding="async"
+				class="h-[26px] w-auto shrink-0 select-none"
+				data-brand-lockup
+			/>
 		</div>
 
 		<div class="flex shrink-0 items-center gap-1">
@@ -304,14 +315,43 @@
 
 							<button
 								type="button"
+								data-sidebar-ws-menu={ws.id}
+								data-menu-toggle-id="sidebar-ws:{ws.id}"
+								onclick={(e) => {
+									e.stopPropagation();
+									const toggleId = `sidebar-ws:${ws.id}`;
+									if (lattice.contextMenu?.sourceId === toggleId) {
+										lattice.closeContextMenu();
+										return;
+									}
+									const rect = e.currentTarget.getBoundingClientRect();
+									openWorkspaceMenu(
+										new MouseEvent('contextmenu', {
+											clientX: rect.right + 4,
+											clientY: rect.top
+										}),
+										ws,
+										wsIdx,
+										{ sourceId: toggleId }
+									);
+								}}
+								class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover:opacity-100"
+								title="Rename or manage workspace"
+								aria-label="Manage workspace {ws.name}"
+							>
+								<MoreHorizontal class="h-3 w-3" />
+							</button>
+
+							<button
+								type="button"
 								onclick={(e) => {
 									e.stopPropagation();
 									expandedWorkspaces[ws.id] = true;
 									void lattice.createTab('shell', 'shell', 'sh', ws.id);
 								}}
 								data-ws-new-tab={ws.id}
-								class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-dim opacity-0 transition-opacity hover:bg-hover hover:text-ink group-hover:opacity-100 {isWsActive
-									? 'opacity-70'
+								class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover:opacity-100 {isWsActive
+									? 'sm:opacity-70'
 									: ''}"
 								title="New shell tab in {ws.name}"
 								aria-label="New shell tab in {ws.name}"
@@ -416,6 +456,36 @@
 
 												<button
 													type="button"
+													data-sidebar-tab-menu={tab.id}
+													data-menu-toggle-id="sidebar-tab:{tab.id}"
+													onclick={(e) => {
+														e.stopPropagation();
+														const toggleId = `sidebar-tab:${tab.id}`;
+														if (lattice.contextMenu?.sourceId === toggleId) {
+															lattice.closeContextMenu();
+															return;
+														}
+														const rect = e.currentTarget.getBoundingClientRect();
+														openTabMenu(
+															new MouseEvent('contextmenu', {
+																clientX: rect.right + 4,
+																clientY: rect.top
+															}),
+															ws,
+															tab,
+															tabIdx,
+															{ sourceId: toggleId }
+														);
+													}}
+													class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover/tab:opacity-100"
+													title="Rename or manage tab"
+													aria-label="Manage tab {tab.title}"
+												>
+													<MoreHorizontal class="h-3 w-3" />
+												</button>
+
+												<button
+													type="button"
 													onclick={(e) => {
 														e.stopPropagation();
 														lattice.selectTab(ws.id, tab.id);
@@ -449,63 +519,99 @@
 															: pane.model === 'Terminal'
 																? 'shell'
 																: pane.model}
-													<button
-														type="button"
+													<div
+														role="group"
 														draggable="true"
 														ondragstart={(e) =>
 															handleSidebarPaneDragStart(e, ws.id, tab.id, pane.id, paneTarget)}
 														ondragend={() => {
 															lattice.draggingItem = null;
 														}}
-														title="{paneTarget} · {st} · drag to move, right-click to manage"
-														onclick={() => {
-															lattice.focusPane(ws.id, tab.id, pane.id);
-															closeDrawerOnMobile();
-														}}
 														oncontextmenu={(e) => openPaneMenu(e, ws, tab, pane, idx)}
 														data-sidebar-pane={pane.id}
 														data-pane-state={st}
-														class="group/pane flex items-center justify-between gap-1.5 rounded px-1.5 py-0.5 text-left text-[11px] transition-colors {isPaneActive
-															? 'bg-white/[0.06] text-ink'
+														class="group/pane flex items-center justify-between gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors {isPaneActive
+															? 'bg-elevated/80 text-ink'
 															: 'text-ink-dim hover:bg-hover hover:text-ink'}"
 													>
-														<span class="flex min-w-0 items-center gap-1.5">
-															{#if st === 'working'}
-																<Loader2 class="h-2.5 w-2.5 shrink-0 animate-spin text-sky-400" />
-															{:else if st === 'blocked'}
-																<CircleDot class="h-2.5 w-2.5 shrink-0 text-amber-400" />
-															{:else if st === 'error'}
-																<CircleDot class="h-2.5 w-2.5 shrink-0 text-red-400" />
-															{:else if st === 'done'}
-																<CircleDot class="h-2.5 w-2.5 shrink-0 text-emerald-400" />
-															{:else}
-																<Circle class="h-2 w-2 shrink-0 text-ink-dim/70" />
-															{/if}
-															<span class="truncate font-mono text-[10.5px]">{agentLabel}</span>
-														</span>
-
-														<span class="flex shrink-0 items-center gap-1 group-hover/pane:hidden">
-															{#if st !== 'idle'}
-																<span
-																	class="font-mono text-[9.5px] {st === 'working'
-																		? 'text-sky-300'
-																		: st === 'blocked'
-																			? 'text-amber-300'
-																			: st === 'error'
-																				? 'text-red-400'
-																				: 'text-emerald-400'}"
-																>
-																	{st}
-																</span>
-															{/if}
-															<HarnessIcon harness={pane.harness} class="h-2.5 w-2.5 text-ink-dim" />
-														</span>
-														<span
-															class="hidden shrink-0 font-mono text-[9.5px] text-ink-muted group-hover/pane:inline"
+														<button
+															type="button"
+															title="{paneTarget} · {st} · drag to move, right-click to manage"
+															onclick={() => {
+																lattice.focusPane(ws.id, tab.id, pane.id);
+																closeDrawerOnMobile();
+															}}
+															class="flex min-w-0 flex-1 items-center justify-between gap-1.5 text-left"
 														>
-															{paneTarget}
-														</span>
-													</button>
+															<span class="flex min-w-0 items-center gap-1.5">
+																{#if st === 'working'}
+																	<Loader2 class="h-2.5 w-2.5 shrink-0 animate-spin text-sky-400" />
+																{:else if st === 'blocked'}
+																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-amber-400" />
+																{:else if st === 'error'}
+																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-red-400" />
+																{:else if st === 'done'}
+																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-emerald-400" />
+																{:else}
+																	<Circle class="h-2 w-2 shrink-0 text-ink-dim/70" />
+																{/if}
+																<span class="truncate font-mono text-[10.5px]">{agentLabel}</span>
+															</span>
+
+															<span class="flex shrink-0 items-center gap-1 group-hover/pane:hidden">
+																{#if st !== 'idle'}
+																	<span
+																		class="font-mono text-[9.5px] {st === 'working'
+																			? 'text-sky-300'
+																			: st === 'blocked'
+																				? 'text-amber-300'
+																				: st === 'error'
+																					? 'text-red-400'
+																					: 'text-emerald-400'}"
+																	>
+																		{st}
+																	</span>
+																{/if}
+																<HarnessIcon harness={pane.harness} class="h-2.5 w-2.5 text-ink-dim" />
+															</span>
+															<span
+																class="hidden shrink-0 font-mono text-[9.5px] text-ink-muted group-hover/pane:inline"
+															>
+																{paneTarget}
+															</span>
+														</button>
+
+														<button
+															type="button"
+															data-sidebar-pane-menu={pane.id}
+															data-menu-toggle-id="sidebar-pane:{pane.id}"
+															onclick={(e) => {
+																e.stopPropagation();
+																const toggleId = `sidebar-pane:${pane.id}`;
+																if (lattice.contextMenu?.sourceId === toggleId) {
+																	lattice.closeContextMenu();
+																	return;
+																}
+																const rect = e.currentTarget.getBoundingClientRect();
+																openPaneMenu(
+																	new MouseEvent('contextmenu', {
+																		clientX: rect.right + 4,
+																		clientY: rect.top
+																	}),
+																	ws,
+																	tab,
+																	pane,
+																	idx,
+																	{ sourceId: toggleId }
+																);
+															}}
+															class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover/pane:opacity-100"
+															aria-label="Manage {agentLabel}"
+															title="Rename or manage pane"
+														>
+															<MoreHorizontal class="h-3 w-3" />
+														</button>
+													</div>
 												{/each}
 											</div>
 										{/if}
@@ -804,6 +910,21 @@
 				title="Viewers & enrolled devices"
 			>
 				<Users class="h-3.5 w-3.5" />
+			</button>
+
+			<button
+				type="button"
+				onclick={() => lattice.toggleTheme()}
+				data-theme-toggle
+				class="flex h-7 w-7 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
+				aria-label={lattice.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+				title={lattice.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+			>
+				{#if lattice.theme === 'dark'}
+					<Sun class="h-3.5 w-3.5" />
+				{:else}
+					<Moon class="h-3.5 w-3.5" />
+				{/if}
 			</button>
 		</div>
 

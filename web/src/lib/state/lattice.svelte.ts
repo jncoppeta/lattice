@@ -246,6 +246,11 @@ export class LatticeStore {
 				)
 	);
 	zoomPercent = $derived(Math.round((this.terminalFontSize / 13.5) * 100));
+	theme = $state<'dark' | 'light'>(
+		typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light'
+			? 'light'
+			: 'dark'
+	);
 	draggingItem = $state<{
 		kind: 'pane' | 'tab';
 		workspaceId: string;
@@ -482,11 +487,58 @@ export class LatticeStore {
 			}
 		}
 
-		await this.checkAuth();
-		if (this.pairingRequired) return;
+		// Single-RTT fast bootstrap (auth + stripped session + cached machines + viewers in 1 compressed call!)
+		let bootstrapped = false;
+		try {
+			const res = await fetch('/api/bootstrap', { cache: 'no-store' });
+			if (res.status === 401) {
+				const body = (await res.json().catch(() => ({}))) as { auth?: AuthMeState };
+				if (body.auth) {
+					this.authState = body.auth;
+					this.pairingRequired = Boolean(body.auth.pairing_required && !body.auth.authenticated);
+				} else {
+					await this.checkAuth();
+				}
+				if (this.pairingRequired) return;
+			} else if (res.ok) {
+				const boot = (await res.json()) as {
+					auth?: AuthMeState;
+					rev?: number;
+					session?: SessionDoc;
+					viewers?: PresenceViewer[];
+					machines?: { local?: { label?: string }; machines?: Array<Record<string, unknown>> };
+				};
+				if (boot.auth) {
+					this.authState = boot.auth;
+					this.pairingRequired = Boolean(boot.auth.pairing_required && !boot.auth.authenticated);
+					if (this.pairingRequired) return;
+				}
+				if (boot.machines) {
+					this.applyComputersPayload(boot.machines);
+				}
+				if (boot.session) {
+					if (typeof boot.rev === 'number') this.lastSessionRev = boot.rev;
+					this.applySessionDoc(boot.session);
+				}
+				if (Array.isArray(boot.viewers)) {
+					this.viewers = boot.viewers;
+				}
+				bootstrapped = true;
+			}
+		} catch {
+			/* fall through to legacy multi-step connect */
+		}
 
-		await this.loadComputers();
-		await this.refresh();
+		if (!bootstrapped) {
+			await this.checkAuth();
+			if (this.pairingRequired) return;
+			await this.loadComputers();
+			await this.refresh();
+		} else {
+			// Background-refresh upstream machines silently after paint
+			void this.loadComputers();
+		}
+
 		initAgentChimeAudio();
 		this.connectPresence();
 		this.ensureFallbackRefreshLoop();
@@ -1003,67 +1055,79 @@ export class LatticeStore {
 		this.showToast('Revoked device');
 	}
 
+	private applyComputersPayload(body: {
+		local?: {
+			label?: string;
+			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
+			daemon_ok?: boolean;
+			latency_ms?: number | null;
+			last_error?: string | null;
+			last_seen_at?: number | null;
+		};
+		machines?: Array<Record<string, unknown>>;
+	}) {
+		const now = Date.now();
+		const remote: Computer[] = ((body.machines || []) as Array<{
+			id: string;
+			label: string;
+			mode: string;
+			ssh?: string;
+			endpoint?: string;
+			tunnel_open?: boolean;
+			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
+			daemon_ok?: boolean;
+			latency_ms?: number | null;
+			last_error?: string | null;
+			retry_in_ms?: number | null;
+			last_seen_at?: number | null;
+		}>).map((machine) => ({
+			id: machine.id,
+			label: machine.label,
+			tunnelId: machine.mode === 'ssh' ? machine.ssh || 'ssh' : machine.endpoint || 'opentunnel',
+			isLocal: false,
+			mode: machine.mode === 'ssh' ? 'ssh' : 'opentunnel',
+			tunnelOpen: machine.tunnel_open,
+			status: machine.status ?? (machine.tunnel_open ? 'connected' : 'offline'),
+			daemonOk: machine.daemon_ok,
+			latencyMs: machine.latency_ms ?? null,
+			lastError: machine.last_error ?? null,
+			retryInMs: machine.retry_in_ms ?? null,
+			retryDeadlineAt: machine.retry_in_ms != null ? now + machine.retry_in_ms : null,
+			lastSeenAt: machine.last_seen_at ?? null
+		}));
+		const host = typeof window !== 'undefined' ? window.location.host : '';
+		const isLoopback = !host || /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host);
+		const isOpenTunnel = /opentunnel/i.test(host);
+		const localLabel =
+			typeof body.local?.label === 'string' && body.local.label.trim()
+				? body.local.label.trim()
+				: 'This computer';
+		this.computers = [
+			{
+				id: 'local',
+				label: localLabel,
+				tunnelId: isLoopback ? '127.0.0.1:7327' : host,
+				isLocal: true,
+				mode: isOpenTunnel ? 'opentunnel' : 'local',
+				tunnelOpen: true,
+				status: body.local?.status ?? 'connected',
+				daemonOk: body.local?.daemon_ok ?? true,
+				latencyMs: body.local?.latency_ms ?? null,
+				lastError: body.local?.last_error ?? null,
+				lastSeenAt: body.local?.last_seen_at ?? null
+			},
+			...remote
+		];
+		if (!this.computers.some((c) => c.id === this.activeComputerId)) {
+			this.activeComputerId = 'local';
+		}
+	}
+
 	async loadComputers() {
 		try {
 			const res = await fetch('/api/machines');
 			const body = await res.json();
-			const now = Date.now();
-			const remote: Computer[] = (body.machines || []).map(
-				(machine: {
-					id: string;
-					label: string;
-					mode: string;
-					ssh?: string;
-					endpoint?: string;
-					tunnel_open?: boolean;
-					status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
-					daemon_ok?: boolean;
-					latency_ms?: number | null;
-					last_error?: string | null;
-					retry_in_ms?: number | null;
-					last_seen_at?: number | null;
-				}) => ({
-					id: machine.id,
-					label: machine.label,
-					tunnelId: machine.mode === 'ssh' ? machine.ssh || 'ssh' : machine.endpoint || 'opentunnel',
-					isLocal: false,
-					mode: machine.mode === 'ssh' ? 'ssh' : 'opentunnel',
-					tunnelOpen: machine.tunnel_open,
-					status: machine.status ?? (machine.tunnel_open ? 'connected' : 'offline'),
-					daemonOk: machine.daemon_ok,
-					latencyMs: machine.latency_ms ?? null,
-					lastError: machine.last_error ?? null,
-					retryInMs: machine.retry_in_ms ?? null,
-					retryDeadlineAt: machine.retry_in_ms != null ? now + machine.retry_in_ms : null,
-					lastSeenAt: machine.last_seen_at ?? null
-				})
-			);
-			const host = typeof window !== 'undefined' ? window.location.host : '';
-			const isLoopback = !host || /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host);
-			const isOpenTunnel = /opentunnel/i.test(host);
-			const localLabel =
-				typeof body.local?.label === 'string' && body.local.label.trim()
-					? body.local.label.trim()
-					: 'This computer';
-			this.computers = [
-				{
-					id: 'local',
-					label: localLabel,
-					tunnelId: isLoopback ? '127.0.0.1:7327' : host,
-					isLocal: true,
-					mode: isOpenTunnel ? 'opentunnel' : 'local',
-					tunnelOpen: true,
-					status: body.local?.status ?? 'connected',
-					daemonOk: body.local?.daemon_ok ?? true,
-					latencyMs: body.local?.latency_ms ?? null,
-					lastError: body.local?.last_error ?? null,
-					lastSeenAt: body.local?.last_seen_at ?? null
-				},
-				...remote
-			];
-			if (!this.computers.some((c) => c.id === this.activeComputerId)) {
-				this.activeComputerId = 'local';
-			}
+			this.applyComputersPayload(body);
 		} catch (err) {
 			this.showToast(err instanceof Error ? err.message : 'computers unavailable');
 		}
@@ -1506,6 +1570,27 @@ export class LatticeStore {
 		}
 	}
 
+	setTheme(mode: 'dark' | 'light') {
+		this.theme = mode;
+		if (typeof document !== 'undefined') {
+			document.documentElement.dataset.theme = mode;
+			document.documentElement.classList.toggle('dark', mode === 'dark');
+			const meta = document.querySelector('meta[name="theme-color"]:not([media])') as HTMLMetaElement | null;
+			if (meta) meta.content = mode === 'light' ? '#FFFFFF' : '#000000';
+		}
+		if (typeof localStorage !== 'undefined') {
+			try {
+				localStorage.setItem('lattice.theme', mode);
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+
+	toggleTheme() {
+		this.setTheme(this.theme === 'dark' ? 'light' : 'dark');
+	}
+
 	zoomIn() {
 		this.setTerminalFontSize(this.terminalFontSize + 1.5);
 	}
@@ -1689,12 +1774,16 @@ export class LatticeStore {
 	async renameWorkspace(workspaceId: string, name: string) {
 		const trimmed = name.trim();
 		if (!trimmed) return;
+		const ws = this.workspaces.find((w) => w.id === workspaceId);
+		const prevName = ws?.name;
+		if (ws) ws.name = trimmed;
 		try {
 			const prevRev = this.lastSessionRev;
 			await this.rpc('session.workspace.rename', { workspace_id: workspaceId, name: trimmed });
 			await this.syncAfterMutation(prevRev);
 			this.showToast(`Renamed workspace to ${trimmed}`);
 		} catch (err) {
+			if (ws && prevName !== undefined) ws.name = prevName;
 			this.showToast(err instanceof Error ? err.message : 'could not rename workspace');
 		}
 	}
@@ -1752,6 +1841,10 @@ export class LatticeStore {
 	async renameTab(workspaceId: string, tabId: string, name: string) {
 		const trimmed = name.trim();
 		if (!trimmed) return;
+		const ws = this.workspaces.find((w) => w.id === workspaceId);
+		const tab = ws?.tabs.find((t) => t.id === tabId);
+		const prevTitle = tab?.title;
+		if (tab) tab.title = trimmed;
 		try {
 			const prevRev = this.lastSessionRev;
 			await this.rpc('session.tab.rename', {
@@ -1762,6 +1855,7 @@ export class LatticeStore {
 			await this.syncAfterMutation(prevRev);
 			this.showToast(`Renamed to ${trimmed}`);
 		} catch (err) {
+			if (tab && prevTitle !== undefined) tab.title = prevTitle;
 			this.showToast(err instanceof Error ? err.message : 'could not rename tab');
 		}
 	}
@@ -1853,6 +1947,20 @@ export class LatticeStore {
 
 	async renamePane(target: string, name: string) {
 		const trimmed = name.trim();
+		// Optimistic 0ms update across sidebar, pane header, and agents list
+		let matchedPane: Pane | null = null;
+		let prevName: string | undefined;
+		for (const ws of this.workspaces) {
+			for (const tab of ws.tabs) {
+				for (const pn of tab.panes) {
+					if (pn.id === target || `${ws.code}:${tab.code}:${pn.code}` === target) {
+						matchedPane = pn;
+						prevName = pn.name;
+						pn.name = trimmed || undefined;
+					}
+				}
+			}
+		}
 		try {
 			const prevRev = this.lastSessionRev;
 			await this.rpc('session.pane.rename', {
@@ -1863,6 +1971,7 @@ export class LatticeStore {
 			await this.syncAfterMutation(prevRev);
 			this.showToast(trimmed ? `Named pane "${trimmed}"` : 'Reset pane to auto harness name');
 		} catch (err) {
+			if (matchedPane) matchedPane.name = prevName;
 			this.showToast(err instanceof Error ? err.message : 'could not rename pane');
 		}
 	}

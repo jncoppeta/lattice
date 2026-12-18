@@ -7,12 +7,12 @@
 		copyToClipboard,
 		decodeOsc52Payload,
 		extractClipboardFiles,
-		formatTerminalAttachmentPaths,
 		prepareTerminalPaste,
 		restoreParagraphBreaks,
 		shouldPreferClipboardFiles,
-		uploadAttachmentFile
+		uploadAttachmentBatch
 	} from '$lib/terminal/clipboard';
+	import { collectDroppedFiles } from '$lib/terminal/zip-bundle';
 	import {
 		applyModifiersToData,
 		emptyLatch,
@@ -87,7 +87,62 @@
 	let fitAndFocusFn: ((force?: boolean) => void) | null = null;
 	let refreshScreenFn: (() => void) | null = null;
 	let setObservingFn: ((observing: boolean) => void) | null = null;
+	const XTERM_DARK_THEME = {
+		background: '#0c0c0c',
+		foreground: '#e5e5e5',
+		cursor: '#e5e5e5',
+		cursorAccent: '#0c0c0c',
+		selectionBackground: 'rgba(148, 163, 184, 0.34)',
+		scrollbarSliderBackground: 'rgba(255, 255, 255, 0.16)',
+		scrollbarSliderHoverBackground: 'rgba(255, 255, 255, 0.3)',
+		scrollbarSliderActiveBackground: 'rgba(255, 255, 255, 0.4)',
+		black: '#1a1a1a',
+		red: '#f87171',
+		green: '#4ade80',
+		yellow: '#facc15',
+		blue: '#60a5fa',
+		magenta: '#c084fc',
+		cyan: '#22d3ee',
+		white: '#e5e5e5',
+		brightBlack: '#525252',
+		brightRed: '#fca5a5',
+		brightGreen: '#86efac',
+		brightYellow: '#fde047',
+		brightBlue: '#93c5fd',
+		brightMagenta: '#d8b4fe',
+		brightCyan: '#67e8f9',
+		brightWhite: '#ffffff'
+	};
+
+	const XTERM_LIGHT_THEME = {
+		background: '#ffffff',
+		foreground: '#141414',
+		cursor: '#141414',
+		cursorAccent: '#ffffff',
+		selectionBackground: 'rgba(15, 23, 42, 0.18)',
+		scrollbarSliderBackground: 'rgba(0, 0, 0, 0.18)',
+		scrollbarSliderHoverBackground: 'rgba(0, 0, 0, 0.32)',
+		scrollbarSliderActiveBackground: 'rgba(0, 0, 0, 0.44)',
+		black: '#141414',
+		red: '#dc2626',
+		green: '#15803d',
+		yellow: '#a16207',
+		blue: '#2563eb',
+		magenta: '#9333ea',
+		cyan: '#0e7490',
+		white: '#737373',
+		brightBlack: '#525252',
+		brightRed: '#ef4444',
+		brightGreen: '#16a34a',
+		brightYellow: '#ca8a04',
+		brightBlue: '#3b82f6',
+		brightMagenta: '#a855f7',
+		brightCyan: '#0891b2',
+		brightWhite: '#0a0a0a'
+	};
+
 	let setFontSizeFn: ((size: number) => void) | null = null;
+	let setThemeFn: ((mode: 'dark' | 'light') => void) | null = null;
 	let syncMouseModesFn: ((program: string) => void) | null = null;
 	let focusFn: (() => void) | null = null;
 	let blurFn: (() => void) | null = null;
@@ -126,6 +181,10 @@
 	$effect(() => {
 		const prog = pane.agent;
 		syncMouseModesFn?.(prog);
+	});
+
+	$effect(() => {
+		setThemeFn?.(lattice.theme);
 	});
 
 	$effect(() => {
@@ -385,33 +444,18 @@
 
 		const attachFiles = async (files: File[]) => {
 			if (!files.length || !term) return;
-			const paths: string[] = [];
 			try {
-				for (const file of files) {
-					const showProgress = (file.size || 0) >= 1024 * 1024;
-					let lastShownPct = -1;
-					const uploaded = await uploadAttachmentFile(file, {
-						prefix: lattice.apiPrefix(),
-						cwd: pane.cwd,
-						seatId: pane.id,
-						onProgress: (pct) => {
-							if (!showProgress || pct >= 100) return;
-							if (pct - lastShownPct >= 15 || lastShownPct < 0) {
-								lastShownPct = pct;
-								lattice.showToast(`Uploading ${file.name || 'file'} (${pct}%)`);
-							}
-						}
-					});
-					paths.push(uploaded.path);
-				}
-				if (disposed || paths.length === 0) return;
-				const formatted = formatTerminalAttachmentPaths(paths);
-				const payload = prepareTerminalPaste(formatted, term.modes.bracketedPasteMode);
+				const res = await uploadAttachmentBatch(files, {
+					prefix: lattice.apiPrefix(),
+					cwd: pane.cwd,
+					seatId: pane.id,
+					onStatus: (msg) => lattice.showToast(msg)
+				});
+				if (disposed || !res.promptText) return;
+				const payload = prepareTerminalPaste(res.promptText, term.modes.bracketedPasteMode);
 				sendInput(payload);
 				term.focus();
-				lattice.showToast(
-					paths.length === 1 ? `Attached ${files[0].name || 'file'}` : `Attached ${paths.length} files`
-				);
+				lattice.showToast(res.toastSummary || `Attached ${res.fileCount} files`);
 			} catch (err) {
 				lattice.showToast(err instanceof Error ? err.message : 'Attachment upload failed');
 			}
@@ -521,16 +565,19 @@
 			event.preventDefault();
 			draggingFiles = false;
 			if (!event.dataTransfer || !term) return;
-			const files = Array.from(event.dataTransfer.files);
-			if (files.length > 0) {
-				void attachFiles(files);
-				return;
-			}
-			const text = event.dataTransfer.getData('text/plain');
-			if (text) {
-				sendInput(prepareTerminalPaste(text, term.modes.bracketedPasteMode));
-				term.focus();
-			}
+			const dt = event.dataTransfer;
+			const plainText = dt.getData('text/plain');
+			void collectDroppedFiles(dt).then((files) => {
+				if (disposed || !term) return;
+				if (files.length > 0) {
+					void attachFiles(files);
+					return;
+				}
+				if (plainText) {
+					sendInput(prepareTerminalPaste(plainText, term.modes.bracketedPasteMode));
+					term.focus();
+				}
+			});
 		};
 
 		const connectSocket = () => {
@@ -548,11 +595,19 @@
 					const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
 					const prefix = lattice.apiPrefix();
 					const observeParam = startObserving ? '&observe=1' : '';
-					return `${proto}//${location.host}/${`${prefix}ws/raw`.replace(/^\//, '')}?seat_id=${encodeURIComponent(pane.id)}&cols=${cols}&rows=${rows}${observeParam}`;
+					return `${proto}//${location.host}/${`${prefix}ws/raw`.replace(/^\//, '')}?seat_id=${encodeURIComponent(pane.id)}&cols=${cols}&rows=${rows}${observeParam}&binary=1`;
 				},
 				isVisible: () => isEffectivelyVisible(),
 				supportsPing: true,
 				permanentCloseCodes: [1008, 4004],
+				onBinaryMessage: (buf) => {
+					if (disposed || !term) return;
+					const text = binaryDecoder.decode(buf, { stream: true });
+					if (!text) return;
+					if (outputCoalescer) outputCoalescer.push(text);
+					else term.write(text);
+					if (!isEffectivelyVisible()) dirtyWhileHidden = true;
+				},
 				onStateChange: (snap) => {
 					if (disposed) return;
 					wsState = snap.state;
@@ -681,6 +736,7 @@
 			const { Terminal, FitAddon, WebLinksAddon } = await loadXtermBundle();
 			if (disposed) return;
 
+			const binaryDecoder = new TextDecoder('utf-8', { fatal: false });
 			term = new Terminal({
 				fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
 				fontSize: lattice.terminalFontSize,
@@ -691,32 +747,7 @@
 				allowProposedApi: true,
 				macOptionClickForcesSelection: true,
 				rightClickSelectsWord: false,
-				theme: {
-					background: '#0c0c0c',
-					foreground: '#e5e5e5',
-					cursor: '#e5e5e5',
-					cursorAccent: '#0c0c0c',
-					selectionBackground: 'rgba(148, 163, 184, 0.34)',
-					scrollbarSliderBackground: 'rgba(255, 255, 255, 0.16)',
-					scrollbarSliderHoverBackground: 'rgba(255, 255, 255, 0.3)',
-					scrollbarSliderActiveBackground: 'rgba(255, 255, 255, 0.4)',
-					black: '#1a1a1a',
-					red: '#f87171',
-					green: '#4ade80',
-					yellow: '#facc15',
-					blue: '#60a5fa',
-					magenta: '#c084fc',
-					cyan: '#22d3ee',
-					white: '#e5e5e5',
-					brightBlack: '#525252',
-					brightRed: '#fca5a5',
-					brightGreen: '#86efac',
-					brightYellow: '#fde047',
-					brightBlue: '#93c5fd',
-					brightMagenta: '#d8b4fe',
-					brightCyan: '#67e8f9',
-					brightWhite: '#ffffff'
-				}
+				theme: lattice.theme === 'light' ? XTERM_LIGHT_THEME : XTERM_DARK_THEME
 			});
 
 			fitAddon = new FitAddon();
@@ -1066,6 +1097,11 @@
 					lastFittedHost = { w: 0, h: 0 };
 					fitNow(true);
 				}
+			};
+			setThemeFn = (mode: 'dark' | 'light') => {
+				if (!term || disposed) return;
+				term.options.theme = mode === 'light' ? XTERM_LIGHT_THEME : XTERM_DARK_THEME;
+				if (term.rows > 0) term.refresh(0, term.rows - 1);
 			};
 			focusFn = () => {
 				if (!term) return;

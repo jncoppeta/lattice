@@ -3,6 +3,7 @@ import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { handler } from './build/handler.js'
 import {
 	conflictErrorMessage,
@@ -227,11 +228,36 @@ async function fetchUpstreamMachines() {
 	}
 }
 
-function sendJson(res, status, body) {
-	const raw = JSON.stringify(body)
+function sendJson(res, status, body, req = null) {
+	const raw = Buffer.from(JSON.stringify(body), 'utf8')
+	const ae = req ? String(req.headers['accept-encoding'] || '') : ''
+	if (raw.length >= 1024 && ae.includes('br')) {
+		const compressed = zlib.brotliCompressSync(raw, {
+			params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 }
+		})
+		res.writeHead(status, {
+			'content-type': 'application/json',
+			'content-encoding': 'br',
+			vary: 'Accept-Encoding',
+			'content-length': compressed.length
+		})
+		res.end(compressed)
+		return
+	}
+	if (raw.length >= 1024 && ae.includes('gzip')) {
+		const compressed = zlib.gzipSync(raw, { level: 5 })
+		res.writeHead(status, {
+			'content-type': 'application/json',
+			'content-encoding': 'gzip',
+			vary: 'Accept-Encoding',
+			'content-length': compressed.length
+		})
+		res.end(compressed)
+		return
+	}
 	res.writeHead(status, {
 		'content-type': 'application/json',
-		'content-length': Buffer.byteLength(raw)
+		'content-length': raw.length
 	})
 	res.end(raw)
 }
@@ -656,6 +682,59 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 
+		// Single-RTT fast boot endpoint (auth + stripped session + cached machines + viewers in 1 compressed JSON!)
+		if (url.pathname === '/api/bootstrap' && req.method === 'GET') {
+			const [sessionDoc, saved] = await Promise.all([
+				controlBus.getUiSession(),
+				Promise.resolve(readTunnels())
+			])
+			const states = machineSupervisor.snapshot()
+			const extra = saved.map((item) => {
+				const mode = machineMode(item)
+				const rt = states[item.id]
+				return {
+					id: item.id,
+					label: item.label,
+					mode,
+					ssh: item.ssh,
+					endpoint: item.endpoint,
+					enabled: true,
+					status: rt?.status || 'reconnecting',
+					tunnel_open: rt ? rt.tunnel_open : false,
+					daemon_ok: rt ? rt.daemon_ok : false,
+					latency_ms: rt?.latency_ms ?? null,
+					last_error: rt?.last_error ?? null,
+					retry_in_ms: rt?.retry_in_ms ?? null,
+					last_seen_at: rt?.last_seen_at ?? null
+				}
+			})
+			const localRt = states.local
+			res.setHeader('cache-control', 'no-store')
+			sendJson(
+				res,
+				200,
+				{
+					auth: reqAuth,
+					rev: controlBus.getSessionRev(),
+					session: sessionDoc,
+					viewers: presence.snapshotViewers(),
+					machines: {
+						local: {
+							id: 'local',
+							label: readLocalMachineLabel(),
+							status: localRt?.status || 'connected',
+							daemon_ok: localRt ? localRt.daemon_ok : true,
+							latency_ms: localRt?.latency_ms ?? null,
+							last_error: localRt?.last_error ?? null,
+							last_seen_at: localRt?.last_seen_at ?? null
+						},
+						machines: extra
+					}
+				},
+				req
+			)
+			return
+		}
 		if (url.pathname === '/api/devices' && req.method === 'GET') {
 			const listed = devices.listDevices(reqAuth?.device?.id || null)
 			const enriched = listed.devices.map((d) => ({
@@ -875,8 +954,13 @@ const server = http.createServer(async (req, res) => {
 			const contentType =
 				url.searchParams.get('content_type') ||
 				String(req.headers['x-file-type'] || req.headers['content-type'] || 'application/octet-stream')
-			const saved = await saveAttachmentStream(req, { cwd, name, contentType })
-			sendJson(res, 201, saved)
+			const saved = await saveAttachmentStream(req, {
+				cwd,
+				name,
+				contentType,
+				extractZip: url.searchParams.get('extract_zip') === '1'
+			})
+			sendJson(res, 201, saved, req)
 			return
 		}
 		// Chunked binary streaming upload (512 KiB chunks: lossless up to 512 MiB through ANY 1m proxy!)
@@ -899,7 +983,8 @@ const server = http.createServer(async (req, res) => {
 				cwd,
 				name: payload.name,
 				contentType: payload.content_type || payload.contentType || '',
-				totalSize: payload.size ?? payload.total_size ?? 0
+				totalSize: payload.size ?? payload.total_size ?? 0,
+				extractZip: Boolean(payload.extract_zip)
 			})
 			sendJson(res, 201, started)
 			return
@@ -916,8 +1001,12 @@ const server = http.createServer(async (req, res) => {
 				return
 			}
 			if (sub === 'finish' && req.method === 'POST') {
-				const saved = finishChunkedUpload(uploadId)
-				sendJson(res, 201, saved)
+				const saved = finishChunkedUpload(uploadId, {
+					extractZip: url.searchParams.has('extract_zip')
+						? url.searchParams.get('extract_zip') === '1'
+						: undefined
+				})
+				sendJson(res, 201, saved, req)
 				return
 			}
 			if (!sub && req.method === 'DELETE') {
@@ -1240,8 +1329,12 @@ const server = http.createServer(async (req, res) => {
 				return
 			}
 			try {
-				const result = await controlBus.dispatch(parsed.method, parsed.params || {})
-				sendJson(res, 200, { jsonrpc: '2.0', id: parsed.id ?? 1, result })
+				const rawResult = await controlBus.dispatch(parsed.method, parsed.params || {})
+				const result =
+					parsed.method === 'session.get' && parsed.params?.include_screens !== true
+						? controlBus.stripScreensForUi(rawResult)
+						: rawResult
+				sendJson(res, 200, { jsonrpc: '2.0', id: parsed.id ?? 1, result }, req)
 			} catch (err) {
 				const isConflict = err?.code === 'VIEWER_CONFLICT' || err?.status === 409
 				sendJson(res, isConflict ? 409 : 400, {
@@ -1451,6 +1544,15 @@ const server = http.createServer(async (req, res) => {
 		if (!res.headersSent) sendJson(res, 500, { error: 'ui proxy failed' })
 		return
 	}
+	if (
+		req.method === 'GET' &&
+		(url.pathname.startsWith('/brand/') ||
+			/^\/(?:favicon|apple-touch-icon|android-chrome|maskable-icon|mstile|safari-pinned-tab|og-image|twitter-card|site\.webmanifest|browserconfig\.xml)/.test(
+				url.pathname
+			))
+	) {
+		res.setHeader('cache-control', 'public, max-age=604800, stale-while-revalidate=86400')
+	}
 	handler(req, res, () => sendJson(res, 404, { error: 'not found' }))
 })
 
@@ -1501,11 +1603,13 @@ server.on('upgrade', async (req, socket, head) => {
 		const cols = Number(url.searchParams.get('cols') || 120)
 		const rows = Number(url.searchParams.get('rows') || 36)
 		const observe = url.searchParams.get('observe') === '1'
+		const binary = url.searchParams.get('binary') === '1'
 		handleRawPtyWs(req, socket, head, {
 			seatId,
 			cols,
 			rows,
 			observe,
+			binary,
 			detectLiveProgram: async (sid) => {
 				const fast = detectLiveSeatProgramFast(sid)
 				if (fast && fast.live_program && fast.live_program !== 'sh') return fast.live_program

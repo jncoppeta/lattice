@@ -61,6 +61,14 @@
 				run: () => lattice.copyScreen()
 			},
 			{
+				id: 'act-theme',
+				label: lattice.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode',
+				hint: 'theme',
+				group: 'Actions',
+				icon: 'workspace',
+				run: () => lattice.toggleTheme()
+			},
+			{
 				id: 'act-tunnel',
 				label: 'Add computer (SSH or OpenTunnel)',
 				hint: 'opentunnel',

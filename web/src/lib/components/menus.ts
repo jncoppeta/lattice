@@ -1,7 +1,12 @@
 import type { Agent, Computer, ContextMenuItem, Pane, Tab, WorkspaceItem } from '$lib/types';
 import { lattice } from '$lib/state/lattice.svelte';
 
-export function openWorkspaceMenu(e: MouseEvent, ws: WorkspaceItem, idx: number) {
+export function openWorkspaceMenu(
+	e: MouseEvent,
+	ws: WorkspaceItem,
+	idx: number,
+	extras?: { sourceId?: string }
+) {
 	e.preventDefault();
 	e.stopPropagation();
 	const canMoveUp = idx > 0;
@@ -76,11 +81,18 @@ export function openWorkspaceMenu(e: MouseEvent, ws: WorkspaceItem, idx: number)
 		y: e.clientY,
 		title: ws.name,
 		subtitle: ws.code,
+		sourceId: extras?.sourceId,
 		items
 	});
 }
 
-export function openTabMenu(e: MouseEvent, ws: WorkspaceItem, tab: Tab, idx: number) {
+export function openTabMenu(
+	e: MouseEvent,
+	ws: WorkspaceItem,
+	tab: Tab,
+	idx: number,
+	extras?: { sourceId?: string }
+) {
 	e.preventDefault();
 	e.stopPropagation();
 	const canMoveLeft = idx > 0;
@@ -178,6 +190,7 @@ export function openTabMenu(e: MouseEvent, ws: WorkspaceItem, tab: Tab, idx: num
 		y: e.clientY,
 		title: tab.title,
 		subtitle: `${ws.code}:${tab.code}`,
+		sourceId: extras?.sourceId,
 		items
 	});
 }
@@ -209,16 +222,15 @@ export function openPaneMenu(
 		},
 		{
 			id: 'pane-rename',
-			label: pane.name ? 'Rename pane label' : 'Assign pane name',
+			label: pane.name ? 'Rename pane' : 'Rename pane',
 			onSelect: () => {
 				const autoLabel = pane.model === 'Terminal' ? 'shell' : pane.model;
 				lattice.openPromptDialog({
-					title: 'Assign permanent pane name',
-					label: 'Pane name / label',
-					description: `Persists across restarts and is searchable from CLI & palette. Leave blank to auto-label (${autoLabel}).`,
+					title: 'Rename pane',
+					label: 'Pane name',
 					value: pane.name || '',
 					placeholder: `Auto (${autoLabel})`,
-					confirmLabel: 'Save',
+					confirmLabel: 'Rename',
 					allowEmpty: true,
 					onConfirm: (next) => lattice.renamePane(target, next)
 				});
@@ -377,13 +389,13 @@ export function openPaneMenu(
 	});
 }
 
-export function openAgentMenu(e: MouseEvent, agent: Agent) {
+export function openAgentMenu(e: MouseEvent, agent: Agent, extras?: { sourceId?: string }) {
 	const ws = lattice.workspaces.find((w) => w.id === agent.workspaceId);
 	const tab = ws?.tabs.find((t) => t.id === agent.tabId);
 	const paneIdx = tab?.panes.findIndex((p) => p.id === agent.paneId) ?? -1;
 	const pane = paneIdx >= 0 && tab ? tab.panes[paneIdx] : undefined;
 	if (!ws || !tab || !pane) return;
-	openPaneMenu(e, ws, tab, pane, paneIdx);
+	openPaneMenu(e, ws, tab, pane, paneIdx, extras);
 }
 
 export function openComputerMenu(e: MouseEvent, comp: Computer) {

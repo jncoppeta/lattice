@@ -377,7 +377,9 @@ export function createControlBus({
 	const PROC_ENRICH_MIN_INTERVAL_MS = 600
 	const initialLayoutState = loadLayoutState()
 	loadSeededSeatPids(initialLayoutState.seat_pids)
-	/** @type {Map<string, { layout?: string, ratios?: number[], grid_ratios?: { col: number, col_bottom: number, row: number }, zoomedPane?: string | null }>} */
+	/** @type {Map<string, { name?: string }>} */
+	const workspaceLayoutMeta = new Map(Object.entries(initialLayoutState.workspaces || {}))
+	/** @type {Map<string, { name?: string, layout?: string, ratios?: number[], grid_ratios?: { col: number, col_bottom: number, row: number }, zoomedPane?: string | null }>} */
 	const tabLayoutMeta = new Map(Object.entries(initialLayoutState.tabs || {}))
 	/** @type {Map<string, { lens?: string, cols?: number, rows?: number, name?: string }>} */
 	const paneLayoutMeta = new Map(Object.entries(initialLayoutState.panes || {}))
@@ -390,12 +392,31 @@ export function createControlBus({
 			saveLayoutState({
 				version: 1,
 				ui: { ...uiLayoutMeta },
+				workspaces: Object.fromEntries(workspaceLayoutMeta.entries()),
 				tabs: Object.fromEntries(tabLayoutMeta.entries()),
 				panes: Object.fromEntries(paneLayoutMeta.entries()),
 				seat_pids: exportSeatPids()
 			})
 		} catch {
 			/* ignore persistence errors in read-only test dirs */
+		}
+	}
+
+	/**
+	 * Lightweight projection of SessionDoc for WebUI HTTP/WS pushes: strips redundant `pane.screen`
+	 * arrays (~8x smaller payload; live screens stream over binary `/ws/raw`).
+	 */
+	function stripScreensForUi(doc) {
+		if (!doc || !Array.isArray(doc.workspaces)) return doc
+		return {
+			...doc,
+			workspaces: doc.workspaces.map((ws) => ({
+				...ws,
+				tabs: (ws.tabs || []).map((tab) => ({
+					...tab,
+					panes: (tab.panes || []).map(({ screen: _screen, ...rest }) => rest)
+				}))
+			}))
 		}
 	}
 	/** @type {Set<net.Socket>} */
@@ -517,9 +538,12 @@ export function createControlBus({
 		}
 		doc.ui = { ...uiLayoutMeta }
 		for (const ws of doc.workspaces) {
+			const wsMeta = workspaceLayoutMeta.get(ws.id)
+			if (wsMeta?.name) ws.name = wsMeta.name
 			for (const tab of ws.tabs || []) {
 				const meta = tabLayoutMeta.get(`${ws.id}:${tab.id}`)
 				if (meta) {
+					if (meta.name) tab.name = meta.name
 					if (meta.layout) tab.layout = meta.layout
 					if (Array.isArray(meta.ratios) && meta.ratios.length > 0) tab.ratios = meta.ratios
 					if (meta.grid_ratios) tab.grid_ratios = { ...meta.grid_ratios }
@@ -652,7 +676,7 @@ export function createControlBus({
 		if (presence && typeof presence.broadcastSessionSnapshot === 'function') {
 			try {
 				if (!doc) doc = await getEnrichedSession({ fresh: true, skipProc: true })
-				presence.broadcastSessionSnapshot(doc, { rev: sessionRev, event, focusTarget })
+				presence.broadcastSessionSnapshot(stripScreensForUi(doc), { rev: sessionRev, event, focusTarget })
 			} catch {
 				/* ignore transient daemon error */
 			}
@@ -751,12 +775,27 @@ export function createControlBus({
 		const targetWsIdFor = (q) => (q ? resolveWorkspaceInDoc(doc, q, false)?.id || q : undefined)
 		let result
 		switch (method) {
-			case 'session.workspace.rename':
-				result = renameWorkspaceInDoc(doc, wsIdFor(params.workspace_id || params.workspace), params.name)
+			case 'session.workspace.rename': {
+				const targetWsId = wsIdFor(params.workspace_id || params.workspace)
+				result = renameWorkspaceInDoc(doc, targetWsId, params.name)
+				if (result?.workspace_id && result?.name) {
+					workspaceLayoutMeta.set(result.workspace_id, {
+						...(workspaceLayoutMeta.get(result.workspace_id) || {}),
+						name: result.name
+					})
+					persistLayoutState()
+				}
 				break
-			case 'session.workspace.close':
-				result = closeWorkspaceInDoc(doc, wsIdFor(params.workspace_id || params.workspace))
+			}
+			case 'session.workspace.close': {
+				const targetWsId = wsIdFor(params.workspace_id || params.workspace)
+				result = closeWorkspaceInDoc(doc, targetWsId)
+				if (result?.workspace_id) {
+					workspaceLayoutMeta.delete(result.workspace_id)
+					persistLayoutState()
+				}
 				break
+			}
 			case 'session.workspace.move':
 				result = moveWorkspaceInDoc(
 					doc,
@@ -766,21 +805,25 @@ export function createControlBus({
 				break
 			case 'session.tab.rename': {
 				const resolved = resolveTabInDoc(doc, params.workspace_id || params.workspace, params.tab_id || params.tab)
-				result = renameTabInDoc(
-					doc,
-					resolved?.ws.id || wsIdFor(params.workspace_id),
-					resolved?.tab.id || params.tab_id,
-					params.name
-				)
+				const resolvedWsId = resolved?.ws.id || wsIdFor(params.workspace_id)
+				const resolvedTabId = resolved?.tab.id || params.tab_id
+				result = renameTabInDoc(doc, resolvedWsId, resolvedTabId, params.name)
+				if (result?.workspace_id && result?.tab_id && result?.name) {
+					const key = `${result.workspace_id}:${result.tab_id}`
+					tabLayoutMeta.set(key, { ...(tabLayoutMeta.get(key) || {}), name: result.name })
+					persistLayoutState()
+				}
 				break
 			}
 			case 'session.tab.close': {
 				const resolved = resolveTabInDoc(doc, params.workspace_id || params.workspace, params.tab_id || params.tab)
-				result = closeTabInDoc(
-					doc,
-					resolved?.ws.id || wsIdFor(params.workspace_id),
-					resolved?.tab.id || params.tab_id
-				)
+				const resolvedWsId = resolved?.ws.id || wsIdFor(params.workspace_id)
+				const resolvedTabId = resolved?.tab.id || params.tab_id
+				result = closeTabInDoc(doc, resolvedWsId, resolvedTabId)
+				if (result?.workspace_id && result?.tab_id) {
+					tabLayoutMeta.delete(`${result.workspace_id}:${result.tab_id}`)
+					persistLayoutState()
+				}
 				break
 			}
 			case 'session.tab.move': {
@@ -2824,6 +2867,8 @@ export function createControlBus({
 	return {
 		dispatch,
 		getEnrichedSession,
+		getUiSession: async (opts = {}) => stripScreensForUi(await getEnrichedSession(opts)),
+		stripScreensForUi,
 		publishSessionChange,
 		notifyProgramChanged,
 		startBusSocket,

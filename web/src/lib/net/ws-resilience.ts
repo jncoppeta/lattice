@@ -69,6 +69,8 @@ export interface ResilientWsOptions {
 	onOpen?: (info: { reconnected: boolean }) => void;
 	onClose?: (ev: { code: number; reason: string; permanent: boolean }) => void;
 	onStateChange?: (snap: WsStatusSnapshot) => void;
+	/** Optional binary frame handler (sets `ws.binaryType = 'arraybuffer'` for zero-JSON PTY streaming). */
+	onBinaryMessage?: (data: ArrayBuffer) => void;
 	/** Whether this socket is currently in the foreground (affects idle probing & backoff). */
 	isVisible?: () => boolean;
 	/** Whether the server supports JSON `{ type: 'ping', id }` -> `{ type: 'pong', id }`. */
@@ -187,6 +189,9 @@ export class ResilientWebSocket {
 		let sock: WebSocket;
 		try {
 			sock = new this.WsCtor(url);
+			if (this.opts.onBinaryMessage) {
+				sock.binaryType = 'arraybuffer';
+			}
 		} catch (err) {
 			this.lastError = err instanceof Error ? err.message : 'websocket init failed';
 			this.scheduleReconnect();
@@ -225,6 +230,10 @@ export class ResilientWebSocket {
 		sock.addEventListener('message', (ev: MessageEvent) => {
 			if (this.disposed || this.ws !== sock) return;
 			this.lastRxAt = Date.now();
+			if (ev.data instanceof ArrayBuffer) {
+				this.opts.onBinaryMessage?.(ev.data);
+				return;
+			}
 			const raw = String(ev.data);
 
 			// Intercept correlated pong responses for half-open liveness probes

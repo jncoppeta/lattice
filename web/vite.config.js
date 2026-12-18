@@ -7,8 +7,12 @@ export default defineConfig({
 	plugins: [
 		tailwindcss(),
 		sveltekit({
-			adapter: adapter(),
+			adapter: adapter({ precompress: true }),
 			alias: { $lib: 'src/lib' }
 		})
-	]
+	],
+	build: {
+		target: 'es2022',
+		cssMinify: true
+	}
 });

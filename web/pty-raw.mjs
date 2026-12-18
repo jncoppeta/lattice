@@ -972,6 +972,26 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				}
 			}
 		},
+		broadcastPtyChunk(rawPayload, textFallback) {
+			let binFrame = null
+			let textFrame = null
+			for (const c of this.clients) {
+				if (c.closed || c.socket.destroyed) continue
+				const frame = c.binaryMode
+					? (binFrame ||= encodeWsFrame(0x2, rawPayload))
+					: (textFrame ||= encodeWsFrame(0x1, JSON.stringify({ type: 'data', data: textFallback })))
+				if (!c.initialized) {
+					c.queuedFrames.push(frame)
+					if (c.queuedFrames.length > 512) c.queuedFrames.shift()
+					continue
+				}
+				try {
+					c.socket.write(frame)
+				} catch {
+					/* ignore */
+				}
+			}
+		},
 		sendPtyResize(c, r, forceBounce = false) {
 			if (this.closed || this.ptySock.destroyed) return
 			const cols = Math.max(10, Math.min(500, Math.floor(c)))
@@ -1187,7 +1207,7 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				}
 			} else if (frame.frameType === PtyFrameType.PtyOutput) {
 				const text = frame.payload.toString('utf8')
-				hub.broadcast({ type: 'data', data: text })
+				hub.broadcastPtyChunk(frame.payload, text)
 				if (hub.outputListeners.size > 0) {
 					for (const listener of Array.from(hub.outputListeners)) {
 						try {
@@ -1256,6 +1276,7 @@ export function handleRawPtyWs(
 		cols = 120,
 		rows = 36,
 		observe = false,
+		binary = false,
 		runtimeDir = defaultRuntimeDir(),
 		detectLiveProgram = null,
 		onRawOutput = null,
@@ -1309,6 +1330,7 @@ export function handleRawPtyWs(
 		closed: false,
 		initialized: false,
 		observe: Boolean(observe),
+		binaryMode: Boolean(binary),
 		wantCols: cleanCols,
 		wantRows: cleanRows,
 		ackCols: 0,

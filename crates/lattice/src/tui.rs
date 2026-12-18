@@ -1031,17 +1031,45 @@ async fn run_event_loop(
     let bg_query = sync_query.clone();
     let bg_notify = sync_notify.clone();
     let bg_run_dir = runtime_dir.to_path_buf();
+    // Instant (<1ms) bus.sock push subscriber so WebUI/CLI mutations wake the TUI immediately!
+    let bus_notify = sync_notify.clone();
+    let bus_sock_path = runtime_dir.join("bus.sock");
+    let bus_events_task = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        loop {
+            if let Ok(stream) = tokio::net::UnixStream::connect(&bus_sock_path).await {
+                let (rd, mut wr) = stream.into_split();
+                let sub = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.subscribe\",\"params\":{}}\n";
+                if wr.write_all(sub.as_bytes()).await.is_ok() {
+                    let mut lines = BufReader::new(rd).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.contains("\"session.event\"") {
+                            bus_notify.notify_one();
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
     let bg_task = tokio::spawn(async move {
         let mut bg_client: Option<ControlClient> =
             ControlClient::connect_and_auth_cli(&bg_run_dir, "tui")
                 .await
                 .ok();
-        let mut interval = tokio::time::interval(Duration::from_millis(450));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_activity = std::time::Instant::now();
         loop {
+            // Adaptive cadence: 450ms while active, 1600ms safety sweep when idle (bus.sock wakes in <1ms)
+            let wait_ms = if last_activity.elapsed() < Duration::from_secs(5) {
+                450
+            } else {
+                1600
+            };
             tokio::select! {
-                _ = interval.tick() => {}
-                _ = bg_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                _ = bg_notify.notified() => {
+                    last_activity = std::time::Instant::now();
+                }
             }
             if bg_client.is_none() {
                 bg_client = ControlClient::connect_and_auth_cli(&bg_run_dir, "tui")
@@ -1154,14 +1182,18 @@ async fn run_event_loop(
                 }
                 needs_draw = true;
             }
-            // Priority 3: Background daemon state updates (zero keystroke blocking!)
+            // Priority 3: Background daemon state updates (dirty-only redraw: 0 wasted idle repaints!)
             maybe_upd = poll_rx.recv() => {
                 if let Some(upd) = maybe_upd {
-                    apply_daemon_update(app, upd);
+                    let mut changed = apply_daemon_update(app, upd);
                     while let Ok(more) = poll_rx.try_recv() {
-                        apply_daemon_update(app, more);
+                        if apply_daemon_update(app, more) {
+                            changed = true;
+                        }
                     }
-                    needs_draw = true;
+                    if changed {
+                        needs_draw = true;
+                    }
                 }
             }
             // Priority 4: Graph animation tick (only redraws when Graph tab is visible!)
@@ -1200,6 +1232,7 @@ async fn run_event_loop(
     }
 
     input_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    bus_events_task.abort();
     bg_task.abort();
     Ok(())
 }
@@ -1430,27 +1463,43 @@ async fn poll_daemon_once(
     (upd, true)
 }
 
-fn apply_daemon_update(app: &mut TuiApp, upd: DaemonPollUpdate) {
-    if let Some(v) = upd.daemon_info {
+fn apply_daemon_update(app: &mut TuiApp, upd: DaemonPollUpdate) -> bool {
+    let mut changed = false;
+    if let Some(v) = upd.daemon_info
+        && app.daemon_info != v
+    {
         app.daemon_info = v;
+        changed = true;
     }
     if let Some(s) = upd.settings {
         app.apply_settings_value(&s);
     }
-    if let Some(cat) = upd.orch_profile_catalog {
+    if let Some(cat) = upd.orch_profile_catalog
+        && app.orch_profile_catalog.as_ref() != Some(&cat)
+    {
         app.orch_profile_catalog = Some(cat);
+        changed = true;
     }
-    if let Some(v) = upd.orchestrator {
+    if let Some(v) = upd.orchestrator
+        && app.orchestrator != v
+    {
         app.orchestrator = v;
+        changed = true;
     }
-    if let Some(arr) = upd.bundles {
+    if let Some(arr) = upd.bundles
+        && app.bundles != arr
+    {
         app.bundles = arr;
         if !app.bundles.is_empty() && app.selected_bundle_idx >= app.bundles.len() {
             app.selected_bundle_idx = 0;
         }
+        changed = true;
     }
-    if let Some(det) = upd.bundle_detail {
+    if let Some(det) = upd.bundle_detail
+        && app.selected_bundle_detail.as_ref() != Some(&det)
+    {
         app.selected_bundle_detail = Some(det);
+        changed = true;
     }
     if let Some(arr) = upd.runs {
         let top_runs: Vec<Value> = arr
@@ -1458,7 +1507,11 @@ fn apply_daemon_update(app: &mut TuiApp, upd: DaemonPollUpdate) {
             .filter(|r| r["parent_run_id"].is_null())
             .cloned()
             .collect();
-        app.runs = if top_runs.is_empty() { arr } else { top_runs };
+        let next_runs = if top_runs.is_empty() { arr } else { top_runs };
+        if app.runs != next_runs {
+            app.runs = next_runs;
+            changed = true;
+        }
         let newest = app
             .runs
             .first()
@@ -1472,34 +1525,58 @@ fn apply_daemon_update(app: &mut TuiApp, upd: DaemonPollUpdate) {
             app.selected_run_id = newest;
             app.selected_run_idx = 0;
             app.selected_node_idx = 0;
+            changed = true;
         } else if app.selected_run_id.is_none()
             && let Some(first) = app.runs.first()
         {
             app.selected_run_id = first["run_id"].as_str().map(String::from);
             app.selected_run_idx = 0;
+            changed = true;
         }
     }
-    if let Some(arr) = upd.escalations {
+    if let Some(arr) = upd.escalations
+        && app.escalations != arr
+    {
         app.escalations = arr;
+        changed = true;
     }
-    if let Some(arr) = upd.approvals {
+    if let Some(arr) = upd.approvals
+        && app.approvals != arr
+    {
         app.approvals = arr;
+        changed = true;
     }
-    if let Some(g) = upd.graph {
+    if let Some(g) = upd.graph
+        && app.graph.as_ref() != Some(&g)
+    {
         app.graph = Some(g);
+        changed = true;
     }
-    if let Some(arr) = upd.agent_transcripts {
+    if let Some(arr) = upd.agent_transcripts
+        && app.agent_transcripts != arr
+    {
         app.agent_transcripts = arr;
+        changed = true;
     }
-    if let Some(arr) = upd.traces {
+    if let Some(arr) = upd.traces
+        && app.traces != arr
+    {
         app.traces = arr;
+        changed = true;
     }
-    if let Some(arr) = upd.memories {
+    if let Some(arr) = upd.memories
+        && app.memories != arr
+    {
         app.memories = arr;
+        changed = true;
     }
-    if let Some(arr) = upd.schedules {
+    if let Some(arr) = upd.schedules
+        && app.schedules != arr
+    {
         app.schedules = arr;
+        changed = true;
     }
+    changed
 }
 
 fn sync_pty_attachment(

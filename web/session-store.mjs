@@ -39,12 +39,13 @@ export function loadLayoutState(filePath = defaultLayoutStateFile()) {
 		return {
 			version: 1,
 			ui: raw?.ui && typeof raw.ui === 'object' ? raw.ui : { sidebar_width: 240 },
+			workspaces: raw?.workspaces && typeof raw.workspaces === 'object' ? raw.workspaces : {},
 			tabs: raw?.tabs && typeof raw.tabs === 'object' ? raw.tabs : {},
 			panes: raw?.panes && typeof raw.panes === 'object' ? raw.panes : {},
 			seat_pids: raw?.seat_pids && typeof raw.seat_pids === 'object' ? raw.seat_pids : {}
 		}
 	} catch {
-		return { version: 1, ui: { sidebar_width: 240 }, tabs: {}, panes: {}, seat_pids: {} }
+		return { version: 1, ui: { sidebar_width: 240 }, workspaces: {}, tabs: {}, panes: {}, seat_pids: {} }
 	}
 }
 
@@ -54,6 +55,7 @@ export function saveLayoutState(state, filePath = defaultLayoutStateFile()) {
 	const payload = {
 		version: 1,
 		ui: state?.ui && typeof state.ui === 'object' ? state.ui : { sidebar_width: 240 },
+		workspaces: state?.workspaces && typeof state.workspaces === 'object' ? state.workspaces : {},
 		tabs: state?.tabs && typeof state.tabs === 'object' ? state.tabs : {},
 		panes: state?.panes && typeof state.panes === 'object' ? state.panes : {},
 		seat_pids: state?.seat_pids && typeof state.seat_pids === 'object' ? state.seat_pids : {}
