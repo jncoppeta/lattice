@@ -794,9 +794,13 @@
 							<span
 								data-computer-hover-label
 								class="shrink-0 font-mono text-[10px] transition-opacity {st === 'offline'
-									? 'text-red-400 opacity-90'
+									? lattice.theme === 'light'
+										? 'text-red-600 opacity-90'
+										: 'text-red-400 opacity-90'
 									: st === 'reconnecting'
-										? 'text-amber-300 opacity-90'
+										? lattice.theme === 'light'
+											? 'text-amber-600 opacity-90'
+											: 'text-amber-300 opacity-90'
 										: comp.isLocal
 											? 'text-ink-dim opacity-0 group-hover:opacity-100'
 											: 'text-ink-dim opacity-80 group-hover:opacity-100'}"
@@ -812,7 +816,9 @@
 									void lattice.reconnectMachine(comp.id);
 								}}
 								data-computer-retry={comp.id}
-								class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-amber-300 hover:bg-hover hover:text-amber-200"
+								class="flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-hover {lattice.theme === 'light'
+									? 'text-amber-600 hover:text-amber-700'
+									: 'text-amber-300 hover:text-amber-200'}"
 								title="Reconnect {comp.label} now"
 								aria-label="Reconnect {comp.label} now"
 							>

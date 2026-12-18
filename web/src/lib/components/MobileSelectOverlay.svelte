@@ -109,7 +109,7 @@
 				type="button"
 				onclick={handleCopyPrimary}
 				data-select-copy-primary
-				class="flex h-7 items-center gap-1 rounded-md border border-sky-400/60 bg-sky-500/20 px-2.5 text-[11px] font-medium text-sky-100 active:bg-sky-500/30"
+				class="flex h-7 items-center gap-1 rounded-md border border-border-strong bg-ink px-2.5 text-[11px] font-medium text-canvas hover:opacity-90 active:opacity-80"
 			>
 				{#if justCopied}
 					<Check class="h-3 w-3" />

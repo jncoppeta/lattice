@@ -1,6 +1,7 @@
 /**
- * Panel-aware mouse selection, direct PTY click forwarding, and OSC 52 clipboard
- * reservation for live TUIs running inside xterm.js.
+ * Panel-aware mouse selection, direct PTY click forwarding, scroll-while-highlighting
+ * (normal scrollback AND alternate-screen TUIs), and OSC 52 clipboard reservation
+ * for live TUIs running inside xterm.js.
  *
  * - Clicking anywhere inside the PTY window focuses the terminal and delivers mouse
  *   clicks cleanly to the backend when mouse reporting is active:
@@ -9,14 +10,25 @@
  *     drag selection both work natively. On drag release, we reserve a deferred
  *     `ClipboardItem` write (Ovis `reserveCopy` pattern) for the async OSC 52 reply.
  *     Holding Shift+drag (or Option+drag on macOS) overrides to raw xterm selection.
- *   - Other TUIs (`claude`, `grok`, `agy`, `vim`, `htop`, etc.): plain left-drag selects
- *     text in xterm and auto-copies on `mouseup`, while single-cell clicks send exact
- *     SGR 1006 press+release coordinates directly to the PTY backend via `sendInput`.
+ *   - Other TUIs (`claude`, `grok`, `agy`, `vim`, `htop`, etc.) and shells (`sh`, `bash`, `zsh`):
+ *     plain left-drag selects text in xterm and auto-copies on `mouseup`, while single-cell
+ *     clicks send exact SGR 1006 press+release coordinates directly to the PTY backend.
+ *   - Scrolling the mouse wheel OR dragging past the top/bottom edge while holding the left
+ *     mouse button smoothly extends the selection across scrolled lines (never shifting or
+ *     dropping the highlight) and copies the COMPLETE multi-page selection on release.
  */
 
 import type { Terminal } from '@xterm/xterm';
 import { copyToClipboard, normalizeCopiedNewlines } from '$lib/terminal/clipboard';
 import { encodeSgrMouseClick } from '$lib/terminal/keys';
+import { encodeSgrWheel, resolveTouchScrollRoute } from '$lib/terminal/touch-scroll';
+import {
+	accumulateWheelLines,
+	AltScreenScrollStitcher,
+	bufferSelectionParams,
+	type GridPoint,
+	type SelectionRangeParams
+} from '$lib/terminal/drag-scroll';
 
 const NATIVE_DRAG_OSC52_PROGRAMS = new Set(['opencode', 'codex']);
 
@@ -49,7 +61,19 @@ export interface TuiMouseSelectionOptions {
 export interface TuiMouseSelectionController {
 	copySelection: () => Promise<boolean>;
 	fulfillOsc52: (text: string) => Promise<boolean>;
+	isDraggingSelection: () => boolean;
 	dispose: () => void;
+}
+
+function readVisibleScreenRows(term: Terminal): string[] {
+	const buf = term.buffer.active;
+	const start = buf.viewportY;
+	const rows: string[] = new Array(term.rows);
+	for (let i = 0; i < term.rows; i++) {
+		const line = buf.getLine(start + i);
+		rows[i] = line ? line.translateToString(true) : '';
+	}
+	return rows;
 }
 
 export function attachTuiMouseSelection(
@@ -61,13 +85,25 @@ export function attachTuiMouseSelection(
 		typeof navigator !== 'undefined' &&
 		/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
-	let drag: {
+	interface ActiveDrag {
 		anchor: Cell;
+		anchorBuffer: GridPoint;
+		cursorScreen: Cell;
+		edge: -1 | 0 | 1;
 		moved: boolean;
+		scrolled: boolean;
+		wheelRemainder: number;
+		pendingDir: -1 | 0 | 1;
 		click: ClickKeys | null;
-	} | null = null;
+		stitcher: AltScreenScrollStitcher | null;
+	}
 
+	let drag: ActiveDrag | null = null;
 	let nativeProgramPress: { anchor: Cell; moved: boolean } | null = null;
+	let edgeTimer: ReturnType<typeof setInterval> | null = null;
+	let stitchRaf: number | null = null;
+	let isInternalRepaint = false;
+	let stitchedSelectionText: string | null = null;
 
 	// Deferred ClipboardItem reservation for async OSC 52 replies arriving right after mouseup
 	let pendingOsc52: {
@@ -76,6 +112,20 @@ export function attachTuiMouseSelection(
 		timer: ReturnType<typeof setTimeout>;
 		writePromise: Promise<boolean>;
 	} | null = null;
+
+	const stopEdgeScroll = () => {
+		if (edgeTimer !== null) {
+			clearInterval(edgeTimer);
+			edgeTimer = null;
+		}
+	};
+
+	const cancelStitchRaf = () => {
+		if (stitchRaf !== null) {
+			cancelAnimationFrame(stitchRaf);
+			stitchRaf = null;
+		}
+	};
 
 	const cancelPendingOsc52 = () => {
 		if (!pendingOsc52) return;
@@ -135,21 +185,134 @@ export function attachTuiMouseSelection(
 		return ok;
 	};
 
-	const cellAt = (event: MouseEvent): Cell => {
+	const screenRect = () => {
 		const screen = term.element?.querySelector('.xterm-screen') ?? host;
-		const rect = screen.getBoundingClientRect();
+		return screen.getBoundingClientRect();
+	};
+
+	const rowHeightPx = (): number => {
+		const rect = screenRect();
+		return rect.height > 0 && term.rows > 0 ? rect.height / term.rows : 18;
+	};
+
+	const hitTest = (event: { clientX: number; clientY: number }): { cell: Cell; edge: -1 | 0 | 1 } => {
+		const rect = screenRect();
 		const colWidth = rect.width / Math.max(1, term.cols);
 		const rowHeight = rect.height / Math.max(1, term.rows);
-		const col = Math.floor((event.clientX - rect.left) / colWidth);
-		const row = Math.floor((event.clientY - rect.top) / rowHeight);
+		const rawCol = Math.floor((event.clientX - rect.left) / Math.max(1, colWidth));
+		const rawRow = Math.floor((event.clientY - rect.top) / Math.max(1, rowHeight));
 		return {
-			row: Math.max(0, Math.min(term.rows - 1, row)),
-			col: Math.max(0, Math.min(term.cols - 1, col))
+			cell: {
+				row: Math.max(0, Math.min(term.rows - 1, rawRow)),
+				col: Math.max(0, Math.min(term.cols - 1, rawCol))
+			},
+			edge: rawRow < 0 ? -1 : rawRow >= term.rows ? 1 : 0
 		};
 	};
 
+	const cellAt = (event: { clientX: number; clientY: number }): Cell => hitTest(event).cell;
+
+	const applySelection = (params: SelectionRangeParams | null) => {
+		isInternalRepaint = true;
+		try {
+			if (!params) {
+				if (term.hasSelection()) term.clearSelection();
+			} else {
+				term.select(params.col, params.row, params.length);
+			}
+		} finally {
+			isInternalRepaint = false;
+		}
+	};
+
+	const hasLocalScrollback = (): boolean =>
+		term.buffer.active.type === 'normal' && term.buffer.active.baseY > 0;
+
+	const canSgrWheelScroll = (): boolean =>
+		Boolean(opts.sendInput) &&
+		(term.modes.mouseTrackingMode !== 'none' ||
+			term.buffer.active.type === 'alternate' ||
+			resolveTouchScrollRoute(term, opts.getProgram()) === 'mouse-wheel');
+
+	const repaintNormalBuffer = (d: ActiveDrag) => {
+		const cursorBuffer: GridPoint = {
+			row: term.buffer.active.viewportY + d.cursorScreen.row,
+			col: d.cursorScreen.col
+		};
+		const params = bufferSelectionParams(d.anchorBuffer, cursorBuffer, term.cols);
+		applySelection(params);
+	};
+
+	const repaintStitcher = (d: ActiveDrag) => {
+		if (!d.stitcher) return;
+		d.stitcher.setCursorScreen(d.cursorScreen.row, d.cursorScreen.col);
+		applySelection(d.stitcher.visibleSelection(term.cols));
+	};
+
+	const syncStitcherNow = (d: ActiveDrag) => {
+		if (!d.stitcher || !d.scrolled) return;
+		const nextRows = readVisibleScreenRows(term);
+		d.stitcher.onScreenUpdate(nextRows, d.pendingDir, d.cursorScreen);
+		applySelection(d.stitcher.visibleSelection(term.cols));
+	};
+
+	const scrollDuringDrag = (d: ActiveDrag, lines: number) => {
+		if (lines === 0) return;
+		const dir: -1 | 1 = lines < 0 ? -1 : 1;
+
+		if (hasLocalScrollback()) {
+			const prevY = term.buffer.active.viewportY;
+			term.scrollLines(lines);
+			const nextY = term.buffer.active.viewportY;
+			if (nextY !== prevY || d.scrolled) {
+				d.scrolled = true;
+				d.moved = true;
+				d.click = null;
+				repaintNormalBuffer(d);
+			}
+			return;
+		}
+
+		if (canSgrWheelScroll() && opts.sendInput) {
+			if (!d.stitcher) {
+				d.stitcher = new AltScreenScrollStitcher(readVisibleScreenRows(term), d.anchor);
+			}
+			d.scrolled = true;
+			d.moved = true;
+			d.click = null;
+			d.pendingDir = dir;
+			d.stitcher.setCursorScreen(d.cursorScreen.row, d.cursorScreen.col);
+			// Most TUIs scroll ~3 rows per SGR 1006 wheel report; send 1..3 reports proportionally
+			const reports = Math.max(1, Math.min(3, Math.round(Math.abs(lines) / 3) || 1));
+			for (let i = 0; i < reports; i++) {
+				opts.sendInput(encodeSgrWheel(d.cursorScreen.col, d.cursorScreen.row, dir));
+			}
+		}
+	};
+
+	const startEdgeScroll = (d: ActiveDrag) => {
+		stopEdgeScroll();
+		if (d.edge === 0) return;
+		const intervalMs = hasLocalScrollback() ? 55 : 85;
+		edgeTimer = setInterval(() => {
+			if (drag !== d || d.edge === 0) {
+				stopEdgeScroll();
+				return;
+			}
+			const stepLines = hasLocalScrollback() ? d.edge * 2 : d.edge * 3;
+			scrollDuringDrag(d, stepLines);
+		}, intervalMs);
+	};
+
+	const getEffectiveSelectionText = (): string => {
+		if (stitchedSelectionText !== null && term.hasSelection()) {
+			return normalizeCopiedNewlines(stitchedSelectionText);
+		}
+		return normalizeCopiedNewlines(term.getSelection());
+	};
+
 	const copySelection = async (): Promise<boolean> => {
-		const text = normalizeCopiedNewlines(term.getSelection());
+		const text = getEffectiveSelectionText();
 		if (!text) return false;
 		const ok = await copyToClipboard(text);
 		opts.onCopyFeedback?.(ok, text);
@@ -180,8 +343,11 @@ export function attachTuiMouseSelection(
 	};
 
 	const onMouseDown = (event: MouseEvent) => {
+		stopEdgeScroll();
+		cancelStitchRaf();
 		drag = null;
 		nativeProgramPress = null;
+		stitchedSelectionText = null;
 		if (!event.isTrusted) return;
 		if (!term.element?.contains(event.target as Node)) return;
 
@@ -216,13 +382,14 @@ export function attachTuiMouseSelection(
 
 		const forceSelectKey = isMac ? event.altKey : event.shiftKey;
 		const program = opts.getProgram().trim().toLowerCase();
+		const anchor = cellAt(event);
 
 		// OpenCode and Codex implement native panel-aware drag selection + clickable UI + OSC 52 copy.
 		// Pass plain left-click & drag straight through to xterm's SGR mouse reporter; Shift+drag
 		// (Option+drag on macOS) remains an override for raw xterm selection.
 		if (reporting && usesNativeTuiSelection(program) && !event.shiftKey && !event.altKey) {
 			if (term.hasSelection()) term.clearSelection();
-			nativeProgramPress = { anchor: cellAt(event), moved: false };
+			nativeProgramPress = { anchor, moved: false };
 			return;
 		}
 
@@ -244,29 +411,105 @@ export function attachTuiMouseSelection(
 			Object.defineProperty(event, isMac ? 'altKey' : 'shiftKey', { value: true });
 		}
 
+		const stitcher =
+			!hasLocalScrollback() && canSgrWheelScroll()
+				? new AltScreenScrollStitcher(readVisibleScreenRows(term), anchor)
+				: null;
+
 		drag = {
-			anchor: cellAt(event),
+			anchor,
+			anchorBuffer: {
+				row: term.buffer.active.viewportY + anchor.row,
+				col: anchor.col
+			},
+			cursorScreen: { ...anchor },
+			edge: 0,
 			moved: false,
-			click
+			scrolled: false,
+			wheelRemainder: 0,
+			pendingDir: 0,
+			click,
+			stitcher
 		};
+	};
+
+	// Capture-phase wheel handler on host: intercepts mouse wheel during an active selection drag
+	// BEFORE xterm's own wheel handler (which would either shift the highlight without extending it
+	// or send SGR wheel through CoreService and wipe the selection completely!).
+	const onWheel = (event: WheelEvent) => {
+		if (nativeProgramPress) {
+			if (event.deltaY !== 0) {
+				nativeProgramPress.moved = true;
+			}
+			return;
+		}
+		const d = drag;
+		if (!d) return;
+		if (!hasLocalScrollback() && !canSgrWheelScroll()) return;
+
+		event.preventDefault();
+		event.stopPropagation();
+
+		const { lines, remainder } = accumulateWheelLines(
+			event.deltaY,
+			event.deltaMode,
+			rowHeightPx(),
+			term.rows,
+			d.wheelRemainder
+		);
+		d.wheelRemainder = remainder;
+		if (lines !== 0) {
+			scrollDuringDrag(d, lines);
+		}
 	};
 
 	const onMouseMove = (event: MouseEvent) => {
 		if (nativeProgramPress) {
-			const current = cellAt(event);
+			const { cell, edge } = hitTest(event);
 			if (
-				current.row !== nativeProgramPress.anchor.row ||
-				current.col !== nativeProgramPress.anchor.col
+				edge !== 0 ||
+				cell.row !== nativeProgramPress.anchor.row ||
+				cell.col !== nativeProgramPress.anchor.col
 			) {
 				nativeProgramPress.moved = true;
 			}
 			return;
 		}
-		if (!drag) return;
-		const current = cellAt(event);
-		if (current.row !== drag.anchor.row || current.col !== drag.anchor.col) {
-			drag.moved = true;
-			drag.click = null;
+		const d = drag;
+		if (!d) return;
+
+		const { cell, edge } = hitTest(event);
+		const effectiveCursor: Cell =
+			edge < 0
+				? { row: 0, col: 0 }
+				: edge > 0
+					? { row: term.rows - 1, col: term.cols - 1 }
+					: cell;
+
+		d.cursorScreen = effectiveCursor;
+		if (edge !== 0 || cell.row !== d.anchor.row || cell.col !== d.anchor.col) {
+			d.moved = true;
+			d.click = null;
+		}
+
+		if (edge !== d.edge) {
+			d.edge = edge;
+			if (edge !== 0 && (hasLocalScrollback() || canSgrWheelScroll())) {
+				startEdgeScroll(d);
+			} else {
+				stopEdgeScroll();
+			}
+		}
+
+		// Once we have scrolled (via wheel or edge auto-scroll), stop propagation so xterm's
+		// own document mousemove handler does not overwrite our buffer/stitched selection!
+		if (d.scrolled || edge !== 0) {
+			event.stopPropagation();
+			if (hasLocalScrollback()) {
+				repaintNormalBuffer(d);
+			} else if (d.stitcher) {
+				repaintStitcher(d);
+			}
 		}
 	};
 
@@ -284,14 +527,35 @@ export function attachTuiMouseSelection(
 			return;
 		}
 
-		if (!drag) return;
 		const currentDrag = drag;
+		if (!currentDrag) return;
 		drag = null;
+		stopEdgeScroll();
+		cancelStitchRaf();
 
-		const released = cellAt(event);
+		const { cell: released, edge } = hitTest(event);
+		if (edge === 0) {
+			currentDrag.cursorScreen = released;
+		}
+
+		// Window bubble runs right after xterm's document mouseup listener (so xterm has cleaned
+		// up its internal drag listeners), still synchronously inside the trusted release gesture.
+		if (currentDrag.scrolled) {
+			if (hasLocalScrollback()) {
+				repaintNormalBuffer(currentDrag);
+			} else if (currentDrag.stitcher) {
+				syncStitcherNow(currentDrag);
+				const fullText = normalizeCopiedNewlines(currentDrag.stitcher.extractFullText());
+				if (fullText) {
+					stitchedSelectionText = fullText;
+				}
+			}
+		}
+
 		if (
 			currentDrag.click &&
 			!currentDrag.moved &&
+			!currentDrag.scrolled &&
 			!term.hasSelection() &&
 			released.row === currentDrag.anchor.row &&
 			released.col === currentDrag.anchor.col
@@ -301,38 +565,68 @@ export function attachTuiMouseSelection(
 		}
 
 		// Auto-copy highlighted text immediately inside the mouseup user gesture (copy-on-select)
-		if (opts.autoCopy !== false && term.hasSelection()) {
+		if (opts.autoCopy !== false && (term.hasSelection() || stitchedSelectionText)) {
 			void copySelection();
 		}
 	};
 
+	const onBlur = () => {
+		stopEdgeScroll();
+		cancelStitchRaf();
+		drag = null;
+		nativeProgramPress = null;
+	};
+
 	const onCopy = (event: ClipboardEvent) => {
-		if (!term.hasSelection() || !event.clipboardData) return;
-		const text = normalizeCopiedNewlines(term.getSelection());
-		if (!text) return;
+		const text = getEffectiveSelectionText();
+		if (!text || !event.clipboardData) return;
 		event.clipboardData.setData('text/plain', text);
 		event.preventDefault();
 		opts.onCopyFeedback?.(true, text);
 	};
 
+	const writeParsedDisposable = term.onWriteParsed(() => {
+		const d = drag;
+		if (!d || !d.stitcher || !d.scrolled) return;
+		if (stitchRaf !== null) return;
+		stitchRaf = requestAnimationFrame(() => {
+			stitchRaf = null;
+			if (drag === d && d.stitcher && d.scrolled) {
+				syncStitcherNow(d);
+			}
+		});
+	});
+
 	const selDisposable = term.onSelectionChange(() => {
-		opts.onSelectionState?.(term.getSelection());
+		if (isInternalRepaint) return;
+		if (!term.hasSelection()) {
+			stitchedSelectionText = null;
+		}
+		opts.onSelectionState?.(getEffectiveSelectionText());
 	});
 
 	host.addEventListener('mousedown', onMouseDown, { capture: true });
+	window.addEventListener('wheel', onWheel, { capture: true, passive: false });
 	window.addEventListener('mousemove', onMouseMove, { capture: true });
 	window.addEventListener('mouseup', onMouseUp);
+	window.addEventListener('blur', onBlur);
 	host.addEventListener('copy', onCopy);
 
 	return {
 		copySelection,
 		fulfillOsc52,
+		isDraggingSelection: () => drag !== null,
 		dispose: () => {
+			stopEdgeScroll();
+			cancelStitchRaf();
 			cancelPendingOsc52();
+			writeParsedDisposable.dispose();
 			selDisposable.dispose();
 			host.removeEventListener('mousedown', onMouseDown, { capture: true });
+			window.removeEventListener('wheel', onWheel, { capture: true });
 			window.removeEventListener('mousemove', onMouseMove, { capture: true });
 			window.removeEventListener('mouseup', onMouseUp);
+			window.removeEventListener('blur', onBlur);
 			host.removeEventListener('copy', onCopy);
 		}
 	};

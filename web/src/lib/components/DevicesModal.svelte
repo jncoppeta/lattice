@@ -150,7 +150,7 @@
 				type="submit"
 				disabled={pairInput.replace(/\D/g, '').length !== 6 || pairBusy}
 				data-enroll-submit
-				class="flex h-9 items-center justify-center gap-2 rounded-lg border border-white/20 bg-ink text-xs font-medium text-canvas hover:bg-white disabled:opacity-40"
+				class="flex h-9 items-center justify-center gap-2 rounded-lg border border-border-strong bg-ink text-xs font-medium text-canvas hover:opacity-90 disabled:opacity-40"
 			>
 				{#if pairBusy}
 					<Loader2 class="h-3.5 w-3.5 animate-spin" />

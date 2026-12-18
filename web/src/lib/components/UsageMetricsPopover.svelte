@@ -297,7 +297,7 @@
 				Checking installed harnesses &amp; usage…
 			</div>
 		{:else if loadError && !report}
-			<div class="border-t border-border-subtle px-3 py-3 text-[11px] text-amber-400">
+			<div class="border-t border-border-subtle px-3 py-3 text-[11px] {lattice.theme === 'light' ? 'text-amber-700' : 'text-amber-400'}">
 				{loadError}
 			</div>
 		{:else if report && report.providers.length === 0 && installedWithoutUsage.length === 0}
@@ -339,7 +339,9 @@
 					{#if prob}
 						<p
 							class="m-0 text-[11px] leading-snug {provider.problem === 'expired' || provider.problem === 'failed'
-								? 'text-amber-400'
+								? lattice.theme === 'light'
+									? 'text-amber-700'
+									: 'text-amber-400'
 								: 'text-ink-dim'}"
 						>
 							{prob}
@@ -363,7 +365,9 @@
 											class="shrink-0 font-mono text-[11px] font-medium tabular-nums {over
 												? 'text-ink-dim'
 												: high
-													? 'text-amber-400'
+													? lattice.theme === 'light'
+														? 'text-amber-700'
+														: 'text-amber-400'
 													: 'text-ink'}"
 										>
 											{valueText}
@@ -382,7 +386,9 @@
 											class="h-full rounded-full transition-[width] duration-200 {over
 												? 'bg-ink-dim/40'
 												: high
-													? 'bg-amber-400'
+													? lattice.theme === 'light'
+														? 'bg-amber-600'
+														: 'bg-amber-400'
 													: 'bg-ink-muted'}"
 											style="width: {fill > 0 ? `max(4px, ${fill}%)` : '0%'};"
 										></div>
@@ -410,14 +416,14 @@
 										<span class="text-ink-muted">
 											{provider.credits.kind === 'spend' ? 'Usage credits' : 'Credits'}
 										</span>
-										<span class="font-mono text-[11px] font-medium tabular-nums {cHigh ? 'text-amber-400' : 'text-ink'}">
+										<span class="font-mono text-[11px] font-medium tabular-nums {cHigh ? (lattice.theme === 'light' ? 'text-amber-700' : 'text-amber-400') : 'text-ink'}">
 											{cText}
 										</span>
 									</div>
 									{#if cVal !== null}
 										<div class="h-1 w-full overflow-hidden rounded-full bg-border-strong">
 											<div
-												class="h-full rounded-full {cHigh ? 'bg-amber-400' : 'bg-ink-muted'}"
+												class="h-full rounded-full {cHigh ? (lattice.theme === 'light' ? 'bg-amber-600' : 'bg-amber-400') : 'bg-ink-muted'}"
 												style="width: {cVal > 0 ? `max(4px, ${cVal}%)` : '0%'};"
 											></div>
 										</div>

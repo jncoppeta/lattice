@@ -40,6 +40,7 @@
 	import { loadXtermBundle } from '$lib/terminal/xterm-loader';
 	import { parseOsc7501Payload } from '$lib/terminal/osc7501';
 	import { SyncOutputCoalescer, isTerminalAutoResponse } from '$lib/terminal/sync-output';
+	import { remapAnsiForLightMode } from '$lib/terminal/light-mode';
 	import {
 		applyHeldDraftInput,
 		attachMobileImeGuard,
@@ -119,24 +120,24 @@
 		foreground: '#141414',
 		cursor: '#141414',
 		cursorAccent: '#ffffff',
-		selectionBackground: 'rgba(15, 23, 42, 0.18)',
+		selectionBackground: 'rgba(15, 23, 42, 0.22)',
 		scrollbarSliderBackground: 'rgba(0, 0, 0, 0.18)',
 		scrollbarSliderHoverBackground: 'rgba(0, 0, 0, 0.32)',
 		scrollbarSliderActiveBackground: 'rgba(0, 0, 0, 0.44)',
-		black: '#141414',
-		red: '#dc2626',
-		green: '#15803d',
-		yellow: '#a16207',
-		blue: '#2563eb',
-		magenta: '#9333ea',
+		black: '#1a1c1f',
+		red: '#b3261e',
+		green: '#1e7136',
+		yellow: '#8a5300',
+		blue: '#1d4ed8',
+		magenta: '#7e22ce',
 		cyan: '#0e7490',
-		white: '#737373',
+		white: '#525252',
 		brightBlack: '#525252',
-		brightRed: '#ef4444',
-		brightGreen: '#16a34a',
-		brightYellow: '#ca8a04',
-		brightBlue: '#3b82f6',
-		brightMagenta: '#a855f7',
+		brightRed: '#dc2626',
+		brightGreen: '#15803d',
+		brightYellow: '#a16207',
+		brightBlue: '#2563eb',
+		brightMagenta: '#9333ea',
 		brightCyan: '#0891b2',
 		brightWhite: '#0a0a0a'
 	};
@@ -174,8 +175,8 @@
 		syncMouseModesFn?.(prog);
 	});
 
-	let useDarkTerminal = $derived(lattice.theme === 'dark' || pane.harness !== 'terminal');
-	let useDarkTerminalRef = true;
+	let useDarkTerminal = $derived(lattice.theme === 'dark');
+	let useDarkTerminalRef = lattice.theme === 'dark';
 	$effect(() => {
 		const isDark = useDarkTerminal;
 		useDarkTerminalRef = isDark;
@@ -298,6 +299,13 @@
 		let renderedVisibleOnce = false;
 		let isReplaying = false;
 		let extraCleanup: (() => void) | null = null;
+
+		const writeTerm = (data: string, cb?: () => void) => {
+			if (!term || disposed) return;
+			const payload = useDarkTerminalRef ? data : remapAnsiForLightMode(data);
+			if (cb) term.write(payload, cb);
+			else term.write(payload);
+		};
 
 		const clearInitWatchdog = () => {
 			if (initWatchdogTimer) {
@@ -679,7 +687,7 @@
 					const text = binaryDecoder.decode(buf, { stream: true });
 					if (!text) return;
 					if (outputCoalescer) outputCoalescer.push(text);
-					else term.write(text);
+					else writeTerm(text);
 					if (!isEffectivelyVisible()) dirtyWhileHidden = true;
 				},
 				onStateChange: (snap) => {
@@ -742,7 +750,7 @@
 								syncOverflowAndReassert(msg.cols, msg.rows, initOwner, initViewers);
 							}
 							isReplaying = true;
-							term.write(msg.data, () => {
+							writeTerm(msg.data, () => {
 								isReplaying = false;
 								if (disposed || !term) return;
 								if (pendingGeometry) {
@@ -787,7 +795,7 @@
 							if (outputCoalescer) {
 								outputCoalescer.push(msg.data);
 							} else {
-								term.write(msg.data);
+								writeTerm(msg.data);
 							}
 						} else if (msg.type === 'harness' && typeof msg.program === 'string') {
 							lattice.updatePaneLiveProgram(pane.id, msg.program);
@@ -828,6 +836,7 @@
 				allowProposedApi: true,
 				macOptionClickForcesSelection: true,
 				rightClickSelectsWord: false,
+				minimumContrastRatio: useDarkTerminalRef ? 1 : 4.5,
 				theme: useDarkTerminalRef ? { ...XTERM_DARK_THEME } : { ...XTERM_LIGHT_THEME }
 			});
 
@@ -838,9 +847,7 @@
 
 			outputCoalescer = new SyncOutputCoalescer({
 				onFlush: (data) => {
-					if (term && !disposed) {
-						term.write(data);
-					}
+					writeTerm(data);
 				},
 				maxSyncHoldMs: 28
 			});
@@ -898,6 +905,7 @@
 			// (mouseTrackingMode === 'none' && baseY === 0), forward SGR 1006 wheel events directly to the PTY.
 			term.attachCustomWheelEventHandler((ev: WheelEvent) => {
 				if (!term || !isEffectivelyVisible()) return true;
+				if (mouseSelection?.isDraggingSelection()) return false;
 				if (
 					term.modes.mouseTrackingMode === 'none' &&
 					term.buffer.active.baseY === 0 &&
@@ -1272,9 +1280,13 @@
 					fitNow(true);
 				}
 			};
+			let appliedThemeMode: 'dark' | 'light' | null = null;
 			setThemeFn = (mode: 'dark' | 'light') => {
 				if (!term || disposed) return;
+				const changed = appliedThemeMode !== null && appliedThemeMode !== mode;
+				appliedThemeMode = mode;
 				const next = mode === 'light' ? { ...XTERM_LIGHT_THEME } : { ...XTERM_DARK_THEME };
+				term.options.minimumContrastRatio = mode === 'light' ? 4.5 : 1;
 				term.options.theme = next;
 				term.clearTextureAtlas?.();
 				const xtermRoot = host.querySelector('.xterm') as HTMLElement | null;
@@ -1283,6 +1295,11 @@
 				if (xtermRoot) xtermRoot.style.backgroundColor = next.background;
 				if (viewport) viewport.style.backgroundColor = next.background;
 				if (screen) screen.style.backgroundColor = next.background;
+				if (changed && wsClient?.isOpen && hasReceivedInit) {
+					// Replay the clean ScreenSnapshot immediately so explicit dark/light TrueColor
+					// TUI cells (Grok Build, OpenCode, etc.) re-render in the new theme with 0 restart!
+					sendJson({ type: 'resync', cols: lastSentSize.cols || term.cols, rows: lastSentSize.rows || term.rows });
+				}
 				if (term.rows > 0) {
 					term.refresh(0, term.rows - 1);
 					requestAnimationFrame(() => {
@@ -1444,11 +1461,17 @@
 	{#if heldDraft}
 		<div
 			data-held-draft-bar
-			class="mb-1 flex items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-950/40 px-2.5 py-1 text-[11px] text-amber-200"
+			class="mb-1 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1 text-[11px] {lattice.theme === 'light'
+				? 'border-amber-600/30 bg-amber-50 text-amber-900'
+				: 'border-amber-500/30 bg-amber-950/40 text-amber-200'}"
 		>
 			<div class="flex min-w-0 items-center gap-1.5">
 				<span class="shrink-0 font-medium">Input held while disconnected:</span>
-				<code class="truncate rounded bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-amber-100">
+				<code
+					class="truncate rounded px-1.5 py-0.5 font-mono text-[10px] {lattice.theme === 'light'
+						? 'bg-amber-900/10 text-amber-950'
+						: 'bg-black/30 text-amber-100'}"
+				>
 					{heldDraft}
 				</code>
 			</div>
@@ -1461,7 +1484,9 @@
 						heldDraft = '';
 						if (payload) pasteTextFn?.(payload);
 					}}
-					class="rounded border border-amber-400/30 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30 disabled:opacity-40"
+					class="rounded border px-2 py-0.5 text-[10px] font-medium disabled:opacity-40 {lattice.theme === 'light'
+						? 'border-amber-700/30 bg-amber-600/15 text-amber-950 hover:bg-amber-600/25'
+						: 'border-amber-400/30 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'}"
 				>
 					Send
 				</button>
@@ -1470,7 +1495,9 @@
 					onclick={() => {
 						heldDraft = '';
 					}}
-					class="rounded px-1.5 py-0.5 text-[10px] text-amber-300/80 hover:text-amber-100"
+					class="rounded px-1.5 py-0.5 text-[10px] {lattice.theme === 'light'
+						? 'text-amber-800/80 hover:text-amber-950'
+						: 'text-amber-300/80 hover:text-amber-100'}"
 				>
 					Discard
 				</button>
@@ -1530,7 +1557,7 @@
 									pasteSheetText = '';
 									onAttachClick();
 								}}
-								class="text-[11px] font-medium text-sky-400 hover:text-sky-300"
+								class="text-[11px] font-medium text-ink underline underline-offset-2 hover:text-ink-muted"
 							>
 								Upload file…
 							</button>

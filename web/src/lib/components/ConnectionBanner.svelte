@@ -103,12 +103,17 @@
 		role="status"
 		aria-live="polite"
 		data-connection-banner={effectiveKind}
-		class="fixed top-3 left-1/2 z-50 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border px-3.5 py-1.5 text-[11px] shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-md transition-all duration-200 {effectiveKind ===
-		'offline'
-			? 'border-red-500/35 bg-[#19090b]/95 text-red-200'
-			: effectiveKind === 'degraded'
-				? 'border-yellow-500/35 bg-[#1a1507]/95 text-yellow-200'
-				: 'border-amber-500/35 bg-[#1a1207]/95 text-amber-200'}"
+		class="fixed top-3 left-1/2 z-50 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border px-3.5 py-1.5 text-[11px] backdrop-blur-md transition-all duration-200 {lattice.theme === 'light'
+			? effectiveKind === 'offline'
+				? 'border-red-500/35 bg-white/95 text-red-700 shadow-[0_10px_28px_rgba(0,0,0,0.14)]'
+				: effectiveKind === 'degraded'
+					? 'border-amber-600/35 bg-white/95 text-amber-800 shadow-[0_10px_28px_rgba(0,0,0,0.14)]'
+					: 'border-amber-600/35 bg-white/95 text-amber-800 shadow-[0_10px_28px_rgba(0,0,0,0.14)]'
+			: effectiveKind === 'offline'
+				? 'border-red-500/35 bg-[#19090b]/95 text-red-200 shadow-[0_12px_32px_rgba(0,0,0,0.45)]'
+				: effectiveKind === 'degraded'
+					? 'border-yellow-500/35 bg-[#1a1507]/95 text-yellow-200 shadow-[0_12px_32px_rgba(0,0,0,0.45)]'
+					: 'border-amber-500/35 bg-[#1a1207]/95 text-amber-200 shadow-[0_12px_32px_rgba(0,0,0,0.45)]'}"
 	>
 		<div class="flex min-w-0 items-center gap-2">
 			{#if effectiveKind === 'offline'}
@@ -148,7 +153,9 @@
 				onclick={() => void handleRetry()}
 				disabled={retrying}
 				data-connection-retry
-				class="flex h-6 items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2.5 text-[10px] font-medium text-white transition-colors hover:bg-white/20 disabled:opacity-50"
+				class="flex h-6 items-center gap-1 rounded-full border px-2.5 text-[10px] font-medium transition-colors disabled:opacity-50 {lattice.theme === 'light'
+					? 'border-black/15 bg-black/5 text-ink hover:bg-black/10'
+					: 'border-white/15 bg-white/10 text-white hover:bg-white/20'}"
 			>
 				<RefreshCw class="h-3 w-3 {retrying ? 'animate-spin' : ''}" />
 				Retry
@@ -159,7 +166,9 @@
 					type="button"
 					onclick={() => lattice.useLocalComputer()}
 					data-connection-back-local
-					class="flex h-6 items-center gap-1 rounded-full border border-white/15 bg-black/35 px-2.5 text-[10px] font-medium text-neutral-200 transition-colors hover:bg-black/55 hover:text-white"
+					class="flex h-6 items-center gap-1 rounded-full border px-2.5 text-[10px] font-medium transition-colors {lattice.theme === 'light'
+						? 'border-black/15 bg-black/5 text-ink-muted hover:bg-black/10 hover:text-ink'
+						: 'border-white/15 bg-black/35 text-neutral-200 hover:bg-black/55 hover:text-white'}"
 				>
 					<Laptop class="h-3 w-3" />
 					Local
@@ -172,9 +181,11 @@
 		role="status"
 		aria-live="polite"
 		data-connection-banner="recovered"
-		class="pointer-events-none fixed top-3 left-1/2 z-50 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2 rounded-full border border-emerald-500/35 bg-[#061810]/95 px-3.5 py-1.5 text-[11px] font-medium text-emerald-300 shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-md"
+		class="pointer-events-none fixed top-3 left-1/2 z-50 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2 rounded-full border px-3.5 py-1.5 text-[11px] font-medium backdrop-blur-md {lattice.theme === 'light'
+			? 'border-emerald-600/30 bg-white/95 text-emerald-700 shadow-[0_10px_28px_rgba(0,0,0,0.14)]'
+			: 'border-emerald-500/35 bg-[#061810]/95 text-emerald-300 shadow-[0_12px_32px_rgba(0,0,0,0.45)]'}"
 	>
-		<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"></span>
+		<span class="h-1.5 w-1.5 shrink-0 rounded-full {lattice.theme === 'light' ? 'bg-emerald-600' : 'bg-emerald-400'}"></span>
 		<span class="truncate">Reconnected to {comp.label}</span>
 	</div>
 {/if}

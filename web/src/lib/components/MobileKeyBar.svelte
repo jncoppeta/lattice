@@ -230,10 +230,10 @@
 	function modClasses(mod: ModifierName): string {
 		const st = latchState(latch, mod);
 		if (st === 'locked') {
-			return 'border-sky-400 bg-sky-500/28 text-white shadow-[inset_0_0_0_1px_rgba(56,189,248,0.25)]';
+			return 'border-ink bg-ink text-canvas font-semibold shadow-xs';
 		}
 		if (st === 'once') {
-			return 'border-sky-400/75 bg-sky-500/14 text-sky-100';
+			return 'border-border-strong bg-hover text-ink ring-1 ring-ink/30';
 		}
 		return 'border-border-subtle bg-canvas text-ink-muted hover:text-ink';
 	}
