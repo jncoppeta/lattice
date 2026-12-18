@@ -32,8 +32,26 @@ import {
 import {
 	detectHarnessFromScreen,
 	detectLiveSeatProgramFast,
-	detectLiveSeatPrograms
+	detectLiveSeatPrograms,
+	resolveLiveSeatCwd
 } from './harness-detect.mjs'
+import {
+	FsError,
+	abortFsChunkedUpload,
+	appendFsUploadChunkStream,
+	createDownloadTicket,
+	createFsDirectory,
+	deleteFsEntries,
+	encodeCompactListing,
+	finishFsChunkedUpload,
+	listDirectory,
+	renameFsEntry,
+	saveFsUploadRaw,
+	startFsChunkedUpload,
+	streamFileDownload,
+	streamZipArchive,
+	verifyDownloadTicket
+} from './fs-explorer.mjs'
 import {
 	disconnectHostOpenTunnel,
 	establishHostOpenTunnel,
@@ -275,24 +293,70 @@ async function readBody(req, maxBytes = 4 * 1024 * 1024) {
 	return Buffer.concat(chunks)
 }
 
+const REMOTE_STRIP_HEADERS = new Set([
+	'cookie',
+	'x-forwarded-for',
+	'x-forwarded-host',
+	'x-forwarded-proto',
+	'x-real-ip',
+	'forwarded',
+	'via',
+	'keep-alive',
+	'proxy-connection'
+])
+
+function sanitizeRemoteProxyHeaders(rawHeaders, targetHost, { isUpgrade = false, hasBufferedBody = false } = {}) {
+	const out = {}
+	for (const [k, v] of Object.entries(rawHeaders || {})) {
+		if (v == null) continue
+		const lower = k.toLowerCase()
+		if (REMOTE_STRIP_HEADERS.has(lower)) continue
+		if (!isUpgrade && lower === 'connection') continue
+		if (hasBufferedBody && lower === 'transfer-encoding') continue
+		out[k] = v
+	}
+	out.host = targetHost
+	return out
+}
+
+function isStreamingProxyPath(pathname) {
+	return (
+		pathname.startsWith('/api/fs/download') ||
+		pathname.startsWith('/api/fs/upload') ||
+		pathname.startsWith('/api/attachments/')
+	)
+}
+
 function proxyRequest(req, res, target, body, machineId = null) {
 	const lib = target.protocol === 'https:' ? https : http
 	const agent = target.protocol === 'https:' ? httpsAgent : httpAgent
-	const headers = { ...req.headers, host: target.host }
+	const headers = machineId
+		? sanitizeRemoteProxyHeaders(req.headers, target.host, { hasBufferedBody: Boolean(body) })
+		: { ...req.headers, host: target.host }
 	if (body) headers['content-length'] = String(body.length)
-	const preq = lib.request(target, { method: req.method, headers, agent, timeout: 15_000 }, (pres) => {
-		res.writeHead(pres.statusCode || 502, pres.headers)
+	const streaming = isStreamingProxyPath(target.pathname)
+	const timeoutMs = streaming ? 120_000 : 15_000
+	let clientAborted = false
+	const preq = lib.request(target, { method: req.method, headers, agent, timeout: timeoutMs }, (pres) => {
+		const resHeaders = { ...pres.headers }
+		if (streaming) resHeaders['x-accel-buffering'] = 'no'
+		res.writeHead(pres.statusCode || 502, resHeaders)
 		pres.pipe(res)
 	})
 	preq.setNoDelay(true)
 	preq.on('timeout', () => {
 		preq.destroy(new Error('remote bridge request timed out'))
 	})
-	req.on('close', () => {
-		if (!res.writableEnded) preq.destroy()
+	res.on('close', () => {
+		if (!res.writableEnded) {
+			clientAborted = true
+			preq.destroy()
+		}
 	})
 	preq.on('error', (err) => {
-		if (machineId) machineSupervisor.noteProxyFailure(machineId, err?.message || 'remote bridge unreachable')
+		if (!clientAborted && machineId) {
+			machineSupervisor.noteProxyFailure(machineId, err?.message || 'remote bridge unreachable')
+		}
 		if (!res.headersSent) sendJson(res, 502, { error: err?.message || 'remote bridge unreachable' })
 	})
 	if (body) preq.end(body)
@@ -303,7 +367,9 @@ function proxyRequest(req, res, target, body, machineId = null) {
 function proxyUpgrade(req, socket, head, target, machineId = null) {
 	socket.setNoDelay(true)
 	const lib = target.protocol === 'https:' ? https : http
-	const headers = { ...req.headers, host: target.host }
+	const headers = machineId
+		? sanitizeRemoteProxyHeaders(req.headers, target.host, { isUpgrade: true })
+		: { ...req.headers, host: target.host }
 	const preq = lib.request(target, { method: 'GET', headers, agent: false, timeout: 10_000 })
 	preq.setNoDelay(true)
 	let upgraded = false
@@ -353,10 +419,21 @@ function proxyUpgrade(req, socket, head, target, machineId = null) {
 function tunnelTarget(id, suffix, query) {
 	const tunnel = readTunnels().find((item) => item.id === id)
 	if (!tunnel) return null
-	const pathName = suffix ? `/${suffix}` : '/'
+	const cleanSuffix = String(suffix || '').replace(/^\/+/, '')
+	const pathName = cleanSuffix ? `/${cleanSuffix}` : '/'
 	const queryText = query ? `?${query}` : ''
 	if (tunnel.mode === 'ssh') {
-		const effectivePort = machineSupervisor.getEffectiveLocalPort(id, tunnel.local_port)
+		const needsWebPort =
+			cleanSuffix.startsWith('api/fs/') ||
+			cleanSuffix.startsWith('api/attachments/') ||
+			cleanSuffix === 'api/panes' ||
+			cleanSuffix === 'api/bootstrap' ||
+			cleanSuffix === 'api/rpc' ||
+			cleanSuffix === 'ws/raw' ||
+			cleanSuffix === 'ws/presence'
+		const effectivePort = needsWebPort
+			? machineSupervisor.getEffectiveWebLocalPort(id, tunnel.local_port)
+			: machineSupervisor.getEffectiveLocalPort(id, tunnel.local_port)
 		return new URL(`http://127.0.0.1:${effectivePort}${pathName}${queryText}`)
 	}
 	const protocol = tunnel.protocol === 'http' ? 'http' : 'https'
@@ -670,15 +747,252 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 
-		// Gate all other /api/* requests (except /api/health) when remote enrollment is active
+		// Gate all other /api/* requests (except /api/health and valid signed fs download tickets) when remote enrollment is active
+		const isTicketedFsDownload =
+			(req.method === 'GET' || req.method === 'HEAD') &&
+			(url.pathname === '/api/fs/download' || url.pathname === '/api/fs/download-zip') &&
+			Boolean(url.searchParams.get('ticket')) &&
+			Boolean(
+				verifyDownloadTicket(url.searchParams.get('ticket'), {
+					kind: url.pathname === '/api/fs/download-zip' ? 'zip' : 'file',
+					path: url.searchParams.get('path') || ''
+				})
+			)
 		const reqAuth = url.pathname.startsWith('/api/') ? devices.authenticateRequest(req) : null
 		if (
 			url.pathname.startsWith('/api/') &&
 			url.pathname !== '/api/health' &&
+			!isTicketedFsDownload &&
 			reqAuth &&
 			!reqAuth.authenticated
 		) {
 			sendJson(res, 401, { error: 'Device enrollment required', auth: reqAuth })
+			return
+		}
+
+		// --- Remote Linux File Explorer API (`/api/fs/*`) ---
+		if (url.pathname.startsWith('/api/fs/')) {
+			const isMutatingFs = req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE'
+			if (isMutatingFs) {
+				const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase()
+				if (fetchSite === 'cross-site') {
+					sendJson(res, 403, { error: 'Cross-site filesystem mutation blocked', code: 'CSRF_BLOCKED' })
+					return
+				}
+			}
+
+			const resolvePaneLiveDir = async (seatIdParam, targetParam, fallbackCwd) => {
+				let seatId = seatIdParam || ''
+				let seatCwd = fallbackCwd || null
+				if (seatId || targetParam) {
+					const doc = await controlBus.getEnrichedSession()
+					const resolved = resolvePaneTarget(doc, targetParam || seatId)
+					if (resolved) {
+						seatId = resolved.seat_id || seatId
+						if (!seatCwd && resolved.pane?.cwd) seatCwd = resolved.pane.cwd
+						if (!seatCwd && resolved.workspace?.path) seatCwd = resolved.workspace.path
+					}
+					return resolveLiveSeatCwd(seatId, { fallbackCwd: seatCwd, sessionDoc: doc })
+				}
+				return resolveLiveSeatCwd(null, { fallbackCwd: seatCwd })
+			}
+
+			if (url.pathname === '/api/fs/cwd' && req.method === 'GET') {
+				const info = await resolvePaneLiveDir(
+					url.searchParams.get('seat_id') || url.searchParams.get('pane_id') || '',
+					url.searchParams.get('target') || '',
+					url.searchParams.get('cwd') || ''
+				)
+				sendJson(res, 200, info, req)
+				return
+			}
+
+			if (url.pathname === '/api/fs/list' && req.method === 'GET') {
+				let rawPath = url.searchParams.get('path') || ''
+				let cwdInfo = null
+				if (!rawPath) {
+					cwdInfo = await resolvePaneLiveDir(
+						url.searchParams.get('seat_id') || url.searchParams.get('pane_id') || '',
+						url.searchParams.get('target') || '',
+						url.searchParams.get('cwd') || ''
+					)
+					rawPath = cwdInfo.cwd
+				}
+				const hidden = url.searchParams.get('hidden') !== '0'
+				const limit = Number(url.searchParams.get('limit')) || 2000
+				const compact = url.searchParams.get('compact') === '1'
+				const listing = await listDirectory(rawPath, { hidden, limit })
+				if (cwdInfo) {
+					listing.cwdSource = cwdInfo.source
+					listing.hostname = cwdInfo.hostname
+				}
+				if (listing.etag) {
+					res.setHeader('etag', listing.etag)
+					if (req.headers['if-none-match'] === listing.etag && !cwdInfo) {
+						res.writeHead(304, { etag: listing.etag, 'cache-control': 'no-cache' })
+						res.end()
+						return
+					}
+				}
+				res.setHeader('cache-control', 'no-cache')
+				sendJson(res, 200, compact ? encodeCompactListing(listing) : listing, req)
+				return
+			}
+
+			if (url.pathname === '/api/fs/download' && (req.method === 'GET' || req.method === 'HEAD')) {
+				const rawPath = url.searchParams.get('path') || ''
+				if (!rawPath) {
+					sendJson(res, 400, { error: 'path query parameter is required', code: 'MISSING_PATH' })
+					return
+				}
+				const inline = url.searchParams.get('inline') === '1'
+				await streamFileDownload(req, res, rawPath, { inline, headOnly: req.method === 'HEAD' })
+				return
+			}
+
+			if (url.pathname === '/api/fs/download-ticket' && req.method === 'POST') {
+				const raw = await readBody(req)
+				const payload = JSON.parse(raw.toString('utf8') || '{}')
+				const kind = payload.kind === 'zip' || Array.isArray(payload.paths) ? 'zip' : 'file'
+				const ticket = createDownloadTicket({
+					kind,
+					path: payload.path,
+					paths: payload.paths,
+					name: payload.name
+				})
+				sendJson(res, 200, ticket, req)
+				return
+			}
+
+			if (url.pathname === '/api/fs/download-zip' && req.method === 'GET') {
+				const ticketParam = url.searchParams.get('ticket') || ''
+				let paths = []
+				let name = url.searchParams.get('name') || ''
+				if (ticketParam) {
+					const verified = verifyDownloadTicket(ticketParam, { kind: 'zip' })
+					if (!verified) {
+						sendJson(res, 401, { error: 'Invalid or expired download ticket', code: 'INVALID_TICKET' })
+						return
+					}
+					paths = verified.paths
+					if (!name && verified.name) name = verified.name
+				} else {
+					const singlePaths = url.searchParams.getAll('path')
+					const jsonPaths = url.searchParams.get('paths')
+					if (jsonPaths) {
+						try {
+							const parsed = JSON.parse(jsonPaths)
+							if (Array.isArray(parsed)) paths.push(...parsed)
+						} catch {
+							paths.push(jsonPaths)
+						}
+					}
+					if (singlePaths.length) paths.push(...singlePaths)
+				}
+				await streamZipArchive(res, paths, name)
+				return
+			}
+
+			if (url.pathname === '/api/fs/download-zip' && req.method === 'POST') {
+				const raw = await readBody(req)
+				let payload = {}
+				const ct = String(req.headers['content-type'] || '')
+				if (ct.includes('application/x-www-form-urlencoded')) {
+					const params = new URLSearchParams(raw.toString('utf8'))
+					payload.name = params.get('name') || ''
+					const rawPaths = params.get('paths') || '[]'
+					try {
+						payload.paths = JSON.parse(rawPaths)
+					} catch {
+						payload.paths = params.getAll('path')
+					}
+				} else {
+					payload = JSON.parse(raw.toString('utf8') || '{}')
+				}
+				if (payload.mode === 'ticket') {
+					const ticket = createDownloadTicket({ kind: 'zip', paths: payload.paths, name: payload.name })
+					sendJson(res, 200, ticket, req)
+					return
+				}
+				await streamZipArchive(res, payload.paths, payload.name || '')
+				return
+			}
+
+			if (url.pathname === '/api/fs/upload/raw' && req.method === 'POST') {
+				const result = await saveFsUploadRaw(req, {
+					dir: url.searchParams.get('dir') || '',
+					name: url.searchParams.get('name') || url.searchParams.get('filename') || 'file',
+					relPath: url.searchParams.get('rel_path') || '',
+					conflict: url.searchParams.get('conflict') || 'rename',
+					extractZip: url.searchParams.get('extract_zip') === '1'
+				})
+				sendJson(res, 201, result, req)
+				return
+			}
+
+			if (url.pathname === '/api/fs/upload/start' && req.method === 'POST') {
+				const raw = await readBody(req)
+				const payload = JSON.parse(raw.toString('utf8') || '{}')
+				const result = await startFsChunkedUpload({
+					dir: payload.dir || '',
+					name: payload.name || 'file',
+					relPath: payload.rel_path || '',
+					size: payload.size || 0,
+					conflict: payload.conflict || 'rename',
+					extractZip: Boolean(payload.extract_zip)
+				})
+				sendJson(res, 201, result, req)
+				return
+			}
+
+			const fsUploadMatch = url.pathname.match(/^\/api\/fs\/upload\/([a-f0-9]{24})(?:\/(finish))?$/)
+			if (fsUploadMatch) {
+				const uploadId = fsUploadMatch[1]
+				const action = fsUploadMatch[2] || ''
+				if (!action && req.method === 'PUT') {
+					const offsetParam = url.searchParams.get('offset')
+					const expectedOffset = offsetParam !== null ? Number(offsetParam) : null
+					const result = await appendFsUploadChunkStream(uploadId, req, expectedOffset)
+					sendJson(res, 200, result, req)
+					return
+				}
+				if (action === 'finish' && req.method === 'POST') {
+					const result = await finishFsChunkedUpload(uploadId)
+					sendJson(res, 201, result, req)
+					return
+				}
+				if (!action && req.method === 'DELETE') {
+					abortFsChunkedUpload(uploadId)
+					sendJson(res, 200, { ok: true, aborted: true })
+					return
+				}
+			}
+
+			if (url.pathname === '/api/fs/mkdir' && req.method === 'POST') {
+				const raw = await readBody(req)
+				const payload = JSON.parse(raw.toString('utf8') || '{}')
+				const result = await createFsDirectory(payload)
+				sendJson(res, 201, result, req)
+				return
+			}
+
+			if (url.pathname === '/api/fs/rename' && req.method === 'POST') {
+				const raw = await readBody(req)
+				const payload = JSON.parse(raw.toString('utf8') || '{}')
+				const result = await renameFsEntry(payload)
+				sendJson(res, 200, result, req)
+				return
+			}
+
+			if (url.pathname === '/api/fs/delete' && req.method === 'POST') {
+				const raw = await readBody(req)
+				const payload = JSON.parse(raw.toString('utf8') || '{}')
+				const result = await deleteFsEntries(payload)
+				sendJson(res, 200, result, req)
+				return
+			}
+
+			sendJson(res, 404, { error: 'unknown fs endpoint', code: 'NOT_FOUND' })
 			return
 		}
 
@@ -1181,7 +1495,7 @@ const server = http.createServer(async (req, res) => {
 				label,
 				mode: 'ssh',
 				ssh: String(payload.ssh).trim(),
-				remote_port: Number(payload.remote_port) || 7327,
+				remote_port: Number(payload.remote_port) || 7330,
 				local_port: allocPort(list)
 			}
 			const preConflict = findHostConflict(allExisting, candidate)
@@ -1209,6 +1523,7 @@ const server = http.createServer(async (req, res) => {
 			}
 			const next = [...list, candidate]
 			writeTunnels(next)
+			void machineSupervisor.probeMachine(candidate.id)
 			sendJson(res, 201, candidate)
 			return
 		}
@@ -1394,6 +1709,7 @@ const server = http.createServer(async (req, res) => {
 		const machine = url.pathname.match(/^\/api\/machines\/([^/]+)(\/.*)?$/)
 		if (machine && req.method === 'POST' && machine[2] === '/reconnect') {
 			try {
+				if (machine[1] === 'local') onHostOpenTunnelWake()
 				const state = await machineSupervisor.retryNow(machine[1])
 				sendJson(res, 200, state)
 			} catch (err) {
@@ -1406,9 +1722,11 @@ const server = http.createServer(async (req, res) => {
 			const saved = readTunnels().find((item) => item.id === id)
 			if (saved) {
 				const mode = machineMode(saved)
+				const effectivePort =
+					mode === 'ssh' ? machineSupervisor.getEffectiveLocalPort(saved.id, saved.local_port) : null
 				const targetUrl =
 					mode === 'ssh'
-						? `http://127.0.0.1:${saved.local_port}`
+						? `http://127.0.0.1:${effectivePort}`
 						: `${saved.protocol === 'http' ? 'http' : 'https'}://${saved.endpoint}`
 				const health = await probeBridgeHealth(targetUrl)
 				sendJson(res, 200, {
@@ -1417,13 +1735,13 @@ const server = http.createServer(async (req, res) => {
 					mode,
 					ssh: saved.ssh || null,
 					endpoint: saved.endpoint || null,
-					local_port: saved.local_port || null,
+					local_port: effectivePort || saved.local_port || null,
 					remote_port: saved.remote_port || null,
 					connected_via:
 						mode === 'opentunnel'
 							? `via opentunnel (${saved.endpoint})`
 							: `via ssh (${saved.ssh})`,
-					tunnel_open: mode === 'ssh' ? await portOpen(saved.local_port) : health.reachable,
+					tunnel_open: mode === 'ssh' ? await portOpen(effectivePort) : health.reachable,
 					...health
 				})
 				return
@@ -1471,6 +1789,7 @@ const server = http.createServer(async (req, res) => {
 			}
 			const mode = machineMode(existing)
 			let restartSsh = false
+			let endpointChanged = false
 			if (mode === 'opentunnel' && payload.endpoint !== undefined) {
 				const ep = cleanEndpoint(payload.endpoint)
 				if (!ep) {
@@ -1478,6 +1797,9 @@ const server = http.createServer(async (req, res) => {
 						error: 'OpenTunnel needs a valid hostname, e.g. id.opentunnel.xyz'
 					})
 					return
+				}
+				if (ep.endpoint !== existing.endpoint || ep.protocol !== existing.protocol) {
+					endpointChanged = true
 				}
 				updated.endpoint = ep.endpoint
 				updated.protocol = ep.protocol
@@ -1492,7 +1814,8 @@ const server = http.createServer(async (req, res) => {
 					restartSsh = true
 				}
 			}
-			const others = list.filter((item) => item.id !== id)
+			const upstream = await fetchUpstreamMachines()
+			const others = [...list.filter((item) => item.id !== id), ...upstream.filter((item) => item.id !== id)]
 			const conflict = findHostConflict(others, updated)
 			if (conflict) {
 				sendJson(res, 409, { error: conflictErrorMessage(conflict, mode) })
@@ -1502,7 +1825,9 @@ const server = http.createServer(async (req, res) => {
 			writeTunnels(list)
 			if (restartSsh) {
 				stopSsh(id)
-				startSsh(updated, others)
+				void startSsh(updated, others)
+			} else if (endpointChanged) {
+				void machineSupervisor.retryNow(id)
 			}
 			sendJson(res, 200, updated)
 			return
@@ -1527,8 +1852,8 @@ const server = http.createServer(async (req, res) => {
 				url.search.slice(1)
 			)
 			if (target) {
-				const body = req.method === 'GET' || req.method === 'HEAD' ? null : await readBody(req)
-				proxyRequest(req, res, target, body, machine[1])
+				// Zero-copy streaming proxy (`body = null` -> `req.pipe(preq)` in proxyRequest)
+				proxyRequest(req, res, target, null, machine[1])
 				return
 			}
 		}
@@ -1537,6 +1862,12 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 	} catch (err) {
+		if (err instanceof FsError) {
+			if (!res.headersSent) {
+				sendJson(res, err.status, { error: err.message, code: err.code, ...(err.extra || {}) })
+			}
+			return
+		}
 		if (err instanceof AttachmentError) {
 			if (!res.headersSent) sendJson(res, err.status, { error: err.message, code: err.code })
 			return
@@ -1573,7 +1904,7 @@ server.on('upgrade', async (req, socket, head) => {
 		scheduleStatusMonitor(150)
 		return
 	}
-	const machine = url.pathname.match(/^\/api\/machines\/([^/]+)\/(ws(?:\/raw)?)$/)
+	const machine = url.pathname.match(/^\/api\/machines\/([^/]+)\/(ws(?:\/(?:raw|presence))?)$/)
 	if (machine) {
 		const target = tunnelTarget(machine[1], machine[2], url.search.slice(1))
 		if (target) {

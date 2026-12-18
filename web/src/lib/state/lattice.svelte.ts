@@ -20,6 +20,7 @@ import type {
 } from '$lib/types';
 import { normalizeReportedApp, type Osc7501Status } from '$lib/terminal/osc7501';
 import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
+import { explorerStore } from '$lib/state/explorer.svelte';
 import {
 	createNotificationTracker,
 	DEFAULT_HOLD_MS,
@@ -397,12 +398,14 @@ export class LatticeStore {
 		return computer.isLocal ? '/' : `/api/machines/${computer.id}/`;
 	}
 
-	private async rpc(method: string, params: Record<string, unknown> = {}) {
+	private async rpc(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal) {
+		const timeoutSig = AbortSignal.timeout(10_000);
+		const combinedSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
 		const res = await fetch(`${this.apiPrefix()}api/rpc`, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ method, params }),
-			signal: AbortSignal.timeout(10_000)
+			signal: combinedSignal
 		});
 		const text = await res.text();
 		let body: {
@@ -1177,24 +1180,35 @@ export class LatticeStore {
 		this.managingComputerId = null;
 	}
 
+	private refreshAbort: AbortController | null = null;
+
 	async refresh(opts: { silent?: boolean } = {}) {
-		if (this.refreshing) return;
+		this.refreshAbort?.abort();
+		const ctrl = new AbortController();
+		this.refreshAbort = ctrl;
 		this.refreshing = true;
 		const reqComputerId = this.activeComputerId;
 		const reqSeq = ++this.refreshSeq;
 		try {
-			const doc = (await this.rpc('session.get')) as { workspaces?: SessionWorkspace[] };
+			const doc = (await this.rpc('session.get', {}, ctrl.signal)) as {
+				workspaces?: SessionWorkspace[];
+			};
 			// Discard stale responses if the user switched computers while this RPC was in flight
 			if (this.activeComputerId !== reqComputerId || reqSeq !== this.refreshSeq) return;
 			this.activeComputerError = null;
 			this.applySessionDoc(doc, null);
 		} catch (err) {
-			if (this.activeComputerId !== reqComputerId) return;
+			if (ctrl.signal.aborted || this.activeComputerId !== reqComputerId || reqSeq !== this.refreshSeq) {
+				return;
+			}
 			const msg = err instanceof Error ? err.message : 'daemon unavailable';
 			this.activeComputerError = msg;
 			if (!opts.silent) this.showToast(msg);
 		} finally {
-			this.refreshing = false;
+			if (reqSeq === this.refreshSeq) {
+				this.refreshing = false;
+				if (this.refreshAbort === ctrl) this.refreshAbort = null;
+			}
 		}
 	}
 
@@ -1670,9 +1684,17 @@ export class LatticeStore {
 			targetTab.panes.find((p) => p.id === targetTab.activePaneId) ??
 			targetTab.panes[0];
 
+		const prevTab = this.activeTab;
 		const wsChanged = this.activeWorkspaceId !== ws.id;
 		const tabChanged = ws.activeTabId !== targetTab.id;
 		const paneChanged = Boolean(targetPane && targetTab.activePaneId !== targetPane.id);
+
+		if (wsChanged || tabChanged) {
+			// Switching away from a tab resets its panes' File Explorer paths back to live pane CWD on return
+			if (prevTab && prevTab.id !== 'pending') {
+				explorerStore.resetPanes(prevTab.panes.map((p) => p.id));
+			}
+		}
 
 		if (wsChanged) this.activeWorkspaceId = ws.id;
 		if (tabChanged) ws.activeTabId = targetTab.id;
@@ -2071,6 +2093,8 @@ export class LatticeStore {
 
 	selectComputer(computerId: string) {
 		if (!this.computers.some((computer) => computer.id === computerId)) return;
+		this.refreshAbort?.abort();
+		explorerStore.clearAll();
 		this.activeComputerId = computerId;
 		this.activeComputerError = null;
 		this.mountedTabKeys = [];
@@ -2118,7 +2142,7 @@ export class LatticeStore {
 		}
 		const body =
 			mode === 'ssh'
-				? { mode, label: cleanLabel, ssh: cleanTarget, remote_port: 7327 }
+				? { mode, label: cleanLabel, ssh: cleanTarget, remote_port: 7330 }
 				: { mode, label: cleanLabel, endpoint: cleanTarget };
 		const res = await fetch('/api/machines', {
 			method: 'POST',

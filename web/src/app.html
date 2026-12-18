@@ -36,12 +36,7 @@
 		<script>
 			try {
 				var saved = localStorage.getItem('lattice.theme');
-				var mode =
-					saved === 'light' || saved === 'dark'
-						? saved
-						: window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
-							? 'light'
-							: 'dark';
+				var mode = saved === 'light' ? 'light' : 'dark';
 				var root = document.documentElement;
 				root.dataset.theme = mode;
 				root.classList.toggle('dark', mode === 'dark');

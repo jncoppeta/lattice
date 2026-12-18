@@ -183,8 +183,12 @@
 		syncMouseModesFn?.(prog);
 	});
 
+	let useDarkTerminal = $derived(lattice.theme === 'dark' || pane.harness !== 'terminal');
+	let useDarkTerminalRef = true;
 	$effect(() => {
-		setThemeFn?.(lattice.theme);
+		const isDark = useDarkTerminal;
+		useDarkTerminalRef = isDark;
+		setThemeFn?.(isDark ? 'dark' : 'light');
 	});
 
 	$effect(() => {
@@ -549,7 +553,13 @@
 
 		const onDragOver = (event: DragEvent) => {
 			if (!event.dataTransfer) return;
-			if (!event.dataTransfer.types.some((t) => t === 'Files' || t === 'text/plain')) return;
+			if (
+				!event.dataTransfer.types.some(
+					(t) => t === 'Files' || t === 'text/plain' || t === 'application/x-lattice-fs-path'
+				)
+			) {
+				return;
+			}
 			event.preventDefault();
 			event.dataTransfer.dropEffect = 'copy';
 			draggingFiles = true;
@@ -566,6 +576,14 @@
 			draggingFiles = false;
 			if (!event.dataTransfer || !term) return;
 			const dt = event.dataTransfer;
+			// Dragging a remote file from Lattice File Explorer inserts its shell-quoted path (never re-uploads!)
+			const remoteFsPath = dt.getData('application/x-lattice-fs-path');
+			if (remoteFsPath) {
+				const formatted = formatTerminalAttachmentPaths([remoteFsPath]);
+				sendInput(prepareTerminalPaste(formatted, term.modes.bracketedPasteMode));
+				term.focus();
+				return;
+			}
 			const plainText = dt.getData('text/plain');
 			void collectDroppedFiles(dt).then((files) => {
 				if (disposed || !term) return;
@@ -747,7 +765,7 @@
 				allowProposedApi: true,
 				macOptionClickForcesSelection: true,
 				rightClickSelectsWord: false,
-				theme: lattice.theme === 'light' ? XTERM_LIGHT_THEME : XTERM_DARK_THEME
+				theme: useDarkTerminalRef ? { ...XTERM_DARK_THEME } : { ...XTERM_LIGHT_THEME }
 			});
 
 			fitAddon = new FitAddon();
@@ -1085,10 +1103,39 @@
 				// Visible path sends `observe: false` inside the post-paint rAF above (0 forced reflow).
 			};
 			setObservingFn = updateObservingState;
+			let docHiddenAt = 0;
+			const recoverVisibleSurface = (forceResync: boolean) => {
+				if (!term || disposed || !visibleRef) return;
+				setThemeFn?.(useDarkTerminalRef ? 'dark' : 'light');
+				lastFittedHost = { w: 0, h: 0 };
+				fitNow(true);
+				term.clearTextureAtlas?.();
+				if (term.rows > 0) term.refresh(0, term.rows - 1);
+				if (forceResync && wsClient?.isOpen) {
+					sendJson({ type: 'resync' });
+				}
+			};
 			const onDocVisibilityChange = () => {
+				const isHidden = document.visibilityState !== 'visible';
+				if (isHidden) {
+					docHiddenAt = Date.now();
+					updateObservingState(true);
+					return;
+				}
+				const awayMs = docHiddenAt > 0 ? Date.now() - docHiddenAt : 0;
+				docHiddenAt = 0;
 				updateObservingState(!visibleRef);
+				if (visibleRef) {
+					requestAnimationFrame(() => recoverVisibleSurface(awayMs >= 120));
+				}
+			};
+			const onPageShow = () => {
+				if (document.visibilityState === 'visible' && visibleRef) {
+					requestAnimationFrame(() => recoverVisibleSurface(true));
+				}
 			};
 			document.addEventListener('visibilitychange', onDocVisibilityChange);
+			window.addEventListener('pageshow', onPageShow);
 			syncMouseModesFn = syncClientMouseModes;
 			setFontSizeFn = (size: number) => {
 				if (!term || disposed) return;
@@ -1100,9 +1147,26 @@
 			};
 			setThemeFn = (mode: 'dark' | 'light') => {
 				if (!term || disposed) return;
-				term.options.theme = mode === 'light' ? XTERM_LIGHT_THEME : XTERM_DARK_THEME;
-				if (term.rows > 0) term.refresh(0, term.rows - 1);
+				const next = mode === 'light' ? { ...XTERM_LIGHT_THEME } : { ...XTERM_DARK_THEME };
+				term.options.theme = next;
+				term.clearTextureAtlas?.();
+				const xtermRoot = host.querySelector('.xterm') as HTMLElement | null;
+				const viewport = host.querySelector('.xterm-viewport') as HTMLElement | null;
+				const screen = host.querySelector('.xterm-screen') as HTMLElement | null;
+				if (xtermRoot) xtermRoot.style.backgroundColor = next.background;
+				if (viewport) viewport.style.backgroundColor = next.background;
+				if (screen) screen.style.backgroundColor = next.background;
+				if (term.rows > 0) {
+					term.refresh(0, term.rows - 1);
+					requestAnimationFrame(() => {
+						if (term && !disposed && term.rows > 0) {
+							term.refresh(0, term.rows - 1);
+						}
+					});
+				}
 			};
+			// Sync initial theme immediately after xterm mounts (covers toggles that happened while bundle was loading)
+			setThemeFn(useDarkTerminalRef ? 'dark' : 'light');
 			focusFn = () => {
 				if (!term) return;
 				const ta = term.textarea;
@@ -1191,6 +1255,7 @@
 				outputCoalescer = null;
 				host.removeEventListener('pointerdown', onHostPointerDown);
 				document.removeEventListener('visibilitychange', onDocVisibilityChange);
+				window.removeEventListener('pageshow', onPageShow);
 				unsubKeyboardVis();
 				window.removeEventListener('resize', onWindowResize);
 				window.visualViewport?.removeEventListener('resize', onWindowResize);
@@ -1237,9 +1302,10 @@
 <svelte:window onpaste={handleWindowPaste} />
 
 <div
-	class="relative flex min-h-0 flex-1 flex-col bg-canvas"
+	class="relative flex min-h-0 flex-1 flex-col {useDarkTerminal ? 'bg-[#0c0c0c]' : 'bg-canvas'}"
 	style={visible ? '' : 'visibility: hidden; pointer-events: none;'}
 	data-terminal-pane={pane.id}
+	data-terminal-surface={useDarkTerminal ? 'dark' : 'light'}
 	data-terminal-connected={connected ? 'true' : 'false'}
 	data-terminal-ws-state={wsState}
 	data-last-copied={lastAutoCopied}

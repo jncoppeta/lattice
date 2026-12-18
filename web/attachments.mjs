@@ -30,7 +30,7 @@ const RASTER_EXT = {
 	'image/webp': 'webp'
 }
 
-const EXT_TO_MIME = {
+export const EXT_TO_MIME = {
 	png: 'image/png',
 	jpg: 'image/jpeg',
 	jpeg: 'image/jpeg',
@@ -565,7 +565,7 @@ export function getRegisteredAttachment(id) {
 export function extractZipArchiveSafe(
 	zipPath,
 	destDir,
-	{ maxFiles = 2000, maxTotalBytes = 1024 * 1024 * 1024 } = {}
+	{ maxFiles = 2000, maxTotalBytes = 1024 * 1024 * 1024, writeManifest = true, fileMode = 0o600, dirMode = 0o700 } = {}
 ) {
 	const buf = fs.readFileSync(zipPath)
 	// Locate End of Central Directory (EOCD, signature 0x06054b50) scanning backwards from tail
@@ -663,8 +663,8 @@ export function extractZipArchiveSafe(
 			throw new AttachmentError('zip_too_large', 'ZIP uncompressed size exceeds 1 GiB limit', 413)
 		}
 
-		fs.mkdirSync(path.dirname(outPath), { recursive: true, mode: 0o700 })
-		fs.writeFileSync(outPath, payload, { mode: 0o600 })
+		fs.mkdirSync(path.dirname(outPath), { recursive: true, mode: dirMode })
+		fs.writeFileSync(outPath, payload, { mode: fileMode })
 		extractedFiles.push({
 			rel_path: relPath,
 			path: outPath,
@@ -672,15 +672,18 @@ export function extractZipArchiveSafe(
 		})
 	}
 
-	const manifestPath = path.join(rootDir, 'MANIFEST.txt')
-	const manifestLines = [
-		`Lattice Attachment Bundle (${extractedFiles.length} files, ${totalWritten} bytes)`,
-		`Directory: ${rootDir}`,
-		`Archive: ${zipPath}`,
-		'',
-		...extractedFiles.map((f, i) => `${i + 1}. ${f.rel_path} (${f.size} bytes) -> ${f.path}`)
-	]
-	fs.writeFileSync(manifestPath, `${manifestLines.join('\n')}\n`, { mode: 0o600 })
+	let manifestPath = null
+	if (writeManifest) {
+		manifestPath = path.join(rootDir, 'MANIFEST.txt')
+		const manifestLines = [
+			`Lattice Attachment Bundle (${extractedFiles.length} files, ${totalWritten} bytes)`,
+			`Directory: ${rootDir}`,
+			`Archive: ${zipPath}`,
+			'',
+			...extractedFiles.map((f, i) => `${i + 1}. ${f.rel_path} (${f.size} bytes) -> ${f.path}`)
+		]
+		fs.writeFileSync(manifestPath, `${manifestLines.join('\n')}\n`, { mode: fileMode })
+	}
 
 	return {
 		extracted_dir: rootDir,

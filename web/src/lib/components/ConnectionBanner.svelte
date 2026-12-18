@@ -103,12 +103,12 @@
 		role="status"
 		aria-live="polite"
 		data-connection-banner={effectiveKind}
-		class="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] {effectiveKind ===
+		class="fixed top-3 left-1/2 z-50 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border px-3.5 py-1.5 text-[11px] shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-md transition-all duration-200 {effectiveKind ===
 		'offline'
-			? 'border-red-500/25 bg-red-950/45 text-red-200'
+			? 'border-red-500/35 bg-[#19090b]/95 text-red-200'
 			: effectiveKind === 'degraded'
-				? 'border-yellow-500/25 bg-yellow-950/35 text-yellow-200'
-				: 'border-amber-500/25 bg-amber-950/35 text-amber-200'}"
+				? 'border-yellow-500/35 bg-[#1a1507]/95 text-yellow-200'
+				: 'border-amber-500/35 bg-[#1a1207]/95 text-amber-200'}"
 	>
 		<div class="flex min-w-0 items-center gap-2">
 			{#if effectiveKind === 'offline'}
@@ -130,14 +130,14 @@
 			</span>
 
 			{#if detailText}
-				<span class="hidden truncate font-mono text-[10px] opacity-80 sm:inline">
+				<span class="hidden max-w-[220px] truncate font-mono text-[10px] opacity-80 md:inline">
 					· {detailText}
 				</span>
 			{/if}
 
 			{#if retrySeconds !== null}
 				<span class="shrink-0 font-mono text-[10px] opacity-75">
-					(retry in {retrySeconds}s)
+					({retrySeconds}s)
 				</span>
 			{/if}
 		</div>
@@ -148,10 +148,10 @@
 				onclick={() => void handleRetry()}
 				disabled={retrying}
 				data-connection-retry
-				class="flex h-6 items-center gap-1 rounded border border-white/15 bg-white/10 px-2 text-[10px] font-medium text-ink transition-colors hover:bg-white/20 disabled:opacity-50"
+				class="flex h-6 items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2.5 text-[10px] font-medium text-white transition-colors hover:bg-white/20 disabled:opacity-50"
 			>
 				<RefreshCw class="h-3 w-3 {retrying ? 'animate-spin' : ''}" />
-				Retry now
+				Retry
 			</button>
 
 			{#if !comp.isLocal}
@@ -159,10 +159,10 @@
 					type="button"
 					onclick={() => lattice.useLocalComputer()}
 					data-connection-back-local
-					class="flex h-6 items-center gap-1 rounded border border-white/15 bg-black/25 px-2 text-[10px] font-medium text-ink-muted transition-colors hover:bg-black/40 hover:text-ink"
+					class="flex h-6 items-center gap-1 rounded-full border border-white/15 bg-black/35 px-2.5 text-[10px] font-medium text-neutral-200 transition-colors hover:bg-black/55 hover:text-white"
 				>
 					<Laptop class="h-3 w-3" />
-					Back to local
+					Local
 				</button>
 			{/if}
 		</div>
@@ -172,9 +172,9 @@
 		role="status"
 		aria-live="polite"
 		data-connection-banner="recovered"
-		class="flex shrink-0 items-center justify-center gap-1.5 border-b border-emerald-500/25 bg-emerald-950/40 px-3 py-1 text-[11px] font-medium text-emerald-300"
+		class="pointer-events-none fixed top-3 left-1/2 z-50 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2 rounded-full border border-emerald-500/35 bg-[#061810]/95 px-3.5 py-1.5 text-[11px] font-medium text-emerald-300 shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-md"
 	>
-		<span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-		Reconnected to {comp.label}
+		<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"></span>
+		<span class="truncate">Reconnected to {comp.label}</span>
 	</div>
 {/if}

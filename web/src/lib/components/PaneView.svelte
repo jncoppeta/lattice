@@ -1,6 +1,8 @@
 <script lang="ts">
 	import {
 		ClipboardPaste,
+		Folder,
+		FolderOpen,
 		GripVertical,
 		Menu,
 		MoreHorizontal,
@@ -12,9 +14,14 @@
 		ZoomIn,
 		ZoomOut
 	} from 'lucide-svelte';
+	import { untrack } from 'svelte';
+	import FileExplorer from '$lib/components/FileExplorer.svelte';
 	import HarnessIcon from '$lib/components/HarnessIcon.svelte';
 	import { openPaneMenu } from '$lib/components/menus';
 	import TerminalPane, { type TerminalPaneApi } from '$lib/components/TerminalPane.svelte';
+	import { prefetchFsDir } from '$lib/explorer/fs-client';
+	import { explorerStore } from '$lib/state/explorer.svelte';
+	import { formatTerminalAttachmentPaths } from '$lib/terminal/clipboard';
 	import type { Pane, Tab, WorkspaceItem } from '$lib/types';
 	import { lattice } from '$lib/state/lattice.svelte';
 
@@ -40,6 +47,32 @@
 	let terminalApi: TerminalPaneApi | null = null;
 	let fileInputEl: HTMLInputElement | null = null;
 	let dropHover = $state(false);
+	let explorerOpen = $derived(explorerStore.isOpen(pane.id));
+	let explorerEverOpened = $state(false);
+
+	$effect(() => {
+		if (explorerOpen && !explorerEverOpened) {
+			explorerEverOpened = true;
+		}
+	});
+
+	let prevLayerActive = untrack(() => layerActive);
+	$effect(() => {
+		if (prevLayerActive && !layerActive) {
+			explorerStore.resetPane(pane.id);
+		}
+		prevLayerActive = layerActive;
+	});
+
+	function prewarmExplorer() {
+		const st = explorerStore.get(pane.id);
+		prefetchFsDir(lattice.apiPrefix(), {
+			path: st?.path ?? null,
+			seatId: pane.id,
+			fallbackCwd: pane.cwd || ownerWs.path || undefined,
+			hidden: st?.showHidden ?? false
+		});
+	}
 
 	let paneIdx = $derived(ownerTab.panes.findIndex((p) => p.id === pane.id));
 
@@ -73,7 +106,9 @@
 	function handlePaneHeaderMenu(e: MouseEvent) {
 		openPaneMenu(e, ownerWs, ownerTab, pane, paneIdx >= 0 ? paneIdx : 0, {
 			onAttachImage: () => fileInputEl?.click(),
-			onPaste: () => void terminalApi?.pasteFromClipboard()
+			onPaste: () => void terminalApi?.pasteFromClipboard(),
+			onToggleExplorer: () => explorerStore.toggle(pane.id),
+			explorerOpen
 		});
 	}
 
@@ -277,6 +312,29 @@
 				</button>
 			{/if}
 
+			<button
+				type="button"
+				onpointerenter={prewarmExplorer}
+				onfocus={prewarmExplorer}
+				onclick={(e) => {
+					e.stopPropagation();
+					explorerStore.toggle(pane.id);
+				}}
+				data-pane-explorer-toggle
+				aria-pressed={explorerOpen}
+				class="flex h-6 w-6 items-center justify-center rounded transition-colors {explorerOpen
+					? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
+					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+				title={explorerOpen ? 'Close file explorer (Esc)' : 'Browse files in pane directory'}
+				aria-label={explorerOpen ? 'Close file explorer' : 'Open file explorer'}
+			>
+				{#if explorerOpen}
+					<FolderOpen class="h-3.5 w-3.5" />
+				{:else}
+					<Folder class="h-3.5 w-3.5" />
+				{/if}
+			</button>
+
 			<input
 				{@attach bindFileInput}
 				type="file"
@@ -379,6 +437,8 @@
 						{
 							onAttachImage: () => fileInputEl?.click(),
 							onPaste: () => void terminalApi?.pasteFromClipboard(),
+							onToggleExplorer: () => explorerStore.toggle(pane.id),
+							explorerOpen,
 							sourceId: toggleId
 						}
 					);
@@ -414,19 +474,49 @@
 		</div>
 	</div>
 
-	<!-- Live full-bleed PTY terminal viewport -->
+	<!-- Live full-bleed PTY terminal viewport (stays mounted underneath FileExplorer for 0ms flicker-free toggle) -->
 	<div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
 		{#if pane.id !== 'pending'}
 			<TerminalPane
 				{pane}
-				visible={layerActive}
-				focused={focused && layerActive}
+				visible={layerActive && !explorerOpen}
+				focused={focused && layerActive && !explorerOpen}
 				onAttachClick={() => fileInputEl?.click()}
 				onReadyApi={(api) => {
 					terminalApi = api;
 					lattice.registerTerminalApi(pane.id, api);
 				}}
 			/>
+			{#if explorerEverOpened || explorerOpen}
+				<FileExplorer
+					{pane}
+					ws={ownerWs}
+					open={explorerOpen}
+					{layerActive}
+					focused={focused && layerActive}
+					onClose={() => {
+						explorerStore.close(pane.id);
+						if (!lattice.isMobile) {
+							requestAnimationFrame(() => terminalApi?.focus());
+						}
+					}}
+					onInsertPath={(paths) => {
+						const formatted = formatTerminalAttachmentPaths(paths);
+						if (formatted) terminalApi?.sendRawInput(formatted);
+						explorerStore.close(pane.id);
+						if (!lattice.isMobile) {
+							requestAnimationFrame(() => terminalApi?.focus());
+						}
+					}}
+					onCdInTerminal={(dirPath) => {
+						const quoted = formatTerminalAttachmentPaths([dirPath]).trim();
+						if (quoted) terminalApi?.sendRawInput(`cd ${quoted}\r`);
+						if (!lattice.isMobile) {
+							requestAnimationFrame(() => terminalApi?.focus());
+						}
+					}}
+				/>
+			{/if}
 		{/if}
 	</div>
 </div>

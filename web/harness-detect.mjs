@@ -8,6 +8,7 @@
  */
 
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 const KNOWN_HARNESS_MATCHERS = [
@@ -204,6 +205,138 @@ export function forgetSeatPid(seatId) {
 	const pid = seatPidCache.get(seatId)
 	seatPidCache.delete(seatId)
 	return pid || null
+}
+
+function readExistingDir(rawPath) {
+	if (!rawPath || typeof rawPath !== 'string') return null
+	let p = rawPath.replace(/ \(deleted\)$/, '').trim()
+	if (!p) return null
+	for (let hop = 0; hop < 16; hop++) {
+		try {
+			if (fs.statSync(p).isDirectory()) return p
+		} catch {
+			/* walk up */
+		}
+		const parent = path.dirname(p)
+		if (!parent || parent === p) break
+		p = parent
+	}
+	return null
+}
+
+function readExistingProcCwd(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) return null
+	try {
+		return readExistingDir(fs.readlinkSync(`/proc/${pid}/cwd`))
+	} catch {
+		return null
+	}
+}
+
+/**
+ * Resolve the live working directory of a Lattice pane (`seat_id`) in O(1) syscalls
+ * by inspecting `/proc/<tpgid>/cwd` and `/proc/<rootPid>/cwd`, with clean fallback
+ * to `fallbackCwd` and `os.homedir()`.
+ */
+export function resolveLiveSeatCwd(seatId, { fallbackCwd = null, sessionDoc = null } = {}) {
+	const home = os.homedir() || '/'
+	let rootPid = seatId ? seatPidCache.get(seatId) || null : null
+	let rootStat = rootPid ? parseProcStat(rootPid) : null
+	if ((!rootStat || rootStat.state === 'Z') && sessionDoc && seatId) {
+		detectLiveSeatPrograms(sessionDoc)
+		rootPid = seatPidCache.get(seatId) || null
+		rootStat = rootPid ? parseProcStat(rootPid) : null
+	}
+
+	if (rootStat && rootStat.state !== 'Z') {
+		const rootProg = classifyProcessCommand(rootStat.comm, readProcCmdline(rootStat.pid))
+		const rootIsHarness = Boolean(rootProg && rootProg !== 'sh')
+		const tpgid = rootStat.tpgid
+
+		if (tpgid > 0 && tpgid !== rootStat.pid) {
+			const fgStat = parseProcStat(tpgid)
+			if (fgStat && fgStat.state !== 'Z' && fgStat.ttyNr === rootStat.ttyNr) {
+				const fgProg = classifyProcessCommand(fgStat.comm, readProcCmdline(fgStat.pid))
+				// If root itself is a coding harness (codex/opencode/claude/etc.), ignore transient non-shell tool children
+				const useFg = !rootIsHarness || fgProg === 'sh' || (fgProg && fgProg !== rootProg)
+				if (useFg) {
+					// Check if tpgid has deeper active child in same pgrp (e.g., nested shell)
+					let targetPid = tpgid
+					let cur = tpgid
+					const seen = new Set([cur])
+					for (let depth = 0; depth < 8; depth++) {
+						const kids = readDirectChildPids(cur)
+						let next = null
+						for (const k of kids) {
+							if (seen.has(k)) continue
+							const ks = parseProcStat(k)
+							if (ks && ks.state !== 'Z' && ks.pgrp === tpgid && ks.ttyNr === rootStat.ttyNr) {
+								next = k
+								break
+							}
+						}
+						if (!next) break
+						seen.add(next)
+						cur = next
+						targetPid = cur
+					}
+					const fgCwd =
+						readExistingProcCwd(targetPid) || (targetPid !== tpgid ? readExistingProcCwd(tpgid) : null)
+					if (fgCwd) {
+						return {
+							cwd: fgCwd,
+							source: 'proc_fg',
+							seat_id: seatId || null,
+							pid: rootStat.pid,
+							fg_pid: targetPid,
+							home,
+							hostname: os.hostname(),
+							exists: true
+						}
+					}
+				}
+			}
+		}
+
+		const rootCwd = readExistingProcCwd(rootStat.pid)
+		if (rootCwd) {
+			return {
+				cwd: rootCwd,
+				source: 'proc_root',
+				seat_id: seatId || null,
+				pid: rootStat.pid,
+				fg_pid: tpgid > 0 ? tpgid : rootStat.pid,
+				home,
+				hostname: os.hostname(),
+				exists: true
+			}
+		}
+	}
+
+	const fb = readExistingDir(fallbackCwd)
+	if (fb) {
+		return {
+			cwd: fb,
+			source: 'seat_cwd',
+			seat_id: seatId || null,
+			pid: rootPid,
+			fg_pid: null,
+			home,
+			hostname: os.hostname(),
+			exists: true
+		}
+	}
+
+	return {
+		cwd: readExistingDir(home) || '/',
+		source: 'home',
+		seat_id: seatId || null,
+		pid: rootPid,
+		fg_pid: null,
+		home,
+		hostname: os.hostname(),
+		exists: true
+	}
 }
 
 /**

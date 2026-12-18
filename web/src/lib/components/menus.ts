@@ -1,4 +1,5 @@
 import type { Agent, Computer, ContextMenuItem, Pane, Tab, WorkspaceItem } from '$lib/types';
+import { isDirEntry, type FsEntry } from '$lib/explorer/fs-client';
 import { lattice } from '$lib/state/lattice.svelte';
 
 export function openWorkspaceMenu(
@@ -201,7 +202,13 @@ export function openPaneMenu(
 	tab: Tab,
 	pane: Pane,
 	paneIdx: number,
-	extras?: { onAttachImage?: () => void; onPaste?: () => void; sourceId?: string }
+	extras?: {
+		onAttachImage?: () => void;
+		onPaste?: () => void;
+		onToggleExplorer?: () => void;
+		explorerOpen?: boolean;
+		sourceId?: string;
+	}
 ) {
 	e.preventDefault();
 	e.stopPropagation();
@@ -238,12 +245,20 @@ export function openPaneMenu(
 		}
 	];
 
-	if (extras?.onAttachImage || extras?.onPaste) {
+	if (extras?.onToggleExplorer || extras?.onAttachImage || extras?.onPaste) {
+		if (extras.onToggleExplorer) {
+			items.push({
+				id: 'pane-browse-files',
+				label: extras.explorerOpen ? 'Close file explorer' : 'Browse files…',
+				dividerBefore: true,
+				onSelect: extras.onToggleExplorer
+			});
+		}
 		if (extras.onAttachImage) {
 			items.push({
 				id: 'pane-attach-image',
 				label: 'Attach file or image…',
-				dividerBefore: true,
+				dividerBefore: !extras.onToggleExplorer,
 				onSelect: extras.onAttachImage
 			});
 		}
@@ -448,6 +463,96 @@ export function openComputerMenu(e: MouseEvent, comp: Computer) {
 		y: e.clientY,
 		title: comp.label,
 		subtitle: via,
+		items
+	});
+}
+
+export function openFsEntryMenu(
+	e: MouseEvent,
+	entry: FsEntry,
+	actions: {
+		onOpen: () => void;
+		onDownload: () => void;
+		onDownloadZip: () => void;
+		onInsertPath: () => void;
+		onCopyPath: () => void;
+		onUploadInto: () => void;
+		onRename: () => void;
+		onDelete: () => void;
+		onNewFolder: () => void;
+	}
+) {
+	e.preventDefault();
+	e.stopPropagation();
+	const dirLike = isDirEntry(entry);
+	const items: ContextMenuItem[] = dirLike
+		? [
+				{ id: 'fs-open', label: 'Open folder', onSelect: actions.onOpen },
+				{ id: 'fs-dl-zip', label: 'Download as ZIP', onSelect: actions.onDownloadZip },
+				{
+					id: 'fs-upload-into',
+					label: 'Upload files into folder…',
+					dividerBefore: true,
+					onSelect: actions.onUploadInto
+				},
+				{ id: 'fs-insert', label: 'Insert path into terminal', onSelect: actions.onInsertPath },
+				{ id: 'fs-copy', label: 'Copy path', onSelect: actions.onCopyPath },
+				{ id: 'fs-rename', label: 'Rename…', dividerBefore: true, onSelect: actions.onRename },
+				{ id: 'fs-delete', label: 'Delete folder…', danger: true, onSelect: actions.onDelete },
+				{ id: 'fs-mkdir', label: 'New folder here…', dividerBefore: true, onSelect: actions.onNewFolder }
+			]
+		: [
+				{ id: 'fs-dl', label: 'Download', onSelect: actions.onDownload },
+				{ id: 'fs-insert', label: 'Insert path into terminal', onSelect: actions.onInsertPath },
+				{ id: 'fs-copy', label: 'Copy path', onSelect: actions.onCopyPath },
+				{ id: 'fs-rename', label: 'Rename…', dividerBefore: true, onSelect: actions.onRename },
+				{ id: 'fs-delete', label: 'Delete…', danger: true, onSelect: actions.onDelete },
+				{ id: 'fs-mkdir', label: 'New folder here…', dividerBefore: true, onSelect: actions.onNewFolder }
+			];
+
+	lattice.openContextMenu({
+		x: e.clientX,
+		y: e.clientY,
+		title: entry.name,
+		subtitle: entry.permissions,
+		items
+	});
+}
+
+export function openFsBackgroundMenu(
+	e: MouseEvent,
+	dirPath: string,
+	actions: {
+		showHidden: boolean;
+		onNewFolder: () => void;
+		onUploadFiles: () => void;
+		onUploadFolder: () => void;
+		onRefresh: () => void;
+		onToggleHidden: () => void;
+		onCopyPath: () => void;
+		onCdHere: () => void;
+	}
+) {
+	e.preventDefault();
+	e.stopPropagation();
+	const items: ContextMenuItem[] = [
+		{ id: 'fs-bg-mkdir', label: 'New folder…', onSelect: actions.onNewFolder },
+		{ id: 'fs-bg-up-files', label: 'Upload files…', onSelect: actions.onUploadFiles },
+		{ id: 'fs-bg-up-folder', label: 'Upload folder…', onSelect: actions.onUploadFolder },
+		{ id: 'fs-bg-refresh', label: 'Refresh', dividerBefore: true, onSelect: actions.onRefresh },
+		{
+			id: 'fs-bg-hidden',
+			label: actions.showHidden ? 'Hide dotfiles' : 'Show hidden files',
+			onSelect: actions.onToggleHidden
+		},
+		{ id: 'fs-bg-copy', label: 'Copy current path', dividerBefore: true, onSelect: actions.onCopyPath },
+		{ id: 'fs-bg-cd', label: 'cd here in terminal', onSelect: actions.onCdHere }
+	];
+	lattice.openContextMenu({
+		x: e.clientX,
+		y: e.clientY,
+		title: dirPath.split('/').filter(Boolean).pop() || '/',
+		subtitle: dirPath,
 		items
 	});
 }

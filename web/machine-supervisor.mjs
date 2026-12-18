@@ -49,6 +49,32 @@ function allocateFreePort() {
 	})
 }
 
+function isTcpPortOpen(port) {
+	return new Promise((resolve) => {
+		const sock = net.connect({ host: '127.0.0.1', port })
+		sock.setTimeout(350)
+		sock.once('connect', () => {
+			sock.destroy()
+			resolve(true)
+		})
+		sock.once('timeout', () => {
+			sock.destroy()
+			resolve(false)
+		})
+		sock.once('error', () => resolve(false))
+	})
+}
+
+async function waitForPortOpen(port, timeoutMs = 2000, shouldContinue = () => true) {
+	const deadline = Date.now() + timeoutMs
+	while (Date.now() < deadline) {
+		if (!shouldContinue()) return false
+		if (await isTcpPortOpen(port)) return true
+		await new Promise((r) => setTimeout(r, 75))
+	}
+	return false
+}
+
 export function createMachineSupervisor({
 	getMachines,
 	localBridgeUrl,
@@ -83,9 +109,11 @@ export function createMachineSupervisor({
 				retryTimer: null,
 				lastManualRetryAt: 0,
 				probing: false,
+				probePromise: null,
 				sshChild: null,
 				sshStderr: '',
-				runtimeLocalPort: null
+				runtimeLocalPort: null,
+				runtimeWebLocalPort: null
 			}
 			runtimes.set(id, rt)
 		} else {
@@ -150,6 +178,11 @@ export function createMachineSupervisor({
 
 	function getEffectiveLocalPort(id, fallbackPort) {
 		return runtimes.get(id)?.runtimeLocalPort || fallbackPort
+	}
+
+	function getEffectiveWebLocalPort(id, fallbackPort) {
+		const rt = runtimes.get(id)
+		return rt?.runtimeWebLocalPort || rt?.runtimeLocalPort || fallbackPort
 	}
 
 	function killChild(child) {
@@ -271,32 +304,44 @@ export function createMachineSupervisor({
 		}
 		if (stopped || rt.generation !== gen) return false
 		rt.runtimeLocalPort = localPort
+		const remotePort = Number(machine.remote_port) || 7330
+		let webLocalPort = null
+		if (remotePort === 7327) {
+			try {
+				webLocalPort = await allocateFreePort()
+			} catch {
+				webLocalPort = null
+			}
+		}
+		if (stopped || rt.generation !== gen) return false
+		rt.runtimeWebLocalPort = webLocalPort
 
-		const child = spawnFn(
-			'ssh',
-			[
-				'-N',
-				'-T',
-				'-o',
-				'ExitOnForwardFailure=yes',
-				'-o',
-				'BatchMode=yes',
-				'-o',
-				'ControlMaster=no',
-				'-o',
-				'ControlPath=none',
-				'-o',
-				'ConnectTimeout=10',
-				'-o',
-				'ServerAliveInterval=10',
-				'-o',
-				'ServerAliveCountMax=3',
-				'-L',
-				`127.0.0.1:${localPort}:127.0.0.1:${machine.remote_port || 7327}`,
-				machine.ssh
-			],
-			{ stdio: ['ignore', 'ignore', 'pipe'] }
-		)
+		const sshArgs = [
+			'-N',
+			'-T',
+			'-o',
+			'ExitOnForwardFailure=yes',
+			'-o',
+			'BatchMode=yes',
+			'-o',
+			'ControlMaster=no',
+			'-o',
+			'ControlPath=none',
+			'-o',
+			'ConnectTimeout=10',
+			'-o',
+			'ServerAliveInterval=10',
+			'-o',
+			'ServerAliveCountMax=3',
+			'-L',
+			`127.0.0.1:${localPort}:127.0.0.1:${remotePort}`
+		]
+		if (webLocalPort) {
+			sshArgs.push('-L', `127.0.0.1:${webLocalPort}:127.0.0.1:7330`)
+		}
+		sshArgs.push(machine.ssh)
+
+		const child = spawnFn('ssh', sshArgs, { stdio: ['ignore', 'ignore', 'pipe'] })
 		rt.sshChild = child
 
 		child.stderr?.on('data', (chunk) => {
@@ -348,37 +393,42 @@ export function createMachineSupervisor({
 		const cfg = getMachineConfig(id)
 		if (!cfg) return null
 		const rt = ensureRuntime(id, cfg.mode)
-		if (rt.probing) return serializeRuntime(rt)
+		if (rt.probing && rt.probePromise) return rt.probePromise
 		const gen = rt.generation
 		rt.probing = true
-		try {
-			if (cfg.mode === 'ssh' && !rt.sshChild) {
-				void startSshTunnel(cfg)
+		const run = (async () => {
+			try {
+				if (cfg.mode === 'ssh' && !rt.sshChild) {
+					void startSshTunnel(cfg)
+					return serializeRuntime(rt)
+				}
+				const health = await probeHealth(cfg.baseUrl, 3000)
+				if (stopped || rt.generation !== gen) return serializeRuntime(rt)
+				if (health?.reachable) {
+					recordSuccess(rt, health)
+				} else {
+					const reason =
+						health?.error ||
+						(cfg.mode === 'opentunnel'
+							? `OpenTunnel endpoint unreachable (${cfg.endpoint})`
+							: cfg.mode === 'ssh'
+								? `SSH tunnel bridge unreachable (${cfg.ssh})`
+								: 'Local host bridge unreachable')
+					recordFailure(rt, reason)
+				}
 				return serializeRuntime(rt)
+			} catch (err) {
+				if (!stopped && rt.generation === gen) {
+					recordFailure(rt, err instanceof Error ? err.message : 'probe failed')
+				}
+				return serializeRuntime(rt)
+			} finally {
+				rt.probing = false
+				if (rt.probePromise === run) rt.probePromise = null
 			}
-			const health = await probeHealth(cfg.baseUrl, 3000)
-			if (stopped || rt.generation !== gen) return serializeRuntime(rt)
-			if (health?.reachable) {
-				recordSuccess(rt, health)
-			} else {
-				const reason =
-					health?.error ||
-					(cfg.mode === 'opentunnel'
-						? `OpenTunnel endpoint unreachable (${cfg.endpoint})`
-						: cfg.mode === 'ssh'
-							? `SSH tunnel bridge unreachable (${cfg.ssh})`
-							: 'Local host bridge unreachable')
-				recordFailure(rt, reason)
-			}
-			return serializeRuntime(rt)
-		} catch (err) {
-			if (!stopped && rt.generation === gen) {
-				recordFailure(rt, err instanceof Error ? err.message : 'probe failed')
-			}
-			return serializeRuntime(rt)
-		} finally {
-			rt.probing = false
-		}
+		})()
+		rt.probePromise = run
+		return run
 	}
 
 	async function probeAll() {
@@ -397,15 +447,23 @@ export function createMachineSupervisor({
 		if (!cfg) throw new Error(`unknown machine: ${id}`)
 		const rt = ensureRuntime(id, cfg.mode)
 		const t = now()
-		if (t - rt.lastManualRetryAt < RETRY_RATE_FLOOR_MS && rt.probing) {
-			return serializeRuntime(rt)
+		if (t - rt.lastManualRetryAt < RETRY_RATE_FLOOR_MS && rt.probing && rt.probePromise) {
+			return rt.probePromise
 		}
 		rt.lastManualRetryAt = t
 		rt.attempts = 0
 		clearRetryTimer(rt)
 		if (cfg.mode === 'ssh') {
-			await startSshTunnel(cfg)
-			await new Promise((r) => setTimeout(r, 350))
+			const started = await startSshTunnel(cfg)
+			if (started) {
+				const portToCheck = rt.runtimeLocalPort || cfg.local_port
+				await waitForPortOpen(portToCheck, 2000, () => !stopped && Boolean(rt.sshChild))
+			}
+		} else {
+			// Wait for any in-flight stale probe or bump generation so changed endpoint probes fresh
+			rt.generation += 1
+			rt.probing = false
+			rt.probePromise = null
 		}
 		return (await probeMachine(id)) || serializeRuntime(rt)
 	}
@@ -486,6 +544,7 @@ export function createMachineSupervisor({
 		onHostWake,
 		getState: (id) => (runtimes.has(id) ? serializeRuntime(runtimes.get(id)) : null),
 		getEffectiveLocalPort,
+		getEffectiveWebLocalPort,
 		snapshot,
 		stopAll
 	}
