@@ -10,6 +10,7 @@ import {
 	sortUsageWindows,
 	ALL_PROVIDERS
 } from '../usage-metrics.mjs'
+import { pickGlanceWindow, problemMessage, shownText } from '../src/lib/usage-format.ts'
 
 function makeJwt(claims) {
 	const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url')
@@ -299,4 +300,105 @@ test('createUsageService collects Claude, Codex, OpenCode, Grok, and Antigravity
 	} finally {
 		fs.rmSync(home, { recursive: true, force: true })
 	}
+})
+
+test('usage-metrics invalidates immediately on auth file change, handles timer jitter, and hides cursor-agent alias of grok', async () => {
+	const home = makeTempHome()
+	const binDir = path.join(home, 'bin')
+	fs.mkdirSync(binDir, { recursive: true })
+	const agentHost = path.join(binDir, 'agent-host')
+	fs.writeFileSync(agentHost, '#!/bin/sh\n', { mode: 0o755 })
+	const grokBin = path.join(binDir, 'grok')
+	const cursorAgentBin = path.join(binDir, 'cursor-agent')
+	fs.symlinkSync(agentHost, grokBin)
+	fs.symlinkSync(agentHost, cursorAgentBin)
+
+	let nowMs = Date.parse('2026-12-19T15:00:00.000Z')
+	let opencodePct = 20
+	let opencodeFetches = 0
+
+	try {
+		fs.mkdirSync(path.join(home, '.local', 'share', 'opencode'), { recursive: true })
+		const ocAuthPath = path.join(home, '.local', 'share', 'opencode', 'auth.json')
+		fs.writeFileSync(ocAuthPath, JSON.stringify({ 'opencode-go': { type: 'api', key: 'oc-key-a' } }))
+
+		const ctx = {
+			home,
+			env: {},
+			platform: 'linux',
+			now: () => nowMs,
+			findBinary: (bin) => {
+				if (bin === 'opencode') return '/usr/bin/opencode'
+				if (bin === 'grok') return grokBin
+				if (bin === 'cursor-agent') return cursorAgentBin
+				return null
+			},
+			async run() {
+				return null
+			},
+			async fetch(url) {
+				if (String(url).includes('opencode.ai/zen/go/v1/usage')) {
+					opencodeFetches += 1
+					return new Response(
+						JSON.stringify({
+							plan: 'Go',
+							usage: {
+								rolling: { percent: opencodePct, resetsAt: '2026-12-19T19:00:00Z' },
+								weekly: { percent: 5, resetsAt: '2026-12-24T00:00:00Z' }
+							}
+						}),
+						{ status: 200 }
+					)
+				}
+				return new Response('{}', { status: 404 })
+			}
+		}
+
+		const svc = createUsageService({ ctx })
+		const r1 = await svc.report(false)
+		assert.equal(opencodeFetches, 1)
+		assert.equal(r1.providers.find((p) => p.id === 'opencode')?.windows[0].used_percent, 20)
+		// cursor-agent symlinked to grok's agent-host must NOT produce a false "Cursor · Not signed in"
+		assert.equal(
+			r1.installed_harnesses.some((h) => h.id === 'cursor'),
+			false
+		)
+
+		// Credential file change invalidates cache immediately even 1s later (inside FRESH_MS)
+		nowMs += 1_000
+		opencodePct = 55
+		fs.writeFileSync(
+			ocAuthPath,
+			JSON.stringify({ 'opencode-go': { type: 'api', key: 'oc-key-b-updated' } })
+		)
+		const bumped = new Date(nowMs + 5_000)
+		fs.utimesSync(ocAuthPath, bumped, bumped)
+
+		const r2 = await svc.report(false)
+		assert.equal(opencodeFetches, 2)
+		assert.equal(r2.providers.find((p) => p.id === 'opencode')?.windows[0].used_percent, 55)
+
+		// Timer jitter (firing 1s before FRESH_MS=30s) still refreshes instead of skipping a full cycle
+		nowMs += 29_000
+		opencodePct = 61
+		const r3 = await svc.report(false)
+		assert.equal(opencodeFetches, 3)
+		assert.equal(r3.providers.find((p) => p.id === 'opencode')?.windows[0].used_percent, 61)
+	} finally {
+		fs.rmSync(home, { recursive: true, force: true })
+	}
+})
+
+test('usage-format pickGlanceWindow selects session vs week accurately and formats problems', () => {
+	const wins = [
+		{ kind: 'session', scope: null, used_percent: 0, resets_at: null, starts_at: null },
+		{ kind: 'week', scope: null, used_percent: 43.1, resets_at: null, starts_at: null },
+		{ kind: 'month', scope: null, used_percent: 94, resets_at: null, starts_at: null }
+	]
+	assert.equal(pickGlanceWindow(wins, 'session')?.kind, 'session')
+	assert.equal(pickGlanceWindow(wins, 'week')?.kind, 'week')
+	assert.equal(pickGlanceWindow(wins, 'week')?.used_percent, 43.1)
+	assert.equal(shownText(wins[1], 'left', Date.now()), '57% left')
+	assert.equal(shownText(wins[1], 'used', Date.now()), '43%')
+	assert.match(problemMessage({ name: 'Claude', problem: 'expired' }) || '', /Sign-in expired/)
 })

@@ -27,7 +27,22 @@
 		Volume2,
 		X
 	} from 'lucide-svelte';
+	import HarnessIcon from '$lib/components/HarnessIcon.svelte';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import {
+		HIGH_USAGE_PERCENT,
+		formatCredits,
+		formatResetAt,
+		formatResetIn,
+		formatUpdatedAgo,
+		pickGlanceWindow,
+		problemMessage,
+		shownPercent,
+		shownText,
+		startedOver,
+		windowLabel,
+		type UsageDisplayMode
+	} from '$lib/usage-format';
 	import {
 		AGENT_HARNESS_CATALOG,
 		BUILTIN_THEMES,
@@ -74,17 +89,52 @@
 	let themeImportError = $state<string | null>(null);
 	let themeFileInput = $state<HTMLInputElement | null>(null);
 
-	let activeUsageReport = $derived(
-		lattice.usageByComputer[lattice.activeComputerId || 'local'] ??
-			lattice.usageByComputer['local'] ??
-			null
+	let usageHostOverride = $state<string | null>(null);
+	let usageNow = $state(Date.now());
+	let usageHosts = $derived(
+		lattice.computers.filter((c) => c.isLocal || c.status === 'connected')
 	);
-	let activeUsageLoading = $derived(
-		Boolean(
-			lattice.usageRefreshing[lattice.activeComputerId || 'local'] ||
-				lattice.usageRefreshing['local']
-		)
+	let usageTargetCompId = $derived.by(() => {
+		if (usageHostOverride && usageHosts.some((h) => h.id === usageHostOverride)) {
+			return usageHostOverride;
+		}
+		return lattice.activeWorkspace?.computerId || lattice.activeComputerId || 'local';
+	});
+	let activeUsageReport = $derived(lattice.usageByComputer[usageTargetCompId] ?? null);
+	let activeUsageLoading = $derived(Boolean(lattice.usageRefreshing[usageTargetCompId]));
+	let activeUsageError = $derived(lattice.usageErrorByComputer[usageTargetCompId] ?? null);
+	let usageDisplayMode = $derived<UsageDisplayMode>(
+		latticeSettings.data.showUsage === 'used' ? 'used' : 'left'
 	);
+	let usageInstalledWithoutQuota = $derived(
+		(activeUsageReport?.installed_harnesses ?? []).filter((h) => h.installed && !h.has_usage)
+	);
+	let usageUpdatedAgo = $derived(formatUpdatedAgo(activeUsageReport?.server_time, usageNow));
+
+	// Keep Usage tab continuously fresh while open (immediately on open/host switch + every 25s)
+	$effect(() => {
+		if (!open || activePage !== 'usage') return;
+		const compId = usageTargetCompId;
+		usageNow = Date.now();
+		const existing = lattice.usageByComputer[compId];
+		const serverTs = existing?.server_time ? Date.parse(existing.server_time) : 0;
+		const isEmpty =
+			!existing || (existing.providers.length === 0 && existing.installed_harnesses.length === 0);
+		if (isEmpty || !Number.isFinite(serverTs) || usageNow - serverTs >= 20_000) {
+			void lattice.refreshUsage(compId, false);
+		}
+		const tick = setInterval(() => {
+			usageNow = Date.now();
+		}, 5_000);
+		const poll = setInterval(() => {
+			if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+			void lattice.refreshUsage(compId, false);
+		}, 25_000);
+		return () => {
+			clearInterval(tick);
+			clearInterval(poll);
+		};
+	});
 
 	// Webhook state (backed by /api/alerts/webhook)
 	let webhookKind = $state<'off' | 'ntfy' | 'slack' | 'discord' | 'telegram' | 'json'>('off');
@@ -1882,60 +1932,198 @@
 							</div>
 
 							<!-- Live Usage Accounts / Providers -->
-							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between border-b border-border-subtle px-4 py-2.5">
-									<span class="text-[12.5px] font-medium text-ink">Provider limits &amp; telemetry</span>
-									<button
-										type="button"
-										onclick={() => void lattice.refreshUsage(undefined, true)}
-										disabled={activeUsageLoading}
-										class="inline-flex items-center gap-1 rounded-md border border-border-strong bg-canvas px-2 py-1 text-[11.5px] text-ink-muted hover:text-ink"
-									>
-										<RefreshCw class="h-3 w-3 {activeUsageLoading ? 'animate-spin' : ''}" />
-										Refresh
-									</button>
+							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70" data-settings-usage-panel>
+								<div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-2.5">
+									<div class="flex items-center gap-2">
+										<span class="text-[12.5px] font-medium text-ink">Provider limits &amp; telemetry</span>
+										{#if usageUpdatedAgo}
+											<span class="font-mono text-[10.5px] text-ink-dim" data-settings-usage-freshness>
+												· {usageUpdatedAgo}
+											</span>
+										{/if}
+									</div>
+									<div class="flex items-center gap-2">
+										{#if usageHosts.length > 1}
+											<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[11px]" role="group" aria-label="Usage host">
+												{#each usageHosts as host (host.id)}
+													<button
+														type="button"
+														onclick={() => {
+															usageHostOverride = host.id;
+															void lattice.refreshUsage(host.id, false);
+														}}
+														class="rounded-md px-2 py-0.5 transition-colors {usageTargetCompId === host.id
+															? 'bg-elevated font-medium text-ink'
+															: 'text-ink-muted hover:text-ink'}"
+													>
+														{host.label}
+													</button>
+												{/each}
+											</div>
+										{/if}
+										<button
+											type="button"
+											onclick={() => void lattice.refreshUsage(usageTargetCompId, true)}
+											disabled={activeUsageLoading}
+											data-settings-usage-refresh
+											class="inline-flex items-center gap-1 rounded-md border border-border-strong bg-canvas px-2 py-1 text-[11.5px] text-ink-muted hover:text-ink"
+										>
+											<RefreshCw class="h-3 w-3 {activeUsageLoading ? 'animate-spin' : ''}" />
+											Refresh
+										</button>
+									</div>
 								</div>
+
 								{#if activeUsageReport?.providers?.length}
 									<div class="divide-y divide-border-subtle">
-										{#each activeUsageReport.providers as prov (prov.id)}
-											{@const win =
-												latticeSettings.data.usageGlance === 'week'
-													? (prov.windows?.find((w) => /week/i.test(w.label)) ?? prov.windows?.[0])
-													: (prov.windows?.[0])}
-											{@const pct = win?.used_percent ?? null}
-											<div class="px-4 py-3">
-												<div class="flex items-center justify-between text-[12.5px]">
+										{#each activeUsageReport.providers as prov (prov.key)}
+											{@const prob = problemMessage(prov)}
+											{@const glanceWin = pickGlanceWindow(prov.windows, latticeSettings.data.usageGlance)}
+											<div class="flex flex-col gap-2.5 px-4 py-3" data-settings-usage-provider={prov.id}>
+												<div class="flex min-w-0 items-center justify-between gap-2 text-[12.5px]">
 													<div class="flex min-w-0 items-center gap-2">
-														<span class="font-medium text-ink">{prov.name || prov.id}</span>
+														<HarnessIcon harness={prov.harness} class="h-3.5 w-3.5 shrink-0 text-ink" />
+														<span class="shrink-0 font-semibold text-ink">{prov.name || prov.id}</span>
 														{#if prov.plan}
-															<span class="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-ink-dim">
+															<span class="rounded-full border border-border-strong bg-canvas px-1.5 py-0.5 font-mono text-[10px] leading-none text-ink-muted capitalize">
 																{prov.plan}
 															</span>
 														{/if}
 													</div>
-													<span class="font-mono text-[11.5px] text-ink-muted tabular-nums">
-														{pct != null
-															? latticeSettings.data.showUsage === 'left'
-																? `${Math.max(0, Math.round(100 - pct))}% left`
-																: `${Math.round(pct)}% used`
-															: prov.error || 'available'}
-													</span>
+													{#if prov.account}
+														<span class="min-w-0 truncate font-mono text-[11px] text-ink-dim" title={prov.account}>
+															{prov.account}
+														</span>
+													{/if}
 												</div>
-												{#if pct != null}
-													<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-canvas">
-														<div
-															class="h-full rounded-full bg-ink transition-all"
-															style="width: {Math.max(0, Math.min(100, latticeSettings.data.showUsage === 'left' ? 100 - pct : pct))}%;"
-														></div>
+
+												{#if prob}
+													<p class="m-0 text-[11.5px] leading-snug {prov.problem === 'expired' || prov.problem === 'failed'
+														? lattice.theme === 'light'
+															? 'text-amber-700'
+															: 'text-amber-400'
+														: 'text-ink-dim'}">
+														{prob}
+													</p>
+												{/if}
+
+												{#if prov.windows.length > 0 || prov.credits || prov.resets}
+													<div class="flex flex-col gap-2">
+														{#each prov.windows as win, idx (idx)}
+															{@const over = startedOver(win, usageNow)}
+															{@const high = !over && win.used_percent >= HIGH_USAGE_PERCENT}
+															{@const fill = shownPercent(win, usageDisplayMode, usageNow)}
+															{@const label = windowLabel(win)}
+															{@const valText = shownText(win, usageDisplayMode, usageNow)}
+															{@const resetIn = formatResetIn(win.resets_at, usageNow)}
+															{@const isGlance = glanceWin === win}
+															<div class="flex flex-col gap-1" data-settings-usage-window={win.kind}>
+																<div class="flex items-baseline justify-between gap-2 text-[11.5px]">
+																	<span class="min-w-0 {isGlance ? 'font-medium text-ink' : 'text-ink-muted'}">
+																		{label}
+																	</span>
+																	<div class="flex shrink-0 items-baseline gap-2">
+																		{#if over}
+																			<span class="font-mono text-[10px] text-ink-dim">Reset since last read</span>
+																		{:else if resetIn}
+																			<span
+																				class="font-mono text-[10px] text-ink-dim"
+																				title={formatResetAt(win.resets_at)}
+																			>
+																				Resets in {resetIn}
+																			</span>
+																		{/if}
+																		<span
+																			class="font-mono text-[11.5px] font-medium tabular-nums {over
+																				? 'text-ink-dim'
+																				: high
+																					? lattice.theme === 'light'
+																						? 'text-amber-700'
+																						: 'text-amber-400'
+																					: 'text-ink'}"
+																		>
+																			{valText}
+																		</span>
+																	</div>
+																</div>
+																<div
+																	class="h-1.5 w-full overflow-hidden rounded-full bg-canvas"
+																	role="meter"
+																	aria-label={label}
+																	aria-valuemin={0}
+																	aria-valuemax={100}
+																	aria-valuenow={fill}
+																	aria-valuetext={valText}
+																>
+																	<div
+																		class="h-full rounded-full transition-[width] duration-200 {over
+																			? 'bg-ink-dim/40'
+																			: high
+																				? lattice.theme === 'light'
+																					? 'bg-amber-600'
+																					: 'bg-amber-400'
+																				: 'bg-ink'}"
+																		style="width: {fill > 0 ? `max(4px, ${fill}%)` : '0%'};"
+																	></div>
+																</div>
+															</div>
+														{/each}
+
+														{#if prov.credits}
+															<div class="flex items-baseline justify-between gap-2 pt-0.5 text-[11.5px]">
+																<span class="text-ink-muted">
+																	{prov.credits.kind === 'spend' ? 'Usage credits' : 'Credits'}
+																</span>
+																<span class="font-mono text-[11.5px] font-medium text-ink tabular-nums">
+																	{formatCredits(prov.credits)}
+																</span>
+															</div>
+														{/if}
+
+														{#if prov.resets}
+															{@const expIn = formatResetIn(prov.resets.expires_at, usageNow)}
+															<div class="flex items-baseline justify-between gap-2 pt-0.5 text-[11.5px]">
+																<span class="text-ink-muted">Limit resets</span>
+																<span class="font-mono text-[11.5px] text-ink tabular-nums">
+																	{prov.resets.available} left{expIn ? ` · expires in ${expIn}` : ''}
+																</span>
+															</div>
+														{/if}
 													</div>
+												{:else if !prob}
+													<p class="m-0 text-[11.5px] text-ink-dim">No active quota limits reported</p>
 												{/if}
 											</div>
 										{/each}
 									</div>
+								{:else if activeUsageLoading}
+									<p class="px-4 py-4 text-[12px] text-ink-dim">
+										Checking installed coding harnesses &amp; usage…
+									</p>
+								{:else if activeUsageError}
+									<p class="px-4 py-4 text-[12px] {lattice.theme === 'light' ? 'text-amber-700' : 'text-amber-400'}">
+										{activeUsageError}
+									</p>
 								{:else}
 									<p class="px-4 py-4 text-[12px] text-ink-dim">
-										No provider usage metrics detected yet. Click Refresh to scan local CLI tokens.
+										No signed-in coding harnesses detected on this host. Click Refresh to re-scan.
 									</p>
+								{/if}
+
+								{#if usageInstalledWithoutQuota.length > 0}
+									<div class="border-t border-border-subtle px-4 py-2.5">
+										<div class="mb-1.5 text-[10px] font-semibold tracking-wider text-ink-dim uppercase">
+											Installed · Not Signed In
+										</div>
+										<div class="flex flex-wrap gap-2">
+											{#each usageInstalledWithoutQuota as h (h.id)}
+												<span class="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-canvas px-2 py-1 text-[11px] text-ink-muted">
+													<HarnessIcon harness={h.harness} class="h-3 w-3 text-ink-dim" />
+													{h.name}
+												</span>
+											{/each}
+										</div>
+									</div>
 								{/if}
 							</div>
 						</div>

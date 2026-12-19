@@ -2957,7 +2957,7 @@ server.on('upgrade', async (req, socket, head) => {
 machineSupervisor.startMonitor()
 wakeDetector.start()
 if (process.env.LATTICE_SKIP_USAGE_POLLER !== '1') {
-	usageService.startBackgroundPoller({ intervalMs: 60_000, initialDelayMs: 250 })
+	usageService.startBackgroundPoller({ intervalMs: 30_000, initialDelayMs: 250 })
 }
 
 let webUdsServer = null

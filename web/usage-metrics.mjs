@@ -29,6 +29,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readSync,
+	realpathSync,
 	renameSync,
 	statSync,
 	writeFileSync
@@ -39,11 +40,12 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-export const FRESH_MS = 60_000
-export const MIN_REFRESH_MS = 10_000
-export const RETRY_MS = 60_000
-export const INSTALL_CACHE_MS = 60_000
-export const BACKGROUND_POLL_MS = 60_000
+export const FRESH_MS = 30_000
+export const MIN_REFRESH_MS = 5_000
+export const RETRY_MS = 30_000
+export const INSTALL_CACHE_MS = 30_000
+export const BACKGROUND_POLL_MS = 30_000
+const POLL_DRIFT_GRACE_MS = 2_000
 export const DISK_CACHE_MAX_AGE_MS = 6 * 60 * 60_000
 export const MAX_READ_BYTES = 1024 * 1024
 const REQUEST_TIMEOUT_MS = 12_000
@@ -1543,6 +1545,15 @@ export function createUsageService({
 		}
 	}
 
+	function safeRealpath(p) {
+		if (!p) return null
+		try {
+			return realpathSync(p)
+		} catch {
+			return p
+		}
+	}
+
 	function detectInstalled(now, force = false) {
 		if (!force && installCache.at > 0 && now - installCache.at < INSTALL_CACHE_MS) {
 			return installCache.byId
@@ -1550,17 +1561,88 @@ export function createUsageService({
 		const byId = new Map()
 		for (const spec of PROVIDER_CATALOG) {
 			let binary = null
+			let matchedName = null
 			for (const b of spec.binaries) {
 				const found = ctx.findBinary(b, spec.installDirs)
 				if (found) {
 					binary = found
+					matchedName = b
 					break
 				}
 			}
-			byId.set(spec.id, { ...spec, installed: binary !== null, binary })
+			byId.set(spec.id, { ...spec, installed: binary !== null, binary, matchedName })
+		}
+		// If `cursor` was only detected via `cursor-agent` symlinked to the same unified `agent-host`
+		// binary as `grok` (sharing `~/.grok/auth.json`), don't falsely surface a duplicate
+		// "Cursor · Not signed in" row when Cursor desktop/CLI has no separate credential store.
+		const grokMeta = byId.get('grok')
+		const cursorMeta = byId.get('cursor')
+		if (
+			grokMeta?.installed &&
+			cursorMeta?.installed &&
+			cursorMeta.matchedName === 'cursor-agent' &&
+			safeRealpath(cursorMeta.binary) === safeRealpath(grokMeta.binary)
+		) {
+			cursorMeta.aliasOfGrok = true
 		}
 		installCache = { at: now, byId }
 		return byId
+	}
+
+	function fileStamp(p) {
+		if (!p) return ''
+		try {
+			const st = statSync(p)
+			return `${Math.trunc(st.mtimeMs)}:${st.size}`
+		} catch {
+			return ''
+		}
+	}
+
+	/** Cheap O(1) stat fingerprint of a provider's local auth files to detect logins/switches instantly. */
+	function credentialSignature(providerId) {
+		const xdgData = ctx.env.XDG_DATA_HOME || join(ctx.home, '.local', 'share')
+		const xdgConfig = ctx.env.XDG_CONFIG_HOME || join(ctx.home, '.config')
+		switch (providerId) {
+			case 'claude': {
+				const cfgDir = ctx.env.CLAUDE_CONFIG_DIR
+				return [
+					fileStamp(join(ctx.home, '.claude', '.credentials.json')),
+					fileStamp(join(ctx.home, '.claude.json')),
+					cfgDir ? fileStamp(join(cfgDir, '.credentials.json')) : ''
+				].join('|')
+			}
+			case 'codex':
+				return [
+					ctx.env.CODEX_HOME ? fileStamp(join(ctx.env.CODEX_HOME, 'auth.json')) : '',
+					fileStamp(join(ctx.home, '.config', 'codex', 'auth.json')),
+					fileStamp(join(ctx.home, '.codex', 'auth.json'))
+				].join('|')
+			case 'opencode':
+				return [
+					fileStamp(join(xdgData, 'opencode', 'auth.json')),
+					fileStamp(opencodeDatabasePath(ctx.env, ctx.home))
+				].join('|')
+			case 'grok':
+				return fileStamp(join(ctx.home, '.grok', 'auth.json'))
+			case 'cursor':
+				return fileStamp(
+					ctx.platform === 'darwin'
+						? join(ctx.home, 'Library', 'Application Support', 'Cursor', 'User', 'globalStorage', 'state.vscdb')
+						: join(xdgConfig, 'Cursor', 'User', 'globalStorage', 'state.vscdb')
+				)
+			case 'copilot':
+				return [
+					fileStamp(join(xdgConfig, 'github-copilot', 'apps.json')),
+					fileStamp(join(xdgConfig, 'github-copilot', 'hosts.json'))
+				].join('|')
+			case 'devin':
+				return fileStamp(join(xdgData, 'devin', 'credentials.toml'))
+			case 'kimi':
+				return fileStamp(join(ctx.env.KIMI_SHARE_DIR || join(ctx.home, '.kimi'), 'credentials', 'kimi-code.json'))
+			default:
+				return ''
+		}
 	}
 
 	async function readOne(provider, meta, signIn, prevEntry, now) {
@@ -1640,8 +1722,12 @@ export function createUsageService({
 
 	async function collectProvider(provider, meta, now, refresh) {
 		const search = searches.get(provider.id)
-		const forced = refresh && search !== undefined && now - search.readAt >= MIN_REFRESH_MS
-		if (search && now < search.nextAt && !forced) {
+		const credSig = credentialSignature(provider.id)
+		const credChanged = search !== undefined && search.credSig !== credSig
+		const forced = credChanged || (refresh && search !== undefined && now - search.readAt >= MIN_REFRESH_MS)
+		// Apply a 2s jitter tolerance so background timers firing slightly before FRESH_MS
+		// never skip an entire cycle and leave metrics stale for 2x the interval.
+		if (search && now + POLL_DRIFT_GRACE_MS < search.nextAt && !forced) {
 			return search.sources.map((s) => entries.get(s)?.usage ?? null).filter(Boolean)
 		}
 
@@ -1663,7 +1749,7 @@ export function createUsageService({
 			found.map(async (signIn) => {
 				const sourceKey = `${provider.id}|${signIn.source}`
 				const prev = entries.get(sourceKey)
-				if (prev && now < prev.nextAt && !forced) return [sourceKey, prev]
+				if (prev && now + POLL_DRIFT_GRACE_MS < prev.nextAt && !forced) return [sourceKey, prev]
 				const next = await readOne(provider, meta, signIn, prev, now)
 				return [sourceKey, next]
 			})
@@ -1679,7 +1765,7 @@ export function createUsageService({
 
 		const nextAt =
 			results.length > 0 ? Math.min(now + FRESH_MS, ...results.map(([, e]) => e.nextAt)) : now + FRESH_MS
-		searches.set(provider.id, { readAt: now, nextAt, sources: nextSources })
+		searches.set(provider.id, { readAt: now, nextAt, sources: nextSources, credSig })
 		return results.map(([, e]) => e.usage).filter(Boolean)
 	}
 
@@ -1727,12 +1813,13 @@ export function createUsageService({
 		const activeIds = new Set(activeProviders.map((p) => p.id))
 		const installedHarnesses = PROVIDER_CATALOG.map((spec) => {
 			const meta = installedMap.get(spec.id)
+			const hasUsage = activeIds.has(spec.id)
 			return {
 				id: spec.id,
 				name: spec.name,
 				harness: spec.harness,
-				installed: Boolean(meta?.installed),
-				has_usage: activeIds.has(spec.id)
+				installed: Boolean(meta?.installed) && (!meta?.aliasOfGrok || hasUsage),
+				has_usage: hasUsage
 			}
 		}).filter((h) => h.installed)
 
@@ -1765,8 +1852,12 @@ export function createUsageService({
 
 	function cachedReport() {
 		const now = ctx.now()
+		const honestServerTime =
+			lastCollectedAt > 0
+				? new Date(lastCollectedAt).toISOString()
+				: lastReport?.server_time || new Date(now).toISOString()
 		if (lastCollectedAt === 0 && lastReport) {
-			return { ...lastReport, server_time: new Date(now).toISOString() }
+			return { ...lastReport, server_time: honestServerTime }
 		}
 		const installedMap = detectInstalled(now, false)
 		const byKey = new Map()
@@ -1780,18 +1871,22 @@ export function createUsageService({
 		}
 		const activeProviders = [...byKey.values()]
 		if (activeProviders.length === 0 && lastReport && lastReport.providers.length > 0) {
-			return { ...lastReport, server_time: new Date(now).toISOString() }
+			return { ...lastReport, server_time: honestServerTime }
 		}
 		const activeIds = new Set(activeProviders.map((p) => p.id))
-		const installedHarnesses = PROVIDER_CATALOG.map((spec) => ({
-			id: spec.id,
-			name: spec.name,
-			harness: spec.harness,
-			installed: Boolean(installedMap.get(spec.id)?.installed),
-			has_usage: activeIds.has(spec.id)
-		})).filter((h) => h.installed)
+		const installedHarnesses = PROVIDER_CATALOG.map((spec) => {
+			const meta = installedMap.get(spec.id)
+			const hasUsage = activeIds.has(spec.id)
+			return {
+				id: spec.id,
+				name: spec.name,
+				harness: spec.harness,
+				installed: Boolean(meta?.installed) && (!meta?.aliasOfGrok || hasUsage),
+				has_usage: hasUsage
+			}
+		}).filter((h) => h.installed)
 		return {
-			server_time: new Date(now).toISOString(),
+			server_time: honestServerTime,
 			providers: activeProviders,
 			installed_harnesses: installedHarnesses
 		}
