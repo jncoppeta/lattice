@@ -30,7 +30,9 @@ nginx -t
 systemctl stop latticed.service 2>/dev/null || true
 systemctl disable latticed.service 2>/dev/null || true
 rm -f /etc/systemd/system/latticed.service
+rm -f /etc/systemd/system/multi-user.target.wants/latticed.service
 systemctl stop lattice-ui.service 2>/dev/null || true
+systemctl daemon-reload
 
 if command -v docker >/dev/null && docker ps -aq -f name=lattice-web | grep -q .; then
   docker stop lattice-web >/dev/null 2>&1 || true
