@@ -19,16 +19,16 @@ import { DEFAULT_LATTICE_PORT } from './lattice-ports.mjs'
 import { isBlockedByTailcat, machineMode } from './machines-policy.mjs'
 import { resolveLatticeCliBinary } from './tailcat-host.mjs'
 
-const OFFLINE_AFTER_MS = 12_000
-const RETRY_RATE_FLOOR_MS = 2_000
-const MAX_BACKOFF_MS = 60_000
-const BASE_BACKOFF_MS = 1_000
+const OFFLINE_AFTER_MS = 10_000
+const RETRY_RATE_FLOOR_MS = 1_000
+const MAX_BACKOFF_MS = 30_000
+const BASE_BACKOFF_MS = 250
 /** Old lattice-web (7327) and lattice-ui (7330) ports. Dual-forward 3478 while remotes migrate. */
 const LEGACY_REMOTE_PORTS = new Set([7327, 7330])
 
 export function computeMachineBackoffMs(attempts, rand = Math.random) {
-	const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, Math.min(Math.max(0, attempts), 6)))
-	return Math.round(exp * (0.75 + rand() * 0.5))
+	const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, Math.min(Math.max(0, attempts), 7)))
+	return Math.round(exp * (0.8 + rand() * 0.4))
 }
 
 function isPortBindable(port) {
@@ -147,9 +147,14 @@ export function createMachineSupervisor({
 				retryTimer: null,
 				lastManualRetryAt: 0,
 				probing: false,
+				starting: false,
 				probePromise: null,
 				tunnelChild: null,
 				tunnelStderr: '',
+				tunnelStdoutBuf: '',
+				direct: null,
+				peerEndpoint: null,
+				derpRegion: null,
 				runtimeLocalPort: null,
 				runtimeWebLocalPort: null
 			}
@@ -175,6 +180,9 @@ export function createMachineSupervisor({
 			retry_in_ms: retryInMs,
 			failing_ms: rt.failingSince ? Math.max(0, t - rt.failingSince) : null,
 			attempts: rt.attempts,
+			direct: rt.direct,
+			peer_endpoint: rt.peerEndpoint,
+			derp_region: rt.derpRegion,
 			runtime_local_port: rt.runtimeLocalPort
 		}
 	}
@@ -273,8 +281,22 @@ export function createMachineSupervisor({
 			if (stopped || rt.generation !== gen) return
 			const cfg = getMachineConfig(rt.id)
 			if (!cfg) return
-			if ((cfg.mode === 'ssh' || cfg.mode === 'tailcat') && !rt.tunnelChild) {
+			if ((cfg.mode === 'ssh' || cfg.mode === 'tailcat') && !rt.tunnelChild && !rt.starting) {
 				void startTunnel(cfg)
+			} else if (cfg.mode === 'tailcat' && rt.tunnelChild && rt.consecutiveFailures >= 3) {
+				// Auto-recycle a wedged Tailcat child process after repeated probe failures
+				void startTunnel(cfg)
+			} else if (cfg.mode === 'tailcat' && rt.tunnelChild) {
+				// Instant zero-downtime SIGUSR1 nudge triggers in-process re-handshake
+				try {
+					rt.tunnelChild.kill('SIGUSR1')
+				} catch {
+					/* ignore */
+				}
+				const fastProbe = setTimeout(() => {
+					if (!stopped && rt.generation === gen) void probeMachine(rt.id)
+				}, 220)
+				fastProbe.unref?.()
 			} else {
 				void probeMachine(rt.id)
 			}
@@ -323,6 +345,7 @@ export function createMachineSupervisor({
 		const rt = ensureRuntime(machine.id, 'ssh')
 		rt.generation += 1
 		const gen = rt.generation
+		rt.starting = true
 		clearRetryTimer(rt)
 		if (rt.tunnelChild) {
 			killChild(rt.tunnelChild)
@@ -386,6 +409,7 @@ export function createMachineSupervisor({
 
 		const child = spawnFn('ssh', sshArgs, { stdio: ['ignore', 'ignore', 'pipe'] })
 		rt.tunnelChild = child
+		rt.starting = false
 
 		child.stderr?.on('data', (chunk) => {
 			if (rt.generation !== gen) return
@@ -426,12 +450,17 @@ export function createMachineSupervisor({
 		const rt = ensureRuntime(machine.id, 'tailcat')
 		rt.generation += 1
 		const gen = rt.generation
+		rt.starting = true
 		clearRetryTimer(rt)
 		if (rt.tunnelChild) {
 			killChild(rt.tunnelChild)
 			rt.tunnelChild = null
 		}
 		rt.tunnelStderr = ''
+		rt.tunnelStdoutBuf = ''
+		rt.direct = null
+		rt.peerEndpoint = null
+		rt.derpRegion = null
 		rt.status = 'reconnecting'
 		rt.tunnelOpen = false
 		notifyChange()
@@ -442,6 +471,7 @@ export function createMachineSupervisor({
 				localPort = await allocateFreePort()
 			} catch (err) {
 				if (rt.generation === gen) {
+					rt.starting = false
 					recordFailure(rt, `could not allocate local port: ${err.message}`)
 				}
 				return false
@@ -475,8 +505,45 @@ export function createMachineSupervisor({
 			tailcatArgs.push(`${webLocalPort}:${DEFAULT_LATTICE_PORT}`)
 		}
 
-		const child = spawnFn(bin, tailcatArgs, { stdio: ['ignore', 'ignore', 'pipe'] })
+		const child = spawnFn(bin, tailcatArgs, { stdio: ['ignore', 'pipe', 'pipe'] })
 		rt.tunnelChild = child
+		rt.starting = false
+
+		let probedOnReady = false
+		const handleStdoutEvent = (ev) => {
+			if (!ev || typeof ev !== 'object' || stopped || rt.generation !== gen) return
+			if (ev.event === 'ready' || ev.event === 'reconnected') {
+				if (!probedOnReady || rt.status !== 'connected') {
+					probedOnReady = true
+					void probeMachine(machine.id)
+				}
+			} else if (ev.event === 'direct' || ev.event === 'derp') {
+				const nextDirect = Boolean(ev.direct)
+				const nextEp = ev.endpoint || null
+				const nextReg = ev.derp_region_code || (ev.derp_region_id ? String(ev.derp_region_id) : null)
+				const changed = rt.direct !== nextDirect || rt.peerEndpoint !== nextEp || rt.derpRegion !== nextReg
+				rt.direct = nextDirect
+				rt.peerEndpoint = nextEp
+				rt.derpRegion = nextReg
+				if (changed) notifyChange()
+			}
+		}
+
+		child.stdout?.on('data', (chunk) => {
+			if (rt.generation !== gen) return
+			rt.tunnelStdoutBuf += chunk.toString('utf8')
+			const lines = rt.tunnelStdoutBuf.split('\n')
+			rt.tunnelStdoutBuf = lines.pop() || ''
+			for (const line of lines) {
+				const t = line.trim()
+				if (!t.startsWith('{')) continue
+				try {
+					handleStdoutEvent(JSON.parse(t))
+				} catch {
+					/* ignore non-JSON output */
+				}
+			}
+		})
 
 		child.stderr?.on('data', (chunk) => {
 			if (rt.generation !== gen) return
@@ -502,10 +569,10 @@ export function createMachineSupervisor({
 			recordFailure(rt, detail)
 		})
 
-		// Tailcat DERP + WireGuard handshake takes ~0.5-1.5s; probe once ready
+		// Fallback probe if stdout ready event hasn't arrived yet (e.g. older CLI binary)
 		const probeTimer = setTimeout(() => {
-			if (!stopped && rt.generation === gen) void probeMachine(machine.id)
-		}, 900)
+			if (!stopped && rt.generation === gen && !probedOnReady) void probeMachine(machine.id)
+		}, 600)
 		probeTimer.unref?.()
 		return true
 	}
@@ -533,10 +600,10 @@ export function createMachineSupervisor({
 		const run = (async () => {
 			try {
 				if ((cfg.mode === 'ssh' || cfg.mode === 'tailcat') && !rt.tunnelChild) {
-					void startTunnel(cfg)
+					if (!rt.starting) void startTunnel(cfg)
 					return serializeRuntime(rt)
 				}
-				const timeoutMs = cfg.mode === 'tailcat' ? 6000 : 3000
+				const timeoutMs = cfg.mode === 'tailcat' ? 4000 : 3000
 				const health = await probeHealth(cfg.baseUrl, timeoutMs)
 				if (stopped || rt.generation !== gen) return serializeRuntime(rt)
 				if (health?.reachable) {
@@ -618,7 +685,19 @@ export function createMachineSupervisor({
 			clearRetryTimer(rt)
 			const cfg = getMachineConfig(rt.id)
 			if (!cfg) continue
-			if (cfg.mode === 'ssh' || cfg.mode === 'tailcat') {
+			if (cfg.mode === 'tailcat' && rt.tunnelChild) {
+				// Instant in-process re-handshake on host wake (no cold Go/DERP respawn!)
+				try {
+					rt.tunnelChild.kill('SIGUSR1')
+				} catch {
+					void startTunnel(cfg)
+					continue
+				}
+				const wakeProbe = setTimeout(() => {
+					if (!stopped) void probeMachine(rt.id)
+				}, 200)
+				wakeProbe.unref?.()
+			} else if (cfg.mode === 'ssh' || cfg.mode === 'tailcat') {
 				void startTunnel(cfg)
 			} else {
 				void probeMachine(rt.id)

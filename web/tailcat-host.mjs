@@ -21,9 +21,11 @@ const DEFAULT_PORT = resolveListenPort()
 const DEFAULT_KEY_NAME =
 	process.env.LATTICE_TAILCAT_KEY || (DEFAULT_PORT === DEFAULT_LATTICE_PORT ? 'lattice' : `lattice-${DEFAULT_PORT}`)
 
+let cachedLatticeBin = null
 export function resolveLatticeCliBinary() {
 	const explicit = String(process.env.LATTICE_BIN || '').trim()
 	if (explicit && fs.existsSync(explicit)) return explicit
+	if (cachedLatticeBin) return cachedLatticeBin
 	const home = process.env.HOME || os.homedir()
 	const repoRoot = path.resolve(import.meta.dirname, '..')
 	const candidates = [
@@ -36,6 +38,7 @@ export function resolveLatticeCliBinary() {
 	for (const p of candidates) {
 		try {
 			fs.accessSync(p, fs.constants.X_OK)
+			cachedLatticeBin = p
 			return p
 		} catch {
 			/* try next */

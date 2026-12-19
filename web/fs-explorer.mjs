@@ -1028,7 +1028,8 @@ export async function startFsChunkedUpload({
 	relPath = '',
 	size = 0,
 	conflict = 'rename',
-	extractZip = false
+	extractZip = false,
+	chunkBytes = 0
 } = {}) {
 	reapStaleFsUploads()
 	if (activeFsUploads.size >= MAX_CONCURRENT_FS_UPLOADS) {
@@ -1072,9 +1073,10 @@ export async function startFsChunkedUpload({
 		maxEnd: 0,
 		updatedAt: Date.now()
 	})
+	const effectiveChunkBytes = Math.max(256 * 1024, Math.min(4 * 1024 * 1024, Number(chunkBytes) || FS_UPLOAD_CHUNK_BYTES))
 	return {
 		upload_id: uploadId,
-		chunk_bytes: FS_UPLOAD_CHUNK_BYTES,
+		chunk_bytes: effectiveChunkBytes,
 		max_bytes: MAX_FS_UPLOAD_BYTES,
 		parallel: true
 	}

@@ -423,10 +423,11 @@ async function uploadSingleFileToDir(
 		throw new Error(startBody?.error || `Failed to start upload (HTTP ${startRes.status})`);
 	}
 	const uploadId: string = startBody.upload_id;
-	const chunkSize: number = Math.min(FS_CHUNK_SIZE, Number(startBody.chunk_bytes) || FS_CHUNK_SIZE);
+	const serverChunk = Number(startBody.chunk_bytes) || FS_CHUNK_SIZE;
+	const chunkSize: number = Math.max(256 * 1024, Math.min(4 * 1024 * 1024, serverChunk));
 	const canParallel = Boolean(startBody.parallel);
 
-	// Build chunk schedule and pump with 4x parallel HTTP/2 pipelined workers!
+	// Build chunk schedule and pump with 4x parallel pipelined workers + 2-attempt retry
 	const chunks: Array<{ start: number; end: number }> = [];
 	for (let off = 0; off < total; off += chunkSize) {
 		chunks.push({ start: off, end: Math.min(total, off + chunkSize) });
@@ -441,16 +442,28 @@ async function uploadSingleFileToDir(
 				const idx = nextIdx++;
 				const ch = chunks[idx];
 				const slice = file.slice(ch.start, ch.end);
-				const putRes = await fetch(`${prefix}api/fs/upload/${uploadId}?offset=${ch.start}`, {
-					method: 'PUT',
-					headers: { 'content-type': 'application/octet-stream' },
-					body: slice,
-					signal: opts.signal
-				});
-				const putBody = await putRes.json().catch(() => ({}));
-				if (!putRes.ok) {
-					throw new Error(putBody?.error || `Chunk upload failed (HTTP ${putRes.status})`);
+				let lastErr: Error | null = null;
+				for (let attempt = 0; attempt < 3; attempt++) {
+					try {
+						const putRes = await fetch(`${prefix}api/fs/upload/${uploadId}?offset=${ch.start}`, {
+							method: 'PUT',
+							headers: { 'content-type': 'application/octet-stream' },
+							body: slice,
+							signal: opts.signal
+						});
+						const putBody = await putRes.json().catch(() => ({}));
+						if (!putRes.ok) {
+							throw new Error(putBody?.error || `Chunk upload failed (HTTP ${putRes.status})`);
+						}
+						lastErr = null;
+						break;
+					} catch (e) {
+						if (opts.signal?.aborted) throw e;
+						lastErr = e instanceof Error ? e : new Error(String(e));
+						if (attempt < 2) await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+					}
 				}
+				if (lastErr) throw lastErr;
 				uploadedBytes += ch.end - ch.start;
 				opts.onBytes?.(Math.min(total, uploadedBytes), total);
 			}

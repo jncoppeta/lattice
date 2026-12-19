@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -30,6 +31,113 @@ import (
 )
 
 func main() {}
+
+func init() {
+	// Shorten gVisor netstack TCP keepalive from the 2-hour default so silent
+	// drops across NAT/Wi-Fi/sleep are detected and cleared in seconds.
+	if os.Getenv("TS_NETSTACK_KEEPALIVE_IDLE") == "" {
+		_ = os.Setenv("TS_NETSTACK_KEEPALIVE_IDLE", "20s")
+	}
+	if os.Getenv("TS_NETSTACK_KEEPALIVE_INTERVAL") == "" {
+		_ = os.Setenv("TS_NETSTACK_KEEPALIVE_INTERVAL", "5s")
+	}
+}
+
+// fileDERPMapCache persists Tailcat's fetched DERP map on disk so restarts and
+// reconnects skip cold HTTPS DERP fetches and region STUN probes.
+type fileDERPMapCache struct {
+	mu   sync.Mutex
+	path string
+}
+
+type derpCacheEntry struct {
+	Data     []byte    `json:"data"`
+	ETag     string    `json:"etag,omitempty"`
+	StoredAt time.Time `json:"stored_at"`
+}
+
+func defaultDERPMapCache() tailcat.DERPMapCache {
+	base := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME"))
+	if base == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			base = filepath.Join(home, ".cache")
+		} else {
+			base = os.TempDir()
+		}
+	}
+	return &fileDERPMapCache{
+		path: filepath.Join(base, "lattice", "tailcat", "derpmap-cache.json"),
+	}
+}
+
+func (c *fileDERPMapCache) loadLocked() map[string]derpCacheEntry {
+	out := map[string]derpCacheEntry{}
+	raw, err := os.ReadFile(c.path)
+	if err != nil {
+		return out
+	}
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func (c *fileDERPMapCache) Get(url string) ([]byte, string, time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.loadLocked()
+	e, ok := m[url]
+	if !ok || len(e.Data) == 0 {
+		return nil, "", time.Time{}, false
+	}
+	return e.Data, e.ETag, e.StoredAt, true
+}
+
+func (c *fileDERPMapCache) Put(url string, data []byte, etag string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.loadLocked()
+	m[url] = derpCacheEntry{
+		Data:     append([]byte(nil), data...),
+		ETag:     etag,
+		StoredAt: time.Now().UTC(),
+	}
+	if err := os.MkdirAll(filepath.Dir(c.path), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	tmp := c.path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, c.path)
+}
+
+var stdoutMu sync.Mutex
+
+func emitJSONLine(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	stdoutMu.Lock()
+	fmt.Fprintln(os.Stdout, string(b))
+	_ = os.Stdout.Sync()
+	stdoutMu.Unlock()
+}
+
+func tuneLocalTCP(c net.Conn) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	_ = tc.SetNoDelay(true)
+	_ = tc.SetKeepAlive(true)
+	_ = tc.SetKeepAlivePeriod(15 * time.Second)
+	_ = tc.SetReadBuffer(1 << 20)
+	_ = tc.SetWriteBuffer(1 << 20)
+}
 
 // defaultUDPPort is the preferred local UDP port for Tailcat's WireGuard and
 // disco traffic: 3478 (STUN/TURN), which outbound firewalls rarely block.
@@ -205,9 +313,10 @@ func lattice_tc_ping(addrC *C.char, untilDirect C.int32_t, timeoutMs C.int64_t, 
 	defer cancel()
 
 	cl := &tailcat.Client{
-		Server:     tailcat.Addr(addr),
-		Logf:       logger.Discard,
-		ListenPort: udpListenPort(),
+		Server:       tailcat.Addr(addr),
+		Logf:         logger.Discard,
+		ListenPort:   udpListenPort(),
+		DERPMapCache: defaultDERPMapCache(),
 	}
 	defer cl.Close()
 
@@ -298,6 +407,7 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 		PresharedKey: psk,
 		Logf:         logger.Discard,
 		ListenPort:   udpListenPort(),
+		DERPMapCache: defaultDERPMapCache(),
 	}
 	if err := srv.StartContext(ctx); err != nil {
 		return setErr(errOut, fmt.Errorf("tailcat server start: %w", err))
@@ -332,6 +442,7 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 						return
 					}
 					defer local.Close()
+					tuneLocalTCP(local)
 					tailcat.ProxyConns(remote, local)
 				}(conn)
 			}
@@ -340,12 +451,10 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 
 	// Emit single-line JSON readiness banner (matches Tailcat --json contract)
 	listenAddr := string(srv.TailcatAddr())
-	readyMsg, _ := json.Marshal(map[string]any{
+	emitJSONLine(map[string]any{
 		"listenAddr": listenAddr,
 		"ports":      ports,
 	})
-	fmt.Fprintln(os.Stdout, string(readyMsg))
-	_ = os.Stdout.Sync()
 
 	<-ctx.Done()
 	for _, ln := range listeners {
@@ -415,12 +524,72 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cl := &tailcat.Client{
-		Server:     tailcat.Addr(addr),
-		Logf:       logger.Discard,
-		ListenPort: udpListenPort(),
+	tcLogf := logger.Discard
+	if os.Getenv("LATTICE_TC_DEBUG") == "1" {
+		tcLogf = func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "[tailcat %s] "+format+"\n", append([]any{time.Now().Format("15:04:05.000")}, args...)...)
+		}
 	}
-	defer cl.Close()
+
+	derpCache := defaultDERPMapCache()
+	newClient := func() *tailcat.Client {
+		return &tailcat.Client{
+			Server:       tailcat.Addr(addr),
+			Logf:         tcLogf,
+			ListenPort:   udpListenPort(),
+			DERPMapCache: derpCache,
+		}
+	}
+
+	var curClient atomic.Pointer[tailcat.Client]
+	var readyOnce atomic.Bool
+	curClient.Store(newClient())
+	defer func() {
+		if c := curClient.Load(); c != nil {
+			_ = c.Close()
+		}
+	}()
+
+	// Singleflight recovery: only swaps if `failedClient` is still the current
+	// client (so concurrent failed dials share ONE swap). Keeps local TCP ports
+	// continuously open while swapping to a fresh WireGuard/ephemeral identity.
+	var recoverMu sync.Mutex
+	var lastRecover time.Time
+	recoverClient := func(pctx context.Context, failedClient *tailcat.Client, forceSwap bool) *tailcat.Client {
+		recoverMu.Lock()
+		defer recoverMu.Unlock()
+		cur := curClient.Load()
+		if failedClient != nil && cur != failedClient {
+			return cur
+		}
+		if !forceSwap && time.Since(lastRecover) < 300*time.Millisecond {
+			return cur
+		}
+		lastRecover = time.Now()
+		fresh := newClient()
+		warmCtx, cancel := context.WithTimeout(pctx, 5*time.Second)
+		pr, err := fresh.Ping(warmCtx)
+		cancel()
+		curClient.Store(fresh)
+		if cur != nil {
+			go func(c *tailcat.Client) { _ = c.Close() }(cur)
+		}
+		if err == nil {
+			readyOnce.Store(true)
+			emitJSONLine(map[string]any{
+				"event":      "reconnected",
+				"mode":       "fresh_client",
+				"latency_ms": float64(pr.Latency.Microseconds()) / 1000.0,
+			})
+		}
+		return fresh
+	}
+
+	// SIGUSR1 triggers immediate recovery + direct path discovery (sent by
+	// machine-supervisor on host wake or transient probe failure).
+	wakeCh := make(chan os.Signal, 2)
+	signal.Notify(wakeCh, syscall.SIGUSR1)
+	defer signal.Stop(wakeCh)
 
 	var listeners []net.Listener
 	var wg sync.WaitGroup
@@ -449,9 +618,25 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 				}
 				go func(c net.Conn) {
 					defer c.Close()
-					dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-					defer cancel()
+					tuneLocalTCP(c)
+					cl := curClient.Load()
+					firstTimeout := 750 * time.Millisecond
+					if !readyOnce.Load() {
+						firstTimeout = 8 * time.Second
+					}
+					dialCtx, cancel := context.WithTimeout(ctx, firstTimeout)
 					remoteConn, err := cl.DialTCPPort(dialCtx, remotePort)
+					cancel()
+					if err == nil {
+						readyOnce.Store(true)
+					} else if ctx.Err() == nil && readyOnce.Load() {
+						// Remote server may have restarted (dropping our old WG peer key).
+						// Swap to a fresh Client transparently and retry immediately!
+						cl2 := recoverClient(ctx, cl, false)
+						retryCtx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+						remoteConn, err = cl2.DialTCPPort(retryCtx, remotePort)
+						rcancel()
+					}
 					if err != nil {
 						return
 					}
@@ -462,9 +647,92 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 		}(ln, m.remotePort)
 	}
 
-	readyMsg, _ := json.Marshal(map[string]any{"forwarding": announced})
-	fmt.Fprintln(os.Stdout, string(readyMsg))
-	_ = os.Stdout.Sync()
+	emitJSONLine(map[string]any{"forwarding": announced})
+
+	// Dedicated SIGUSR1 goroutine so wake/recovery signals NEVER wait behind a
+	// background DiscoPing or sleep timer — reconnects fire in ~200ms!
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wakeCh:
+				recoverClient(ctx, nil, true)
+			}
+		}
+	}()
+
+	// Eagerly warm up DERP + MeowHandshake + direct-UDP disco on startup so the
+	// first HTTP/WebSocket request hits a hot WireGuard tunnel, and keep NAT
+	// pinholes alive with low-overhead periodic disco pings.
+	go func() {
+		warmCtx, wcancel := context.WithTimeout(ctx, 8*time.Second)
+		pr, err := curClient.Load().Ping(warmCtx)
+		wcancel()
+		if err == nil {
+			readyOnce.Store(true)
+			emitJSONLine(map[string]any{
+				"event":      "ready",
+				"latency_ms": float64(pr.Latency.Microseconds()) / 1000.0,
+			})
+		}
+
+		lastDirect := false
+		reported := false
+		probePath := func() {
+			cl := curClient.Load()
+			if cl == nil {
+				return
+			}
+			pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
+			res, perr := cl.DiscoPing(pctx)
+			pcancel()
+			if perr != nil {
+				return
+			}
+			direct := res.Endpoint != ""
+			if !reported || direct != lastDirect {
+				reported = true
+				lastDirect = direct
+				ev := "derp"
+				if direct {
+					ev = "direct"
+				}
+				emitJSONLine(map[string]any{
+					"event":            ev,
+					"direct":           direct,
+					"endpoint":         res.Endpoint,
+					"derp_region_id":   res.DERPRegionID,
+					"derp_region_code": res.DERPRegionCode,
+					"latency_ms":       float64(int64(res.LatencySeconds*100000)) / 100.0,
+				})
+			}
+		}
+
+		// Aggressive initial direct-path promotion, then calm 20s keepalive.
+		for i := 0; i < 4 && ctx.Err() == nil && !lastDirect; i++ {
+			probePath()
+			if lastDirect {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				probePath()
+			}
+		}
+	}()
 
 	<-ctx.Done()
 	for _, ln := range listeners {

@@ -22,7 +22,8 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 
 export const MAX_ATTACHMENT_BYTES = 512 * 1024 * 1024 // 512 MiB lossless passthrough
-export const DEFAULT_UPLOAD_CHUNK_BYTES = 768 * 1024 // 768 KiB (safely under 1m Nginx proxy defaults, 4x parallel pipelined)
+export const DEFAULT_UPLOAD_CHUNK_BYTES = 768 * 1024 // 768 KiB proxy-safe default; server.mjs upgrades direct/Tailcat to 2 MiB
+export const DIRECT_UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024
 
 function pwriteAsync(fd, buf, offset) {
 	return new Promise((resolve, reject) => {
@@ -432,7 +433,7 @@ function reapStaleUploads() {
 	}
 }
 
-export function startChunkedUpload({ cwd, name, contentType, totalSize = 0, extractZip = false } = {}) {
+export function startChunkedUpload({ cwd, name, contentType, totalSize = 0, extractZip = false, chunkBytes = DEFAULT_UPLOAD_CHUNK_BYTES } = {}) {
 	reapStaleUploads()
 	const declared = Number(totalSize) || 0
 	if (declared > MAX_ATTACHMENT_BYTES) {
@@ -460,9 +461,10 @@ export function startChunkedUpload({ cwd, name, contentType, totalSize = 0, extr
 		headLen: 0,
 		updatedAt: Date.now()
 	})
+	const effectiveChunkBytes = Math.max(256 * 1024, Math.min(4 * 1024 * 1024, Number(chunkBytes) || DEFAULT_UPLOAD_CHUNK_BYTES))
 	return {
 		upload_id: uploadId,
-		chunk_bytes: DEFAULT_UPLOAD_CHUNK_BYTES,
+		chunk_bytes: effectiveChunkBytes,
 		max_bytes: MAX_ATTACHMENT_BYTES,
 		parallel: true
 	}
@@ -534,7 +536,7 @@ export function finishChunkedUpload(uploadId, { extractZip } = {}) {
 		/* ignore */
 	}
 	try {
-		const finalSize = Math.max(sess.received, sess.maxEnd)
+		const finalSize = sess.maxEnd > 0 ? sess.maxEnd : sess.received
 		if (finalSize === 0) {
 			throw new AttachmentError('empty_attachment', 'attachment is empty', 400)
 		}
@@ -582,7 +584,7 @@ export async function finishChunkedUploadAsync(uploadId, { extractZip } = {}) {
 		/* ignore */
 	}
 	try {
-		const finalSize = Math.max(sess.received, sess.maxEnd)
+		const finalSize = sess.maxEnd > 0 ? sess.maxEnd : sess.received
 		if (finalSize === 0) {
 			throw new AttachmentError('empty_attachment', 'attachment is empty', 400)
 		}

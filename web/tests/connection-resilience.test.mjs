@@ -15,7 +15,7 @@ test('computeWsBackoffMs uses deterministic fast retries then jittered exponenti
 	const bg = computeWsBackoffMs(0, { background: true, rand: () => 0.5 })
 	assert.equal(bg, 2000)
 	const machineDelay = computeMachineBackoffMs(2, () => 0.5)
-	assert.equal(machineDelay, 4000)
+	assert.equal(machineDelay, 1000)
 })
 
 test('createWakeDetector detects forward wall-clock sleep jumps and ignores backwards NTP adjustments', () => {
