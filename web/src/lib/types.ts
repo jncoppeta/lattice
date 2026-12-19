@@ -72,7 +72,9 @@ export type MachineHealthStatus = 'connected' | 'reconnecting' | 'degraded' | 'o
 export interface Computer {
 	id: string;
 	label: string;
-	/** Mesh machine name: the `m` in an `m:w:t:p` pane address (stable across hosts) */
+	/** Immutable short Crockford Base32 machine ID (`m<id>`, e.g. `m7k2`) locked to this host */
+	code?: string;
+	/** Mesh machine name: friendly slug (e.g. `ai-server`, `laptop`) */
 	name?: string;
 	machineId?: string | null;
 	tunnelId: string;

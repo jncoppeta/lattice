@@ -120,8 +120,11 @@
 
 		for (const agent of lattice.agents) {
 			const ws = lattice.workspaces.find((w) => w.id === agent.workspaceId);
-			const host = lattice.hasMultipleConnectedMachines ? lattice.computerById(agent.computerId)?.label : undefined;
-			const subtitle = [host, agent.model, ws?.name, lattice.getAgentTargetCode(agent)]
+			const comp = lattice.computerById(agent.computerId);
+			const host = lattice.hasMultipleConnectedMachines ? comp?.label : undefined;
+			const rawTarget = lattice.getAgentTargetCode(agent);
+			const fullAddr = comp?.code && rawTarget ? `${comp.code}:${rawTarget}` : rawTarget;
+			const subtitle = [host, agent.model, ws?.name, fullAddr]
 				.filter(Boolean)
 				.join(' · ');
 			list.push({
@@ -209,7 +212,7 @@
 					type="text"
 					bind:this={searchInput}
 					bind:value={query}
-					placeholder="Jump to w1:t2:p4, agent, workspace, or action…"
+					placeholder="Jump to m7k2:w4a9:t8x1:p5q2, agent, workspace, or action…"
 					aria-label="Search commands"
 					class="flex-1 bg-transparent text-sm text-ink placeholder:text-ink-dim focus:outline-none"
 				/>

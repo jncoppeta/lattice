@@ -26,6 +26,27 @@ export const LOCAL_MACHINE_ALIASES = new Set(['local', 'self', '.', 'this', 'loc
 export const MAX_MESH_HOPS = 4
 const MACHINE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const DEFAULT_LOCAL_LABEL = 'This computer'
+const CROCKFORD32 = '0123456789abcdefghjkmnpqrstvwxyz'
+
+/**
+ * Deterministic 4-char Crockford Base32 immutable machine code (`m<id>`, e.g. `m7k2`)
+ * derived from the machine's persistent UUID so every host in the mesh agrees on the
+ * exact same `m<id>` regardless of tunnel order, reconnects, or label renames.
+ */
+export function machineCodeFor(seed) {
+	const raw = String(seed || '').trim()
+	if (!raw) return 'm0000'
+	const h = crypto.createHash('sha256').update(raw).digest()
+	// Pack first 20 bits into 4 unambiguous 5-bit Crockford Base32 chars
+	const bits = ((h[0] << 16) | (h[1] << 8) | h[2]) >>> 4
+	return (
+		'm' +
+		CROCKFORD32[(bits >>> 15) & 31] +
+		CROCKFORD32[(bits >>> 10) & 31] +
+		CROCKFORD32[(bits >>> 5) & 31] +
+		CROCKFORD32[bits & 31]
+	)
+}
 
 /** Lowercase, `[a-z0-9._-]` only, so a machine name never contains `:` or `@`. */
 export function machineSlug(label) {
@@ -88,6 +109,8 @@ function keysFor(entry, extra = []) {
 		if (s) out.add(s)
 	}
 	add(entry?.machine_id)
+	add(entry?.code)
+	if (entry?.machine_id) add(machineCodeFor(entry.machine_id))
 	add(entry?.name)
 	add(entry?.label)
 	add(machineSlug(entry?.label))
@@ -101,30 +124,33 @@ function keysFor(entry, extra = []) {
  *
  * @param {string} ref
  * @param {{
- *   self: { machine_id: string, name: string, label?: string, hostname?: string },
- *   tunnels?: Array<{ id: string, label?: string, identity?: { machine_id?: string, name?: string, label?: string } | null }>,
- *   peers?: Array<{ machine_id: string, name: string, label?: string, aliases?: string[], via: string, hops?: number }>
+ *   self: { machine_id: string, name: string, code?: string, label?: string, hostname?: string },
+ *   tunnels?: Array<{ id: string, label?: string, identity?: { machine_id?: string, name?: string, code?: string, label?: string } | null }>,
+ *   peers?: Array<{ machine_id: string, name: string, code?: string, label?: string, aliases?: string[], via: string, hops?: number }>
  * }} dir
- * @returns {null | { kind: 'self', name: string } | { kind: 'tunnel', id: string, name: string, machine_id: string | null } | { kind: 'relay', via: string, name: string, machine_id: string }}
+ * @returns {null | { kind: 'self', name: string, code: string } | { kind: 'tunnel', id: string, name: string, code: string, machine_id: string | null } | { kind: 'relay', via: string, name: string, code: string, machine_id: string }}
  */
 export function matchMachine(ref, { self, tunnels = [], peers = [] }) {
 	const q = String(ref || '').trim().toLowerCase()
 	if (!q) return null
-	const selfKeys = keysFor(self, [machineSlug(self?.hostname)])
+	const selfCode = self?.code || machineCodeFor(self?.machine_id || self?.name || 'local')
+	const selfKeys = keysFor(self, [selfCode, machineSlug(self?.hostname)])
 	if (LOCAL_MACHINE_ALIASES.has(q) || selfKeys.has(q)) {
-		return { kind: 'self', name: self?.name || 'local' }
+		return { kind: 'self', name: self?.name || 'local', code: selfCode }
 	}
 	for (const t of tunnels) {
 		const ident = t.identity || null
-		const keys = keysFor(ident || {}, [t.id, t.label, machineSlug(t.label)])
+		const tCode = ident?.code || machineCodeFor(ident?.machine_id || t.id || t.label)
+		const keys = keysFor(ident || {}, [tCode, t.id, t.label, machineSlug(t.label)])
 		if (!keys.has(q)) continue
 		if (ident?.machine_id && self?.machine_id && ident.machine_id === self.machine_id) {
-			return { kind: 'self', name: self.name }
+			return { kind: 'self', name: self.name, code: selfCode }
 		}
 		return {
 			kind: 'tunnel',
 			id: t.id,
 			name: ident?.name || machineSlug(t.label) || t.id,
+			code: tCode,
 			machine_id: ident?.machine_id || null
 		}
 	}
@@ -134,7 +160,13 @@ export function matchMachine(ref, { self, tunnels = [], peers = [] }) {
 		.sort((a, b) => (a.hops || 1) - (b.hops || 1))
 	if (relayHits.length > 0) {
 		const p = relayHits[0]
-		return { kind: 'relay', via: p.via, name: p.name, machine_id: p.machine_id }
+		return {
+			kind: 'relay',
+			via: p.via,
+			name: p.name,
+			code: p.code || machineCodeFor(p.machine_id || p.name),
+			machine_id: p.machine_id
+		}
 	}
 	return null
 }

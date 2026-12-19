@@ -74,6 +74,7 @@ import {
 	MAX_MESH_HOPS,
 	createMeshLinks,
 	createRelayEndpoint,
+	machineCodeFor,
 	machineNameFor,
 	machineSlug,
 	matchMachine,
@@ -200,6 +201,7 @@ function localIdentity() {
 	const envName = machineSlug(process.env.LATTICE_MACHINE_NAME || '')
 	localIdentityCache = {
 		machine_id: machineId,
+		code: machineCodeFor(machineId),
 		name: envName || machineNameFor(label),
 		label,
 		hostname: os.hostname()
@@ -705,8 +707,10 @@ function buildMachinesCatalogPayload() {
 		const mode = machineMode(item)
 		const rt = states[item.id]
 		const ident = meshLinks?.getIdentity(item.id) || item.mesh_identity || null
+		const code = ident?.code || machineCodeFor(ident?.machine_id || item.id)
 		return {
 			id: item.id,
+			code,
 			label: item.label,
 			name: ident?.name || machineSlug(item.label) || item.id,
 			machine_id: ident?.machine_id || null,
@@ -733,6 +737,7 @@ function buildMachinesCatalogPayload() {
 	return {
 		local: {
 			id: 'local',
+			code: self.code,
 			label: readLocalMachineLabel(),
 			name: self.name,
 			machine_id: self.machine_id,
@@ -986,13 +991,27 @@ function meshListMachines() {
 		const mid = t.identity?.machine_id || null
 		if (mid && seen.has(mid)) continue
 		if (mid) seen.add(mid)
-		out.push({ kind: 'tunnel', id: t.id, name: t.identity?.name || machineSlug(t.label) || t.id, machine_id: mid, label: t.label })
+		out.push({
+			kind: 'tunnel',
+			id: t.id,
+			code: t.identity?.code || machineCodeFor(mid || t.id),
+			name: t.identity?.name || machineSlug(t.label) || t.id,
+			machine_id: mid,
+			label: t.label
+		})
 	}
 	const relays = dir.peers.slice().sort((a, b) => (a.hops || 1) - (b.hops || 1))
 	for (const p of relays) {
 		if (seen.has(p.machine_id)) continue
 		seen.add(p.machine_id)
-		out.push({ kind: 'relay', via: p.via, name: p.name, machine_id: p.machine_id, label: p.label || '' })
+		out.push({
+			kind: 'relay',
+			via: p.via,
+			code: p.code || machineCodeFor(p.machine_id || p.name),
+			name: p.name,
+			machine_id: p.machine_id,
+			label: p.label || ''
+		})
 	}
 	return out
 }
@@ -1001,10 +1020,11 @@ function meshDescribe() {
 	const self = localIdentity()
 	const hubs = new Map(relayEndpoint.listHubs().map((h) => [h.machine_id, h]))
 	const reachable = meshListMachines()
-	const rows = [{ name: self.name, kind: 'self', machine_id: self.machine_id, label: self.label, connected: true }]
+	const rows = [{ name: self.name, code: self.code, kind: 'self', machine_id: self.machine_id, label: self.label, connected: true }]
 	for (const t of meshTunnelDirectory()) {
 		rows.push({
 			name: t.identity?.name || machineSlug(t.label) || t.id,
+			code: t.identity?.code || machineCodeFor(t.identity?.machine_id || t.id),
 			kind: 'tunnel',
 			id: t.id,
 			label: t.label,
@@ -1093,17 +1113,27 @@ const controlBus = createControlBus({
 			const list = readTunnels()
 			const snap = machineSupervisor.snapshot()
 			const hostTailcat = await getHostTailcatStatus()
+			const self = localIdentity()
 			return {
 				local: {
 					id: 'local',
+					code: self.code,
+					name: self.name,
+					machine_id: self.machine_id,
 					label: readLocalMachineLabel(),
 					host_tailcat: hostTailcat,
 					...(snap.local || { status: 'connected', daemon_ok: true })
 				},
-				machines: list.map((m) => ({
-					...m,
-					...(snap[m.id] || {})
-				}))
+				machines: list.map((m) => {
+					const ident = meshLinks?.getIdentity(m.id) || m.mesh_identity || null
+					return {
+						...m,
+						code: ident?.code || machineCodeFor(ident?.machine_id || m.id),
+						name: ident?.name || machineSlug(m.label) || m.id,
+						machine_id: ident?.machine_id || null,
+						...(snap[m.id] || {})
+					}
+				})
 			}
 		},
 		add: (payload) => addRemoteMachine(payload || {}),
@@ -2041,8 +2071,13 @@ const server = http.createServer(async (req, res) => {
 			const extra = saved.map((item) => {
 				const mode = machineMode(item)
 				const rt = states[item.id]
+				const ident = meshLinks?.getIdentity(item.id) || item.mesh_identity || null
+				const code = ident?.code || machineCodeFor(ident?.machine_id || item.id)
 				return {
 					id: item.id,
+					code,
+					name: ident?.name || machineSlug(item.label) || item.id,
+					machine_id: ident?.machine_id || null,
 					label: item.label,
 					mode,
 					ssh: item.ssh,
@@ -2064,9 +2099,13 @@ const server = http.createServer(async (req, res) => {
 				(item) => !isBlockedByTailcat(extra, item)
 			)
 			const localRt = states.local
+			const selfId = localIdentity()
 			sendJson(res, 200, {
 				local: {
 					id: 'local',
+					code: selfId.code,
+					name: selfId.name,
+					machine_id: selfId.machine_id,
 					label: readLocalMachineLabel(),
 					status: localRt?.status || 'connected',
 					daemon_ok: localRt ? localRt.daemon_ok : true,

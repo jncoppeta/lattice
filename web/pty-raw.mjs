@@ -339,8 +339,14 @@ export function resolvePaneTarget(doc, rawTarget) {
 	if (!target || !doc || !Array.isArray(doc.workspaces)) return null
 
 	const workspaces = doc.workspaces
+	// Accept 4-part `m<id>:w<id>:t<id>:p<id>` by stripping the leading machine segment when resolving locally
+	const rawParts = target.split(':')
+	if (rawParts.length === 4) {
+		target = `${rawParts[1]}:${rawParts[2]}:${rawParts[3]}`
+	}
+	const targetLower = target.toLowerCase()
 
-	// 1. Direct seat_id or pane.id match
+	// 1. Direct seat_id or globally-unique pane.id match (case-insensitive)
 	for (let wi = 0; wi < workspaces.length; wi++) {
 		const ws = workspaces[wi]
 		const tabs = ws.tabs || []
@@ -349,7 +355,10 @@ export function resolvePaneTarget(doc, rawTarget) {
 			const panes = tab.panes || []
 			for (let pi = 0; pi < panes.length; pi++) {
 				const pane = panes[pi]
-				if (pane.seat_id === target || pane.id === target) {
+				if (
+					String(pane.seat_id || '').toLowerCase() === targetLower ||
+					String(pane.id || '').toLowerCase() === targetLower
+				) {
 					return formatResolvedPane(ws, wi, tab, ti, pane, pi)
 				}
 			}
@@ -358,23 +367,47 @@ export function resolvePaneTarget(doc, rawTarget) {
 
 	const parts = target.split(':')
 
-	// 2. 3-part targets: canonical `w1:t5:p6`, 1-based positional `1:3:1`, or named `machine:shell:2`
+	// 2. 3-part targets: canonical `w<id>:t<id>:p<id>`, 1-based positional `1:3:1`, or named `machine:shell:2`
 	if (parts.length === 3) {
 		const [wRaw, tRaw, pRaw] = parts
+		const wLower = wRaw.toLowerCase()
+		const tLower = tRaw.toLowerCase()
+		const pLower = pRaw.toLowerCase()
 
-		// 2a. Exact stable IDs first (`w1:t5:p6`)
+		// 2a. Exact immutable IDs first (`w4k2:t8x1:p5q9` or legacy `w1:t5:p6`, case-insensitive)
 		for (let wi = 0; wi < workspaces.length; wi++) {
 			const ws = workspaces[wi]
-			if (ws.id !== wRaw) continue
+			if (String(ws.id || '').toLowerCase() !== wLower) continue
 			const tabs = ws.tabs || []
 			for (let ti = 0; ti < tabs.length; ti++) {
 				const tab = tabs[ti]
-				if (tab.id !== tRaw) continue
+				if (String(tab.id || '').toLowerCase() !== tLower) continue
 				const panes = tab.panes || []
 				for (let pi = 0; pi < panes.length; pi++) {
 					const pane = panes[pi]
-					if (pane.id === pRaw || pane.seat_id === pRaw) {
+					if (
+						String(pane.id || '').toLowerCase() === pLower ||
+						String(pane.seat_id || '').toLowerCase() === pLower
+					) {
 						return formatResolvedPane(ws, wi, tab, ti, pane, pi)
+					}
+				}
+			}
+		}
+
+		// 2a-bis. Moved-pane fallback: if a pane moved workspaces/tabs, its immutable `p<id>` still locks to it!
+		if (/^p[a-z0-9]{2,}$/i.test(pRaw)) {
+			for (let wi = 0; wi < workspaces.length; wi++) {
+				const ws = workspaces[wi]
+				const tabs = ws.tabs || []
+				for (let ti = 0; ti < tabs.length; ti++) {
+					const tab = tabs[ti]
+					const panes = tab.panes || []
+					for (let pi = 0; pi < panes.length; pi++) {
+						const pane = panes[pi]
+						if (String(pane.id || '').toLowerCase() === pLower) {
+							return formatResolvedPane(ws, wi, tab, ti, pane, pi)
+						}
 					}
 				}
 			}

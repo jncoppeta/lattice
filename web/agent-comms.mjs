@@ -178,11 +178,12 @@ export function fuzzyScorePane(item, rawQuery) {
 
 function isStructuralTarget(q) {
 	return (
-		/^w\d+:t\d+:p\d+$/i.test(q) ||
-		/^w\d+:p\d+$/i.test(q) ||
+		/^m[a-z0-9]+:w[a-z0-9]+:t[a-z0-9]+:p[a-z0-9]+$/i.test(q) ||
+		/^w[a-z0-9]+:t[a-z0-9]+:p[a-z0-9]+$/i.test(q) ||
+		/^w[a-z0-9]+:p[a-z0-9]+$/i.test(q) ||
 		/^\d+:\d+:\d+$/.test(q) ||
-		/^pane-\d+$/i.test(q) ||
-		/^p\d+$/i.test(q)
+		/^pane-[a-z0-9]+$/i.test(q) ||
+		/^p[a-z0-9]+$/i.test(q)
 	)
 }
 
@@ -191,7 +192,7 @@ function isStructuralTarget(q) {
  */
 export function buildAgentRoster(
 	doc,
-	{ callerSeatId = null, agentStatus = null, getInbox = null, getSeatPid = null, machine = null } = {}
+	{ callerSeatId = null, agentStatus = null, getInbox = null, getSeatPid = null, machine = null, machineCode = null } = {}
 ) {
 	const items = []
 	const workspaces = doc?.workspaces || []
@@ -209,11 +210,14 @@ export function buildAgentRoster(
 				const customName = String(pane.name || '').trim()
 				const displayName = customName || (isCodingHarness(liveProg) ? liveProg : tab.name || liveProg)
 				const target = `${ws.id}:${tab.id}:${pane.id}`
+				const prefix = machineCode || machine
 				items.push({
 					target,
-					// Machine-qualified `m:w:t:p` address (routable from any connected host)
-					address: machine ? `${machine}:${target}` : target,
+					// Immutable `m<id>:w<id>:t<id>:p<id>` address (locked across moves & reorders)
+					address: prefix ? `${prefix}:${target}` : target,
+					host_address: machine ? `${machine}:${target}` : target,
 					machine: machine || null,
+					machine_code: machineCode || null,
 					position: `${wi + 1}:${ti + 1}:${pi + 1}`,
 					workspace_id: ws.id,
 					workspace_name: ws.name || ws.id,

@@ -1567,12 +1567,14 @@ export function createControlBus({
 	function buildFromIdentity(caller) {
 		const ident = mesh?.identity?.() || null
 		if (!caller || !ident) return null
+		const prefix = ident.code || ident.name
 		return {
 			machine_id: ident.machine_id,
+			machine_code: ident.code || null,
 			machine: ident.name,
 			seat_id: caller.seat_id,
 			target: caller.target,
-			address: formatAddress(ident.name, caller.target),
+			address: formatAddress(prefix, caller.target),
 			name: caller.name || '',
 			harness: caller.live_program || caller.program || 'agent'
 		}
@@ -1629,10 +1631,14 @@ export function createControlBus({
 		return false
 	}
 
-	function decorateRemoteResult(result, name) {
+	function decorateRemoteResult(result, name, code = null) {
 		if (!result || typeof result !== 'object' || Array.isArray(result)) return result
-		const out = { ...result, machine: result.machine || name }
-		if (typeof result.target === 'string' && result.target) out.address = formatAddress(name, result.target)
+		const prefix = code || name
+		const out = { ...result, machine: result.machine || name, machine_code: result.machine_code || code || null }
+		if (typeof result.target === 'string' && result.target) {
+			out.address = formatAddress(prefix, result.target)
+			out.host_address = formatAddress(name, result.target)
+		}
 		return out
 	}
 
@@ -1769,7 +1775,7 @@ export function createControlBus({
 			if (from) cleanParams._from = from
 			const result = await forwardToMachine(machineRef, method, cleanParams, { timeoutMs: meshTimeoutFor(method, p) })
 			const match = mesh?.resolveMachine?.(machineRef)
-			return match && match.kind !== 'self' ? decorateRemoteResult(result, match.name) : result
+			return match && match.kind !== 'self' ? decorateRemoteResult(result, match.name, match.code) : result
 		}
 
 		// ── Notifications & Bindings Discovery ─────────────────────────────────
@@ -2710,13 +2716,15 @@ export function createControlBus({
 				agentStatus,
 				getInbox,
 				getSeatPid,
-				machine: selfMachineName()
+				machine: selfMachineName(),
+				machineCode: mesh?.identity?.()?.code || null
 			})
 			let agents = p.include_shells ? all : all.filter((x) => x.is_agent)
 			if (p.peers_only && caller) {
 				agents = agents.filter((x) => x.seat_id !== caller.seat_id)
 			}
-			const machineReport = [{ name: selfMachineName() || 'local', kind: 'self', ok: true, count: agents.length }]
+			const selfCode = mesh?.identity?.()?.code || null
+			const machineReport = [{ name: selfMachineName() || 'local', code: selfCode, kind: 'self', ok: true, count: agents.length }]
 			// `lattice agents --mesh`: merge rosters from every reachable machine (tunnels + relay peers)
 			if ((p.mesh || p.all_machines) && mesh && !p._hops) {
 				const remotes = mesh.listMachines?.() || []
@@ -2732,17 +2740,20 @@ export function createControlBus({
 				)
 				for (const { m, r, err } of subs) {
 					if (err) {
-						machineReport.push({ name: m.name, kind: m.kind, ok: false, count: 0, error: err?.message || String(err) })
+						machineReport.push({ name: m.name, code: m.code || null, kind: m.kind, ok: false, count: 0, error: err?.message || String(err) })
 						continue
 					}
+					const mPrefix = m.code || m.name
 					const items = (Array.isArray(r?.agents) ? r.agents : []).map((x) => ({
 						...x,
 						machine: m.name,
-						address: formatAddress(m.name, x.target),
+						machine_code: m.code || x.machine_code || null,
+						address: formatAddress(mPrefix, x.target),
+						host_address: formatAddress(m.name, x.target),
 						is_self: false
 					}))
 					agents = agents.concat(items)
-					machineReport.push({ name: m.name, kind: m.kind, ok: true, count: items.length })
+					machineReport.push({ name: m.name, code: m.code || null, kind: m.kind, ok: true, count: items.length })
 				}
 			}
 			return {
@@ -3359,8 +3370,20 @@ export function createControlBus({
 					)
 				}
 			}
+			if (Array.isArray(p.saved_paths)) {
+				for (const item of p.saved_paths) {
+					if (typeof item === 'string' && item.trim()) {
+						savedFiles.push({
+							path: item.trim(),
+							name: path.basename(item.trim())
+						})
+					} else if (item && typeof item === 'object' && item.path) {
+						savedFiles.push(item)
+					}
+				}
+			}
 			if (savedFiles.length === 0) {
-				throw new Error('session.pane.attach requires files[] or file_paths[]')
+				throw new Error('session.pane.attach requires files[], file_paths[], or saved_paths[]')
 			}
 			const safeUnquoted = /^[A-Za-z0-9._/@:+-]+$/
 			const prog = String(r.live_program || r.program || 'sh').toLowerCase()

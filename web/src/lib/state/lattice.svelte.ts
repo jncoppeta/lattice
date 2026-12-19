@@ -570,8 +570,9 @@ export class LatticeStore {
 	activeFullAddress = $derived.by(() => {
 		const code = this.activeTargetCode;
 		const cid = this.activeWorkspace?.computerId || this.activeComputerId || 'local';
-		const name = this.computerById(cid)?.name || this.hostMetrics[cid]?.host;
-		return name ? `${name}:${code}` : code;
+		const comp = this.computerById(cid);
+		const prefix = comp?.code || comp?.name || this.hostMetrics[cid]?.host;
+		return prefix ? `${prefix}:${code}` : code;
 	});
 
 	async refreshActiveHostMetrics() {
@@ -1933,6 +1934,7 @@ export class LatticeStore {
 			label: string;
 			name?: string;
 			machine_id?: string | null;
+			code?: string;
 			mode: string;
 			ssh?: string;
 			tailcat?: string;
@@ -1951,6 +1953,7 @@ export class LatticeStore {
 		}>).map((machine) => ({
 			id: machine.id,
 			label: machine.label,
+			code: machine.code || undefined,
 			name: machine.name || undefined,
 			machineId: machine.machine_id ?? null,
 			tunnelId:
@@ -1982,6 +1985,7 @@ export class LatticeStore {
 			{
 				id: 'local',
 				label: localLabel,
+				code: body.local?.code || undefined,
 				name: body.local?.name || undefined,
 				machineId: body.local?.machine_id ?? null,
 				tunnelId: isLoopback ? `127.0.0.1:${this.networkSettings?.active_port ?? DEFAULT_LATTICE_PORT}` : host,
@@ -2009,6 +2013,7 @@ export class LatticeStore {
 				const nxt = nextList[i];
 				if (cur.status !== nxt.status) statusOrTopologyChanged = true;
 				if (cur.label !== nxt.label) cur.label = nxt.label;
+				if (cur.code !== nxt.code) cur.code = nxt.code;
 				if (cur.name !== nxt.name) cur.name = nxt.name;
 				if (cur.machineId !== nxt.machineId) cur.machineId = nxt.machineId;
 				if (cur.tunnelId !== nxt.tunnelId) cur.tunnelId = nxt.tunnelId;
