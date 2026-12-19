@@ -175,3 +175,27 @@ test('mesh links: hub polls remote, learns identity, executes and posts result',
 		relay.shutdown()
 	}
 })
+
+test('mesh links: backs off calmly to 60s when older remote returns 404 on /api/mesh/poll', async () => {
+	const logs = []
+	let calls = 0
+	const links = createMeshLinks({
+		listRemotes: () => [{ id: 'tc1', baseUrl: 'http://127.0.0.1:1' }],
+		identity: () => ({ machine_id: 'id-hub', name: 'hub' }),
+		advertisePeers: () => [],
+		execute: async () => null,
+		fetchImpl: async () => {
+			calls += 1
+			return { ok: false, status: 404, json: async () => ({ error: 'unknown api route: /api/mesh/poll' }) }
+		},
+		log: (line) => logs.push(line)
+	})
+	links.start()
+	try {
+		for (let i = 0; i < 30 && logs.length === 0; i++) await new Promise((r) => setTimeout(r, 10))
+		assert.equal(calls, 1)
+		assert.match(logs[0] || '', /retry in 60000ms/)
+	} finally {
+		links.stop()
+	}
+})

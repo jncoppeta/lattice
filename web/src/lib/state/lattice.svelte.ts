@@ -1135,12 +1135,12 @@ export class LatticeStore {
 		}
 	}
 
-	private connectRemotePresence(computerId: string) {
+	private connectRemotePresence(computerId: string, forceWake = false) {
 		if (typeof window === 'undefined' || !computerId || computerId === 'local') return;
 		const existing = this.remotePresenceClients.get(computerId);
 		if (existing) {
-			// Never wake/bounce an already-open remote presence socket!
-			if (!existing.isOpen) existing.wake(true);
+			// Never bounce an open socket or reset exponential backoff on routine catalog/metrics broadcasts.
+			if (forceWake && !existing.isOpen) existing.wake(true);
 			return;
 		}
 		const client = new ResilientWebSocket({
@@ -1408,6 +1408,9 @@ export class LatticeStore {
 			const body = await res.json().catch(() => ({}));
 			if (res.ok && body && body.id) {
 				this.applyServerMachineStates({ [body.id]: body });
+			}
+			if (computerId !== 'local') {
+				this.connectRemotePresence(computerId, true);
 			}
 			if (computerId === this.activeComputerId) {
 				this.activeComputerError = null;

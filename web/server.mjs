@@ -225,6 +225,155 @@ const httpsAgent = new https.Agent({
 	noDelay: true
 })
 
+/**
+ * Low-latency pooled HTTP/HTTPS JSON helper backed by `httpAgent`/`httpsAgent`
+ * (`keepAlive: true, noDelay: true`). Eliminates per-request TCP handshake RTT (~40ms+
+ * over Tailcat/SSH tunnels) on health probes, cross-machine RPCs, and mesh relay traffic.
+ * Retries once automatically on stale keep-alive socket resets before any bytes arrive.
+ */
+function pooledHttpJson(targetUrl, opts = {}, retryCount = 0) {
+	const url = targetUrl instanceof URL ? targetUrl : new URL(String(targetUrl))
+	const method = String(opts.method || 'GET').toUpperCase()
+	const timeoutMs = Math.max(250, Number(opts.timeoutMs) || 15_000)
+	const signal = opts.signal || null
+	const payload =
+		opts.body == null
+			? null
+			: typeof opts.body === 'string' || Buffer.isBuffer(opts.body)
+				? opts.body
+				: JSON.stringify(opts.body)
+	const reqHeaders = {
+		accept: 'application/json',
+		...(opts.headers || {})
+	}
+	if (payload != null) {
+		if (!reqHeaders['content-type'] && !reqHeaders['Content-Type']) {
+			reqHeaders['content-type'] = 'application/json'
+		}
+		reqHeaders['content-length'] = String(Buffer.byteLength(payload))
+	}
+	const isHttps = url.protocol === 'https:'
+	const lib = isHttps ? https : http
+	const agent = isHttps ? httpsAgent : httpAgent
+
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(signal.reason || new Error('aborted'))
+			return
+		}
+		const t0 = performance.now()
+		let settled = false
+		let responseStarted = false
+		let abortedBySignal = false
+
+		const cleanup = () => {
+			if (signal && onAbort) {
+				try {
+					signal.removeEventListener('abort', onAbort)
+				} catch {
+					/* ignore */
+				}
+			}
+		}
+		const finishOk = (value) => {
+			if (settled) return
+			settled = true
+			cleanup()
+			resolve(value)
+		}
+		const finishErr = (err) => {
+			if (settled) return
+			settled = true
+			cleanup()
+			reject(err)
+		}
+
+		const req = lib.request(
+			url,
+			{
+				method,
+				agent,
+				headers: reqHeaders,
+				timeout: timeoutMs
+			},
+			(res) => {
+				responseStarted = true
+				const chunks = []
+				res.on('data', (chunk) => chunks.push(chunk))
+				res.on('end', () => {
+					const latencyMs = Math.round(performance.now() - t0)
+					const raw = Buffer.concat(chunks).toString('utf8')
+					let parsed = {}
+					if (raw) {
+						try {
+							parsed = JSON.parse(raw)
+						} catch {
+							parsed = {}
+						}
+					}
+					const status = res.statusCode || 502
+					finishOk({
+						ok: status >= 200 && status < 300,
+						status,
+						body: parsed,
+						raw,
+						latencyMs
+					})
+				})
+				res.on('error', (err) => finishErr(err))
+			}
+		)
+		req.setNoDelay(true)
+
+		const onAbort = () => {
+			abortedBySignal = true
+			req.destroy(signal?.reason || new Error('request aborted'))
+		}
+		if (signal) {
+			signal.addEventListener('abort', onAbort, { once: true })
+		}
+
+		req.on('timeout', () => {
+			req.destroy(new Error(`pooled HTTP timeout after ${timeoutMs}ms`))
+		})
+		req.on('error', (err) => {
+			const code = err?.code || ''
+			const staleReset =
+				!responseStarted &&
+				!abortedBySignal &&
+				retryCount === 0 &&
+				(code === 'ECONNRESET' || code === 'EPIPE' || /socket hang up/i.test(err?.message || ''))
+			if (staleReset) {
+				if (settled) return
+				settled = true
+				cleanup()
+				pooledHttpJson(url, opts, 1).then(resolve, reject)
+				return
+			}
+			finishErr(err)
+		})
+
+		if (payload != null) req.end(payload)
+		else req.end()
+	})
+}
+
+/** fetch()-compatible adapter backed by `pooledHttpJson` for `createMeshLinks`. */
+async function pooledFetchJson(url, init = {}) {
+	const res = await pooledHttpJson(url, {
+		method: init.method || 'GET',
+		headers: init.headers || {},
+		body: init.body ?? null,
+		timeoutMs: init.timeoutMs || 60_000,
+		signal: init.signal || null
+	})
+	return {
+		ok: res.ok,
+		status: res.status,
+		json: async () => res.body
+	}
+}
+
 let tunnelsCache = null
 let tunnelsMtimeMs = -1
 let tunnelsCheckedAt = 0
@@ -521,19 +670,20 @@ function proxyUpgrade(req, socket, head, target, machineId = null) {
 	const headers = machineId
 		? sanitizeRemoteProxyHeaders(req.headers, target.host, { isUpgrade: true })
 		: { ...req.headers, host: target.host }
-	// Keep remote WS upgrade timeout crisp (2.5s for background remote presence, 4s for PTY)
-	// so a slow remote host never starves Chromium's same-origin WS handshake lock.
+	// Keep remote WS upgrade timeout generous enough for Tailcat DERP paths (5s for presence, 6s for PTY)
+	// while still failing before stalling Chromium's same-origin WS handshake queue.
 	const preq = lib.request(target, {
 		method: 'GET',
 		headers,
 		agent: false,
-		timeout: isRemotePresence ? 2_500 : 4_000
+		timeout: isRemotePresence ? 5_000 : 6_000
 	})
 	preq.setNoDelay(true)
 	let upgraded = false
-	const fail = (statusCode, statusText, reason) => {
+	const fail = (statusCode, statusText) => {
 		if (upgraded) return
-		if (machineId && !isRemotePresence) machineSupervisor.noteProxyFailure(machineId, reason)
+		// Never flap or kill a healthy Tailcat/SSH tunnel over a single WS upgrade failure or
+		// an older remote lacking WS support; keep-alive `probeBridgeHealth` owns tunnel health.
 		try {
 			if (!socket.destroyed) {
 				socket.write(`HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\n\r\n`)
@@ -569,10 +719,10 @@ function proxyUpgrade(req, socket, head, target, machineId = null) {
 	})
 	preq.on('response', (pres) => {
 		pres.resume()
-		fail(pres.statusCode || 502, pres.statusMessage || 'Bad Gateway', `upstream WS HTTP ${pres.statusCode}`)
+		fail(pres.statusCode || 502, pres.statusMessage || 'Bad Gateway')
 	})
-	preq.on('error', (err) => {
-		fail(502, 'Bad Gateway', err?.message || 'remote websocket unreachable')
+	preq.on('error', () => {
+		fail(502, 'Bad Gateway')
 	})
 	preq.end()
 }
@@ -648,22 +798,20 @@ function pingTailcatPeer(address) {
 	})
 }
 
-async function probeBridgeHealth(baseUrl, timeoutMs = 1500) {
+async function probeBridgeHealth(baseUrl, timeoutMs = 2000) {
 	if (!baseUrl || baseUrl === 'local://latticed') {
 		return probeLocalDaemonHealth()
 	}
-	const t0 = performance.now()
 	try {
-		const res = await fetch(new URL('/api/bridge', baseUrl), {
-			signal: AbortSignal.timeout(timeoutMs)
+		const res = await pooledHttpJson(new URL('/api/bridge', baseUrl), {
+			method: 'GET',
+			timeoutMs
 		})
-		const latencyMs = Math.round(performance.now() - t0)
-		const body = await res.json().catch(() => ({}))
 		return {
 			reachable: res.ok,
-			daemon_ok: Boolean(body?.daemon_ok),
-			latency_ms: latencyMs,
-			runtime_dir: body?.runtime_dir || null
+			daemon_ok: Boolean(res.body?.daemon_ok),
+			latency_ms: res.latencyMs,
+			runtime_dir: res.body?.runtime_dir || null
 		}
 	} catch {
 		return {
@@ -957,13 +1105,12 @@ async function forwardViaTunnel(tunnelId, method, params, timeoutMs) {
 	if (!tunnelIsOpen(tunnelId)) throw new Error(`machine ${tunnelId} is not connected`)
 	const target = tunnelTarget(tunnelId, '/api/rpc', '')
 	if (!target) throw new Error(`machine ${tunnelId} has no active tunnel endpoint`)
-	const res = await fetch(target, {
+	const res = await pooledHttpJson(target, {
 		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ method, params }),
-		signal: AbortSignal.timeout(Math.max(1_000, timeoutMs || meshTimeoutFor(method, params)))
+		body: { method, params },
+		timeoutMs: Math.max(1_000, timeoutMs || meshTimeoutFor(method, params))
 	})
-	const body = await res.json().catch(() => ({}))
+	const body = res.body || {}
 	if (!res.ok || body.error) {
 		throw new Error(body?.error?.message || body?.error || `remote HTTP ${res.status}`)
 	}
@@ -1081,6 +1228,7 @@ meshLinks = createMeshLinks({
 	identity: () => localIdentity(),
 	advertisePeers: meshAdvertisePeers,
 	execute: meshExecuteRelayed,
+	fetchImpl: pooledFetchJson,
 	onIdentity: (remoteId, ident) => {
 		// Persist so routing by the remote's own name works before the first poll after a restart
 		const list = readTunnels()

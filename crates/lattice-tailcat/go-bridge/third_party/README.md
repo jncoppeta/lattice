@@ -25,6 +25,21 @@ tooling removed) with four Lattice patches:
 4. `ProxyConns` 256 KiB `sync.Pool` buffers (`io.CopyBuffer`): replaces
    `io.Copy`'s default 32 KiB per-connection allocations for high-throughput
    file transfers and PTY streams.
+5. Security hardening: `locoBackend` bounds the server peer table to 256
+   entries with FIFO eviction + O(1) `clientsByIP` reverse lookup (preventing
+   DERP `MeowPing` memory-exhaustion DoS and per-packet O(N) scans); client
+   `onDERPRecv` authenticates `src == lb.serverPub` on `Meowed` ACKs; `main.go`
+   enforces `ServedTCPPorts` defense-in-depth packet filtering on `serve` and
+   rejects untrusted `tc...` addresses that set `InsecureForTests: true` or
+   omit a WireGuard preshared key.
+6. `Client.OnEndpointsChanged` + gVisor `TCPModerateReceiveBufferOption(true)`:
+   triggers immediate direct-UDP `DiscoPing` upgrade the instant STUN/LAN
+   endpoints arrive (instead of waiting for a 20s timer) and enables dynamic
+   TCP receive-buffer moderation for high-BDP WAN/DERP links.
+7. Non-destructive `forward` recovery in `main.go`: verifies live tunnel
+   liveness via `cl.Ping` before replacing `curClient` (preventing single
+   jittery dials or `SIGUSR1` wakes from tearing down active WebSockets), and
+   drains replaced clients for 3s before closing.
 
 Drop this copy and the `replace` in `../go.mod` if upstream adds an equivalent
 option.

@@ -39,7 +39,9 @@
 		if (comp.status === 'degraded') return 'degraded';
 		if (lattice.activeComputerError && !comp.isLocal) return 'offline';
 		if (presenceDown || comp.status === 'reconnecting') {
-			const lostAt = lattice.presenceLostAt ?? nowTs;
+			const lostAt = presenceDown
+				? (lattice.presenceLostAt ?? nowTs)
+				: (lattice.computerDisconnectedSince[comp.id] ?? nowTs);
 			if (nowTs - lostAt >= RECONNECT_GRACE_MS) return 'reconnecting';
 			return null;
 		}

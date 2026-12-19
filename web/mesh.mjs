@@ -383,7 +383,11 @@ export function createMeshLinks({
 			signal: AbortSignal.timeout(timeoutMs)
 		})
 		const parsed = await res.json().catch(() => ({}))
-		if (!res.ok) throw new Error(parsed?.error || `HTTP ${res.status}`)
+		if (!res.ok) {
+			const err = new Error(parsed?.error || `HTTP ${res.status}`)
+			err.status = res.status
+			throw err
+		}
 		return parsed
 	}
 
@@ -425,7 +429,12 @@ export function createMeshLinks({
 			} catch (err) {
 				if (state.stop || !running) break
 				state.failures += 1
-				const delay = Math.min(10_000, 500 * 2 ** Math.min(5, state.failures - 1))
+				// Older remote hosts without `/api/mesh/poll` return 404/501 — back off calmly
+				// to 60s instead of spamming failed requests every few seconds (auto-heals on upgrade).
+				const unsupported = err?.status === 404 || err?.status === 501
+				const delay = unsupported
+					? 60_000
+					: Math.min(15_000, 500 * 2 ** Math.min(5, state.failures - 1))
 				log(`mesh: poll ${remoteId} failed (${err?.message || err}); retry in ${delay}ms`)
 				await new Promise((r) => {
 					const t = setTimeout(r, delay)

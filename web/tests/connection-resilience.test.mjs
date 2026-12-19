@@ -15,7 +15,7 @@ test('computeWsBackoffMs uses deterministic fast retries then jittered exponenti
 	const bg = computeWsBackoffMs(0, { background: true, rand: () => 0.5 })
 	assert.equal(bg, 2000)
 	const machineDelay = computeMachineBackoffMs(2, () => 0.5)
-	assert.equal(machineDelay, 1000)
+	assert.equal(machineDelay, 1400)
 })
 
 test('createWakeDetector detects forward wall-clock sleep jumps and ignores backwards NTP adjustments', () => {
@@ -129,6 +129,79 @@ test('createMachineSupervisor supervises Tailcat/SSH tunnels with 2-strike hyste
 	assert.equal(recovered.last_error, null)
 	assert.ok(transitions.includes('reconnecting'))
 	assert.ok(transitions.includes('offline'))
+	sup.stopAll()
+})
+
+test('createMachineSupervisor zero-flap: noteProxyFailure probes calmly without SIGUSR1 or premature child respawn', async () => {
+	let reachable = true
+	let fakeNow = 200_000
+	const signals = []
+	const spawned = []
+	const mockSpawn = (cmd, args) => {
+		const child = {
+			killed: false,
+			exitCode: null,
+			stderr: { on: () => {} },
+			stdout: { on: () => {} },
+			on: () => {},
+			kill: function (sig = 'SIGTERM') {
+				signals.push(sig)
+				if (sig !== 'SIGUSR1') {
+					this.killed = true
+					this.exitCode = 0
+				}
+			}
+		}
+		spawned.push(child)
+		return child
+	}
+	const sup = createMachineSupervisor({
+		getMachines: () => [
+			{
+				id: 'tc1',
+				label: 'laptop',
+				mode: 'tailcat',
+				tailcat: 'tcMockAddr12345678901234567890',
+				local_port: 19332,
+				remote_port: 3478
+			}
+		],
+		localBridgeUrl: 'local://latticed',
+		spawnFn: mockSpawn,
+		now: () => fakeNow,
+		probeHealth: async () => ({
+			reachable,
+			daemon_ok: reachable,
+			latency_ms: reachable ? 18 : null
+		})
+	})
+
+	await sup.startTailcatTunnel({
+		id: 'tc1',
+		label: 'laptop',
+		mode: 'tailcat',
+		tailcat: 'tcMockAddr12345678901234567890',
+		local_port: 19332,
+		remote_port: 3478
+	})
+	await sup.probeMachine('tc1')
+	assert.equal(sup.getState('tc1').status, 'connected')
+
+	// Single proxy failure while tunnel is actually healthy must NEVER send SIGUSR1 or kill the child
+	sup.noteProxyFailure('tc1', 'upstream WS HTTP 502')
+	await new Promise((r) => setTimeout(r, 30))
+	assert.equal(signals.length, 0, 'no SIGUSR1 or SIGTERM on healthy tunnel proxy error')
+	assert.equal(spawned.length, 1, 'tailcat forward process not respawned')
+	assert.equal(sup.getState('tc1').status, 'connected')
+
+	// Even 4 consecutive failed probes must NOT kill/respawn the live Tailcat child (< 5 threshold)
+	reachable = false
+	for (let i = 0; i < 4; i++) {
+		fakeNow += 2_000
+		await sup.probeMachine('tc1')
+	}
+	assert.equal(spawned[0].killed, false, 'child kept alive through 4 transient failures')
+	assert.equal(spawned.length, 1)
 	sup.stopAll()
 })
 

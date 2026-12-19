@@ -389,14 +389,24 @@ type locoBackend struct {
 	// to allow all clients. Set before Start.
 	allowClient func(key.NodePublic) bool
 
+	// onEndpointsChanged is optionally invoked whenever our local/STUN UDP
+	// endpoints change so callers can trigger an immediate direct-path probe.
+	onEndpointsChanged func()
+
 	mu           sync.Mutex
 	clients      map[key.NodePublic]*tailcfg.Node // for the server
+	clientsByIP  map[netip.Addr]key.NodePublic    // O(1) reverse map for peerByIP (Lattice patch)
+	clientOrder  []key.NodePublic                 // FIFO eviction order when capping server peers (Lattice patch)
 	nextClientID tailcfg.NodeID                   // for the server; never reused after a removal
 	pendingAllow map[key.NodePublic]bool          // client keys with an allowClient call in flight
 	nm           *netmap.NetworkMap
 	eps          []netip.AddrPort // our current local UDP endpoints, sorted
 	closeOnce    sync.Once
 }
+
+// maxServerClients bounds the server's dynamic peer table to prevent unbounded
+// memory growth or DERP MeowPing flooding DoS (Lattice security patch).
+const maxServerClients = 256
 
 func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
 	if b.dm == nil {
@@ -475,6 +485,11 @@ type Server struct {
 	// WireGuard/disco traffic. If it is in use, a random port is used.
 	// (Lattice patch: see third_party/README.md.)
 	ListenPort uint16
+
+	// OnEndpointsChanged, if non-nil, is called asynchronously whenever our
+	// local/STUN UDP endpoints change so callers can immediately probe for a
+	// direct UDP path upgrade. (Lattice patch.)
+	OnEndpointsChanged func()
 
 	// Region, if non-nil, is the DERP region to use as the bootstrap
 	// relay, without fetching any DERP map.
@@ -1595,17 +1610,17 @@ func (s *Server) PeerKey(remote net.Addr) (_ key.NodePublic, ok bool) {
 // peerByIP returns the public key of the peer that outbound packets
 // addressed to dst should be sent to (see
 // [wgengine.Engine.SetPeerByIPPacketFunc]).
+// Uses an O(1) reverse map on the server instead of scanning every peer per packet.
 func (b *locoBackend) peerByIP(dst netip.Addr) (_ key.NodePublic, ok bool) {
 	if !b.serverPub.IsZero() {
 		// We're the client; all traffic goes to the server.
 		return b.serverPub, true
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	for k := range b.clients {
-		if tcAddrForKey(k) == dst {
-			return k, true
-		}
+	k, ok := b.clientsByIP[dst]
+	b.mu.Unlock()
+	if ok {
+		return k, true
 	}
 	return key.NodePublic{}, false
 }
@@ -1655,6 +1670,9 @@ func (b *locoBackend) onEngineStatus(st *wgengine.Status, err error) {
 	b.mu.Unlock()
 	if changed && len(eps) > 0 {
 		go b.advertiseEndpoints()
+		if cb := b.onEndpointsChanged; cb != nil {
+			go cb()
+		}
 	}
 }
 
@@ -1857,6 +1875,17 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic) bool 
 		}
 	}
 
+	// Bound the server peer table (FIFO eviction of oldest idle client) so
+	// repeated reconnects or forged DERP MeowPing floods cannot exhaust memory.
+	for len(b.clients) >= maxServerClients && len(b.clientOrder) > 0 {
+		oldest := b.clientOrder[0]
+		b.clientOrder = b.clientOrder[1:]
+		if _, exists := b.clients[oldest]; exists {
+			delete(b.clients, oldest)
+			delete(b.clientsByIP, tcAddrForKey(oldest))
+		}
+	}
+
 	// The server is ID 1 and clients are IDs 2, 3, and so on. IDs
 	// are never reused: after a removal, len(b.clients)+2 could
 	// collide with a live peer.
@@ -1865,6 +1894,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic) bool 
 	}
 	id := b.nextClientID
 	b.nextClientID++
+	clientIP := tcAddrForKey(src)
 	mak.Set(&b.clients, src, &tailcfg.Node{
 		ID:         id,
 		StableID:   tailcfg.StableNodeID(fmt.Sprint(id)),
@@ -1872,10 +1902,12 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic) bool 
 		User:       100,
 		Key:        src,
 		DiscoKey:   discoPub,
-		Addresses:  []netip.Prefix{pfxOf(tcAddrForKey(src))},
-		AllowedIPs: []netip.Prefix{pfxOf(tcAddrForKey(src))},
+		Addresses:  []netip.Prefix{pfxOf(clientIP)},
+		AllowedIPs: []netip.Prefix{pfxOf(clientIP)},
 		HomeDERP:   b.derpRegionID(),
 	})
+	mak.Set(&b.clientsByIP, clientIP, src)
+	b.clientOrder = append(b.clientOrder, src)
 	b.setNetworkMapLocked()
 
 	// No engine reconfig needed: the WireGuard device learns about the
@@ -1927,6 +1959,7 @@ func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
 		return false
 	}
 	delete(b.clients, k)
+	delete(b.clientsByIP, tcAddrForKey(k))
 	b.setNetworkMapLocked()
 	return true
 }
@@ -1998,6 +2031,9 @@ func newNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
 		ns.Close()
 		return nil, fmt.Errorf("setting TCP TIME-WAIT timeout: %v", err)
 	}
+	// Enable gVisor TCP receive-buffer auto-tuning for high-BDP WAN/DERP links.
+	modOpt := tcpip.TCPModerateReceiveBufferOption(true)
+	_ = ns.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt)
 	return ns, nil
 }
 
@@ -2078,6 +2114,11 @@ type Client struct {
 	// (Lattice patch: see third_party/README.md.)
 	ListenPort uint16
 
+	// OnEndpointsChanged, if non-nil, is called asynchronously whenever our
+	// local/STUN UDP endpoints change so callers can immediately probe for a
+	// direct UDP path upgrade. (Lattice patch.)
+	OnEndpointsChanged func()
+
 	// DERPMapURL, if non-empty, is an alternate URL to fetch the DERP
 	// map from when the address doesn't embed the relay details.
 	// If empty, [DefaultDERPMapURL] is used. If set, it must be set
@@ -2145,6 +2186,7 @@ func (c *Client) initLocked() error {
 	}
 	lb := newLocoBackend(c.nodeKeyLocked(), ci.PresharedKey)
 	lb.listenPort = c.ListenPort
+	lb.onEndpointsChanged = c.OnEndpointsChanged
 	lb.logf = logf
 	lb.dm = &tailcfg.DERPMap{}
 	lb.serverPub = ci.ServerPublic.NodePublic
@@ -2170,6 +2212,10 @@ func (c *Client) initLocked() error {
 			return false
 		}
 		if IsMeowedPacket(pkt) {
+			// Security: only accept Meowed ACKs from the expected server public key.
+			if src != lb.serverPub {
+				return true
+			}
 			select {
 			case meowWait <- struct{}{}:
 			default:

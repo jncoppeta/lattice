@@ -19,10 +19,10 @@ import { DEFAULT_LATTICE_PORT } from './lattice-ports.mjs'
 import { isBlockedByTailcat, machineMode } from './machines-policy.mjs'
 import { resolveLatticeCliBinary } from './tailcat-host.mjs'
 
-const OFFLINE_AFTER_MS = 10_000
+const OFFLINE_AFTER_MS = 15_000
 const RETRY_RATE_FLOOR_MS = 1_000
 const MAX_BACKOFF_MS = 30_000
-const BASE_BACKOFF_MS = 250
+const BASE_BACKOFF_MS = 350
 /** Old lattice-web (7327) and lattice-ui (7330) ports. Dual-forward 3478 while remotes migrate. */
 const LEGACY_REMOTE_PORTS = new Set([7327, 7330])
 
@@ -301,15 +301,15 @@ export function createMachineSupervisor({
 			if (!cfg) return
 			if ((cfg.mode === 'ssh' || cfg.mode === 'tailcat') && !rt.tunnelChild && !rt.starting) {
 				void startTunnel(cfg)
-			} else if (cfg.mode === 'tailcat' && rt.tunnelChild && rt.consecutiveFailures >= 3) {
-				// Auto-recycle a wedged Tailcat child process after repeated probe failures
+			} else if (cfg.mode === 'tailcat' && rt.tunnelChild && rt.consecutiveFailures >= 5) {
+				// Auto-recycle a genuinely wedged Tailcat child process only after 5 consecutive failed probes
 				void startTunnel(cfg)
 			} else if (cfg.mode === 'tailcat' && rt.tunnelChild) {
-				// Instant zero-downtime SIGUSR1 nudge (rate-limited to avoid hot-swap thrash)
+				// Non-destructive SIGUSR1 liveness + direct-path nudge (only swaps inside Go if Ping fails)
 				nudgeTailcatUsr1(rt)
 				const fastProbe = setTimeout(() => {
 					if (!stopped && rt.generation === gen) void probeMachine(rt.id)
-				}, 250)
+				}, 350)
 				fastProbe.unref?.()
 			} else {
 				void probeMachine(rt.id)
@@ -329,9 +329,9 @@ export function createMachineSupervisor({
 		if (reason) rt.lastError = String(reason).trim().slice(0, 220)
 
 		const failingMs = t - rt.failingSince
-		// 2-strike hysteresis: first blip enters `reconnecting`; escalates to `offline` after
-		// sustained outage (>12s) or 3+ consecutive failures (or explicit immediateOffline).
-		if (immediateOffline || (rt.consecutiveFailures >= 2 && (failingMs >= OFFLINE_AFTER_MS || rt.attempts >= 3))) {
+		// Hysteresis: first 1-2 blips stay `reconnecting`; escalate to `offline` only after
+		// sustained outage (>=15s) or 4+ attempts with >=2 failures (or explicit immediateOffline).
+		if (immediateOffline || (rt.consecutiveFailures >= 2 && (failingMs >= OFFLINE_AFTER_MS || rt.attempts >= 4))) {
 			rt.status = 'offline'
 		} else {
 			rt.status = 'reconnecting'
@@ -690,13 +690,10 @@ export function createMachineSupervisor({
 		const cfg = getMachineConfig(id)
 		if (!cfg) return
 		const rt = ensureRuntime(id, cfg.mode)
-		// If the machine was healthy and its tunnel is still alive, verify with a fast
-		// background probe (and rate-limited SIGUSR1 nudge for Tailcat) rather than immediately
-		// flapping the UI to `reconnecting` on a single canceled or transient proxied request.
+		// If the machine was healthy and its tunnel is still alive, verify with a calm
+		// non-destructive health probe FIRST (without sending SIGUSR1 or flapping the UI)
+		// so a single canceled or slow proxied request never triggers a reconnect storm.
 		if (rt.status === 'connected' && rt.consecutiveFailures === 0 && (cfg.mode === 'local' || rt.tunnelChild)) {
-			if (cfg.mode === 'tailcat' && rt.tunnelChild) {
-				nudgeTailcatUsr1(rt)
-			}
 			void probeMachine(id)
 			return
 		}

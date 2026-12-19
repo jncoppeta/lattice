@@ -28,7 +28,37 @@ import (
 	"github.com/tailscale/tailcat"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/wgengine/filter"
 )
+
+// validateDialAddr verifies that an untrusted tc... address has a valid
+// preshared key and does not attempt to disable DERP TLS verification via
+// InsecureForTests (MITM protection).
+func validateDialAddr(addr string) error {
+	ci, err := tailcat.ParseAddr(tailcat.Addr(addr))
+	if err != nil {
+		return err
+	}
+	if ci.ServerDiscoPublic.IsZero() {
+		return fmt.Errorf("tailcat address missing disco public key")
+	}
+	if ci.PresharedKey.IsZero() && os.Getenv("LATTICE_TC_ALLOW_NO_PSK") != "1" {
+		return fmt.Errorf("tailcat address missing WireGuard preshared key")
+	}
+	if os.Getenv("LATTICE_TC_ALLOW_INSECURE_TESTS") != "1" {
+		for _, reg := range ci.Region {
+			if reg == nil {
+				continue
+			}
+			for _, node := range reg.Nodes {
+				if node != nil && node.InsecureForTests {
+					return fmt.Errorf("tailcat address rejected: embedded DERP node disables TLS verification")
+				}
+			}
+		}
+	}
+	return nil
+}
 
 func main() {}
 
@@ -306,6 +336,9 @@ func lattice_tc_ping(addrC *C.char, untilDirect C.int32_t, timeoutMs C.int64_t, 
 		return setErr(errOut, fmt.Errorf("address is required"))
 	}
 	addr := strings.TrimSpace(C.GoString(addrC))
+	if err := validateDialAddr(addr); err != nil {
+		return setErr(errOut, err)
+	}
 	if timeoutMs <= 0 {
 		timeoutMs = 10000
 	}
@@ -402,12 +435,17 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var servedPorts []filter.PortRange
+	for _, p := range ports {
+		servedPorts = append(servedPorts, filter.PortRange{First: p, Last: p})
+	}
 	srv := &tailcat.Server{
-		Key:          priv,
-		PresharedKey: psk,
-		Logf:         logger.Discard,
-		ListenPort:   udpListenPort(),
-		DERPMapCache: defaultDERPMapCache(),
+		Key:            priv,
+		PresharedKey:   psk,
+		Logf:           logger.Discard,
+		ListenPort:     udpListenPort(),
+		DERPMapCache:   defaultDERPMapCache(),
+		ServedTCPPorts: servedPorts,
 	}
 	if err := srv.StartContext(ctx); err != nil {
 		return setErr(errOut, fmt.Errorf("tailcat server start: %w", err))
@@ -508,6 +546,9 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 		return setErr(errOut, fmt.Errorf("tailcat address is required"))
 	}
 	addr := strings.TrimSpace(C.GoString(addrC))
+	if err := validateDialAddr(addr); err != nil {
+		return setErr(errOut, err)
+	}
 	bind := "127.0.0.1"
 	if bindC != nil && strings.TrimSpace(C.GoString(bindC)) != "" {
 		bind = strings.TrimSpace(C.GoString(bindC))
@@ -532,12 +573,20 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 	}
 
 	derpCache := defaultDERPMapCache()
+	endpointProbeCh := make(chan struct{}, 1)
+	triggerEndpointProbe := func() {
+		select {
+		case endpointProbeCh <- struct{}{}:
+		default:
+		}
+	}
 	newClient := func() *tailcat.Client {
 		return &tailcat.Client{
-			Server:       tailcat.Addr(addr),
-			Logf:         tcLogf,
-			ListenPort:   udpListenPort(),
-			DERPMapCache: derpCache,
+			Server:             tailcat.Addr(addr),
+			Logf:               tcLogf,
+			ListenPort:         udpListenPort(),
+			DERPMapCache:       derpCache,
+			OnEndpointsChanged: triggerEndpointProbe,
 		}
 	}
 
@@ -550,43 +599,79 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 		}
 	}()
 
-	// Singleflight recovery: only swaps if `failedClient` is still the current
-	// client (so concurrent failed dials share ONE swap). Keeps local TCP ports
-	// continuously open while swapping to a fresh WireGuard/ephemeral identity.
+	// Singleflight non-destructive recovery:
+	// NEVER tear down a live tailcat.Client on a single slow dial or transient
+	// proxy error! First probe the live client with Ping(1.8s); if it answers,
+	// keep all active WebSockets/terminals alive. Only swap to a fresh client
+	// if the live client is genuinely dead (e.g. remote server restarted and
+	// forgot our ephemeral WG peer key), and only swap AFTER fresh.Ping succeeds.
 	var recoverMu sync.Mutex
 	var lastRecover time.Time
-	recoverClient := func(pctx context.Context, failedClient *tailcat.Client, forceSwap bool) *tailcat.Client {
+	var lastVerifyOK time.Time
+	recoverClient := func(pctx context.Context, failedClient *tailcat.Client, fromWakeSignal bool) (*tailcat.Client, bool) {
 		recoverMu.Lock()
 		defer recoverMu.Unlock()
 		cur := curClient.Load()
 		if failedClient != nil && cur != failedClient {
-			return cur
+			return cur, false
 		}
-		if !forceSwap && time.Since(lastRecover) < 300*time.Millisecond {
-			return cur
+		// If we just verified this client alive within the last 1.5s, don't thrash
+		if !fromWakeSignal && time.Since(lastVerifyOK) < 1500*time.Millisecond {
+			return cur, false
+		}
+		// Non-destructive liveness check on the current client first!
+		if cur != nil {
+			pingTimeout := 1800 * time.Millisecond
+			if fromWakeSignal {
+				pingTimeout = 2200 * time.Millisecond
+			}
+			vctx, vcancel := context.WithTimeout(pctx, pingTimeout)
+			_, verr := cur.Ping(vctx)
+			vcancel()
+			if verr == nil {
+				lastVerifyOK = time.Now()
+				readyOnce.Store(true)
+				if fromWakeSignal {
+					triggerEndpointProbe()
+				}
+				return cur, false
+			}
+		}
+		if time.Since(lastRecover) < 2*time.Second {
+			return cur, false
 		}
 		lastRecover = time.Now()
 		fresh := newClient()
-		warmCtx, cancel := context.WithTimeout(pctx, 5*time.Second)
+		warmCtx, cancel := context.WithTimeout(pctx, 6*time.Second)
 		pr, err := fresh.Ping(warmCtx)
 		cancel()
+		if err != nil {
+			// Fresh client could not reach peer either — keep current client
+			// instead of blindly discarding potentially-recovering streams.
+			go func(c *tailcat.Client) { _ = c.Close() }(fresh)
+			return cur, false
+		}
 		curClient.Store(fresh)
+		lastVerifyOK = time.Now()
+		readyOnce.Store(true)
+		triggerEndpointProbe()
 		if cur != nil {
-			go func(c *tailcat.Client) { _ = c.Close() }(cur)
+			// Graceful drain window before closing replaced client so finishing streams aren't abruptly RST'd.
+			go func(old *tailcat.Client) {
+				time.Sleep(3 * time.Second)
+				_ = old.Close()
+			}(cur)
 		}
-		if err == nil {
-			readyOnce.Store(true)
-			emitJSONLine(map[string]any{
-				"event":      "reconnected",
-				"mode":       "fresh_client",
-				"latency_ms": float64(pr.Latency.Microseconds()) / 1000.0,
-			})
-		}
-		return fresh
+		emitJSONLine(map[string]any{
+			"event":      "reconnected",
+			"mode":       "fresh_client",
+			"latency_ms": float64(pr.Latency.Microseconds()) / 1000.0,
+		})
+		return fresh, true
 	}
 
-	// SIGUSR1 triggers immediate recovery + direct path discovery (sent by
-	// machine-supervisor on host wake or transient probe failure).
+	// SIGUSR1 triggers non-destructive liveness verification + direct-path
+	// discovery, falling back to a fresh client ONLY if the live tunnel is dead.
 	wakeCh := make(chan os.Signal, 2)
 	signal.Notify(wakeCh, syscall.SIGUSR1)
 	defer signal.Stop(wakeCh)
@@ -620,7 +705,7 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 					defer c.Close()
 					tuneLocalTCP(c)
 					cl := curClient.Load()
-					firstTimeout := 750 * time.Millisecond
+					firstTimeout := 2500 * time.Millisecond
 					if !readyOnce.Load() {
 						firstTimeout = 8 * time.Second
 					}
@@ -630,12 +715,13 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 					if err == nil {
 						readyOnce.Store(true)
 					} else if ctx.Err() == nil && readyOnce.Load() {
-						// Remote server may have restarted (dropping our old WG peer key).
-						// Swap to a fresh Client transparently and retry immediately!
-						cl2 := recoverClient(ctx, cl, false)
-						retryCtx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-						remoteConn, err = cl2.DialTCPPort(retryCtx, remotePort)
-						rcancel()
+						// Verify tunnel liveness before swapping; only replaces client if Ping fails.
+						cl2, _ := recoverClient(ctx, cl, false)
+						if cl2 != nil {
+							retryCtx, rcancel := context.WithTimeout(ctx, 4*time.Second)
+							remoteConn, err = cl2.DialTCPPort(retryCtx, remotePort)
+							rcancel()
+						}
 					}
 					if err != nil {
 						return
@@ -650,7 +736,7 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 	emitJSONLine(map[string]any{"forwarding": announced})
 
 	// Dedicated SIGUSR1 goroutine so wake/recovery signals NEVER wait behind a
-	// background DiscoPing or sleep timer — reconnects fire in ~200ms!
+	// background DiscoPing or sleep timer.
 	go func() {
 		for {
 			select {
@@ -663,8 +749,8 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 	}()
 
 	// Eagerly warm up DERP + MeowHandshake + direct-UDP disco on startup so the
-	// first HTTP/WebSocket request hits a hot WireGuard tunnel, and keep NAT
-	// pinholes alive with low-overhead periodic disco pings.
+	// first HTTP/WebSocket request hits a hot WireGuard tunnel, immediately
+	// re-probe when STUN/LAN endpoints arrive, and keep NAT pinholes warm.
 	go func() {
 		warmCtx, wcancel := context.WithTimeout(ctx, 8*time.Second)
 		pr, err := curClient.Load().Ping(warmCtx)
@@ -679,7 +765,12 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 
 		lastDirect := false
 		reported := false
-		probePath := func() {
+		var lastProbe time.Time
+		probePath := func(force bool) {
+			if !force && time.Since(lastProbe) < 900*time.Millisecond {
+				return
+			}
+			lastProbe = time.Now()
 			cl := curClient.Load()
 			if cl == nil {
 				return
@@ -709,27 +800,35 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 			}
 		}
 
-		// Aggressive initial direct-path promotion, then calm 20s keepalive.
-		for i := 0; i < 4 && ctx.Err() == nil && !lastDirect; i++ {
-			probePath()
-			if lastDirect {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(1500 * time.Millisecond):
-			}
-		}
+		// Initial path probe (triggers TSMP + disco right away)
+		probePath(true)
 
+		// Event-driven direct-path upgrade as soon as STUN/LAN endpoints arrive,
+		// plus calm 20s periodic DiscoPing (which keeps NAT pinholes alive!).
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-endpointProbeCh:
+				// Wait a tiny beat for peer's CallMeMaybe disco probes to cross, then verify direct upgrade!
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(150 * time.Millisecond):
+				}
+				probePath(false)
+				if !lastDirect {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(1200 * time.Millisecond):
+					}
+					probePath(false)
+				}
 			case <-ticker.C:
-				probePath()
+				probePath(true)
 			}
 		}
 	}()
