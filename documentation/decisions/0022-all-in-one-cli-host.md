@@ -17,7 +17,7 @@ The default port was 7330. The project owner chose 3478 (STUN/TURN) as the singl
 
 ## Considered Options
 
-1. **Embed the host runtime in the CLI.** `build.rs` compiles `web/server.mjs` into one executable with `bun build --compile` and embeds it in `lattice`. The CLI also runs the daemon in-process (`lattice daemon start`) when no sibling `latticed` exists.
+1. **Embed the host runtime in the CLI.** `build.rs` compiles `web/server.mjs` into one executable with `bun build --compile` and embeds it in `lattice`. The daemon is bundled too (`lattice daemon start`).
 2. **Port the host API to Rust** (about 57 routes plus three WebSockets, and the `bus.sock` features that live in Node).
 3. **Require Node and a source checkout on every remote computer.**
 
@@ -27,6 +27,7 @@ Chosen option: **1**, because it delivers the full host API with no runtime depe
 
 - `lattice tailcat serve` starts the daemon (if needed), starts the embedded host API on `127.0.0.1:<port>` (if nothing is answering there), asks the host to run Tailcat, and prints the `tc…` address. `--no-host` restores the tunnel-only behaviour. `--standalone` keeps the tunnel in the foreground.
 - `lattice host start|stop|status` manages the host API without Tailcat (for example, for SSH remotes).
+- `lattice` bundles `latticed`: `lattice daemon <args>` (or `lattice` run as `latticed` via symlink) is the daemon CLI, and the CLI/TUI always auto-start the daemon from their own binary. The daemon still names its process `latticed`. `scripts/install.sh` installs one file plus a `latticed -> lattice` symlink.
 - The default Lattice port is **3478** everywhere: the Web UI listens on it, the CLI host API listens on it, and new remote connections forward to it.
   - Web UI: `PORT` env > saved setting (`<state>/web/network.json`, edited in the gear menu under **Network & ports**) > 3478.
   - CLI: `--port` on `host start` / `tailcat serve` (what this computer listens on), `--remote-port` / `LATTICE_REMOTE_PORT` on `machines add` / `tailcat join` (what a remote listens on), and global `--web-port` / `LATTICE_WEB_PORT` (where this computer's Web UI/host listens; pass it after changing the UI port).

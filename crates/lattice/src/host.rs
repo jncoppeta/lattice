@@ -4,8 +4,7 @@
 //! forward to `127.0.0.1:<port>` and expects the Lattice host HTTP/WebSocket
 //! API there. The `lattice` binary carries everything that needs:
 //!
-//! - the daemon (`latticed`, run in-process via the hidden `lattice daemon start`
-//!   when no `latticed` binary sits next to `lattice`), and
+//! - the daemon (`latticed` is bundled: `lattice daemon start`), and
 //! - the host runtime (`web/server.mjs` compiled into one executable by
 //!   `build.rs`), extracted to the user cache directory on first use.
 
@@ -55,31 +54,14 @@ pub fn daemon_running(runtime_dir: &Path) -> bool {
     UnixStream::connect(runtime_dir.join("control.sock")).is_ok()
 }
 
-/// Command that starts the daemon: a sibling `latticed` when installed, else
-/// this same binary (`lattice daemon start`), so the CLI alone is enough.
+/// Command that starts the daemon: this same binary (`lattice daemon start`),
+/// which bundles `latticed`, so the daemon always matches the CLI version.
 pub fn daemon_command(runtime_dir: &Path, data_dir: Option<&Path>, harness: Option<&str>) -> Command {
-    let exe = std::env::current_exe().ok();
-    let sibling = exe
-        .as_ref()
-        .and_then(|p| p.parent().map(|d| d.join("latticed")))
-        .filter(|p| p.is_file());
-    let mut cmd = match (sibling, exe) {
-        (Some(latticed), _) => {
-            let mut c = Command::new(latticed);
-            c.arg("start");
-            c
-        }
-        (None, Some(me)) => {
-            let mut c = Command::new(me);
-            c.args(["daemon", "start"]);
-            c
-        }
-        (None, None) => {
-            let mut c = Command::new("latticed");
-            c.arg("start");
-            c
-        }
+    let mut cmd = match std::env::current_exe() {
+        Ok(me) => Command::new(me),
+        Err(_) => Command::new("lattice"),
     };
+    cmd.args(["daemon", "start"]);
     cmd.arg("--runtime-dir").arg(runtime_dir);
     if let Some(d) = data_dir {
         cmd.arg("--data-dir").arg(d);

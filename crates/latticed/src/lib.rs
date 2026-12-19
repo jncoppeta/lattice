@@ -33,6 +33,7 @@ use lattice_storage::{
 };
 use serde_json::{Value, json};
 
+pub mod cli;
 mod session;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};

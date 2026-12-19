@@ -3,11 +3,10 @@ set -euo pipefail
 
 REPO_DIR="${LATTICE_REPO_DIR:-/home/coder/lattice}"
 BIN_LATTICE="$REPO_DIR/target/debug/lattice"
-BIN_DAEMON="$REPO_DIR/target/debug/latticed"
 STAMP="$REPO_DIR/target/debug/.lattice-build-stamp"
 
 needs_build=0
-if [ ! -x "$BIN_LATTICE" ] || [ ! -x "$BIN_DAEMON" ] || [ ! -f "$STAMP" ]; then
+if [ ! -x "$BIN_LATTICE" ] || [ ! -f "$STAMP" ]; then
   needs_build=1
 elif [ -n "$(find \
     "$REPO_DIR/Cargo.toml" \
@@ -22,8 +21,9 @@ fi
 
 if [ "$needs_build" -eq 1 ]; then
   echo "latticed: source changes detected — building workspace..." >&2
-  (cd "$REPO_DIR" && cargo build --workspace) >&2
+  (cd "$REPO_DIR" && cargo build -p lattice) >&2
   touch "$STAMP"
 fi
 
-exec "$BIN_DAEMON" "$@"
+# The daemon is bundled into `lattice` (`lattice daemon …` == `latticed …`).
+exec "$BIN_LATTICE" daemon "$@"

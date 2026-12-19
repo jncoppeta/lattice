@@ -13,9 +13,11 @@
 | **`latticed`** | Authoritative background daemon owning SQLite WAL/FTS5 durable state, Bundle Registry, Execution Engine, Seats, PTYs, watchdogs, and Unix sockets (`control.sock`, `pty.sock`). | Long-lived local service; survives TUI disconnects and reconciles state on restart (`AT-02`, `AT-03`). |
 | **`lattice`** | Detachable native TUI (`ratatui 0.30.2`) and scriptable CLI client authenticating via `control.token` over `control.sock` and `pty.sock`. | Stateless with respect to execution truth; closing or crashing `lattice` never interrupts active Bundle Runs (`CON-03`). |
 
+**One executable.** `lattice` bundles `latticed` ([ADR-0022](../decisions/0022-all-in-one-cli-host.md)). `lattice daemon <args>` and `lattice` invoked through a `latticed` symlink both behave exactly like `latticed <args>`, and the daemon process is still named `latticed`. The CLI and TUI auto-start the daemon from their own binary, so the daemon always matches the CLI version. `scripts/install.sh` installs `lattice` plus a `latticed -> lattice` symlink. The separate `latticed` crate binary still builds from the same library for development.
+
 ---
 
-## 2. Daemon CLI (`latticed`)
+## 2. Daemon CLI (`latticed`, also `lattice daemon`)
 
 | Command | Description | Stage |
 | --- | --- | --- |

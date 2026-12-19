@@ -241,11 +241,12 @@ enum Commands {
         #[command(subcommand)]
         action: Option<HostAction>,
     },
-    /// Run the Lattice daemon from this binary (used when no separate `latticed` is installed)
-    #[command(hide = true)]
+    /// The bundled Lattice daemon: same as `latticed` (start, stop, status, version)
+    #[command(disable_help_flag = true)]
     Daemon {
-        #[command(subcommand)]
-        action: DaemonAction,
+        /// Arguments passed to the daemon, e.g. `start --load-examples`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// List live connected WebUI viewers and their active tabs
     #[command(alias = "who")]
@@ -1173,19 +1174,6 @@ enum HostAction {
         port: Option<u16>,
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum DaemonAction {
-    /// Start the daemon in the foreground (same as `latticed start`)
-    Start {
-        /// Register the built-in starter Agent Bundles on startup
-        #[arg(long)]
-        load_examples: bool,
-        /// Skip priming the Orchestrator Seat on startup
-        #[arg(long)]
-        no_orchestrator_bootstrap: bool,
     },
 }
 
@@ -3862,8 +3850,50 @@ fn try_run_fast_bus_command(
     }
 }
 
+/// `lattice` bundles the daemon: run as `latticed` (symlink/hardlink name) or
+/// `lattice daemon <args>` and it behaves exactly like `latticed <args>`.
+fn bundled_daemon_args() -> Option<Vec<std::ffi::OsString>> {
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let invoked_as = args
+        .first()
+        .and_then(|a| Path::new(a).file_name().map(|n| n.to_os_string()))?;
+    if invoked_as == "latticed" {
+        return Some(args);
+    }
+    if args.get(1).is_some_and(|a| a == "daemon") {
+        args.remove(1);
+        args[0] = "latticed".into();
+        return Some(args);
+    }
+    None
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(args) = bundled_daemon_args() {
+        return latticed::cli::run_cli(args);
+    }
     let cli = Cli::parse();
+    // `lattice --runtime-dir X daemon start`: global flags came first, so clap
+    // parsed them; hand them to the bundled daemon.
+    if let Some(Commands::Daemon { args }) = &cli.command {
+        let mut argv: Vec<std::ffi::OsString> = vec!["latticed".into()];
+        argv.extend(args.iter().map(Into::into));
+        let sub = args.first().map(String::as_str);
+        if matches!(sub, Some("start" | "stop" | "status")) {
+            if let Some(rd) = &cli.runtime_dir {
+                argv.extend(["--runtime-dir".into(), rd.into()]);
+            }
+        }
+        if sub == Some("start") {
+            if let Some(dd) = &cli.data_dir {
+                argv.extend(["--data-dir".into(), dd.into()]);
+            }
+            if let Some(h) = &cli.orchestrator_harness {
+                argv.extend(["--orchestrator-harness".into(), h.into()]);
+            }
+        }
+        return latticed::cli::run_cli(argv);
+    }
     if cli.skill {
         print!("{LATTICE_CLI_SKILL}");
         return Ok(());
@@ -3999,22 +4029,8 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Rpc { .. }
         | Commands::Host { .. }
         | Commands::Mcp { .. } => unreachable!(),
-        Commands::Daemon {
-            action:
-                DaemonAction::Start {
-                    load_examples,
-                    no_orchestrator_bootstrap,
-                },
-        } => {
-            latticed::run_daemon_foreground(latticed::StartOptions {
-                data_dir: cli.data_dir.unwrap_or_else(lattice_ipc::default_data_dir),
-                runtime_dir,
-                load_examples,
-                orchestrator_harness: cli.orchestrator_harness,
-                no_orchestrator_bootstrap,
-            })
-            .await?;
-        }
+        // Dispatched to the bundled daemon in main() before clap parsing.
+        Commands::Daemon { .. } => unreachable!(),
         Commands::Orchestrator { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {

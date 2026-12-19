@@ -32,6 +32,14 @@ The optional web client joins that same session from a browser: panes, files, pa
 - SSH and Tailcat links to other machines
 - Watches, usage metrics, and a live task DAG
 
+## Install
+
+```bash
+scripts/install.sh        # needs cargo, go, and bun; installs ~/.local/bin/lattice (+ latticed symlink)
+```
+
+`lattice` is one executable: CLI, TUI, daemon (`lattice daemon …` = `latticed …`), Tailcat, and the host API that remote Web UIs connect to.
+
 ## Run
 
 ```bash
@@ -39,7 +47,13 @@ lattice
 ```
 
 ```bash
-latticed stop
+lattice daemon stop
+```
+
+Reach this computer from a Lattice Web UI anywhere:
+
+```bash
+lattice tailcat serve     # prints a tc… address to paste into the Web UI
 ```
 
 The engineering manual is in [`documentation/`](documentation/README.md). The web client lives in [`web/`](web/).
