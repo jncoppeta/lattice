@@ -227,20 +227,14 @@
 /* Razor-thin theme-aware scrollbars & zero-stale-bg for @xterm/xterm v6 */
 .xterm,
 .xterm .xterm-screen,
-.xterm .xterm-viewport {
-	background-color: var(--color-canvas) !important;
-}
-
+.xterm .xterm-viewport,
 [data-terminal-surface='dark'] .xterm,
 [data-terminal-surface='dark'] .xterm .xterm-screen,
-[data-terminal-surface='dark'] .xterm .xterm-viewport {
-	background-color: #0c0c0c !important;
-}
-
+[data-terminal-surface='dark'] .xterm .xterm-viewport,
 [data-terminal-surface='light'] .xterm,
 [data-terminal-surface='light'] .xterm .xterm-screen,
 [data-terminal-surface='light'] .xterm .xterm-viewport {
-	background-color: #ffffff !important;
+	background-color: var(--lattice-term-bg, var(--color-canvas)) !important;
 }
 
 .xterm .xterm-viewport {

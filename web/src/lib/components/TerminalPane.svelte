@@ -205,6 +205,7 @@
 	let useDarkTerminalRef = lattice.theme === 'dark';
 	$effect(() => {
 		const isDark = useDarkTerminal;
+		const _paletteId = latticeSettings.activePalette.id;
 		useDarkTerminalRef = isDark;
 		setThemeFn?.(isDark ? 'dark' : 'light');
 	});
@@ -1391,7 +1392,15 @@
 				if (!term || disposed) return;
 				const changed = appliedThemeMode !== null && appliedThemeMode !== mode;
 				appliedThemeMode = mode;
-				const next = mode === 'light' ? { ...XTERM_LIGHT_THEME } : { ...XTERM_DARK_THEME };
+				const pal = latticeSettings.activePalette;
+				const base = mode === 'light' ? XTERM_LIGHT_THEME : XTERM_DARK_THEME;
+				const next = {
+					...base,
+					background: pal.termBg || base.background,
+					foreground: pal.termFg || base.foreground,
+					cursor: pal.termFg || base.cursor,
+					cursorAccent: pal.termBg || base.cursorAccent
+				};
 				term.options.minimumContrastRatio = mode === 'light' ? 4.5 : 1;
 				term.options.theme = next;
 				term.clearTextureAtlas?.();
@@ -1559,7 +1568,7 @@
 <svelte:window onpaste={handleWindowPaste} />
 
 <div
-	class="relative flex min-h-0 flex-1 flex-col {useDarkTerminal ? 'bg-[#0c0c0c]' : 'bg-canvas'}"
+	class="relative flex min-h-0 flex-1 flex-col bg-canvas"
 	style={visible ? '' : 'visibility: hidden; pointer-events: none;'}
 	data-terminal-pane={pane.id}
 	data-terminal-surface={useDarkTerminal ? 'dark' : 'light'}

@@ -280,6 +280,36 @@
 	 * with a stable entry list so warm workspace/tab switches touch ONLY the two affected layers
 	 * with zero array rebuild, zero xterm teardown, and zero WebSocket reconnect.
 	 */
+	/**
+	 * Resilient lazy modal loader: if the server was rebuilt while this tab was open and a
+	 * hashed JS chunk no longer exists, catch the rejection cleanly and reload once instead
+	 * of crashing Svelte into a 500 Internal Error screen!
+	 */
+	async function safeLazyImport<T>(loader: () => Promise<T>): Promise<T> {
+		try {
+			return await loader();
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (
+				typeof window !== 'undefined' &&
+				/dynamically imported module|ChunkLoadError|Importing a module script failed|Failed to fetch/i.test(
+					msg
+				)
+			) {
+				try {
+					const last = Number(window.sessionStorage.getItem('lattice:chunk-reload-at') || '0');
+					if (Date.now() - last > 15_000) {
+						window.sessionStorage.setItem('lattice:chunk-reload-at', String(Date.now()));
+						window.location.reload();
+					}
+				} catch {
+					window.location.reload();
+				}
+			}
+			throw err;
+		}
+	}
+
 	let activeTabKey = $derived(`${lattice.activeWorkspace.id}:${lattice.activeTab.id}`);
 	let mountedTabEntries = $derived.by(() => {
 		if (!lattice.bootstrapped) return [];
@@ -759,42 +789,64 @@
 	</div>
 
 	{#if lattice.settingsModalOpen}
-		{#await import('$lib/components/SettingsModal.svelte') then { default: SettingsModal }}
+		{#await safeLazyImport(() => import('$lib/components/SettingsModal.svelte')) then { default: SettingsModal }}
 			<SettingsModal
 				open={lattice.settingsModalOpen}
 				initialPage={lattice.settingsInitialPage}
 				onClose={() => lattice.closeSettings()}
 			/>
+		{:catch}
+			<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+				<div class="rounded-xl border border-border-strong bg-panel p-5 text-sm text-ink shadow-xl">
+					<p class="font-medium">Lattice updated — reloading settings…</p>
+					<div class="mt-3 flex justify-end gap-2">
+						<button type="button" onclick={() => lattice.closeSettings()} class="rounded-lg border border-border-subtle px-3 py-1.5 text-xs text-ink-muted hover:text-ink">Close</button>
+						<button type="button" onclick={() => window.location.reload()} class="rounded-lg border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink">Reload</button>
+					</div>
+				</div>
+			</div>
 		{/await}
 	{/if}
 	{#if lattice.paletteOpen}
-		{#await import('$lib/components/CommandPalette.svelte') then { default: CommandPalette }}
+		{#await safeLazyImport(() => import('$lib/components/CommandPalette.svelte')) then { default: CommandPalette }}
 			<CommandPalette />
+		{:catch}
+			{void 0}
 		{/await}
 	{/if}
 	{#if lattice.addComputerOpen}
-		{#await import('$lib/components/AddComputerModal.svelte') then { default: AddComputerModal }}
+		{#await safeLazyImport(() => import('$lib/components/AddComputerModal.svelte')) then { default: AddComputerModal }}
 			<AddComputerModal />
+		{:catch}
+			{void 0}
 		{/await}
 	{/if}
 	{#if lattice.networkSettingsOpen}
-		{#await import('$lib/components/NetworkSettingsModal.svelte') then { default: NetworkSettingsModal }}
+		{#await safeLazyImport(() => import('$lib/components/NetworkSettingsModal.svelte')) then { default: NetworkSettingsModal }}
 			<NetworkSettingsModal />
+		{:catch}
+			{void 0}
 		{/await}
 	{/if}
 	{#if lattice.managingComputerId}
-		{#await import('$lib/components/MachineModal.svelte') then { default: MachineModal }}
+		{#await safeLazyImport(() => import('$lib/components/MachineModal.svelte')) then { default: MachineModal }}
 			<MachineModal />
+		{:catch}
+			{void 0}
 		{/await}
 	{/if}
 	{#if lattice.devicesModalOpen || lattice.pairingRequired}
-		{#await import('$lib/components/DevicesModal.svelte') then { default: DevicesModal }}
+		{#await safeLazyImport(() => import('$lib/components/DevicesModal.svelte')) then { default: DevicesModal }}
 			<DevicesModal />
+		{:catch}
+			{void 0}
 		{/await}
 	{/if}
 	{#if lattice.watchModalOpen}
-		{#await import('$lib/components/WatchModal.svelte') then { default: WatchModal }}
+		{#await safeLazyImport(() => import('$lib/components/WatchModal.svelte')) then { default: WatchModal }}
 			<WatchModal />
+		{:catch}
+			{void 0}
 		{/await}
 	{/if}
 	<PromptDialog />

@@ -72,7 +72,19 @@
 
 	// Theme import status
 	let themeImportError = $state<string | null>(null);
-	let themeFileInput: HTMLInputElement | null = null;
+	let themeFileInput = $state<HTMLInputElement | null>(null);
+
+	let activeUsageReport = $derived(
+		lattice.usageByComputer[lattice.activeComputerId || 'local'] ??
+			lattice.usageByComputer['local'] ??
+			null
+	);
+	let activeUsageLoading = $derived(
+		Boolean(
+			lattice.usageRefreshing[lattice.activeComputerId || 'local'] ||
+				lattice.usageRefreshing['local']
+		)
+	);
 
 	// Webhook state (backed by /api/alerts/webhook)
 	let webhookKind = $state<'off' | 'ntfy' | 'slack' | 'discord' | 'telegram' | 'json'>('off');
@@ -579,7 +591,7 @@
 							class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink-dim"
 						/>
 						<input
-							type="search"
+							type="text"
 							bind:value={searchQuery}
 							placeholder="Search settings"
 							data-settings-search
@@ -600,21 +612,22 @@
 
 				<div class="flex-1 overflow-y-auto px-2.5 pb-4">
 					{#each NAV_GROUPS as group, gi (group.id)}
-						{#if group.heading}
-							<div
-								class="mt-3.5 mb-1 px-2.5 text-[11px] font-medium text-ink-dim"
-							>
-								{group.heading}
-							</div>
-						{:else if gi > 0}
-							<div class="my-2.5 border-t border-border-subtle"></div>
-						{/if}
-						<div class="flex flex-col gap-0.5">
-							{#each group.items as item (item.id)}
-								{@const isMatch =
-									!matchingPages || matchingPages.some((m) => m.id === item.id)}
-								{@const selected = activePage === item.id}
-								{#if isMatch}
+						{@const visibleItems = matchingPages
+							? group.items.filter((it) => matchingPages.some((m) => m.id === it.id))
+							: group.items}
+						{#if visibleItems.length > 0}
+							{#if group.heading}
+								<div
+									class="mt-3.5 mb-1 px-2.5 text-[11px] font-medium text-ink-dim"
+								>
+									{group.heading}
+								</div>
+							{:else if gi > 0}
+								<div class="my-2.5 border-t border-border-subtle"></div>
+							{/if}
+							<div class="flex flex-col gap-0.5">
+								{#each visibleItems as item (item.id)}
+									{@const selected = activePage === item.id}
 									<button
 										type="button"
 										onclick={() => {
@@ -655,9 +668,9 @@
 										{/if}
 										<span class="truncate">{item.label}</span>
 									</button>
-								{/if}
-							{/each}
-						</div>
+								{/each}
+							</div>
+						{/if}
 					{/each}
 				</div>
 			</nav>
@@ -1000,7 +1013,7 @@
 									<div class="border-t border-border-subtle bg-canvas/90 px-4 py-3">
 										<div class="mb-2 flex items-center justify-between gap-2">
 											<input
-												type="search"
+												type="text"
 												bind:value={fontBrowseFilter}
 												placeholder="Filter installed fonts…"
 												class="h-7 flex-1 rounded border border-border-strong bg-panel px-2 text-xs text-ink focus:outline-none"
@@ -1708,7 +1721,7 @@
 								<span class="text-[12.5px] text-ink-muted">Coding harnesses available on this host.</span>
 								<button
 									type="button"
-									onclick={() => void lattice.refreshSession()}
+									onclick={() => void lattice.refresh({ silent: true })}
 									class="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-panel px-2.5 py-1 text-[12px] text-ink-muted hover:bg-hover hover:text-ink"
 								>
 									<RefreshCw class="h-3 w-3" />
@@ -1792,7 +1805,7 @@
 													...latticeSettings.data.agentPermissions,
 													[h.id]: e.currentTarget.value
 												})}
-											class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+											class="h-8 w-44 shrink-0 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
 										>
 											{#each h.permissionModes as pm (pm.value)}
 												<option value={pm.value}>{pm.label}</option>
@@ -1815,7 +1828,7 @@
 													...latticeSettings.data.agentModels,
 													[h.id]: e.currentTarget.value
 												})}
-											class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12px] text-ink focus:outline-none"
+											class="h-8 w-40 shrink-0 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12px] text-ink focus:outline-none"
 										>
 											<option value="">Agent default</option>
 											{#each h.defaultModels as m (m)}
@@ -1829,7 +1842,7 @@
 													...latticeSettings.data.agentEfforts,
 													[h.id]: e.currentTarget.value
 												})}
-											class="h-8 rounded-lg border border-border-strong bg-canvas px-2 text-[12px] text-ink focus:outline-none"
+											class="h-8 w-36 shrink-0 rounded-lg border border-border-strong bg-canvas px-2 text-[12px] text-ink focus:outline-none"
 										>
 											<option value="">Default effort</option>
 											{#each h.efforts as ef (ef)}
@@ -1881,30 +1894,38 @@
 									<span class="text-[12.5px] font-medium text-ink">Provider limits &amp; telemetry</span>
 									<button
 										type="button"
-										onclick={() => void lattice.refreshUsage(true)}
-										disabled={lattice.usageLoading}
+										onclick={() => void lattice.refreshUsage(undefined, true)}
+										disabled={activeUsageLoading}
 										class="inline-flex items-center gap-1 rounded-md border border-border-strong bg-canvas px-2 py-1 text-[11.5px] text-ink-muted hover:text-ink"
 									>
-										<RefreshCw class="h-3 w-3 {lattice.usageLoading ? 'animate-spin' : ''}" />
+										<RefreshCw class="h-3 w-3 {activeUsageLoading ? 'animate-spin' : ''}" />
 										Refresh
 									</button>
 								</div>
-								{#if lattice.usageReport?.providers?.length}
+								{#if activeUsageReport?.providers?.length}
 									<div class="divide-y divide-border-subtle">
-										{#each lattice.usageReport.providers as prov (prov.id)}
-											{@const pct =
-												prov.primary_window?.used_percent ??
-												prov.secondary_window?.used_percent ??
-												null}
+										{#each activeUsageReport.providers as prov (prov.id)}
+											{@const win =
+												latticeSettings.data.usageGlance === 'week'
+													? (prov.windows?.find((w) => /week/i.test(w.label)) ?? prov.windows?.[0])
+													: (prov.windows?.[0])}
+											{@const pct = win?.used_percent ?? null}
 											<div class="px-4 py-3">
 												<div class="flex items-center justify-between text-[12.5px]">
-													<span class="font-medium text-ink">{prov.name || prov.id}</span>
-													<span class="font-mono text-[11.5px] text-ink-muted">
+													<div class="flex min-w-0 items-center gap-2">
+														<span class="font-medium text-ink">{prov.name || prov.id}</span>
+														{#if prov.plan}
+															<span class="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-ink-dim">
+																{prov.plan}
+															</span>
+														{/if}
+													</div>
+													<span class="font-mono text-[11.5px] text-ink-muted tabular-nums">
 														{pct != null
 															? latticeSettings.data.showUsage === 'left'
 																? `${Math.max(0, Math.round(100 - pct))}% left`
 																: `${Math.round(pct)}% used`
-															: prov.status || 'available'}
+															: prov.error || 'available'}
 													</span>
 												</div>
 												{#if pct != null}
