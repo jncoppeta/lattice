@@ -137,14 +137,14 @@ function focusOfWorkspace(ws) {
 	}
 }
 
-export function closeWorkspaceInDoc(doc, workspaceId, { allowLast = false } = {}) {
+export function closeWorkspaceInDoc(doc, workspaceId, { allowLast = true } = {}) {
 	const list = doc.workspaces || []
-	if (list.length <= 1 && !allowLast) {
-		throw new Error('cannot close the last workspace')
-	}
 	const idx = list.findIndex((w) => w.id === workspaceId)
 	if (idx === -1) throw new Error(`workspace '${workspaceId}' not found`)
 	const wasLastWorkspace = list.length <= 1
+	if (wasLastWorkspace && !allowLast) {
+		throw new Error(`workspace '${workspaceId}' requires replacement before close`)
+	}
 	const [removed] = list.splice(idx, 1)
 	const seats = (removed.tabs || []).flatMap((t) => (t.panes || []).map((p) => p.seat_id))
 	const nextWs = list.length > 0 ? list[Math.min(idx, list.length - 1)] : null
@@ -209,14 +209,14 @@ export function moveTabInDoc(doc, workspaceId, tabId, opts = {}) {
 	return { ok: true, workspace_id: srcWs.id, tab_id: tabId, index: nextIdx }
 }
 
-export function closeTabInDoc(doc, workspaceId, tabId, { allowLast = false } = {}) {
+export function closeTabInDoc(doc, workspaceId, tabId, { allowLast = true } = {}) {
 	const ws = (doc.workspaces || []).find((w) => !workspaceId || w.id === workspaceId)
 	if (!ws) throw new Error(`workspace '${workspaceId}' not found`)
 	const idx = (ws.tabs || []).findIndex((t) => t.id === tabId)
 	if (idx === -1) throw new Error(`tab '${tabId}' not found`)
 	const wouldEmptyLastWorkspace = ws.tabs.length <= 1 && (doc.workspaces || []).length <= 1
 	if (wouldEmptyLastWorkspace && !allowLast) {
-		throw new Error('cannot close the last tab in the last workspace')
+		throw new Error(`tab '${tabId}' requires replacement before close`)
 	}
 	const [removed] = ws.tabs.splice(idx, 1)
 	const seats = (removed.panes || []).map((p) => p.seat_id)
@@ -275,7 +275,7 @@ export function renamePaneInDoc(doc, rawTarget, rawName, { clear = false } = {})
 	}
 }
 
-export function closePaneInDoc(doc, rawTarget, { allowLast = false, preferredNextSeatId = null } = {}) {
+export function closePaneInDoc(doc, rawTarget, { allowLast = true, preferredNextSeatId = null } = {}) {
 	const resolved = resolvePaneTarget(doc, rawTarget)
 	if (!resolved) throw new Error(`pane target '${rawTarget}' not found`)
 	const ws = doc.workspaces.find((w) => w.id === resolved.workspace_id)

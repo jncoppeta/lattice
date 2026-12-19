@@ -2103,7 +2103,14 @@ fn resolve_target_arg(raw: String) -> String {
     raw
 }
 
-fn call_session_rpc_sync(
+fn is_cannot_close_last_error(resp: &Value) -> bool {
+    resp.get("error")
+        .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+        .map(|s| s.to_ascii_lowercase().contains("cannot close the last"))
+        .unwrap_or(false)
+}
+
+fn call_session_rpc_sync_once(
     bind: &BindContext,
     method: &str,
     mut params: Value,
@@ -2172,6 +2179,42 @@ fn call_session_rpc_sync(
         let mut client = ControlClient::connect_and_auth_cli(&bind.runtime_dir, "cli").await?;
         Ok(client.call(method, params).await?)
     })
+}
+
+fn call_session_rpc_sync(
+    bind: &BindContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let first = call_session_rpc_sync_once(bind, method, params.clone())?;
+    if !matches!(
+        method,
+        "session.workspace.close" | "session.tab.close" | "session.pane.close"
+    ) || !is_cannot_close_last_error(&first)
+    {
+        return Ok(first);
+    }
+
+    // Compatibility fallback for older daemons/remote hosts that refuse to close the last
+    // workspace/tab/pane: spawn a fresh workspace + pane + shell first, then close the original.
+    let opened = call_session_rpc_sync_once(
+        bind,
+        "session.workspace.open",
+        json!({ "name": "shell" }),
+    )?;
+    let new_ws_id = opened
+        .get("result")
+        .and_then(|r| r.get("workspace_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut retried = call_session_rpc_sync_once(bind, method, params)?;
+    if let Some(res) = retried.get_mut("result").and_then(|v| v.as_object_mut()) {
+        res.insert("respawned".to_string(), Value::Bool(true));
+        if let Some(id) = new_ws_id {
+            res.insert("respawned_workspace_id".to_string(), Value::String(id));
+        }
+    }
+    Ok(retried)
 }
 
 fn run_events_stream(bind: &BindContext) -> Result<(), Box<dyn std::error::Error>> {

@@ -3008,6 +3008,46 @@ export class LatticeStore {
 		}
 	}
 
+	private async rpcCloseWithLastRespawn(
+		cid: string,
+		method: 'session.workspace.close' | 'session.tab.close' | 'session.pane.close',
+		params: Record<string, unknown>,
+		fallbackCwd?: string
+	): Promise<{
+		respawned?: boolean;
+		respawned_workspace_id?: string | null;
+		next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
+	}> {
+		try {
+			return (await this.rpcFor(cid, method, params)) as {
+				respawned?: boolean;
+				respawned_workspace_id?: string | null;
+				next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
+			};
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err || '');
+			if (!/cannot close the last/i.test(msg)) throw err;
+			// Older remote hosts refuse closing the last workspace/tab/pane: create a fresh
+			// workspace + pane + shell on that machine first, then close the original cleanly.
+			const openParams: Record<string, unknown> = { name: 'shell' };
+			if (fallbackCwd) openParams.cwd = fallbackCwd;
+			const opened = (await this.rpcFor(cid, 'session.workspace.open', openParams)) as {
+				workspace_id?: string;
+			};
+			const retried = (await this.rpcFor(cid, method, params)) as {
+				next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
+			};
+			return {
+				...(retried || {}),
+				respawned: true,
+				respawned_workspace_id: opened?.workspace_id || null,
+				next_focus: opened?.workspace_id
+					? { workspace_id: opened.workspace_id, tab_id: null, seat_id: null }
+					: retried?.next_focus || null
+			};
+		}
+	}
+
 	async closeWorkspace(workspaceId: string, opts: { force?: boolean } = {}) {
 		const ws = this.workspaces.find((w) => w.id === workspaceId);
 		if (!ws) return;
@@ -3029,14 +3069,16 @@ export class LatticeStore {
 		this.closingTargets.add(lockKey);
 		try {
 			const prevRev = this.getMachineRev(cid);
-			const res = (await this.rpcFor(cid, 'session.workspace.close', {
-				workspace_id: ws.rawId,
-				session_id: this.selfPresence?.sessionId || '',
-				force: Boolean(opts.force)
-			})) as {
-				respawned?: boolean;
-				next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
-			};
+			const res = await this.rpcCloseWithLastRespawn(
+				cid,
+				'session.workspace.close',
+				{
+					workspace_id: ws.rawId,
+					session_id: this.selfPresence?.sessionId || '',
+					force: Boolean(opts.force)
+				},
+				ws.path
+			);
 			await this.syncAfterMutation(prevRev, cid);
 			this.applyCloseNextFocus(cid, wasViewing, res);
 			this.showToast(
@@ -3141,20 +3183,22 @@ export class LatticeStore {
 		this.closingTargets.add(lockKey);
 		try {
 			const prevRev = this.getMachineRev(cid);
-			const res = (await this.rpcFor(cid, 'session.tab.close', {
-				workspace_id: ws.rawId,
-				tab_id: tId,
-				session_id: this.selfPresence?.sessionId || '',
-				force: Boolean(opts.force)
-			})) as {
-				respawned?: boolean;
-				next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
-			};
+			const res = await this.rpcCloseWithLastRespawn(
+				cid,
+				'session.tab.close',
+				{
+					workspace_id: ws.rawId,
+					tab_id: tId,
+					session_id: this.selfPresence?.sessionId || '',
+					force: Boolean(opts.force)
+				},
+				ws.path
+			);
 			await this.syncAfterMutation(prevRev, cid);
 			this.applyCloseNextFocus(cid, wasViewing, res);
 			this.showToast(
 				res?.respawned
-					? 'Closed last tab · started fresh shell'
+					? 'Closed tab · started fresh shell'
 					: opts.force
 						? 'Force-closed tab'
 						: 'Closed tab'
@@ -3338,14 +3382,16 @@ export class LatticeStore {
 		this.closingTargets.add(lockKey);
 		try {
 			const prevRev = this.getMachineRev(cid);
-			const res = (await this.rpcFor(cid, 'session.pane.close', {
-				target: rpcTarget,
-				session_id: this.selfPresence?.sessionId || '',
-				force: Boolean(opts.force)
-			})) as {
-				respawned?: boolean;
-				next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
-			};
+			const res = await this.rpcCloseWithLastRespawn(
+				cid,
+				'session.pane.close',
+				{
+					target: rpcTarget,
+					session_id: this.selfPresence?.sessionId || '',
+					force: Boolean(opts.force)
+				},
+				loc?.ws.path
+			);
 			await this.syncAfterMutation(prevRev, cid);
 			this.applyCloseNextFocus(cid, wasViewing, res);
 			this.showToast(

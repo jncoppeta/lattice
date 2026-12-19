@@ -1101,7 +1101,7 @@ function meshDirectory() {
 	return { self: localIdentity(), tunnels: meshTunnelDirectory(), peers: relayEndpoint.listPeers() }
 }
 
-async function forwardViaTunnel(tunnelId, method, params, timeoutMs) {
+async function forwardViaTunnelOnce(tunnelId, method, params, timeoutMs) {
 	if (!tunnelIsOpen(tunnelId)) throw new Error(`machine ${tunnelId} is not connected`)
 	const target = tunnelTarget(tunnelId, '/api/rpc', '')
 	if (!target) throw new Error(`machine ${tunnelId} has no active tunnel endpoint`)
@@ -1115,6 +1115,33 @@ async function forwardViaTunnel(tunnelId, method, params, timeoutMs) {
 		throw new Error(body?.error?.message || body?.error || `remote HTTP ${res.status}`)
 	}
 	return body.result ?? body
+}
+
+async function forwardViaTunnel(tunnelId, method, params, timeoutMs) {
+	try {
+		return await forwardViaTunnelOnce(tunnelId, method, params, timeoutMs)
+	} catch (err) {
+		const isClose =
+			method === 'session.workspace.close' ||
+			method === 'session.tab.close' ||
+			method === 'session.pane.close'
+		if (!isClose || !/cannot close the last/i.test(err?.message || '')) {
+			throw err
+		}
+		// Compatibility fallback for older remote hosts: open a fresh workspace + shell first, then close.
+		const opened = await forwardViaTunnelOnce(
+			tunnelId,
+			'session.workspace.open',
+			{ name: 'shell' },
+			timeoutMs
+		)
+		const retried = await forwardViaTunnelOnce(tunnelId, method, params, timeoutMs)
+		return {
+			...(retried && typeof retried === 'object' ? retried : { ok: true }),
+			respawned: true,
+			respawned_workspace_id: opened?.workspace_id || null
+		}
+	}
 }
 
 /** Deliver `method` to a resolved machine (self / tunnel / relay-through-hub). */

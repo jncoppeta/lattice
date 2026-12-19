@@ -71,7 +71,11 @@ test('workspace rename, move, and close', () => {
 	const closed = closeWorkspaceInDoc(doc, 'w2');
 	assert.deepEqual(closed.closed_seats, ['pane-4']);
 	assert.equal(doc.workspaces.length, 1);
-	assert.throws(() => closeWorkspaceInDoc(doc, 'w1'));
+
+	const closedLast = closeWorkspaceInDoc(doc, 'w1');
+	assert.equal(closedLast.ok, true);
+	assert.equal(closedLast.was_last_workspace, true);
+	assert.equal(doc.workspaces.length, 0);
 });
 
 test('tab rename, reorder, cross-workspace move, and close', () => {

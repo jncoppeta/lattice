@@ -2153,7 +2153,7 @@ async fn control_call(
 /// - For remote machines (`machine_id != "local"`): forwards over `bus.sock` with `_machine`.
 /// - For local machine: uses `bus.sock` first (so Lattice Web UI gets instant <2ms presence updates!),
 ///   falling back seamlessly to `control.sock` when `bus.sock` isn't active.
-async fn machine_rpc(
+async fn machine_rpc_once(
     client: &mut ControlClient,
     runtime_dir: &Path,
     machine_id: &str,
@@ -2185,6 +2185,49 @@ async fn machine_rpc(
         return Err(msg);
     }
     Ok(raw.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn machine_rpc(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    machine_id: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    match machine_rpc_once(client, runtime_dir, machine_id, method, params.clone()).await {
+        Ok(val) => Ok(val),
+        Err(err)
+            if matches!(
+                method,
+                "session.workspace.close" | "session.tab.close" | "session.pane.close"
+            ) && err.to_ascii_lowercase().contains("cannot close the last") =>
+        {
+            // Never prevent closing the last workspace/tab/pane even against an older daemon or
+            // remote host: open a fresh workspace + pane + shell first, then close the original.
+            let opened = machine_rpc_once(
+                client,
+                runtime_dir,
+                machine_id,
+                "session.workspace.open",
+                json!({ "name": "shell" }),
+            )
+            .await?;
+            let new_ws_id = opened
+                .get("workspace_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let mut retried =
+                machine_rpc_once(client, runtime_dir, machine_id, method, params).await?;
+            if let Some(obj) = retried.as_object_mut() {
+                obj.insert("respawned".to_string(), Value::Bool(true));
+                if let Some(id) = new_ws_id {
+                    obj.insert("respawned_workspace_id".to_string(), Value::String(id));
+                }
+            }
+            Ok(retried)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn refresh_machine_session_now(
@@ -3263,7 +3306,7 @@ async fn handle_prefix_key(
                     runtime_dir,
                     &mid,
                     "session.workspace.close",
-                    json!({ "workspace_id": ws_id }),
+                    json!({ "workspace_id": ws_id, "force": true }),
                 )
                 .await
                 .is_ok()
@@ -5942,7 +5985,7 @@ async fn submit_confirm_action(
                 runtime_dir,
                 &machine_id,
                 "session.workspace.close",
-                json!({ "workspace_id": workspace_id }),
+                json!({ "workspace_id": workspace_id, "force": true }),
             )
             .await
             {
@@ -6442,7 +6485,7 @@ async fn handle_mouse(
                             runtime_dir,
                             &mid,
                             "session.workspace.close",
-                            json!({ "workspace_id": wid }),
+                            json!({ "workspace_id": wid, "force": true }),
                         )
                         .await
                         {

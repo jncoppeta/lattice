@@ -914,7 +914,7 @@ export function createControlBus({
 		const excludeSessionId = params.session_id ? String(params.session_id) : null
 		let others = []
 		if (method === 'session.workspace.close') {
-			const ws = resolveWorkspaceInDoc(doc, params.workspace_id || params.workspace, false)
+			const ws = resolveWorkspaceInDoc(doc, params.workspace_id || params.workspace || params.target, false)
 			if (!ws) return
 			others = presence.getOtherViewersFor({ workspaceId: ws.id, excludeSessionId })
 		} else if (method === 'session.tab.close') {
@@ -949,10 +949,10 @@ export function createControlBus({
 
 	function inspectLastWorkspaceClose(doc, method, params = {}) {
 		const workspaces = doc?.workspaces || []
-		if (workspaces.length !== 1) return { wouldEmpty: false, lastCwd: '' }
+		if (workspaces.length === 0 || workspaces.length > 1) return { wouldEmpty: false, lastCwd: '' }
 		const onlyWs = workspaces[0]
 		if (method === 'session.workspace.close') {
-			const ws = resolveWorkspaceInDoc(doc, params.workspace_id || params.workspace, false)
+			const ws = resolveWorkspaceInDoc(doc, params.workspace_id || params.workspace || params.target, false)
 			if (ws && ws.id === onlyWs.id) return { wouldEmpty: true, lastCwd: onlyWs.cwd || '' }
 			return { wouldEmpty: false, lastCwd: '' }
 		}
@@ -1002,7 +1002,7 @@ export function createControlBus({
 				break
 			}
 			case 'session.workspace.close': {
-				const targetWsId = wsIdFor(params.workspace_id || params.workspace)
+				const targetWsId = wsIdFor(params.workspace_id || params.workspace || params.target)
 				result = closeWorkspaceInDoc(doc, targetWsId, { allowLast })
 				if (result?.workspace_id) {
 					workspaceLayoutMeta.delete(result.workspace_id)
