@@ -1,10 +1,12 @@
 <script lang="ts">
 	import type { Pane } from '$lib/types';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import { latticeSettings } from '$lib/state/settings.svelte';
 	import MobileKeyBar from '$lib/components/MobileKeyBar.svelte';
 	import MobileSelectOverlay from '$lib/components/MobileSelectOverlay.svelte';
 	import {
 		copyToClipboard,
+		createPasteDeduper,
 		decodeOsc52Payload,
 		extractClipboardFiles,
 		prepareTerminalPaste,
@@ -155,21 +157,35 @@
 	let copyFromBarFn: (() => void) | null = null;
 	let pasteFromBarFn: (() => Promise<void>) | null = null;
 	let visibleRef = $derived(visible);
+	let focusedRef = $derived(focused);
+	let syncRendererFn: (() => void) | null = null;
+	let setFontFamilyFn: ((family: string) => void) | null = null;
 
 	$effect(() => {
 		const isVis = visible;
 		const isFoc = focused;
 		const shouldFocus = isVis && isFoc && !lattice.isMobile;
-		if (setObservingFn || shouldFocus) {
+		if (setObservingFn || shouldFocus || syncRendererFn) {
 			// Run post-paint so switching tabs commits on the VERY FIRST animation frame with
 			// zero synchronous layout/focus/WS blocking!
 			requestAnimationFrame(() => {
 				setObservingFn?.(!isVis);
+				syncRendererFn?.();
 				if (shouldFocus && visibleRef && focused && !lattice.isMobile) {
 					focusFn?.();
 				}
 			});
 		}
+	});
+
+	$effect(() => {
+		const _mode = latticeSettings.data.terminalRenderer;
+		syncRendererFn?.();
+	});
+
+	$effect(() => {
+		const fam = latticeSettings.data.terminalFontFamily;
+		if (fam) setFontFamilyFn?.(fam);
 	});
 
 	$effect(() => {
@@ -285,7 +301,11 @@
 		let imeGuard: MobileImeGuardController | null = null;
 		let term: import('@xterm/xterm').Terminal | null = null;
 		let fitAddon: import('@xterm/addon-fit').FitAddon | null = null;
+		let webglAddon: import('@xterm/addon-webgl').WebglAddon | null = null;
+		let WebglAddonCtor: typeof import('@xterm/addon-webgl').WebglAddon | null = null;
+		let webglFailed = false;
 		let outputCoalescer: SyncOutputCoalescer | null = null;
+		const isDuplicatePaste = createPasteDeduper(650);
 		let binaryDecoder = new TextDecoder('utf-8', { fatal: false });
 		let resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 		let lastSentSize = { cols: 0, rows: 0 };
@@ -514,6 +534,7 @@
 
 		const attachFiles = async (files: File[]) => {
 			if (!files.length || !term) return;
+			if (isDuplicatePaste(files)) return;
 			try {
 				const res = await uploadAttachmentBatch(files, {
 					prefix: lattice.apiPrefixFor(computerId),
@@ -601,7 +622,8 @@
 		};
 
 		const onPaste = (event: ClipboardEvent) => {
-			if (!term || !event.clipboardData) return;
+			if (!term || !visibleRef || !focusedRef || !event.clipboardData) return;
+			if (event.defaultPrevented) return;
 			const files = extractClipboardFiles(event.clipboardData);
 			if (shouldPreferClipboardFiles(event.clipboardData, files)) {
 				event.preventDefault();
@@ -826,11 +848,14 @@
 		};
 
 		void (async () => {
-			const { Terminal, FitAddon, WebLinksAddon } = await loadXtermBundle();
+			const { Terminal, FitAddon, WebLinksAddon, WebglAddon } = await loadXtermBundle();
 			if (disposed) return;
+			WebglAddonCtor = WebglAddon;
 
 			term = new Terminal({
-				fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+				fontFamily:
+					latticeSettings.data.terminalFontFamily ||
+					'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
 				fontSize: lattice.terminalFontSize,
 				lineHeight: 1.2,
 				cursorBlink: true,
@@ -848,17 +873,60 @@
 			term.loadAddon(new WebLinksAddon());
 			term.open(host);
 
+			// GPU WebGL2 renderer: only attached while pane is visible (respects WebGL context budget
+			// across hidden tab layers and falls back cleanly to DOM renderer on context loss or `dom` setting).
+			const syncWebglRenderer = () => {
+				if (disposed || !term) return;
+				const pref = latticeSettings.data.terminalRenderer;
+				const wantWebgl = visibleRef && pref !== 'dom' && !webglFailed && Boolean(WebglAddonCtor);
+				if (wantWebgl && !webglAddon && WebglAddonCtor) {
+					try {
+						const addon = new WebglAddonCtor();
+						addon.onContextLoss(() => {
+							try {
+								addon.dispose();
+							} catch {
+								/* ignore */
+							}
+							if (webglAddon === addon) webglAddon = null;
+							webglFailed = true;
+						});
+						term.loadAddon(addon);
+						webglAddon = addon;
+					} catch {
+						webglFailed = true;
+						webglAddon = null;
+					}
+				} else if (!wantWebgl && webglAddon) {
+					try {
+						webglAddon.dispose();
+					} catch {
+						/* ignore */
+					}
+					webglAddon = null;
+				}
+			};
+			syncRendererFn = syncWebglRenderer;
+			setFontFamilyFn = (family: string) => {
+				if (!term || disposed) return;
+				term.options.fontFamily = family;
+				term.clearTextureAtlas?.();
+				scheduleFitDebounced(30);
+			};
+			syncWebglRenderer();
+
 			outputCoalescer = new SyncOutputCoalescer({
 				onFlush: (data) => {
 					writeTerm(data);
 				},
-				maxSyncHoldMs: 28
+				// 140ms safety ceiling prevents DEC 2026 frames from tearing mid-redraw over Tailcat/WAN RTTs
+				maxSyncHoldMs: 140
 			});
 
 			// OSC 52 handler so panel-aware TUIs (OpenCode, Codex) write clean panel-bounded selections directly to clipboard
 			// Restores screen-verified blank paragraph breaks when TUIs like OpenCode collapse `\n\n` to `\n`.
 			term.parser.registerOscHandler(52, (payload) => {
-				if (isReplaying) return true;
+				if (isReplaying || !latticeSettings.data.paneClipboard) return true;
 				const decoded = decodeOsc52Payload(payload);
 				if (decoded) {
 					const restored = restoreParagraphBreaks(decoded, getVisibleLines());
@@ -1249,7 +1317,8 @@
 							lastObservingSent = false;
 						}
 					}
-					requestAnimationFrame(() => recoverVisibleSurface(awayMs >= 120));
+					// Avoid full-screen resync wipes (`\x1b[?1049l\x1b[2J`) on brief tab switches while WS stayed open!
+					requestAnimationFrame(() => recoverVisibleSurface(!wsClient?.isOpen && awayMs >= 120));
 				}
 			};
 			const onPageShow = () => {
@@ -1405,6 +1474,16 @@
 				}
 				outputCoalescer?.dispose();
 				outputCoalescer = null;
+				if (webglAddon) {
+					try {
+						webglAddon.dispose();
+					} catch {
+						/* ignore */
+					}
+					webglAddon = null;
+				}
+				syncRendererFn = null;
+				setFontFamilyFn = null;
 				host.removeEventListener('pointerdown', onHostPointerDown);
 				document.removeEventListener('visibilitychange', onDocVisibilityChange);
 				window.removeEventListener('pageshow', onPageShow);

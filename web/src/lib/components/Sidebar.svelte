@@ -37,12 +37,20 @@
 		openWorkspaceMenu
 	} from '$lib/components/menus';
 	import { HARNESS_PRESETS, lattice } from '$lib/state/lattice.svelte';
+	import { latticeSettings } from '$lib/state/settings.svelte';
 
 	let newWorkspaceOpen = $state(false);
 	let newWorkspaceName = $state('');
 	let newWorkspaceComputerId = $state('local');
+	let sidebarFilterQuery = $state('');
 
 	let connectedHosts = $derived(lattice.connectedComputers);
+	let disconnectedComputers = $derived(
+		lattice.computers.filter((c) => {
+			const st = c.status ?? 'connected';
+			return st === 'offline' || st === 'reconnecting' || st === 'degraded';
+		})
+	);
 	let showHostPicker = $derived(connectedHosts.length > 1);
 
 	function openNewWorkspaceForm() {
@@ -825,175 +833,190 @@
 			</div>
 		</section>
 
-		<!-- COMPUTERS -->
-		<section class="flex flex-col gap-1.5">
-			<div class="flex items-center justify-between px-1.5">
-				<h2 class="text-[10px] font-semibold tracking-wider text-ink-dim uppercase">
-					Computers
-				</h2>
-				<button
-					type="button"
-					onclick={() => (lattice.addComputerOpen = true)}
-					class="flex h-5 w-5 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
-					title="Add computer"
-					aria-label="Add computer"
-				>
-					<Plus class="h-3.5 w-3.5" />
-				</button>
-			</div>
-
-			<div class="flex flex-col gap-0.5">
-				{#each lattice.computers as comp (comp.id)}
-					{@const isCurrent = comp.id === lattice.activeComputer.id}
-					{@const hoverLabel = lattice.computerHoverLabel(comp)}
-					{@const tooltip = comp.lastError
-						? `${lattice.computerTooltip(comp)} · ${comp.lastError}`
-						: comp.latencyMs != null
-							? `${lattice.computerTooltip(comp)} · ${comp.latencyMs}ms`
-							: lattice.computerTooltip(comp)}
-					{@const st = comp.status ?? 'connected'}
-					<div
-						role="presentation"
-						oncontextmenu={(e) => openComputerMenu(e, comp)}
-						data-computer-status={st}
-						class="group flex items-center justify-between gap-1 rounded px-2 py-1.5 text-xs transition-colors {isCurrent
-							? 'bg-elevated text-ink'
-							: 'text-ink-muted hover:bg-hover hover:text-ink'}"
+		<!-- COMPUTERS (moved into Settings → PCs & devices by default to free sidebar space for Agents; optional toggle) -->
+		{#if latticeSettings.data.showComputersInSidebar}
+			<section class="flex flex-col gap-1.5" data-sidebar-computers>
+				<div class="flex items-center justify-between px-1.5">
+					<h2 class="text-[10px] font-semibold tracking-wider text-ink-dim uppercase">
+						Computers
+					</h2>
+					<button
+						type="button"
+						onclick={() => lattice.openSettings('environments')}
+						class="flex h-5 w-5 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+						title="Manage computers in Settings"
+						aria-label="Manage computers in Settings"
 					>
-						<button
-							type="button"
-							title={tooltip}
-							data-computer-row={comp.id}
-							onclick={() => lattice.openMachineModal(comp.id)}
-							class="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+						<Plus class="h-3.5 w-3.5" />
+					</button>
+				</div>
+
+				<div class="flex flex-col gap-0.5">
+					{#each lattice.computers as comp (comp.id)}
+						{@const isCurrent = comp.id === lattice.activeComputer.id}
+						{@const hoverLabel = lattice.computerHoverLabel(comp)}
+						{@const tooltip = comp.lastError
+							? `${lattice.computerTooltip(comp)} · ${comp.lastError}`
+							: comp.latencyMs != null
+								? `${lattice.computerTooltip(comp)} · ${comp.latencyMs}ms`
+								: lattice.computerTooltip(comp)}
+						{@const st = comp.status ?? 'connected'}
+						<div
+							role="presentation"
+							oncontextmenu={(e) => openComputerMenu(e, comp)}
+							data-computer-status={st}
+							class="group flex items-center justify-between gap-1 rounded px-2 py-1.5 text-xs transition-colors {isCurrent
+								? 'bg-elevated text-ink'
+								: 'text-ink-muted hover:bg-hover hover:text-ink'} {st === 'offline' ? 'opacity-55' : ''}"
 						>
-							<div class="flex min-w-0 items-center gap-2">
+							<button
+								type="button"
+								title={tooltip}
+								data-computer-row={comp.id}
+								onclick={() => lattice.openMachineModal(comp.id)}
+								class="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+							>
+								<div class="flex min-w-0 items-center gap-2">
+									{#if st === 'offline'}
+										<span
+											class="h-2 w-2 shrink-0 rounded-full border border-ink-dim"
+											aria-label="Status: offline"
+										></span>
+									{:else if st === 'reconnecting' || st === 'degraded'}
+										<span
+											class="h-2 w-2 shrink-0 animate-pulse rounded-full border border-ink-muted"
+											aria-label="Status: {st}"
+										></span>
+									{/if}
+									{#if comp.isLocal}
+										<Laptop class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
+									{:else}
+										<Server class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
+									{/if}
+									<span class="truncate font-medium">{comp.label}</span>
+								</div>
 								<span
-									class="h-1.5 w-1.5 shrink-0 rounded-full {st === 'connected'
-										? 'bg-emerald-400'
-										: st === 'reconnecting'
-											? 'animate-pulse bg-amber-400'
-											: st === 'degraded'
-												? 'bg-yellow-400'
-												: 'bg-red-400'}"
-									aria-label="Status: {st}"
-								></span>
-								{#if comp.isLocal}
-									<Laptop class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
-								{:else}
-									<Server class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
-								{/if}
-								<span class="truncate font-medium">{comp.label}</span>
-							</div>
-							<span
-								data-computer-hover-label
-								class="shrink-0 font-mono text-[10px] transition-opacity {st === 'offline'
-									? lattice.theme === 'light'
-										? 'text-red-600 opacity-90'
-										: 'text-red-400 opacity-90'
-									: st === 'reconnecting'
-										? lattice.theme === 'light'
-											? 'text-amber-600 opacity-90'
-											: 'text-amber-300 opacity-90'
+									data-computer-hover-label
+									class="shrink-0 font-mono text-[10px] text-ink-dim transition-opacity {st !== 'connected'
+										? 'opacity-90'
 										: comp.isLocal
-											? 'text-ink-dim opacity-0 group-hover:opacity-100'
-											: 'text-ink-dim opacity-80 group-hover:opacity-100'}"
-							>
-								{st === 'offline' ? 'offline' : st === 'reconnecting' ? 'reconnecting' : hoverLabel}
-							</span>
-						</button>
-						{#if !comp.isLocal && (st === 'offline' || st === 'reconnecting' || st === 'degraded')}
-							<button
-								type="button"
-								onclick={(e) => {
-									e.stopPropagation();
-									void lattice.reconnectMachine(comp.id);
-								}}
-								data-computer-retry={comp.id}
-								class="flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-hover {lattice.theme === 'light'
-									? 'text-amber-600 hover:text-amber-700'
-									: 'text-amber-300 hover:text-amber-200'}"
-								title="Reconnect {comp.label} now"
-								aria-label="Reconnect {comp.label} now"
-							>
-								<RefreshCw class="h-3 w-3" />
+											? 'opacity-0 group-hover:opacity-100'
+											: 'opacity-80 group-hover:opacity-100'}"
+								>
+									{st === 'offline' ? 'offline' : st === 'reconnecting' ? 'reconnecting' : hoverLabel}
+								</span>
 							</button>
-						{/if}
-						{#if !comp.isLocal}
-							<button
-								type="button"
-								onclick={(e) => {
-									e.stopPropagation();
-									void lattice.removeComputer(comp.id);
-								}}
-								class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-dim opacity-0 transition-opacity hover:text-ink group-hover:opacity-100"
-								title="Remove {comp.label}"
-								aria-label="Remove {comp.label}"
-							>
-								<X class="h-3 w-3" />
-							</button>
-						{/if}
-					</div>
-				{/each}
-			</div>
-		</section>
+							{#if !comp.isLocal && st !== 'connected'}
+								<button
+									type="button"
+									onclick={(e) => {
+										e.stopPropagation();
+										void lattice.reconnectMachine(comp.id);
+									}}
+									data-computer-retry={comp.id}
+									class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+									title="Reconnect {comp.label} now"
+									aria-label="Reconnect {comp.label} now"
+								>
+									<RefreshCw class="h-3 w-3" />
+								</button>
+							{/if}
+						</div>
+					{/each}
+				</div>
+			</section>
+		{/if}
 	</div>
 
-	<!-- Bottom-left utility bar (Settings, Metrics, Computers, Devices, Command Palette) -->
+	<!-- Calm Monochrome Left-Nav Disconnection Indicator (only visible when a computer is disconnected / reconnecting) -->
+	{#if disconnectedComputers.length > 0}
+		<div
+			class="flex flex-col gap-1 border-t border-border-subtle bg-panel/90 px-2.5 py-1.5"
+			data-sidebar-disconnect-strip
+		>
+			{#each disconnectedComputers as comp (comp.id)}
+				{@const st = comp.status ?? 'offline'}
+				<div
+					class="flex items-center justify-between gap-1.5 rounded px-1.5 py-1 text-[11px] text-ink-muted hover:bg-hover/60"
+					data-sidebar-disconnect-item={comp.id}
+				>
+					<button
+						type="button"
+						onclick={() => lattice.openSettings('environments')}
+						class="flex min-w-0 flex-1 items-center gap-2 text-left"
+						title="{comp.label} is {st}{comp.lastError ? ` · ${comp.lastError}` : ''} — click to manage"
+					>
+						{#if st === 'reconnecting'}
+							<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink-dim" />
+						{:else}
+							<span
+								class="h-2 w-2 shrink-0 rounded-full border border-ink-muted"
+								aria-hidden="true"
+							></span>
+						{/if}
+						<span class="truncate font-medium text-ink opacity-75">{comp.label}</span>
+						<span class="shrink-0 font-mono text-[10px] text-ink-dim">
+							{st === 'reconnecting' ? 'reconnecting' : 'offline'}
+						</span>
+					</button>
+					{#if !comp.isLocal}
+						<button
+							type="button"
+							onclick={() => void lattice.reconnectMachine(comp.id)}
+							class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+							title="Reconnect {comp.label}"
+							aria-label="Reconnect {comp.label}"
+						>
+							<RefreshCw class="h-3 w-3" />
+						</button>
+					{/if}
+				</div>
+			{/each}
+		</div>
+	{/if}
+
+	<!-- Clean Ovis-style Bottom-Left Utility Bar (Gear Settings, Usage, Watches, Theme, Palette) -->
 	<div class="relative flex h-9 shrink-0 items-center justify-between border-t border-border-subtle px-2">
 		<div class="flex items-center gap-1">
 			<button
 				type="button"
 				onclick={() => {
-					settingsOpen = !settingsOpen;
 					metricsOpen = false;
+					lattice.openSettings('appearance');
 				}}
-				class="flex h-7 w-7 items-center justify-center rounded transition-colors {settingsOpen
+				data-settings-btn
+				class="flex h-7 w-7 items-center justify-center rounded transition-colors {lattice.settingsModalOpen
 					? 'bg-elevated text-ink'
 					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
 				aria-label="Settings"
-				title="Settings"
+				title="Settings (Ctrl+Shift+,)"
 			>
 				<Settings class="h-3.5 w-3.5" />
 			</button>
 
-			<button
-				type="button"
-				onpointerenter={() => lattice.ensureUsageWarm()}
-				onfocus={() => lattice.ensureUsageWarm()}
-				onclick={() => {
-					metricsOpen = !metricsOpen;
-					settingsOpen = false;
-				}}
-				data-usage-metrics-btn
-				aria-expanded={metricsOpen}
-				class="flex h-7 w-7 items-center justify-center rounded transition-colors {metricsOpen
-					? 'bg-elevated text-ink'
-					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
-				aria-label="Usage Metrics"
-				title="Usage Metrics"
-			>
-				<BarChart3 class="h-3.5 w-3.5" />
-			</button>
+			{#if latticeSettings.data.showUsage !== 'off'}
+				<button
+					type="button"
+					onpointerenter={() => lattice.ensureUsageWarm()}
+					onfocus={() => lattice.ensureUsageWarm()}
+					onclick={() => {
+						metricsOpen = !metricsOpen;
+					}}
+					data-usage-metrics-btn
+					aria-expanded={metricsOpen}
+					class="flex h-7 w-7 items-center justify-center rounded transition-colors {metricsOpen
+						? 'bg-elevated text-ink'
+						: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+					aria-label="Usage Metrics"
+					title="Usage Metrics"
+				>
+					<BarChart3 class="h-3.5 w-3.5" />
+				</button>
+			{/if}
 
 			<button
 				type="button"
 				onclick={() => {
-					settingsOpen = false;
-					metricsOpen = false;
-					lattice.addComputerOpen = true;
-				}}
-				class="flex h-7 w-7 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
-				aria-label="Add computer"
-				title="Add computer"
-			>
-				<Link2 class="h-3.5 w-3.5" />
-			</button>
-
-			<button
-				type="button"
-				onclick={() => {
-					settingsOpen = false;
 					metricsOpen = false;
 					void lattice.openWatchModal(lattice.activePane?.id || null);
 				}}
@@ -1005,23 +1028,9 @@
 				<Repeat class="h-3.5 w-3.5" />
 				{#if lattice.watches.some((w) => w.status === 'running')}
 					<span
-						class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full {lattice.watchesGlobalEnabled ? 'bg-emerald-500' : 'bg-ink-dim'}"
+						class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full {lattice.watchesGlobalEnabled ? 'bg-ink' : 'border border-ink-dim'}"
 					></span>
 				{/if}
-			</button>
-
-			<button
-				type="button"
-				onclick={() => {
-					settingsOpen = false;
-					metricsOpen = false;
-					void lattice.openDevicesModal();
-				}}
-				class="flex h-7 w-7 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
-				aria-label="Viewers and enrolled devices"
-				title="Viewers & enrolled devices"
-			>
-				<Users class="h-3.5 w-3.5" />
 			</button>
 
 			<button
@@ -1049,70 +1058,6 @@
 		>
 			<Command class="h-3.5 w-3.5" />
 		</button>
-
-		{#if settingsOpen}
-			<div
-				class="absolute bottom-11 left-2 z-40 w-52 rounded-md border border-border-strong bg-elevated p-1 text-xs shadow-xl"
-			>
-				<button
-					type="button"
-					onclick={() => runSetting(() => void lattice.openWatchModal(lattice.activePane?.id || null))}
-					class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-				>
-					<Repeat class="h-3.5 w-3.5 text-ink-muted" />
-					<span>Timed watches &amp; loops</span>
-				</button>
-				<button
-					type="button"
-					onclick={() => runSetting(() => void lattice.openDevicesModal())}
-					class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-				>
-					<Users class="h-3.5 w-3.5 text-ink-muted" />
-					<span>Viewers &amp; paired devices</span>
-				</button>
-				<button
-					type="button"
-					onclick={() => runSetting(() => lattice.openNetworkSettings())}
-					class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-					data-open-network-settings
-				>
-					<Network class="h-3.5 w-3.5 text-ink-muted" />
-					<span>Network &amp; ports</span>
-				</button>
-				<button
-					type="button"
-					onclick={() => runSetting(() => lattice.addPane('split-h'))}
-					class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-				>
-					<Columns2 class="h-3.5 w-3.5 text-ink-muted" />
-					<span>Split pane right</span>
-				</button>
-				<button
-					type="button"
-					onclick={() => runSetting(() => lattice.addPane('split-v'))}
-					class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-				>
-					<Rows2 class="h-3.5 w-3.5 text-ink-muted" />
-					<span>Split pane down</span>
-				</button>
-				<button
-					type="button"
-					onclick={() => runSetting(() => lattice.copyScreen())}
-					class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-				>
-					<Copy class="h-3.5 w-3.5 text-ink-muted" />
-					<span>Copy active screen</span>
-				</button>
-				<button
-					type="button"
-					onclick={() => runSetting(() => lattice.clearPane())}
-					class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-				>
-					<Eraser class="h-3.5 w-3.5 text-ink-muted" />
-					<span>Clear active pane</span>
-				</button>
-			</div>
-		{/if}
 
 		<UsageMetricsPopover open={metricsOpen} onClose={() => (metricsOpen = false)} />
 	</div>

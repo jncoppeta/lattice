@@ -42,14 +42,17 @@
 	const allPanes = $derived.by(() => {
 		const out: Array<{ seatId: string; label: string; target: string; isAgent: boolean }> = [];
 		for (const ws of lattice.workspaces) {
+			const mName = lattice.computerById(ws.computerId)?.name;
 			for (const t of ws.tabs) {
 				for (const p of t.panes) {
 					const disp = p.name || (p.model === 'Terminal' ? 'shell' : p.model);
 					const isAgent = p.model !== 'Terminal';
+					const localCoord = `${ws.code}:${t.code}:${p.code}`;
+					const fullTarget = mName ? `${mName}:${localCoord}` : localCoord;
 					out.push({
 						seatId: p.id,
-						label: `${ws.name} / ${disp} (${ws.code}:${t.code}:${p.code})`,
-						target: `${ws.code}:${t.code}:${p.code}`,
+						label: `${ws.name} / ${disp} (${fullTarget})`,
+						target: fullTarget,
 						isAgent
 					});
 				}

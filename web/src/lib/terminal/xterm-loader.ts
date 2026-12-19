@@ -7,6 +7,7 @@ export interface XtermBundle {
 	Terminal: typeof import('@xterm/xterm').Terminal;
 	FitAddon: typeof import('@xterm/addon-fit').FitAddon;
 	WebLinksAddon: typeof import('@xterm/addon-web-links').WebLinksAddon;
+	WebglAddon: typeof import('@xterm/addon-webgl').WebglAddon | null;
 }
 
 let bundlePromise: Promise<XtermBundle> | null = null;
@@ -16,11 +17,13 @@ export function loadXtermBundle(): Promise<XtermBundle> {
 		bundlePromise = Promise.all([
 			import('@xterm/xterm'),
 			import('@xterm/addon-fit'),
-			import('@xterm/addon-web-links')
-		]).then(([xterm, fit, links]) => ({
+			import('@xterm/addon-web-links'),
+			import('@xterm/addon-webgl').catch(() => null)
+		]).then(([xterm, fit, links, webgl]) => ({
 			Terminal: xterm.Terminal,
 			FitAddon: fit.FitAddon,
-			WebLinksAddon: links.WebLinksAddon
+			WebLinksAddon: links.WebLinksAddon,
+			WebglAddon: webgl?.WebglAddon ?? null
 		}));
 	}
 	return bundlePromise;

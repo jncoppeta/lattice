@@ -1046,6 +1046,9 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 			let textFrame = null
 			for (const c of this.clients) {
 				if (c.closed || c.socket.destroyed) continue
+				// Backpressure protection: skip intermediate streaming frames if a slow WAN/mobile
+				// viewer has >2 MiB queued on its socket so it never lags seconds behind live output.
+				if (c.initialized && c.socket.writableLength > 2 * 1024 * 1024) continue
 				const frame = c.binaryMode
 					? (binFrame ||= encodeWsFrame(0x2, rawPayload))
 					: (textFrame ||= encodeWsFrame(0x1, JSON.stringify({ type: 'data', data: getTextFallback() })))
@@ -1215,7 +1218,56 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 			hub.shutdown()
 			return
 		}
+		// Coalesce consecutive PtyOutput frames decoded in one socket read into ONE WS binary frame
+		// (cuts WS framing & Tailcat packet overhead significantly during rapid TUI redraws).
+		const pendingPtyPayloads = []
+		const flushPendingPty = () => {
+			if (pendingPtyPayloads.length === 0) return
+			const combined =
+				pendingPtyPayloads.length === 1 ? pendingPtyPayloads[0] : Buffer.concat(pendingPtyPayloads)
+			pendingPtyPayloads.length = 0
+			let decodedText = null
+			const getText = () => (decodedText === null ? (decodedText = combined.toString('utf8')) : decodedText)
+			hub.broadcastPtyChunk(combined, getText)
+			if (hub.outputListeners.size > 0) {
+				const text = getText()
+				for (const listener of Array.from(hub.outputListeners)) {
+					try {
+						listener(text)
+					} catch {
+						/* ignore */
+					}
+				}
+			}
+			const hasEsc = combined.includes(0x1b)
+			let oscList = []
+			let forceScreenCheck = false
+			if (hasEsc) {
+				const text = getText()
+				oscList = parseOsc7501FromRawChunk(text)
+				for (const st of oscList) {
+					hub.broadcast({ type: 'status', seat_id: seatId, status: st })
+				}
+				if (text.includes('\x1b[?1049') || text.includes('\x1b]0;') || text.includes('\x1b]2;')) {
+					forceScreenCheck = true
+				}
+			}
+			if (typeof hub.onRawOutput === 'function') {
+				hub.onRawOutput(seatId, hasEsc ? getText() : '', oscList, hub.lastDetectedProgram)
+			}
+			if (forceScreenCheck) {
+				hub.scheduleHarnessCheck(120, true)
+			} else if (hasEsc) {
+				hub.scheduleHarnessCheck(500, false)
+			}
+		}
+
 		for (const frame of frames) {
+			if (frame.frameType === PtyFrameType.PtyOutput) {
+				pendingPtyPayloads.push(frame.payload)
+				continue
+			}
+			flushPendingPty()
 			if (frame.frameType === PtyFrameType.AuthOk) {
 				hub.broadcast({ type: 'attached', seat_id: seatId, mode: 'raw_pty', features: ['ping'] })
 			} else if (frame.frameType === PtyFrameType.ScreenSnapshot) {
@@ -1262,42 +1314,6 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				if (hub.detectLiveProgram) {
 					void hub.checkLiveHarness()
 				}
-			} else if (frame.frameType === PtyFrameType.PtyOutput) {
-				let decodedText = null
-				const getText = () => (decodedText === null ? (decodedText = frame.payload.toString('utf8')) : decodedText)
-				hub.broadcastPtyChunk(frame.payload, getText)
-				if (hub.outputListeners.size > 0) {
-					const text = getText()
-					for (const listener of Array.from(hub.outputListeners)) {
-						try {
-							listener(text)
-						} catch {
-							/* ignore */
-						}
-					}
-				}
-				// Zero-allocation fast path: skip UTF-8 decode + OSC regex scanning when chunk contains no ESC (0x1b)
-				const hasEsc = frame.payload.includes(0x1b)
-				let oscList = []
-				let forceScreenCheck = false
-				if (hasEsc) {
-					const text = getText()
-					oscList = parseOsc7501FromRawChunk(text)
-					for (const st of oscList) {
-						hub.broadcast({ type: 'status', seat_id: seatId, status: st })
-					}
-					if (text.includes('\x1b[?1049') || text.includes('\x1b]0;') || text.includes('\x1b]2;')) {
-						forceScreenCheck = true
-					}
-				}
-				if (typeof hub.onRawOutput === 'function') {
-					hub.onRawOutput(seatId, hasEsc ? getText() : '', oscList, hub.lastDetectedProgram)
-				}
-				if (forceScreenCheck) {
-					hub.scheduleHarnessCheck(120, true)
-				} else if (hasEsc) {
-					hub.scheduleHarnessCheck(500, false)
-				}
 			} else if (frame.frameType === PtyFrameType.StreamEof) {
 				hub.broadcast({ type: 'eof' })
 				hub.shutdown()
@@ -1322,6 +1338,7 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				hub.shutdown()
 			}
 		}
+		flushPendingPty()
 	})
 
 	ptySock.on('error', (err) => {

@@ -149,8 +149,19 @@
 		overflow: hidden;
 		background-color: var(--color-canvas);
 		color: var(--color-ink);
-		font-family: var(--font-sans);
+		font-family: var(--lattice-ui-font, var(--font-sans));
+		font-size: var(--lattice-ui-font-size, 14px);
 		color-scheme: dark;
+	}
+
+	:root[data-marks='mono'] [data-harness-icon],
+	:root[data-marks='mono'] svg[data-harness-mark] {
+		filter: grayscale(1);
+		opacity: 0.85;
+	}
+
+	:root[data-density='compact'] [data-sidebar] {
+		font-size: 11.5px;
 	}
 
 	html[data-theme='light'],

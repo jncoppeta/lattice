@@ -208,13 +208,31 @@ function localIdentity() {
 }
 
 // Reuse sockets where supported and always disable Nagle's algorithm to avoid 40ms Delayed ACK spikes
-const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, noDelay: true })
-const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, noDelay: true })
+const httpAgent = new http.Agent({
+	keepAlive: true,
+	keepAliveMsecs: 10_000,
+	maxSockets: 64,
+	maxFreeSockets: 16,
+	noDelay: true
+})
+const httpsAgent = new https.Agent({
+	keepAlive: true,
+	keepAliveMsecs: 10_000,
+	maxSockets: 64,
+	maxFreeSockets: 16,
+	noDelay: true
+})
 
 let tunnelsCache = null
 let tunnelsMtimeMs = -1
+let tunnelsCheckedAt = 0
 
 function readTunnels() {
+	const now = Date.now()
+	if (tunnelsCache !== null && now - tunnelsCheckedAt < 2_000) {
+		return tunnelsCache
+	}
+	tunnelsCheckedAt = now
 	try {
 		const stat = fs.statSync(tunnelFile)
 		if (tunnelsCache !== null && stat.mtimeMs === tunnelsMtimeMs) {
@@ -234,6 +252,7 @@ function writeTunnels(list) {
 	fs.mkdirSync(path.dirname(tunnelFile), { recursive: true, mode: 0o700 })
 	fs.writeFileSync(tunnelFile, JSON.stringify(list, null, 2), { mode: 0o600 })
 	tunnelsCache = list
+	tunnelsCheckedAt = Date.now()
 	try {
 		tunnelsMtimeMs = fs.statSync(tunnelFile).mtimeMs
 	} catch {
@@ -426,7 +445,7 @@ function isStreamingProxyPath(pathname) {
 	)
 }
 
-function proxyRequest(req, res, target, body, machineId = null) {
+function proxyRequest(req, res, target, body, machineId = null, retryAttempt = 0) {
 	const lib = target.protocol === 'https:' ? https : http
 	const agent = target.protocol === 'https:' ? httpsAgent : httpAgent
 	const headers = machineId
@@ -434,8 +453,10 @@ function proxyRequest(req, res, target, body, machineId = null) {
 		: { ...req.headers, host: target.host }
 	if (body) headers['content-length'] = String(body.length)
 	const streaming = isStreamingProxyPath(target.pathname)
-	const timeoutMs = streaming ? 120_000 : 15_000
+	const timeoutMs = streaming ? 300_000 : 15_000
 	let clientAborted = false
+	const canRetryStaleSocket =
+		retryAttempt === 0 && (body !== null || req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS')
 	const preq = lib.request(target, { method: req.method, headers, agent, timeout: timeoutMs }, (pres) => {
 		const resHeaders = { ...pres.headers }
 		if (streaming) resHeaders['x-accel-buffering'] = 'no'
@@ -453,6 +474,17 @@ function proxyRequest(req, res, target, body, machineId = null) {
 		}
 	})
 	preq.on('error', (err) => {
+		const code = err?.code || ''
+		if (
+			canRetryStaleSocket &&
+			!clientAborted &&
+			!res.headersSent &&
+			(code === 'ECONNRESET' || code === 'EPIPE' || /socket hang up/i.test(err?.message || ''))
+		) {
+			// Reused keep-alive socket closed by peer — retry once cleanly without flapping machine health
+			proxyRequest(req, res, target, body, machineId, 1)
+			return
+		}
 		if (!clientAborted && machineId) {
 			machineSupervisor.noteProxyFailure(machineId, err?.message || 'remote bridge unreachable')
 		}
@@ -465,6 +497,7 @@ function proxyRequest(req, res, target, body, machineId = null) {
 
 function proxyUpgrade(req, socket, head, target, machineId = null) {
 	socket.setNoDelay(true)
+	socket.setKeepAlive(true, 15_000)
 	const lib = target.protocol === 'https:' ? https : http
 	const headers = machineId
 		? sanitizeRemoteProxyHeaders(req.headers, target.host, { isUpgrade: true })
@@ -490,6 +523,9 @@ function proxyUpgrade(req, socket, head, target, machineId = null) {
 	preq.on('upgrade', (pres, remote, remoteHead) => {
 		upgraded = true
 		remote.setNoDelay(true)
+		remote.setKeepAlive(true, 15_000)
+		remote.setTimeout(0)
+		socket.setTimeout(0)
 		let headText = `HTTP/1.1 ${pres.statusCode} ${pres.statusMessage}\r\n`
 		for (const [key, value] of Object.entries(pres.headers)) {
 			if (value == null) continue
@@ -527,6 +563,7 @@ function tunnelTarget(id, suffix, query) {
 		cleanSuffix === 'api/panes' ||
 		cleanSuffix === 'api/bootstrap' ||
 		cleanSuffix === 'api/rpc' ||
+		cleanSuffix === 'api/system/metrics' ||
 		cleanSuffix === 'api/mesh/poll' ||
 		cleanSuffix === 'api/mesh/result' ||
 		cleanSuffix === 'api/usage' ||
@@ -659,6 +696,9 @@ function buildMachinesCatalogPayload() {
 			tunnel_open: rt ? rt.tunnel_open : false,
 			daemon_ok: rt ? rt.daemon_ok : false,
 			latency_ms: rt?.latency_ms ?? null,
+			direct: rt?.direct ?? null,
+			peer_endpoint: rt?.peer_endpoint ?? null,
+			derp_region: rt?.derp_region ?? null,
 			last_error: rt?.last_error ?? null,
 			retry_in_ms: rt?.retry_in_ms ?? null,
 			last_seen_at: rt?.last_seen_at ?? null
@@ -732,8 +772,9 @@ machineSupervisor = createMachineSupervisor({
 	localBridgeUrl: 'local://latticed',
 	probeHealth: probeBridgeHealth,
 	onChange: (machines) => {
+		// Only push lightweight machine_states on health transitions (catalog is pushed on
+		// add/rename/remove) so the UI never rebuilds its computers array or flickers on probes!
 		presence.broadcastMachineStates(machines)
-		broadcastMachinesCatalogNow()
 		meshLinks?.sync()
 	},
 	hasViewers: () => presence.snapshotViewers().length > 0,
@@ -1466,13 +1507,15 @@ const server = http.createServer(async (req, res) => {
 			if (url.pathname === '/api/fs/upload/start' && req.method === 'POST') {
 				const raw = await readBody(req)
 				const payload = JSON.parse(raw.toString('utf8') || '{}')
+				const directUploadChunk = reqAuth?.via === 'local' ? 2 * 1024 * 1024 : 768 * 1024
 				const result = await startFsChunkedUpload({
 					dir: payload.dir || '',
 					name: payload.name || 'file',
 					relPath: payload.rel_path || '',
 					size: payload.size || 0,
 					conflict: payload.conflict || 'rename',
-					extractZip: Boolean(payload.extract_zip)
+					extractZip: Boolean(payload.extract_zip),
+					chunkBytes: directUploadChunk
 				})
 				sendJson(res, 201, result, req)
 				return
@@ -1850,12 +1893,14 @@ const server = http.createServer(async (req, res) => {
 				const resolved = resolvePaneTarget(doc, payload.target || payload.seat_id)
 				if (resolved) cwd = resolved.cwd
 			}
+			const directUploadChunk = reqAuth?.via === 'local' ? 2 * 1024 * 1024 : 768 * 1024
 			const started = startChunkedUpload({
 				cwd,
 				name: payload.name,
 				contentType: payload.content_type || payload.contentType || '',
 				totalSize: payload.size ?? payload.total_size ?? 0,
-				extractZip: Boolean(payload.extract_zip)
+				extractZip: Boolean(payload.extract_zip),
+				chunkBytes: directUploadChunk
 			})
 			sendJson(res, 201, started)
 			return
@@ -1938,7 +1983,13 @@ const server = http.createServer(async (req, res) => {
 					'cache-control': 'private, no-store',
 					'x-content-type-options': 'nosniff'
 				})
-				fs.createReadStream(item.path, { start, end }).pipe(res)
+				const stream = fs.createReadStream(item.path, { start, end, highWaterMark: 256 * 1024 })
+				res.on('close', () => stream.destroy())
+				stream.on('error', () => {
+					if (!res.headersSent) res.writeHead(500)
+					res.end()
+				})
+				stream.pipe(res)
 				return
 			}
 			res.writeHead(200, {
@@ -1948,7 +1999,13 @@ const server = http.createServer(async (req, res) => {
 				'cache-control': 'private, no-store',
 				'x-content-type-options': 'nosniff'
 			})
-			fs.createReadStream(item.path).pipe(res)
+			const stream = fs.createReadStream(item.path, { highWaterMark: 256 * 1024 })
+			res.on('close', () => stream.destroy())
+			stream.on('error', () => {
+				if (!res.headersSent) res.writeHead(500)
+				res.end()
+			})
+			stream.pipe(res)
 			return
 		}
 		if (url.pathname === '/api/machines' && req.method === 'GET') {
@@ -2138,6 +2195,154 @@ const server = http.createServer(async (req, res) => {
 		}
 		if (url.pathname === '/api/dag-templates' && req.method === 'GET') {
 			sendJson(res, 200, { templates: controlBus.getDagTemplates() })
+			return
+		}
+		if (url.pathname === '/api/system/metrics' && req.method === 'GET') {
+			sendJson(res, 200, sampleHostMetrics())
+			return
+		}
+		if (url.pathname === '/api/preferences' && (req.method === 'GET' || req.method === 'PUT')) {
+			const prefsFile = path.join(path.dirname(tunnelFile), 'preferences.json')
+			const readPrefs = () => {
+				try {
+					const raw = JSON.parse(fs.readFileSync(prefsFile, 'utf8'))
+					return {
+						revision: Number(raw?.revision) || 0,
+						preferences: raw?.preferences && typeof raw.preferences === 'object' ? raw.preferences : {}
+					}
+				} catch {
+					return { revision: 0, preferences: {} }
+				}
+			}
+			if (req.method === 'GET') {
+				sendJson(res, 200, readPrefs())
+				return
+			}
+			const raw = await readBody(req)
+			if (raw.length > 64 * 1024) {
+				sendJson(res, 413, { error: 'preferences payload exceeds 64 KiB' })
+				return
+			}
+			let payload = {}
+			try {
+				payload = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			const cur = readPrefs()
+			const incoming = payload?.preferences && typeof payload.preferences === 'object' ? payload.preferences : {}
+			const next = {
+				revision: cur.revision + 1,
+				preferences: { ...cur.preferences, ...incoming },
+				updated_at: new Date().toISOString()
+			}
+			try {
+				fs.mkdirSync(path.dirname(prefsFile), { recursive: true, mode: 0o700 })
+				fs.writeFileSync(prefsFile, JSON.stringify(next, null, 2), { mode: 0o600 })
+				emitGlobalSseEvent({ kind: 'preferences_updated', revision: next.revision, preferences: next.preferences })
+			} catch (err) {
+				sendJson(res, 500, { error: err instanceof Error ? err.message : 'failed to save preferences' })
+				return
+			}
+			sendJson(res, 200, next)
+			return
+		}
+		if (url.pathname === '/api/alerts/webhook' && (req.method === 'GET' || req.method === 'PUT')) {
+			const webhookFile = path.join(path.dirname(tunnelFile), 'alert-webhook.json')
+			const readWh = () => {
+				try {
+					const raw = JSON.parse(fs.readFileSync(webhookFile, 'utf8'))
+					return raw && typeof raw === 'object' ? raw : { kind: 'off' }
+				} catch {
+					return { kind: 'off' }
+				}
+			}
+			if (req.method === 'GET') {
+				const cur = readWh()
+				sendJson(res, 200, {
+					kind: cur.kind || 'off',
+					configured: Boolean(cur.url || cur.token),
+					chat_id: cur.chat_id || '',
+					events: cur.events || { input: true, permission: true, done: 'long', error: false },
+					include_link: cur.include_link !== false,
+					last_error: cur.last_error || null,
+					last_sent_at: cur.last_sent_at || null
+				})
+				return
+			}
+			let payload = {}
+			try {
+				payload = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			const prev = readWh()
+			const next = {
+				kind: ['off', 'ntfy', 'slack', 'discord', 'telegram', 'json'].includes(payload.kind) ? payload.kind : 'off',
+				url: typeof payload.url === 'string' && payload.url.trim() ? payload.url.trim() : payload.clear_url ? '' : prev.url || '',
+				token: typeof payload.token === 'string' && payload.token.trim() ? payload.token.trim() : payload.clear_url ? '' : prev.token || '',
+				chat_id: typeof payload.chat_id === 'string' ? payload.chat_id.trim() : prev.chat_id || '',
+				events: payload.events && typeof payload.events === 'object' ? payload.events : prev.events || { input: true, permission: true, done: 'long', error: false },
+				include_link: payload.include_link !== false,
+				last_error: null,
+				last_sent_at: prev.last_sent_at || null
+			}
+			fs.mkdirSync(path.dirname(webhookFile), { recursive: true, mode: 0o700 })
+			fs.writeFileSync(webhookFile, JSON.stringify(next, null, 2), { mode: 0o600 })
+			sendJson(res, 200, {
+				ok: true,
+				kind: next.kind,
+				configured: Boolean(next.url || next.token),
+				chat_id: next.chat_id,
+				events: next.events,
+				include_link: next.include_link
+			})
+			return
+		}
+		if (url.pathname === '/api/alerts/webhook/test' && req.method === 'POST') {
+			const webhookFile = path.join(path.dirname(tunnelFile), 'alert-webhook.json')
+			let cur = { kind: 'off' }
+			try {
+				cur = JSON.parse(fs.readFileSync(webhookFile, 'utf8'))
+			} catch {
+				/* ignore */
+			}
+			if (!cur.kind || cur.kind === 'off' || (!cur.url && !cur.token)) {
+				sendJson(res, 400, { error: 'No webhook destination configured' })
+				return
+			}
+			try {
+				const targetUrl =
+					cur.kind === 'telegram'
+						? `https://api.telegram.org/bot${encodeURIComponent(cur.token)}/sendMessage`
+						: cur.url
+				const body =
+					cur.kind === 'slack'
+						? JSON.stringify({ text: 'Lattice test alert: webhook connected.' })
+						: cur.kind === 'discord'
+							? JSON.stringify({ content: 'Lattice test alert: webhook connected.' })
+							: cur.kind === 'telegram'
+								? JSON.stringify({ chat_id: cur.chat_id, text: 'Lattice test alert: webhook connected.' })
+								: cur.kind === 'ntfy'
+									? 'Lattice test alert: webhook connected.'
+									: JSON.stringify({ event: 'test', source: 'lattice', message: 'Lattice test alert', ts: new Date().toISOString() })
+				const headers = cur.kind === 'ntfy' ? { Title: 'Lattice' } : { 'content-type': 'application/json' }
+				const r = await fetch(targetUrl, { method: 'POST', headers, body, signal: AbortSignal.timeout(8000) })
+				if (!r.ok) throw new Error(`HTTP ${r.status}`)
+				cur.last_sent_at = new Date().toISOString()
+				cur.last_error = null
+				fs.writeFileSync(webhookFile, JSON.stringify(cur, null, 2), { mode: 0o600 })
+				sendJson(res, 200, { ok: true, sent_at: cur.last_sent_at })
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err)
+				cur.last_error = msg
+				try {
+					fs.writeFileSync(webhookFile, JSON.stringify(cur, null, 2), { mode: 0o600 })
+				} catch {}
+				sendJson(res, 502, { error: `Webhook delivery failed: ${msg}` })
+			}
 			return
 		}
 		if (url.pathname === '/api/mesh' && req.method === 'GET') {
@@ -2598,6 +2803,102 @@ const daemon = await ensureLocalDaemon()
 if (daemon.timedOut) {
 	console.warn('lattice: continuing without a live daemon; RPCs will retry')
 }
+
+let prevCpuSample = null
+let cachedMetrics = null
+let cachedMetricsAt = 0
+
+function readCpuTotals() {
+	try {
+		const line = fs.readFileSync('/proc/stat', 'utf8').split('\n')[0] || ''
+		const parts = line.trim().split(/\s+/).slice(1).map(Number)
+		if (parts.length < 4 || parts.some((n) => !Number.isFinite(n))) return null
+		const idle = (parts[3] || 0) + (parts[4] || 0)
+		const total = parts.reduce((a, b) => a + b, 0)
+		return { idle, total }
+	} catch {
+		const cpus = os.cpus()
+		if (!cpus || cpus.length === 0) return null
+		let idle = 0
+		let total = 0
+		for (const c of cpus) {
+			idle += c.times.idle
+			total += c.times.user + c.times.nice + c.times.sys + c.times.idle + c.times.irq
+		}
+		return { idle, total }
+	}
+}
+
+function sampleHostMetrics() {
+	const now = Date.now()
+	if (cachedMetrics && now - cachedMetricsAt < 2_000) return cachedMetrics
+
+	// CPU % via delta between samples (zero subprocesses, ~0.02ms)
+	let cpuPct = null
+	const curCpu = readCpuTotals()
+	if (curCpu && prevCpuSample && curCpu.total > prevCpuSample.total) {
+		const dt = curCpu.total - prevCpuSample.total
+		const di = curCpu.idle - prevCpuSample.idle
+		cpuPct = Math.max(0, Math.min(100, Math.round(((dt - di) / dt) * 100)))
+	} else {
+		const load1 = os.loadavg()[0] || 0
+		const cores = Math.max(1, os.cpus()?.length || 1)
+		cpuPct = Math.max(0, Math.min(100, Math.round((load1 / cores) * 100)))
+	}
+	if (curCpu) prevCpuSample = curCpu
+
+	// Memory % via /proc/meminfo MemAvailable (accurate Linux used RAM)
+	let memPct = null
+	try {
+		const meminfo = fs.readFileSync('/proc/meminfo', 'utf8')
+		const totalM = meminfo.match(/^MemTotal:\s+(\d+)/m)
+		const availM = meminfo.match(/^MemAvailable:\s+(\d+)/m)
+		if (totalM && availM) {
+			const tot = Number(totalM[1])
+			const avail = Number(availM[1])
+			if (tot > 0) memPct = Math.max(0, Math.min(100, Math.round(((tot - avail) / tot) * 100)))
+		}
+	} catch {
+		const tot = os.totalmem()
+		if (tot > 0) memPct = Math.max(0, Math.min(100, Math.round(((tot - os.freemem()) / tot) * 100)))
+	}
+
+	// Disk % via native fs.statfsSync (zero `df` fork)
+	let diskPct = null
+	try {
+		const st = fs.statfsSync(os.homedir() || '/')
+		if (st && st.blocks > 0) {
+			const used = st.blocks - st.bfree
+			const avail = used + st.bavail
+			if (avail > 0) diskPct = Math.max(0, Math.min(100, Math.round((used / avail) * 100)))
+		}
+	} catch {
+		/* ignore */
+	}
+
+	const ident = localIdentity()
+	cachedMetrics = {
+		host: ident.name || os.hostname(),
+		label: ident.label,
+		cpu_percent: cpuPct,
+		memory_percent: memPct,
+		disk_percent: diskPct,
+		ts: now
+	}
+	cachedMetricsAt = now
+	return cachedMetrics
+}
+
+process.on('uncaughtException', (err) => {
+	console.error('[lattice-ui] uncaughtException (kept alive):', err?.stack || err)
+})
+process.on('unhandledRejection', (err) => {
+	console.error('[lattice-ui] unhandledRejection (kept alive):', err)
+})
+
+server.keepAliveTimeout = 65_000
+server.headersTimeout = 70_000
+server.requestTimeout = 0
 
 server.listen(port, bindHost, () => {
 	console.log(

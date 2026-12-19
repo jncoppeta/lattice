@@ -25,6 +25,7 @@ import type {
 	WorkspaceItem
 } from '$lib/types';
 import { normalizeReportedApp, type Osc7501Status } from '$lib/terminal/osc7501';
+import { latticeSettings, type SettingsPageId } from '$lib/state/settings.svelte';
 import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
 import { explorerStore } from '$lib/state/explorer.svelte';
 import { DEFAULT_LATTICE_PORT, type NetworkSettings } from '$lib/ports';
@@ -273,6 +274,21 @@ export class LatticeStore {
 	managingComputerId = $state<string | null>(null);
 	devicesModalOpen = $state(false);
 	networkSettingsOpen = $state(false);
+	settingsModalOpen = $state(false);
+	settingsInitialPage = $state<SettingsPageId>('appearance');
+	hostMetrics = $state<
+		Record<
+			string,
+			{
+				host: string;
+				label?: string;
+				cpu_percent: number | null;
+				memory_percent: number | null;
+				disk_percent: number | null;
+			}
+		>
+	>({});
+	private hostMetricsTimer: ReturnType<typeof setInterval> | null = null;
 	networkSettings = $state<NetworkSettings | null>(null);
 	authState = $state<AuthMeState | null>(null);
 	pairingRequired = $state(false);
@@ -417,7 +433,75 @@ export class LatticeStore {
 	totalTokensUsed = $derived(0);
 
 	constructor() {
-		if (typeof window !== 'undefined') void this.connect();
+		if (typeof window !== 'undefined') {
+			void this.connect();
+			this.startHostMetricsPoller();
+		}
+	}
+
+	activeHostMetrics = $derived.by(() => {
+		const cid = this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		return this.hostMetrics[cid] || null;
+	});
+
+	activeHostDisplayName = $derived.by(() => {
+		const cid = this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		const comp = this.computerById(cid);
+		const m = this.hostMetrics[cid];
+		if (comp?.name) return comp.name;
+		if (m?.host) return m.host;
+		return comp?.label || 'local';
+	});
+
+	activeFullAddress = $derived.by(() => {
+		const code = this.activeTargetCode;
+		const cid = this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		const name = this.computerById(cid)?.name || this.hostMetrics[cid]?.host;
+		return name ? `${name}:${code}` : code;
+	});
+
+	async refreshActiveHostMetrics() {
+		if (typeof window === 'undefined' || this.pairingRequired) return;
+		if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+		if (!latticeSettings.data.pcLoadInFooter) return;
+		const cid = this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		const comp = this.computerById(cid);
+		if (comp && !comp.isLocal && comp.status !== 'connected') return;
+		try {
+			const res = await fetch(`${this.apiPrefixFor(cid)}api/system/metrics`);
+			if (!res.ok) return;
+			const body = await res.json();
+			const prev = this.hostMetrics[cid];
+			if (
+				prev &&
+				prev.host === body.host &&
+				prev.cpu_percent === body.cpu_percent &&
+				prev.memory_percent === body.memory_percent &&
+				prev.disk_percent === body.disk_percent
+			) {
+				return;
+			}
+			this.hostMetrics = {
+				...this.hostMetrics,
+				[cid]: {
+					host: String(body.host || comp?.name || comp?.label || 'local'),
+					label: body.label,
+					cpu_percent: typeof body.cpu_percent === 'number' ? body.cpu_percent : null,
+					memory_percent: typeof body.memory_percent === 'number' ? body.memory_percent : null,
+					disk_percent: typeof body.disk_percent === 'number' ? body.disk_percent : null
+				}
+			};
+		} catch {
+			/* silent */
+		}
+	}
+
+	private startHostMetricsPoller() {
+		if (typeof window === 'undefined' || this.hostMetricsTimer) return;
+		void this.refreshActiveHostMetrics();
+		this.hostMetricsTimer = setInterval(() => {
+			void this.refreshActiveHostMetrics();
+		}, 4_000);
 	}
 
 	private nextId(prefix: string): string {
@@ -542,6 +626,8 @@ export class LatticeStore {
 						this.applyComputersPayload(msg.catalog);
 					} else if (msg.kind === 'machine_states' && msg.machines) {
 						this.applyServerMachineStates(msg.machines);
+					} else if (msg.kind === 'preferences_updated' && msg.preferences) {
+						latticeSettings.applyRemotePreferences(msg.preferences, msg.revision);
 					} else if (msg.kind === 'devices_update') {
 						if (this.devicesModalOpen) void this.loadEnrolledDevices();
 					} else if (msg.kind === 'usage_update' && msg.usage && Array.isArray(msg.usage.providers)) {
@@ -915,7 +1001,8 @@ export class LatticeStore {
 		if (typeof window === 'undefined' || !computerId || computerId === 'local') return;
 		const existing = this.remotePresenceClients.get(computerId);
 		if (existing) {
-			existing.wake(true);
+			// Never wake/bounce an already-open remote presence socket!
+			if (!existing.isOpen) existing.wake(true);
 			return;
 		}
 		const client = new ResilientWebSocket({
@@ -1122,6 +1209,9 @@ export class LatticeStore {
 				tunnel_open?: boolean;
 				daemon_ok?: boolean;
 				latency_ms?: number | null;
+				direct?: boolean | null;
+				peer_endpoint?: string | null;
+				derp_region?: string | null;
 				last_error?: string | null;
 				retry_in_ms?: number | null;
 				last_seen_at?: number | null;
@@ -1139,6 +1229,9 @@ export class LatticeStore {
 			if (typeof st.tunnel_open === 'boolean') comp.tunnelOpen = st.tunnel_open;
 			if (typeof st.daemon_ok === 'boolean') comp.daemonOk = st.daemon_ok;
 			comp.latencyMs = st.latency_ms ?? null;
+			if (st.direct !== undefined) comp.direct = st.direct;
+			if (st.peer_endpoint !== undefined) comp.peerEndpoint = st.peer_endpoint;
+			if (st.derp_region !== undefined) comp.derpRegion = st.derp_region;
 			comp.lastError = st.last_error ?? null;
 			comp.retryInMs = st.retry_in_ms ?? null;
 			comp.retryDeadlineAt = st.retry_in_ms != null ? now + st.retry_in_ms : null;
@@ -1695,6 +1788,9 @@ export class LatticeStore {
 			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
 			daemon_ok?: boolean;
 			latency_ms?: number | null;
+			direct?: boolean | null;
+			peer_endpoint?: string | null;
+			derp_region?: string | null;
 			last_error?: string | null;
 			last_seen_at?: number | null;
 		};
@@ -1715,6 +1811,9 @@ export class LatticeStore {
 			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
 			daemon_ok?: boolean;
 			latency_ms?: number | null;
+			direct?: boolean | null;
+			peer_endpoint?: string | null;
+			derp_region?: string | null;
 			last_error?: string | null;
 			retry_in_ms?: number | null;
 			last_seen_at?: number | null;
@@ -1734,6 +1833,9 @@ export class LatticeStore {
 			status: machine.status ?? (machine.tunnel_open ? 'connected' : 'offline'),
 			daemonOk: machine.daemon_ok,
 			latencyMs: machine.latency_ms ?? null,
+			direct: machine.direct ?? null,
+			peerEndpoint: machine.peer_endpoint ?? null,
+			derpRegion: machine.derp_region ?? null,
 			lastError: machine.last_error ?? null,
 			retryInMs: machine.retry_in_ms ?? null,
 			retryDeadlineAt: machine.retry_in_ms != null ? now + machine.retry_in_ms : null,
@@ -1745,7 +1847,7 @@ export class LatticeStore {
 			typeof body.local?.label === 'string' && body.local.label.trim()
 				? body.local.label.trim()
 				: 'This computer';
-		this.computers = [
+		const nextList: Computer[] = [
 			{
 				id: 'local',
 				label: localLabel,
@@ -1763,10 +1865,45 @@ export class LatticeStore {
 			},
 			...remote
 		];
+
+		// Reconcile `this.computers` IN PLACE so unchanged machines keep object identity
+		// and NEVER cause spurious sidebar re-renders, flicker, or bouncing!
+		const sameIds =
+			this.computers.length === nextList.length &&
+			this.computers.every((c, i) => c.id === nextList[i].id);
+		let statusOrTopologyChanged = !sameIds;
+		if (sameIds) {
+			for (let i = 0; i < nextList.length; i++) {
+				const cur = this.computers[i];
+				const nxt = nextList[i];
+				if (cur.status !== nxt.status) statusOrTopologyChanged = true;
+				if (cur.label !== nxt.label) cur.label = nxt.label;
+				if (cur.name !== nxt.name) cur.name = nxt.name;
+				if (cur.machineId !== nxt.machineId) cur.machineId = nxt.machineId;
+				if (cur.tunnelId !== nxt.tunnelId) cur.tunnelId = nxt.tunnelId;
+				if (cur.mode !== nxt.mode) cur.mode = nxt.mode;
+				if (cur.remotePort !== nxt.remotePort) cur.remotePort = nxt.remotePort;
+				if (cur.tunnelOpen !== nxt.tunnelOpen) cur.tunnelOpen = nxt.tunnelOpen;
+				if (cur.status !== nxt.status) cur.status = nxt.status;
+				if (cur.daemonOk !== nxt.daemonOk) cur.daemonOk = nxt.daemonOk;
+				if (cur.latencyMs !== nxt.latencyMs) cur.latencyMs = nxt.latencyMs;
+				if (cur.direct !== nxt.direct) cur.direct = nxt.direct;
+				if (cur.peerEndpoint !== nxt.peerEndpoint) cur.peerEndpoint = nxt.peerEndpoint;
+				if (cur.derpRegion !== nxt.derpRegion) cur.derpRegion = nxt.derpRegion;
+				if (cur.lastError !== nxt.lastError) cur.lastError = nxt.lastError;
+				if (cur.retryInMs !== nxt.retryInMs) cur.retryInMs = nxt.retryInMs;
+				if (cur.retryDeadlineAt !== nxt.retryDeadlineAt) cur.retryDeadlineAt = nxt.retryDeadlineAt;
+				if (cur.lastSeenAt !== nxt.lastSeenAt) cur.lastSeenAt = nxt.lastSeenAt;
+			}
+		} else {
+			this.computers = nextList;
+		}
 		if (!this.computers.some((c) => c.id === this.activeComputerId)) {
 			this.activeComputerId = 'local';
 		}
-		this.syncRemoteMachines();
+		if (statusOrTopologyChanged) {
+			this.syncRemoteMachines();
+		}
 	}
 
 	async loadComputers() {
@@ -2328,8 +2465,22 @@ export class LatticeStore {
 		}
 	}
 
+	openSettings(page: SettingsPageId = 'appearance') {
+		this.settingsInitialPage = page;
+		this.settingsModalOpen = true;
+	}
+
+	closeSettings() {
+		this.settingsModalOpen = false;
+	}
+
 	setTheme(mode: 'dark' | 'light') {
 		this.theme = mode;
+		if (latticeSettings.effectiveTheme !== mode) {
+			latticeSettings.update('themeMode', mode);
+		} else {
+			latticeSettings.applyToDocument();
+		}
 		if (typeof document !== 'undefined') {
 			document.documentElement.dataset.theme = mode;
 			document.documentElement.classList.toggle('dark', mode === 'dark');
@@ -2477,6 +2628,7 @@ export class LatticeStore {
 
 	selectWorkspace(workspaceId: string) {
 		this.commitSelection(workspaceId);
+		void this.refreshActiveHostMetrics();
 	}
 
 	selectTab(workspaceId: string, tabId: string) {

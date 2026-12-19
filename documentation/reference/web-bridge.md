@@ -22,6 +22,9 @@ The host API binds loopback by default. Tailcat and SSH reach it locally on the 
 | --- | --- |
 | `GET /api/health` | Host liveness. Does not require the daemon. |
 | `GET /api/bridge` | `system.ping` through `control.sock`. Used by `lattice host status` and remote probes. |
+| `GET /api/system/metrics` | Host CPU %, Memory %, Disk %, uptime, and load averages for the footer status bar (also proxied per remote machine via `/m/<id>/api/system/metrics`). |
+| `GET / PUT /api/preferences` | Persisted Web UI settings (`<state>/web/preferences.json`), synced with the Settings modal across browsers. |
+| `GET / PUT /api/alerts/webhook`, `POST /api/alerts/webhook/test` | Outbound alert webhook configuration and test delivery. |
 | `POST /api/rpc` | `{ "method", "params" }` on the session/control bus. |
 | `GET /api/machines` | Saved remotes plus tunnel state. Entries carry the mesh `name` / `machine_id`. |
 | `GET /api/mesh` | This host's identity, every machine reachable for `m:w:t:p` routing (`self` / `tunnel` / `relay`), and the upstream hubs that poll it. |

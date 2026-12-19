@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	createPasteDeduper,
 	decodeOsc52Payload,
 	extractClipboardFiles,
 	formatFileSize,
@@ -160,4 +161,41 @@ test('extractClipboardFiles and shouldPreferClipboardFiles handle images, files,
 	assert.equal(formatFileSize(512), '512 B');
 	assert.equal(formatFileSize(2048), '2.0 KB');
 	assert.equal(formatFileSize(3 * 1024 * 1024), '3.0 MB');
+});
+
+test('multi-MIME single copied image collapses to one PNG and repeat paste deduper blocks rapid duplicates', () => {
+	const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+	const tiffBytes = new Uint8Array([0x49, 0x49, 0x2a, 0x00, 4, 5, 6, 7]);
+	const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 8, 9]);
+	const fTiff = new File([tiffBytes], 'image.tiff', { type: 'image/tiff', lastModified: 1000 });
+	const fJpg = new File([jpgBytes], 'image.jpg', { type: 'image/jpeg', lastModified: 1001 });
+	const fPng = new File([pngBytes], 'image.png', { type: 'image/png', lastModified: 1002 });
+
+	const collapsed = extractClipboardFiles({
+		items: [
+			{ kind: 'file', getAsFile: () => fTiff },
+			{ kind: 'file', getAsFile: () => fJpg },
+			{ kind: 'file', getAsFile: () => fPng }
+		],
+		files: [fTiff, fJpg, fPng]
+	});
+	assert.equal(collapsed.length, 1);
+	assert.equal(collapsed[0].type, 'image/png');
+
+	const a = new File([pngBytes], 'diagram-a.png', { type: 'image/png' });
+	const b = new File([jpgBytes], 'diagram-b.jpg', { type: 'image/jpeg' });
+	const multi = extractClipboardFiles({
+		items: [
+			{ kind: 'file', getAsFile: () => a },
+			{ kind: 'file', getAsFile: () => b }
+		],
+		files: [a, b]
+	});
+	assert.equal(multi.length, 2);
+
+	const isDup = createPasteDeduper(650);
+	assert.equal(isDup([fPng], 10_000), false);
+	assert.equal(isDup([fPng], 10_200), true);
+	assert.equal(isDup([fPng], 10_649), true);
+	assert.equal(isDup([fPng], 10_700), false);
 });

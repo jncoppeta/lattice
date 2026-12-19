@@ -69,14 +69,52 @@
 				run: () => lattice.toggleTheme()
 			},
 			{
-				id: 'act-tunnel',
-				label: 'Add computer (SSH or Tailcat)',
-				hint: 'ssh / tailcat',
-				group: 'Actions',
+				id: 'act-settings',
+				label: 'Settings',
+				hint: 'Ctrl+Shift+,',
+				group: 'Settings',
+				icon: 'workspace',
+				run: () => lattice.openSettings('appearance')
+			},
+			{
+				id: 'act-settings-appearance',
+				label: 'Settings: Appearance, themes & fonts',
+				hint: 'dark / light / palette',
+				group: 'Settings',
+				icon: 'workspace',
+				run: () => lattice.openSettings('appearance')
+			},
+			{
+				id: 'act-settings-terminal',
+				label: 'Settings: Terminal & GPU renderer',
+				hint: 'webgl2 / scrollback',
+				group: 'Settings',
+				icon: 'shell',
+				run: () => lattice.openSettings('terminal')
+			},
+			{
+				id: 'act-settings-usage',
+				label: 'Settings: Usage & plan limits',
+				hint: 'quotas / providers',
+				group: 'Settings',
+				icon: 'workspace',
+				run: () => lattice.openSettings('usage')
+			},
+			{
+				id: 'act-settings-runtime',
+				label: 'Settings: Runtime & network ports',
+				hint: 'port 3478 / tailcat host',
+				group: 'Settings',
 				icon: 'tunnel',
-				run: () => {
-					lattice.addComputerOpen = true;
-				}
+				run: () => lattice.openSettings('runtime')
+			},
+			{
+				id: 'act-tunnel',
+				label: 'Settings: PCs & devices (Add computer)',
+				hint: 'ssh / tailcat / devices',
+				group: 'Settings',
+				icon: 'tunnel',
+				run: () => lattice.openSettings('environments')
 			}
 		];
 

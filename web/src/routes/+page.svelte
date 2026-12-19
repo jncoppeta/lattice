@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { PanelLeft, ZoomIn, ZoomOut } from 'lucide-svelte';
+	import { Monitor, PanelLeft, ZoomIn, ZoomOut } from 'lucide-svelte';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import PaneView from '$lib/components/PaneView.svelte';
 	import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
@@ -10,6 +10,7 @@
 	import type { Tab, WorkspaceItem } from '$lib/types';
 	import { attachViewportTracker } from '$lib/terminal/viewport';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import { latticeSettings } from '$lib/state/settings.svelte';
 
 	let splitRootEl: HTMLDivElement | null = null;
 	let activeDragHandle = $state<string | null>(null);
@@ -225,15 +226,22 @@
 	}
 
 	function handleGlobalKeydown(e: KeyboardEvent) {
-		if ((e.ctrlKey || e.metaKey) && (e.key === '.' || e.key.toLowerCase() === 'k')) {
+		if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === ',') {
+			e.preventDefault();
+			if (lattice.settingsModalOpen) lattice.closeSettings();
+			else lattice.openSettings('appearance');
+		} else if ((e.ctrlKey || e.metaKey) && (e.key === '.' || e.key.toLowerCase() === 'k')) {
 			e.preventDefault();
 			lattice.paletteOpen = !lattice.paletteOpen;
 		} else if (e.key === 'Escape') {
 			const hadOverlay = Boolean(
 				lattice.contextMenu ||
 					lattice.promptDialog ||
+					lattice.settingsModalOpen ||
+					lattice.networkSettingsOpen ||
 					lattice.managingComputerId ||
 					lattice.devicesModalOpen ||
+					lattice.watchModalOpen ||
 					lattice.paletteOpen ||
 					lattice.addComputerOpen ||
 					(lattice.isMobile && lattice.sidebarOpen)
@@ -244,6 +252,8 @@
 			}
 			if (lattice.contextMenu) lattice.closeContextMenu();
 			if (lattice.promptDialog) lattice.closePromptDialog();
+			if (lattice.settingsModalOpen) lattice.closeSettings();
+			if (lattice.networkSettingsOpen) lattice.networkSettingsOpen = false;
 			if (lattice.managingComputerId) lattice.closeMachineModal();
 			if (lattice.devicesModalOpen) lattice.closeDevicesModal();
 			if (lattice.watchModalOpen) lattice.closeWatchModal();
@@ -657,13 +667,36 @@
 				{/each}
 			</div>
 
-			<!-- Clean theme-matched bottom frame bar aligned with sidebar utility bar -->
+			<!-- Clean Ovis-style bottom frame bar: Host › Workspace, CPU/Memory/Disk, m:w:t:p target & zoom -->
 			<footer
 				data-bottom-bar
-				class="hidden h-9 shrink-0 items-center justify-between border-t border-border-subtle bg-panel px-4 font-mono text-[11px] text-ink-dim select-none md:flex"
+				class="hidden h-9 shrink-0 items-center justify-between gap-4 border-t border-border-subtle bg-panel px-4 font-mono text-[11px] text-ink-dim select-none tabular-nums md:flex"
 			>
 				<div class="flex min-w-0 items-center gap-2.5 truncate">
-					<span class="text-ink-muted">{lattice.activeTargetCode}</span>
+					<span class="flex shrink-0 items-center gap-1.5 text-ink-muted" data-footer-host>
+						<Monitor class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
+						<span class="font-sans font-medium text-ink">{lattice.activeHostDisplayName}</span>
+						<span class="text-ink-dim">›</span>
+						<span class="font-sans text-ink-muted">{lattice.activeWorkspace.name}</span>
+					</span>
+					{#if latticeSettings.data.pcLoadInFooter && lattice.activeHostMetrics}
+						{@const hm = lattice.activeHostMetrics}
+						<span class="hidden shrink-0 items-center gap-1.5 text-ink-dim lg:inline-flex" data-footer-host-metrics>
+							{#if hm.cpu_percent !== null}
+								<span>CPU {hm.cpu_percent}%</span>
+							{/if}
+							{#if hm.memory_percent !== null}
+								<span>·</span>
+								<span>Memory {hm.memory_percent}%</span>
+							{/if}
+							{#if hm.disk_percent !== null}
+								<span>·</span>
+								<span>Disk {hm.disk_percent}%</span>
+							{/if}
+						</span>
+					{/if}
+					<span class="text-border-strong">|</span>
+					<span class="shrink-0 text-ink-muted" data-footer-target>{lattice.activeFullAddress}</span>
 					<span>·</span>
 					<span class="truncate">{lattice.activePane.model}</span>
 				</div>
@@ -702,6 +735,15 @@
 		</main>
 	</div>
 
+	{#if lattice.settingsModalOpen}
+		{#await import('$lib/components/SettingsModal.svelte') then { default: SettingsModal }}
+			<SettingsModal
+				open={lattice.settingsModalOpen}
+				initialPage={lattice.settingsInitialPage}
+				onClose={() => lattice.closeSettings()}
+			/>
+		{/await}
+	{/if}
 	{#if lattice.paletteOpen}
 		{#await import('$lib/components/CommandPalette.svelte') then { default: CommandPalette }}
 			<CommandPalette />

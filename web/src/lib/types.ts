@@ -83,6 +83,9 @@ export interface Computer {
 	status?: MachineHealthStatus;
 	daemonOk?: boolean;
 	latencyMs?: number | null;
+	direct?: boolean | null;
+	peerEndpoint?: string | null;
+	derpRegion?: string | null;
 	lastError?: string | null;
 	retryInMs?: number | null;
 	retryDeadlineAt?: number | null;

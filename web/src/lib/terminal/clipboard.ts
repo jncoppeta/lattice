@@ -80,10 +80,23 @@ const MIME_TO_EXT: Record<string, string> = {
 	'text/csv': 'csv'
 };
 
+const GENERIC_CLIPBOARD_IMAGE_NAME_RE = /^(?:|image|clipboard|paste|pasted[-_ ]?image|screenshot|bitmap|picture)(?:\.[a-z0-9]+)?$/i;
+const IMAGE_MIME_PRIORITY: Record<string, number> = {
+	'image/png': 5,
+	'image/webp': 4,
+	'image/jpeg': 3,
+	'image/jpg': 3,
+	'image/gif': 2,
+	'image/bmp': 1,
+	'image/tiff': 0
+};
+
 /**
  * Extract every attached/pasted File from a ClipboardEvent's DataTransfer, inspecting both
  * `clipboardData.items` (where browsers & screenshot tools expose pasted images) and
- * `clipboardData.files`, deduplicated and with synthesized filenames when unnamed.
+ * `clipboardData.files`, deduplicated (without fragile `lastModified` timestamps) and
+ * collapsing multi-MIME representations of a single copied image (e.g. PNG + TIFF/JPEG)
+ * so one copied image NEVER uploads or pastes twice.
  */
 export function extractClipboardFiles(
 	clipboardData: Pick<DataTransfer, 'items' | 'files'> | null | undefined
@@ -94,15 +107,18 @@ export function extractClipboardFiles(
 
 	const pushFile = (file: File | null | undefined) => {
 		if (!file) return;
-		const key = `${file.name}|${file.size}|${file.type}|${file.lastModified}`;
+		const normName = (file.name || '').trim().toLowerCase();
+		const normType = (file.type || '').toLowerCase();
+		// Never include `file.lastModified`: browsers mint a fresh timestamp per `getAsFile()` call.
+		const key = `${normName}|${file.size}|${normType}`;
 		if (seen.has(key)) return;
 		seen.add(key);
 		if (file.name && file.name.trim()) {
 			collected.push(file);
 			return;
 		}
-		const ext = MIME_TO_EXT[file.type.toLowerCase()] || 'bin';
-		const fallbackName = file.type.startsWith('image/') ? `clipboard.${ext}` : `pasted-file.${ext}`;
+		const ext = MIME_TO_EXT[normType] || 'bin';
+		const fallbackName = normType.startsWith('image/') ? `clipboard.${ext}` : `pasted-file.${ext}`;
 		if (typeof File !== 'undefined') {
 			collected.push(new File([file], fallbackName, { type: file.type || 'application/octet-stream' }));
 		} else {
@@ -110,10 +126,6 @@ export function extractClipboardFiles(
 		}
 	};
 
-	// `items` and `files` are two views of the SAME clipboard payload. Each `getAsFile()` /
-	// `files[i]` access mints a fresh File whose `lastModified` is "now", so cross-source dedupe by
-	// timestamp is unreliable (one image would intermittently upload twice). Use `items` when it
-	// yields any files and fall back to `files` only when it does not.
 	const items = clipboardData.items;
 	if (items && items.length > 0) {
 		for (let i = 0; i < items.length; i++) {
@@ -131,7 +143,54 @@ export function extractClipboardFiles(
 		}
 	}
 
+	// Single copied image exposed under multiple MIME types (macOS/Electron/Wayland/Chrome "Copy image"):
+	// when every item is a generic clipboard image (e.g. `image.png` + `image.tiff` or `clipboard.png` + `clipboard.jpg`),
+	// keep ONLY the single highest-priority lossless raster so it never double-pastes.
+	if (
+		collected.length > 1 &&
+		collected.every(
+			(f) =>
+				(f.type || '').toLowerCase().startsWith('image/') &&
+				GENERIC_CLIPBOARD_IMAGE_NAME_RE.test((f.name || '').trim())
+		)
+	) {
+		const distinctMimes = new Set(collected.map((f) => (f.type || '').toLowerCase()));
+		const sameStem =
+			distinctMimes.size > 1 ||
+			collected.every((f) => (f.name || '').toLowerCase() === (collected[0].name || '').toLowerCase());
+		if (sameStem) {
+			collected.sort(
+				(a, b) =>
+					(IMAGE_MIME_PRIORITY[(b.type || '').toLowerCase()] ?? -1) -
+					(IMAGE_MIME_PRIORITY[(a.type || '').toLowerCase()] ?? -1)
+			);
+			return [collected[0]];
+		}
+	}
+
 	return collected;
+}
+
+/**
+ * Short-window identical-file signature guard so OS key-repeat, Wayland/RDP double
+ * dispatch, or accidental double-click never uploads the same pasted image twice.
+ */
+export function createPasteDeduper(windowMs = 600) {
+	let lastSig = '';
+	let lastAt = 0;
+	return (files: File[], now = Date.now()): boolean => {
+		if (!files || files.length === 0) return false;
+		const sig = files
+			.map((f) => `${(f.name || '').toLowerCase()}|${f.size}|${(f.type || '').toLowerCase()}`)
+			.sort()
+			.join(';');
+		if (sig && sig === lastSig && now - lastAt < windowMs) {
+			return true; // duplicate within guard window
+		}
+		lastSig = sig;
+		lastAt = now;
+		return false;
+	};
 }
 
 /**

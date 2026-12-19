@@ -794,7 +794,7 @@
 	}
 
 	function handlePaste(e: ClipboardEvent) {
-		if (!activeVisible || !focused || !e.clipboardData) return;
+		if (e.defaultPrevented || !activeVisible || !focused || !e.clipboardData) return;
 		const target = e.target as HTMLElement | null;
 		if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA') return;
 		const files = extractClipboardFiles(e.clipboardData);

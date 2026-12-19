@@ -112,6 +112,26 @@ export function remapFgRgbForLight(r: number, g: number, b: number): [number, nu
 	return hslToRgb(h, mappedS, mappedL);
 }
 
+const fgRemapCache = new Map<number, [number, number, number]>();
+const bgRemapCache = new Map<number, [number, number, number]>();
+const MAX_REMAP_CACHE = 2048;
+
+function remapRgbCached(
+	r: number,
+	g: number,
+	b: number,
+	isBg: boolean
+): [number, number, number] {
+	const key = ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff);
+	const cache = isBg ? bgRemapCache : fgRemapCache;
+	const hit = cache.get(key);
+	if (hit) return hit;
+	const out = isBg ? remapBgRgbForLight(r, g, b) : remapFgRgbForLight(r, g, b);
+	if (cache.size >= MAX_REMAP_CACHE) cache.clear();
+	cache.set(key, out);
+	return out;
+}
+
 /**
  * Remap explicit dark-theme SGR escape sequences in a raw PTY chunk for Light Mode.
  * Fast path: returns `chunk` untouched when no `\x1b[` escape is present.
@@ -141,8 +161,7 @@ export function remapAnsiForLightMode(chunk: string): string {
 				const g = Number(raw[i + 3]);
 				const b = Number(raw[i + 4]);
 				if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
-					const [nr, ng, nb] =
-						code === 48 ? remapBgRgbForLight(r, g, b) : remapFgRgbForLight(r, g, b);
+					const [nr, ng, nb] = remapRgbCached(r, g, b, code === 48);
 					out.push(String(code), '2', String(nr), String(ng), String(nb));
 					if (nr !== r || ng !== g || nb !== b) changed = true;
 					i += 4;
@@ -155,12 +174,9 @@ export function remapAnsiForLightMode(chunk: string): string {
 				const idx = Number(raw[i + 2]);
 				const rgb = Number.isFinite(idx) ? xterm256ToRgb(idx) : null;
 				if (rgb) {
-					const [nr, ng, nb] =
-						code === 48
-							? remapBgRgbForLight(rgb[0], rgb[1], rgb[2])
-							: remapFgRgbForLight(rgb[0], rgb[1], rgb[2]);
+					const [nr, ng, nb] = remapRgbCached(rgb[0], rgb[1], rgb[2], code === 48);
 					out.push(String(code), '2', String(nr), String(ng), String(nb));
-					changed = true;
+					if (nr !== rgb[0] || ng !== rgb[1] || nb !== rgb[2]) changed = true;
 					i += 2;
 					continue;
 				}
