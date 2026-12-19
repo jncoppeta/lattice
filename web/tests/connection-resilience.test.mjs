@@ -76,10 +76,10 @@ test('createMachineSupervisor supervises Tailcat/SSH tunnels with 2-strike hyste
 				mode: 'tailcat',
 				tailcat: 'tcMockAddr12345678901234567890',
 				local_port: 19331,
-				remote_port: 7330
+				remote_port: 3478
 			}
 		],
-		localBridgeUrl: 'http://127.0.0.1:7327',
+		localBridgeUrl: 'local://latticed',
 		spawnFn: mockSpawn,
 		now: () => fakeNow,
 		probeHealth: async () => ({
@@ -98,7 +98,7 @@ test('createMachineSupervisor supervises Tailcat/SSH tunnels with 2-strike hyste
 		mode: 'tailcat',
 		tailcat: 'tcMockAddr12345678901234567890',
 		local_port: 19331,
-		remote_port: 7330
+		remote_port: 3478
 	})
 	assert.equal(spawned.length, 1)
 	assert.equal(spawned[0].args[0], 'tailcat')
@@ -160,7 +160,7 @@ test('ResilientWebSocket stops retrying on permanent close code 4004 and correla
 
 	const states = []
 	const client = new ResilientWebSocket({
-		getUrl: () => 'ws://127.0.0.1:7330/ws/raw?seat_id=pane-9',
+		getUrl: () => 'ws://127.0.0.1:3478/ws/raw?seat_id=pane-9',
 		onMessage: () => {},
 		onStateChange: (s) => states.push(s.state),
 		WebSocketImpl: MockWs

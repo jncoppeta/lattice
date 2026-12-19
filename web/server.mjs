@@ -77,6 +77,7 @@ import {
 	resolveListenPort,
 	writeNetworkSettings
 } from './lattice-ports.mjs'
+import { ensureLocalDaemon } from './ensure-daemon.mjs'
 
 // The SvelteKit UI is optional. The all-in-one `lattice` CLI runs this server
 // headless (LATTICE_HEADLESS=1) as the host that remote Web UIs connect to over
@@ -2344,8 +2345,13 @@ process.on('exit', () => {
 	machineSupervisor.stopAll()
 })
 
+const daemon = await ensureLocalDaemon()
+if (daemon.timedOut) {
+	console.warn('lattice: continuing without a live daemon; RPCs will retry')
+}
+
 server.listen(port, bindHost, () => {
 	console.log(
-		`lattice ui http://${bindHost}:${port} (scope=${bindScope}${webSocketPath ? `, uds=${webSocketPath}` : ''})`
+		`lattice ui http://${bindHost}:${port} (scope=${bindScope}${webSocketPath ? `, uds=${webSocketPath}` : ''}${daemon.started ? ', daemon=started' : daemon.skipped ? ', daemon=systemd' : ', daemon=up'})`
 	)
 })

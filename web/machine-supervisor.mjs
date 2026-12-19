@@ -23,6 +23,8 @@ const OFFLINE_AFTER_MS = 12_000
 const RETRY_RATE_FLOOR_MS = 2_000
 const MAX_BACKOFF_MS = 60_000
 const BASE_BACKOFF_MS = 1_000
+/** Old lattice-web (7327) and lattice-ui (7330) ports. Dual-forward 3478 while remotes migrate. */
+const LEGACY_REMOTE_PORTS = new Set([7327, 7330])
 
 export function computeMachineBackoffMs(attempts, rand = Math.random) {
 	const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, Math.min(Math.max(0, attempts), 6)))
@@ -347,7 +349,7 @@ export function createMachineSupervisor({
 		rt.runtimeLocalPort = localPort
 		const remotePort = Number(machine.remote_port) || DEFAULT_LATTICE_PORT
 		let webLocalPort = null
-		if (remotePort === 7327) {
+		if (LEGACY_REMOTE_PORTS.has(remotePort) && remotePort !== DEFAULT_LATTICE_PORT) {
 			try {
 				webLocalPort = await allocateFreePort()
 			} catch {
@@ -450,7 +452,7 @@ export function createMachineSupervisor({
 
 		const remotePort = Number(machine.remote_port) || DEFAULT_LATTICE_PORT
 		let webLocalPort = null
-		if (remotePort === 7327) {
+		if (LEGACY_REMOTE_PORTS.has(remotePort) && remotePort !== DEFAULT_LATTICE_PORT) {
 			try {
 				webLocalPort = await allocateFreePort()
 			} catch {

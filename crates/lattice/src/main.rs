@@ -25,8 +25,8 @@ const LATTICE_CLI_SKILL: &str = include_str!("../../../skills/lattice/SKILL.md")
 #[command(
     name = "lattice",
     version,
-    about = "Lattice in one binary: CLI, TUI, daemon (`lattice daemon`), Tailcat, and the host API remote Web UIs connect to. Bare `lattice` auto-starts the daemon and opens the TUI.",
-    after_help = "Remote access (only this binary is needed on the remote computer):\n  lattice tailcat serve                Make this computer reachable from a Lattice Web UI anywhere; prints a tc... address\n  lattice tailcat serve --port <N>     Same, listening on port N instead of 3478 (set the same port in the Web UI)\n  lattice host status                  Is the daemon + host API running on this computer?\n  lattice tailcat stop; lattice host stop   Stop the tunnel, then the host API\n  lattice daemon <start|stop|status|version>   The daemon, built into this binary\n\nMulti-Agent Quickstart (zero target IDs needed — auto-detects who you are & excludes self):\n  lattice agents                       List all live coding agents across tabs/workspaces\n  lattice whoami                       Identify your own pane & list available peer agents\n  lattice ask <agent> \"<question>\"     Ask codex/opencode/claude/grok/other & get clean reply\n  lattice tell <agent> \"<message>\"     Send async message (recipient replies via `lattice reply`)\n  lattice reply \"<answer>\"             Instant <1ms reply back to whoever last messaged you\n  lattice inbox                        Read messages sent to your pane (--clear to drain)"
+    about = "CLI, TUI, and daemon in one binary. Bare `lattice` auto-starts the daemon and opens the TUI. The Web UI (web/, port 3478) is the browser client of that daemon.",
+    after_help = "Daemon (process name latticed):\n  lattice daemon start|stop|status|version\n\nReach this computer from a Web UI:\n  lattice tailcat serve              Daemon + host API + Tailcat; prints a tc... address\n  lattice host start                 Daemon + host API for SSH\n\nAgents (auto-detects you, excludes self):\n  lattice agents | whoami | ask <agent> \"...\" | tell <agent> \"...\" | reply \"...\""
 )]
 struct Cli {
     /// Runtime directory holding the daemon and session sockets (control.sock, pty.sock, bus.sock)
@@ -233,19 +233,19 @@ enum Commands {
         #[command(subcommand)]
         action: MachinesAction,
     },
-    /// Expose or join Lattice hosts over Tailcat (WireGuard + DERP, no account needed)
-    #[command(alias = "tc", after_help = "On the computer you want to reach (only `lattice` is needed there):\n  lattice tailcat serve        Prints a tc... address; paste it into the Web UI (Add computer > Tailcat)\n\nPorts: the host API listens on TCP 127.0.0.1:3478 (change with --port / --web-port).\nTailcat's UDP traffic prefers port 3478 (LATTICE_TAILCAT_UDP_PORT overrides; 0 = random)\nand falls back to the DERP relay over HTTPS when UDP is blocked.")]
+    /// Expose or join Lattice hosts over Tailcat (starts the daemon + host API)
+    #[command(alias = "tc", after_help = "On the computer you want to reach:\n  lattice tailcat serve        Daemon + host API on 127.0.0.1:3478 + Tailcat; prints a tc... address\n                               Paste it into the Web UI (Add computer > Tailcat).\n  --port / --web-port          Host API port (default 3478).")]
     Tailcat {
         #[command(subcommand)]
         action: TailcatAction,
     },
-    /// Run the daemon + host API that remote Web UIs connect to (no Tailcat; see `lattice tailcat serve`)
-    #[command(after_help = "The host API listens on 127.0.0.1:<port> (default 3478). Remote Web UIs reach it through a Tailcat or SSH forward to that port on this computer.\n\nExamples:\n  lattice host                       Start the daemon and host API on 127.0.0.1:3478 (same as `lattice host start`)\n  lattice host start --port 4000     Use port 4000; set the same remote port in the Web UI\n  lattice host status                Show whether the daemon and host API are running\n  lattice host stop                  Stop the host API (the daemon keeps running; `lattice daemon stop` stops it)")]
+    /// Daemon + host API for SSH remotes (Tailcat: `lattice tailcat serve`)
+    #[command(after_help = "Starts the daemon (if needed) and the host API on 127.0.0.1:<port> (default 3478).\nSSH remotes forward to that port. Full Web UI is web/ on the same port.\n\n  lattice host start [--port N]\n  lattice host status\n  lattice host stop                 Stops the host API; daemon keeps running")]
     Host {
         #[command(subcommand)]
         action: Option<HostAction>,
     },
-    /// The Lattice daemon, built into this binary (start, stop, status, version)
+    /// Start, stop, status, or version the bundled daemon (process name latticed)
     #[command(disable_help_flag = true)]
     Daemon {
         /// Arguments passed to the daemon, e.g. `start --load-examples`
@@ -1185,8 +1185,8 @@ enum HostAction {
 enum TailcatAction {
     /// Show live host Tailcat server status, tc... address, and embedded engine version
     Status,
-    /// Expose this computer to Lattice Web UIs anywhere: starts the daemon, the host API, and Tailcat (only the lattice CLI is needed)
-    #[command(alias = "start", alias = "up", alias = "connect", after_help = "Starts (if not already running) the daemon and the host API on 127.0.0.1:<port>, keeps a Tailcat\ntunnel up in the background, prints the tc... address, and returns. The address stays the same\nacross restarts unless you pass --regenerate.\n\nExamples:\n  lattice tailcat serve                  Default port 3478\n  lattice tailcat serve --port 4000      Web UI must use remote port 4000 for this computer\n  lattice tailcat serve --standalone     Keep the tunnel in the foreground (Ctrl-C to stop)\n  lattice tailcat serve --regenerate     Rotate to a new tc... address")]
+    /// Start the daemon, host API, and Tailcat; print a tc... address for the Web UI
+    #[command(alias = "start", alias = "up", alias = "connect", after_help = "Runs in the background (daemon + host API + Tailcat). Address stays the same unless --regenerate.\n\n  lattice tailcat serve                  Default port 3478\n  lattice tailcat serve --port 4000      Web UI uses --remote-port 4000 for this computer\n  lattice tailcat serve --standalone     Foreground (Ctrl-C to stop)\n  lattice tailcat serve --regenerate     New tc... address")]
     Serve {
         /// Rotate the host Tailcat key and generate a fresh tc... address
         #[arg(long)]

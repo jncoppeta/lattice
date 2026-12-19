@@ -1,11 +1,7 @@
 {
-  "updated": "2026-12-18",
+  "updated": "2026-12-19",
   "how": "Add objects to work. Each needs a unique id and a requirement. When a task or test is verified, remove it from work and append a one-line result to done.",
   "work": [
-    {
-      "id": "hardened-image",
-      "requirement": "Build the UI container with Depot as a small non-root image and check it for high vulnerabilities before it is the running image."
-    },
     {
       "id": "opentunnel-remote",
       "requirement": "Replace SSH for remote computers. The operator pastes an OpenTunnel token once. The tunnel stays up on port 443, reconnects until closed, and the seat WebSocket streams through it as a real connection, not a poll."
@@ -13,13 +9,21 @@
     {
       "id": "post-quantum-gap",
       "requirement": "Do not describe the OpenTunnel path as post-quantum. The protocol identity is P-256 ECDSA and the server handshake measured in its docs is X25519. Leave this item until a primary source adds a post-quantum or hybrid KEM for the tunnel."
-    },
-    {
-      "id": "rust-cli-rebuild-depot",
-      "requirement": "Rebuild and install the updated Rust latticed and lattice CLI binaries (w:t:p session.pane.*/session.workspace.*/session.tab.* RPCs and `lattice pane`/`workspace`/`tab` subcommands already implemented in crates/latticed, crates/lattice-web, and crates/lattice) once Depot unblocks ahash@0.8.17 (VULN_POLICY) or jsonschema is swapped."
     }
   ],
   "done": [
+    {
+      "id": "all-in-one-cli-host",
+      "result": "2026-12-19: ADR-0022. lattice binary packages the daemon (`lattice daemon`) and a headless host API. Retired crates/lattice-web, latticed.service, lattice-ui on :7330, and the lattice-web Docker sidecar. Host units are deploy/systemd/lattice.service + lattice-ui.service on 127.0.0.1:3478."
+    },
+    {
+      "id": "hardened-image",
+      "result": "2026-12-19: Retired. The running UI is web/server.mjs on the host (lattice-ui.service), not a lattice-web container."
+    },
+    {
+      "id": "rust-cli-rebuild-depot",
+      "result": "2026-12-18: cargo build -p lattice succeeded (build 15). 2026-12-19: latticed binary removed; install ~/.local/bin/lattice and symlink latticed -> lattice."
+    },
     {
       "id": "herdr-ovis-research",
       "result": "2026-12-17: reports/lattice-herdr-ovis-control.md. herdr-web-ui is the old name of Ovis. latticed owns the sockets; a same-user loopback bridge is the web peer."

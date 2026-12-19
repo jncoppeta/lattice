@@ -17,7 +17,7 @@ use crate::{StartOptions, run_daemon_foreground};
 #[command(
     name = "lattice daemon",
     version,
-    about = "Lattice daemon, built into the lattice binary (run it as `lattice daemon <command>`)"
+    about = "Lattice daemon (`lattice daemon <command>`). Process name latticed."
 )]
 struct Cli {
     #[command(subcommand)]

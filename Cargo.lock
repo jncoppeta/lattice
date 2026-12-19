@@ -1095,20 +1095,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lattice-web"
-version = "0.1.0"
-dependencies = [
- "clap",
- "lattice-core",
- "lattice-ipc",
- "latticed",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "latticed"
 version = "0.1.0"
 dependencies = [

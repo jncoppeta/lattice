@@ -23,17 +23,19 @@ Lattice needs the same control path: a browser on this machine, and a browser re
 
 Chosen option: **1. One Lattice repo, two processes**, because Lattice already splits daemon and client inside one Cargo workspace, and Ovis is a second repo only because it is its own product. The web UI is optional in the same way remote backup is optional: `latticed` and `lattice` run with it absent (`CON-01`, `CON-10`).
 
+Implementation ([ADR-0022](./0022-all-in-one-cli-host.md)): the browser peer is `web/server.mjs` (SvelteKit Web UI on port 3478; a headless copy is embedded in `lattice`). The `lattice-web` crate is retired.
+
 ### Consequences
 
 * **Good**, because browsers can drive a live daemon and reach another computer without a hosted relay, and closing the browser does not stop a seat (`CON-03`).
-* **Bad / Trade-off**, because a remote computer must already be running `lattice-web` on loopback before the SSH forward can attach. There is no account relay.
+* **Bad / Trade-off**, because a remote computer must already be running the host API on loopback (`lattice host start` or `lattice tailcat serve`) before the forward can attach. There is no account relay.
 
 ### Invariants Enforced
 
 * `latticed` remains the only owner of PTYs, execution, and both sockets (`CON-02`).
-* `lattice-web` runs as the same user as `latticed`, reads `control.token` itself, and sends `auth.hello` with role `tui`. Browsers never receive `control.token`, `control.sock`, or `pty.sock`.
-* `lattice-web` binds a loopback address only. A direct loopback client may drive. A reverse proxy (`X-Forwarded-For` or a non-loopback `Host`) is admitted only when `LATTICE_WEB_TOKEN` is configured and presented. That token is not forwarded to a remote bridge.
-* A remote Lattice is reached by `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote lattice-web>`. The connection server proxies HTTP and WebSocket only as far as that forward.
+* The Web UI / host runs as the same user as the daemon, reads `control.token` itself, and sends `auth.hello` with role `tui`. Browsers never receive `control.token`, `control.sock`, or `pty.sock`.
+* The host binds a loopback address only. Tailcat and SSH reach it locally on that computer.
+* A remote Lattice is reached by Tailcat or by `ssh -N -L 127.0.0.1:<local>:127.0.0.1:3478`. The connection server proxies HTTP and WebSocket only as far as that forward.
 * A container may reverse-proxy the loopback port. It is not required, and it does not receive the runtime directory.
 * Watch clients may read. The bridge drops their input, resize, and drive RPCs. The socket still has roles `tui`, `cli`, and `adapter` (`ADR-0013`).
 * Transcripts, graphs, escalations, and approvals come from `control.sock`, not from harness files on disk (`CON-09`).

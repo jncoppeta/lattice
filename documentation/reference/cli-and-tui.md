@@ -1,8 +1,8 @@
-# CLI & TUI Reference (`latticed` & `lattice`) (v1)
+# CLI & TUI Reference (`lattice`) (v1)
 
 **Status:** Draft v1 (Active Reference — Stage 1 CLI Implemented; Stage 2 Interactive TUI Specified)  
-**Binaries:** `latticed` (authoritative local daemon) and `lattice` (detachable TUI & CLI client)  
-**Governing ADRs:** [ADR-0001](../decisions/0001-local-first-daemon-and-tui.md), [ADR-0008](../decisions/0008-proposed-implementation-stack.md), [ADR-0012](../decisions/0012-nested-bundle-semantics-and-step-graph.md), [ADR-0013](../decisions/0013-local-socket-protocol-and-auth.md), [ADR-0019](../decisions/0019-pure-rust-terminal-emulation-stack.md)
+**Binaries:** `lattice` (CLI, TUI, and daemon). There is no separate `latticed` binary.  
+**Governing ADRs:** [ADR-0001](../decisions/0001-local-first-daemon-and-tui.md), [ADR-0008](../decisions/0008-proposed-implementation-stack.md), [ADR-0012](../decisions/0012-nested-bundle-semantics-and-step-graph.md), [ADR-0013](../decisions/0013-local-socket-protocol-and-auth.md), [ADR-0019](../decisions/0019-pure-rust-terminal-emulation-stack.md), [ADR-0022](../decisions/0022-all-in-one-cli-host.md)
 
 ---
 

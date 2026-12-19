@@ -12,6 +12,7 @@
 		X
 	} from 'lucide-svelte';
 	import type { ComputerStatus, HostTailcatStatus } from '$lib/types';
+	import { DEFAULT_LATTICE_PORT } from '$lib/ports';
 	import { copyToClipboard } from '$lib/terminal/clipboard';
 	import { lattice } from '$lib/state/lattice.svelte';
 
@@ -299,7 +300,7 @@
 						<div class="flex items-center justify-between gap-2">
 							<span class="text-ink-dim">Forwarded port</span>
 							<span class="font-mono text-ink-muted">
-								127.0.0.1:{status.local_port} → :{status.remote_port ?? 7327}
+								127.0.0.1:{status.local_port} → :{status.remote_port ?? DEFAULT_LATTICE_PORT}
 							</span>
 						</div>
 					{/if}

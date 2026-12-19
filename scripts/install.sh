@@ -45,8 +45,10 @@ mv -f "${PREFIX}/lattice.new" "${PREFIX}/lattice"
 
 echo "Installed ${PREFIX}/lattice."
 if [ -e "${PREFIX}/latticed" ] || [ -L "${PREFIX}/latticed" ]; then
-  echo "Note: ${PREFIX}/latticed is from an older install and is no longer needed (lattice daemon replaces it)."
+  ln -sfn "${PREFIX}/lattice" "${PREFIX}/latticed"
+  echo "Note: ${PREFIX}/latticed now points at lattice (lattice daemon replaces the old binary)."
 fi
+echo "This machine's systemd units: sudo scripts/install-host.sh"
 case ":${PATH}:" in
   *":${PREFIX}:"*) ;;
   *) echo "Add ${PREFIX} to your PATH." ;;

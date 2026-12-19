@@ -1,73 +1,44 @@
 # Web Bridge Reference
 
 **Status:** Draft v1 (Active)
-**Governing ADR:** [ADR-0021](../decisions/0021-optional-web-bridge.md)
+**Governing ADRs:** [ADR-0021](../decisions/0021-optional-web-bridge.md), [ADR-0022](../decisions/0022-all-in-one-cli-host.md)
 
-`lattice-web` is an optional process. `latticed` does not start it and does not listen on TCP.
+The browser peer is `web/server.mjs` (SvelteKit Web UI locally; a headless copy is embedded in the `lattice` binary for CLI-only computers). The daemon does not listen on TCP. The `lattice-web` crate is retired.
 
 ## Bind
 
 | Item | Value |
 | --- | --- |
-| Default listen | `127.0.0.1:7327` |
-| Runtime directory | `$LATTICE_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/lattice`, else `/tmp/lattice-<uid>` |
-| State directory | `$LATTICE_WEB_STATE`, else `~/.config/lattice-web` |
-| Socket role | `tui`, using `control.token` from the runtime directory |
+| Default listen | `127.0.0.1:3478` |
+| Runtime directory | `$LATTICE_RUNTIME_DIR`, else a live `control.sock` under `$XDG_STATE_HOME/lattice/run` or `~/.local/state/lattice/run` |
+| State directory | `$LATTICE_STATE_DIR`, else `~/.local/state/lattice` |
+| Socket role | `tui` / `cli`, using `control.token` from the runtime directory |
 
-A non-loopback bind is rejected.
+The host API binds loopback by default. Tailcat and SSH reach it locally on the host.
 
-## Admission
-
-| Request | Result |
-| --- | --- |
-| TCP peer is loopback, `Host` is loopback, no `X-Forwarded-For` | `drive` |
-| Same, with `?watch=1` or `X-Lattice-Role: watch` | `watch` |
-| `X-Forwarded-For` is set, or `Host` is not loopback | `drive` only when `Authorization: Bearer <LATTICE_WEB_TOKEN>` matches a configured token; otherwise `401` |
-| A bearer token that does not match | `401`, including on loopback |
-
-`watch` may call read methods. `seat.spawn_shell`, `bundle.start`, `bundle.cancel`, `escalation.respond`, and `approval.resolve` return `403`.
-
-## HTTP
+## HTTP (selected)
 
 | Method and path | Body |
 | --- | --- |
-| `GET /api/health` | Bridge liveness. Does not require `latticed`. |
-| `GET /api/bridge` | `system.ping` through `control.sock`. `503` when the daemon is down. |
-| `POST /api/rpc` | `{ "method", "params" }` from the allowlist. The response is the daemon's JSON-RPC object. |
-| `GET /api/machines` | Saved remotes plus `tunnel_open`. |
-| `POST /api/machines` | `{ "label", "mode": "ssh"\|"direct", "ssh", "remote_port", "local_port" }`. `ssh` mode spawns `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote_port> <ssh>`. |
-| `DELETE /api/machines/<id>` | Forgets the remote and stops its SSH forward. |
-| `/api/machines/<id>/<path>` | Proxies to that forward. Browser cookies, bearer tokens, and `X-Forwarded-*` are not sent onward. |
-| `POST /api/attachments` | Uploads a pasted or selected image/file (up to 32 MiB, magic-byte validated for PNG/JPEG/GIF/WebP) into `<pane cwd>/.lattice/attachments/` (with auto-created `.gitignore`) and returns `{ id, path, url, name, mime, size }`. |
-| `GET /api/attachments/<id>` | Serves a registered attachment preview by opaque 12-hex ID (`Cache-Control: private, no-store`). |
+| `GET /api/health` | Host liveness. Does not require the daemon. |
+| `GET /api/bridge` | `system.ping` through `control.sock`. Used by `lattice host status` and remote probes. |
+| `POST /api/rpc` | `{ "method", "params" }` on the session/control bus. |
+| `GET /api/machines` | Saved remotes plus tunnel state. |
+| `/ws`, `/ws/raw`, `/ws/presence` | Seat PTY and presence WebSockets. |
 
-## WebSocket
+## Remote access
 
-`GET /ws?seat_id=<id>` attaches `pty.sock` in `screen_state` mode. Text frames:
-
-| Direction | JSON |
+| Command | What it does |
 | --- | --- |
-| Server | `{ "type": "snapshot", "lines": ["..."] }` and `{ "type": "diff", "rows_changed": [{ "row", "text" }] }` |
-| Client | `{ "type": "input", "data": "..." }` or `{ "type": "resize", "cols", "rows" }` |
+| `lattice tailcat serve` | Daemon + host API on 3478 + Tailcat tunnel; prints a `tc…` address. |
+| `lattice host start` | Daemon + host API on 3478 (for SSH remotes). |
+| `lattice daemon start` | Daemon only (`control.sock` / `pty.sock`). |
 
-`GET /ws/raw?seat_id=<id>&cols=<c>&rows=<r>` (also accepts `target=w1:t1:p1`) attaches `pty.sock` in `raw_pty` mode for interactive Terminal TUI rendering:
-
-| Direction | JSON |
-| --- | --- |
-| Server | `{ "type": "init", "cols", "rows", "data": "<ANSI SGR snapshot>" }`, `{ "type": "data", "data": "<raw PTY bytes>" }`, `{ "type": "eof" }` |
-| Client | `{ "type": "input", "data": "..." }`, `{ "type": "resize", "cols", "rows" }`, `{ "type": "scroll", "delta", "col", "row" }` |
-
-`GET /api/machines/<id>/ws?seat_id=<id>` (and `/ws/raw`) opens a WebSocket to that machine and relays frames. A watch client does not receive a relay of `input`, `resize`, or `keys`.
-
-## `w:t:p` Pane Targeting (`control.sock` & CLI)
-
-Session pane RPCs (`session.pane.list`, `session.pane.get`, `session.pane.read`, `session.pane.send_text`, `session.pane.send_keys`, `session.pane.run`, `session.pane.resize`) accept Herdr-style `w:t:p` targets (`w1:t1:p1`, shorthand `1:1:1`, `workspace:tab:pane`, or direct `seat_id`).
-
-## SSH forward
+A remote Lattice over SSH is:
 
 ```text
-ssh -N -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=30 \
-  -L 127.0.0.1:<local>:127.0.0.1:<remote_port> <user@host>
+ssh -N -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=10 \
+  -L 127.0.0.1:<local>:127.0.0.1:3478 <user@host>
 ```
 
-The target is one host token. A value that starts with `-` or contains a shell metacharacter is rejected. The remote `lattice-web` must already be listening.
+The far side must already be running `lattice host start` or `lattice tailcat serve` (or the full Web UI) on that port.

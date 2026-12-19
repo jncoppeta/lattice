@@ -1,12 +1,13 @@
 ---
 name: lattice
-description: "REQUIRED whenever the user asks to make, create, build, load, update, reset, or follow a DAG, task DAG, or workflow for yourself (even without mentioning Lattice) — NEVER just print an ASCII/Mermaid DAG diagram; manage your real live per-pane DAG via `lattice dag` so it renders in the Lattice DAG UI. Also controls Lattice workspaces, panes, tabs, and cross-agent comms via `lattice` CLI, and makes a computer reachable from a remote Lattice Web UI (`lattice tailcat serve`)."
+description: "REQUIRED whenever the user asks to make, create, build, load, update, reset, or follow a DAG, task DAG, or workflow for yourself (even without mentioning Lattice) — NEVER just print an ASCII/Mermaid DAG diagram; manage your real live per-pane DAG via `lattice dag` so it renders in the Lattice DAG UI. Also controls Lattice workspaces, panes, tabs, remotes (`lattice tailcat serve` / `lattice host start`), and cross-agent comms via the `lattice` CLI (which is also the daemon)."
 ---
 
 # Lattice CLI (Zero-Filler Agent Manual)
 
 Run `lattice` in shell (`--json` for JSON; `lattice <cmd> --help` for flags). Caller pane & workspace auto-detect via PID/CWD; peer queries auto-exclude self.
-Lattice is two parts: the **Web UI** and the **`lattice` binary**, which is also the daemon (`lattice daemon start|stop|status|version`). There is no separate `latticed` to install.
+
+`lattice` is the CLI, TUI, and daemon (process name `latticed`). Bare `lattice` auto-starts the daemon and opens the TUI. The Web UI (`web/`, port 3478) is the browser client of that daemon. `lattice daemon start|stop|status|version`.
 
 ## Targeting (Comms + Per-Agent DAGs)
 Accepts: partial label (`rev`), exact label (`Reviewer`), harness (`opencode|codex|claude|grok|agy`), `self`, `other`, `last`, tab, or `w:t:p`.
@@ -50,15 +51,12 @@ Idle-gated repeating or multi-step prompts for long-running agents (fires ONLY w
 - `lattice watch kill <id> --in 1h | --at <RFC3339>` — safe instance-bound one-shot stop
 - **Self-service:** when a `[lattice-watch <id>] tick N` prompt arrives and the goal is verified complete, ALWAYS stop your own watch first: `lattice watch stop <id> --reason "<evidence>"`.
 
-## Remote Access (CLI-only host)
-Only `lattice` is needed on the computer being reached. Default port **3478** on both sides (host API on TCP `127.0.0.1:3478`; Tailcat UDP prefers 3478, DERP/HTTPS fallback).
-- `lattice tailcat serve [--port N]` — start daemon + host API + Tailcat in the background, print the `tc…` address to paste into the Web UI (Add computer > Tailcat). Same address across restarts; `--regenerate` rotates it
-- `lattice tailcat status` / `lattice tailcat stop` — tunnel state / stop tunnel
-- `lattice host start|status|stop [--port N]` — daemon + host API without Tailcat (SSH remotes)
-- `lattice tailcat join <label> <tc…> [--remote-port N]` / `lattice machines add <label> --ssh user@host [--remote-port N]` — connect this computer's Web UI to a remote
-- `lattice tailcat ping <tc…>` — is the peer online (`direct` vs DERP)?
-- Ports: `--port` = what this computer listens on; `--remote-port` = what the remote listens on; global `--web-port N` / `LATTICE_WEB_PORT` after changing the Web UI port (gear menu > Network & ports); `LATTICE_TAILCAT_UDP_PORT` (0 = random)
-- UI says "peer is online, but no Lattice host is listening" → run `lattice tailcat serve` on that computer
+## Remote access
+Default port **3478**.
+- Far side: `lattice tailcat serve [--port N]` — daemon + host API + Tailcat; prints `tc…` for Web UI → Add computer → Tailcat
+- Far side (SSH): `lattice host start|status|stop [--port N]`
+- This Web UI: `lattice tailcat join <label> <tc…>` / `lattice machines add <label> --ssh user@host` (`--remote-port` if the far side is not 3478)
+- `--web-port` / `LATTICE_WEB_PORT` if this computer's listen port changed. Peer online but no host → `lattice tailcat serve` there.
 
 ## Rules
-**NEVER just print an ASCII/Mermaid DAG diagram in chat when asked to make/build/follow a DAG for yourself** — always run `lattice dag set` (or `lattice dag use`) matching the exact stages requested (do not invent extra unnecessary nodes). Call `lattice dag start <id>` before doing each step (or `batch "pass:a=ok,start:b"`) so real elapsed durations are recorded and the Lattice DAG viewer updates live. Record concise output on `pass`/`fail`, use `rework` to fix defects, omit `--json` on routine DAG updates (~15 tokens; use `--json` only when reading `use`/`ready` prompts or parsing JSON). Never restart the daemon (`lattice daemon stop/start`) unless the user asks.
+**NEVER just print an ASCII/Mermaid DAG diagram in chat when asked to make/build/follow a DAG for yourself** — always run `lattice dag set` (or `lattice dag use`) matching the exact stages requested (do not invent extra unnecessary nodes). Call `lattice dag start <id>` before doing each step (or `batch "pass:a=ok,start:b"`) so real elapsed durations are recorded and the Lattice DAG viewer updates live. Record concise output on `pass`/`fail`, use `rework` to fix defects, omit `--json` on routine DAG updates (~15 tokens; use `--json` only when reading `use`/`ready` prompts or parsing JSON). Leave the daemon running unless the user asks to restart it (`lattice daemon stop` / `start`).

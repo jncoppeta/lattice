@@ -44,7 +44,8 @@ Lattice has two parts:
 ## Install
 
 ```bash
-scripts/install.sh        # builds and installs ~/.local/bin/lattice (needs cargo, go, and bun)
+scripts/install.sh              # builds and installs ~/.local/bin/lattice (needs cargo, go, and bun)
+sudo scripts/install-host.sh    # this machine: systemd daemon + Web UI on 3478
 ```
 
 Web UI:

@@ -10,7 +10,6 @@ members = [
     "crates/lattice-tailcat",
     "crates/latticed",
     "crates/lattice",
-    "crates/lattice-web",
 ]
 exclude = [
     "spikes/spike-a-terminal",
