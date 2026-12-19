@@ -109,7 +109,7 @@
 				</div>
 				<div>
 					<h1 class="text-sm font-semibold text-ink">Enroll this device</h1>
-					<p class="text-[11px] text-ink-dim">Enter the 6-digit code from Lattice or `lattice-pane devices pair`</p>
+					<p class="text-[11px] text-ink-dim">Enter the 6-digit code from Lattice or `lattice devices pair`</p>
 				</div>
 			</div>
 

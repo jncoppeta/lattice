@@ -3854,16 +3854,9 @@ fn try_run_fast_bus_command(
     }
 }
 
-/// `lattice` is also the daemon: `lattice daemon <args>` runs it. For old scripts,
-/// running this binary under the name `latticed` (symlink) works the same way.
+/// `lattice` is also the daemon: `lattice daemon <args>` runs it.
 fn bundled_daemon_args() -> Option<Vec<std::ffi::OsString>> {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let invoked_as = args
-        .first()
-        .and_then(|a| Path::new(a).file_name().map(|n| n.to_os_string()))?;
-    if invoked_as == "latticed" {
-        return Some(args);
-    }
     if args.get(1).is_some_and(|a| a == "daemon") {
         args.remove(1);
         args[0] = "lattice daemon".into();

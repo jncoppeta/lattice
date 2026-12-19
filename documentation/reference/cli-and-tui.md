@@ -16,7 +16,7 @@ Lattice ships as **two components**: the `lattice` binary and the Web UI ([`web/
 | **`lattice`** (CLI/TUI) | Detachable native TUI (`ratatui 0.30.2`) and scriptable CLI client authenticating via `control.token` over `control.sock` and `pty.sock`. Also starts the host API and Tailcat for remote Web UIs. | Stateless with respect to execution truth; closing or crashing the TUI never interrupts active Bundle Runs (`CON-03`). |
 | **Web UI** (`web/`) | Browser client and host API (`/api/*`, `/ws*`) on port 3478. The `lattice` binary embeds a headless copy of the host API for CLI-only computers. | Optional; the daemon runs without it (`CON-01`). |
 
-`scripts/install.sh` installs the single `lattice` file. For old scripts, running `lattice` under the name `latticed` (symlink) still behaves like `lattice daemon`.
+`scripts/install.sh` installs the single `lattice` file and removes leftover `latticed` / `lattice-web` / `lattice-pane` names. Use `lattice daemon`, not a separate daemon binary.
 
 ---
 

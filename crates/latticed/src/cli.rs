@@ -1,6 +1,5 @@
 //! Command-line front end for the daemon. The daemon ships only inside the
-//! `lattice` binary: `lattice daemon <command>` (or `lattice` run under the
-//! name `latticed`, for old scripts) lands here.
+//! `lattice` binary: `lattice daemon <command>` lands here.
 
 use std::ffi::OsString;
 use std::fs;
@@ -65,7 +64,7 @@ fn set_process_name() {
     }
 }
 
-/// Parse `args` (argv, starting with the program name) as `latticed` and run it.
+/// Parse `args` (argv, starting with the program name) as `lattice daemon` and run it.
 pub fn run_cli<I, T>(args: I) -> Result<(), Box<dyn std::error::Error>>
 where
     I: IntoIterator<Item = T>,

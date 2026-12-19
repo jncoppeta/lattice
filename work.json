@@ -13,6 +13,10 @@
   ],
   "done": [
     {
+      "id": "drop-legacy-split-binaries",
+      "result": "2026-12-19: Removed leftover latticed/lattice-web/lattice-pane binaries and the latticed argv0 path. Install scripts delete those names. Daemon is only `lattice daemon` (process still named latticed)."
+    },
+    {
       "id": "all-in-one-cli-host",
       "result": "2026-12-19: ADR-0022. lattice binary packages the daemon (`lattice daemon`) and a headless host API. Retired crates/lattice-web, latticed.service, lattice-ui on :7330, and the lattice-web Docker sidecar. Host units are deploy/systemd/lattice.service + lattice-ui.service on 127.0.0.1:3478."
     },
@@ -22,7 +26,7 @@
     },
     {
       "id": "rust-cli-rebuild-depot",
-      "result": "2026-12-18: cargo build -p lattice succeeded (build 15). 2026-12-19: latticed binary removed; install ~/.local/bin/lattice and symlink latticed -> lattice."
+      "result": "2026-12-18: cargo build -p lattice succeeded (build 15). 2026-12-19: latticed binary removed; install ~/.local/bin/lattice only."
     },
     {
       "id": "herdr-ovis-research",

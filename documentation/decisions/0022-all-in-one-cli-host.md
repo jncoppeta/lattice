@@ -27,7 +27,7 @@ Chosen option: **1**, because it delivers the full host API with no runtime depe
 
 - `lattice tailcat serve` starts the daemon (if needed), starts the embedded host API on `127.0.0.1:<port>` (if nothing is answering there), asks the host to run Tailcat, and prints the `tc…` address. `--no-host` restores the tunnel-only behaviour. `--standalone` keeps the tunnel in the foreground.
 - `lattice host start|stop|status` manages the host API without Tailcat (for example, for SSH remotes).
-- Lattice ships as two components: the Web UI and the `lattice` binary, which is also the daemon. `lattice daemon <command>` replaces the `latticed` binary (the `latticed` crate is now library-only); the CLI/TUI always auto-start the daemon from their own binary; the daemon process is still named `latticed`. `scripts/install.sh` installs one file. Running `lattice` under the name `latticed` still works for old scripts. The `lattice-web` crate is retired; the browser peer is `web/server.mjs`.
+- Lattice ships as two components: the Web UI and the `lattice` binary, which is also the daemon. `lattice daemon <command>` replaces the `latticed` binary (the `latticed` crate is now library-only); the CLI/TUI always auto-start the daemon from their own binary; the daemon process is still named `latticed`. `scripts/install.sh` installs one file. The `lattice-web` crate is retired; the browser peer is `web/server.mjs`.
 - The default Lattice port is **3478** everywhere: the Web UI listens on it, the CLI host API listens on it, and new remote connections forward to it.
   - Web UI: `PORT` env > saved setting (`<state>/web/network.json`, edited in the gear menu under **Network & ports**) > 3478.
   - CLI: `--port` on `host start` / `tailcat serve` (what this computer listens on), `--remote-port` / `LATTICE_REMOTE_PORT` on `machines add` / `tailcat join` (what a remote listens on), and global `--web-port` / `LATTICE_WEB_PORT` (where this computer's Web UI/host listens; pass it after changing the UI port).
@@ -53,3 +53,4 @@ Chosen option: **1**, because it delivers the full host API with no runtime depe
 * CLI reference: [cli-and-tui.md](../reference/cli-and-tui.md#remote-access-all-in-one-host). Guide: [web-bridge guide](../guides/web-bridge.md).
 * Open: replace the embedded Node host with a Rust implementation (option 2) once the API stabilises.
 * Open: `latticed` session restore (`session.rs`) builds pane env from the default runtime dir, not the daemon's `--runtime-dir`.
+* 2026-12-19: the `latticed` argv0/symlink path is gone. Use `lattice daemon`. Install scripts delete leftover `latticed`, `lattice-web`, and `lattice-pane` names.
