@@ -229,13 +229,55 @@ function blankWorkspace(): WorkspaceItem {
 	};
 }
 
+function loadBootCache(): {
+	workspaces?: WorkspaceItem[];
+	activeWorkspaceId?: string;
+	activeComputerId?: string;
+	computers?: Computer[];
+	hostMetrics?: Record<
+		string,
+		{
+			host: string;
+			label?: string;
+			cpu_percent: number | null;
+			memory_percent: number | null;
+			disk_percent: number | null;
+		}
+	>;
+} | null {
+	if (typeof window === 'undefined') return null;
+	try {
+		const raw = window.sessionStorage.getItem('lattice:boot-cache');
+		if (!raw) return null;
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== 'object') return null;
+		return parsed;
+	} catch {
+		return null;
+	}
+}
+
 export class LatticeStore {
-	workspaces = $state<WorkspaceItem[]>([blankWorkspace()]);
-	activeWorkspaceId = $state('pending');
-	computers = $state<Computer[]>([
-		{ id: 'local', label: 'This computer', tunnelId: 'loopback', isLocal: true, mode: 'local' }
-	]);
-	activeComputerId = $state('local');
+	private initialBootCache = loadBootCache();
+	bootstrapped = $state(false);
+	workspaces = $state<WorkspaceItem[]>(
+		this.initialBootCache?.workspaces?.length ? this.initialBootCache.workspaces : [blankWorkspace()]
+	);
+	activeWorkspaceId = $state(
+		this.initialBootCache?.activeWorkspaceId ||
+			this.initialBootCache?.workspaces?.[0]?.id ||
+			'pending'
+	);
+	computers = $state<Computer[]>(
+		this.initialBootCache?.computers?.length
+			? this.initialBootCache.computers
+			: [{ id: 'local', label: 'This computer', tunnelId: 'loopback', isLocal: true, mode: 'local' }]
+	);
+	activeComputerId = $state(this.initialBootCache?.activeComputerId || 'local');
+	computerDisconnectedSince = $state<Record<string, number>>({});
+	disconnectClockMs = $state(Date.now());
+	private disconnectClockTimer: ReturnType<typeof setInterval> | null = null;
+	private bootCacheTimer: ReturnType<typeof setTimeout> | null = null;
 	sidebarOpen = $state(typeof window === 'undefined' ? true : window.innerWidth > 768);
 	sidebarWidth = $state(
 		typeof window === 'undefined'
@@ -287,7 +329,7 @@ export class LatticeStore {
 				disk_percent: number | null;
 			}
 		>
-	>({});
+	>(this.initialBootCache?.hostMetrics ?? {});
 	private hostMetricsTimer: ReturnType<typeof setInterval> | null = null;
 	networkSettings = $state<NetworkSettings | null>(null);
 	authState = $state<AuthMeState | null>(null);
@@ -387,6 +429,7 @@ export class LatticeStore {
 	agents = $derived.by(() => {
 		const list: Agent[] = [];
 		for (const ws of this.workspaces) {
+			if (ws.id === 'pending') continue;
 			for (const tab of ws.tabs) {
 				for (const [idx, pane] of tab.panes.entries()) {
 					const customName = pane.name?.trim() || '';
@@ -434,8 +477,79 @@ export class LatticeStore {
 
 	constructor() {
 		if (typeof window !== 'undefined') {
+			// Seed per-machine workspace map from cached reload skeleton so bootstrap reconciles in-place
+			if (this.initialBootCache?.workspaces?.length) {
+				for (const ws of this.workspaces) {
+					if (ws.id === 'pending') continue;
+					const list = this.machineWorkspaces.get(ws.computerId);
+					if (list) list.push(ws);
+					else this.machineWorkspaces.set(ws.computerId, [ws]);
+				}
+			}
 			void this.connect();
 			this.startHostMetricsPoller();
+		}
+	}
+
+	private scheduleBootCacheSave() {
+		if (typeof window === 'undefined' || this.pairingRequired || !this.bootstrapped) return;
+		if (this.bootCacheTimer) return;
+		this.bootCacheTimer = setTimeout(() => {
+			this.bootCacheTimer = null;
+			try {
+				const realWorkspaces = this.workspaces.filter((w) => w.id !== 'pending');
+				if (realWorkspaces.length === 0) return;
+				window.sessionStorage.setItem(
+					'lattice:boot-cache',
+					JSON.stringify({
+						workspaces: realWorkspaces,
+						activeWorkspaceId: this.activeWorkspaceId,
+						activeComputerId: this.activeComputerId,
+						computers: this.computers,
+						hostMetrics: this.hostMetrics
+					})
+				);
+			} catch {
+				/* ignore quota errors */
+			}
+		}, 150);
+	}
+
+	private syncDisconnectGraceClock() {
+		const now = Date.now();
+		let anyTransitional = false;
+		const nextMap: Record<string, number> = { ...this.computerDisconnectedSince };
+		let mapChanged = false;
+		const seen = new Set<string>();
+		for (const c of this.computers) {
+			seen.add(c.id);
+			const st = c.status ?? 'connected';
+			if (st === 'reconnecting' || st === 'degraded' || st === 'offline') {
+				if (!nextMap[c.id]) {
+					nextMap[c.id] = now;
+					mapChanged = true;
+				}
+				if (st === 'reconnecting' || st === 'degraded') anyTransitional = true;
+			} else if (nextMap[c.id]) {
+				delete nextMap[c.id];
+				mapChanged = true;
+			}
+		}
+		for (const id of Object.keys(nextMap)) {
+			if (!seen.has(id)) {
+				delete nextMap[id];
+				mapChanged = true;
+			}
+		}
+		if (mapChanged) this.computerDisconnectedSince = nextMap;
+		if (anyTransitional && !this.disconnectClockTimer && typeof window !== 'undefined') {
+			this.disconnectClockMs = now;
+			this.disconnectClockTimer = setInterval(() => {
+				this.disconnectClockMs = Date.now();
+			}, 450);
+		} else if (!anyTransitional && this.disconnectClockTimer) {
+			clearInterval(this.disconnectClockTimer);
+			this.disconnectClockTimer = null;
 		}
 	}
 
@@ -491,6 +605,7 @@ export class LatticeStore {
 					disk_percent: typeof body.disk_percent === 'number' ? body.disk_percent : null
 				}
 			};
+			this.scheduleBootCacheSave();
 		} catch {
 			/* silent */
 		}
@@ -804,7 +919,12 @@ export class LatticeStore {
 
 		if (!bootstrapped) {
 			await this.checkAuth();
-			if (this.pairingRequired) return;
+			if (this.pairingRequired) {
+				try {
+					window.sessionStorage.removeItem('lattice:boot-cache');
+				} catch {}
+				return;
+			}
 			await this.loadComputers();
 			await this.refresh();
 		} else {
@@ -812,9 +932,16 @@ export class LatticeStore {
 			void this.loadComputers();
 		}
 
+		this.bootstrapped = true;
+		this.scheduleBootCacheSave();
 		initAgentChimeAudio();
 		this.connectPresence();
-		this.syncRemoteMachines();
+		// Defer remote machine presence WSs slightly so local `/ws/presence` and local active
+		// `/ws/raw` terminals ALWAYS complete their RFC 6455 handshakes first (~25ms) without
+		// ever being queued behind a slow remote Tailcat/SSH upgrade!
+		setTimeout(() => {
+			this.syncRemoteMachines();
+		}, 450);
 		this.ensureFallbackRefreshLoop();
 	}
 
@@ -1015,6 +1142,9 @@ export class LatticeStore {
 				const prefix = this.apiPrefixFor(computerId).replace(/^\//, '');
 				return `${proto}//${location.host}/${prefix}ws/presence${params.toString() ? `?${params.toString()}` : ''}`;
 			},
+			// Use gentler background retry backoff (2s..30s) so a slow/unreachable remote host's
+			// presence WS never repeatedly locks Chromium's per-origin WebSocket handshake queue.
+			isVisible: () => false,
 			supportsPing: true,
 			onOpen: ({ reconnected }) => {
 				if (reconnected) {
@@ -1249,6 +1379,7 @@ export class LatticeStore {
 				void this.refreshMachine(cid, { silent: true });
 			}
 		}
+		this.syncDisconnectGraceClock();
 		if (recoveredActiveRemote) {
 			this.activeComputerError = null;
 			for (const api of this.terminalApis.values()) {
@@ -1901,9 +2032,13 @@ export class LatticeStore {
 		if (!this.computers.some((c) => c.id === this.activeComputerId)) {
 			this.activeComputerId = 'local';
 		}
-		if (statusOrTopologyChanged) {
+		this.syncDisconnectGraceClock();
+		// Only trigger immediate remote presence sync after initial bootstrap has let local
+		// terminals claim Chromium's per-origin WebSocket handshake queue first.
+		if (this.bootstrapped && statusOrTopologyChanged) {
 			this.syncRemoteMachines();
 		}
+		this.scheduleBootCacheSave();
 	}
 
 	async loadComputers() {
@@ -2028,6 +2163,11 @@ export class LatticeStore {
 			if (serverW !== this.sidebarWidth) {
 				this.sidebarWidth = serverW;
 			}
+			try {
+				window.localStorage.setItem('lattice:sidebarWidth', String(serverW));
+			} catch {
+				/* ignore */
+			}
 		}
 		const prevMachineList = this.machineWorkspaces.get(cid) ?? [];
 		const prevByRawId = new Map(prevMachineList.map((ws) => [ws.rawId, ws]));
@@ -2129,6 +2269,7 @@ export class LatticeStore {
 			this.schedulePrewarmOtherWorkspaces();
 			this.schedulePresencePublish();
 		}
+		this.scheduleBootCacheSave();
 	}
 
 	/**

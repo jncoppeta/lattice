@@ -47,17 +47,24 @@
 	--lattice-drawer-w: min(80vw, 268px);
 }
 
-/* Desktop sliding sidebar tray: rigid inner frame glides cleanly out without squishing icons */
+/* Desktop sliding sidebar tray: ONLY animate on explicit user toggle (never on reload/hydration/width sync!) */
 .lattice-sidebar-tray {
 	visibility: hidden;
+	transition: none;
+}
+
+.lattice-sidebar-tray.is-open {
+	visibility: visible;
+}
+
+.lattice-sidebar-tray.is-animating {
 	will-change: width;
 	transition:
 		width var(--lattice-tray-dur) var(--lattice-tray-ease),
 		visibility 0s linear var(--lattice-tray-dur);
 }
 
-.lattice-sidebar-tray.is-open {
-	visibility: visible;
+.lattice-sidebar-tray.is-animating.is-open {
 	transition:
 		width var(--lattice-tray-dur) var(--lattice-tray-ease),
 		visibility 0s linear 0s;
@@ -110,8 +117,14 @@
 	transition: none !important;
 }
 
-/* Unified sidebar toggle button: glides on a constant Y-rail (Δy = 0) with locked icon size */
+/* Unified sidebar toggle button: glides on a constant Y-rail (Δy = 0) ONLY when toggled */
 .lattice-sidebar-toggle {
+	transition:
+		background-color 120ms var(--lattice-tray-ease),
+		color 120ms var(--lattice-tray-ease);
+}
+
+.lattice-sidebar-toggle.is-animating {
 	will-change: transform;
 	transition:
 		transform var(--lattice-tray-dur) var(--lattice-tray-ease),

@@ -39,7 +39,12 @@
 		resolveTouchScrollRoute,
 		type TouchScrollController
 	} from '$lib/terminal/touch-scroll';
-	import { loadXtermBundle } from '$lib/terminal/xterm-loader';
+	import {
+		loadXtermBundle,
+		registerWebglContext,
+		releaseWebglContext,
+		touchWebglContext
+	} from '$lib/terminal/xterm-loader';
 	import { parseOsc7501Payload } from '$lib/terminal/osc7501';
 	import { SyncOutputCoalescer, isTerminalAutoResponse } from '$lib/terminal/sync-output';
 	import { remapAnsiForLightMode } from '$lib/terminal/light-mode';
@@ -165,12 +170,15 @@
 		const isVis = visible;
 		const isFoc = focused;
 		const shouldFocus = isVis && isFoc && !lattice.isMobile;
-		if (setObservingFn || shouldFocus || syncRendererFn) {
+		// Keep WebGL2 renderer warm synchronously on show (never wait a frame and never flash!)
+		if (isVis) {
+			syncRendererFn?.();
+		}
+		if (setObservingFn || shouldFocus) {
 			// Run post-paint so switching tabs commits on the VERY FIRST animation frame with
 			// zero synchronous layout/focus/WS blocking!
 			requestAnimationFrame(() => {
 				setObservingFn?.(!isVis);
-				syncRendererFn?.();
 				if (shouldFocus && visibleRef && focused && !lattice.isMobile) {
 					focusFn?.();
 				}
@@ -873,16 +881,48 @@
 			term.loadAddon(new WebLinksAddon());
 			term.open(host);
 
-			// GPU WebGL2 renderer: only attached while pane is visible (respects WebGL context budget
-			// across hidden tab layers and falls back cleanly to DOM renderer on context loss or `dom` setting).
+			// GPU WebGL2 renderer backed by a shared LRU warm pool (max 8 contexts):
+			// keeps recently visited panes' WebGL2 canvases warm across tab switches so
+			// navigating never destroys/recreates `<canvas>` or flashes blank!
+			const poolId = `${computerId}:${pane.id}:${Math.random().toString(36).slice(2, 7)}`;
+			const disposeWebgl = () => {
+				releaseWebglContext(poolId);
+				if (webglAddon) {
+					try {
+						webglAddon.dispose();
+					} catch {
+						/* ignore */
+					}
+					webglAddon = null;
+				}
+			};
 			const syncWebglRenderer = () => {
 				if (disposed || !term) return;
 				const pref = latticeSettings.data.terminalRenderer;
-				const wantWebgl = visibleRef && pref !== 'dom' && !webglFailed && Boolean(WebglAddonCtor);
-				if (wantWebgl && !webglAddon && WebglAddonCtor) {
+				if (pref === 'dom' || webglFailed) {
+					disposeWebgl();
+					return;
+				}
+				if (webglAddon) {
+					if (visibleRef) {
+						touchWebglContext(poolId);
+						// Guard against Chromium/WebGL2 texture atlas desync after returning from a
+						// `visibility: hidden` tab layer: rebuild atlas cleanly without recreating canvas.
+						try {
+							webglAddon.clearTextureAtlas();
+							if (term.rows > 0) term.refresh(0, term.rows - 1);
+						} catch {
+							/* ignore */
+						}
+					}
+					return;
+				}
+				if (visibleRef && WebglAddonCtor) {
 					try {
+						registerWebglContext(poolId, () => visibleRef, disposeWebgl);
 						const addon = new WebglAddonCtor();
 						addon.onContextLoss(() => {
+							releaseWebglContext(poolId);
 							try {
 								addon.dispose();
 							} catch {
@@ -894,16 +934,10 @@
 						term.loadAddon(addon);
 						webglAddon = addon;
 					} catch {
+						releaseWebglContext(poolId);
 						webglFailed = true;
 						webglAddon = null;
 					}
-				} else if (!wantWebgl && webglAddon) {
-					try {
-						webglAddon.dispose();
-					} catch {
-						/* ignore */
-					}
-					webglAddon = null;
 				}
 			};
 			syncRendererFn = syncWebglRenderer;
@@ -1474,14 +1508,7 @@
 				}
 				outputCoalescer?.dispose();
 				outputCoalescer = null;
-				if (webglAddon) {
-					try {
-						webglAddon.dispose();
-					} catch {
-						/* ignore */
-					}
-					webglAddon = null;
-				}
+				disposeWebgl();
 				syncRendererFn = null;
 				setFontFamilyFn = null;
 				host.removeEventListener('pointerdown', onHostPointerDown);

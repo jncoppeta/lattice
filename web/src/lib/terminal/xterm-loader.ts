@@ -1,6 +1,8 @@
 /**
- * Singleton preloader for `@xterm/xterm` and addons so mounting a new terminal pane
- * never stalls on dynamic module resolution during workspace/tab switches.
+ * Singleton preloader for `@xterm/xterm` and addons plus a shared LRU WebGL2
+ * context pool so switching between warm tabs NEVER destroys and recreates
+ * `<canvas>` (eliminating tab-switch flash while staying safely below browser
+ * WebGL context limits).
  */
 
 export interface XtermBundle {
@@ -31,4 +33,53 @@ export function loadXtermBundle(): Promise<XtermBundle> {
 
 if (typeof window !== 'undefined') {
 	void loadXtermBundle();
+}
+
+const MAX_WARM_WEBGL_CONTEXTS = 8;
+
+interface WebglPoolEntry {
+	id: string;
+	isVisible: () => boolean;
+	evict: () => void;
+}
+
+const webglPool = new Map<string, WebglPoolEntry>();
+
+export function registerWebglContext(
+	id: string,
+	isVisible: () => boolean,
+	evict: () => void
+): void {
+	if (webglPool.has(id)) {
+		webglPool.delete(id);
+	}
+	// Evict oldest HIDDEN contexts first if we exceed the warm pool budget
+	while (webglPool.size >= MAX_WARM_WEBGL_CONTEXTS) {
+		let victim: WebglPoolEntry | null = null;
+		for (const entry of webglPool.values()) {
+			if (!entry.isVisible()) {
+				victim = entry;
+				break;
+			}
+		}
+		if (!victim) break;
+		webglPool.delete(victim.id);
+		try {
+			victim.evict();
+		} catch {
+			/* ignore */
+		}
+	}
+	webglPool.set(id, { id, isVisible, evict });
+}
+
+export function touchWebglContext(id: string): void {
+	const existing = webglPool.get(id);
+	if (!existing) return;
+	webglPool.delete(id);
+	webglPool.set(id, existing);
+}
+
+export function releaseWebglContext(id: string): void {
+	webglPool.delete(id);
 }

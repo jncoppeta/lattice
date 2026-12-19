@@ -146,6 +146,7 @@ export function createMachineSupervisor({
 				retryAt: null,
 				retryTimer: null,
 				lastManualRetryAt: 0,
+				lastUsr1At: 0,
 				probing: false,
 				starting: false,
 				probePromise: null,
@@ -229,7 +230,9 @@ export function createMachineSupervisor({
 	}
 
 	function killChild(child) {
-		if (!child || child.killed || child.exitCode !== null) return
+		// NOTE: Never check `child.killed` here! Sending non-fatal `SIGUSR1` to Tailcat
+		// sets Node's `child.killed = true` even while the child is still alive and listening.
+		if (!child || child.exitCode !== null || child.signalCode !== null) return
 		try {
 			child.kill('SIGTERM')
 		} catch {
@@ -237,12 +240,27 @@ export function createMachineSupervisor({
 		}
 		const killTimer = setTimeout(() => {
 			try {
-				if (child.exitCode === null) child.kill('SIGKILL')
+				if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
 			} catch {
 				/* ignore */
 			}
 		}, 1500)
 		killTimer.unref?.()
+	}
+
+	function nudgeTailcatUsr1(rt) {
+		const t = now()
+		if (!rt.tunnelChild || rt.tunnelChild.exitCode !== null || rt.tunnelChild.signalCode !== null) {
+			return false
+		}
+		if (t - (rt.lastUsr1At || 0) < 5_000) return false
+		rt.lastUsr1At = t
+		try {
+			rt.tunnelChild.kill('SIGUSR1')
+			return true
+		} catch {
+			return false
+		}
 	}
 
 	function clearRetryTimer(rt) {
@@ -287,15 +305,11 @@ export function createMachineSupervisor({
 				// Auto-recycle a wedged Tailcat child process after repeated probe failures
 				void startTunnel(cfg)
 			} else if (cfg.mode === 'tailcat' && rt.tunnelChild) {
-				// Instant zero-downtime SIGUSR1 nudge triggers in-process re-handshake
-				try {
-					rt.tunnelChild.kill('SIGUSR1')
-				} catch {
-					/* ignore */
-				}
+				// Instant zero-downtime SIGUSR1 nudge (rate-limited to avoid hot-swap thrash)
+				nudgeTailcatUsr1(rt)
 				const fastProbe = setTimeout(() => {
 					if (!stopped && rt.generation === gen) void probeMachine(rt.id)
-				}, 220)
+				}, 250)
 				fastProbe.unref?.()
 			} else {
 				void probeMachine(rt.id)
@@ -676,6 +690,16 @@ export function createMachineSupervisor({
 		const cfg = getMachineConfig(id)
 		if (!cfg) return
 		const rt = ensureRuntime(id, cfg.mode)
+		// If the machine was healthy and its tunnel is still alive, verify with a fast
+		// background probe (and rate-limited SIGUSR1 nudge for Tailcat) rather than immediately
+		// flapping the UI to `reconnecting` on a single canceled or transient proxied request.
+		if (rt.status === 'connected' && rt.consecutiveFailures === 0 && (cfg.mode === 'local' || rt.tunnelChild)) {
+			if (cfg.mode === 'tailcat' && rt.tunnelChild) {
+				nudgeTailcatUsr1(rt)
+			}
+			void probeMachine(id)
+			return
+		}
 		recordFailure(rt, reason)
 	}
 
@@ -687,9 +711,8 @@ export function createMachineSupervisor({
 			if (!cfg) continue
 			if (cfg.mode === 'tailcat' && rt.tunnelChild) {
 				// Instant in-process re-handshake on host wake (no cold Go/DERP respawn!)
-				try {
-					rt.tunnelChild.kill('SIGUSR1')
-				} catch {
+				rt.lastUsr1At = 0
+				if (!nudgeTailcatUsr1(rt)) {
 					void startTunnel(cfg)
 					continue
 				}

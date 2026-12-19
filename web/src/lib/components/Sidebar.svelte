@@ -45,12 +45,20 @@
 	let sidebarFilterQuery = $state('');
 
 	let connectedHosts = $derived(lattice.connectedComputers);
-	let disconnectedComputers = $derived(
-		lattice.computers.filter((c) => {
+	let hasMultipleHosts = $derived(lattice.computers.length > 1);
+	let disconnectedComputers = $derived.by(() => {
+		const now = lattice.disconnectClockMs;
+		return lattice.computers.filter((c) => {
 			const st = c.status ?? 'connected';
-			return st === 'offline' || st === 'reconnecting' || st === 'degraded';
-		})
-	);
+			if (st === 'offline') return true;
+			if (st === 'reconnecting' || st === 'degraded') {
+				const since = lattice.computerDisconnectedSince[c.id] ?? now;
+				// 1.8s monochrome grace window: sub-second Tailcat reconnects stay 100% invisible
+				return now - since >= 1800;
+			}
+			return false;
+		});
+	});
 	let showHostPicker = $derived(connectedHosts.length > 1);
 
 	function openNewWorkspaceForm() {
@@ -79,12 +87,26 @@
 	let metricsOpen = $state(false);
 	let dropWorkspaceId = $state<string | null>(null);
 
-	let expandedWorkspaces = $state<Record<string, boolean>>({});
+	function loadCollapsedWorkspaces(): Record<string, boolean> {
+		if (typeof window === 'undefined') return {};
+		try {
+			const raw = window.localStorage.getItem('lattice:collapsedWorkspaces');
+			return raw ? JSON.parse(raw) : {};
+		} catch {
+			return {};
+		}
+	}
+
+	let collapsedWorkspaces = $state<Record<string, boolean>>(loadCollapsedWorkspaces());
 	let collapsedTabs = $state<Record<string, boolean>>({});
 
 	function toggleWorkspaceExpand(id: string) {
-		const current = expandedWorkspaces[id] ?? id === lattice.activeWorkspace.id;
-		expandedWorkspaces[id] = !current;
+		collapsedWorkspaces[id] = !(collapsedWorkspaces[id] ?? false);
+		try {
+			window.localStorage.setItem('lattice:collapsedWorkspaces', JSON.stringify(collapsedWorkspaces));
+		} catch {
+			/* ignore */
+		}
 	}
 
 	function toggleTabExpand(tabId: string) {
@@ -334,9 +356,9 @@
 			{/if}
 
 			<div class="flex flex-col gap-1">
-				{#each lattice.workspaces as ws, wsIdx (ws.id)}
+				{#each lattice.workspaces.filter((w) => w.id !== 'pending') as ws, wsIdx (ws.id)}
 					{@const isWsActive = ws.id === lattice.activeWorkspace.id}
-					{@const isExpanded = expandedWorkspaces[ws.id] ?? isWsActive}
+					{@const isExpanded = !(collapsedWorkspaces[ws.id] ?? false)}
 					{@const wsHost = lattice.computerById(ws.computerId)}
 					<div
 						class="flex flex-col rounded transition-colors {dropWorkspaceId === ws.id
@@ -374,13 +396,15 @@
 								type="button"
 								onclick={() => {
 									lattice.selectWorkspace(ws.id);
-									expandedWorkspaces[ws.id] = true;
+									if (collapsedWorkspaces[ws.id]) {
+										collapsedWorkspaces[ws.id] = false;
+									}
 								}}
 								class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
 							>
 								<Folder class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
 								<span class="truncate font-medium">{ws.name}</span>
-								{#if showHostPicker && wsHost}
+								{#if hasMultipleHosts && wsHost}
 									<span
 										data-workspace-host-badge={ws.computerId}
 										class="group/host relative ml-auto inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-dim transition-colors hover:text-ink"
@@ -436,7 +460,7 @@
 								type="button"
 								onclick={(e) => {
 									e.stopPropagation();
-									expandedWorkspaces[ws.id] = true;
+									if (collapsedWorkspaces[ws.id]) collapsedWorkspaces[ws.id] = false;
 									void lattice.createTab('shell', 'shell', 'sh', ws.id);
 								}}
 								data-ws-new-tab={ws.id}

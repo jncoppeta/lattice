@@ -14,6 +14,18 @@
 
 	let splitRootEl: HTMLDivElement | null = null;
 	let activeDragHandle = $state<string | null>(null);
+	let sidebarAnimating = $state(false);
+	let sidebarAnimTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function toggleSidebarAnimated() {
+		sidebarAnimating = true;
+		if (sidebarAnimTimer) clearTimeout(sidebarAnimTimer);
+		sidebarAnimTimer = setTimeout(() => {
+			sidebarAnimating = false;
+			sidebarAnimTimer = null;
+		}, 250);
+		lattice.sidebarOpen = !lattice.sidebarOpen;
+	}
 	let mobileDrawerDragX = $state<number | null>(null);
 	let mobileDrawerWidthPx = $state(268);
 	let mobileTouchStart: { x: number; y: number; at: number; locked: 'h' | 'v' | null } | null =
@@ -270,6 +282,7 @@
 	 */
 	let activeTabKey = $derived(`${lattice.activeWorkspace.id}:${lattice.activeTab.id}`);
 	let mountedTabEntries = $derived.by(() => {
+		if (!lattice.bootstrapped) return [];
 		const keySet = new Set<string>(lattice.mountedTabKeys);
 		if (lattice.activeWorkspace.id !== 'pending' && lattice.activeTab.id !== 'pending') {
 			keySet.add(`${lattice.activeWorkspace.id}:${lattice.activeTab.id}`);
@@ -300,10 +313,11 @@
 		<!-- Single persistent collapse/expand button: constant top: 8px (Δy = 0) & locked 28x28 / 16x16 icon -->
 		<button
 			type="button"
-			onclick={() => (lattice.sidebarOpen = !lattice.sidebarOpen)}
+			onclick={toggleSidebarAnimated}
 			style="transform: {toggleTransform};"
-			class="lattice-sidebar-toggle absolute top-2 left-0 z-[45] flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink {activeDragHandle ===
-				'sidebar' || mobileDrawerDragX !== null
+			class="lattice-sidebar-toggle absolute top-2 left-0 z-[45] flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink {sidebarAnimating
+				? 'is-animating'
+				: ''} {activeDragHandle === 'sidebar' || mobileDrawerDragX !== null
 				? 'is-instant'
 				: ''}"
 			aria-label={lattice.sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
@@ -321,6 +335,7 @@
 					'lattice-sidebar-tray relative flex h-full shrink-0 justify-end overflow-hidden',
 					{
 						'is-open': lattice.sidebarOpen,
+						'is-animating': sidebarAnimating,
 						'is-resizing': activeDragHandle === 'sidebar'
 					}
 				]}
@@ -667,7 +682,7 @@
 				{/each}
 			</div>
 
-			<!-- Clean Ovis-style bottom frame bar: Host › Workspace, CPU/Memory/Disk, m:w:t:p target & zoom -->
+			<!-- Clean Ovis-style bottom frame bar: Host › Workspace + CPU/Memory/Disk on left; m:w:t:p target & zoom on right (zero horizontal shift!) -->
 			<footer
 				data-bottom-bar
 				class="hidden h-9 shrink-0 items-center justify-between gap-4 border-t border-border-subtle bg-panel px-4 font-mono text-[11px] text-ink-dim select-none tabular-nums md:flex"
@@ -676,8 +691,10 @@
 					<span class="flex shrink-0 items-center gap-1.5 text-ink-muted" data-footer-host>
 						<Monitor class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
 						<span class="font-sans font-medium text-ink">{lattice.activeHostDisplayName}</span>
-						<span class="text-ink-dim">›</span>
-						<span class="font-sans text-ink-muted">{lattice.activeWorkspace.name}</span>
+						{#if lattice.activeWorkspace.id !== 'pending'}
+							<span class="text-ink-dim">›</span>
+							<span class="font-sans text-ink-muted">{lattice.activeWorkspace.name}</span>
+						{/if}
 					</span>
 					{#if latticeSettings.data.pcLoadInFooter && lattice.activeHostMetrics}
 						{@const hm = lattice.activeHostMetrics}
@@ -695,41 +712,47 @@
 							{/if}
 						</span>
 					{/if}
-					<span class="text-border-strong">|</span>
-					<span class="shrink-0 text-ink-muted" data-footer-target>{lattice.activeFullAddress}</span>
-					<span>·</span>
-					<span class="truncate">{lattice.activePane.model}</span>
 				</div>
 
-				<div class="flex shrink-0 items-center gap-1">
-					<button
-						type="button"
-						onclick={() => lattice.zoomOut()}
-						disabled={lattice.terminalFontSize <= 8}
-						class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink disabled:opacity-35"
-						aria-label="Zoom out"
-						title="Zoom out"
-					>
-						<ZoomOut class="h-3.5 w-3.5" />
-					</button>
-					<button
-						type="button"
-						onclick={() => lattice.resetZoom()}
-						class="min-w-10 rounded px-1.5 py-0.5 text-center text-[10px] text-ink-muted hover:bg-hover hover:text-ink"
-						title="Reset zoom"
-					>
-						{lattice.zoomPercent}%
-					</button>
-					<button
-						type="button"
-						onclick={() => lattice.zoomIn()}
-						disabled={lattice.terminalFontSize >= 22}
-						class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink disabled:opacity-35"
-						aria-label="Zoom in"
-						title="Zoom in"
-					>
-						<ZoomIn class="h-3.5 w-3.5" />
-					</button>
+				<div class="flex shrink-0 items-center gap-2.5">
+					{#if lattice.activeWorkspace.id !== 'pending'}
+						<div class="flex shrink-0 items-center gap-1.5">
+							<span class="shrink-0 text-ink-muted" data-footer-target>{lattice.activeFullAddress}</span>
+							<span>·</span>
+							<span class="max-w-36 truncate">{lattice.activePane.model}</span>
+						</div>
+						<span class="text-border-strong">|</span>
+					{/if}
+					<div class="flex shrink-0 items-center gap-1">
+						<button
+							type="button"
+							onclick={() => lattice.zoomOut()}
+							disabled={lattice.terminalFontSize <= 8}
+							class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink disabled:opacity-35"
+							aria-label="Zoom out"
+							title="Zoom out"
+						>
+							<ZoomOut class="h-3.5 w-3.5" />
+						</button>
+						<button
+							type="button"
+							onclick={() => lattice.resetZoom()}
+							class="min-w-10 rounded px-1.5 py-0.5 text-center text-[10px] text-ink-muted hover:bg-hover hover:text-ink"
+							title="Reset zoom"
+						>
+							{lattice.zoomPercent}%
+						</button>
+						<button
+							type="button"
+							onclick={() => lattice.zoomIn()}
+							disabled={lattice.terminalFontSize >= 22}
+							class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink disabled:opacity-35"
+							aria-label="Zoom in"
+							title="Zoom in"
+						>
+							<ZoomIn class="h-3.5 w-3.5" />
+						</button>
+					</div>
 				</div>
 			</footer>
 		</main>

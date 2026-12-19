@@ -498,16 +498,40 @@ function proxyRequest(req, res, target, body, machineId = null, retryAttempt = 0
 function proxyUpgrade(req, socket, head, target, machineId = null) {
 	socket.setNoDelay(true)
 	socket.setKeepAlive(true, 15_000)
+	// Fail fast if a remote machine is offline so Chromium's per-origin WebSocket handshake
+	// queue is NEVER blocked behind a dead remote tunnel!
+	if (machineId) {
+		const mState = machineSupervisor.getState(machineId)
+		if (mState && mState.status === 'offline') {
+			try {
+				if (!socket.destroyed) {
+					socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+				}
+			} catch {
+				/* ignore */
+			}
+			socket.destroy()
+			return
+		}
+	}
+	const isRemotePresence = Boolean(machineId && target.pathname === '/ws/presence')
 	const lib = target.protocol === 'https:' ? https : http
 	const headers = machineId
 		? sanitizeRemoteProxyHeaders(req.headers, target.host, { isUpgrade: true })
 		: { ...req.headers, host: target.host }
-	const preq = lib.request(target, { method: 'GET', headers, agent: false, timeout: 10_000 })
+	// Keep remote WS upgrade timeout crisp (2.5s for background remote presence, 4s for PTY)
+	// so a slow remote host never starves Chromium's same-origin WS handshake lock.
+	const preq = lib.request(target, {
+		method: 'GET',
+		headers,
+		agent: false,
+		timeout: isRemotePresence ? 2_500 : 4_000
+	})
 	preq.setNoDelay(true)
 	let upgraded = false
 	const fail = (statusCode, statusText, reason) => {
 		if (upgraded) return
-		if (machineId) machineSupervisor.noteProxyFailure(machineId, reason)
+		if (machineId && !isRemotePresence) machineSupervisor.noteProxyFailure(machineId, reason)
 		try {
 			if (!socket.destroyed) {
 				socket.write(`HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\n\r\n`)
