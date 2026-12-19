@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Install the bundled Lattice binary.
 #
-# `lattice` contains the CLI/TUI, the daemon (`latticed`), the Tailcat engine,
-# and the host API remote Web UIs connect to (ADR-0022). This installs that one
-# file and a `latticed -> lattice` symlink for scripts that call `latticed`.
+# `lattice` is the CLI, the TUI, and the daemon (`lattice daemon`), plus the
+# Tailcat engine and the host API remote Web UIs connect to (ADR-0022). This
+# installs that one file. The other Lattice component is the Web UI (web/).
 #
 # Usage: scripts/install.sh [--debug] [--prefix DIR]   (default DIR: ~/.local/bin)
 # Build needs: cargo, go (Tailcat engine), bun (embedded host API).
@@ -42,9 +42,11 @@ fi
 mkdir -p "$PREFIX"
 install -m 0755 "target/${PROFILE}/lattice" "${PREFIX}/lattice.new"
 mv -f "${PREFIX}/lattice.new" "${PREFIX}/lattice"
-ln -sfn lattice "${PREFIX}/latticed"
 
-echo "Installed ${PREFIX}/lattice (with ${PREFIX}/latticed -> lattice)."
+echo "Installed ${PREFIX}/lattice."
+if [ -e "${PREFIX}/latticed" ] || [ -L "${PREFIX}/latticed" ]; then
+  echo "Note: ${PREFIX}/latticed is from an older install and is no longer needed (lattice daemon replaces it)."
+fi
 case ":${PATH}:" in
   *":${PREFIX}:"*) ;;
   *) echo "Add ${PREFIX} to your PATH." ;;

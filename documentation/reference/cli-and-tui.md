@@ -8,23 +8,26 @@
 
 ## 1. Binary Responsibilities (`CON-01`, `CON-02`, `CON-03`)
 
-| Binary | Role | Lifecycle |
-| --- | --- | --- |
-| **`latticed`** | Authoritative background daemon owning SQLite WAL/FTS5 durable state, Bundle Registry, Execution Engine, Seats, PTYs, watchdogs, and Unix sockets (`control.sock`, `pty.sock`). | Long-lived local service; survives TUI disconnects and reconciles state on restart (`AT-02`, `AT-03`). |
-| **`lattice`** | Detachable native TUI (`ratatui 0.30.2`) and scriptable CLI client authenticating via `control.token` over `control.sock` and `pty.sock`. | Stateless with respect to execution truth; closing or crashing `lattice` never interrupts active Bundle Runs (`CON-03`). |
+Lattice ships as **two components**: the `lattice` binary and the Web UI ([`web/`](../../web/)). There is no separate daemon binary ([ADR-0022](../decisions/0022-all-in-one-cli-host.md)).
 
-**One executable.** `lattice` bundles `latticed` ([ADR-0022](../decisions/0022-all-in-one-cli-host.md)). `lattice daemon <args>` and `lattice` invoked through a `latticed` symlink both behave exactly like `latticed <args>`, and the daemon process is still named `latticed`. The CLI and TUI auto-start the daemon from their own binary, so the daemon always matches the CLI version. `scripts/install.sh` installs `lattice` plus a `latticed -> lattice` symlink. The separate `latticed` crate binary still builds from the same library for development.
+| Component | Role | Lifecycle |
+| --- | --- | --- |
+| **`lattice daemon`** (inside `lattice`) | Authoritative background daemon owning SQLite WAL/FTS5 durable state, Bundle Registry, Execution Engine, Seats, PTYs, watchdogs, and Unix sockets (`control.sock`, `pty.sock`). Its process is named `latticed`. | Long-lived local service; survives TUI disconnects and reconciles state on restart (`AT-02`, `AT-03`). Auto-started by the CLI/TUI from the same binary, so versions always match. |
+| **`lattice`** (CLI/TUI) | Detachable native TUI (`ratatui 0.30.2`) and scriptable CLI client authenticating via `control.token` over `control.sock` and `pty.sock`. Also starts the host API and Tailcat for remote Web UIs. | Stateless with respect to execution truth; closing or crashing the TUI never interrupts active Bundle Runs (`CON-03`). |
+| **Web UI** (`web/`) | Browser client and host API (`/api/*`, `/ws*`) on port 3478. The `lattice` binary embeds a headless copy of the host API for CLI-only computers. | Optional; the daemon runs without it (`CON-01`). |
+
+`scripts/install.sh` installs the single `lattice` file. For old scripts, running `lattice` under the name `latticed` (symlink) still behaves like `lattice daemon`.
 
 ---
 
-## 2. Daemon CLI (`latticed`, also `lattice daemon`)
+## 2. Daemon CLI (`lattice daemon`)
 
 | Command | Description | Stage |
 | --- | --- | --- |
-| `latticed start [--config <path>] [--data-dir <dir>] [--runtime-dir <dir>]` | Starts the daemon, ensures `0700` dirs, runs forward-only SQLite migrations (with `VACUUM INTO` backup), generates `0600` `control.token`, binds `control.sock` (`0600`) & `pty.sock` (`0600`), and runs startup crash reconciliation. | Stage 1 (Active) |
-| `latticed status [--runtime-dir <dir>]` | Checks `daemon.pid` and sends `system.ping` over `control.sock` to report live daemon health and protocol version. | Stage 1 (Active) |
-| `latticed stop [--runtime-dir <dir>]` | Requests graceful daemon shutdown (`SIGTERM` / drain active sockets, flush WAL checkpoint). | Stage 1 (Active) |
-| `latticed version` | Prints `latticed` version, protocol version (`lattice.ipc/v1`), and schema version (`1`). | Stage 1 (Active) |
+| `lattice daemon start [--config <path>] [--data-dir <dir>] [--runtime-dir <dir>]` | Starts the daemon, ensures `0700` dirs, runs forward-only SQLite migrations (with `VACUUM INTO` backup), generates `0600` `control.token`, binds `control.sock` (`0600`) & `pty.sock` (`0600`), and runs startup crash reconciliation. | Stage 1 (Active) |
+| `lattice daemon status [--runtime-dir <dir>]` | Checks `daemon.pid` and sends `system.ping` over `control.sock` to report live daemon health and protocol version. | Stage 1 (Active) |
+| `lattice daemon stop [--runtime-dir <dir>]` | Requests graceful daemon shutdown (`SIGTERM` / drain active sockets, flush WAL checkpoint). | Stage 1 (Active) |
+| `lattice daemon version` | Prints the daemon version, protocol version (`lattice.ipc/v1`), and schema version (`1`). | Stage 1 (Active) |
 
 ### Environment Overrides
 

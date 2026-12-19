@@ -1,6 +1,6 @@
-//! Command-line front end for the daemon. Shared by the `latticed` binary and
-//! the bundled `lattice` binary (`lattice daemon …`, or `lattice` invoked as
-//! `latticed` through a symlink), so one executable ships both.
+//! Command-line front end for the daemon. The daemon ships only inside the
+//! `lattice` binary: `lattice daemon <command>` (or `lattice` run under the
+//! name `latticed`, for old scripts) lands here.
 
 use std::ffi::OsString;
 use std::fs;
@@ -14,7 +14,11 @@ use serde_json::json;
 use crate::{StartOptions, run_daemon_foreground};
 
 #[derive(Parser)]
-#[command(name = "latticed", version, about = "Lattice authoritative local daemon")]
+#[command(
+    name = "lattice daemon",
+    version,
+    about = "Lattice daemon, built into the lattice binary (run it as `lattice daemon <command>`)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -38,7 +42,7 @@ enum Commands {
         #[arg(long)]
         no_orchestrator_bootstrap: bool,
     },
-    /// Stop a running latticed daemon using runtime_dir/daemon.pid
+    /// Stop the running daemon using runtime_dir/daemon.pid
     Stop {
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
@@ -103,9 +107,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let pid: i32 = raw.trim().parse()?;
             let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
             if rc == 0 {
-                println!("sent SIGTERM to latticed (pid={pid})");
+                println!("sent SIGTERM to the Lattice daemon (pid={pid})");
             } else {
-                eprintln!("failed to signal latticed pid={pid}");
+                eprintln!("failed to signal the Lattice daemon (pid={pid})");
             }
         }
         Commands::Status { runtime_dir } => {
@@ -116,7 +120,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Version => {
             println!(
-                "latticed {} (protocol={}, storage_schema={})",
+                "lattice daemon {} (protocol={}, storage_schema={})",
                 env!("CARGO_PKG_VERSION"),
                 PROTOCOL_VERSION,
                 STORAGE_SCHEMA_VERSION

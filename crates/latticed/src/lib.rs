@@ -281,8 +281,7 @@ impl RunningDaemon {
     }
 }
 
-/// Options for running the daemon in the foreground (`latticed start` and the
-/// all-in-one `lattice daemon start`).
+/// Options for running the daemon in the foreground (`lattice daemon start`).
 pub struct StartOptions {
     pub data_dir: PathBuf,
     pub runtime_dir: PathBuf,
@@ -329,7 +328,7 @@ pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std
         }
     }
     println!(
-        "latticed listening on {} and {} (data_dir={}, pid={})",
+        "lattice daemon listening on {} and {} (data_dir={}, pid={})",
         run.join("control.sock").display(),
         run.join("pty.sock").display(),
         data.display(),

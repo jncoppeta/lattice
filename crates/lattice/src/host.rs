@@ -4,7 +4,7 @@
 //! forward to `127.0.0.1:<port>` and expects the Lattice host HTTP/WebSocket
 //! API there. The `lattice` binary carries everything that needs:
 //!
-//! - the daemon (`latticed` is bundled: `lattice daemon start`), and
+//! - the daemon (built in: `lattice daemon start`), and
 //! - the host runtime (`web/server.mjs` compiled into one executable by
 //!   `build.rs`), extracted to the user cache directory on first use.
 
@@ -55,7 +55,7 @@ pub fn daemon_running(runtime_dir: &Path) -> bool {
 }
 
 /// Command that starts the daemon: this same binary (`lattice daemon start`),
-/// which bundles `latticed`, so the daemon always matches the CLI version.
+/// so the daemon always matches the CLI version.
 pub fn daemon_command(runtime_dir: &Path, data_dir: Option<&Path>, harness: Option<&str>) -> Command {
     let mut cmd = match std::env::current_exe() {
         Ok(me) => Command::new(me),

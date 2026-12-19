@@ -25,10 +25,11 @@ const LATTICE_CLI_SKILL: &str = include_str!("../../../skills/lattice/SKILL.md")
 #[command(
     name = "lattice",
     version,
-    about = "Lattice CLI & detachable TUI client (bare `lattice` auto-starts daemon + TUI)",
-    after_help = "Multi-Agent Quickstart (zero target IDs needed — auto-detects who you are & excludes self):\n  lattice agents                       List all live coding agents across tabs/workspaces\n  lattice whoami                       Identify your own pane & list available peer agents\n  lattice ask <agent> \"<question>\"     Ask codex/opencode/claude/grok/other & get clean reply\n  lattice tell <agent> \"<message>\"     Send async message (recipient replies via `lattice reply`)\n  lattice reply \"<answer>\"             Instant <1ms reply back to whoever last messaged you\n  lattice inbox                        Read messages sent to your pane (--clear to drain)"
+    about = "Lattice in one binary: CLI, TUI, daemon (`lattice daemon`), Tailcat, and the host API remote Web UIs connect to. Bare `lattice` auto-starts the daemon and opens the TUI.",
+    after_help = "Remote access (only this binary is needed on the remote computer):\n  lattice tailcat serve                Make this computer reachable from a Lattice Web UI anywhere; prints a tc... address\n  lattice tailcat serve --port <N>     Same, listening on port N instead of 3478 (set the same port in the Web UI)\n  lattice host status                  Is the daemon + host API running on this computer?\n  lattice tailcat stop; lattice host stop   Stop the tunnel, then the host API\n  lattice daemon <start|stop|status|version>   The daemon, built into this binary\n\nMulti-Agent Quickstart (zero target IDs needed — auto-detects who you are & excludes self):\n  lattice agents                       List all live coding agents across tabs/workspaces\n  lattice whoami                       Identify your own pane & list available peer agents\n  lattice ask <agent> \"<question>\"     Ask codex/opencode/claude/grok/other & get clean reply\n  lattice tell <agent> \"<message>\"     Send async message (recipient replies via `lattice reply`)\n  lattice reply \"<answer>\"             Instant <1ms reply back to whoever last messaged you\n  lattice inbox                        Read messages sent to your pane (--clear to drain)"
 )]
 struct Cli {
+    /// Runtime directory holding the daemon and session sockets (control.sock, pty.sock, bus.sock)
     #[arg(long, global = true)]
     runtime_dir: Option<PathBuf>,
     /// Explicit Unix socket path override (bus.sock or control.sock; env: LATTICE_BUS_SOCKET / LATTICE_SOCKET)
@@ -40,18 +41,20 @@ struct Cli {
     /// Forward workspace/tab/pane/batch commands to a saved remote SSH or Tailcat machine (by ID or label)
     #[arg(long, global = true)]
     machine: Option<String>,
+    /// Daemon data directory (SQLite state, runs, worktrees) used when auto-starting the daemon
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
-    /// Coding harness to use if auto-starting latticed (codex | opencode | mock)
+    /// Coding harness to use if auto-starting the daemon (codex | opencode | mock)
     #[arg(long, global = true)]
     orchestrator_harness: Option<String>,
-    /// Do not auto-start latticed when attaching the TUI
+    /// Do not auto-start the bundled daemon when attaching the TUI
     #[arg(long, global = true)]
     no_auto_start: bool,
+    /// Print machine-readable JSON
     #[arg(long, global = true)]
     json: bool,
-    /// Port the Lattice Web UI / host API listens on on this computer. Pass this if you changed
-    /// the Web UI port in its settings (gear icon) (default: 3478; env: LATTICE_WEB_PORT)
+    /// Port this computer's Lattice Web UI / host API listens on. Pass it if you changed the port
+    /// in the Web UI (gear menu > Network & ports)
     #[arg(long, global = true, env = "LATTICE_WEB_PORT", default_value_t = DEFAULT_LATTICE_PORT)]
     web_port: u16,
     /// Print the authoritative Lattice Orchestrator agent skill file and exit (Herdr-style)
@@ -194,7 +197,7 @@ enum Commands {
         #[command(subcommand)]
         action: AgentAction,
     },
-    /// Ping the running latticed daemon over control.sock
+    /// Ping the running Lattice daemon over control.sock
     Ping,
     /// Display daemon info, enabled adapters, and feature flags
     Info,
@@ -231,17 +234,18 @@ enum Commands {
         action: MachinesAction,
     },
     /// Expose or join Lattice hosts over Tailcat (WireGuard + DERP, no account needed)
-    #[command(alias = "tc")]
+    #[command(alias = "tc", after_help = "On the computer you want to reach (only `lattice` is needed there):\n  lattice tailcat serve        Prints a tc... address; paste it into the Web UI (Add computer > Tailcat)\n\nPorts: the host API listens on TCP 127.0.0.1:3478 (change with --port / --web-port).\nTailcat's UDP traffic prefers port 3478 (LATTICE_TAILCAT_UDP_PORT overrides; 0 = random)\nand falls back to the DERP relay over HTTPS when UDP is blocked.")]
     Tailcat {
         #[command(subcommand)]
         action: TailcatAction,
     },
-    /// Run this computer as an all-in-one Lattice host (daemon + host API) that remote Web UIs connect to
+    /// Run the daemon + host API that remote Web UIs connect to (no Tailcat; see `lattice tailcat serve`)
+    #[command(after_help = "The host API listens on 127.0.0.1:<port> (default 3478). Remote Web UIs reach it through a Tailcat or SSH forward to that port on this computer.\n\nExamples:\n  lattice host                       Start the daemon and host API on 127.0.0.1:3478 (same as `lattice host start`)\n  lattice host start --port 4000     Use port 4000; set the same remote port in the Web UI\n  lattice host status                Show whether the daemon and host API are running\n  lattice host stop                  Stop the host API (the daemon keeps running; `lattice daemon stop` stops it)")]
     Host {
         #[command(subcommand)]
         action: Option<HostAction>,
     },
-    /// The bundled Lattice daemon: same as `latticed` (start, stop, status, version)
+    /// The Lattice daemon, built into this binary (start, stop, status, version)
     #[command(disable_help_flag = true)]
     Daemon {
         /// Arguments passed to the daemon, e.g. `start --load-examples`
@@ -1134,7 +1138,7 @@ enum MachinesAction {
         /// Tailcat address (tc... or DNS name with tailcat= TXT record)
         #[arg(long, alias = "tc", conflicts_with = "ssh")]
         tailcat: Option<String>,
-        /// Port the remote computer's Lattice host listens on (default: 3478; env: LATTICE_REMOTE_PORT)
+        /// Port the remote computer's Lattice host listens on (what it passed to `lattice tailcat serve --port`)
         #[arg(long, env = "LATTICE_REMOTE_PORT", default_value_t = DEFAULT_LATTICE_PORT)]
         remote_port: u16,
     },
@@ -1182,7 +1186,7 @@ enum TailcatAction {
     /// Show live host Tailcat server status, tc... address, and embedded engine version
     Status,
     /// Expose this computer to Lattice Web UIs anywhere: starts the daemon, the host API, and Tailcat (only the lattice CLI is needed)
-    #[command(alias = "start", alias = "up", alias = "connect")]
+    #[command(alias = "start", alias = "up", alias = "connect", after_help = "Starts (if not already running) the daemon and the host API on 127.0.0.1:<port>, keeps a Tailcat\ntunnel up in the background, prints the tc... address, and returns. The address stays the same\nacross restarts unless you pass --regenerate.\n\nExamples:\n  lattice tailcat serve                  Default port 3478\n  lattice tailcat serve --port 4000      Web UI must use remote port 4000 for this computer\n  lattice tailcat serve --standalone     Keep the tunnel in the foreground (Ctrl-C to stop)\n  lattice tailcat serve --regenerate     Rotate to a new tc... address")]
     Serve {
         /// Rotate the host Tailcat key and generate a fresh tc... address
         #[arg(long)]
@@ -1193,14 +1197,14 @@ enum TailcatAction {
         /// Run the Tailcat server in the foreground instead of handing it to the background host
         #[arg(long)]
         standalone: bool,
-        /// Persistent tailcat key name for --standalone mode (default: lattice)
+        /// Tailcat identity key name; the same key keeps the same tc... address across restarts
         #[arg(long, default_value = "lattice")]
         key: String,
         /// Only run the tunnel; do not start the daemon or host API on the exposed port
         #[arg(long)]
         no_host: bool,
     },
-    /// Stop the host Tailcat server
+    /// Stop this computer's Tailcat tunnel (the host API keeps running; stop it with `lattice host stop`)
     #[command(alias = "down", alias = "disconnect")]
     Stop {
         /// Also delete the saved host Tailcat identity key
@@ -1213,7 +1217,7 @@ enum TailcatAction {
         label: String,
         /// Remote host Tailcat address (tc...)
         address: String,
-        /// Port the remote computer's Lattice host listens on (default: 3478; env: LATTICE_REMOTE_PORT)
+        /// Port the remote computer's Lattice host listens on (what it passed to `lattice tailcat serve --port`)
         #[arg(long, env = "LATTICE_REMOTE_PORT", default_value_t = DEFAULT_LATTICE_PORT)]
         remote_port: u16,
     },
@@ -3850,8 +3854,8 @@ fn try_run_fast_bus_command(
     }
 }
 
-/// `lattice` bundles the daemon: run as `latticed` (symlink/hardlink name) or
-/// `lattice daemon <args>` and it behaves exactly like `latticed <args>`.
+/// `lattice` is also the daemon: `lattice daemon <args>` runs it. For old scripts,
+/// running this binary under the name `latticed` (symlink) works the same way.
 fn bundled_daemon_args() -> Option<Vec<std::ffi::OsString>> {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let invoked_as = args
@@ -3862,7 +3866,7 @@ fn bundled_daemon_args() -> Option<Vec<std::ffi::OsString>> {
     }
     if args.get(1).is_some_and(|a| a == "daemon") {
         args.remove(1);
-        args[0] = "latticed".into();
+        args[0] = "lattice daemon".into();
         return Some(args);
     }
     None
@@ -3876,7 +3880,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `lattice --runtime-dir X daemon start`: global flags came first, so clap
     // parsed them; hand them to the bundled daemon.
     if let Some(Commands::Daemon { args }) = &cli.command {
-        let mut argv: Vec<std::ffi::OsString> = vec!["latticed".into()];
+        let mut argv: Vec<std::ffi::OsString> = vec!["lattice daemon".into()];
         argv.extend(args.iter().map(Into::into));
         let sub = args.first().map(String::as_str);
         if matches!(sub, Some("start" | "stop" | "status")) {

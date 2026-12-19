@@ -852,12 +852,12 @@ async fn connect_or_autostart(
     }
     if !opts.auto_start {
         eprintln!(
-            "Could not connect to latticed at {}.",
+            "Could not connect to the Lattice daemon at {}.",
             opts.runtime_dir.display()
         );
         eprintln!("Start the daemon first (or omit --no-auto-start):");
-        eprintln!("  latticed start --load-examples");
-        return Err("latticed daemon is not running".into());
+        eprintln!("  lattice daemon start --load-examples");
+        return Err("the Lattice daemon is not running".into());
     }
 
     fs::create_dir_all(&opts.runtime_dir)?;
@@ -869,7 +869,7 @@ async fn connect_or_autostart(
         .open(&log_path)?;
     let log_err = log_out.try_clone()?;
 
-    // Sibling `latticed` if installed, otherwise this binary's built-in daemon.
+    // The daemon is bundled into this binary (`lattice daemon start`).
     let std_cmd = crate::host::daemon_command(
         &opts.runtime_dir,
         opts.data_dir.as_deref(),
@@ -892,7 +892,7 @@ async fn connect_or_autostart(
     cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             format!(
-                "Failed to auto-start '{}': executable not found. Install latticed next to the lattice binary or on PATH.",
+                "Failed to auto-start '{}': executable not found.",
                 daemon_bin.display()
             )
         } else {
@@ -912,7 +912,7 @@ async fn connect_or_autostart(
     }
 
     Err(format!(
-        "Timed out waiting for auto-started latticed at {} (check {})",
+        "Timed out waiting for the auto-started Lattice daemon at {} (check {})",
         opts.runtime_dir.display(),
         log_path.display()
     )
@@ -934,7 +934,7 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<(), Box<dyn std::error::E
         .await;
     if auto_started {
         app.status_banner =
-            "Auto-started latticed  │  [Shift+↑] Nav Bar  │  [Ctrl-b ←/→] Tabs  │  [Ctrl-b d] Detach"
+            "Auto-started daemon  │  [Shift+↑] Nav Bar  │  [Ctrl-b ←/→] Tabs  │  [Ctrl-b d] Detach"
                 .to_string();
     }
     refresh_state(&mut client, &mut app).await;
@@ -981,7 +981,7 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<(), Box<dyn std::error::E
         eprintln!("TUI exited with error: {err}");
     } else {
         println!(
-            "Detached cleanly from latticed (live Orchestrator PTY & all Bundle Runs continue in background)."
+            "Detached cleanly from the daemon (live Orchestrator PTY & all Bundle Runs continue in background)."
         );
     }
     Ok(())

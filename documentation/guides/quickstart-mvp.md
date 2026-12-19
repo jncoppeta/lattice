@@ -1,12 +1,12 @@
 # Lattice v1 MVP Quickstart Guide
 
-This guide walks you through using the **Lattice v1 MVP** (`latticed` authoritative daemon + detachable multi-tab `lattice` Ratatui TUI & CLI).
+This guide walks you through using the **Lattice v1 MVP** (one `lattice` binary: the authoritative daemon, `lattice daemon`, plus the detachable multi-tab Ratatui TUI & CLI).
 
 ---
 
 ## 1. One-Command Launch (`lattice`)
 
-`lattice` and `latticed` are installed on your `PATH` (via [`scripts/lattice`](../../scripts/lattice) and [`scripts/latticed`](../../scripts/latticed) symlinked into `~/.local/bin/`).
+`lattice` is installed on your `PATH` (via [`scripts/install.sh`](../../scripts/install.sh), or the dev wrapper [`scripts/lattice`](../../scripts/lattice) symlinked into `~/.local/bin/`). The daemon is built into it.
 
 Just type:
 
@@ -16,13 +16,13 @@ lattice
 
 What typing bare `lattice` does automatically:
 1. **Auto-builds if newer source exists:** Checks Cargo manifests, Rust sources, JSON Schemas, and starter bundle YAML files against `target/debug/.lattice-build-stamp` (~10 ms when unchanged; runs `cargo build --workspace` automatically whenever anything changed).
-2. **Auto-starts `latticed` if not running:** Spawns `latticed start --load-examples` cleanly detached in its own OS session (`setsid`, logging to `<runtime_dir>/latticed.log`), registers the 3 starter Agent Bundles, and immediately launches the **real native interactive `codex` (or `opencode`) TUI** inside the Orchestrator Seat PTY with `LATTICE_ENV=1`, `LATTICE_RUNTIME_DIR`, `PATH`, and the full Lattice Orchestrator Skill (`lattice --skill`).
-3. **Opens the detachable TUI immediately** — or reattaches seamlessly if `latticed` is already running (`AT-02`).
+2. **Auto-starts the daemon if not running:** Spawns `lattice daemon start --load-examples` cleanly detached in its own OS session (`setsid`, logging to `<runtime_dir>/latticed.log`), registers the 3 starter Agent Bundles, and immediately launches the **real native interactive `codex` (or `opencode`) TUI** inside the Orchestrator Seat PTY with `LATTICE_ENV=1`, `LATTICE_RUNTIME_DIR`, `PATH`, and the full Lattice Orchestrator Skill (`lattice --skill`).
+3. **Opens the detachable TUI immediately** — or reattaches seamlessly if the daemon is already running (`AT-02`).
 
 Stop the background daemon anytime:
 
 ```bash
-latticed stop
+lattice daemon stop
 ```
 
 ---
