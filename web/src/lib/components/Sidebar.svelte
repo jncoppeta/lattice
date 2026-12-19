@@ -165,6 +165,27 @@
 		if (lattice.isMobile) lattice.sidebarOpen = false;
 	}
 
+	function isRowActionTarget(target: EventTarget | null): boolean {
+		return Boolean(target instanceof Element && target.closest('[data-sidebar-action]'));
+	}
+
+	function activateWorkspaceRow(wsId: string) {
+		lattice.selectWorkspace(wsId);
+		if (collapsedWorkspaces[wsId]) {
+			collapsedWorkspaces[wsId] = false;
+		}
+	}
+
+	function activateTabRow(wsId: string, tabId: string, closeOnMobile = false) {
+		lattice.selectTab(wsId, tabId);
+		if (closeOnMobile) closeDrawerOnMobile();
+	}
+
+	function activatePaneRow(wsId: string, tabId: string, paneId: string, closeOnMobile = false) {
+		lattice.focusPane(wsId, tabId, paneId);
+		if (closeOnMobile) closeDrawerOnMobile();
+	}
+
 	function parseDragPayload(e: DragEvent) {
 		if (lattice.draggingItem) return lattice.draggingItem;
 		const raw = e.dataTransfer?.getData('application/x-lattice-drag');
@@ -447,13 +468,25 @@
 							role="presentation"
 							title="{wsHost && hasMultipleHosts ? `${wsHost.label} · ` : ''}{ws.code} · right-click to manage, drop pane here to move"
 							oncontextmenu={(e) => openWorkspaceMenu(e, ws, wsIdx)}
-							class="group flex items-center gap-1 rounded-lg px-1.5 py-1.5 transition-colors {isWsActive
+							onpointerdown={(e) => {
+								if (e.button !== 0 || e.pointerType === 'touch' || isRowActionTarget(e.target)) return;
+								activateWorkspaceRow(ws.id);
+							}}
+							onclick={(e) => {
+								if (isRowActionTarget(e.target)) return;
+								activateWorkspaceRow(ws.id);
+							}}
+							class="group flex cursor-pointer items-center gap-1 rounded-lg px-1.5 py-1.5 transition-colors {isWsActive
 								? 'text-ink'
 								: 'text-ink-muted hover:bg-hover/70 hover:text-ink'}"
 						>
 							<button
 								type="button"
-								onclick={() => toggleWorkspaceExpand(ws.id)}
+								data-sidebar-action
+								onclick={(e) => {
+									e.stopPropagation();
+									toggleWorkspaceExpand(ws.id);
+								}}
 								class="flex h-4 w-4 shrink-0 items-center justify-center text-ink-dim hover:text-ink"
 								aria-label="Toggle {ws.name}"
 							>
@@ -466,11 +499,9 @@
 
 							<button
 								type="button"
-								onclick={() => {
-									lattice.selectWorkspace(ws.id);
-									if (collapsedWorkspaces[ws.id]) {
-										collapsedWorkspaces[ws.id] = false;
-									}
+								onclick={(e) => {
+									e.stopPropagation();
+									activateWorkspaceRow(ws.id);
 								}}
 								class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
 							>
@@ -502,6 +533,7 @@
 
 							<button
 								type="button"
+								data-sidebar-action
 								data-sidebar-ws-menu={ws.id}
 								data-menu-toggle-id="sidebar-ws:{ws.id}"
 								onclick={(e) => {
@@ -531,6 +563,7 @@
 
 							<button
 								type="button"
+								data-sidebar-action
 								onclick={(e) => {
 									e.stopPropagation();
 									if (collapsedWorkspaces[ws.id]) collapsedWorkspaces[ws.id] = false;
@@ -558,20 +591,29 @@
 										<!-- Tab row with monogram viewer avatars, circular count pill & split-pane '+' button -->
 										<div
 											role="presentation"
-											draggable="true"
+											draggable={!lattice.isMobile}
 											ondragstart={(e) => handleSidebarTabDragStart(e, ws.computerId, ws.id, tab.id, tabTarget)}
 											ondragend={() => {
 												lattice.draggingItem = null;
 											}}
 											oncontextmenu={(e) => openTabMenu(e, ws, tab, tabIdx)}
+											onpointerdown={(e) => {
+												if (e.button !== 0 || e.pointerType === 'touch' || isRowActionTarget(e.target)) return;
+												activateTabRow(ws.id, tab.id, false);
+											}}
+											onclick={(e) => {
+												if (isRowActionTarget(e.target)) return;
+												activateTabRow(ws.id, tab.id, true);
+											}}
 											data-sidebar-tab={tab.id}
-											class="group/tab flex items-center justify-between gap-1 rounded-lg px-1.5 py-1 transition-colors {isTabActive
+											class="group/tab flex cursor-pointer items-center justify-between gap-1 rounded-lg px-1.5 py-1 transition-colors {isTabActive
 												? 'text-ink'
 												: 'text-ink-muted hover:bg-hover/70 hover:text-ink'}"
 										>
 											<div class="flex min-w-0 flex-1 items-center gap-1.5">
 												<button
 													type="button"
+													data-sidebar-action
 													onclick={(e) => {
 														e.stopPropagation();
 														toggleTabExpand(tab.id);
@@ -589,9 +631,9 @@
 												<button
 													type="button"
 													title="{tabTarget} · click to open tab, right-click to manage"
-													onclick={() => {
-														lattice.selectTab(ws.id, tab.id);
-														closeDrawerOnMobile();
+													onclick={(e) => {
+														e.stopPropagation();
+														activateTabRow(ws.id, tab.id, true);
 													}}
 													class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
 												>
@@ -613,6 +655,7 @@
 															{@const isSelf = viewer.sessionId === lattice.selfPresence?.sessionId}
 															<button
 																type="button"
+																data-sidebar-action
 																onclick={(e) => {
 																	e.stopPropagation();
 																	lattice.jumpToViewer(viewer);
@@ -637,6 +680,7 @@
 
 												<button
 													type="button"
+													data-sidebar-action
 													data-sidebar-tab-menu={tab.id}
 													data-menu-toggle-id="sidebar-tab:{tab.id}"
 													onclick={(e) => {
@@ -667,6 +711,7 @@
 
 												<button
 													type="button"
+													data-sidebar-action
 													onclick={(e) => {
 														e.stopPropagation();
 														lattice.selectTab(ws.id, tab.id);
@@ -712,27 +757,36 @@
 															: pane.model === 'Terminal'
 																? 'shell'
 																: pane.model}
+													<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 													<div
 														role="group"
-														draggable="true"
+														draggable={!lattice.isMobile}
 														ondragstart={(e) =>
 															handleSidebarPaneDragStart(e, ws.computerId, ws.id, tab.id, pane.id, paneTarget)}
 														ondragend={() => {
 															lattice.draggingItem = null;
 														}}
 														oncontextmenu={(e) => openPaneMenu(e, ws, tab, pane, idx)}
+														onpointerdown={(e) => {
+															if (e.button !== 0 || e.pointerType === 'touch' || isRowActionTarget(e.target)) return;
+															activatePaneRow(ws.id, tab.id, pane.id, false);
+														}}
+														onclick={(e) => {
+															if (isRowActionTarget(e.target)) return;
+															activatePaneRow(ws.id, tab.id, pane.id, true);
+														}}
 														data-sidebar-pane={pane.id}
 														data-pane-state={st}
-														class="group/pane flex items-center justify-between gap-1 rounded-lg px-2 py-1.5 transition-colors {isPaneActive
+														class="group/pane flex cursor-pointer items-center justify-between gap-1 rounded-lg px-2 py-1.5 transition-colors {isPaneActive
 															? 'border border-border-strong/70 bg-elevated text-ink shadow-xs'
 															: 'border border-transparent text-ink-muted hover:bg-hover/70 hover:text-ink'}"
 													>
 														<button
 															type="button"
 															title="{paneTarget} · {st} · drag to move, right-click to manage"
-															onclick={() => {
-																lattice.focusPane(ws.id, tab.id, pane.id);
-																closeDrawerOnMobile();
+															onclick={(e) => {
+																e.stopPropagation();
+																activatePaneRow(ws.id, tab.id, pane.id, true);
 															}}
 															class="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
 														>
@@ -795,6 +849,7 @@
 
 														<button
 															type="button"
+															data-sidebar-action
 															data-sidebar-pane-menu={pane.id}
 															data-menu-toggle-id="sidebar-pane:{pane.id}"
 															onclick={(e) => {
@@ -925,6 +980,10 @@
 							data-agent-row={agent.paneId}
 							data-agent-state={agent.state}
 							title="{agent.state} · {targetCode} · right-click to manage"
+							onpointerdown={(e) => {
+								if (e.button !== 0 || e.pointerType === 'touch') return;
+								lattice.focusAgent(agent);
+							}}
 							onclick={() => {
 								lattice.focusAgent(agent);
 								closeDrawerOnMobile();

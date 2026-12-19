@@ -2839,6 +2839,11 @@ export class LatticeStore {
 		}
 		if (tabChanged) ws.activeTabId = targetTab.id;
 		if (paneChanged && targetPane) targetTab.activePaneId = targetPane.id;
+		// If the tab is zoomed onto a different pane, follow the explicitly clicked pane so
+		// clicking another pane in the left nav is never hidden behind the old zoomed pane.
+		if (paneId && targetPane && targetTab.zoomedPane && targetTab.zoomedPane !== targetPane.id) {
+			targetTab.zoomedPane = targetPane.id;
+		}
 
 		this.touchMountedTab(ws.id, targetTab.id);
 
@@ -2862,6 +2867,13 @@ export class LatticeStore {
 
 	focusPane(workspaceId: string, tabId: string, paneId: string) {
 		this.commitSelection(workspaceId, tabId, paneId);
+		if (!this.isMobile && typeof requestAnimationFrame === 'function') {
+			requestAnimationFrame(() => {
+				if (this.activePane?.id === paneId) {
+					this.terminalApis.get(paneId)?.focus();
+				}
+			});
+		}
 	}
 
 	focusAgent(agent: Agent) {
