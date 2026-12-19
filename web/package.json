@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite dev --host 127.0.0.1 --port 7330",
+    "dev": "vite dev --host 127.0.0.1 --port 3478",
+    "build:host": "bun build --compile --minify server.mjs --outfile ../target/lattice-host/lattice-host",
     "build": "vite build",
     "start": "node server.mjs"
   },

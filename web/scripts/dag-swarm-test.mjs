@@ -350,7 +350,7 @@ async function runLiveTimedOpenCodeSwarm() {
 			const S = 'live-swarm-shot'
 			try {
 				execFileSync(AB, ['--session', S, 'set', 'viewport', '1440', '900'])
-				execFileSync(AB, ['--session', S, 'open', 'http://127.0.0.1:7330'])
+				execFileSync(AB, ['--session', S, 'open', 'http://127.0.0.1:3478'])
 				execFileSync(AB, ['--session', S, 'wait', '1200'])
 				execFileSync(AB, ['--session', S, 'eval', `(() => { const b = Array.from(document.querySelectorAll('button')).find(x => x.textContent?.includes('${wsName}')); b?.click(); })()`])
 				execFileSync(AB, ['--session', S, 'wait', '350'])

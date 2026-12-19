@@ -27,6 +27,7 @@ import type {
 import { normalizeReportedApp, type Osc7501Status } from '$lib/terminal/osc7501';
 import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
 import { explorerStore } from '$lib/state/explorer.svelte';
+import { DEFAULT_LATTICE_PORT, type NetworkSettings } from '$lib/ports';
 import {
 	createNotificationTracker,
 	DEFAULT_HOLD_MS,
@@ -119,10 +120,10 @@ function displayLabelForProgram(program: string): string {
 	return preset.label;
 }
 
-function normalizeHostToken(mode: 'ssh' | 'tailcat', raw: string, remotePort = 7330): string {
+function normalizeHostToken(mode: 'ssh' | 'tailcat', raw: string, remotePort = DEFAULT_LATTICE_PORT): string {
 	const text = raw.trim();
 	if (!text) return '';
-	const port = Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535 ? remotePort : 7330;
+	const port = Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535 ? remotePort : DEFAULT_LATTICE_PORT;
 	if (mode === 'tailcat') {
 		const cleaned = text.replace(/^[a-z]+:\/\//i, '').split('/')[0].trim();
 		const host = cleaned.startsWith('tc') ? cleaned : cleaned.toLowerCase();
@@ -271,6 +272,8 @@ export class LatticeStore {
 	addComputerOpen = $state(false);
 	managingComputerId = $state<string | null>(null);
 	devicesModalOpen = $state(false);
+	networkSettingsOpen = $state(false);
+	networkSettings = $state<NetworkSettings | null>(null);
 	authState = $state<AuthMeState | null>(null);
 	pairingRequired = $state(false);
 	enrolledDevices = $state<EnrolledDevice[]>([]);
@@ -1487,6 +1490,34 @@ export class LatticeStore {
 		}
 	}
 
+	async loadNetworkSettings(): Promise<NetworkSettings | null> {
+		try {
+			const res = await fetch('/api/settings/network');
+			if (!res.ok) return this.networkSettings;
+			this.networkSettings = (await res.json()) as NetworkSettings;
+		} catch {
+			/* keep last known */
+		}
+		return this.networkSettings;
+	}
+
+	async saveNetworkSettings(patch: { listen_port?: number; default_remote_port?: number }) {
+		const res = await fetch('/api/settings/network', {
+			method: 'PUT',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify(patch)
+		});
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) throw new Error(body?.error || `failed to save (${res.status})`);
+		this.networkSettings = body as NetworkSettings;
+		return this.networkSettings;
+	}
+
+	openNetworkSettings() {
+		this.networkSettingsOpen = true;
+		void this.loadNetworkSettings();
+	}
+
 	async openDevicesModal() {
 		this.devicesModalOpen = true;
 		await this.loadEnrolledDevices();
@@ -1692,7 +1723,7 @@ export class LatticeStore {
 					: machine.tailcat || machine.endpoint || 'tailcat',
 			isLocal: false,
 			mode: machine.mode === 'ssh' ? 'ssh' : 'tailcat',
-			remotePort: Number(machine.remote_port) || 7330,
+			remotePort: Number(machine.remote_port) || DEFAULT_LATTICE_PORT,
 			tunnelOpen: machine.tunnel_open,
 			status: machine.status ?? (machine.tunnel_open ? 'connected' : 'offline'),
 			daemonOk: machine.daemon_ok,
@@ -1712,7 +1743,7 @@ export class LatticeStore {
 			{
 				id: 'local',
 				label: localLabel,
-				tunnelId: isLoopback ? '127.0.0.1:7330' : host,
+				tunnelId: isLoopback ? `127.0.0.1:${this.networkSettings?.active_port ?? DEFAULT_LATTICE_PORT}` : host,
 				isLocal: true,
 				mode: 'local',
 				tunnelOpen: true,
@@ -2912,7 +2943,7 @@ export class LatticeStore {
 		mode: 'ssh' | 'tailcat',
 		label: string,
 		target: string,
-		remotePort = 7330
+		remotePort = DEFAULT_LATTICE_PORT
 	): Computer | null {
 		const normLabel = label.trim().toLowerCase();
 		const normTarget = normalizeHostToken(mode, target, remotePort);
@@ -2922,7 +2953,7 @@ export class LatticeStore {
 				return comp;
 			}
 			const existingMode = comp.mode === 'ssh' ? 'ssh' : 'tailcat';
-			const existingHost = normalizeHostToken(existingMode, comp.tunnelId, comp.remotePort ?? 7330);
+			const existingHost = normalizeHostToken(existingMode, comp.tunnelId, comp.remotePort ?? DEFAULT_LATTICE_PORT);
 			if (normTarget && existingHost && normTarget === existingHost) {
 				return comp;
 			}
@@ -2930,10 +2961,10 @@ export class LatticeStore {
 		return null;
 	}
 
-	async addComputer(mode: 'ssh' | 'tailcat', label: string, target: string, remotePort = 7330) {
+	async addComputer(mode: 'ssh' | 'tailcat', label: string, target: string, remotePort = DEFAULT_LATTICE_PORT) {
 		const cleanLabel = label.trim();
 		const cleanTarget = target.trim();
-		const portNum = Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535 ? remotePort : 7330;
+		const portNum = Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535 ? remotePort : DEFAULT_LATTICE_PORT;
 		if (!cleanLabel || !cleanTarget) return;
 		const conflict = this.findComputerConflict(mode, cleanLabel, cleanTarget, portNum);
 		if (conflict) {

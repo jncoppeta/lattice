@@ -7,6 +7,8 @@
  * connection is removed.
  */
 
+import { DEFAULT_LATTICE_PORT } from './lattice-ports.mjs'
+
 export function normalizeLabel(label) {
 	return String(label || '')
 		.trim()
@@ -48,7 +50,7 @@ export function machineMode(machine) {
 
 export function machineRemotePort(machine) {
 	const p = Number(machine?.remote_port)
-	return Number.isInteger(p) && p > 0 && p <= 65535 ? p : 7330
+	return Number.isInteger(p) && p > 0 && p <= 65535 ? p : DEFAULT_LATTICE_PORT
 }
 
 export function machineHost(machine) {

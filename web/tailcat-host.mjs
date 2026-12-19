@@ -15,10 +15,11 @@ import { execFile, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DEFAULT_LATTICE_PORT, resolveListenPort } from './lattice-ports.mjs'
 
-const DEFAULT_PORT = Number(process.env.PORT || 7330) || 7330
+const DEFAULT_PORT = resolveListenPort()
 const DEFAULT_KEY_NAME =
-	process.env.LATTICE_TAILCAT_KEY || (DEFAULT_PORT === 7330 ? 'lattice' : `lattice-${DEFAULT_PORT}`)
+	process.env.LATTICE_TAILCAT_KEY || (DEFAULT_PORT === DEFAULT_LATTICE_PORT ? 'lattice' : `lattice-${DEFAULT_PORT}`)
 
 export function resolveLatticeCliBinary() {
 	const explicit = String(process.env.LATTICE_BIN || '').trim()

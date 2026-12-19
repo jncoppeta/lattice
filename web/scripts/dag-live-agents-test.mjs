@@ -15,7 +15,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 const CLI = path.join(os.homedir(), '.local', 'bin', 'lattice')
-const API = process.env.LATTICE_UI_URL || 'http://127.0.0.1:7330'
+const API = process.env.LATTICE_UI_URL || 'http://127.0.0.1:3478'
 const AGENT_COUNT = Math.max(1, Number(process.argv.find((a) => a.startsWith('--count='))?.split('=')[1] || 3))
 const KEEP = process.argv.includes('--keep')
 const RUN_ID = `daglive-${Date.now().toString(36)}`

@@ -15,6 +15,7 @@
 		Loader2,
 		Moon,
 		MoreHorizontal,
+		Network,
 		Plus,
 		RefreshCw,
 		Repeat,
@@ -1068,6 +1069,15 @@
 				>
 					<Users class="h-3.5 w-3.5 text-ink-muted" />
 					<span>Viewers &amp; paired devices</span>
+				</button>
+				<button
+					type="button"
+					onclick={() => runSetting(() => lattice.openNetworkSettings())}
+					class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-ink hover:bg-hover"
+					data-open-network-settings
+				>
+					<Network class="h-3.5 w-3.5 text-ink-muted" />
+					<span>Network &amp; ports</span>
 				</button>
 				<button
 					type="button"

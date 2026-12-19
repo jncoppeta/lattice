@@ -712,6 +712,11 @@
 			<AddComputerModal />
 		{/await}
 	{/if}
+	{#if lattice.networkSettingsOpen}
+		{#await import('$lib/components/NetworkSettingsModal.svelte') then { default: NetworkSettingsModal }}
+			<NetworkSettingsModal />
+		{/await}
+	{/if}
 	{#if lattice.managingComputerId}
 		{#await import('$lib/components/MachineModal.svelte') then { default: MachineModal }}
 			<MachineModal />

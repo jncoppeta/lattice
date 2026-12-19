@@ -15,6 +15,7 @@
 
 import { spawn } from 'node:child_process'
 import net from 'node:net'
+import { DEFAULT_LATTICE_PORT } from './lattice-ports.mjs'
 import { isBlockedByTailcat, machineMode } from './machines-policy.mjs'
 import { resolveLatticeCliBinary } from './tailcat-host.mjs'
 
@@ -85,8 +86,40 @@ export function createMachineSupervisor({
 	onChange = null,
 	hasViewers = () => true,
 	spawnFn = spawn,
-	now = () => Date.now()
+	now = () => Date.now(),
+	// Optional: (address) => Promise<{ reachable: boolean, direct?: boolean, error?: string }>
+	// Used to tell "peer offline" apart from "peer online but no Lattice host".
+	pingTailcat = null
 }) {
+	/** @type {Map<string, { at: number, result: any }>} */
+	const tailcatPingCache = new Map()
+	const TAILCAT_PING_TTL_MS = 30_000
+
+	async function describeTailcatFailure(cfg) {
+		const addr = String(cfg.tailcat || cfg.endpoint || '').trim()
+		const port = Number(cfg.remote_port) || DEFAULT_LATTICE_PORT
+		const serveCmd =
+			port === DEFAULT_LATTICE_PORT ? 'lattice tailcat serve' : `lattice tailcat serve --port ${port}`
+		if (!pingTailcat || !addr) {
+			return `No Lattice host answered through Tailcat on port ${port}. On that computer run: ${serveCmd}`
+		}
+		let cached = tailcatPingCache.get(addr)
+		if (!cached || now() - cached.at > TAILCAT_PING_TTL_MS) {
+			let result
+			try {
+				result = await pingTailcat(addr)
+			} catch (err) {
+				result = { reachable: false, error: err instanceof Error ? err.message : String(err) }
+			}
+			cached = { at: now(), result }
+			tailcatPingCache.set(addr, cached)
+		}
+		if (cached.result?.reachable) {
+			return `Tailcat peer is online, but no Lattice host is listening on its port ${port}. On that computer run: ${serveCmd}`
+		}
+		return `Tailcat peer is offline or unreachable. On that computer run: ${serveCmd}`
+	}
+
 	/** @type {Map<string, any>} */
 	const runtimes = new Map()
 	let monitorTimer = null
@@ -312,7 +345,7 @@ export function createMachineSupervisor({
 		}
 		if (stopped || rt.generation !== gen) return false
 		rt.runtimeLocalPort = localPort
-		const remotePort = Number(machine.remote_port) || 7330
+		const remotePort = Number(machine.remote_port) || DEFAULT_LATTICE_PORT
 		let webLocalPort = null
 		if (remotePort === 7327) {
 			try {
@@ -345,7 +378,7 @@ export function createMachineSupervisor({
 			`127.0.0.1:${localPort}:127.0.0.1:${remotePort}`
 		]
 		if (webLocalPort) {
-			sshArgs.push('-L', `127.0.0.1:${webLocalPort}:127.0.0.1:7330`)
+			sshArgs.push('-L', `127.0.0.1:${webLocalPort}:127.0.0.1:${DEFAULT_LATTICE_PORT}`)
 		}
 		sshArgs.push(machine.ssh)
 
@@ -415,7 +448,7 @@ export function createMachineSupervisor({
 		if (stopped || rt.generation !== gen) return false
 		rt.runtimeLocalPort = localPort
 
-		const remotePort = Number(machine.remote_port) || 7330
+		const remotePort = Number(machine.remote_port) || DEFAULT_LATTICE_PORT
 		let webLocalPort = null
 		if (remotePort === 7327) {
 			try {
@@ -437,7 +470,7 @@ export function createMachineSupervisor({
 			`${localPort}:${remotePort}`
 		]
 		if (webLocalPort) {
-			tailcatArgs.push(`${webLocalPort}:7330`)
+			tailcatArgs.push(`${webLocalPort}:${DEFAULT_LATTICE_PORT}`)
 		}
 
 		const child = spawnFn(bin, tailcatArgs, { stdio: ['ignore', 'ignore', 'pipe'] })
@@ -510,10 +543,11 @@ export function createMachineSupervisor({
 					const reason =
 						health?.error ||
 						(cfg.mode === 'tailcat'
-							? `Tailcat tunnel unreachable (${cfg.tailcat || cfg.endpoint})`
+							? await describeTailcatFailure(cfg)
 							: cfg.mode === 'ssh'
 								? `SSH tunnel bridge unreachable (${cfg.ssh})`
 								: 'Local host bridge unreachable')
+					if (stopped || rt.generation !== gen) return serializeRuntime(rt)
 					recordFailure(rt, reason)
 				}
 				return serializeRuntime(rt)

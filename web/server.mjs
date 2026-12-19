@@ -1,10 +1,10 @@
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { handler } from './build/handler.js'
 import {
 	conflictErrorMessage,
 	findHostConflict,
@@ -59,7 +59,8 @@ import {
 	getHostTailcatStatus,
 	isValidTailcatTarget,
 	onHostTailcatChange,
-	onHostTailcatWake
+	onHostTailcatWake,
+	resolveLatticeCliBinary
 } from './tailcat-host.mjs'
 import { createMachineSupervisor } from './machine-supervisor.mjs'
 import { createWakeDetector } from './wake-detector.mjs'
@@ -69,6 +70,33 @@ import { createUsageService } from './usage-metrics.mjs'
 import { AgentStatusTracker, extractOscSignalsFromRawChunk } from './agent-status.mjs'
 import { createControlBus } from './control-bus.mjs'
 import { syncHarnessIntegrations } from './harness-integration.mjs'
+import {
+	DEFAULT_LATTICE_PORT,
+	defaultRemotePort,
+	readNetworkSettings,
+	resolveListenPort,
+	writeNetworkSettings
+} from './lattice-ports.mjs'
+
+// The SvelteKit UI is optional. The all-in-one `lattice` CLI runs this server
+// headless (LATTICE_HEADLESS=1) as the host that remote Web UIs connect to over
+// Tailcat/SSH, so it must start without `./build` (ADR-0022). The computed path
+// keeps `bun build --compile` from bundling the UI into the host binary.
+const headless = process.env.LATTICE_HEADLESS === '1'
+let handler = (_req, res) =>
+	sendJson(res, 200, {
+		lattice_host: true,
+		headless: true,
+		message: 'Lattice host is running. Connect to it from the Lattice Web UI on another computer.'
+	})
+if (!headless) {
+	const uiHandlerPath = ['.', 'build', 'handler.js'].join('/')
+	try {
+		;({ handler } = await import(uiHandlerPath))
+	} catch (err) {
+		console.warn(`lattice: Web UI assets unavailable (${err?.message || err}); serving API only`)
+	}
+}
 
 if (process.env.LATTICE_SKIP_HARNESS_SYNC !== '1') {
 	try {
@@ -79,7 +107,7 @@ if (process.env.LATTICE_SKIP_HARNESS_SYNC !== '1') {
 }
 
 const bindHost = String(process.env.LATTICE_HOST || process.env.HOST || '127.0.0.1').trim() || '127.0.0.1'
-const port = Number(process.env.PORT || 7330)
+const port = resolveListenPort()
 const webSocketPath =
 	process.env.LATTICE_WEB_SOCKET === '0' || process.env.LATTICE_WEB_SOCKET === 'off'
 		? ''
@@ -92,6 +120,20 @@ function classifyBindScope(host) {
 	return 'lan'
 }
 const bindScope = classifyBindScope(bindHost)
+
+function networkSettingsView(saved = readNetworkSettings()) {
+	const envOverride = Boolean(process.env.PORT)
+	const effectiveNext = envOverride ? port : saved.listen_port
+	return {
+		default_port: DEFAULT_LATTICE_PORT,
+		active_port: port,
+		listen_port: saved.listen_port,
+		default_remote_port: saved.default_remote_port,
+		env_override: envOverride,
+		restart_required: effectiveNext !== port,
+		cli_flag: saved.listen_port === DEFAULT_LATTICE_PORT ? null : `--web-port ${saved.listen_port}`
+	}
+}
 const stateDir =
 	process.env.LATTICE_STATE_DIR ||
 	path.join(process.env.XDG_STATE_HOME || path.join(process.env.HOME || '/tmp', '.local/state'), 'lattice')
@@ -469,6 +511,29 @@ async function probeLocalDaemonHealth() {
 	}
 }
 
+/** `lattice tailcat ping` a remote address: is the peer itself online? */
+function pingTailcatPeer(address) {
+	return new Promise((resolve) => {
+		execFile(
+			resolveLatticeCliBinary(),
+			['tailcat', 'ping', '--timeout-ms', '5000', address],
+			{ timeout: 8000, maxBuffer: 64 * 1024 },
+			(err, stdout) => {
+				if (err) {
+					resolve({ reachable: false, error: err.message })
+					return
+				}
+				try {
+					const out = JSON.parse(String(stdout).trim().split('\n').pop() || '{}')
+					resolve({ reachable: true, direct: Boolean(out.direct), latency_ms: out.latency_ms ?? null })
+				} catch {
+					resolve({ reachable: true })
+				}
+			}
+		)
+	})
+}
+
 async function probeBridgeHealth(baseUrl, timeoutMs = 1500) {
 	if (!baseUrl || baseUrl === 'local://latticed') {
 		return probeLocalDaemonHealth()
@@ -534,7 +599,7 @@ function buildMachinesCatalogPayload() {
 			ssh: item.ssh,
 			tailcat: item.tailcat || (mode === 'tailcat' ? item.endpoint : undefined),
 			endpoint: item.tailcat || item.endpoint,
-			remote_port: item.remote_port || 7330,
+			remote_port: item.remote_port || DEFAULT_LATTICE_PORT,
 			enabled: true,
 			status: rt?.status || 'reconnecting',
 			tunnel_open: rt ? rt.tunnel_open : false,
@@ -611,7 +676,8 @@ machineSupervisor = createMachineSupervisor({
 		presence.broadcastMachineStates(machines)
 		broadcastMachinesCatalogNow()
 	},
-	hasViewers: () => presence.snapshotViewers().length > 0
+	hasViewers: () => presence.snapshotViewers().length > 0,
+	pingTailcat: pingTailcatPeer
 })
 const wakeDetector = createWakeDetector({
 	onWake: () => {
@@ -644,7 +710,7 @@ async function addRemoteMachine(payload) {
 	}
 
 	const mode = rawMode === 'tailcat' || (!rawMode && (payload.tailcat || payload.endpoint)) ? 'tailcat' : 'ssh'
-	const remotePort = Number(payload.remote_port) || 7330
+	const remotePort = Number(payload.remote_port) || defaultRemotePort()
 
 	if (mode === 'tailcat') {
 		const tailcatAddr = cleanTailcatTarget(payload.tailcat || payload.endpoint || payload.target || '')
@@ -1274,7 +1340,7 @@ const server = http.createServer(async (req, res) => {
 					ssh: item.ssh,
 					tailcat: item.tailcat || (mode === 'tailcat' ? item.endpoint : undefined),
 					endpoint: item.tailcat || item.endpoint,
-					remote_port: item.remote_port || 7330,
+					remote_port: item.remote_port || DEFAULT_LATTICE_PORT,
 					enabled: true,
 					status: rt?.status || 'reconnecting',
 					tunnel_open: rt ? rt.tunnel_open : false,
@@ -1695,7 +1761,7 @@ const server = http.createServer(async (req, res) => {
 					ssh: item.ssh,
 					tailcat: item.tailcat || (mode === 'tailcat' ? item.endpoint : undefined),
 					endpoint: item.tailcat || item.endpoint,
-					remote_port: item.remote_port || 7330,
+					remote_port: item.remote_port || DEFAULT_LATTICE_PORT,
 					enabled: true,
 					status: rt?.status || 'reconnecting',
 					tunnel_open: rt ? rt.tunnel_open : false,
@@ -1735,6 +1801,26 @@ const server = http.createServer(async (req, res) => {
 					error: err instanceof Error ? err.message : 'failed to add machine'
 				})
 			}
+			return
+		}
+		if (url.pathname === '/api/settings/network' && (req.method === 'GET' || req.method === 'PUT')) {
+			let saved = readNetworkSettings()
+			if (req.method === 'PUT') {
+				let payload = {}
+				try {
+					payload = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+				} catch {
+					sendJson(res, 400, { error: 'expected json body' })
+					return
+				}
+				try {
+					saved = writeNetworkSettings(payload)
+				} catch (err) {
+					sendJson(res, err?.status || 500, { error: err?.message || 'failed to save network settings' })
+					return
+				}
+			}
+			sendJson(res, 200, networkSettingsView(saved))
 			return
 		}
 		if (url.pathname === '/api/bridge' && req.method === 'GET') {
@@ -1966,7 +2052,7 @@ const server = http.createServer(async (req, res) => {
 					tailcat: mode === 'tailcat' ? tailcatAddr : null,
 					endpoint: tailcatAddr,
 					local_port: effectivePort || saved.local_port || null,
-					remote_port: saved.remote_port || 7330,
+					remote_port: saved.remote_port || DEFAULT_LATTICE_PORT,
 					connected_via:
 						mode === 'tailcat'
 							? `via tailcat (${tailcatAddr})`
@@ -2030,7 +2116,7 @@ const server = http.createServer(async (req, res) => {
 					sendJson(res, 400, { error: 'remote_port must be a valid TCP port (1-65535)' })
 					return
 				}
-				if (nextPort !== (Number(existing.remote_port) || 7330)) {
+				if (nextPort !== (Number(existing.remote_port) || DEFAULT_LATTICE_PORT)) {
 					updated.remote_port = nextPort
 					restartTunnel = true
 				}

@@ -1,16 +1,18 @@
 <script lang="ts">
 	import { Link2, X } from 'lucide-svelte';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import { DEFAULT_LATTICE_PORT } from '$lib/ports';
 
 	let mode = $state<'ssh' | 'tailcat'>('ssh');
 	let label = $state('');
 	let target = $state('');
-	let remotePortInput = $state('7330');
+	let defaultRemotePort = $derived(lattice.networkSettings?.default_remote_port ?? DEFAULT_LATTICE_PORT);
+	let remotePortInput = $state('');
 	let busy = $state(false);
 
 	let parsedPort = $derived.by(() => {
 		const n = Number(remotePortInput.trim());
-		return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 7330;
+		return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : defaultRemotePort;
 	});
 	let portValid = $derived.by(() => {
 		const raw = remotePortInput.trim();
@@ -38,6 +40,9 @@
 		lattice.addComputerOpen = false;
 	}
 
+	// Mounted only while the modal is open (see +page.svelte), so this runs per open.
+	void lattice.loadNetworkSettings();
+
 	async function handleSubmit(e: Event) {
 		e.preventDefault();
 		if (!label.trim() || !target.trim() || !portValid || busy || conflict) return;
@@ -46,7 +51,7 @@
 			await lattice.addComputer(mode, label, target, parsedPort);
 			label = '';
 			target = '';
-			remotePortInput = '7330';
+			remotePortInput = '';
 		} catch (err) {
 			lattice.showToast(err instanceof Error ? err.message : 'could not add computer');
 		} finally {
@@ -150,10 +155,25 @@
 						min="1"
 						max="65535"
 						bind:value={remotePortInput}
-						placeholder="7330"
+						placeholder={String(defaultRemotePort)}
 						data-computer-remote-port
 						class="h-8 rounded border border-border-strong bg-canvas px-2.5 font-mono text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
 					/>
+					<p class="text-[11px] leading-relaxed text-ink-dim">
+						{#if mode === 'tailcat'}
+							On the other computer, only the Lattice CLI is needed: run
+							<code class="font-mono">lattice tailcat serve{parsedPort !== DEFAULT_LATTICE_PORT
+									? ` --port ${parsedPort}`
+									: ''}</code>
+							and paste the <code class="font-mono">tc…</code> address it prints.
+						{:else}
+							On the other computer, run
+							<code class="font-mono">lattice host start{parsedPort !== DEFAULT_LATTICE_PORT
+									? ` --port ${parsedPort}`
+									: ''}</code>.
+						{/if}
+						Leave empty for port {defaultRemotePort}.
+					</p>
 				</div>
 
 				{#if conflictMessage}

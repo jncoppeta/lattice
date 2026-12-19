@@ -19,7 +19,7 @@ const require = createRequire(import.meta.url)
 const { chromium } = require('/tmp/mcp-refresh/node_modules/playwright-core')
 
 const CLI = path.join(os.homedir(), '.local/bin/lattice')
-const BASE_URL = process.env.LATTICE_UI_URL || 'http://127.0.0.1:7330'
+const BASE_URL = process.env.LATTICE_UI_URL || 'http://127.0.0.1:3478'
 const OUT_DIR = process.argv[2] || `/tmp/lattice-chaos-${Date.now().toString(36)}`
 fs.mkdirSync(OUT_DIR, { recursive: true })
 
