@@ -860,12 +860,6 @@ async fn connect_or_autostart(
         return Err("latticed daemon is not running".into());
     }
 
-    let daemon_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("latticed")))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("latticed"));
-
     fs::create_dir_all(&opts.runtime_dir)?;
     let _ = fs::set_permissions(&opts.runtime_dir, fs::Permissions::from_mode(0o700));
     let log_path = opts.runtime_dir.join("latticed.log");
@@ -875,16 +869,14 @@ async fn connect_or_autostart(
         .open(&log_path)?;
     let log_err = log_out.try_clone()?;
 
-    let mut cmd = Command::new(&daemon_bin);
-    cmd.arg("start")
-        .arg("--runtime-dir")
-        .arg(&opts.runtime_dir);
-    if let Some(data_dir) = &opts.data_dir {
-        cmd.arg("--data-dir").arg(data_dir);
-    }
-    if let Some(harness) = &opts.orchestrator_harness {
-        cmd.arg("--orchestrator-harness").arg(harness);
-    }
+    // Sibling `latticed` if installed, otherwise this binary's built-in daemon.
+    let std_cmd = crate::host::daemon_command(
+        &opts.runtime_dir,
+        opts.data_dir.as_deref(),
+        opts.orchestrator_harness.as_deref(),
+    );
+    let daemon_bin = PathBuf::from(std_cmd.get_program());
+    let mut cmd = Command::from(std_cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));

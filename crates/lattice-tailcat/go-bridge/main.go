@@ -31,6 +31,24 @@ import (
 
 func main() {}
 
+// defaultUDPPort is the preferred local UDP port for Tailcat's WireGuard and
+// disco traffic: 3478 (STUN/TURN), which outbound firewalls rarely block.
+// LATTICE_TAILCAT_UDP_PORT overrides it; 0 means a random port. If the port is
+// busy (another Tailcat on this machine), magicsock falls back to a random one.
+const defaultUDPPort = 3478
+
+func udpListenPort() uint16 {
+	raw := strings.TrimSpace(os.Getenv("LATTICE_TAILCAT_UDP_PORT"))
+	if raw == "" {
+		return defaultUDPPort
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > 65535 {
+		return defaultUDPPort
+	}
+	return uint16(n)
+}
+
 type persistedKey struct {
 	PrivateKey   string `json:"private_key"`
 	PublicKey    string `json:"public_key"`
@@ -187,8 +205,9 @@ func lattice_tc_ping(addrC *C.char, untilDirect C.int32_t, timeoutMs C.int64_t, 
 	defer cancel()
 
 	cl := &tailcat.Client{
-		Server: tailcat.Addr(addr),
-		Logf:   logger.Discard,
+		Server:     tailcat.Addr(addr),
+		Logf:       logger.Discard,
+		ListenPort: udpListenPort(),
 	}
 	defer cl.Close()
 
@@ -258,7 +277,7 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 	if keyPathC != nil {
 		keyPath = strings.TrimSpace(C.GoString(keyPathC))
 	}
-	portsCSV := "7330"
+	portsCSV := "3478"
 	if portsCSVC != nil && strings.TrimSpace(C.GoString(portsCSVC)) != "" {
 		portsCSV = strings.TrimSpace(C.GoString(portsCSVC))
 	}
@@ -278,6 +297,7 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 		Key:          priv,
 		PresharedKey: psk,
 		Logf:         logger.Discard,
+		ListenPort:   udpListenPort(),
 	}
 	if err := srv.StartContext(ctx); err != nil {
 		return setErr(errOut, fmt.Errorf("tailcat server start: %w", err))
@@ -396,8 +416,9 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 	defer stop()
 
 	cl := &tailcat.Client{
-		Server: tailcat.Addr(addr),
-		Logf:   logger.Discard,
+		Server:     tailcat.Addr(addr),
+		Logf:       logger.Discard,
+		ListenPort: udpListenPort(),
 	}
 	defer cl.Close()
 

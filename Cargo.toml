@@ -50,6 +50,7 @@ lattice-pty = { path = "crates/lattice-pty", default-features = false }
 lattice-adapters = { path = "crates/lattice-adapters" }
 lattice-runtime = { path = "crates/lattice-runtime" }
 lattice-tailcat = { path = "crates/lattice-tailcat" }
+latticed = { path = "crates/latticed" }
 
 [profile.release]
 opt-level = 3

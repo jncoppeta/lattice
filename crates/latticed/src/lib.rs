@@ -280,6 +280,71 @@ impl RunningDaemon {
     }
 }
 
+/// Options for running the daemon in the foreground (`latticed start` and the
+/// all-in-one `lattice daemon start`).
+pub struct StartOptions {
+    pub data_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub load_examples: bool,
+    pub orchestrator_harness: Option<String>,
+    pub no_orchestrator_bootstrap: bool,
+}
+
+/// Start the daemon and block until SIGINT/SIGTERM, then shut down cleanly.
+pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let data = opts.data_dir;
+    let run = opts.runtime_dir;
+    let daemon = RunningDaemon::start(&data, &run)?;
+    if opts.load_examples {
+        let loaded = daemon.register_starter_bundles();
+        if !loaded.is_empty() {
+            println!("loaded starter bundles: {}", loaded.join(", "));
+        }
+    }
+    let effective_harness = opts.orchestrator_harness.unwrap_or_else(|| {
+        daemon
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .load_settings()
+            .ok()
+            .and_then(|s| s["orchestrator_harness"].as_str().map(String::from))
+            .unwrap_or_else(|| "codex".to_string())
+    });
+    if effective_harness != daemon.state.orchestrator.harness() {
+        daemon
+            .state
+            .orchestrator
+            .switch_harness(&effective_harness, false);
+    }
+    if !opts.no_orchestrator_bootstrap {
+        match daemon.state.orchestrator.spawn_interactive_pty(120, 34) {
+            Ok(v) => println!(
+                "started live Orchestrator PTY (harness={effective_harness}, pid={:?})",
+                v["pid"]
+            ),
+            Err(e) => eprintln!("warning: failed to start Orchestrator PTY ({effective_harness}): {e}"),
+        }
+    }
+    println!(
+        "latticed listening on {} and {} (data_dir={}, pid={})",
+        run.join("control.sock").display(),
+        run.join("pty.sock").display(),
+        data.display(),
+        std::process::id()
+    );
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
+    }
+    daemon.state.pty.kill_all();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), daemon.shutdown()).await;
+    Ok(())
+}
+
 fn ensure_hotwash_registered_if_needed(state: &DaemonState, bundle_id: &str) -> Result<(), String> {
     if bundle_id != "lattice.hotwash" {
         return Ok(());

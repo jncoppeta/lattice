@@ -1,0 +1,114 @@
+//! Embeds the Lattice host runtime (`web/server.mjs` compiled to one
+//! self-contained executable) into the `lattice` binary, so a machine that
+//! only has the CLI can still serve remote Web UIs (ADR-0022).
+//!
+//! Sources, in order:
+//! 1. `LATTICE_HOST_BIN=/path/to/lattice-host`: embed a prebuilt host.
+//! 2. `LATTICE_EMBED_HOST=0`: embed nothing (the CLI then looks for a
+//!    `lattice-host` next to itself at runtime).
+//! 3. Otherwise compile `web/server.mjs` with `bun build --compile`. If Bun is
+//!    missing or the compile fails, embed nothing and print a cargo warning.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn main() {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let web_dir = manifest_dir.join("../../web");
+    let out_bin = out_dir.join("lattice-host");
+
+    println!("cargo:rerun-if-env-changed=LATTICE_HOST_BIN");
+    println!("cargo:rerun-if-env-changed=LATTICE_EMBED_HOST");
+    println!("cargo:rerun-if-env-changed=BUN");
+    println!("cargo:rerun-if-changed=build.rs");
+    if let Ok(entries) = fs::read_dir(&web_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "mjs") {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
+
+    let bytes = if let Some(prebuilt) = env::var_os("LATTICE_HOST_BIN").filter(|v| !v.is_empty()) {
+        match fs::read(&prebuilt) {
+            Ok(b) => b,
+            Err(e) => {
+                println!(
+                    "cargo:warning=LATTICE_HOST_BIN={} unreadable ({e}); building without an embedded host",
+                    PathBuf::from(&prebuilt).display()
+                );
+                Vec::new()
+            }
+        }
+    } else if env::var("LATTICE_EMBED_HOST").as_deref() == Ok("0") {
+        Vec::new()
+    } else {
+        compile_with_bun(&web_dir, &out_bin).unwrap_or_else(|why| {
+            println!(
+                "cargo:warning=lattice: no embedded host runtime ({why}). `lattice tailcat serve` will need a `lattice-host` binary next to `lattice`. Install Bun (https://bun.sh) and rebuild to embed it."
+            );
+            Vec::new()
+        })
+    };
+
+    fs::write(&out_bin, &bytes).expect("write embedded host");
+    let hash = fnv1a64(&bytes);
+    fs::write(
+        out_dir.join("host_embed.rs"),
+        format!(
+            "pub const HOST_BIN: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/lattice-host\"));\npub const HOST_HASH: &str = \"{hash:016x}\";\n"
+        ),
+    )
+    .expect("write host_embed.rs");
+}
+
+fn find_bun() -> Option<PathBuf> {
+    if let Some(b) = env::var_os("BUN").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(b));
+    }
+    let mut candidates: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).map(|d| d.join("bun")).collect())
+        .unwrap_or_default();
+    if let Some(home) = env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".bun/bin/bun"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn compile_with_bun(web_dir: &Path, out_bin: &Path) -> Result<Vec<u8>, String> {
+    let entry = web_dir.join("server.mjs");
+    if !entry.is_file() {
+        return Err(format!("{} not found", entry.display()));
+    }
+    let bun = find_bun().ok_or_else(|| "bun not found".to_string())?;
+    let tmp = out_bin.with_extension("tmp");
+    let output = Command::new(&bun)
+        .current_dir(web_dir)
+        .args(["build", "--compile", "--minify", "server.mjs", "--outfile"])
+        .arg(&tmp)
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", bun.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "bun build failed: {}",
+            stderr.lines().last().unwrap_or("unknown error")
+        ));
+    }
+    let bytes = fs::read(&tmp).map_err(|e| format!("read compiled host: {e}"))?;
+    let _ = fs::remove_file(&tmp);
+    Ok(bytes)
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}

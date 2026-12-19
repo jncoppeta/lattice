@@ -996,6 +996,7 @@ dependencies = [
  "lattice-core",
  "lattice-ipc",
  "lattice-tailcat",
+ "latticed",
  "libc",
  "ratatui",
  "serde",

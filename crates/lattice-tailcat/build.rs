@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=go-bridge/main.go");
     println!("cargo:rerun-if-changed=go-bridge/go.mod");
     println!("cargo:rerun-if-changed=go-bridge/go.sum");
+    println!("cargo:rerun-if-changed=go-bridge/third_party");
 
     let mut cmd = Command::new("go");
     cmd.current_dir(&bridge_dir)

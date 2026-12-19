@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use lattice_core::{PROTOCOL_VERSION, STORAGE_SCHEMA_VERSION};
 use lattice_ipc::{ControlClient, default_data_dir, default_runtime_dir};
-use latticed::RunningDaemon;
+use latticed::{StartOptions, run_daemon_foreground};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -57,61 +57,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             orchestrator_harness,
             no_orchestrator_bootstrap,
         } => {
-            let data = data_dir.unwrap_or_else(default_data_dir);
-            let run = runtime_dir.unwrap_or_else(default_runtime_dir);
-            let daemon = RunningDaemon::start(&data, &run)?;
-            if load_examples {
-                let loaded = daemon.register_starter_bundles();
-                if !loaded.is_empty() {
-                    println!("loaded starter bundles: {}", loaded.join(", "));
-                }
-            }
-            let effective_harness = orchestrator_harness.unwrap_or_else(|| {
-                daemon
-                    .state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .load_settings()
-                    .ok()
-                    .and_then(|s| s["orchestrator_harness"].as_str().map(String::from))
-                    .unwrap_or_else(|| "codex".to_string())
-            });
-            if effective_harness != daemon.state.orchestrator.harness() {
-                daemon
-                    .state
-                    .orchestrator
-                    .switch_harness(&effective_harness, false);
-            }
-            if !no_orchestrator_bootstrap {
-                match daemon.state.orchestrator.spawn_interactive_pty(120, 34) {
-                    Ok(v) => println!(
-                        "started live Orchestrator PTY (harness={effective_harness}, pid={:?})",
-                        v["pid"]
-                    ),
-                    Err(e) => eprintln!("warning: failed to start Orchestrator PTY ({effective_harness}): {e}"),
-                }
-            }
-            println!(
-                "latticed listening on {} and {} (data_dir={}, pid={})",
-                run.join("control.sock").display(),
-                run.join("pty.sock").display(),
-                data.display(),
-                std::process::id()
-            );
-
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
-            }
-            daemon.state.pty.kill_all();
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                daemon.shutdown(),
-            )
-            .await;
+            run_daemon_foreground(StartOptions {
+                data_dir: data_dir.unwrap_or_else(default_data_dir),
+                runtime_dir: runtime_dir.unwrap_or_else(default_runtime_dir),
+                load_examples,
+                orchestrator_harness,
+                no_orchestrator_bootstrap,
+            })
+            .await?;
         }
         Commands::Stop { runtime_dir } => {
             let run = runtime_dir.unwrap_or_else(default_runtime_dir);

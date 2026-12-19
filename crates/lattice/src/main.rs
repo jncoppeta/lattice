@@ -1,4 +1,5 @@
 mod graph_widget;
+mod host;
 mod theme;
 mod tui;
 
@@ -12,6 +13,11 @@ use lattice_core::PROTOCOL_VERSION;
 use lattice_core::validate::SchemaRegistry;
 use lattice_ipc::{ControlClient, default_runtime_dir};
 use serde_json::{Map, Value, json};
+
+/// Default Lattice port for both sides: the Web UI listens on it, the CLI's
+/// host API listens on it, and remote connections forward to it (ADR-0022).
+/// 3478 is the STUN/TURN port, which outbound firewalls almost never block.
+const DEFAULT_LATTICE_PORT: u16 = 3478;
 
 const LATTICE_CLI_SKILL: &str = include_str!("../../../skills/lattice/SKILL.md");
 
@@ -44,6 +50,10 @@ struct Cli {
     no_auto_start: bool,
     #[arg(long, global = true)]
     json: bool,
+    /// Port the Lattice Web UI / host API listens on on this computer. Pass this if you changed
+    /// the Web UI port in its settings (gear icon) (default: 3478; env: LATTICE_WEB_PORT)
+    #[arg(long, global = true, env = "LATTICE_WEB_PORT", default_value_t = DEFAULT_LATTICE_PORT)]
+    web_port: u16,
     /// Print the authoritative Lattice Orchestrator agent skill file and exit (Herdr-style)
     #[arg(long)]
     skill: bool,
@@ -225,6 +235,17 @@ enum Commands {
     Tailcat {
         #[command(subcommand)]
         action: TailcatAction,
+    },
+    /// Run this computer as an all-in-one Lattice host (daemon + host API) that remote Web UIs connect to
+    Host {
+        #[command(subcommand)]
+        action: Option<HostAction>,
+    },
+    /// Run the Lattice daemon from this binary (used when no separate `latticed` is installed)
+    #[command(hide = true)]
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
     },
     /// List live connected WebUI viewers and their active tabs
     #[command(alias = "who")]
@@ -1112,8 +1133,8 @@ enum MachinesAction {
         /// Tailcat address (tc... or DNS name with tailcat= TXT record)
         #[arg(long, alias = "tc", conflicts_with = "ssh")]
         tailcat: Option<String>,
-        /// Remote Lattice port to forward (default: 7330)
-        #[arg(long, default_value_t = 7330)]
+        /// Port the remote computer's Lattice host listens on (default: 3478; env: LATTICE_REMOTE_PORT)
+        #[arg(long, env = "LATTICE_REMOTE_PORT", default_value_t = DEFAULT_LATTICE_PORT)]
         remote_port: u16,
     },
     /// Probe live health and latency for a machine (`local` or remote ID)
@@ -1131,24 +1152,65 @@ enum MachinesAction {
 }
 
 #[derive(Subcommand)]
+enum HostAction {
+    /// Start the daemon and the host API on 127.0.0.1:<port> in the background (default)
+    #[command(alias = "up")]
+    Start {
+        /// Loopback port the host API listens on, i.e. the port remote Web UIs connect to (default: --web-port, 3478)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Address to bind the host API to (keep loopback; Tailcat reaches it locally)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+    },
+    /// Stop the host API started by `lattice host start` (the daemon keeps running)
+    #[command(alias = "down")]
+    Stop,
+    /// Show whether the daemon and host API are running
+    Status {
+        /// Host API port to check (default: --web-port, 3478)
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonAction {
+    /// Start the daemon in the foreground (same as `latticed start`)
+    Start {
+        /// Register the built-in starter Agent Bundles on startup
+        #[arg(long)]
+        load_examples: bool,
+        /// Skip priming the Orchestrator Seat on startup
+        #[arg(long)]
+        no_orchestrator_bootstrap: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum TailcatAction {
     /// Show live host Tailcat server status, tc... address, and embedded engine version
     Status,
-    /// Start (or rotate) the host Tailcat server so remote Lattice clients can join
+    /// Expose this computer to Lattice Web UIs anywhere: starts the daemon, the host API, and Tailcat (only the lattice CLI is needed)
     #[command(alias = "start", alias = "up", alias = "connect")]
     Serve {
         /// Rotate the host Tailcat key and generate a fresh tc... address
         #[arg(long)]
         regenerate: bool,
-        /// Local Lattice port(s) to expose (default: 7330, or comma-separated list with --standalone)
-        #[arg(long, default_value = "7330")]
-        port: String,
-        /// Run the native embedded Tailcat server directly in the foreground (no WebUI server required)
+        /// Local Lattice port(s) to expose; remote Web UIs connect to this port (default: --web-port, 3478; comma-separated list with --standalone)
+        #[arg(long)]
+        port: Option<String>,
+        /// Run the Tailcat server in the foreground instead of handing it to the background host
         #[arg(long)]
         standalone: bool,
         /// Persistent tailcat key name for --standalone mode (default: lattice)
         #[arg(long, default_value = "lattice")]
         key: String,
+        /// Only run the tunnel; do not start the daemon or host API on the exposed port
+        #[arg(long)]
+        no_host: bool,
     },
     /// Stop the host Tailcat server
     #[command(alias = "down", alias = "disconnect")]
@@ -1163,8 +1225,8 @@ enum TailcatAction {
         label: String,
         /// Remote host Tailcat address (tc...)
         address: String,
-        /// Remote Lattice port to forward (default: 7330)
-        #[arg(long, default_value_t = 7330)]
+        /// Port the remote computer's Lattice host listens on (default: 3478; env: LATTICE_REMOTE_PORT)
+        #[arg(long, env = "LATTICE_REMOTE_PORT", default_value_t = DEFAULT_LATTICE_PORT)]
         remote_port: u16,
     },
     /// Forward local TCP port(s) to a remote Tailcat address using the native embedded engine
@@ -1174,7 +1236,7 @@ enum TailcatAction {
         bind: String,
         /// Remote Tailcat address (tc...)
         address: String,
-        /// Port mapping(s) in local:remote form (e.g. 17327:7330)
+        /// Port mapping(s) in local:remote form (e.g. 17327:3478)
         #[arg(required = true)]
         mappings: Vec<String>,
     },
@@ -1886,6 +1948,8 @@ struct BindContext {
     runtime_dir: PathBuf,
     bus_sock: PathBuf,
     machine: Option<String>,
+    /// `--web-port` / LATTICE_WEB_PORT (default 3478)
+    web_port: u16,
 }
 
 fn resolve_bind_context(cli: &Cli) -> Result<BindContext, Box<dyn std::error::Error>> {
@@ -1949,6 +2013,7 @@ fn resolve_bind_context(cli: &Cli) -> Result<BindContext, Box<dyn std::error::Er
         runtime_dir,
         bus_sock,
         machine: cli.machine.clone(),
+        web_port: cli.web_port,
     })
 }
 
@@ -3475,19 +3540,36 @@ fn try_run_fast_bus_command(
                     port,
                     standalone,
                     key,
+                    no_host: _,
                 } => {
+                    // The host (daemon + host API) was already ensured in main().
+                    let port = port.clone().unwrap_or_else(|| bind.web_port.to_string());
                     if *standalone {
                         let key_path = lattice_tailcat::key_file_path(key);
-                        lattice_tailcat::serve(&key_path, *regenerate, port)
+                        lattice_tailcat::serve(&key_path, *regenerate, &port)
                             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     } else {
-                        let target_port: u16 = port.split(',').next().unwrap_or("7330").trim().parse().unwrap_or(7330);
+                        let target_port: u16 = port
+                            .split(',')
+                            .next()
+                            .and_then(|p| p.trim().parse().ok())
+                            .unwrap_or(bind.web_port);
                         let resp = call_session_rpc_sync(
                             bind,
                             "machines.tailcat.start",
                             json!({ "regenerate": regenerate, "target_port": target_port }),
                         )?;
                         print_session_rpc_result(&resp)?;
+                        if let Some(addr) = resp
+                            .get("result")
+                            .and_then(|r| r.get("address"))
+                            .and_then(Value::as_str)
+                            .filter(|a| !a.is_empty())
+                        {
+                            eprintln!(
+                                "\nThis computer is reachable over Tailcat. Paste this address into the Lattice Web UI on any computer:\n\n  {addr}\n\nThe host keeps running in the background; stop it with `lattice tailcat stop` and `lattice host stop`."
+                            );
+                        }
                     }
                 }
                 TailcatAction::Stop { remove_identity } => {
@@ -3787,6 +3869,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let bind = resolve_bind_context(&cli)?;
+    if run_host_commands(&cli, &bind)? {
+        return Ok(());
+    }
     if let Some(ref cmd) = cli.command
         && try_run_fast_bus_command(&bind, cmd, cli.json)?
     {
@@ -3796,6 +3881,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     rt.block_on(async_main(cli, bind.runtime_dir))
+}
+
+fn host_options(cli: &Cli, bind: &BindContext, bind_addr: &str, port: u16) -> host::HostOptions {
+    host::HostOptions {
+        runtime_dir: bind.runtime_dir.clone(),
+        data_dir: cli.data_dir.clone(),
+        orchestrator_harness: cli.orchestrator_harness.clone(),
+        bind: bind_addr.to_string(),
+        port,
+    }
+}
+
+fn print_host_summary(status: &Value, json_mode: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(status)?);
+        return Ok(());
+    }
+    let listen = status["listen"].as_str().unwrap_or("?");
+    let how = if status["started"].as_bool() == Some(true) {
+        "started"
+    } else {
+        "already running"
+    };
+    eprintln!("Lattice host {how} on http://{listen} (daemon + host API)");
+    Ok(())
+}
+
+/// `lattice host ...` and the host half of `lattice tailcat serve` (ADR-0022).
+/// Returns true when the command was fully handled here.
+fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std::error::Error>> {
+    match &cli.command {
+        Some(Commands::Host { action }) => {
+            let default_action = HostAction::Start {
+                port: None,
+                bind: String::new(),
+            };
+            let action = action.as_ref().unwrap_or(&default_action);
+            match action {
+                HostAction::Start { port, bind: addr } => {
+                    let addr = if addr.is_empty() { "127.0.0.1" } else { addr.as_str() };
+                    let status = host::ensure_host(&host_options(cli, bind, addr, port.unwrap_or(cli.web_port)))?;
+                    print_host_summary(&status, cli.json)?;
+                }
+                HostAction::Stop => {
+                    let out = host::stop_host(&host_options(cli, bind, "127.0.0.1", cli.web_port))?;
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                HostAction::Status { port, bind: addr } => {
+                    let out = host::host_status(&host_options(cli, bind, addr, port.unwrap_or(cli.web_port)))?;
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+            }
+            Ok(true)
+        }
+        Some(Commands::Tailcat {
+            action: TailcatAction::Serve { port, no_host, .. },
+        }) if !*no_host && !host::is_host_child() && bind.machine.is_none() => {
+            let first: u16 = match port {
+                None => cli.web_port,
+                Some(p) => p
+                    .split(',')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid --port '{p}'"))?,
+            };
+            let status = host::ensure_host(&host_options(cli, bind, "127.0.0.1", first))?;
+            print_host_summary(&status, false)?;
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
 }
 
 async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
@@ -3839,7 +3997,24 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Bindings
         | Commands::Events
         | Commands::Rpc { .. }
+        | Commands::Host { .. }
         | Commands::Mcp { .. } => unreachable!(),
+        Commands::Daemon {
+            action:
+                DaemonAction::Start {
+                    load_examples,
+                    no_orchestrator_bootstrap,
+                },
+        } => {
+            latticed::run_daemon_foreground(latticed::StartOptions {
+                data_dir: cli.data_dir.unwrap_or_else(lattice_ipc::default_data_dir),
+                runtime_dir,
+                load_examples,
+                orchestrator_harness: cli.orchestrator_harness,
+                no_orchestrator_bootstrap,
+            })
+            .await?;
+        }
         Commands::Orchestrator { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {

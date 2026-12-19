@@ -347,7 +347,7 @@ fn spawn_panes(pty: &PtyManager, panes: &[Pane]) {
     let bus_sock = runtime_dir.join("bus.sock");
     let ctrl_sock = runtime_dir.join("control.sock");
     for pane in panes {
-        let mut env = std::collections::BTreeMap::new();
+        let mut env = std::collections::HashMap::new();
         env.insert("LATTICE_ENV".to_string(), "1".to_string());
         env.insert("LATTICE_SEAT_ID".to_string(), pane.seat_id.clone());
         env.insert("LATTICE_PANE_ID".to_string(), pane.id.clone());
