@@ -1101,6 +1101,7 @@ export class LatticeStore {
 				client.dispose();
 				this.remotePresenceClients.delete(cid);
 				this.machineSessionRevs.delete(cid);
+				this.machineBootIds.delete(cid);
 				if (this.machineWorkspaces.delete(cid)) prunedAny = true;
 			}
 		}
@@ -1108,20 +1109,35 @@ export class LatticeStore {
 			if (cid !== 'local' && !validRemoteIds.has(cid)) {
 				this.machineWorkspaces.delete(cid);
 				this.machineSessionRevs.delete(cid);
+				this.machineBootIds.delete(cid);
 				prunedAny = true;
 			}
 		}
+		// Prune stale per-machine DAGs & usage reports for removed computers
 		if (prunedAny) {
+			const nextDags: Record<string, TaskDag> = {};
+			for (const [k, v] of Object.entries(this.paneDags)) {
+				const slash = k.indexOf('/');
+				if (slash !== -1 && !validRemoteIds.has(k.slice(0, slash))) continue;
+				nextDags[k] = v;
+			}
+			this.paneDags = nextDags;
+			const nextUsage = { ...this.usageByComputer };
+			for (const cid of Object.keys(nextUsage)) {
+				if (cid !== 'local' && !validRemoteIds.has(cid)) delete nextUsage[cid];
+			}
+			this.usageByComputer = nextUsage;
 			this.rebuildMergedWorkspaces(null);
+			this.pruneMountedTabs();
 		}
 		for (const comp of this.computers) {
 			if (comp.isLocal) continue;
-			if (comp.status === 'connected') {
+			if (comp.status === 'connected' && comp.wsOk !== false) {
 				this.connectRemotePresence(comp.id);
 				if (!this.machineWorkspaces.has(comp.id)) {
 					void this.refreshMachine(comp.id, { silent: true });
 				}
-			} else if (comp.status === 'offline') {
+			} else if (comp.status === 'offline' || comp.status === 'degraded' || comp.wsOk === false) {
 				const existing = this.remotePresenceClients.get(comp.id);
 				if (existing) {
 					existing.dispose();
@@ -1345,6 +1361,7 @@ export class LatticeStore {
 				status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
 				tunnel_open?: boolean;
 				daemon_ok?: boolean;
+				ws_ok?: boolean;
 				latency_ms?: number | null;
 				direct?: boolean | null;
 				peer_endpoint?: string | null;
@@ -1365,6 +1382,7 @@ export class LatticeStore {
 			if (st.status) comp.status = st.status;
 			if (typeof st.tunnel_open === 'boolean') comp.tunnelOpen = st.tunnel_open;
 			if (typeof st.daemon_ok === 'boolean') comp.daemonOk = st.daemon_ok;
+			if (typeof st.ws_ok === 'boolean') comp.wsOk = st.ws_ok;
 			comp.latencyMs = st.latency_ms ?? null;
 			if (st.direct !== undefined) comp.direct = st.direct;
 			if (st.peer_endpoint !== undefined) comp.peerEndpoint = st.peer_endpoint;
@@ -1373,10 +1391,16 @@ export class LatticeStore {
 			comp.retryInMs = st.retry_in_ms ?? null;
 			comp.retryDeadlineAt = st.retry_in_ms != null ? now + st.retry_in_ms : null;
 			if (st.last_seen_at) comp.lastSeenAt = st.last_seen_at;
-			if (!comp.isLocal && st.status === 'connected' && prevStatus !== 'connected') {
+			if (!comp.isLocal && st.status === 'connected' && st.ws_ok !== false && prevStatus !== 'connected') {
 				newlyConnectedRemotes.push(comp.id);
 				if (comp.id === this.activeComputerId) {
 					recoveredActiveRemote = true;
+				}
+			} else if (!comp.isLocal && (st.status === 'degraded' || st.status === 'offline' || st.ws_ok === false)) {
+				const existing = this.remotePresenceClients.get(comp.id);
+				if (existing) {
+					existing.dispose();
+					this.remotePresenceClients.delete(comp.id);
 				}
 			}
 		}
@@ -1405,6 +1429,22 @@ export class LatticeStore {
 			if (res.ok && body && body.id) {
 				this.applyServerMachineStates({ [body.id]: body });
 			}
+			const isTrulyHealthy =
+				res.ok &&
+				body?.status === 'connected' &&
+				body?.daemon_ok !== false &&
+				body?.ws_ok !== false;
+			if (!isTrulyHealthy) {
+				const errMsg =
+					body?.last_error ||
+					body?.error ||
+					'Reconnect failed — remote terminal WebSocket stream is not responding';
+				if (computerId === this.activeComputerId) {
+					this.activeComputerError = errMsg;
+				}
+				this.showToast(errMsg);
+				return false;
+			}
 			if (computerId !== 'local') {
 				this.connectRemotePresence(computerId, true);
 			}
@@ -1415,9 +1455,23 @@ export class LatticeStore {
 					api.retryNow?.();
 				}
 			}
-		} catch {
-			/* ignore */
+			return true;
+		} catch (err) {
+			const errMsg = err instanceof Error ? err.message : 'Reconnect failed';
+			if (computerId === this.activeComputerId) {
+				this.activeComputerError = errMsg;
+			}
+			this.showToast(errMsg);
+			return false;
 		}
+	}
+
+	async respawnPane(paneKey: string) {
+		const { computerId, seatId } = this.parsePaneKey(paneKey);
+		await this.rpcFor(computerId, 'pane.respawn', { target: seatId });
+		await this.refreshMachine(computerId, { silent: true });
+		const api = this.terminalApis.get(paneKey);
+		api?.retryNow?.();
 	}
 
 	async retryActiveConnection() {
@@ -1826,6 +1880,14 @@ export class LatticeStore {
 		this.watches = this.watches.filter((w) => w.id !== id);
 	}
 
+	async removeAllWatches() {
+		const count = this.watches.length;
+		await this.rpc('watch.remove_all', {});
+		this.watches = [];
+		this.watchKills = this.watchKills.filter((k) => k.status !== 'pending');
+		if (count > 0) this.showToast(`Deleted ${count} watch${count === 1 ? '' : 'es'}`);
+	}
+
 	async triggerWatchOnce(id: string, force = false) {
 		const res = (await this.rpc('watch.once', { id, force })) as { outcome?: string; watch?: WatchRecord };
 		this.upsertWatchLocal(res?.watch);
@@ -1928,6 +1990,7 @@ export class LatticeStore {
 			machine_id?: string | null;
 			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
 			daemon_ok?: boolean;
+			ws_ok?: boolean;
 			latency_ms?: number | null;
 			direct?: boolean | null;
 			peer_endpoint?: string | null;
@@ -1952,6 +2015,7 @@ export class LatticeStore {
 			tunnel_open?: boolean;
 			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
 			daemon_ok?: boolean;
+			ws_ok?: boolean;
 			latency_ms?: number | null;
 			direct?: boolean | null;
 			peer_endpoint?: string | null;
@@ -1975,6 +2039,7 @@ export class LatticeStore {
 			tunnelOpen: machine.tunnel_open,
 			status: machine.status ?? (machine.tunnel_open ? 'connected' : 'offline'),
 			daemonOk: machine.daemon_ok,
+			wsOk: machine.ws_ok !== false,
 			latencyMs: machine.latency_ms ?? null,
 			direct: machine.direct ?? null,
 			peerEndpoint: machine.peer_endpoint ?? null,
@@ -2003,6 +2068,7 @@ export class LatticeStore {
 				tunnelOpen: true,
 				status: body.local?.status ?? 'connected',
 				daemonOk: body.local?.daemon_ok ?? true,
+				wsOk: true,
 				latencyMs: body.local?.latency_ms ?? null,
 				lastError: body.local?.last_error ?? null,
 				lastSeenAt: body.local?.last_seen_at ?? null
@@ -2020,7 +2086,7 @@ export class LatticeStore {
 			for (let i = 0; i < nextList.length; i++) {
 				const cur = this.computers[i];
 				const nxt = nextList[i];
-				if (cur.status !== nxt.status) statusOrTopologyChanged = true;
+				if (cur.status !== nxt.status || cur.wsOk !== nxt.wsOk) statusOrTopologyChanged = true;
 				if (cur.label !== nxt.label) cur.label = nxt.label;
 				if (cur.code !== nxt.code) cur.code = nxt.code;
 				if (cur.name !== nxt.name) cur.name = nxt.name;
@@ -2031,6 +2097,7 @@ export class LatticeStore {
 				if (cur.tunnelOpen !== nxt.tunnelOpen) cur.tunnelOpen = nxt.tunnelOpen;
 				if (cur.status !== nxt.status) cur.status = nxt.status;
 				if (cur.daemonOk !== nxt.daemonOk) cur.daemonOk = nxt.daemonOk;
+				if (cur.wsOk !== nxt.wsOk) cur.wsOk = nxt.wsOk;
 				if (cur.latencyMs !== nxt.latencyMs) cur.latencyMs = nxt.latencyMs;
 				if (cur.direct !== nxt.direct) cur.direct = nxt.direct;
 				if (cur.peerEndpoint !== nxt.peerEndpoint) cur.peerEndpoint = nxt.peerEndpoint;
@@ -2543,6 +2610,10 @@ export class LatticeStore {
 		const runPrewarm = () => {
 			for (const ws of this.workspaces) {
 				if (ws.id === 'pending' || ws.id === this.activeWorkspace.id) continue;
+				const comp = this.computerById(ws.computerId);
+				if (comp && !comp.isLocal && (comp.status !== 'connected' || comp.wsOk === false)) {
+					continue;
+				}
 				const active = ws.tabs.find((t) => t.id === ws.activeTabId) ?? ws.tabs[0];
 				if (active && active.id !== 'pending') {
 					const key = `${ws.id}:${active.id}`;

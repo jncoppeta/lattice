@@ -324,6 +324,17 @@ test('long-running guarantees: global on/off toggle, per-watch toggle/re-arm, im
 		assert.equal((await store3.tickWatch('resilient')).outcome, 'missed')
 		assert.equal((await store3.tickWatch('resilient')).outcome, 'pane_gone')
 		assert.equal(store3.getWatch('resilient').status, 'stopped')
+
+		// 7. removeAllWatches deletes all watches and cancels pending kills atomically
+		store3.startWatch({ id: 'extra-1', pane: paneA, message: 'a', interval: '30s', no_initial_tick: true })
+		store3.startWatch({ id: 'extra-2', pane: paneB, message: 'b', interval: '30s', no_initial_tick: true })
+		store3.scheduleKill({ watchId: 'extra-1', inDuration: '10m', scheduleId: 'k-extra' })
+		assert.equal(store3.snapshotWatches().length, 3)
+		const removedCount = store3.removeAllWatches()
+		assert.equal(removedCount, 3)
+		assert.equal(store3.snapshotWatches().length, 0)
+		const kExtra = store3.snapshotKills().find((k) => k.id === 'k-extra')
+		assert.equal(kExtra.status, 'cancelled')
 		store3.close()
 	} finally {
 		if (prevFloor === undefined) delete process.env.LATTICE_WATCH_MIN_INTERVAL_SECS

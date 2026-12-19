@@ -1302,7 +1302,15 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 			}
 			flushPendingPty()
 			if (frame.frameType === PtyFrameType.AuthOk) {
-				hub.broadcast({ type: 'attached', seat_id: seatId, mode: 'raw_pty', features: ['ping'] })
+				let processAlive = true
+				try {
+					const okPayload = JSON.parse(frame.payload.toString('utf8'))
+					if (okPayload && okPayload.process_alive === false) processAlive = false
+				} catch {
+					/* ignore */
+				}
+				hub.processAlive = processAlive
+				hub.broadcast({ type: 'attached', seat_id: seatId, mode: 'raw_pty', features: ['ping'], process_alive: processAlive })
 			} else if (frame.frameType === PtyFrameType.ScreenSnapshot) {
 				hub.ready = true
 				const decoded = decodeScreenSnapshotToAnsi(frame.payload)
@@ -1346,6 +1354,10 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 				hub.recomputeGeometry(false)
 				if (hub.detectLiveProgram) {
 					void hub.checkLiveHarness()
+				}
+				if (hub.processAlive === false) {
+					hub.broadcast({ type: 'eof', reason: 'process_exited' })
+					hub.shutdown()
 				}
 			} else if (frame.frameType === PtyFrameType.StreamEof) {
 				hub.broadcast({ type: 'eof' })

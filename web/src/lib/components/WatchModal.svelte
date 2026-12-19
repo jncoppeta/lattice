@@ -202,27 +202,45 @@
 		</div>
 
 		<!-- Tabs -->
-		<div class="flex items-center gap-1 border-b border-border-subtle bg-canvas/50 px-4 py-1.5">
-			<button
-				type="button"
-				onclick={() => (tab = 'list')}
-				class="rounded px-2.5 py-1 text-xs font-medium transition-colors {tab === 'list'
-					? 'bg-elevated text-ink'
-					: 'text-ink-muted hover:text-ink'}"
-			>
-				Watches ({lattice.watches.length})
-			</button>
-			<button
-				type="button"
-				onclick={() => (tab = 'new')}
-				data-watch-new-tab
-				class="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors {tab === 'new'
-					? 'bg-elevated text-ink'
-					: 'text-ink-muted hover:text-ink'}"
-			>
-				<Plus class="h-3 w-3" />
-				<span>New loop</span>
-			</button>
+		<div class="flex items-center justify-between gap-2 border-b border-border-subtle bg-canvas/50 px-4 py-1.5">
+			<div class="flex items-center gap-1">
+				<button
+					type="button"
+					onclick={() => (tab = 'list')}
+					class="rounded px-2.5 py-1 text-xs font-medium transition-colors {tab === 'list'
+						? 'bg-elevated text-ink'
+						: 'text-ink-muted hover:text-ink'}"
+				>
+					Watches ({lattice.watches.length})
+				</button>
+				<button
+					type="button"
+					onclick={() => (tab = 'new')}
+					data-watch-new-tab
+					class="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors {tab === 'new'
+						? 'bg-elevated text-ink'
+						: 'text-ink-muted hover:text-ink'}"
+				>
+					<Plus class="h-3 w-3" />
+					<span>New loop</span>
+				</button>
+			</div>
+
+			{#if lattice.watches.length > 0}
+				<button
+					type="button"
+					onclick={() => {
+						logsForId = null;
+						void lattice.removeAllWatches();
+					}}
+					data-watch-delete-all
+					class="inline-flex h-6 items-center gap-1 rounded border border-border-strong bg-elevated px-2 text-[11px] font-medium text-ink-muted transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-400"
+					title="Delete all timed watches and loops"
+				>
+					<Trash2 class="h-3 w-3" />
+					<span>Delete all</span>
+				</button>
+			{/if}
 		</div>
 
 		<!-- Body -->

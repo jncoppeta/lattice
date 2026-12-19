@@ -649,11 +649,11 @@ function proxyRequest(req, res, target, body, machineId = null, retryAttempt = 0
 function proxyUpgrade(req, socket, head, target, machineId = null) {
 	socket.setNoDelay(true)
 	socket.setKeepAlive(true, 15_000)
-	// Fail fast if a remote machine is offline so Chromium's per-origin WebSocket handshake
-	// queue is NEVER blocked behind a dead remote tunnel!
+	// Fail fast if a remote machine is offline OR its WebSocket upgrades are known-broken,
+	// so Chromium's per-origin WebSocket handshake queue is NEVER stalled behind a dead remote!
 	if (machineId) {
 		const mState = machineSupervisor.getState(machineId)
-		if (mState && mState.status === 'offline') {
+		if (mState && (mState.status === 'offline' || mState.ws_ok === false)) {
 			try {
 				if (!socket.destroyed) {
 					socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
@@ -694,6 +694,12 @@ function proxyUpgrade(req, socket, head, target, machineId = null) {
 		socket.destroy()
 	}
 	preq.on('timeout', () => {
+		if (machineId) {
+			machineSupervisor.noteWsFailure(
+				machineId,
+				'Remote WebSocket upgrade timed out — update remote lattice binary and restart host'
+			)
+		}
 		preq.destroy(new Error('remote websocket upgrade timed out'))
 	})
 	preq.on('upgrade', (pres, remote, remoteHead) => {
@@ -798,6 +804,72 @@ function pingTailcatPeer(address) {
 	})
 }
 
+function probeWebSocketUpgrade(baseUrl, timeoutMs = 2000) {
+	return new Promise((resolve) => {
+		let parsed
+		try {
+			parsed = new URL(baseUrl)
+		} catch {
+			resolve({ ok: false, error: 'Invalid host URL' })
+			return
+		}
+		const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80)
+		const host = parsed.hostname || '127.0.0.1'
+		let settled = false
+		let buf = ''
+		const sock = net.connect({ host, port })
+		const finish = (ok, error = null) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			try {
+				sock.destroy()
+			} catch {
+				/* ignore */
+			}
+			resolve({ ok, error })
+		}
+		const timer = setTimeout(() => {
+			finish(
+				false,
+				'Remote host HTTP responded, but WebSocket upgrade timed out — update remote lattice binary and restart host'
+			)
+		}, Math.max(500, Math.min(timeoutMs, 2500)))
+		timer.unref?.()
+		sock.setNoDelay(true)
+		sock.once('connect', () => {
+			sock.write(
+				`GET /ws/presence HTTP/1.1\r\n` +
+					`Host: ${host}:${port}\r\n` +
+					`Upgrade: websocket\r\n` +
+					`Connection: Upgrade\r\n` +
+					`Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
+					`Sec-WebSocket-Version: 13\r\n\r\n`
+			)
+		})
+		sock.on('data', (chunk) => {
+			buf += chunk.toString('latin1')
+			const lineEnd = buf.indexOf('\r\n')
+			if (lineEnd === -1 && buf.length < 64) return
+			const firstLine = (lineEnd === -1 ? buf : buf.slice(0, lineEnd)).trim()
+			if (/^HTTP\/1\.[01]\s+101\b/i.test(firstLine)) {
+				finish(true, null)
+			} else {
+				finish(false, `Remote host rejected WebSocket upgrade (${firstLine || 'empty response'})`)
+			}
+		})
+		sock.once('end', () => {
+			finish(
+				false,
+				'Remote host closed WebSocket upgrade with empty response — update remote lattice binary and restart host'
+			)
+		})
+		sock.once('error', (err) => {
+			finish(false, `WebSocket probe failed: ${err.message}`)
+		})
+	})
+}
+
 async function probeBridgeHealth(baseUrl, timeoutMs = 2000) {
 	if (!baseUrl || baseUrl === 'local://lattice') {
 		return probeLocalDaemonHealth()
@@ -807,9 +879,19 @@ async function probeBridgeHealth(baseUrl, timeoutMs = 2000) {
 			method: 'GET',
 			timeoutMs
 		})
+		const daemonOk = Boolean(res.body?.daemon_ok)
+		let wsOk = true
+		let wsError = null
+		if (res.ok && daemonOk) {
+			const wsRes = await probeWebSocketUpgrade(baseUrl, Math.min(timeoutMs, 2200))
+			wsOk = wsRes.ok
+			wsError = wsRes.error
+		}
 		return {
 			reachable: res.ok,
-			daemon_ok: Boolean(res.body?.daemon_ok),
+			daemon_ok: daemonOk,
+			ws_ok: wsOk,
+			ws_error: wsError,
 			latency_ms: res.latencyMs,
 			runtime_dir: res.body?.runtime_dir || null
 		}
@@ -817,6 +899,8 @@ async function probeBridgeHealth(baseUrl, timeoutMs = 2000) {
 		return {
 			reachable: false,
 			daemon_ok: false,
+			ws_ok: false,
+			ws_error: null,
 			latency_ms: null,
 			runtime_dir: null
 		}
@@ -871,6 +955,7 @@ function buildMachinesCatalogPayload() {
 			status: rt?.status || 'reconnecting',
 			tunnel_open: rt ? rt.tunnel_open : false,
 			daemon_ok: rt ? rt.daemon_ok : false,
+			ws_ok: rt ? rt.ws_ok !== false : true,
 			latency_ms: rt?.latency_ms ?? null,
 			direct: rt?.direct ?? null,
 			peer_endpoint: rt?.peer_endpoint ?? null,
@@ -1823,7 +1908,11 @@ const server = http.createServer(async (req, res) => {
 					status: rt?.status || 'reconnecting',
 					tunnel_open: rt ? rt.tunnel_open : false,
 					daemon_ok: rt ? rt.daemon_ok : false,
+					ws_ok: rt ? rt.ws_ok !== false : true,
 					latency_ms: rt?.latency_ms ?? null,
+					direct: rt?.direct ?? null,
+					peer_endpoint: rt?.peer_endpoint ?? null,
+					derp_region: rt?.derp_region ?? null,
 					last_error: rt?.last_error ?? null,
 					retry_in_ms: rt?.retry_in_ms ?? null,
 					last_seen_at: rt?.last_seen_at ?? null
@@ -2263,7 +2352,11 @@ const server = http.createServer(async (req, res) => {
 					status: rt?.status || 'reconnecting',
 					tunnel_open: rt ? rt.tunnel_open : false,
 					daemon_ok: rt ? rt.daemon_ok : false,
+					ws_ok: rt ? rt.ws_ok !== false : true,
 					latency_ms: rt?.latency_ms ?? null,
+					direct: rt?.direct ?? null,
+					peer_endpoint: rt?.peer_endpoint ?? null,
+					derp_region: rt?.derp_region ?? null,
 					last_error: rt?.last_error ?? null,
 					retry_in_ms: rt?.retry_in_ms ?? null,
 					last_seen_at: rt?.last_seen_at ?? null

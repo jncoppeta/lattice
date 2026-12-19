@@ -137,6 +137,7 @@ export function createMachineSupervisor({
 				status: 'connected', // 'connected' | 'reconnecting' | 'degraded' | 'offline'
 				tunnelOpen: mode === 'local',
 				daemonOk: true,
+				wsOk: true,
 				latencyMs: null,
 				lastSeenAt: null,
 				lastError: null,
@@ -175,6 +176,7 @@ export function createMachineSupervisor({
 			status: rt.status,
 			tunnel_open: rt.tunnelOpen,
 			daemon_ok: rt.daemonOk,
+			ws_ok: rt.wsOk,
 			latency_ms: rt.latencyMs,
 			last_seen_at: rt.lastSeenAt,
 			last_error: rt.lastError,
@@ -272,18 +274,30 @@ export function createMachineSupervisor({
 	}
 
 	function recordSuccess(rt, health) {
-		const prevKey = `${rt.status}|${rt.daemonOk}|${rt.tunnelOpen}|${rt.lastError}`
+		const prevKey = `${rt.status}|${rt.daemonOk}|${rt.wsOk}|${rt.tunnelOpen}|${rt.lastError}`
 		clearRetryTimer(rt)
 		rt.tunnelOpen = true
 		rt.daemonOk = Boolean(health.daemon_ok)
+		const wsOk = health.ws_ok !== undefined ? Boolean(health.ws_ok) : true
+		rt.wsOk = wsOk
 		rt.latencyMs = health.latency_ms ?? null
 		rt.lastSeenAt = now()
 		rt.failingSince = null
 		rt.consecutiveFailures = 0
 		rt.attempts = 0
-		rt.lastError = health.daemon_ok ? null : 'Lattice daemon unavailable on host'
-		rt.status = health.daemon_ok ? 'connected' : 'degraded'
-		const nextKey = `${rt.status}|${rt.daemonOk}|${rt.tunnelOpen}|${rt.lastError}`
+		if (!health.daemon_ok) {
+			rt.lastError = 'Lattice daemon unavailable on host'
+			rt.status = 'degraded'
+		} else if (!wsOk) {
+			rt.lastError =
+				health.ws_error ||
+				'Remote host HTTP is up, but WebSocket terminal upgrade failed — update remote lattice binary and restart host'
+			rt.status = 'degraded'
+		} else {
+			rt.lastError = null
+			rt.status = 'connected'
+		}
+		const nextKey = `${rt.status}|${rt.daemonOk}|${rt.wsOk}|${rt.tunnelOpen}|${rt.lastError}`
 		if (prevKey !== nextKey) notifyChange()
 	}
 
@@ -320,10 +334,11 @@ export function createMachineSupervisor({
 
 	function recordFailure(rt, reason, { immediateOffline = false } = {}) {
 		const t = now()
-		const prevKey = `${rt.status}|${rt.daemonOk}|${rt.tunnelOpen}|${rt.lastError}|${rt.retryAt ? 1 : 0}`
+		const prevKey = `${rt.status}|${rt.daemonOk}|${rt.wsOk}|${rt.tunnelOpen}|${rt.lastError}|${rt.retryAt ? 1 : 0}`
 		rt.consecutiveFailures += 1
 		if (!rt.failingSince) rt.failingSince = t
 		rt.daemonOk = false
+		rt.wsOk = false
 		rt.tunnelOpen = false
 		rt.latencyMs = null
 		if (reason) rt.lastError = String(reason).trim().slice(0, 220)
@@ -339,7 +354,7 @@ export function createMachineSupervisor({
 		if (rt.id !== 'local') {
 			scheduleReconnect(rt)
 		}
-		const nextKey = `${rt.status}|${rt.daemonOk}|${rt.tunnelOpen}|${rt.lastError}|${rt.retryAt ? 1 : 0}`
+		const nextKey = `${rt.status}|${rt.daemonOk}|${rt.wsOk}|${rt.tunnelOpen}|${rt.lastError}|${rt.retryAt ? 1 : 0}`
 		if (prevKey !== nextKey) notifyChange()
 	}
 
@@ -685,6 +700,22 @@ export function createMachineSupervisor({
 		return (await probeMachine(id)) || serializeRuntime(rt)
 	}
 
+	function noteWsFailure(id, reason = 'Remote WebSocket terminal upgrade failed') {
+		if (!id || id === 'local') return
+		const cfg = getMachineConfig(id)
+		if (!cfg) return
+		const rt = ensureRuntime(id, cfg.mode)
+		const prevKey = `${rt.status}|${rt.wsOk}|${rt.lastError}`
+		rt.wsOk = false
+		if (rt.status === 'connected') rt.status = 'degraded'
+		if (reason) rt.lastError = String(reason).trim().slice(0, 220)
+		const nextKey = `${rt.status}|${rt.wsOk}|${rt.lastError}`
+		if (prevKey !== nextKey) notifyChange()
+		if (!rt.probing && (cfg.mode === 'local' || rt.tunnelChild)) {
+			void probeMachine(id)
+		}
+	}
+
 	function noteProxyFailure(id, reason = 'remote bridge unreachable') {
 		if (!id) return
 		const cfg = getMachineConfig(id)
@@ -779,6 +810,7 @@ export function createMachineSupervisor({
 		probeMachine,
 		probeAll,
 		retryNow,
+		noteWsFailure,
 		noteProxyFailure,
 		onHostWake,
 		getState: (id) => (runtimes.has(id) ? serializeRuntime(runtimes.get(id)) : null),

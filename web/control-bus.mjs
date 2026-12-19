@@ -1997,6 +1997,26 @@ export function createControlBus({
 		}
 
 		// ── Session Read & Discovery ───────────────────────────────────────────
+		if (method === 'pane.respawn') {
+			const doc = await getEnrichedSession()
+			const r = resolvePaneTarget(doc, p.target || p.seat_id)
+			if (!r) throw new Error(`pane not found: ${p.target || p.seat_id}`)
+			const ws = (doc.workspaces || []).find((w) => w.id === r.workspace_id)
+			const tab = (ws?.tabs || []).find((t) => t.id === r.tab_id)
+			const pane = (tab?.panes || []).find((pn) => pn.seat_id === r.seat_id)
+			const program = String(p.program || pane?.base_program || pane?.program || 'sh').trim() || 'sh'
+			const cwd = String(p.cwd || pane?.cwd || ws?.cwd || os.homedir())
+			await rpcClient.call('pty.spawn', {
+				seat_id: r.seat_id,
+				program,
+				args: Array.isArray(pane?.args) ? pane.args : [],
+				cwd,
+				cols: Number(p.cols) || 120,
+				rows: Number(p.rows) || 36
+			})
+			await publishSessionChange('pane.respawn', { seat_id: r.seat_id, target: r.target })
+			return { ok: true, target: r.target, seat_id: r.seat_id, program, cwd }
+		}
 		if (method === 'session.get') {
 			const doc = await getEnrichedSession({ fresh: Boolean(p.fresh) })
 			return doc
@@ -4251,6 +4271,9 @@ export function createControlBus({
 			}
 			if (method === 'watch.remove' || method === 'watch.rm') {
 				return { ok: true, removed: watchStore.removeWatch(String(p.id || '').trim()) }
+			}
+			if (method === 'watch.remove_all' || method === 'watch.clear') {
+				return { ok: true, removed: watchStore.removeAllWatches() }
 			}
 			if (method === 'watch.once') {
 				const res = await watchStore.tickWatch(String(p.id || '').trim(), {

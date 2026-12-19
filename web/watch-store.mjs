@@ -1133,6 +1133,24 @@ export function createWatchStore({
 		return true
 	}
 
+	function removeAllWatches() {
+		const count = watches.size
+		if (count === 0) return 0
+		for (const id of Array.from(watches.keys())) {
+			clearWatchTimer(id)
+		}
+		for (const k of kills.values()) {
+			if (k.status === 'pending') {
+				clearKillTimer(k.id)
+				k.status = 'cancelled'
+				k.cancelled_at = nowFn()
+			}
+		}
+		watches.clear()
+		emitUpdate('watches_cleared', { count })
+		return count
+	}
+
 	function scheduleKill({ watchId, inDuration = null, atTimestamp = null, scheduleId = '', reason = '', dryRun = false, actor = 'cli' } = {}) {
 		const w = watches.get(watchId)
 		if (!w) {
@@ -1365,6 +1383,7 @@ export function createWatchStore({
 		noteSeatsClosed,
 		reconcileLiveSeats,
 		removeWatch,
+		removeAllWatches,
 		tickWatch,
 		scheduleKill,
 		cancelKill,

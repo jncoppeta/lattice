@@ -1030,6 +1030,20 @@ async fn handle_pty_client(
     writer.write_all(&init_snap.encode()?).await?;
     writer.flush().await?;
 
+    // If the child process already exited before this client attached, emit StreamEof immediately
+    // so the browser/TUI knows the shell exited instead of appearing frozen and swallowing input.
+    if !alive {
+        let eof = PtyFrame {
+            frame_type: PtyFrameType::StreamEof,
+            flags: 0,
+            stream_id: 1,
+            payload: serde_json::to_vec(&json!({"reason":"process_exited","exit_code":null}))?,
+        };
+        let _ = writer.write_all(&eof.encode()?).await;
+        let _ = writer.flush().await;
+        return Ok(());
+    }
+
     let raw_mode = attach.mode == "raw_pty";
     let mut dirty = false;
     let mut last_flush = std::time::Instant::now();
@@ -1093,7 +1107,19 @@ async fn handle_pty_client(
                 match inbound {
                     Ok(frame) => match frame.frame_type {
                         PtyFrameType::PtyInput => {
-                            let _ = pty_manager.write_input(&attach.seat_id, &frame.payload);
+                            if pty_manager.write_input(&attach.seat_id, &frame.payload).is_err()
+                                && !matches!(pty_manager.snapshot(&attach.seat_id), Ok((_, true)))
+                            {
+                                let eof = PtyFrame {
+                                    frame_type: PtyFrameType::StreamEof,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: serde_json::to_vec(&json!({"reason":"process_exited","exit_code":null}))?,
+                                };
+                                let _ = writer.write_all(&eof.encode()?).await;
+                                let _ = writer.flush().await;
+                                break;
+                            }
                         }
                         PtyFrameType::PtyPaste => {
                             if let Ok(text) = std::str::from_utf8(&frame.payload) {

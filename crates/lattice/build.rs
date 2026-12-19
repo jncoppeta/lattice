@@ -79,12 +79,30 @@ fn find_bun() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn check_bun_version(bun: &Path) -> Result<(), String> {
+    let out = Command::new(bun)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("failed to check {} --version: {e}", bun.display()))?;
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut parts = raw.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+    let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if major < 1 || (major == 1 && minor < 4) {
+        return Err(format!(
+            "bun {raw} is too old (need >= 1.4.0 so node:http WebSocket upgrades flush properly); run `bun upgrade` and rebuild"
+        ));
+    }
+    Ok(())
+}
+
 fn compile_with_bun(web_dir: &Path, out_bin: &Path) -> Result<Vec<u8>, String> {
     let entry = web_dir.join("server.mjs");
     if !entry.is_file() {
         return Err(format!("{} not found", entry.display()));
     }
     let bun = find_bun().ok_or_else(|| "bun not found".to_string())?;
+    check_bun_version(&bun)?;
     let tmp = out_bin.with_extension("tmp");
     let output = Command::new(&bun)
         .current_dir(web_dir)

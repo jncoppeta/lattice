@@ -175,6 +175,33 @@ fn host_addr(opts: &HostOptions) -> HostResult<SocketAddr> {
         .ok_or_else(|| format!("cannot resolve {}:{}", opts.bind, opts.port).into())
 }
 
+/// Verify that a Lattice host at `addr` completes RFC 6455 WebSocket upgrades.
+pub fn probe_host_ws(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("WS probe connect to {addr} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "GET /ws/presence HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("WS probe write to {addr} failed: {e}"))?;
+    let mut buf = [0u8; 256];
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("WS probe read from {addr} failed: {e}"))?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let first = head.lines().next().unwrap_or("").trim();
+    if first.starts_with("HTTP/1.1 101") || first.starts_with("HTTP/1.0 101") {
+        Ok(())
+    } else {
+        Err(format!(
+            "host at {addr} answered HTTP but failed WebSocket upgrade ({first}); rebuild lattice with Bun >= 1.4.0"
+        ))
+    }
+}
+
 /// `GET /api/bridge` on the host port. `Ok(Some(body))` means a Lattice host
 /// answered; `Ok(None)` means nothing is listening; `Err` means something
 /// else owns the port.
@@ -228,14 +255,27 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
     let daemon_started = ensure_daemon(opts)?;
     let addr = host_addr(opts)?;
     if let Some(bridge) = probe_host(addr, Duration::from_millis(1500))? {
-        return Ok(json!({
-            "host": "running",
-            "started": false,
-            "daemon_started": daemon_started,
-            "listen": addr.to_string(),
-            "pid": read_pid(&opts.runtime_dir),
-            "bridge": bridge,
-        }));
+        if probe_host_ws(addr, Duration::from_millis(1500)).is_ok() {
+            return Ok(json!({
+                "host": "running",
+                "started": false,
+                "daemon_started": daemon_started,
+                "listen": addr.to_string(),
+                "pid": read_pid(&opts.runtime_dir),
+                "bridge": bridge,
+                "ws_ok": true,
+            }));
+        }
+        // Existing host failed WebSocket upgrade self-check (e.g. stale pre-1.4 Bun host);
+        // restart it if we own its PID, otherwise report clearly.
+        if read_pid(&opts.runtime_dir).is_some() {
+            let _ = stop_host(opts);
+        } else {
+            return Err(format!(
+                "existing Lattice host on {addr} failed WebSocket upgrade self-check; restart it with an updated lattice binary"
+            )
+            .into());
+        }
     }
 
     let bin = host_binary()?;
@@ -273,6 +313,7 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
             .into());
         }
         if let Ok(Some(bridge)) = probe_host(addr, Duration::from_millis(800)) {
+            probe_host_ws(addr, Duration::from_millis(1500))?;
             return Ok(json!({
                 "host": "running",
                 "started": true,
@@ -281,6 +322,7 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
                 "pid": pid,
                 "log": log_path.display().to_string(),
                 "bridge": bridge,
+                "ws_ok": true,
             }));
         }
         std::thread::sleep(Duration::from_millis(150));

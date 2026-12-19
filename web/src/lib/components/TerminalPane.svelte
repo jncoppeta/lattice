@@ -1562,6 +1562,28 @@
 			term?.dispose();
 		};
 	}
+	let respawning = $state(false);
+	let paneComputer = $derived(lattice.computerById(lattice.parsePaneKey(pane.id).computerId));
+	let remoteWsBlocked = $derived(
+		Boolean(
+			paneComputer &&
+				!paneComputer.isLocal &&
+				(paneComputer.wsOk === false || paneComputer.status === 'degraded' || paneComputer.status === 'offline')
+		)
+	);
+
+	async function handleRespawnShell() {
+		if (respawning) return;
+		respawning = true;
+		try {
+			await lattice.respawnPane(pane.id);
+			paneEnded = false;
+		} catch (err) {
+			lattice.showToast(err instanceof Error ? err.message : 'Failed to restart shell');
+		} finally {
+			respawning = false;
+		}
+	}
 </script>
 
 <!-- Full-bleed live PTY terminal; inner host stays p-0 so FitAddon never clips the bottom row -->
@@ -1576,6 +1598,46 @@
 	data-terminal-ws-state={wsState}
 	data-last-copied={lastAutoCopied}
 >
+	{#if paneEnded}
+		<div
+			data-pane-ended-bar
+			class="mb-1 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] {lattice.theme === 'light'
+				? 'border-border-strong bg-elevated text-ink'
+				: 'border-border-strong bg-elevated text-ink'}"
+		>
+			<span class="truncate text-ink-muted">Shell process exited — session is no longer running.</span>
+			<button
+				type="button"
+				disabled={respawning}
+				onclick={() => void handleRespawnShell()}
+				data-pane-respawn-btn
+				class="shrink-0 rounded border border-border-strong bg-panel px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-hover disabled:opacity-50"
+			>
+				{respawning ? 'Restarting…' : 'Restart shell'}
+			</button>
+		</div>
+	{:else if remoteWsBlocked && !connected}
+		<div
+			data-remote-ws-blocked-bar
+			class="mb-1 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] {lattice.theme === 'light'
+				? 'border-amber-600/35 bg-amber-50 text-amber-950'
+				: 'border-amber-500/35 bg-amber-950/40 text-amber-200'}"
+		>
+			<span class="min-w-0 truncate">
+				{paneComputer?.lastError || 'Remote terminal WebSocket stream unavailable'}
+			</span>
+			<button
+				type="button"
+				onclick={() => paneComputer && void lattice.reconnectMachine(paneComputer.id)}
+				data-remote-ws-retry-btn
+				class="shrink-0 rounded border px-2 py-0.5 text-[10.5px] font-medium {lattice.theme === 'light'
+					? 'border-amber-700/35 bg-amber-600/15 text-amber-950 hover:bg-amber-600/25'
+					: 'border-amber-400/35 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'}"
+			>
+				Retry
+			</button>
+		</div>
+	{/if}
 	{#if heldDraft}
 		<div
 			data-held-draft-bar

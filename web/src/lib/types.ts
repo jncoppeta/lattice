@@ -97,6 +97,7 @@ export interface Computer {
 	tunnelOpen?: boolean;
 	status?: MachineHealthStatus;
 	daemonOk?: boolean;
+	wsOk?: boolean;
 	latencyMs?: number | null;
 	direct?: boolean | null;
 	peerEndpoint?: string | null;

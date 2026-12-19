@@ -732,9 +732,11 @@
 												<span
 													data-tab-pane-count
 													data-tab-active={isTabActive ? 'true' : undefined}
-													class="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-[10px] font-medium transition-colors {isTabActive
-														? 'bg-elevated text-ink ring-1 ring-border-strong/70'
-														: 'bg-elevated/70 text-ink-dim'}"
+													class="inline-grid h-[18px] min-w-[18px] shrink-0 place-items-center rounded-full border font-sans text-[10px] font-semibold leading-none tabular-nums transition-colors {tab.panes.length >= 10
+														? 'px-[5px]'
+														: 'px-0'} {isTabActive
+														? 'border-white/35 bg-elevated text-ink'
+														: 'border-white/20 bg-elevated/85 text-ink-muted'}"
 													title="{tab.panes.length} {tab.panes.length === 1 ? 'pane' : 'panes'}"
 												>
 													{tab.panes.length}

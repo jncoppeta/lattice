@@ -173,6 +173,17 @@
 	background-color: rgba(16, 185, 129, 0.14);
 }
 
+:root[data-theme='light'] [data-watch-delete-all] {
+	border-color: color-mix(in srgb, var(--color-ink) 26%, var(--color-border-strong));
+	color: var(--color-ink);
+}
+
+:root[data-theme='light'] [data-watch-delete-all]:hover {
+	color: #b91c1c;
+	border-color: rgba(185, 28, 28, 0.4);
+	background-color: rgba(220, 38, 38, 0.08);
+}
+
 /* Viewer monogram circles: clean translucent hue in dark mode, high-contrast dark-inked hue in light mode */
 [data-viewer-avatar][style*='--viewer-color'],
 [data-tab-viewer][style*='--viewer-color'] {

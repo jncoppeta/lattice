@@ -261,3 +261,64 @@ test('ResilientWebSocket stops retrying on permanent close code 4004 and correla
 	assert.equal(client.snapshot().nextRetryAt, null)
 	client.dispose()
 })
+
+test('createMachineSupervisor rejects false connected state when ws_ok is false and trips degraded on noteWsFailure', async () => {
+	let fakeNow = 1_700_000_000_000
+	let wsHealthy = false
+	const spawnFn = () => {
+		const child = {
+			stdout: { on() {} },
+			stderr: { on() {} },
+			exitCode: null,
+			signalCode: null,
+			on() {},
+			kill() {
+				this.exitCode = 0
+			}
+		}
+		return child
+	}
+	const sup = createMachineSupervisor({
+		getMachines: () => [
+			{ id: 'tc-ws', label: 'laptop', mode: 'tailcat', tailcat: 'tc-addr-1', local_port: 19410, remote_port: 3478 }
+		],
+		localBridgeUrl: 'local://lattice',
+		probeHealth: async () => ({
+			reachable: true,
+			daemon_ok: true,
+			ws_ok: wsHealthy,
+			ws_error: wsHealthy ? null : 'Remote WebSocket upgrade timed out',
+			latency_ms: 8
+		}),
+		spawnFn,
+		now: () => fakeNow
+	})
+
+	await sup.startTunnel({
+		id: 'tc-ws',
+		label: 'laptop',
+		mode: 'tailcat',
+		tailcat: 'tc-addr-1',
+		local_port: 19410,
+		remote_port: 3478
+	})
+	const st1 = await sup.probeMachine('tc-ws')
+	assert.equal(st1.status, 'degraded', 'HTTP 200 with broken WS must NEVER report connected')
+	assert.equal(st1.ws_ok, false)
+	assert.match(st1.last_error, /WebSocket upgrade timed out/)
+
+	// Once remote WS recovers, probe promotes cleanly to connected
+	wsHealthy = true
+	const st2 = await sup.probeMachine('tc-ws')
+	assert.equal(st2.status, 'connected')
+	assert.equal(st2.ws_ok, true)
+	assert.equal(st2.last_error, null)
+
+	// Runtime proxy WS failure immediately trips degraded + ws_ok=false
+	wsHealthy = false
+	sup.noteWsFailure('tc-ws', 'Remote WebSocket upgrade timed out')
+	const st3 = sup.getState('tc-ws')
+	assert.equal(st3.status, 'degraded')
+	assert.equal(st3.ws_ok, false)
+	sup.stopAll()
+})
