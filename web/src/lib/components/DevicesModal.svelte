@@ -186,7 +186,7 @@
 				<div class="flex items-center gap-2">
 					<Users class="h-4 w-4 text-ink-muted" />
 					<h2 class="text-sm font-medium text-ink">Viewers & Devices</h2>
-					<span class="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink-muted">
+					<span data-pill-badge class="rounded border border-border-subtle bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink-muted">
 						{lattice.viewers.length} online
 					</span>
 				</div>
@@ -224,12 +224,11 @@
 							>
 								<div class="flex min-w-0 flex-1 items-center gap-2.5">
 									<span
+										data-viewer-avatar
 										class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-sans text-[11px] font-semibold leading-none {isSelf
 											? 'bg-ink text-canvas'
 											: ''}"
-										style={!isSelf
-											? `background-color: ${viewer.color}26; color: ${viewer.color}; box-shadow: inset 0 0 0 1px ${viewer.color}66;`
-											: ''}
+										style={!isSelf ? `--viewer-color: ${viewer.color};` : ''}
 									>
 										{((viewer.name || viewer.deviceLabel || '?').trim().match(/[A-Za-z0-9]/)?.[0] || '?').toUpperCase()}
 									</span>
@@ -254,7 +253,7 @@
 											<div class="flex items-center gap-1.5">
 												<span class="truncate font-medium text-ink">{viewer.name}</span>
 												{#if isSelf}
-													<span class="rounded bg-elevated px-1 py-0.2 font-mono text-[9px] text-ink-dim">
+													<span data-pill-badge class="rounded border border-border-subtle bg-elevated px-1 py-0.2 font-mono text-[9px] text-ink-dim">
 														you
 													</span>
 													<button

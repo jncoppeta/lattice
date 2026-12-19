@@ -2351,9 +2351,9 @@
 												{#if st === 'connected'}
 													<span class="h-2 w-2 shrink-0 rounded-full bg-ink" title="Connected"></span>
 												{:else if st === 'reconnecting'}
-													<span class="h-2 w-2 shrink-0 animate-pulse rounded-full border border-ink-muted" title="Reconnecting"></span>
+													<span data-activity-dot class="h-2 w-2 shrink-0 animate-pulse rounded-full border border-ink-muted" title="Reconnecting"></span>
 												{:else}
-													<span class="h-2 w-2 shrink-0 rounded-full border border-ink-dim" title={st}></span>
+													<span data-activity-dot class="h-2 w-2 shrink-0 rounded-full border border-ink-dim" title={st}></span>
 												{/if}
 												{#if comp.isLocal}
 													<Laptop class="h-4 w-4 shrink-0 text-ink-muted" />

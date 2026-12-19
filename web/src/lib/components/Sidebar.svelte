@@ -731,6 +731,7 @@
 
 												<span
 													data-tab-pane-count
+													data-tab-active={isTabActive ? 'true' : undefined}
 													class="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-[10px] font-medium transition-colors {isTabActive
 														? 'bg-elevated text-ink ring-1 ring-border-strong/70'
 														: 'bg-elevated/70 text-ink-dim'}"
@@ -777,6 +778,7 @@
 															activatePaneRow(ws.id, tab.id, pane.id, true);
 														}}
 														data-sidebar-pane={pane.id}
+														data-pane-active={isPaneActive ? 'true' : undefined}
 														data-pane-state={st}
 														class="group/pane flex cursor-pointer items-center justify-between gap-1 rounded-lg px-2 py-1.5 transition-colors {isPaneActive
 															? 'border border-border-strong/70 bg-elevated text-ink shadow-xs'
@@ -809,6 +811,7 @@
 																	></span>
 																{:else}
 																	<span
+																		data-activity-dot
 																		class="h-[7px] w-[7px] shrink-0 rounded-full border border-ink-dim/75"
 																		aria-hidden="true"
 																	></span>
@@ -914,7 +917,7 @@
 					{#if lattice.workingAgentsCount > 0}
 						<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
 					{:else}
-						<span class="h-2 w-2 shrink-0 rounded-full border border-ink-dim/80" aria-hidden="true"></span>
+						<span data-activity-dot class="h-2 w-2 shrink-0 rounded-full border border-ink-dim/80" aria-hidden="true"></span>
 					{/if}
 					<span class="text-[12.5px] font-medium text-ink">Agents</span>
 					<span class="truncate font-mono text-[11px] text-ink-dim">{agentsSummaryText}</span>
@@ -1082,11 +1085,13 @@
 								<div class="flex min-w-0 items-center gap-2">
 									{#if st === 'offline'}
 										<span
+											data-activity-dot
 											class="h-2 w-2 shrink-0 rounded-full border border-ink-dim"
 											aria-label="Status: offline"
 										></span>
 									{:else if st === 'reconnecting' || st === 'degraded'}
 										<span
+											data-activity-dot
 											class="h-2 w-2 shrink-0 animate-pulse rounded-full border border-ink-muted"
 											aria-label="Status: {st}"
 										></span>
@@ -1153,6 +1158,7 @@
 							<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink-dim" />
 						{:else}
 							<span
+								data-activity-dot
 								class="h-2 w-2 shrink-0 rounded-full border border-ink-muted"
 								aria-hidden="true"
 							></span>

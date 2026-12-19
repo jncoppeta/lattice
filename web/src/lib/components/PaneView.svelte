@@ -417,6 +417,7 @@
 						cycleSplitPane();
 					}}
 					data-mobile-pane-switcher
+					data-mobile-pane-switch
 					class="flex h-7 shrink-0 items-center rounded border border-border-subtle bg-elevated px-1.5 font-mono text-[10px] text-ink-muted hover:text-ink"
 					title="Switch split pane"
 					aria-label="Switch split pane"
@@ -432,7 +433,8 @@
 						e.stopPropagation();
 						lattice.useLocalComputer();
 					}}
-					class="hidden shrink-0 rounded bg-elevated px-2 py-0.5 text-[11px] text-ink-muted hover:text-ink sm:inline-flex"
+					data-use-local-btn
+					class="hidden shrink-0 rounded border border-border-strong/75 bg-elevated px-2 py-0.5 text-[11px] font-medium text-ink-muted transition-colors hover:bg-hover hover:text-ink sm:inline-flex"
 				>
 					Use local
 				</button>

@@ -163,7 +163,7 @@
 		aria-modal="true"
 		aria-label="Timed Watches and Goal Loops"
 		tabindex="-1"
-		class="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-border-strong bg-surface text-ink shadow-2xl"
+		class="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-border-strong bg-panel text-ink shadow-2xl"
 		onclick={(e) => e.stopPropagation()}
 	>
 		<!-- Header -->
