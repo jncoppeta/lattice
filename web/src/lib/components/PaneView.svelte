@@ -365,6 +365,7 @@
 			{#if !lattice.sidebarOpen && lattice.viewers.length > 0 && ((isTopLeft ?? paneIdx <= 0) || lattice.isMobile)}
 				<button
 					type="button"
+					data-viewers-btn
 					onclick={(e) => {
 						e.stopPropagation();
 						void lattice.openDevicesModal();
@@ -377,18 +378,17 @@
 						{#each lattice.viewers.slice(0, 3) as v (v.sessionId)}
 							{@const isSelf = v.sessionId === lattice.selfPresence?.sessionId}
 							<span
+								data-viewer-avatar={v.sessionId}
 								class="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full font-sans text-[10px] font-semibold leading-none ring-2 ring-canvas {isSelf
 									? 'bg-ink text-canvas'
 									: ''}"
-								style={!isSelf
-									? `background-color: ${v.color}26; color: ${v.color}; box-shadow: inset 0 0 0 1px ${v.color}66;`
-									: ''}
+								style={!isSelf ? `--viewer-color: ${v.color};` : ''}
 							>
 								{viewerInitial(v)}
 							</span>
 						{/each}
 					</span>
-					<span class="pr-0.5 font-mono text-[10.5px] font-medium text-ink-muted">
+					<span class="pr-0.5 font-mono text-[10.5px] font-medium {lattice.theme === 'light' ? 'text-ink' : 'text-ink-muted'}">
 						{lattice.viewers.length}
 					</span>
 				</button>

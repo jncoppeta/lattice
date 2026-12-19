@@ -104,6 +104,10 @@
 		return (m ? m[0] : raw.charAt(0) || '?').toUpperCase();
 	}
 
+	function viewerAvatarStyle(color: string): string {
+		return `--viewer-color: ${color};`;
+	}
+
 	let filteredWorkspaces = $derived.by(() => {
 		const all = lattice.workspaces.filter((w) => w.id !== 'pending');
 		const q = sidebarFilterQuery.trim().toLowerCase();
@@ -330,15 +334,13 @@
 								class="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full font-sans text-[10px] font-semibold leading-none ring-2 ring-panel {isSelf
 									? 'bg-ink text-canvas'
 									: ''}"
-								style={!isSelf
-									? `background-color: ${v.color}26; color: ${v.color}; box-shadow: inset 0 0 0 1px ${v.color}66;`
-									: ''}
+								style={!isSelf ? viewerAvatarStyle(v.color) : ''}
 							>
 								{viewerInitial(v)}
 							</span>
 						{/each}
 					</span>
-					<span class="pr-0.5 shrink-0 font-mono text-[11px] font-medium text-ink-muted">
+					<span class="pr-0.5 shrink-0 font-mono text-[11px] font-medium {lattice.theme === 'light' ? 'text-ink' : 'text-ink-muted'}">
 						{lattice.viewers.length}
 					</span>
 				{:else}
@@ -668,9 +670,7 @@
 																class="flex h-[17px] w-[17px] items-center justify-center rounded-full font-sans text-[9.5px] font-semibold leading-none ring-1 ring-panel transition-transform hover:z-10 hover:scale-110 {isSelf
 																	? 'bg-ink text-canvas'
 																	: ''}"
-																style={!isSelf
-																	? `background-color: ${viewer.color}28; color: ${viewer.color}; box-shadow: inset 0 0 0 1px ${viewer.color}70;`
-																	: ''}
+																style={!isSelf ? viewerAvatarStyle(viewer.color) : ''}
 															>
 																{viewerInitial(viewer)}
 															</button>
@@ -730,6 +730,7 @@
 												</button>
 
 												<span
+													data-tab-pane-count
 													class="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-[10px] font-medium transition-colors {isTabActive
 														? 'bg-elevated text-ink ring-1 ring-border-strong/70'
 														: 'bg-elevated/70 text-ink-dim'}"

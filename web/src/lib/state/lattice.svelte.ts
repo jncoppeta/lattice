@@ -307,11 +307,7 @@ export class LatticeStore {
 				)
 	);
 	zoomPercent = $derived(Math.round((this.terminalFontSize / 13.5) * 100));
-	theme = $state<'dark' | 'light'>(
-		typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light'
-			? 'light'
-			: 'dark'
-	);
+	theme = $derived<'dark' | 'light'>(latticeSettings.effectiveTheme);
 	draggingItem = $state<{
 		kind: 'pane' | 'tab';
 		computerId: string;
@@ -2667,7 +2663,6 @@ export class LatticeStore {
 	}
 
 	setTheme(mode: 'dark' | 'light') {
-		this.theme = mode;
 		if (latticeSettings.effectiveTheme !== mode) {
 			latticeSettings.update('themeMode', mode);
 		} else {
