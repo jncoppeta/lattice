@@ -37,6 +37,7 @@ This directory stores Lattice's Architecture Decision Records following **MADR 4
 | [0019](./0019-pure-rust-terminal-emulation-stack.md) | Pure-Rust v1 Terminal Emulation Stack Behind `TerminalEmulator` Trait | `accepted` | 2026-12-10 |
 | [0020](./0020-semantic-memory-and-optional-cron-hotwash.md) | Local-First Hybrid Semantic Memory and Optional Cron Hotwash Runs | `accepted` | 2026-12-11 |
 | [0021](./0021-optional-web-bridge.md) | Optional Same-UID Web Bridge and SSH Remote Attach | `accepted` | 2026-12-17 |
+| [0022](./0022-all-in-one-cli-host.md) | All-in-One CLI Host and Default Lattice Port 3478 | `accepted` | 2026-12-19 |
 
 ## How to Add or Supersede a Decision
 

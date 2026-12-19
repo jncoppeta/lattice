@@ -57,6 +57,31 @@ Running `lattice` with no subcommand (or `lattice attach`) launches the interact
 
 All non-interactive subcommands support `--json` for machine-readable output.
 
+### Remote access: all-in-one host
+
+`lattice` alone is enough to make a computer reachable from a Lattice Web UI anywhere ([ADR-0022](../decisions/0022-all-in-one-cli-host.md)). The binary embeds the daemon and the host API.
+
+| Command | What it does |
+|---|---|
+| `lattice tailcat serve [--port N] [--regenerate]` | Starts the daemon and the host API on `127.0.0.1:N` (if not already running), asks the host to keep a Tailcat tunnel up, and prints the `tc…` address to paste into the Web UI. Returns; everything keeps running in the background. |
+| `lattice tailcat serve --standalone [--port N]` | Same host startup, but runs the tunnel in the foreground. |
+| `lattice tailcat serve --no-host` | Tunnel only (old behaviour). |
+| `lattice tailcat stop` / `lattice host stop` | Stop the tunnel / the host API. The daemon keeps running. |
+| `lattice host start [--port N]` / `lattice host status` | Host API without Tailcat (for SSH remotes). |
+| `lattice machines add … --remote-port N` / `lattice tailcat join … --remote-port N` | Connect to a remote whose host listens on `N`. |
+
+Ports. The default Lattice port is **3478** on both sides.
+
+| Setting | Default | Change it with |
+|---|---|---|
+| Port this computer's Web UI / host API listens on | 3478 | Web UI: gear menu → **Network & ports** (or `PORT`). CLI: `--port`, or global `--web-port` / `LATTICE_WEB_PORT`. Pass `--web-port` to the CLI after changing the Web UI port. |
+| Port a remote computer's host listens on | 3478 | Web UI: per connection in **Add computer**, default in **Network & ports**. CLI: `--remote-port` / `LATTICE_REMOTE_PORT`. |
+| Tailcat UDP port (WireGuard/disco) | 3478, random if busy | `LATTICE_TAILCAT_UDP_PORT` (`0` = random). |
+
+The host API binds loopback only. Tailcat and SSH reach it locally on that computer.
+
+Build note: `build.rs` compiles `web/server.mjs` with Bun and embeds it. Without Bun the build prints a warning and `lattice` looks for a `lattice-host` binary next to itself. `LATTICE_HOST_BIN=<file>` embeds a prebuilt host; `LATTICE_EMBED_HOST=0` skips embedding.
+
 ---
 
 ## 4. Interactive TUI Architecture & Keybindings (Stage 2, `AT-02` & `AT-10`)
