@@ -5,25 +5,17 @@
 		ChevronRight,
 		Circle,
 		CircleDot,
-		Columns2,
-		Command,
-		Copy,
-		Eraser,
-		Folder,
 		Laptop,
-		Link2,
 		Loader2,
 		Moon,
 		MoreHorizontal,
-		Network,
 		Plus,
 		RefreshCw,
 		Repeat,
-		Rows2,
+		Search,
 		Server,
 		Settings,
 		Sun,
-		User,
 		Users,
 		X
 	} from 'lucide-svelte';
@@ -83,9 +75,65 @@
 	let agentNameInput = $state('');
 	let agentProgram = $state('codex');
 
-	let settingsOpen = $state(false);
+	function loadAgentsExpanded(): boolean {
+		if (typeof window === 'undefined') return false;
+		try {
+			return window.localStorage.getItem('lattice:agentsCardExpanded') === '1';
+		} catch {
+			return false;
+		}
+	}
+
+	let agentsExpanded = $state(loadAgentsExpanded());
+
+	function toggleAgentsExpanded() {
+		agentsExpanded = !agentsExpanded;
+		try {
+			window.localStorage.setItem('lattice:agentsCardExpanded', agentsExpanded ? '1' : '0');
+		} catch {
+			/* ignore */
+		}
+	}
+
 	let metricsOpen = $state(false);
 	let dropWorkspaceId = $state<string | null>(null);
+
+	function viewerInitial(viewer: { name?: string; deviceLabel?: string }): string {
+		const raw = (viewer.name || viewer.deviceLabel || '?').trim();
+		const m = raw.match(/[A-Za-z0-9]/);
+		return (m ? m[0] : raw.charAt(0) || '?').toUpperCase();
+	}
+
+	let filteredWorkspaces = $derived.by(() => {
+		const all = lattice.workspaces.filter((w) => w.id !== 'pending');
+		const q = sidebarFilterQuery.trim().toLowerCase();
+		if (!q) return all;
+		return all.filter((ws) => {
+			if (ws.name.toLowerCase().includes(q) || ws.code.toLowerCase().includes(q)) return true;
+			const host = lattice.computerById(ws.computerId);
+			if (host && host.label.toLowerCase().includes(q)) return true;
+			return ws.tabs.some(
+				(tab) =>
+					tab.title.toLowerCase().includes(q) ||
+					tab.panes.some(
+						(p) =>
+							(p.name || '').toLowerCase().includes(q) ||
+							p.model.toLowerCase().includes(q) ||
+							p.agent.toLowerCase().includes(q)
+					)
+			);
+		});
+	});
+
+	let idleAgentsCount = $derived(lattice.agents.filter((a) => a.state === 'idle' || a.state === 'done').length);
+	let blockedAgentsCount = $derived(lattice.agents.filter((a) => a.state === 'blocked' || a.state === 'error').length);
+	let agentsSummaryText = $derived.by(() => {
+		const parts: string[] = [];
+		if (lattice.workingAgentsCount > 0) parts.push(`${lattice.workingAgentsCount} working`);
+		if (blockedAgentsCount > 0) parts.push(`${blockedAgentsCount} attention`);
+		if (idleAgentsCount > 0 || parts.length === 0) parts.push(`${idleAgentsCount} idle`);
+		return parts.join(' · ');
+	});
 
 	function loadCollapsedWorkspaces(): Record<string, boolean> {
 		if (typeof window === 'undefined') return {};
@@ -211,11 +259,6 @@
 		newAgentOpen = false;
 	}
 
-	function runSetting(fn: () => void) {
-		settingsOpen = false;
-		fn();
-	}
-
 	function paneStateOf(status: string): 'working' | 'blocked' | 'done' | 'error' | 'idle' {
 		if (status === 'thinking') return 'working';
 		if (status === 'blocked' || status === 'done' || status === 'error') return status;
@@ -243,7 +286,7 @@
 				width="86"
 				height="30"
 				decoding="async"
-				class="h-[24px] w-auto shrink-0 select-none"
+				class="h-[22px] w-auto shrink-0 select-none"
 				data-brand-lockup
 			/>
 		</div>
@@ -253,26 +296,30 @@
 				type="button"
 				onclick={() => void lattice.openDevicesModal()}
 				data-viewers-btn
-				class="flex h-7 shrink-0 items-center gap-1 rounded px-1.5 text-[11px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+				class="flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-border-subtle bg-canvas/80 px-1.5 text-[11px] text-ink-muted transition-colors hover:border-border-strong hover:text-ink"
 				title="Active viewers & enrolled devices ({lattice.viewers.length} online)"
 				aria-label="Active viewers and enrolled devices"
 			>
 				{#if lattice.viewers.length > 0}
-					<span class="flex shrink-0 items-center -space-x-1">
+					<span class="flex shrink-0 items-center -space-x-1.5">
 						{#each lattice.viewers.slice(0, 3) as v (v.sessionId)}
+							{@const isSelf = v.sessionId === lattice.selfPresence?.sessionId}
 							<span
-								class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border bg-canvas"
-								style="color: {v.color}; border-color: {v.color}88;"
+								data-viewer-avatar={v.sessionId}
+								class="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full font-sans text-[10px] font-semibold leading-none ring-2 ring-panel {isSelf
+									? 'bg-ink text-canvas'
+									: ''}"
+								style={!isSelf
+									? `background-color: ${v.color}26; color: ${v.color}; box-shadow: inset 0 0 0 1px ${v.color}66;`
+									: ''}
 							>
-								<User class="h-2.5 w-2.5 shrink-0" />
+								{viewerInitial(v)}
 							</span>
 						{/each}
 					</span>
-					{#if lattice.viewers.length > 1}
-						<span class="shrink-0 font-mono text-[10px] text-ink-muted"
-							>{lattice.viewers.length}</span
-						>
-					{/if}
+					<span class="pr-0.5 shrink-0 font-mono text-[11px] font-medium text-ink-muted">
+						{lattice.viewers.length}
+					</span>
 				{:else}
 					<Users class="h-3.5 w-3.5 shrink-0" />
 				{/if}
@@ -280,18 +327,43 @@
 		</div>
 	</div>
 
-	<div class="flex flex-1 flex-col gap-5 overflow-y-auto px-2.5 pt-2.5 pb-3">
-		<!-- WORKSPACES -> TABS (with viewer person icons) -> AGENTS/PANES -->
+	<!-- Workspace / pane search filter -->
+	<div class="shrink-0 px-2.5 pt-1 pb-2">
+		<div class="relative flex items-center">
+			<Search class="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-dim" />
+			<input
+				type="text"
+				bind:value={sidebarFilterQuery}
+				placeholder="Filter workspaces..."
+				aria-label="Filter workspaces"
+				data-sidebar-filter-input
+				class="h-8 w-full rounded-lg border border-border-subtle bg-canvas/75 pl-8 pr-7 text-[12px] text-ink placeholder:text-ink-dim transition-colors focus:border-border-strong focus:bg-canvas focus:outline-none"
+			/>
+			{#if sidebarFilterQuery}
+				<button
+					type="button"
+					onclick={() => (sidebarFilterQuery = '')}
+					aria-label="Clear filter"
+					class="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+				>
+					<X class="h-3 w-3" />
+				</button>
+			{/if}
+		</div>
+	</div>
+
+	<div class="flex flex-1 flex-col gap-4 overflow-y-auto px-2.5 pt-1 pb-3">
+		<!-- WORKSPACES -> TABS (with monogram user avatars & count badges) -> AGENTS/PANES -->
 		<section class="flex flex-col gap-1.5">
 			<div class="flex items-center justify-between px-1.5">
-				<h2 class="text-[10px] font-semibold tracking-wider text-ink-dim uppercase">
+				<h2 class="text-[10.5px] font-medium tracking-[0.08em] text-ink-dim uppercase">
 					Workspaces
 				</h2>
 				<button
 					type="button"
 					onclick={openNewWorkspaceForm}
 					data-new-workspace-toggle
-					class="flex h-5 w-5 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+					class="flex h-5 w-5 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-hover hover:text-ink"
 					title="New workspace"
 					aria-label="New workspace"
 				>
@@ -303,7 +375,7 @@
 				<form
 					onsubmit={submitWorkspace}
 					data-new-workspace-form
-					class="flex flex-col gap-1.5 rounded border border-border-subtle bg-canvas/80 p-1.5"
+					class="flex flex-col gap-1.5 rounded-lg border border-border-subtle bg-canvas/85 p-2"
 				>
 					{#if showHostPicker}
 						<div class="flex flex-col gap-1" data-workspace-host-picker>
@@ -319,7 +391,7 @@
 										aria-checked={selected}
 										data-workspace-host-option={host.id}
 										onclick={() => (newWorkspaceComputerId = host.id)}
-										class="flex min-w-0 max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] transition-colors {selected
+										class="flex min-w-0 max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] transition-colors {selected
 											? 'border-border-strong bg-elevated font-medium text-ink'
 											: 'border-border-subtle text-ink-muted hover:bg-hover hover:text-ink'}"
 										title="{host.label} ({host.mode})"
@@ -342,12 +414,12 @@
 							placeholder="workspace name"
 							aria-label="New workspace name"
 							data-new-workspace-input
-							class="h-7 min-w-0 flex-1 rounded border border-border-strong bg-canvas px-2 text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
+							class="h-7 min-w-0 flex-1 rounded-md border border-border-strong bg-canvas px-2 text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
 						/>
 						<button
 							type="submit"
 							data-new-workspace-submit
-							class="h-7 rounded border border-border-strong bg-elevated px-2 text-[11px] font-medium text-ink hover:bg-hover"
+							class="h-7 rounded-md border border-border-strong bg-elevated px-2.5 text-[11px] font-medium text-ink hover:bg-hover"
 						>
 							Add
 						</button>
@@ -355,13 +427,13 @@
 				</form>
 			{/if}
 
-			<div class="flex flex-col gap-1">
-				{#each lattice.workspaces.filter((w) => w.id !== 'pending') as ws, wsIdx (ws.id)}
+			<div class="flex flex-col gap-2">
+				{#each filteredWorkspaces as ws, wsIdx (ws.id)}
 					{@const isWsActive = ws.id === lattice.activeWorkspace.id}
-					{@const isExpanded = !(collapsedWorkspaces[ws.id] ?? false)}
+					{@const isExpanded = sidebarFilterQuery.trim().length > 0 ? true : !(collapsedWorkspaces[ws.id] ?? false)}
 					{@const wsHost = lattice.computerById(ws.computerId)}
 					<div
-						class="flex flex-col rounded transition-colors {dropWorkspaceId === ws.id
+						class="flex flex-col rounded-lg transition-colors {dropWorkspaceId === ws.id
 							? 'bg-sky-500/15 ring-1 ring-sky-400/70'
 							: ''}"
 						role="presentation"
@@ -373,11 +445,11 @@
 					>
 						<div
 							role="presentation"
-							title="{wsHost && showHostPicker ? `${wsHost.label} · ` : ''}{ws.code} · right-click to manage, drop pane here to move"
+							title="{wsHost && hasMultipleHosts ? `${wsHost.label} · ` : ''}{ws.code} · right-click to manage, drop pane here to move"
 							oncontextmenu={(e) => openWorkspaceMenu(e, ws, wsIdx)}
-							class="group flex items-center gap-1 rounded px-1.5 py-1 text-xs transition-colors {isWsActive
-								? 'bg-elevated text-ink'
-								: 'text-ink-muted hover:bg-hover hover:text-ink'}"
+							class="group flex items-center gap-1 rounded-lg px-1.5 py-1.5 transition-colors {isWsActive
+								? 'text-ink'
+								: 'text-ink-muted hover:bg-hover/70 hover:text-ink'}"
 						>
 							<button
 								type="button"
@@ -402,12 +474,13 @@
 								}}
 								class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
 							>
-								<Folder class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
-								<span class="truncate font-medium">{ws.name}</span>
+								<span class="truncate text-[13px] font-semibold tracking-[-0.015em] {isWsActive ? 'text-ink' : ''}"
+									>{ws.name}</span
+								>
 								{#if hasMultipleHosts && wsHost}
 									<span
 										data-workspace-host-badge={ws.computerId}
-										class="group/host relative ml-auto inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-dim transition-colors hover:text-ink"
+										class="group/host relative ml-auto inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-dim transition-colors hover:bg-hover hover:text-ink"
 										title="Host: {wsHost.label}"
 										aria-label="Host: {wsHost.label}"
 									>
@@ -419,7 +492,7 @@
 										<span
 											role="tooltip"
 											data-workspace-host-tooltip={ws.computerId}
-											class="pointer-events-none absolute right-0 bottom-full z-40 mb-1.5 whitespace-nowrap rounded border border-border-strong bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink opacity-0 shadow-lg transition-opacity duration-100 group-hover/host:opacity-100"
+											class="pointer-events-none absolute right-0 bottom-full z-40 mb-1.5 whitespace-nowrap rounded-md border border-border-strong bg-elevated px-2 py-0.5 font-mono text-[10px] text-ink opacity-0 shadow-lg transition-opacity duration-100 group-hover/host:opacity-100"
 										>
 											{wsHost.label}
 										</span>
@@ -449,7 +522,7 @@
 										{ sourceId: toggleId }
 									);
 								}}
-								class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover:opacity-100"
+								class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover:opacity-100"
 								title="Rename or manage workspace"
 								aria-label="Manage workspace {ws.name}"
 							>
@@ -464,7 +537,7 @@
 									void lattice.createTab('shell', 'shell', 'sh', ws.id);
 								}}
 								data-ws-new-tab={ws.id}
-								class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover:opacity-100 {isWsActive
+								class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover:opacity-100 {isWsActive
 									? 'sm:opacity-70'
 									: ''}"
 								title="New shell tab in {ws.name}"
@@ -475,14 +548,14 @@
 						</div>
 
 						{#if isExpanded}
-							<div class="ml-3 mt-0.5 flex flex-col gap-0.5 border-l border-border-subtle/70 pl-1.5">
+							<div class="ml-[11px] mt-0.5 flex flex-col gap-0.5 border-l border-border-subtle/70 pl-2">
 								{#each ws.tabs as tab, tabIdx (tab.id)}
 									{@const isTabActive = isWsActive && tab.id === ws.activeTabId}
 									{@const tabTarget = `${ws.code}:${tab.code}`}
 									{@const tabViewers = lattice.viewersForTab(ws.id, tab.id, true)}
 									{@const isTabExpanded = !(collapsedTabs[tab.id] ?? false)}
 									<div class="flex flex-col" data-sidebar-tab-group={tab.id}>
-										<!-- Tab row with colored user presence icons & split-pane '+' button -->
+										<!-- Tab row with monogram viewer avatars, circular count pill & split-pane '+' button -->
 										<div
 											role="presentation"
 											draggable="true"
@@ -492,11 +565,11 @@
 											}}
 											oncontextmenu={(e) => openTabMenu(e, ws, tab, tabIdx)}
 											data-sidebar-tab={tab.id}
-											class="group/tab flex items-center justify-between gap-1 rounded px-1.5 py-1 text-xs transition-colors {isTabActive
-												? 'bg-elevated/90 text-ink'
-												: 'text-ink-muted hover:bg-hover hover:text-ink'}"
+											class="group/tab flex items-center justify-between gap-1 rounded-lg px-1.5 py-1 transition-colors {isTabActive
+												? 'text-ink'
+												: 'text-ink-muted hover:bg-hover/70 hover:text-ink'}"
 										>
-											<div class="flex min-w-0 flex-1 items-center gap-1">
+											<div class="flex min-w-0 flex-1 items-center gap-1.5">
 												<button
 													type="button"
 													onclick={(e) => {
@@ -522,13 +595,7 @@
 													}}
 													class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
 												>
-													{#if tab.panes[0]}
-														<HarnessIcon
-															harness={tab.panes[0].harness}
-															class="h-3 w-3 shrink-0 text-ink-dim"
-														/>
-													{/if}
-													<span class="truncate text-[11px] font-medium">
+													<span class="truncate text-[12.5px] font-medium tracking-[-0.01em] {isTabActive ? 'text-ink' : ''}">
 														{tab.panes.length === 1 &&
 														/^(shell|sh|terminal)$/i.test(tab.title.trim()) &&
 														(tab.panes[0]?.name || tab.panes[0]?.harness !== 'terminal')
@@ -539,9 +606,9 @@
 											</div>
 
 											<div class="flex shrink-0 items-center gap-1">
-												<!-- Colored person icons for every user currently viewing this tab -->
+												<!-- Monogram circular avatars for every user currently viewing this tab -->
 												{#if tabViewers.length > 0}
-													<span class="flex items-center gap-0.5" data-tab-viewers={tab.id}>
+													<span class="flex items-center -space-x-1" data-tab-viewers={tab.id}>
 														{#each tabViewers as viewer (viewer.sessionId)}
 															{@const isSelf = viewer.sessionId === lattice.selfPresence?.sessionId}
 															<button
@@ -555,17 +622,17 @@
 																data-viewer-color={viewer.color}
 																title="{viewer.name}{isSelf ? ' (you)' : ''} · {viewer.deviceLabel} · click to view"
 																aria-label="{viewer.name} viewing {tab.title}"
-																class="flex h-4 w-4 items-center justify-center rounded-full border transition-transform hover:scale-110"
-																style="color: {viewer.color}; border-color: {viewer.color}70; background-color: {viewer.color}1a;"
+																class="flex h-[17px] w-[17px] items-center justify-center rounded-full font-sans text-[9.5px] font-semibold leading-none ring-1 ring-panel transition-transform hover:z-10 hover:scale-110 {isSelf
+																	? 'bg-ink text-canvas'
+																	: ''}"
+																style={!isSelf
+																	? `background-color: ${viewer.color}28; color: ${viewer.color}; box-shadow: inset 0 0 0 1px ${viewer.color}70;`
+																	: ''}
 															>
-																<User class="h-2.5 w-2.5" />
+																{viewerInitial(viewer)}
 															</button>
 														{/each}
 													</span>
-												{/if}
-
-												{#if tab.panes.length > 1}
-													<span class="font-mono text-[10px] text-ink-dim">{tab.panes.length}</span>
 												{/if}
 
 												<button
@@ -591,7 +658,7 @@
 															{ sourceId: toggleId }
 														);
 													}}
-													class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover/tab:opacity-100"
+													class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover/tab:opacity-100"
 													title="Rename or manage tab"
 													aria-label="Manage tab {tab.title}"
 												>
@@ -607,19 +674,28 @@
 														closeDrawerOnMobile();
 													}}
 													data-tab-add-shell={tab.id}
-													class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink active:bg-hover active:text-ink sm:h-4 sm:w-4"
+													class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-dim transition-opacity hover:bg-hover hover:text-ink active:bg-hover active:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover/tab:opacity-100"
 													title="Split new shell pane inside {tab.title}"
 													aria-label="Split new shell pane inside {tab.title}"
 												>
 													<Plus class="h-3 w-3 sm:h-2.5 sm:w-2.5" />
 												</button>
+
+												<span
+													class="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-[10px] font-medium transition-colors {isTabActive
+														? 'bg-elevated text-ink ring-1 ring-border-strong/70'
+														: 'bg-elevated/70 text-ink-dim'}"
+													title="{tab.panes.length} {tab.panes.length === 1 ? 'pane' : 'panes'}"
+												>
+													{tab.panes.length}
+												</span>
 											</div>
 										</div>
 
 										<!-- Nested agents/panes inside this tab -->
 										{#if isTabExpanded}
 											<div
-												class="ml-3 mt-0.5 flex flex-col gap-0.5 border-l border-border-subtle/50 pl-1.5"
+												class="ml-[10px] mt-0.5 flex flex-col gap-0.5 border-l border-border-subtle/55 pl-2"
 												data-tab-agents={tab.id}
 											>
 												{#each tab.panes as pane, idx (pane.id)}
@@ -644,9 +720,9 @@
 														oncontextmenu={(e) => openPaneMenu(e, ws, tab, pane, idx)}
 														data-sidebar-pane={pane.id}
 														data-pane-state={st}
-														class="group/pane flex items-center justify-between gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors {isPaneActive
-															? 'bg-elevated/80 text-ink'
-															: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+														class="group/pane flex items-center justify-between gap-1 rounded-lg px-2 py-1.5 transition-colors {isPaneActive
+															? 'border border-border-strong/70 bg-elevated text-ink shadow-xs'
+															: 'border border-transparent text-ink-muted hover:bg-hover/70 hover:text-ink'}"
 													>
 														<button
 															type="button"
@@ -655,27 +731,43 @@
 																lattice.focusPane(ws.id, tab.id, pane.id);
 																closeDrawerOnMobile();
 															}}
-															class="flex min-w-0 flex-1 items-center justify-between gap-1.5 text-left"
+															class="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
 														>
-															<span class="flex min-w-0 items-center gap-1.5">
+															<span class="flex min-w-0 items-center gap-2">
 																{#if st === 'working'}
-																	<Loader2 class="h-2.5 w-2.5 shrink-0 animate-spin text-ink" />
+																	<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
 																{:else if st === 'blocked'}
 																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-amber-400" />
 																{:else if st === 'error'}
 																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-red-400" />
 																{:else if st === 'done'}
 																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-emerald-400" />
+																{:else if isPaneActive}
+																	<span
+																		class="h-[7px] w-[7px] shrink-0 rounded-full bg-ink {lattice.theme === 'dark'
+																			? 'shadow-[0_0_8px_rgba(255,255,255,0.65)]'
+																			: ''}"
+																		aria-hidden="true"
+																	></span>
 																{:else}
-																	<Circle class="h-2 w-2 shrink-0 text-ink-dim/70" />
+																	<span
+																		class="h-[7px] w-[7px] shrink-0 rounded-full border border-ink-dim/75"
+																		aria-hidden="true"
+																	></span>
 																{/if}
-																<span class="truncate font-mono text-[10.5px]">{agentLabel}</span>
+																<span
+																	class="truncate text-[12.5px] tracking-[-0.01em] {isPaneActive
+																		? 'font-medium text-ink'
+																		: 'font-normal'}"
+																>
+																	{agentLabel}
+																</span>
 															</span>
 
-															<span class="flex shrink-0 items-center gap-1 group-hover/pane:hidden">
+															<span class="flex shrink-0 items-center gap-1.5 group-hover/pane:hidden">
 																{#if st !== 'idle'}
 																	<span
-																		class="font-mono text-[9.5px] {st === 'working'
+																		class="font-mono text-[10px] {st === 'working'
 																			? 'text-ink-muted'
 																			: st === 'blocked'
 																				? 'text-amber-300'
@@ -686,10 +778,13 @@
 																		{st}
 																	</span>
 																{/if}
-																<HarnessIcon harness={pane.harness} class="h-2.5 w-2.5 text-ink-dim" />
+																<HarnessIcon
+																	harness={pane.harness}
+																	class="h-3 w-3 {isPaneActive ? 'text-ink-muted' : 'text-ink-dim'}"
+																/>
 															</span>
 															<span
-																class="hidden shrink-0 font-mono text-[9.5px] text-ink-muted group-hover/pane:inline"
+																class="hidden shrink-0 font-mono text-[10px] text-ink-muted group-hover/pane:inline"
 															>
 																{paneTarget}
 															</span>
@@ -719,7 +814,7 @@
 																	{ sourceId: toggleId }
 																);
 															}}
-															class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover/pane:opacity-100"
+															class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover/pane:opacity-100"
 															aria-label="Manage {agentLabel}"
 															title="Rename or manage pane"
 														>
@@ -735,24 +830,43 @@
 						{/if}
 					</div>
 				{/each}
+				{#if filteredWorkspaces.length === 0 && sidebarFilterQuery.trim()}
+					<div class="px-2 py-3 text-center text-[11.5px] text-ink-dim">
+						No workspaces match "{sidebarFilterQuery.trim()}"
+					</div>
+				{/if}
 			</div>
 		</section>
 
-		<!-- AGENTS -->
-		<section class="flex flex-col gap-1.5">
-			<div class="flex items-center justify-between px-1.5">
-				<div class="flex items-center gap-1.5">
-					<h2 class="text-[10px] font-semibold tracking-wider text-ink-dim uppercase">Agents</h2>
-					{#if lattice.workingAgentsCount > 0}
-						<span class="font-mono text-[10px] text-ink-muted">
-							{lattice.workingAgentsCount}
-						</span>
-					{/if}
-				</div>
+		<!-- AGENTS SUMMARY CARD (collapsible pill card matching Geist sidebar redesign) -->
+		<section
+			class="mt-auto flex flex-col rounded-xl border border-border-subtle bg-canvas/55"
+			data-sidebar-agents-card
+		>
+			<div class="flex items-center justify-between gap-1.5 px-2.5 py-2">
 				<button
 					type="button"
-					onclick={() => (newAgentOpen = !newAgentOpen)}
-					class="flex h-5 w-5 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+					onclick={toggleAgentsExpanded}
+					data-agents-card-toggle
+					aria-expanded={agentsExpanded || newAgentOpen}
+					class="flex min-w-0 flex-1 items-center gap-2 text-left"
+					title="Toggle agents list"
+				>
+					{#if lattice.workingAgentsCount > 0}
+						<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
+					{:else}
+						<span class="h-2 w-2 shrink-0 rounded-full border border-ink-dim/80" aria-hidden="true"></span>
+					{/if}
+					<span class="text-[12.5px] font-medium text-ink">Agents</span>
+					<span class="truncate font-mono text-[11px] text-ink-dim">{agentsSummaryText}</span>
+				</button>
+				<button
+					type="button"
+					onclick={() => {
+						newAgentOpen = !newAgentOpen;
+						if (newAgentOpen && !agentsExpanded) agentsExpanded = true;
+					}}
+					class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-hover hover:text-ink"
 					title="Spawn agent"
 					aria-label="Spawn agent"
 				>
@@ -763,21 +877,21 @@
 			{#if newAgentOpen}
 				<form
 					onsubmit={submitAgent}
-					class="flex flex-col gap-1.5 rounded border border-border-subtle bg-canvas p-2"
+					class="mx-2 mb-2 flex flex-col gap-1.5 rounded-lg border border-border-subtle bg-panel p-2"
 				>
 					<input
 						type="text"
 						bind:value={agentNameInput}
 						placeholder={agentProgram === 'sh' ? 'shell' : agentProgram}
 						aria-label="Agent tab name"
-						class="h-7 rounded border border-border-subtle bg-panel px-2 font-mono text-[11px] text-ink placeholder:text-ink-dim focus:border-border-strong focus:outline-none"
+						class="h-7 rounded-md border border-border-subtle bg-canvas px-2 font-mono text-[11px] text-ink placeholder:text-ink-dim focus:border-border-strong focus:outline-none"
 					/>
 					<div class="grid grid-cols-3 gap-1">
 						{#each HARNESS_PRESETS as preset (preset.program)}
 							<button
 								type="button"
 								onclick={() => (agentProgram = preset.program)}
-								class="rounded border py-1 text-[10px] font-medium transition-colors {agentProgram ===
+								class="rounded-md border py-1 text-[10.5px] font-medium transition-colors {agentProgram ===
 								preset.program
 									? 'border-border-strong bg-elevated text-ink'
 									: 'border-border-subtle text-ink-muted hover:text-ink'}"
@@ -788,73 +902,75 @@
 					</div>
 					<button
 						type="submit"
-						class="rounded border border-border-strong bg-elevated px-2.5 py-1 text-[10px] font-medium text-ink hover:bg-hover"
+						class="rounded-md border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-hover"
 					>
 						Start {agentProgram}
 					</button>
 				</form>
 			{/if}
 
-			<div class="flex flex-col gap-0.5">
-				{#each lattice.agents as agent (agent.id)}
-					{@const targetCode = lattice.getAgentTargetCode(agent)}
-					{@const isFocused =
-						agent.workspaceId === lattice.activeWorkspace.id &&
-						agent.tabId === lattice.activeTab.id &&
-						agent.paneId === lattice.activePane.id}
-					<button
-						type="button"
-						data-agent-row={agent.paneId}
-						data-agent-state={agent.state}
-						title="{agent.state} · {targetCode} · right-click to manage"
-						onclick={() => {
-							lattice.focusAgent(agent);
-							closeDrawerOnMobile();
-						}}
-						oncontextmenu={(e) => openAgentMenu(e, agent)}
-						class="group flex items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors {isFocused
-							? 'bg-elevated text-ink'
-							: 'text-ink-muted hover:bg-hover hover:text-ink'}"
-					>
-						<div class="flex min-w-0 items-center gap-2">
-							{#if agent.state === 'working'}
-								<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
-							{:else if agent.state === 'blocked'}
-								<CircleDot class="h-3 w-3 shrink-0 text-amber-400" />
-							{:else if agent.state === 'error'}
-								<CircleDot class="h-3 w-3 shrink-0 text-red-400" />
-							{:else if agent.state === 'done'}
-								<CircleDot class="h-3 w-3 shrink-0 text-emerald-400" />
-							{:else if agent.state === 'active'}
-								<CircleDot class="h-3 w-3 shrink-0 text-ink-muted" />
-							{:else}
-								<Circle class="h-3 w-3 shrink-0 text-ink-dim" />
-							{/if}
-							<span class="truncate font-mono text-[11px]">{agent.name}</span>
-						</div>
+			{#if agentsExpanded}
+				<div class="flex max-h-56 flex-col gap-0.5 overflow-y-auto border-t border-border-subtle/70 p-1.5">
+					{#each lattice.agents as agent (agent.id)}
+						{@const targetCode = lattice.getAgentTargetCode(agent)}
+						{@const isFocused =
+							agent.workspaceId === lattice.activeWorkspace.id &&
+							agent.tabId === lattice.activeTab.id &&
+							agent.paneId === lattice.activePane.id}
+						<button
+							type="button"
+							data-agent-row={agent.paneId}
+							data-agent-state={agent.state}
+							title="{agent.state} · {targetCode} · right-click to manage"
+							onclick={() => {
+								lattice.focusAgent(agent);
+								closeDrawerOnMobile();
+							}}
+							oncontextmenu={(e) => openAgentMenu(e, agent)}
+							class="group flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors {isFocused
+								? 'bg-elevated text-ink'
+								: 'text-ink-muted hover:bg-hover hover:text-ink'}"
+						>
+							<div class="flex min-w-0 items-center gap-2">
+								{#if agent.state === 'working'}
+									<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
+								{:else if agent.state === 'blocked'}
+									<CircleDot class="h-3 w-3 shrink-0 text-amber-400" />
+								{:else if agent.state === 'error'}
+									<CircleDot class="h-3 w-3 shrink-0 text-red-400" />
+								{:else if agent.state === 'done'}
+									<CircleDot class="h-3 w-3 shrink-0 text-emerald-400" />
+								{:else if agent.state === 'active'}
+									<CircleDot class="h-3 w-3 shrink-0 text-ink-muted" />
+								{:else}
+									<Circle class="h-2.5 w-2.5 shrink-0 text-ink-dim" />
+								{/if}
+								<span class="truncate text-[12px]">{agent.name}</span>
+							</div>
 
-						<div class="flex shrink-0 items-center gap-1.5 group-hover:hidden">
-							<span
-								class="font-mono text-[10px] {agent.state === 'working'
-									? 'text-ink-muted'
-									: agent.state === 'blocked'
-										? 'text-amber-300'
-										: agent.state === 'error'
-											? 'text-red-400'
-											: agent.state === 'done'
-												? 'text-emerald-400'
-												: 'text-ink-dim'}"
-							>
-								{agent.state}
+							<div class="flex shrink-0 items-center gap-1.5 group-hover:hidden">
+								<span
+									class="font-mono text-[10px] {agent.state === 'working'
+										? 'text-ink-muted'
+										: agent.state === 'blocked'
+											? 'text-amber-300'
+											: agent.state === 'error'
+												? 'text-red-400'
+												: agent.state === 'done'
+													? 'text-emerald-400'
+													: 'text-ink-dim'}"
+								>
+									{agent.state}
+								</span>
+								<HarnessIcon harness={agent.harness} class="h-3 w-3 text-ink-dim" />
+							</div>
+							<span class="hidden shrink-0 font-mono text-[10px] text-ink group-hover:inline">
+								{targetCode}
 							</span>
-							<HarnessIcon harness={agent.harness} class="h-3 w-3 text-ink-dim" />
-						</div>
-						<span class="hidden shrink-0 font-mono text-[10px] text-ink group-hover:inline">
-							{targetCode}
-						</span>
-					</button>
-				{/each}
-			</div>
+						</button>
+					{/each}
+				</div>
+			{/if}
 		</section>
 
 		<!-- COMPUTERS (moved into Settings → PCs & devices by default to free sidebar space for Agents; optional toggle) -->
@@ -999,8 +1115,8 @@
 		</div>
 	{/if}
 
-	<!-- Clean Ovis-style Bottom-Left Utility Bar (Gear Settings, Usage, Watches, Theme, Palette) -->
-	<div class="relative flex h-9 shrink-0 items-center justify-between border-t border-border-subtle px-2">
+	<!-- Clean Geist Bottom-Left Utility Bar (ALL icons preserved: Settings gear, Usage metrics, Loop watches, Theme toggle, ⌘K Palette keycap) -->
+	<div class="relative flex h-10 shrink-0 items-center justify-between border-t border-border-subtle/80 px-2.5">
 		<div class="flex items-center gap-1">
 			<button
 				type="button"
@@ -1009,7 +1125,7 @@
 					lattice.openSettings('appearance');
 				}}
 				data-settings-btn
-				class="flex h-7 w-7 items-center justify-center rounded transition-colors {lattice.settingsModalOpen
+				class="flex h-7 w-7 items-center justify-center rounded-md transition-colors {lattice.settingsModalOpen
 					? 'bg-elevated text-ink'
 					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
 				aria-label="Settings"
@@ -1028,7 +1144,7 @@
 					}}
 					data-usage-metrics-btn
 					aria-expanded={metricsOpen}
-					class="flex h-7 w-7 items-center justify-center rounded transition-colors {metricsOpen
+					class="flex h-7 w-7 items-center justify-center rounded-md transition-colors {metricsOpen
 						? 'bg-elevated text-ink'
 						: 'text-ink-dim hover:bg-hover hover:text-ink'}"
 					aria-label="Usage Metrics"
@@ -1045,7 +1161,7 @@
 					void lattice.openWatchModal(lattice.activePane?.id || null);
 				}}
 				data-watch-modal-btn
-				class="relative flex h-7 w-7 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
+				class="relative flex h-7 w-7 items-center justify-center rounded-md text-ink-dim transition-colors hover:bg-hover hover:text-ink"
 				aria-label="Timed watches and loops"
 				title="Timed watches & loops ({lattice.watches.filter((w) => w.status === 'running').length} active)"
 			>
@@ -1061,7 +1177,7 @@
 				type="button"
 				onclick={() => lattice.toggleTheme()}
 				data-theme-toggle
-				class="flex h-7 w-7 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
+				class="flex h-7 w-7 items-center justify-center rounded-md text-ink-dim transition-colors hover:bg-hover hover:text-ink"
 				aria-label={lattice.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
 				title={lattice.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
 			>
@@ -1076,11 +1192,12 @@
 		<button
 			type="button"
 			onclick={() => (lattice.paletteOpen = true)}
-			class="flex h-7 w-7 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
+			data-command-palette-btn
+			class="flex h-6 items-center justify-center rounded-md border border-border-subtle bg-canvas/80 px-1.5 font-mono text-[11px] font-medium text-ink-muted transition-colors hover:border-border-strong hover:text-ink"
 			aria-label="Command palette"
 			title="Command palette (Ctrl+K)"
 		>
-			<Command class="h-3.5 w-3.5" />
+			⌘K
 		</button>
 
 		<UsageMetricsPopover open={metricsOpen} onClose={() => (metricsOpen = false)} />

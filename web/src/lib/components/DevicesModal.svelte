@@ -224,10 +224,14 @@
 							>
 								<div class="flex min-w-0 flex-1 items-center gap-2.5">
 									<span
-										class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border"
-										style="color: {viewer.color}; border-color: {viewer.color}55; background-color: {viewer.color}1a;"
+										class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-sans text-[11px] font-semibold leading-none {isSelf
+											? 'bg-ink text-canvas'
+											: ''}"
+										style={!isSelf
+											? `background-color: ${viewer.color}26; color: ${viewer.color}; box-shadow: inset 0 0 0 1px ${viewer.color}66;`
+											: ''}
 									>
-										<User class="h-3.5 w-3.5" />
+										{((viewer.name || viewer.deviceLabel || '?').trim().match(/[A-Za-z0-9]/)?.[0] || '?').toUpperCase()}
 									</span>
 									<div class="min-w-0 flex-1">
 										{#if isSelf && editingSelfName}

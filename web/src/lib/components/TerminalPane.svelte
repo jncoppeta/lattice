@@ -864,7 +864,7 @@
 			term = new Terminal({
 				fontFamily:
 					latticeSettings.data.terminalFontFamily ||
-					'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+					"'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
 				fontSize: lattice.terminalFontSize,
 				lineHeight: 1.2,
 				cursorBlink: true,

@@ -674,9 +674,9 @@ export const DEFAULT_SETTINGS: LatticeSettingsData = {
 	markdownStyle: 'editorial',
 	uiFontSize: 14,
 	uiFontFamily: '',
-	terminalFontFamily: 'D2Coding, "Cascadia Mono", ui-monospace, monospace',
+	terminalFontFamily: "'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
 	terminalFontSize: 13,
-	chatFontFamily: 'D2Coding, "Cascadia Mono", ui-monospace, monospace',
+	chatFontFamily: "'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
 	chatFontSize: 14,
 	density: 'comfortable',
 	language: 'system',
@@ -826,9 +826,20 @@ function loadStoredSettings(): LatticeSettingsData {
 		if (!raw) return base;
 		const parsed = JSON.parse(raw);
 		if (!parsed || typeof parsed !== 'object') return base;
+		const LEGACY_MONO_DEFAULT = 'D2Coding, "Cascadia Mono", ui-monospace, monospace';
+		const resolvedTermFont =
+			!parsed.terminalFontFamily || parsed.terminalFontFamily === LEGACY_MONO_DEFAULT
+				? base.terminalFontFamily
+				: String(parsed.terminalFontFamily);
+		const resolvedChatFont =
+			!parsed.chatFontFamily || parsed.chatFontFamily === LEGACY_MONO_DEFAULT
+				? base.chatFontFamily
+				: String(parsed.chatFontFamily);
 		return {
 			...base,
 			...parsed,
+			terminalFontFamily: resolvedTermFont,
+			chatFontFamily: resolvedChatFont,
 			uiFontSize: clamp(Number(parsed.uiFontSize) || base.uiFontSize, 9, 20),
 			terminalFontSize: clamp(Number(parsed.terminalFontSize) || base.terminalFontSize, 9, 22),
 			chatFontSize: clamp(Number(parsed.chatFontSize) || base.chatFontSize, 9, 24),

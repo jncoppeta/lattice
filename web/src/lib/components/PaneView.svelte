@@ -12,7 +12,6 @@
 		Plus,
 		Repeat,
 		Server,
-		User,
 		X,
 		ZoomIn,
 		ZoomOut
@@ -134,6 +133,12 @@
 	}
 
 	let isNarrowSplit = $derived(ownerTab.panes.length > 1);
+
+	function viewerInitial(viewer: { name?: string; deviceLabel?: string }): string {
+		const raw = (viewer.name || viewer.deviceLabel || '?').trim();
+		const m = raw.match(/[A-Za-z0-9]/);
+		return (m ? m[0] : raw.charAt(0) || '?').toUpperCase();
+	}
 
 	function cycleSplitPane() {
 		const panes = ownerTab.panes;
@@ -303,19 +308,27 @@
 						e.stopPropagation();
 						void lattice.openDevicesModal();
 					}}
-					class="hidden h-7 shrink-0 items-center gap-1 rounded px-1.5 text-[10px] text-ink-muted hover:bg-hover hover:text-ink sm:flex"
+					class="hidden h-7 shrink-0 items-center gap-1.5 rounded-full border border-border-subtle bg-panel/80 px-1.5 text-[10px] text-ink-muted transition-colors hover:border-border-strong hover:text-ink sm:flex"
 					title="Active viewers & devices ({lattice.viewers.length} online)"
 					aria-label="Active viewers and devices"
 				>
-					<span class="flex shrink-0 items-center -space-x-1">
+					<span class="flex shrink-0 items-center -space-x-1.5">
 						{#each lattice.viewers.slice(0, 3) as v (v.sessionId)}
+							{@const isSelf = v.sessionId === lattice.selfPresence?.sessionId}
 							<span
-								class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border bg-canvas"
-								style="color: {v.color}; border-color: {v.color}88;"
+								class="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full font-sans text-[10px] font-semibold leading-none ring-2 ring-canvas {isSelf
+									? 'bg-ink text-canvas'
+									: ''}"
+								style={!isSelf
+									? `background-color: ${v.color}26; color: ${v.color}; box-shadow: inset 0 0 0 1px ${v.color}66;`
+									: ''}
 							>
-								<User class="h-2.5 w-2.5 shrink-0" />
+								{viewerInitial(v)}
 							</span>
 						{/each}
+					</span>
+					<span class="pr-0.5 font-mono text-[10.5px] font-medium text-ink-muted">
+						{lattice.viewers.length}
 					</span>
 				</button>
 			{/if}
