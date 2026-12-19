@@ -7,6 +7,7 @@
 		GripVertical,
 		Laptop,
 		Menu,
+		Minimize2,
 		MoreHorizontal,
 		Paperclip,
 		Plus,
@@ -56,19 +57,23 @@
 		tab = undefined,
 		layerActive = true,
 		focused,
-		canClose
+		canClose = true,
+		isTopLeft = undefined
 	}: {
 		pane: Pane;
 		ws?: WorkspaceItem;
 		tab?: Tab;
 		layerActive?: boolean;
 		focused: boolean;
-		canClose: boolean;
+		canClose?: boolean;
+		isTopLeft?: boolean;
 	} = $props();
 
 	let ownerWs = $derived(ws ?? lattice.activeWorkspace);
 	let ownerTab = $derived(tab ?? lattice.activeTab);
 	let ownerHost = $derived(lattice.computerById(ownerWs.computerId));
+	let otherPaneViewers = $derived(lattice.otherViewersOnPane(ownerWs.id, ownerTab.id, pane.id));
+	let isZoomedHere = $derived(ownerTab.zoomedPane === pane.id && ownerTab.panes.length > 1);
 	let paneWatches = $derived(lattice.watchesForSeat(pane.id));
 	let hasRunningWatch = $derived(paneWatches.some((w) => w.status === 'running'));
 	let totalWatchTicks = $derived(paneWatches.reduce((acc, w) => acc + (w.tick_count || 0), 0));
@@ -79,6 +84,46 @@
 	let explorerOpen = $derived(explorerStore.isOpen(pane.id));
 	let explorerEverOpened = $state(false);
 	let dagOpen = $state(false);
+	let paneWidth = $state(800);
+
+	function trackPaneHeaderWidth(el: HTMLElement) {
+		const update = () => {
+			const w = el.clientWidth;
+			if (w > 0 && Math.abs(w - paneWidth) >= 2) {
+				paneWidth = w;
+			}
+		};
+		update();
+		if (typeof ResizeObserver === 'undefined') return;
+		const ro = new ResizeObserver(update);
+		ro.observe(el);
+		return () => ro.disconnect();
+	}
+
+	/** Compact header tier: collapse inline tool icons into burger menu so title & actions NEVER collide in heavy splits */
+	let compactHeader = $derived(!lattice.isMobile && paneWidth < 360);
+	let ultraCompactHeader = $derived(!lattice.isMobile && paneWidth < 210);
+
+	function toggleDagOverlay() {
+		ensurePaneDagLoaded();
+		const willOpen = !dagOpen;
+		if (willOpen && explorerOpen) {
+			explorerStore.close(pane.id);
+		}
+		dagOpen = willOpen;
+		if (dagOpen) {
+			if (!lattice.paneDags[pane.id]) void lattice.refreshPaneDag(pane.id);
+			if (lattice.dagTemplates.length === 0) void lattice.fetchDagTemplates();
+		}
+	}
+
+	function toggleExplorerOverlay() {
+		const willOpen = !explorerStore.isOpen(pane.id);
+		if (willOpen && dagOpen) {
+			dagOpen = false;
+		}
+		explorerStore.toggle(pane.id);
+	}
 
 	$effect(() => {
 		if (explorerOpen) {
@@ -151,12 +196,10 @@
 		openPaneMenu(e, ownerWs, ownerTab, pane, paneIdx >= 0 ? paneIdx : 0, {
 			onAttachImage: () => fileInputEl?.click(),
 			onPaste: () => void terminalApi?.pasteFromClipboard(),
-			onToggleExplorer: () => {
-				const willOpen = !explorerStore.isOpen(pane.id);
-				if (willOpen) dagOpen = false;
-				explorerStore.toggle(pane.id);
-			},
-			explorerOpen
+			onToggleExplorer: toggleExplorerOverlay,
+			explorerOpen,
+			onToggleDag: toggleDagOverlay,
+			dagOpen
 		});
 	}
 
@@ -239,30 +282,42 @@
 	}}
 	class="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas transition-shadow {dropHover
 		? 'ring-2 ring-inset ring-sky-400/80'
-		: canClose && focused
+		: ownerTab.panes.length > 1 && focused
 			? 'ring-1 ring-inset ring-border-strong'
 			: ''}"
 >
 	<!-- Quiet borderless pane header (h-11 matches Sidebar brand header for exact Δy = 0 toggle pathing) -->
 	<div
+		{@attach trackPaneHeaderWidth}
 		role="presentation"
 		draggable="true"
 		ondragstart={handlePaneDragStart}
 		ondragend={handlePaneDragEnd}
 		oncontextmenu={handlePaneHeaderMenu}
-		class="lattice-pane-header group relative z-10 flex h-11 shrink-0 cursor-grab items-center justify-between gap-2 bg-canvas pr-2.5 active:cursor-grabbing sm:pr-4 {lattice.isMobile
+		data-pane-compact={compactHeader ? 'true' : undefined}
+		class="lattice-pane-header group relative z-10 flex h-11 shrink-0 cursor-grab items-center justify-between gap-1.5 overflow-hidden bg-canvas active:cursor-grabbing {ultraCompactHeader
+			? 'pr-1.5'
+			: compactHeader
+				? 'pr-2'
+				: 'pr-2.5 sm:pr-4'} {lattice.isMobile
 			? 'pl-[44px]'
-			: !lattice.sidebarOpen && paneIdx <= 0
+			: !lattice.sidebarOpen && (isTopLeft ?? paneIdx <= 0)
 				? 'pl-[48px]'
-				: 'pl-2.5 sm:pl-4'}"
+				: ultraCompactHeader
+					? 'pl-2'
+					: compactHeader
+						? 'pl-2.5'
+						: 'pl-2.5 sm:pl-4'}"
 		data-pane-header
 	>
 		<div
-			class="flex min-w-0 flex-1 items-center gap-1.5 text-xs sm:gap-2"
-			title="{paneTarget} · drag to move, right-click to split or manage"
+			class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden {ultraCompactHeader ? 'text-[11px]' : 'text-xs sm:gap-2'}"
+			title="{ownerWs.name} / {pane.name || ownerTab.title} ({paneTarget}) · drag to move, right-click to split or manage"
 		>
-			<GripVertical class="hidden h-3 w-3 shrink-0 text-ink-dim/60 group-hover:text-ink-muted sm:inline" />
-			{#if lattice.hasMultipleConnectedMachines && ownerHost}
+			{#if !compactHeader}
+				<GripVertical class="hidden h-3 w-3 shrink-0 text-ink-dim/60 group-hover:text-ink-muted sm:inline" />
+			{/if}
+			{#if lattice.hasMultipleConnectedMachines && ownerHost && !ultraCompactHeader}
 				<span
 					data-pane-host-badge={ownerWs.computerId}
 					class="group/phost relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-dim transition-colors hover:bg-hover hover:text-ink"
@@ -282,26 +337,32 @@
 					</span>
 				</span>
 			{/if}
-			<span class="hidden shrink-0 font-medium text-ink sm:inline">
-				{ownerWs.name}
-			</span>
-			<span class="hidden text-ink-dim sm:inline">/</span>
-			<span class="min-w-0 truncate font-medium text-ink sm:font-normal sm:text-ink-muted">
+			{#if !compactHeader}
+				<span class="hidden max-w-[45%] shrink-0 truncate font-medium text-ink sm:inline">
+					{ownerWs.name}
+				</span>
+				<span class="hidden shrink-0 text-ink-dim sm:inline">/</span>
+			{/if}
+			<span class="min-w-0 truncate font-medium text-ink {compactHeader ? '' : 'sm:font-normal sm:text-ink-muted'}">
 				{pane.name
 					? pane.name
 					: pane.harness !== 'terminal' && /^(shell|sh|terminal)$/i.test(ownerTab.title.trim())
 						? pane.model
-						: ownerTab.title}
+						: compactHeader
+							? `${ownerTab.title}${ownerTab.panes.length > 1 && paneIdx >= 0 ? ` · ${paneIdx + 1}` : ''}`
+							: ownerTab.title}
 			</span>
-			<span
-				class="hidden shrink-0 font-mono text-[10px] text-ink-dim opacity-0 transition-opacity group-hover:opacity-100 md:inline"
-			>
-				{paneTarget}
-			</span>
+			{#if !isNarrowSplit && !compactHeader}
+				<span
+					class="pointer-events-none hidden shrink-0 font-mono text-[10px] text-ink-dim opacity-0 transition-opacity group-hover:opacity-100 md:inline"
+				>
+					{paneTarget}
+				</span>
+			{/if}
 		</div>
 
 		<div class="flex shrink-0 items-center gap-1 sm:gap-1.5">
-			{#if !lattice.sidebarOpen && lattice.viewers.length > 0 && (paneIdx <= 0 || lattice.isMobile)}
+			{#if !lattice.sidebarOpen && lattice.viewers.length > 0 && ((isTopLeft ?? paneIdx <= 0) || lattice.isMobile)}
 				<button
 					type="button"
 					onclick={(e) => {
@@ -395,61 +456,6 @@
 				</button>
 			{/if}
 
-			<button
-				type="button"
-				onpointerenter={ensurePaneDagLoaded}
-				onfocus={ensurePaneDagLoaded}
-				onclick={(e) => {
-					e.stopPropagation();
-					ensurePaneDagLoaded();
-					const willOpen = !dagOpen;
-					if (willOpen && explorerOpen) {
-						explorerStore.close(pane.id);
-					}
-					dagOpen = willOpen;
-					if (dagOpen) {
-						if (!lattice.paneDags[pane.id]) void lattice.refreshPaneDag(pane.id);
-						if (lattice.dagTemplates.length === 0) void lattice.fetchDagTemplates();
-					}
-				}}
-				data-pane-dag-toggle
-				aria-pressed={dagOpen}
-				class="flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors {dagOpen
-					? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
-					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
-				title={dagOpen ? 'Close DAG graph' : 'Open DAG graph'}
-				aria-label={dagOpen ? 'Close DAG graph' : 'Open DAG graph'}
-			>
-				<GitFork class="h-4 w-4 shrink-0" />
-			</button>
-
-			<button
-				type="button"
-				onpointerenter={prewarmExplorer}
-				onfocus={prewarmExplorer}
-				onclick={(e) => {
-					e.stopPropagation();
-					const willOpen = !explorerOpen;
-					if (willOpen && dagOpen) {
-						dagOpen = false;
-					}
-					explorerStore.toggle(pane.id);
-				}}
-				data-pane-explorer-toggle
-				aria-pressed={explorerOpen}
-				class="flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors {explorerOpen
-					? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
-					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
-				title={explorerOpen ? 'Close file explorer (Esc)' : 'Browse files in pane directory'}
-				aria-label={explorerOpen ? 'Close file explorer' : 'Open file explorer'}
-			>
-				{#if explorerOpen}
-					<FolderOpen class="h-4 w-4 shrink-0" />
-				{:else}
-					<Folder class="h-4 w-4 shrink-0" />
-				{/if}
-			</button>
-
 			<input
 				{@attach bindFileInput}
 				type="file"
@@ -459,31 +465,76 @@
 				class="hidden"
 				aria-label="Attach image or file to terminal"
 			/>
-			<button
-				type="button"
-				onclick={(e) => {
-					e.stopPropagation();
-					fileInputEl?.click();
-				}}
-				data-terminal-attach-btn
-				class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
-				title="Attach image or file (or paste / drag-drop into terminal)"
-				aria-label="Attach image or file to terminal"
-			>
-				<Paperclip class="h-4 w-4 shrink-0" />
-			</button>
-			<button
-				type="button"
-				onclick={(e) => {
-					e.stopPropagation();
-					void terminalApi?.pasteFromClipboard();
-				}}
-				class="hidden h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink sm:flex"
-				title="Paste clipboard text or image (Ctrl+Shift+V)"
-				aria-label="Paste into terminal"
-			>
-				<ClipboardPaste class="h-4 w-4 shrink-0" />
-			</button>
+
+			{#if !compactHeader}
+				<button
+					type="button"
+					onpointerenter={ensurePaneDagLoaded}
+					onfocus={ensurePaneDagLoaded}
+					onclick={(e) => {
+						e.stopPropagation();
+						toggleDagOverlay();
+					}}
+					data-pane-dag-toggle
+					aria-pressed={dagOpen}
+					class="flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors {dagOpen
+						? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
+						: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+					title={dagOpen ? 'Close DAG graph' : 'Open DAG graph'}
+					aria-label={dagOpen ? 'Close DAG graph' : 'Open DAG graph'}
+				>
+					<GitFork class="h-4 w-4 shrink-0" />
+				</button>
+
+				<button
+					type="button"
+					onpointerenter={prewarmExplorer}
+					onfocus={prewarmExplorer}
+					onclick={(e) => {
+						e.stopPropagation();
+						toggleExplorerOverlay();
+					}}
+					data-pane-explorer-toggle
+					aria-pressed={explorerOpen}
+					class="flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors {explorerOpen
+						? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
+						: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+					title={explorerOpen ? 'Close file explorer (Esc)' : 'Browse files in pane directory'}
+					aria-label={explorerOpen ? 'Close file explorer' : 'Open file explorer'}
+				>
+					{#if explorerOpen}
+						<FolderOpen class="h-4 w-4 shrink-0" />
+					{:else}
+						<Folder class="h-4 w-4 shrink-0" />
+					{/if}
+				</button>
+
+				<button
+					type="button"
+					onclick={(e) => {
+						e.stopPropagation();
+						fileInputEl?.click();
+					}}
+					data-terminal-attach-btn
+					class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+					title="Attach image or file (or paste / drag-drop into terminal)"
+					aria-label="Attach image or file to terminal"
+				>
+					<Paperclip class="h-4 w-4 shrink-0" />
+				</button>
+				<button
+					type="button"
+					onclick={(e) => {
+						e.stopPropagation();
+						void terminalApi?.pasteFromClipboard();
+					}}
+					class="hidden h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink sm:flex"
+					title="Paste clipboard text or image (Ctrl+Shift+V)"
+					aria-label="Paste into terminal"
+				>
+					<ClipboardPaste class="h-4 w-4 shrink-0" />
+				</button>
+			{/if}
 
 			{#if lattice.isMobile}
 				<div
@@ -523,7 +574,7 @@
 				</div>
 			{/if}
 
-			{#if pane.harness !== 'terminal'}
+			{#if pane.harness !== 'terminal' && !compactHeader}
 				<span
 					class="hidden shrink-0 items-center gap-1.5 pl-0.5 text-[11px] text-ink-dim sm:flex"
 					data-pane-harness={pane.harness}
@@ -552,40 +603,71 @@
 						{
 							onAttachImage: () => fileInputEl?.click(),
 							onPaste: () => void terminalApi?.pasteFromClipboard(),
-							onToggleExplorer: () => {
-								const willOpen = !explorerStore.isOpen(pane.id);
-								if (willOpen) dagOpen = false;
-								explorerStore.toggle(pane.id);
-							},
+							onToggleExplorer: toggleExplorerOverlay,
 							explorerOpen,
+							onToggleDag: toggleDagOverlay,
+							dagOpen,
 							sourceId: toggleId
 						}
 					);
 				}}
-				class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+				class="flex shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink {ultraCompactHeader
+					? 'h-6 w-6'
+					: 'h-7 w-7'}"
 				aria-label="Pane actions"
 				aria-expanded={lattice.contextMenu?.sourceId === `pane-menu:${pane.id}`}
 				title="Pane actions"
 				data-pane-menu-btn
 				data-menu-toggle-id="pane-menu:{pane.id}"
 			>
-				{#if lattice.isMobile}
-					<Menu class="h-4 w-4 shrink-0" />
+				{#if lattice.isMobile || compactHeader}
+					<Menu class="{ultraCompactHeader ? 'h-3.5 w-3.5' : 'h-4 w-4'} shrink-0" />
 				{:else}
 					<MoreHorizontal class="h-4 w-4 shrink-0" />
 				{/if}
 			</button>
+
+			{#if isZoomedHere}
+				<button
+					type="button"
+					onclick={(e) => {
+						e.stopPropagation();
+						lattice.setZoomedPane(ownerWs.id, ownerTab.id, null);
+					}}
+					data-pane-unzoom-btn
+					class="flex h-6 shrink-0 items-center gap-1 rounded border border-border-strong bg-elevated px-1.5 font-mono text-[10px] text-ink hover:bg-hover"
+					title="Unzoom pane"
+					aria-label="Unzoom pane"
+				>
+					<Minimize2 class="h-3 w-3 shrink-0" />
+					<span>Unzoom</span>
+				</button>
+			{/if}
 
 			{#if canClose && !lattice.isMobile}
 				<button
 					type="button"
 					onclick={(e) => {
 						e.stopPropagation();
-						void lattice.closePane(paneTarget);
+						if (e.detail > 1) return;
+						void lattice.closePane(pane.id);
 					}}
-					class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
-					title="Close pane"
-					aria-label="Close pane"
+					data-pane-close-btn
+					class="flex shrink-0 items-center justify-center rounded transition-colors {ultraCompactHeader
+						? 'h-6 w-6'
+						: 'h-7 w-7'} {otherPaneViewers.length > 0
+						? 'text-rose-400/80 hover:bg-rose-500/15 hover:text-rose-400'
+						: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+					title={otherPaneViewers.length > 0
+						? `Force close (${otherPaneViewers.length + 1} viewers)`
+						: ownerTab.panes.length > 1
+							? 'Close pane'
+							: 'Close tab'}
+					aria-label={otherPaneViewers.length > 0
+						? 'Force close pane'
+						: ownerTab.panes.length > 1
+							? 'Close pane'
+							: 'Close tab'}
 				>
 					<X class="h-4 w-4 shrink-0" />
 				</button>

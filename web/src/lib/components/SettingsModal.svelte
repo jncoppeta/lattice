@@ -504,20 +504,13 @@
 		}
 		addBusy = true;
 		try {
-			const res = await lattice.addComputer({
-				label,
-				mode: addMode,
-				...(addMode === 'tailcat' ? { tailcat: target } : { ssh: target }),
-				remotePort: Number(addRemotePort) || 3478
-			});
-			if (!res.ok) {
-				addError = res.error || 'Failed to add computer';
-			} else {
-				addLabel = '';
-				addTarget = '';
-				showAddForm = false;
-				void loadLiveSettingsData();
-			}
+			await lattice.addComputer(addMode, label, target, Number(addRemotePort) || 3478);
+			addLabel = '';
+			addTarget = '';
+			showAddForm = false;
+			void loadLiveSettingsData();
+		} catch (err) {
+			addError = err instanceof Error ? err.message : 'Failed to add computer';
 		} finally {
 			addBusy = false;
 		}

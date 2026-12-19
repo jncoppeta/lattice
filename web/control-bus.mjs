@@ -79,6 +79,17 @@ import {
 	saveLayoutState,
 	saveSessionDoc
 } from './session-store.mjs'
+import {
+	findDirectionalNeighbor,
+	layoutFromSplitTree,
+	normalizeSplitDirection,
+	normalizeSplitTree,
+	removeLeafFromTree,
+	resizePaneInTree,
+	setSplitRatioInTree,
+	splitLeafInTree,
+	swapLeavesInTree
+} from './split-tree.mjs'
 
 const ANSI_STRIP_RE =
 	/\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g
@@ -682,12 +693,31 @@ export function createControlBus({
 			if (wsMeta?.name) ws.name = wsMeta.name
 			for (const tab of ws.tabs || []) {
 				const meta = tabLayoutMeta.get(`${ws.id}:${tab.id}`)
+				const seatIds = (tab.panes || []).map((pn) => pn.seat_id).filter(Boolean)
 				if (meta) {
 					if (meta.name) tab.name = meta.name
 					if (meta.layout) tab.layout = meta.layout
 					if (Array.isArray(meta.ratios) && meta.ratios.length > 0) tab.ratios = meta.ratios
 					if (meta.grid_ratios) tab.grid_ratios = { ...meta.grid_ratios }
 					if (meta.zoomedPane !== undefined) tab.zoomed_pane = meta.zoomedPane
+				}
+				const fallbackAxis = (meta?.layout || tab.layout) === 'split-v' ? 'v' : 'h'
+				const splitTree = normalizeSplitTree(meta?.split_tree, seatIds, {
+					fallbackAxis,
+					legacyRatios: meta?.ratios || tab.ratios,
+					legacyGridRatios: meta?.grid_ratios || tab.grid_ratios
+				})
+				if (splitTree) {
+					tab.split_tree = splitTree
+					if (seatIds.length <= 1) tab.layout = 'single'
+					else if (!tab.layout || tab.layout === 'single') {
+						tab.layout = splitTree.axis === 'v' ? 'split-v' : 'split-h'
+					}
+				} else {
+					tab.split_tree = null
+				}
+				if (tab.zoomed_pane && !seatIds.includes(tab.zoomed_pane)) {
+					tab.zoomed_pane = null
 				}
 				for (const pane of tab.panes || []) {
 					if (!pane.seat_id) continue
@@ -917,7 +947,36 @@ export function createControlBus({
 		}
 	}
 
-	function runLocalDocMutation(method, params = {}) {
+	function inspectLastWorkspaceClose(doc, method, params = {}) {
+		const workspaces = doc?.workspaces || []
+		if (workspaces.length !== 1) return { wouldEmpty: false, lastCwd: '' }
+		const onlyWs = workspaces[0]
+		if (method === 'session.workspace.close') {
+			const ws = resolveWorkspaceInDoc(doc, params.workspace_id || params.workspace, false)
+			if (ws && ws.id === onlyWs.id) return { wouldEmpty: true, lastCwd: onlyWs.cwd || '' }
+			return { wouldEmpty: false, lastCwd: '' }
+		}
+		if (method === 'session.tab.close') {
+			const resolved = resolveTabInDoc(doc, params.workspace_id || params.workspace, params.tab_id || params.tab)
+			if (resolved && resolved.ws.id === onlyWs.id && (onlyWs.tabs || []).length <= 1) {
+				return { wouldEmpty: true, lastCwd: onlyWs.cwd || '' }
+			}
+			return { wouldEmpty: false, lastCwd: '' }
+		}
+		if (method === 'session.pane.close') {
+			const resolved = resolvePaneTarget(doc, params.target || params.seat_id)
+			if (resolved && resolved.workspace_id === onlyWs.id && (onlyWs.tabs || []).length <= 1) {
+				const tab = (onlyWs.tabs || []).find((t) => t.id === resolved.tab_id)
+				if (tab && (tab.panes || []).length <= 1) {
+					return { wouldEmpty: true, lastCwd: tab.panes?.[0]?.cwd || onlyWs.cwd || '' }
+				}
+			}
+			return { wouldEmpty: false, lastCwd: '' }
+		}
+		return { wouldEmpty: false, lastCwd: '' }
+	}
+
+	function runLocalDocMutation(method, params = {}, { allowLast = false } = {}) {
 		const doc = loadSessionDoc()
 		if (
 			method === 'session.workspace.close' ||
@@ -944,7 +1003,7 @@ export function createControlBus({
 			}
 			case 'session.workspace.close': {
 				const targetWsId = wsIdFor(params.workspace_id || params.workspace)
-				result = closeWorkspaceInDoc(doc, targetWsId)
+				result = closeWorkspaceInDoc(doc, targetWsId, { allowLast })
 				if (result?.workspace_id) {
 					workspaceLayoutMeta.delete(result.workspace_id)
 					const prefix = `${result.workspace_id}:`
@@ -978,25 +1037,40 @@ export function createControlBus({
 				const resolved = resolveTabInDoc(doc, params.workspace_id || params.workspace, params.tab_id || params.tab)
 				const resolvedWsId = resolved?.ws.id || wsIdFor(params.workspace_id)
 				const resolvedTabId = resolved?.tab.id || params.tab_id
-				result = closeTabInDoc(doc, resolvedWsId, resolvedTabId)
+				result = closeTabInDoc(doc, resolvedWsId, resolvedTabId, { allowLast })
 				if (result?.workspace_id && result?.tab_id) {
 					tabLayoutMeta.delete(`${result.workspace_id}:${result.tab_id}`)
+					if (result.closed_workspace) {
+						workspaceLayoutMeta.delete(result.workspace_id)
+					}
 					persistLayoutState()
 				}
 				break
 			}
 			case 'session.tab.move': {
 				const resolved = resolveTabInDoc(doc, params.workspace_id || params.workspace, params.tab_id || params.tab)
+				const srcWsId = resolved?.ws.id || wsIdFor(params.workspace_id)
+				const srcTabId = resolved?.tab.id || params.tab_id
 				result = moveTabInDoc(
 					doc,
-					resolved?.ws.id || wsIdFor(params.workspace_id),
-					resolved?.tab.id || params.tab_id,
+					srcWsId,
+					srcTabId,
 					{
 						targetWorkspaceId: targetWsIdFor(params.target_workspace_id),
 						direction: params.direction,
 						index: params.index
 					}
 				)
+				if (result?.workspace_id && result.workspace_id !== srcWsId) {
+					const oldKey = `${srcWsId}:${srcTabId}`
+					const newKey = `${result.workspace_id}:${srcTabId}`
+					const meta = tabLayoutMeta.get(oldKey)
+					if (meta) {
+						tabLayoutMeta.set(newKey, meta)
+						tabLayoutMeta.delete(oldKey)
+						persistLayoutState()
+					}
+				}
 				break
 			}
 			case 'session.pane.rename': {
@@ -1013,16 +1087,103 @@ export function createControlBus({
 				}
 				break
 			}
-			case 'session.pane.close':
-				result = closePaneInDoc(doc, params.target || params.seat_id)
+			case 'session.pane.close': {
+				const preResolved = resolvePaneTarget(doc, params.target || params.seat_id)
+				let preferredNextSeatId = null
+				let prunedTree = null
+				let tabKey = null
+				if (preResolved) {
+					tabKey = `${preResolved.workspace_id}:${preResolved.tab_id}`
+					const wsObj = doc.workspaces?.find((w) => w.id === preResolved.workspace_id)
+					const tabObj = wsObj?.tabs?.find((t) => t.id === preResolved.tab_id)
+					if (tabObj && (tabObj.panes || []).length > 1) {
+						const prevMeta = tabLayoutMeta.get(tabKey) || {}
+						const seatIds = (tabObj.panes || []).map((pn) => pn.seat_id).filter(Boolean)
+						const curTree = normalizeSplitTree(prevMeta.split_tree, seatIds, {
+							fallbackAxis: prevMeta.layout === 'split-v' ? 'v' : 'h',
+							legacyRatios: prevMeta.ratios,
+							legacyGridRatios: prevMeta.grid_ratios
+						})
+						const removed = removeLeafFromTree(curTree, preResolved.seat_id)
+						prunedTree = removed.tree
+						preferredNextSeatId = removed.neighborSeatId
+					}
+				}
+				result = closePaneInDoc(doc, params.target || params.seat_id, {
+					allowLast,
+					preferredNextSeatId
+				})
+				if (tabKey) {
+					if (result?.closed_workspace) {
+						tabLayoutMeta.delete(tabKey)
+						workspaceLayoutMeta.delete(preResolved.workspace_id)
+					} else if (result?.tab_id && !result?.target) {
+						// Last pane of tab closed the tab itself
+						tabLayoutMeta.delete(tabKey)
+					} else if (prunedTree) {
+						const prevMeta = tabLayoutMeta.get(tabKey) || {}
+						const nextZoomed =
+							prevMeta.zoomedPane === preResolved.seat_id || prunedTree.type === 'leaf'
+								? null
+								: prevMeta.zoomedPane ?? null
+						tabLayoutMeta.set(tabKey, {
+							...prevMeta,
+							layout: prunedTree.type === 'leaf' ? 'single' : prunedTree.axis === 'v' ? 'split-v' : 'split-h',
+							split_tree: prunedTree,
+							zoomedPane: nextZoomed
+						})
+					}
+					persistLayoutState()
+				}
 				break
-			case 'session.pane.move':
+			}
+			case 'session.pane.move': {
+				const preResolved = resolvePaneTarget(doc, params.target || params.seat_id)
+				const dstWsId = targetWsIdFor(params.target_workspace_id)
+				const preWs = preResolved ? doc.workspaces?.find((w) => w.id === preResolved.workspace_id) : null
+				const preTab = preWs?.tabs?.find((t) => t.id === preResolved?.tab_id)
+				const preOrder = (preTab?.panes || []).map((pn) => pn.seat_id)
 				result = movePaneInDoc(doc, params.target || params.seat_id, {
-					targetWorkspaceId: targetWsIdFor(params.target_workspace_id),
+					targetWorkspaceId: dstWsId,
 					direction: params.direction,
 					index: params.index !== undefined ? Number(params.index) : undefined
 				})
+				if (preResolved && preTab) {
+					const key = `${preResolved.workspace_id}:${preResolved.tab_id}`
+					const prevMeta = tabLayoutMeta.get(key) || {}
+					if (dstWsId && dstWsId !== preResolved.workspace_id) {
+						if (preOrder.length > 1) {
+							const curTree = normalizeSplitTree(prevMeta.split_tree, preOrder, {
+								fallbackAxis: prevMeta.layout === 'split-v' ? 'v' : 'h',
+								legacyRatios: prevMeta.ratios,
+								legacyGridRatios: prevMeta.grid_ratios
+							})
+							const { tree: pruned } = removeLeafFromTree(curTree, preResolved.seat_id)
+							tabLayoutMeta.set(key, {
+								...prevMeta,
+								layout: !pruned || pruned.type === 'leaf' ? 'single' : pruned.axis === 'v' ? 'split-v' : 'split-h',
+								split_tree: pruned
+							})
+							persistLayoutState()
+						}
+					} else if (preOrder.length > 1) {
+						const afterOrder = (preTab.panes || []).map((pn) => pn.seat_id)
+						const oldIdx = preOrder.indexOf(preResolved.seat_id)
+						const newIdx = afterOrder.indexOf(preResolved.seat_id)
+						if (oldIdx !== -1 && newIdx !== -1 && oldIdx !== newIdx) {
+							const curTree = normalizeSplitTree(prevMeta.split_tree, preOrder, {
+								fallbackAxis: prevMeta.layout === 'split-v' ? 'v' : 'h',
+								legacyRatios: prevMeta.ratios,
+								legacyGridRatios: prevMeta.grid_ratios
+							})
+							const swapped = swapLeavesInTree(curTree, preOrder[oldIdx], preOrder[newIdx])
+							tabLayoutMeta.set(key, { ...prevMeta, split_tree: swapped })
+							persistLayoutState()
+						}
+					}
+				}
 				break
+			}
 			default:
 				throw new Error(`unsupported local mutation ${method}`)
 		}
@@ -2132,71 +2293,92 @@ export function createControlBus({
 		}
 
 		if (method === 'session.pane.open' || method === 'session.pane.split') {
-			const docBefore = await getEnrichedSession()
-			let wsId = ''
-			let tabId = ''
-			if (p.target) {
-				const resolved = resolvePaneTarget(docBefore, p.target)
-				if (resolved) {
-					wsId = resolved.workspace_id
-					tabId = resolved.tab_id
+			const { full, docAfter } = await withSpawnLock(async () => {
+				const docBefore = await getEnrichedSession({ fresh: true, skipProc: true })
+				let wsId = ''
+				let tabId = ''
+				let anchorSeatId = ''
+				const explicitTarget = p.target || p.target_pane_id || p.anchor_seat_id || ''
+				if (explicitTarget) {
+					const resolved = resolvePaneTarget(docBefore, explicitTarget)
+					if (resolved) {
+						wsId = resolved.workspace_id
+						tabId = resolved.tab_id
+						anchorSeatId = resolved.seat_id
+					} else {
+						const tabMatch = resolveTabInDoc(docBefore, p.workspace_id || p.workspace || '', explicitTarget, false)
+						if (!tabMatch) throw new Error(`unknown target: ${explicitTarget}`)
+						wsId = tabMatch.ws.id
+						tabId = tabMatch.tab.id
+					}
 				} else {
-					const tabMatch = resolveTabInDoc(docBefore, '', p.target, false)
-					if (!tabMatch) throw new Error(`unknown target: ${p.target}`)
+					const tabMatch = resolveTabInDoc(
+						docBefore,
+						p.workspace_id || p.workspace || '',
+						p.tab_id || p.tab || '',
+						true
+					)
+					if (!tabMatch) {
+						throw new Error(`unknown workspace/tab: ${p.workspace_id || p.workspace || '(default)'} / ${p.tab_id || p.tab || '(default)'}`)
+					}
 					wsId = tabMatch.ws.id
 					tabId = tabMatch.tab.id
 				}
-			} else {
-				const tabMatch = resolveTabInDoc(
-					docBefore,
-					p.workspace_id || p.workspace || '',
-					p.tab_id || p.tab || '',
-					true
-				)
-				if (!tabMatch) {
-					throw new Error(`unknown workspace/tab: ${p.workspace_id || p.workspace || '(default)'} / ${p.tab_id || p.tab || '(default)'}`)
-				}
-				wsId = tabMatch.ws.id
-				tabId = tabMatch.tab.id
-			}
-			const program = p.program || 'sh'
-			const beforePanePids = new Set(listLatticedChildPids())
-			const res = await rpcClient.call('session.pane.open', {
-				workspace_id: wsId,
-				tab_id: tabId,
-				program,
-				...(p.cwd ? { cwd: p.cwd } : {})
-			})
-			recordCurrentSessionMtime()
-			if (res.seat_id) {
-				await bindNewSeatPid(res.seat_id, beforePanePids)
-			}
-			if (method === 'session.pane.split' || p.direction) {
-				const dir = String(p.direction || 'right').toLowerCase()
-				const isVert = dir === 'down' || dir === 'vertical' || dir === 'v'
-				const prevMeta = tabLayoutMeta.get(`${wsId}:${tabId}`) || {}
 				const prevWs = (docBefore.workspaces || []).find((w) => w.id === wsId)
 				const prevTab = (prevWs?.tabs || []).find((t) => t.id === tabId)
-				const prevCount = (prevTab?.panes || []).length
-				// Preserve 2x2 grid (`split-h`) when splitting downward on an already side-by-side tab
-				const layout =
-					isVert && prevCount >= 2 && (prevMeta.layout === 'split-h' || !prevMeta.layout)
-						? 'split-h'
-						: isVert
-							? 'split-v'
-							: 'split-h'
-				tabLayoutMeta.set(`${wsId}:${tabId}`, { ...prevMeta, layout })
+				const prevSeatIds = (prevTab?.panes || []).map((pn) => pn.seat_id).filter(Boolean)
+				if (!anchorSeatId && prevSeatIds.length > 0) {
+					const focusedIdx = Math.max(0, Math.min(prevTab?.focused || 0, prevSeatIds.length - 1))
+					anchorSeatId = prevSeatIds[focusedIdx] || prevSeatIds[prevSeatIds.length - 1]
+				}
+				const program = normalizeHarnessAlias(p.program) || String(p.program || 'sh').trim() || 'sh'
+				const beforePanePids = new Set(listLatticedChildPids())
+				const res = await rpcClient.call('session.pane.open', {
+					workspace_id: wsId,
+					tab_id: tabId,
+					program,
+					...(p.cwd ? { cwd: p.cwd } : {})
+				})
+				recordCurrentSessionMtime()
+				if (res.seat_id) {
+					await bindNewSeatPid(res.seat_id, beforePanePids)
+				}
+				const dirRaw = p.direction || (p.layout === 'split-v' ? 'down' : 'right')
+				const dirInfo = normalizeSplitDirection(dirRaw)
+				const ratio = p.ratio !== undefined && p.ratio !== null ? Number(p.ratio) : 0.5
+				const layoutKey = `${wsId}:${tabId}`
+				const prevMeta = tabLayoutMeta.get(layoutKey) || {}
+				const fallbackAxis = (prevMeta.layout || prevTab?.layout) === 'split-v' ? 'v' : 'h'
+				const nextTree = res.seat_id
+					? splitLeafInTree(prevMeta.split_tree, prevSeatIds, anchorSeatId, res.seat_id, dirInfo.canonical, ratio, {
+							fallbackAxis,
+							legacyRatios: prevMeta.ratios,
+							legacyGridRatios: prevMeta.grid_ratios
+						})
+					: prevMeta.split_tree || null
+				tabLayoutMeta.set(layoutKey, {
+					...prevMeta,
+					layout: !nextTree || nextTree.type === 'leaf' ? 'single' : nextTree.axis === 'v' ? 'split-v' : 'split-h',
+					split_tree: nextTree,
+					zoomedPane: null
+				})
 				persistLayoutState()
-			}
-			const docAfter = await getEnrichedSession({ fresh: true, skipProc: true })
-			const resolvedNew = res.seat_id ? resolvePaneTarget(docAfter, res.seat_id) : null
-			const full = {
-				workspace_id: wsId,
-				tab_id: tabId,
-				pane_id: resolvedNew?.pane_id || null,
-				seat_id: res.seat_id || null,
-				target: resolvedNew?.target || res.seat_id
-			}
+				const docInner = await getEnrichedSession({ fresh: true, skipProc: true })
+				const resolvedNew = res.seat_id ? resolvePaneTarget(docInner, res.seat_id) : null
+				return {
+					docAfter: docInner,
+					full: {
+						workspace_id: wsId,
+						tab_id: tabId,
+						pane_id: resolvedNew?.pane_id || null,
+						seat_id: res.seat_id || null,
+						target: resolvedNew?.target || res.seat_id,
+						anchor_seat_id: anchorSeatId || null,
+						direction: dirInfo.canonical,
+						split_tree: nextTree
+					}
+				}
+			})
 			const focusTarget = p.focus && p.session_id ? { sessionId: p.session_id, workspaceId: full.workspace_id, tabId: full.tab_id, paneId: full.seat_id } : null
 			if (full.seat_id) {
 				dagStore.ensurePaneDag(full.seat_id, {
@@ -2242,41 +2424,57 @@ export function createControlBus({
 				tabId = tm.tab.id
 			}
 			if (!wsId || !tabId) throw new Error('workspace_id and tab_id (or target) required')
-			const paneCount = tm?.tab?.panes?.length || 0
+			const seatIds = (tm?.tab?.panes || []).map((pn) => pn.seat_id).filter(Boolean)
+			const paneCount = seatIds.length
 			const key = `${wsId}:${tabId}`
 			const prev = tabLayoutMeta.get(key) || {}
 			const prevGrid = prev.grid_ratios || { col: 0.5, col_bottom: 0.5, row: 0.5 }
 			const nextGrid = { ...prevGrid }
 			if (p.grid_ratios && typeof p.grid_ratios === 'object') {
-				if (p.grid_ratios.col !== undefined) nextGrid.col = clampSplitRatio(p.grid_ratios.col)
-				if (p.grid_ratios.col_bottom !== undefined) nextGrid.col_bottom = clampSplitRatio(p.grid_ratios.col_bottom)
-				if (p.grid_ratios.row !== undefined) nextGrid.row = clampSplitRatio(p.grid_ratios.row)
+				if (p.grid_ratios.col !== undefined) nextGrid.col = clampSplitRatio(p.grid_ratios.col, 0.1, 0.9)
+				if (p.grid_ratios.col_bottom !== undefined) nextGrid.col_bottom = clampSplitRatio(p.grid_ratios.col_bottom, 0.1, 0.9)
+				if (p.grid_ratios.row !== undefined) nextGrid.row = clampSplitRatio(p.grid_ratios.row, 0.1, 0.9)
 			}
-			if (p.col !== undefined) nextGrid.col = clampSplitRatio(p.col)
-			if (p.col_bottom !== undefined) nextGrid.col_bottom = clampSplitRatio(p.col_bottom)
-			if (p.row !== undefined) nextGrid.row = clampSplitRatio(p.row)
+			if (p.col !== undefined) nextGrid.col = clampSplitRatio(p.col, 0.1, 0.9)
+			if (p.col_bottom !== undefined) nextGrid.col_bottom = clampSplitRatio(p.col_bottom, 0.1, 0.9)
+			if (p.row !== undefined) nextGrid.row = clampSplitRatio(p.row, 0.1, 0.9)
 
-			const hasGridChange =
-				p.col !== undefined ||
-				p.col_bottom !== undefined ||
-				p.row !== undefined ||
-				Boolean(p.grid_ratios && typeof p.grid_ratios === 'object')
-			const inferredLayout =
-				p.layout
-					? String(p.layout)
-					: hasGridChange && paneCount >= 2 && prev.layout === 'split-v'
-						? 'split-h'
-						: undefined
+			const fallbackAxis = (prev.layout || tm?.tab?.layout) === 'split-v' ? 'v' : 'h'
+			let nextTree = normalizeSplitTree(prev.split_tree, seatIds, {
+				fallbackAxis,
+				legacyRatios: prev.ratios,
+				legacyGridRatios: prev.grid_ratios
+			})
+
+			if (p.split_tree && typeof p.split_tree === 'object') {
+				nextTree = normalizeSplitTree(p.split_tree, seatIds, { fallbackAxis })
+			} else if (((p.split_id != null && p.split_id !== '') || Array.isArray(p.path)) && p.ratio != null) {
+				const targetNode = Array.isArray(p.path) ? p.path : p.split_id
+				const updated = setSplitRatioInTree(nextTree, targetNode, p.ratio)
+				nextTree = updated.tree
+			} else if (p.layout === 'split-h' || p.layout === 'split-v') {
+				const targetAxis = p.layout === 'split-v' ? 'v' : 'h'
+				nextTree = normalizeSplitTree(null, seatIds, {
+					fallbackAxis: targetAxis,
+					legacyRatios: p.ratios !== undefined ? normalizeRatios(p.ratios, paneCount) : undefined
+				})
+			} else if (p.col !== undefined || p.row !== undefined || (p.grid_ratios && typeof p.grid_ratios === 'object')) {
+				if (nextTree?.type === 'split') {
+					if (p.col !== undefined && nextTree.axis === 'h') {
+						nextTree = setSplitRatioInTree(nextTree, 's', nextGrid.col).tree
+					} else if (p.row !== undefined && nextTree.axis === 'v') {
+						nextTree = setSplitRatioInTree(nextTree, 's', nextGrid.row).tree
+					}
+				}
+			}
 
 			const next = {
 				...prev,
-				...(inferredLayout ? { layout: inferredLayout } : {}),
+				layout: !nextTree || nextTree.type === 'leaf' ? 'single' : nextTree.axis === 'v' ? 'split-v' : 'split-h',
 				...(p.ratios !== undefined ? { ratios: normalizeRatios(p.ratios, paneCount) } : {}),
 				grid_ratios: nextGrid,
+				split_tree: nextTree,
 				...(p.zoomed_pane !== undefined ? { zoomedPane: p.zoomed_pane || null } : {})
-			}
-			if (next.ratios && next.ratios.length >= 2 && !p.grid_ratios && p.col === undefined) {
-				next.grid_ratios.col = clampSplitRatio(next.ratios[0])
 			}
 			tabLayoutMeta.set(key, next)
 			persistLayoutState()
@@ -2291,7 +2489,7 @@ export function createControlBus({
 			const ws = doc.workspaces.find((w) => w.id === r.workspace_id)
 			const tab = ws?.tabs.find((t) => t.id === r.tab_id)
 			const panes = tab?.panes || []
-			const paneIdx = panes.findIndex((pn) => pn.seat_id === r.seat_id)
+			const seatIds = panes.map((pn) => pn.seat_id).filter(Boolean)
 			const key = `${r.workspace_id}:${r.tab_id}`
 			const prevTab = tabLayoutMeta.get(key) || {}
 			const prevGrid = { col: 0.5, col_bottom: 0.5, row: 0.5, ...(prevTab.grid_ratios || {}) }
@@ -2306,45 +2504,41 @@ export function createControlBus({
 				return isPct || (n > 1 && n <= 100) ? n / 100 : n
 			}
 
-			const ratioVal = parseVal(p.ratio ?? p.width)
+			const ratioVal = parseVal(p.ratio)
+			const widthVal = parseVal(p.width)
 			const heightVal = parseVal(p.height)
 			const deltaVal = parseVal(p.delta)
+			const amountVal = parseVal(p.amount)
 
-			if (panes.length >= 2 && (ratioVal !== null || heightVal !== null || deltaVal !== null)) {
-				const layout = nextTab.layout || tab?.layout || 'split-h'
-				if (layout === 'split-v') {
-					const cur = normalizeRatios(nextTab.ratios, panes.length)
-					const targetSize =
-						ratioVal ?? heightVal ?? clampSplitRatio((cur[paneIdx] ?? 1 / panes.length) + (deltaVal ?? 0), 0.12, 0.88)
-					const clamped = clampSplitRatio(targetSize, 0.12, 0.88)
-					const rest = Math.max(0.12, 1 - clamped)
-					const otherSum = cur.reduce((acc, v, i) => (i === paneIdx ? acc : acc + v), 0) || 1
-					nextTab.ratios = cur.map((v, i) =>
-						i === paneIdx ? clamped : Math.round(((v / otherSum) * rest) * 1000) / 1000
-					)
-				} else if (panes.length === 2) {
-					const base = paneIdx === 0 ? prevGrid.col : 1 - prevGrid.col
-					const desired = ratioVal ?? (deltaVal !== null ? base + deltaVal : base)
-					const col = paneIdx === 0 ? clampSplitRatio(desired) : clampSplitRatio(1 - desired)
-					nextTab.grid_ratios.col = col
-					nextTab.ratios = [col, Math.round((1 - col) * 1000) / 1000]
-				} else {
-					// 3-4 pane 2x2 grid: paneIdx 0=top-left, 1=top-right, 2=bottom-left, 3=bottom-right
-					if (ratioVal !== null || (deltaVal !== null && p.axis !== 'row' && p.axis !== 'vertical')) {
-						const isBottom = paneIdx >= 2 && panes.length === 4
-						const curCol = isBottom ? prevGrid.col_bottom : prevGrid.col
-						const isLeft = paneIdx % 2 === 0
-						const base = isLeft ? curCol : 1 - curCol
-						const desired = ratioVal ?? base + (deltaVal ?? 0)
-						const nextCol = isLeft ? clampSplitRatio(desired) : clampSplitRatio(1 - desired)
-						if (isBottom) nextTab.grid_ratios.col_bottom = nextCol
-						else nextTab.grid_ratios.col = nextCol
-					}
-					if (heightVal !== null || (deltaVal !== null && (p.axis === 'row' || p.axis === 'vertical'))) {
-						const isTop = paneIdx < 2
-						const base = isTop ? prevGrid.row : 1 - prevGrid.row
-						const desired = heightVal ?? base + (deltaVal ?? 0)
-						nextTab.grid_ratios.row = isTop ? clampSplitRatio(desired) : clampSplitRatio(1 - desired)
+			let treeResizeRes = { tree: prevTab.split_tree || null, changed: false, splitId: null, ratio: null }
+			if (
+				seatIds.length >= 2 &&
+				(p.direction || (p.split_id != null && p.split_id !== '') || Array.isArray(p.path) || ratioVal !== null || widthVal !== null || heightVal !== null || deltaVal !== null || amountVal !== null)
+			) {
+				const fallbackAxis = (prevTab.layout || tab?.layout) === 'split-v' ? 'v' : 'h'
+				const curTree = normalizeSplitTree(prevTab.split_tree, seatIds, {
+					fallbackAxis,
+					legacyRatios: prevTab.ratios,
+					legacyGridRatios: prevTab.grid_ratios
+				})
+				treeResizeRes = resizePaneInTree(curTree, r.seat_id, {
+					splitId: p.split_id,
+					path: Array.isArray(p.path) ? p.path : undefined,
+					direction: p.direction,
+					amount: amountVal ?? undefined,
+					ratio: ratioVal,
+					width: widthVal,
+					height: heightVal,
+					delta: deltaVal,
+					axis: p.axis
+				})
+				nextTab.split_tree = treeResizeRes.tree
+				if (treeResizeRes.tree?.type === 'split') {
+					nextTab.layout = treeResizeRes.tree.axis === 'v' ? 'split-v' : 'split-h'
+					if (seatIds.length === 2) {
+						nextTab.ratios = [treeResizeRes.tree.ratio, Math.round((1 - treeResizeRes.tree.ratio) * 1000) / 1000]
+						if (treeResizeRes.tree.axis === 'h') nextTab.grid_ratios.col = treeResizeRes.tree.ratio
+						else nextTab.grid_ratios.row = treeResizeRes.tree.ratio
 					}
 				}
 				tabLayoutMeta.set(key, nextTab)
@@ -2381,7 +2575,11 @@ export function createControlBus({
 				ok: true,
 				target: r.target,
 				seat_id: r.seat_id,
+				changed: treeResizeRes.changed,
+				split_id: treeResizeRes.splitId,
+				ratio: treeResizeRes.ratio,
 				layout: nextTab.layout || tab?.layout || (panes.length > 1 ? 'split-h' : 'single'),
+				split_tree: nextTab.split_tree || null,
 				ratios: nextTab.ratios || null,
 				grid_ratios: nextTab.grid_ratios,
 				lens: nextPane.lens || null,
@@ -2405,6 +2603,8 @@ export function createControlBus({
 						target: `${ws.id}:${tab.id}`,
 						name: tab.name || tab.id,
 						layout: tab.layout || ((tab.panes || []).length > 1 ? 'split-h' : 'single'),
+						split_tree: tab.split_tree || null,
+						layout_rects: tab.split_tree ? layoutFromSplitTree(tab.split_tree) : null,
 						ratios: tab.ratios || null,
 						grid_ratios: tab.grid_ratios || { col: 0.5, col_bottom: 0.5, row: 0.5 },
 						zoomed_pane: tab.zoomed_pane || null,
@@ -2485,8 +2685,8 @@ export function createControlBus({
 					if (!tabObj) continue
 					applied.tabs += 1
 
-					// Ensure declared split panes exist (up to 4 per tab)
-					const targetCount = Math.min(4, paneSpecs.length)
+					// Ensure declared split panes exist (infinite splits supported!)
+					const targetCount = paneSpecs.length
 					while ((tabObj.panes || []).length < targetCount) {
 						const nextSpec = paneSpecs[(tabObj.panes || []).length] || { program: 'sh' }
 						await dispatch('session.pane.open', {
@@ -2502,10 +2702,18 @@ export function createControlBus({
 					}
 					if (!tabObj) continue
 
-					// Apply layout + ratios + grid_ratios + zoomed_pane
+					// Apply layout + split_tree + ratios + grid_ratios + zoomed_pane
 					const layoutKey = `${wsObj.id}:${tabObj.id}`
+					const seatIds = (tabObj.panes || []).map((pn) => pn.seat_id).filter(Boolean)
+					const desiredAxis = tSpec.layout === 'split-v' ? 'v' : 'h'
+					const nextTree = normalizeSplitTree(tSpec.split_tree || tabLayoutMeta.get(layoutKey)?.split_tree, seatIds, {
+						fallbackAxis: desiredAxis,
+						legacyRatios: tSpec.ratios ? normalizeRatios(tSpec.ratios, seatIds.length) : undefined,
+						legacyGridRatios: tSpec.grid_ratios
+					})
 					const nextMeta = {
-						layout: tSpec.layout || (tabObj.panes.length > 1 ? 'split-h' : 'single'),
+						layout: !nextTree || nextTree.type === 'leaf' ? 'single' : nextTree.axis === 'v' ? 'split-v' : 'split-h',
+						split_tree: nextTree,
 						...(tSpec.ratios ? { ratios: normalizeRatios(tSpec.ratios, tabObj.panes.length) } : {}),
 						grid_ratios: {
 							col: clampSplitRatio(tSpec.grid_ratios?.col ?? (Array.isArray(tSpec.ratios) ? tSpec.ratios[0] : 0.5)),
@@ -2542,8 +2750,25 @@ export function createControlBus({
 		if (method === 'session.pane.swap') {
 			const doc = loadSessionDoc()
 			const a = resolvePaneTarget(doc, p.target)
-			const b = resolvePaneTarget(doc, p.other)
-			if (!a || !b) throw new Error('swap requires two valid pane targets')
+			if (!a) throw new Error('swap requires a valid target pane')
+			let b = p.other ? resolvePaneTarget(doc, p.other) : null
+			if (!b && p.direction) {
+				const wsA0 = doc.workspaces.find((w) => w.id === a.workspace_id)
+				const tabA0 = wsA0?.tabs.find((t) => t.id === a.tab_id)
+				const keyA0 = `${a.workspace_id}:${a.tab_id}`
+				const prevMeta = tabLayoutMeta.get(keyA0) || {}
+				const seatIds = (tabA0?.panes || []).map((pn) => pn.seat_id).filter(Boolean)
+				const tree = normalizeSplitTree(prevMeta.split_tree, seatIds, {
+					fallbackAxis: prevMeta.layout === 'split-v' ? 'v' : 'h',
+					legacyRatios: prevMeta.ratios,
+					legacyGridRatios: prevMeta.grid_ratios
+				})
+				const neighborSeat = findDirectionalNeighbor(tree, a.seat_id, p.direction)
+				if (!neighborSeat) return { ok: true, changed: false, reason: 'no_neighbor', swapped: [] }
+				b = resolvePaneTarget(doc, neighborSeat)
+			}
+			if (!b) throw new Error('swap requires two valid pane targets (or direction)')
+			if (a.seat_id === b.seat_id) return { ok: true, changed: false, reason: 'same_pane', swapped: [] }
 			const wsA = doc.workspaces.find((w) => w.id === a.workspace_id)
 			const tabA = wsA?.tabs.find((t) => t.id === a.tab_id)
 			const wsB = doc.workspaces.find((w) => w.id === b.workspace_id)
@@ -2554,9 +2779,22 @@ export function createControlBus({
 			const tmp = tabA.panes[idxA]
 			tabA.panes[idxA] = tabB.panes[idxB]
 			tabB.panes[idxB] = tmp
+			if (a.workspace_id === b.workspace_id && a.tab_id === b.tab_id) {
+				const key = `${a.workspace_id}:${a.tab_id}`
+				const prevMeta = tabLayoutMeta.get(key) || {}
+				const seatIds = (tabA.panes || []).map((pn) => pn.seat_id).filter(Boolean)
+				const tree = normalizeSplitTree(prevMeta.split_tree, seatIds, {
+					fallbackAxis: prevMeta.layout === 'split-v' ? 'v' : 'h',
+					legacyRatios: prevMeta.ratios,
+					legacyGridRatios: prevMeta.grid_ratios
+				})
+				tabLayoutMeta.set(key, { ...prevMeta, split_tree: swapLeavesInTree(tree, a.seat_id, b.seat_id) })
+				persistLayoutState()
+			}
 			saveSessionDoc(doc)
+			recordCurrentSessionMtime()
 			await publishSessionChange('pane_swapped', { a: a.target, b: b.target })
-			return { swapped: [a.target, b.target] }
+			return { ok: true, changed: true, swapped: [a.target, b.target] }
 		}
 
 		if (method === 'session.pane.zoom') {
@@ -2601,8 +2839,92 @@ export function createControlBus({
 			return { focused: focusTarget }
 		}
 
-		// ── Local Session Mutations (rename / move / close) ────────────────────
+		// ── Local Session Mutations (rename / move / close + last-workspace auto-respawn) ──
 		if (LOCAL_DOC_MUTATIONS.has(method)) {
+			const isClose =
+				method === 'session.workspace.close' ||
+				method === 'session.tab.close' ||
+				method === 'session.pane.close'
+			if (isClose) {
+				const outcome = await withSpawnLock(async () => {
+					const docBefore = loadSessionDoc()
+					assertNoOtherViewersForClose(docBefore, method, p)
+					const { wouldEmpty, lastCwd } = inspectLastWorkspaceClose(docBefore, method, p)
+					if (!wouldEmpty) {
+						return runLocalDocMutation(method, p, { allowLast: false })
+					}
+					// Closing the LAST workspace on this host: atomically spawn a fresh default
+					// workspace + shell FIRST so `session.json` is never empty for even 1ms,
+					// then remove the closed workspace and kill its seats.
+					const effectiveCwd = String(lastCwd || '').trim() || os.homedir()
+					const beforeWsPids = new Set(listLatticedChildPids())
+					const opened = await rpcClient.call('session.workspace.open', {
+						name: 'shell',
+						cwd: effectiveCwd
+					})
+					const newWsId = opened?.workspace_id
+					let spawnedDoc = await getEnrichedSession({ fresh: true, skipProc: true })
+					let newWs = (spawnedDoc.workspaces || []).find((w) => w.id === newWsId)
+					let spawnBefore = beforeWsPids
+					if (newWs && (!newWs.tabs || newWs.tabs.length === 0)) {
+						spawnBefore = new Set(listLatticedChildPids())
+						await rpcClient.call('session.tab.open', {
+							workspace_id: newWsId,
+							name: 'shell',
+							program: 'sh',
+							cwd: effectiveCwd
+						})
+						spawnedDoc = await getEnrichedSession({ fresh: true, skipProc: true })
+						newWs = (spawnedDoc.workspaces || []).find((w) => w.id === newWsId)
+					}
+					const newTab = newWs?.tabs?.[0] || null
+					const newPane = newTab?.panes?.[0] || null
+					if (newPane?.seat_id) {
+						await bindNewSeatPid(newPane.seat_id, spawnBefore)
+						dagStore.ensurePaneDag(newPane.seat_id, {
+							target: newWs && newTab ? `${newWs.id}:${newTab.id}:${newPane.id}` : newPane.seat_id,
+							workspace_id: newWs?.id || '',
+							agent: 'sh',
+							emit: true
+						})
+					}
+					// Now close the original workspace cleanly (doc now has 2 workspaces -> removes old one)
+					const { result, doc } = runLocalDocMutation(method, p, { allowLast: true })
+					const nextFocus =
+						newWs
+							? {
+									workspace_id: newWs.id,
+									tab_id: newTab?.id || null,
+									seat_id: newPane?.seat_id || null
+								}
+							: result.next_focus || null
+					return {
+						doc,
+						result: {
+							...result,
+							respawned: true,
+							respawned_workspace_id: newWs?.id || null,
+							respawned_tab_id: newTab?.id || null,
+							respawned_seat_id: newPane?.seat_id || null,
+							next_focus: nextFocus
+						}
+					}
+				})
+				const focusTarget =
+					outcome.result?.next_focus && p.session_id
+						? {
+								sessionId: p.session_id,
+								workspaceId: outcome.result.next_focus.workspace_id,
+								tabId: outcome.result.next_focus.tab_id,
+								paneId: outcome.result.next_focus.seat_id
+							}
+						: null
+				await publishSessionChange(method.replace('session.', '').replace('.', '_'), outcome.result, {
+					focusTarget,
+					prebuiltDoc: outcome.doc
+				})
+				return outcome.result
+			}
 			const { result, doc } = runLocalDocMutation(method, p)
 			await publishSessionChange(method.replace('session.', '').replace('.', '_'), result, {
 				prebuiltDoc: doc

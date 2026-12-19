@@ -670,7 +670,10 @@
 													onclick={(e) => {
 														e.stopPropagation();
 														lattice.selectTab(ws.id, tab.id);
-														void lattice.addPane('split-h', 'shell', 'sh');
+														const anchorId =
+															tab.panes.find((p) => p.id === tab.activePaneId)?.id ??
+															tab.panes[tab.panes.length - 1]?.id;
+														void lattice.addPane('right', 'shell', 'sh', anchorId);
 														closeDrawerOnMobile();
 													}}
 													data-tab-add-shell={tab.id}

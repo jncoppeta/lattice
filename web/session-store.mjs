@@ -122,16 +122,40 @@ export function moveWorkspaceInDoc(doc, workspaceId, direction) {
 	return { ok: true, workspace_id: workspaceId, index: nextIdx }
 }
 
-export function closeWorkspaceInDoc(doc, workspaceId) {
+function focusOfWorkspace(ws) {
+	if (!ws) return null
+	const tabs = ws.tabs || []
+	const activeIdx = Math.max(0, Math.min(ws.active_tab || 0, Math.max(0, tabs.length - 1)))
+	const tab = tabs[activeIdx] || tabs[0] || null
+	const panes = tab?.panes || []
+	const focusedIdx = Math.max(0, Math.min(tab?.focused || 0, Math.max(0, panes.length - 1)))
+	const pane = panes[focusedIdx] || panes[0] || null
+	return {
+		workspace_id: ws.id,
+		tab_id: tab?.id || null,
+		seat_id: pane?.seat_id || null
+	}
+}
+
+export function closeWorkspaceInDoc(doc, workspaceId, { allowLast = false } = {}) {
 	const list = doc.workspaces || []
-	if (list.length <= 1) {
+	if (list.length <= 1 && !allowLast) {
 		throw new Error('cannot close the last workspace')
 	}
 	const idx = list.findIndex((w) => w.id === workspaceId)
 	if (idx === -1) throw new Error(`workspace '${workspaceId}' not found`)
+	const wasLastWorkspace = list.length <= 1
 	const [removed] = list.splice(idx, 1)
 	const seats = (removed.tabs || []).flatMap((t) => (t.panes || []).map((p) => p.seat_id))
-	return { ok: true, workspace_id: workspaceId, closed_seats: seats }
+	const nextWs = list.length > 0 ? list[Math.min(idx, list.length - 1)] : null
+	return {
+		ok: true,
+		workspace_id: workspaceId,
+		closed_seats: seats,
+		was_last_workspace: wasLastWorkspace,
+		last_cwd: removed.cwd || '',
+		next_focus: focusOfWorkspace(nextWs)
+	}
 }
 
 export function renameTabInDoc(doc, workspaceId, tabId, rawName) {
@@ -185,23 +209,46 @@ export function moveTabInDoc(doc, workspaceId, tabId, opts = {}) {
 	return { ok: true, workspace_id: srcWs.id, tab_id: tabId, index: nextIdx }
 }
 
-export function closeTabInDoc(doc, workspaceId, tabId) {
+export function closeTabInDoc(doc, workspaceId, tabId, { allowLast = false } = {}) {
 	const ws = (doc.workspaces || []).find((w) => !workspaceId || w.id === workspaceId)
 	if (!ws) throw new Error(`workspace '${workspaceId}' not found`)
 	const idx = (ws.tabs || []).findIndex((t) => t.id === tabId)
 	if (idx === -1) throw new Error(`tab '${tabId}' not found`)
-	if (ws.tabs.length <= 1 && (doc.workspaces || []).length <= 1) {
+	const wouldEmptyLastWorkspace = ws.tabs.length <= 1 && (doc.workspaces || []).length <= 1
+	if (wouldEmptyLastWorkspace && !allowLast) {
 		throw new Error('cannot close the last tab in the last workspace')
 	}
 	const [removed] = ws.tabs.splice(idx, 1)
 	const seats = (removed.panes || []).map((p) => p.seat_id)
+	let closedWorkspace = false
+	let nextFocus = null
 	if (ws.tabs.length === 0) {
+		closedWorkspace = true
 		const wsIdx = doc.workspaces.findIndex((w) => w.id === ws.id)
 		if (wsIdx !== -1) doc.workspaces.splice(wsIdx, 1)
+		const nextWs = doc.workspaces.length > 0 ? doc.workspaces[Math.min(wsIdx, doc.workspaces.length - 1)] : null
+		nextFocus = focusOfWorkspace(nextWs)
 	} else {
-		ws.active_tab = Math.min(ws.active_tab || 0, ws.tabs.length - 1)
+		const nextTabIdx = Math.min(idx, ws.tabs.length - 1)
+		ws.active_tab = nextTabIdx
+		const nextTab = ws.tabs[nextTabIdx]
+		const nextPane = nextTab?.panes?.[Math.min(nextTab.focused || 0, Math.max(0, (nextTab.panes?.length || 1) - 1))] || nextTab?.panes?.[0]
+		nextFocus = {
+			workspace_id: ws.id,
+			tab_id: nextTab?.id || null,
+			seat_id: nextPane?.seat_id || null
+		}
 	}
-	return { ok: true, workspace_id: ws.id, tab_id: tabId, closed_seats: seats }
+	return {
+		ok: true,
+		workspace_id: ws.id,
+		tab_id: tabId,
+		closed_seats: seats,
+		closed_workspace: closedWorkspace,
+		was_last_workspace: wouldEmptyLastWorkspace,
+		last_cwd: ws.cwd || '',
+		next_focus: nextFocus
+	}
 }
 
 export function renamePaneInDoc(doc, rawTarget, rawName, { clear = false } = {}) {
@@ -228,7 +275,7 @@ export function renamePaneInDoc(doc, rawTarget, rawName, { clear = false } = {})
 	}
 }
 
-export function closePaneInDoc(doc, rawTarget) {
+export function closePaneInDoc(doc, rawTarget, { allowLast = false, preferredNextSeatId = null } = {}) {
 	const resolved = resolvePaneTarget(doc, rawTarget)
 	if (!resolved) throw new Error(`pane target '${rawTarget}' not found`)
 	const ws = doc.workspaces.find((w) => w.id === resolved.workspace_id)
@@ -239,12 +286,30 @@ export function closePaneInDoc(doc, rawTarget) {
 	if (paneIdx === -1) throw new Error(`pane target '${rawTarget}' not found`)
 
 	if (tab.panes.length <= 1) {
-		return closeTabInDoc(doc, ws.id, tab.id)
+		return closeTabInDoc(doc, ws.id, tab.id, { allowLast })
 	}
 
 	const [removed] = tab.panes.splice(paneIdx, 1)
-	tab.focused = Math.min(tab.focused || 0, tab.panes.length - 1)
-	return { ok: true, target: resolved.target, closed_seats: [removed.seat_id] }
+	let nextIdx = Math.min(paneIdx, tab.panes.length - 1)
+	if (preferredNextSeatId) {
+		const prefIdx = tab.panes.findIndex((p) => p.seat_id === preferredNextSeatId)
+		if (prefIdx !== -1) nextIdx = prefIdx
+	}
+	tab.focused = nextIdx
+	const nextPane = tab.panes[nextIdx] || tab.panes[0]
+	return {
+		ok: true,
+		workspace_id: ws.id,
+		tab_id: tab.id,
+		target: resolved.target,
+		closed_seats: [removed.seat_id],
+		was_last_workspace: false,
+		next_focus: {
+			workspace_id: ws.id,
+			tab_id: tab.id,
+			seat_id: nextPane?.seat_id || null
+		}
+	}
 }
 
 export function movePaneInDoc(doc, rawTarget, opts = {}) {

@@ -14,7 +14,6 @@ export function openWorkspaceMenu(
 	const hostIdx = sameHostWorkspaces.findIndex((w) => w.id === ws.id);
 	const canMoveUp = hostIdx > 0;
 	const canMoveDown = hostIdx >= 0 && hostIdx < sameHostWorkspaces.length - 1;
-	const canClose = sameHostWorkspaces.length > 1;
 	const otherViewers = lattice.otherViewersOnWorkspace(ws.id);
 	const blockedByViewers = otherViewers.length > 0;
 
@@ -53,31 +52,29 @@ export function openWorkspaceMenu(
 			disabled: !canMoveDown,
 			onSelect: () => lattice.moveWorkspace(ws.id, 'down')
 		},
-		{
-			id: 'ws-close',
-			label: 'Close workspace',
-			shortcut: blockedByViewers ? `In use (${otherViewers.length})` : undefined,
-			danger: true,
-			disabled: !canClose || blockedByViewers,
-			dividerBefore: true,
-			onSelect: () => lattice.closeWorkspace(ws.id)
-		}
+		blockedByViewers
+			? {
+					id: 'ws-force-close',
+					label: 'Force close workspace…',
+					shortcut: `${otherViewers.length + 1} viewers`,
+					danger: true,
+					dividerBefore: true,
+					onSelect: () =>
+						lattice.promptForceClose({
+							kind: 'workspace',
+							label: ws.name,
+							viewers: otherViewers,
+							onForce: () => lattice.closeWorkspace(ws.id, { force: true })
+						})
+				}
+			: {
+					id: 'ws-close',
+					label: 'Close workspace',
+					danger: true,
+					dividerBefore: true,
+					onSelect: () => lattice.closeWorkspace(ws.id)
+				}
 	];
-
-	if (canClose && blockedByViewers) {
-		items.push({
-			id: 'ws-force-close',
-			label: 'Force close workspace…',
-			danger: true,
-			onSelect: () =>
-				lattice.promptForceClose({
-					kind: 'workspace',
-					label: ws.name,
-					viewers: otherViewers,
-					onForce: () => lattice.closeWorkspace(ws.id, { force: true })
-				})
-		});
-	}
 
 	lattice.openContextMenu({
 		x: e.clientX,
@@ -101,10 +98,11 @@ export function openTabMenu(
 	const sameHostWorkspaces = lattice.workspaces.filter((w) => w.computerId === ws.computerId);
 	const canMoveLeft = idx > 0;
 	const canMoveRight = idx < ws.tabs.length - 1;
-	const canClose = ws.tabs.length > 1 || sameHostWorkspaces.length > 1;
 	const otherViewers = lattice.otherViewersOnTab(ws.id, tab.id);
 	const blockedByViewers = otherViewers.length > 0;
 	const otherWorkspaces = sameHostWorkspaces.filter((w) => w.id !== ws.id);
+	const tabAnchorPaneId =
+		tab.panes.find((p) => p.id === tab.activePaneId)?.id ?? tab.panes[tab.panes.length - 1]?.id;
 
 	const items: ContextMenuItem[] = [
 		{
@@ -124,12 +122,20 @@ export function openTabMenu(
 
 	items.push(
 		{
-			id: 'tab-split',
+			id: 'tab-split-right',
 			label: 'Split right',
 			dividerBefore: true,
 			onSelect: () => {
 				lattice.selectTab(ws.id, tab.id);
-				void lattice.addPane('split-h');
+				void lattice.addPane('right', 'shell', 'sh', tabAnchorPaneId);
+			}
+		},
+		{
+			id: 'tab-split-down',
+			label: 'Split down',
+			onSelect: () => {
+				lattice.selectTab(ws.id, tab.id);
+				void lattice.addPane('down', 'shell', 'sh', tabAnchorPaneId);
 			}
 		},
 		{
@@ -164,30 +170,30 @@ export function openTabMenu(
 		}
 	}
 
-	items.push({
-		id: 'tab-close',
-		label: 'Close tab',
-		shortcut: blockedByViewers ? `In use (${otherViewers.length})` : undefined,
-		danger: true,
-		disabled: !canClose || blockedByViewers,
-		dividerBefore: true,
-		onSelect: () => lattice.closeTab(ws.id, tab.id)
-	});
-
-	if (canClose && blockedByViewers) {
-		items.push({
-			id: 'tab-force-close',
-			label: 'Force close tab…',
-			danger: true,
-			onSelect: () =>
-				lattice.promptForceClose({
-					kind: 'tab',
-					label: tab.title,
-					viewers: otherViewers,
-					onForce: () => lattice.closeTab(ws.id, tab.id, { force: true })
-				})
-		});
-	}
+	items.push(
+		blockedByViewers
+			? {
+					id: 'tab-force-close',
+					label: 'Force close tab…',
+					shortcut: `${otherViewers.length + 1} viewers`,
+					danger: true,
+					dividerBefore: true,
+					onSelect: () =>
+						lattice.promptForceClose({
+							kind: 'tab',
+							label: tab.title,
+							viewers: otherViewers,
+							onForce: () => lattice.closeTab(ws.id, tab.id, { force: true })
+						})
+				}
+			: {
+					id: 'tab-close',
+					label: 'Close tab',
+					danger: true,
+					dividerBefore: true,
+					onSelect: () => lattice.closeTab(ws.id, tab.id)
+				}
+	);
 
 	lattice.openContextMenu({
 		x: e.clientX,
@@ -210,6 +216,8 @@ export function openPaneMenu(
 		onPaste?: () => void;
 		onToggleExplorer?: () => void;
 		explorerOpen?: boolean;
+		onToggleDag?: () => void;
+		dagOpen?: boolean;
 		sourceId?: string;
 	}
 ) {
@@ -222,8 +230,6 @@ export function openPaneMenu(
 	const sameHostWorkspaces = lattice.workspaces.filter((w) => w.computerId === ws.computerId);
 	const canMoveLeft = tab.panes.length > 1 && paneIdx > 0;
 	const canMoveRight = tab.panes.length > 1 && paneIdx < tab.panes.length - 1;
-	const canClose =
-		tab.panes.length > 1 || ws.tabs.length > 1 || sameHostWorkspaces.length > 1;
 	const otherViewers = lattice.otherViewersOnPane(ws.id, tab.id, pane.id);
 	const blockedByViewers = otherViewers.length > 0;
 	const otherWorkspaces = sameHostWorkspaces.filter((w) => w.id !== ws.id);
@@ -268,27 +274,40 @@ export function openPaneMenu(
 		}
 	];
 
-	if (extras?.onToggleExplorer || extras?.onAttachImage || extras?.onPaste) {
+	if (extras?.onToggleDag || extras?.onToggleExplorer || extras?.onAttachImage || extras?.onPaste) {
+		let needsDivider = true;
+		if (extras.onToggleDag) {
+			items.push({
+				id: 'pane-toggle-dag',
+				label: extras.dagOpen ? 'Close DAG graph' : 'Open DAG graph',
+				dividerBefore: needsDivider,
+				onSelect: extras.onToggleDag
+			});
+			needsDivider = false;
+		}
 		if (extras.onToggleExplorer) {
 			items.push({
 				id: 'pane-browse-files',
 				label: extras.explorerOpen ? 'Close file explorer' : 'Browse files…',
-				dividerBefore: true,
+				dividerBefore: needsDivider,
 				onSelect: extras.onToggleExplorer
 			});
+			needsDivider = false;
 		}
 		if (extras.onAttachImage) {
 			items.push({
 				id: 'pane-attach-image',
 				label: 'Attach file or image…',
-				dividerBefore: !extras.onToggleExplorer,
+				dividerBefore: needsDivider,
 				onSelect: extras.onAttachImage
 			});
+			needsDivider = false;
 		}
 		if (extras.onPaste) {
 			items.push({
 				id: 'pane-paste',
 				label: 'Paste clipboard',
+				dividerBefore: needsDivider,
 				onSelect: extras.onPaste
 			});
 		}
@@ -313,33 +332,31 @@ export function openPaneMenu(
 
 	items.push(
 		{
-			id: 'pane-split-h',
+			id: 'pane-split-right',
 			label: 'Split right',
 			dividerBefore: true,
 			onSelect: () => {
 				lattice.focusPane(ws.id, tab.id, pane.id);
-				void lattice.addPane('split-h');
+				void lattice.addPane('right', 'shell', 'sh', pane.id);
 			}
 		},
 		{
-			id: 'pane-split-v',
+			id: 'pane-split-down',
 			label: 'Split down',
 			onSelect: () => {
 				lattice.focusPane(ws.id, tab.id, pane.id);
-				void lattice.addPane('split-v');
+				void lattice.addPane('down', 'shell', 'sh', pane.id);
 			}
 		}
 	);
 
 	if (tab.panes.length > 1) {
+		const isZoomedHere = tab.zoomedPane === pane.id;
 		items.push({
-			id: 'pane-toggle-split-dir',
-			label:
-				tab.layout === 'split-v'
-					? 'Arrange side-by-side (horizontal)'
-					: 'Arrange stacked (vertical)',
+			id: 'pane-zoom-toggle',
+			label: isZoomedHere ? 'Unzoom pane' : 'Zoom pane',
 			onSelect: () => {
-				lattice.setTabLayout(ws.id, tab.id, tab.layout === 'split-v' ? 'split-h' : 'split-v');
+				lattice.setZoomedPane(ws.id, tab.id, isZoomedHere ? null : pane.id);
 			}
 		});
 	}
@@ -386,30 +403,27 @@ export function openPaneMenu(
 			dividerBefore: true,
 			onSelect: () => lattice.clearPane(pane.id)
 		},
-		{
-			id: 'pane-close',
-			label: tab.panes.length > 1 ? 'Close pane' : 'Close tab / delete agent',
-			shortcut: blockedByViewers ? `In use (${otherViewers.length})` : undefined,
-			danger: true,
-			disabled: !canClose || blockedByViewers,
-			onSelect: () => lattice.closePane(pane.id)
-		}
+		blockedByViewers
+			? {
+					id: 'pane-force-close',
+					label: tab.panes.length > 1 ? 'Force close pane…' : 'Force close tab…',
+					shortcut: `${otherViewers.length + 1} viewers`,
+					danger: true,
+					onSelect: () =>
+						lattice.promptForceClose({
+							kind: tab.panes.length > 1 ? 'pane' : 'tab',
+							label: tab.panes.length > 1 ? pane.name || pane.model : tab.title,
+							viewers: otherViewers,
+							onForce: () => lattice.closePane(pane.id, { force: true })
+						})
+				}
+			: {
+					id: 'pane-close',
+					label: tab.panes.length > 1 ? 'Close pane' : 'Close tab',
+					danger: true,
+					onSelect: () => lattice.closePane(pane.id)
+				}
 	);
-
-	if (canClose && blockedByViewers) {
-		items.push({
-			id: 'pane-force-close',
-			label: tab.panes.length > 1 ? 'Force close pane…' : 'Force close tab…',
-			danger: true,
-			onSelect: () =>
-				lattice.promptForceClose({
-					kind: tab.panes.length > 1 ? 'pane' : 'tab',
-					label: tab.title,
-					viewers: otherViewers,
-					onForce: () => lattice.closePane(pane.id, { force: true })
-				})
-		});
-	}
 
 	lattice.openContextMenu({
 		x: e.clientX,

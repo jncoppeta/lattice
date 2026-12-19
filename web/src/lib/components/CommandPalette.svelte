@@ -45,12 +45,20 @@
 					)
 			})),
 			{
-				id: 'act-split-h',
+				id: 'act-split-right',
 				label: 'Split pane right',
 				hint: lattice.activeTargetCode,
 				group: 'Actions',
 				icon: 'split',
-				run: () => lattice.addPane('split-h')
+				run: () => void lattice.addPane('right', 'shell', 'sh', lattice.activePane.id)
+			},
+			{
+				id: 'act-split-down',
+				label: 'Split pane down',
+				hint: lattice.activeTargetCode,
+				group: 'Actions',
+				icon: 'split',
+				run: () => void lattice.addPane('down', 'shell', 'sh', lattice.activePane.id)
 			},
 			{
 				id: 'act-copy',

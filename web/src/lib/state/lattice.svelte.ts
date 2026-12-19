@@ -15,6 +15,8 @@ import type {
 	PresenceViewer,
 	PromptDialogState,
 	ServerAgentStatus,
+	SplitDirection,
+	SplitNode,
 	Tab,
 	TaskDag,
 	ToastItem,
@@ -29,6 +31,12 @@ import { latticeSettings, type SettingsPageId } from '$lib/state/settings.svelte
 import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
 import { explorerStore } from '$lib/state/explorer.svelte';
 import { DEFAULT_LATTICE_PORT, type NetworkSettings } from '$lib/ports';
+import {
+	mapSplitTreePanes,
+	normalizeSplitTree,
+	setSplitRatioInTree,
+	splitTreeEquals
+} from '$lib/split-tree';
 import {
 	createNotificationTracker,
 	DEFAULT_HOLD_MS,
@@ -71,6 +79,7 @@ type SessionTab = {
 	id: string;
 	name?: string;
 	layout?: PaneLayout;
+	split_tree?: SplitNode | null;
 	ratios?: number[];
 	grid_ratios?: { col: number; col_bottom: number; row: number };
 	zoomed_pane?: string | null;
@@ -380,6 +389,7 @@ export class LatticeStore {
 	private remoteRefreshInFlight = new Set<string>();
 	private sseFallback: EventSource | null = null;
 	private sessionRevWaiters = new Set<() => void>();
+	private closingTargets = new Set<string>();
 	private refreshSeq = 0;
 	private presenceClient: ResilientWebSocket | null = null;
 	private presencePublishQueued = false;
@@ -2247,12 +2257,29 @@ export class LatticeStore {
 			}
 		}
 		if (!this.workspaces.some((ws) => ws.id === this.activeWorkspaceId)) {
+			const preferredCid = this.activeComputerId;
+			const sameHostWorkspaces = this.workspaces.filter((ws) => ws.computerId === preferredCid);
 			let fallbackId: string | null = null;
+			// 1. Prefer most recently visited surviving workspace on the SAME machine
 			for (let i = this.workspaceHistory.length - 1; i >= 0; i--) {
 				const cand = this.workspaceHistory[i];
-				if (cand !== this.activeWorkspaceId && this.workspaces.some((ws) => ws.id === cand)) {
+				if (cand !== this.activeWorkspaceId && sameHostWorkspaces.some((ws) => ws.id === cand)) {
 					fallbackId = cand;
 					break;
+				}
+			}
+			// 2. Otherwise pick nearest surviving workspace on the SAME machine
+			if (!fallbackId && sameHostWorkspaces.length > 0) {
+				fallbackId = sameHostWorkspaces[0].id;
+			}
+			// 3. Otherwise fall back to recent history or neighbor across all machines
+			if (!fallbackId) {
+				for (let i = this.workspaceHistory.length - 1; i >= 0; i--) {
+					const cand = this.workspaceHistory[i];
+					if (cand !== this.activeWorkspaceId && this.workspaces.some((ws) => ws.id === cand)) {
+						fallbackId = cand;
+						break;
+					}
 				}
 			}
 			if (!fallbackId && prevActiveIdx >= 0 && this.workspaces.length > 0) {
@@ -2346,7 +2373,19 @@ export class LatticeStore {
 					row: tab.grid_ratios.row ?? 0.5
 				}
 			: prevTab?.gridRatios;
-		const nextZoomed = tab.zoomed_pane !== undefined ? tab.zoomed_pane : prevTab?.zoomedPane ?? null;
+		const nextPaneIds = nextPanes.map((p) => p.id);
+		const fallbackAxis = nextLayout === 'split-v' ? 'v' : 'h';
+		const rawServerTree =
+			tab.split_tree !== undefined
+				? mapSplitTreePanes(tab.split_tree, (sid) => this.scopePaneId(computerId, sid))
+				: prevTab?.splitTree;
+		const nextSplitTree = normalizeSplitTree(rawServerTree, nextPaneIds, fallbackAxis);
+		const nextZoomed =
+			tab.zoomed_pane !== undefined
+				? tab.zoomed_pane
+					? this.scopePaneId(computerId, tab.zoomed_pane)
+					: null
+				: prevTab?.zoomedPane ?? null;
 
 		if (prevTab) {
 			const samePaneOrder =
@@ -2356,6 +2395,9 @@ export class LatticeStore {
 			if (prevTab.title !== dynamicTitle) prevTab.title = dynamicTitle;
 			if (prevTab.kind !== kind) prevTab.kind = kind;
 			if (prevTab.layout !== nextLayout) prevTab.layout = nextLayout;
+			if (!splitTreeEquals(prevTab.splitTree, nextSplitTree)) {
+				prevTab.splitTree = nextSplitTree;
+			}
 			if (Array.isArray(tab.ratios)) {
 				const sameRatios =
 					Array.isArray(prevTab.ratios) &&
@@ -2382,6 +2424,7 @@ export class LatticeStore {
 			title: dynamicTitle,
 			kind,
 			layout: nextLayout,
+			splitTree: nextSplitTree,
 			ratios: Array.isArray(tab.ratios) ? tab.ratios : undefined,
 			gridRatios: nextGrid,
 			zoomedPane: nextZoomed,
@@ -2696,6 +2739,39 @@ export class LatticeStore {
 		}).catch(() => {});
 	}
 
+	saveSplitNodeRatio(workspaceId: string, tabId: string, splitId: string, ratio: number) {
+		const ws = this.workspaces.find((w) => w.id === workspaceId);
+		const tab = ws?.tabs.find((t) => t.id === tabId);
+		if (!ws || !tab) return;
+		const clamped = Math.round(Math.max(0.1, Math.min(0.9, ratio)) * 1000) / 1000;
+		if (tab.splitTree) {
+			tab.splitTree = setSplitRatioInTree(tab.splitTree, splitId, clamped);
+		}
+		void this.rpcFor(ws.computerId, 'session.tab.layout', {
+			workspace_id: ws.rawId,
+			tab_id: tabId,
+			split_id: splitId,
+			ratio: clamped
+		}).catch(() => {});
+	}
+
+	setZoomedPane(workspaceId: string, tabId: string, paneId: string | null) {
+		const ws = this.workspaces.find((w) => w.id === workspaceId);
+		const tab = ws?.tabs.find((t) => t.id === tabId);
+		if (!ws || !tab) return;
+		tab.zoomedPane = paneId;
+		const seatId = paneId ? (tab.panes.find((p) => p.id === paneId)?.seat ?? this.parsePaneKey(paneId).seatId) : null;
+		if (seatId) {
+			void this.rpcFor(ws.computerId, 'session.pane.zoom', { target: seatId, mode: 'on' }).catch(() => {});
+		} else {
+			void this.rpcFor(ws.computerId, 'session.tab.layout', {
+				workspace_id: ws.rawId,
+				tab_id: tabId,
+				zoomed_pane: null
+			}).catch(() => {});
+		}
+	}
+
 	syncViewportWidth(width: number) {
 		const mobile = width <= 768;
 		if (mobile !== this.isMobile) {
@@ -2905,15 +2981,30 @@ export class LatticeStore {
 		}
 	}
 
+	private applyCloseNextFocus(
+		cid: string,
+		wasViewingClosed: boolean,
+		res: {
+			respawned?: boolean;
+			next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
+		} | null
+	) {
+		if (!wasViewingClosed || !res?.next_focus?.workspace_id) return;
+		const nextWsId = this.scopeWorkspaceId(cid, res.next_focus.workspace_id);
+		const nextTabId = res.next_focus.tab_id || undefined;
+		const nextPaneId = res.next_focus.seat_id ? this.scopePaneId(cid, res.next_focus.seat_id) : undefined;
+		if (this.workspaces.some((w) => w.id === nextWsId)) {
+			this.commitSelection(nextWsId, nextTabId, nextPaneId);
+		}
+	}
+
 	async closeWorkspace(workspaceId: string, opts: { force?: boolean } = {}) {
 		const ws = this.workspaces.find((w) => w.id === workspaceId);
 		if (!ws) return;
+		const lockKey = `ws:${workspaceId}`;
+		if (this.closingTargets.has(lockKey)) return;
 		const cid = ws.computerId || 'local';
-		const sameHostWorkspaces = this.workspaces.filter((w) => w.computerId === cid);
-		if (sameHostWorkspaces.length <= 1) {
-			this.showToast('Cannot close the last workspace on this host');
-			return;
-		}
+		const wasViewing = this.activeWorkspaceId === workspaceId;
 		const others = this.otherViewersOnWorkspace(workspaceId);
 		if (!opts.force && others.length > 0) {
 			this.showToast(`In use by ${others.map((v) => v.name).join(', ')} — wait or Force close`);
@@ -2925,17 +3016,28 @@ export class LatticeStore {
 			});
 			return;
 		}
+		this.closingTargets.add(lockKey);
 		try {
 			const prevRev = this.getMachineRev(cid);
-			await this.rpcFor(cid, 'session.workspace.close', {
+			const res = (await this.rpcFor(cid, 'session.workspace.close', {
 				workspace_id: ws.rawId,
 				session_id: this.selfPresence?.sessionId || '',
 				force: Boolean(opts.force)
-			});
+			})) as {
+				respawned?: boolean;
+				next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
+			};
 			await this.syncAfterMutation(prevRev, cid);
-			this.showToast(opts.force ? 'Force-closed workspace' : 'Closed workspace');
+			this.applyCloseNextFocus(cid, wasViewing, res);
+			this.showToast(
+				res?.respawned
+					? 'Closed workspace · started fresh shell'
+					: opts.force
+						? 'Force-closed workspace'
+						: 'Closed workspace'
+			);
 		} catch (err) {
-			const e = err as Error & { reason?: string; viewers?: PresenceViewer[] };
+			const e = err as Error & { reason?: string; status?: number; viewers?: PresenceViewer[] };
 			if (!opts.force && (e.reason === 'viewer_conflict' || e.status === 409)) {
 				this.promptForceClose({
 					kind: 'workspace',
@@ -2945,6 +3047,8 @@ export class LatticeStore {
 				});
 			}
 			this.showToast(e instanceof Error ? e.message : 'could not close workspace');
+		} finally {
+			this.closingTargets.delete(lockKey);
 		}
 	}
 
@@ -3008,8 +3112,11 @@ export class LatticeStore {
 		const tId = tabId ?? this.activeTab.id;
 		const ws = this.workspaces.find((w) => w.id === wsId);
 		if (!ws) return;
+		const lockKey = `tab:${wsId}:${tId}`;
+		if (this.closingTargets.has(lockKey)) return;
 		const cid = ws.computerId || 'local';
 		const tab = ws.tabs.find((t) => t.id === tId);
+		const wasViewing = this.activeWorkspaceId === wsId && ws.activeTabId === tId;
 		const others = this.otherViewersOnTab(wsId, tId);
 		if (!opts.force && others.length > 0) {
 			this.showToast(`In use by ${others.map((v) => v.name).join(', ')} — wait or Force close`);
@@ -3021,18 +3128,29 @@ export class LatticeStore {
 			});
 			return;
 		}
+		this.closingTargets.add(lockKey);
 		try {
 			const prevRev = this.getMachineRev(cid);
-			await this.rpcFor(cid, 'session.tab.close', {
+			const res = (await this.rpcFor(cid, 'session.tab.close', {
 				workspace_id: ws.rawId,
 				tab_id: tId,
 				session_id: this.selfPresence?.sessionId || '',
 				force: Boolean(opts.force)
-			});
+			})) as {
+				respawned?: boolean;
+				next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
+			};
 			await this.syncAfterMutation(prevRev, cid);
-			this.showToast(opts.force ? 'Force-closed tab' : 'Closed tab');
+			this.applyCloseNextFocus(cid, wasViewing, res);
+			this.showToast(
+				res?.respawned
+					? 'Closed last tab · started fresh shell'
+					: opts.force
+						? 'Force-closed tab'
+						: 'Closed tab'
+			);
 		} catch (err) {
-			const e = err as Error & { reason?: string; viewers?: PresenceViewer[] };
+			const e = err as Error & { reason?: string; status?: number; viewers?: PresenceViewer[] };
 			if (!opts.force && (e.reason === 'viewer_conflict' || e.status === 409)) {
 				this.promptForceClose({
 					kind: 'tab',
@@ -3042,28 +3160,45 @@ export class LatticeStore {
 				});
 			}
 			this.showToast(e instanceof Error ? e.message : 'could not close tab');
+		} finally {
+			this.closingTargets.delete(lockKey);
 		}
 	}
 
-	async addPane(layout: PaneLayout = 'split-h', kind?: PaneKind, programOverride?: string) {
-		const ws = this.activeWorkspace;
-		const tab = this.activeTab;
-		if (!ws || ws.id === 'pending') return;
-		if (tab.panes.length >= 4) {
-			this.showToast('Max 4 panes per tab');
-			return;
-		}
+	async addPane(
+		directionOrLayout: SplitDirection | PaneLayout = 'right',
+		kind?: PaneKind,
+		programOverride?: string,
+		targetPaneId?: string
+	) {
+		const loc = targetPaneId ? this.findPaneLocation(targetPaneId) : null;
+		const ws = loc?.ws ?? this.activeWorkspace;
+		const tab = loc?.tab ?? this.activeTab;
+		if (!ws || ws.id === 'pending' || !tab) return;
+		const anchorPane =
+			loc?.pane ??
+			tab.panes.find((p) => p.id === tab.activePaneId) ??
+			tab.panes[tab.panes.length - 1];
 		const cid = ws.computerId || 'local';
 		const paneKind = kind ?? 'shell';
 		const program = programOverride || (paneKind === 'shell' ? 'sh' : this.preferred.program);
+		const direction: SplitDirection =
+			directionOrLayout === 'split-v' || directionOrLayout === 'down'
+				? 'down'
+				: directionOrLayout === 'left'
+					? 'left'
+					: directionOrLayout === 'up'
+						? 'up'
+						: 'right';
 		try {
 			const prevRev = this.getMachineRev(cid);
-			const created = (await this.rpcFor(cid, 'session.pane.open', {
+			const created = (await this.rpcFor(cid, 'session.pane.split', {
 				workspace_id: ws.rawId,
 				tab_id: tab.id,
+				...(anchorPane ? { target: anchorPane.seat || this.parsePaneKey(anchorPane.id).seatId } : {}),
+				direction,
 				program
 			})) as { seat_id?: string };
-			tab.layout = layout === 'single' ? 'split-h' : layout;
 			await this.syncAfterMutation(prevRev, cid);
 			if (created.seat_id) {
 				this.focusPane(ws.id, tab.id, this.scopePaneId(cid, created.seat_id));
@@ -3169,10 +3304,17 @@ export class LatticeStore {
 			})();
 		const cid = loc?.ws.computerId || this.parsePaneKey(target).computerId;
 		const rpcTarget = loc?.pane.seat || this.parsePaneKey(target).seatId;
+		const lockKey = `pane:${cid}:${rpcTarget}`;
+		if (this.closingTargets.has(lockKey)) return;
+		const wasViewing = loc
+			? this.activeWorkspaceId === loc.ws.id &&
+				loc.ws.activeTabId === loc.tab.id &&
+				(loc.tab.activePaneId === loc.pane.id || loc.tab.panes.length <= 1)
+			: true;
 		const others = loc
 			? this.otherViewersOnPane(loc.ws.id, loc.tab.id, loc.pane.id)
 			: this.viewers.filter((v) => v.paneId === target && this.isOtherBlockingViewer(v));
-		const label = loc ? loc.tab.title : target;
+		const label = loc ? (loc.tab.panes.length > 1 ? loc.pane.name || loc.pane.model : loc.tab.title) : target;
 		if (!opts.force && others.length > 0) {
 			this.showToast(`In use by ${others.map((v) => v.name).join(', ')} — wait or Force close`);
 			this.promptForceClose({
@@ -3183,17 +3325,30 @@ export class LatticeStore {
 			});
 			return;
 		}
+		this.closingTargets.add(lockKey);
 		try {
 			const prevRev = this.getMachineRev(cid);
-			await this.rpcFor(cid, 'session.pane.close', {
+			const res = (await this.rpcFor(cid, 'session.pane.close', {
 				target: rpcTarget,
 				session_id: this.selfPresence?.sessionId || '',
 				force: Boolean(opts.force)
-			});
+			})) as {
+				respawned?: boolean;
+				next_focus?: { workspace_id?: string | null; tab_id?: string | null; seat_id?: string | null } | null;
+			};
 			await this.syncAfterMutation(prevRev, cid);
-			this.showToast(opts.force ? 'Force-closed pane' : 'Closed pane');
+			this.applyCloseNextFocus(cid, wasViewing, res);
+			this.showToast(
+				res?.respawned
+					? 'Closed pane · started fresh shell'
+					: opts.force
+						? 'Force-closed pane'
+						: loc && loc.tab.panes.length <= 1
+							? 'Closed tab'
+							: 'Closed pane'
+			);
 		} catch (err) {
-			const e = err as Error & { reason?: string; viewers?: PresenceViewer[] };
+			const e = err as Error & { reason?: string; status?: number; viewers?: PresenceViewer[] };
 			if (!opts.force && (e.reason === 'viewer_conflict' || e.status === 409)) {
 				this.promptForceClose({
 					kind: loc && loc.tab.panes.length <= 1 ? 'tab' : 'pane',
@@ -3203,6 +3358,8 @@ export class LatticeStore {
 				});
 			}
 			this.showToast(e instanceof Error ? e.message : 'could not close pane');
+		} finally {
+			this.closingTargets.delete(lockKey);
 		}
 	}
 
@@ -3267,11 +3424,27 @@ export class LatticeStore {
 		return null;
 	}
 
-	async addComputer(mode: 'ssh' | 'tailcat', label: string, target: string, remotePort = DEFAULT_LATTICE_PORT) {
-		const cleanLabel = label.trim();
-		const cleanTarget = target.trim();
+	async addComputer(
+		modeOrOpts:
+			| 'ssh'
+			| 'tailcat'
+			| { mode: 'ssh' | 'tailcat'; label: string; tailcat?: string; ssh?: string; remotePort?: number },
+		labelArg?: string,
+		targetArg?: string,
+		remotePortArg = DEFAULT_LATTICE_PORT
+	) {
+		const mode: 'ssh' | 'tailcat' =
+			typeof modeOrOpts === 'object' ? modeOrOpts.mode : modeOrOpts;
+		const cleanLabel = String(typeof modeOrOpts === 'object' ? modeOrOpts.label : labelArg ?? '').trim();
+		const cleanTarget = String(
+			typeof modeOrOpts === 'object'
+				? (mode === 'tailcat' ? modeOrOpts.tailcat : modeOrOpts.ssh) ?? ''
+				: targetArg ?? ''
+		).trim();
+		const remotePort =
+			typeof modeOrOpts === 'object' ? (modeOrOpts.remotePort ?? DEFAULT_LATTICE_PORT) : remotePortArg;
 		const portNum = Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535 ? remotePort : DEFAULT_LATTICE_PORT;
-		if (!cleanLabel || !cleanTarget) return;
+		if (!cleanLabel || !cleanTarget) throw new Error('Label and target address are required');
 		const conflict = this.findComputerConflict(mode, cleanLabel, cleanTarget, portNum);
 		if (conflict) {
 			const existingMethod = conflict.mode === 'tailcat' ? 'Tailcat' : 'SSH';
@@ -3300,6 +3473,7 @@ export class LatticeStore {
 			this.selectComputer(payload.id);
 		}
 		this.showToast(mode === 'ssh' ? `SSH ${cleanLabel}` : `Tailcat ${cleanLabel}`);
+		return { ok: true as const, id: payload.id as string | undefined };
 	}
 
 	async renameComputer(computerId: string, label: string) {

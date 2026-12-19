@@ -1,5 +1,17 @@
 export type PaneKind = 'agent' | 'shell';
 export type PaneLayout = 'single' | 'split-h' | 'split-v';
+export type SplitDirection = 'right' | 'down' | 'left' | 'up';
+export type SplitAxis = 'h' | 'v';
+export type SplitNode =
+	| { type: 'leaf'; pane: string }
+	| {
+			type: 'split';
+			id: string;
+			axis: SplitAxis;
+			ratio: number;
+			first: SplitNode;
+			second: SplitNode;
+	  };
 export type AgentState = 'working' | 'active' | 'blocked' | 'done' | 'error' | 'idle';
 export type HarnessKind = 'claude' | 'codex' | 'opencode' | 'grok' | 'agy' | 'gemini' | 'terminal';
 
@@ -32,6 +44,7 @@ export interface Tab {
 	title: string;
 	kind: PaneKind;
 	layout: PaneLayout;
+	splitTree?: SplitNode | null;
 	ratios?: number[];
 	gridRatios?: TabGridRatios;
 	zoomedPane?: string | null;
