@@ -72,6 +72,9 @@ export type MachineHealthStatus = 'connected' | 'reconnecting' | 'degraded' | 'o
 export interface Computer {
 	id: string;
 	label: string;
+	/** Mesh machine name: the `m` in an `m:w:t:p` pane address (stable across hosts) */
+	name?: string;
+	machineId?: string | null;
 	tunnelId: string;
 	isLocal: boolean;
 	mode: 'local' | 'ssh' | 'tailcat';

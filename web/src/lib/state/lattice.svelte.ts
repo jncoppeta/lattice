@@ -1690,6 +1690,8 @@ export class LatticeStore {
 	private applyComputersPayload(body: {
 		local?: {
 			label?: string;
+			name?: string;
+			machine_id?: string | null;
 			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
 			daemon_ok?: boolean;
 			latency_ms?: number | null;
@@ -1702,6 +1704,8 @@ export class LatticeStore {
 		const remote: Computer[] = ((body.machines || []) as Array<{
 			id: string;
 			label: string;
+			name?: string;
+			machine_id?: string | null;
 			mode: string;
 			ssh?: string;
 			tailcat?: string;
@@ -1717,6 +1721,8 @@ export class LatticeStore {
 		}>).map((machine) => ({
 			id: machine.id,
 			label: machine.label,
+			name: machine.name || undefined,
+			machineId: machine.machine_id ?? null,
 			tunnelId:
 				machine.mode === 'ssh'
 					? machine.ssh || 'ssh'
@@ -1743,6 +1749,8 @@ export class LatticeStore {
 			{
 				id: 'local',
 				label: localLabel,
+				name: body.local?.name || undefined,
+				machineId: body.local?.machine_id ?? null,
 				tunnelId: isLoopback ? `127.0.0.1:${this.networkSettings?.active_port ?? DEFAULT_LATTICE_PORT}` : host,
 				isLocal: true,
 				mode: 'local',

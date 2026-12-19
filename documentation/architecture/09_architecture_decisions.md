@@ -33,6 +33,7 @@ Every architectural direction in [design_decisions.pdf](../sources/design_decisi
 | [ADR-0020](../decisions/0020-semantic-memory-and-optional-cron-hotwash.md) | Local-First Hybrid Semantic Memory and Optional Cron Hotwash Runs | `accepted` | Optional semantic memory and cron hotwash stay off the required path (`CON-01`, `CON-10`) |
 | [ADR-0021](../decisions/0021-optional-web-bridge.md) | Optional Same-UID Web Bridge and SSH Remote Attach | `accepted` | The Web UI (`web/server.mjs`) is the only browser peer of the sockets; remotes are Tailcat or SSH loopback forwards; a container may only reverse-proxy |
 | [ADR-0022](../decisions/0022-all-in-one-cli-host.md) | All-in-One CLI Host and Default Lattice Port 3478 | `accepted` | `lattice` embeds the daemon and the host API; `lattice tailcat serve` makes a CLI-only computer reachable; default port 3478 on both sides; Tailcat UDP prefers 3478 |
+| [ADR-0023](../decisions/0023-machine-qualified-pane-addresses.md) | Machine-Qualified Pane Addresses (`m:w:t:p`) and Hub Relay | `proposed` | Stable per-host identity; `m:w:t:p` / `x@m` targets; hub long-polls each remote so remotes can reach the hub and each other; sender identity + cross-machine replies |
 
 ---
 

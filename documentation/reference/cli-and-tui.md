@@ -62,6 +62,25 @@ Running `lattice` with no subcommand (or `lattice attach`) launches the interact
 
 All non-interactive subcommands support `--json` for machine-readable output.
 
+### Targeting (`[m:]w:t:p`)
+
+Every pane-target argument (`ask`, `tell`, `read`, `wait`, `reply --to`, `pane …`, `dag -t`, `watch start`) accepts these forms ([ADR-0023](../decisions/0023-machine-qualified-pane-addresses.md)):
+
+| Form | Example |
+| --- | --- |
+| Machine, workspace, tab, pane | `lattice tell laptop:w1:t2:p1 "rebase onto main"` |
+| Any target on a machine | `lattice ask reviewer@devbox "status?"` |
+| Local `w:t:p`, positional `1:2:1`, seat id, label, harness, `self` / `other` / `last` | `lattice read w1:t1:p1` |
+
+| Command | What it does |
+|---|---|
+| `lattice agents --mesh [--all]` | Roster across every connected machine; the `TARGET` column is the `m:w:t:p` address. |
+| `lattice whoami` | Your own pane's `m:w:t:p` address and this machine's identity. |
+| `lattice machines mesh` | This machine's identity and every machine it can route to (`tunnel` = direct, `relay` = through a hub Web UI). |
+| `lattice --machine <ref> <cmd>` | Runs any command on machine `<ref>` (a tunnel id, label, mesh name, or relayed machine). |
+
+`last` and `lattice reply` work across machines. A message from another machine is tagged with the sender's `m:w:t:p`, and your reply goes back to that pane (or wakes the sender's waiting `ask`).
+
 ### Remote access: all-in-one host
 
 `lattice` alone is enough to make a computer reachable from a Lattice Web UI anywhere ([ADR-0022](../decisions/0022-all-in-one-cli-host.md)). The binary embeds the daemon and the host API.

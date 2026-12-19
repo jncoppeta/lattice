@@ -215,7 +215,10 @@ export function openPaneMenu(
 ) {
 	e.preventDefault();
 	e.stopPropagation();
-	const target = `${ws.code}:${tab.code}:${pane.code}`;
+	const localTarget = `${ws.code}:${tab.code}:${pane.code}`;
+	// Machine-qualified `m:w:t:p` address: routable from any host connected to this Web UI
+	const machineName = lattice.computerById(ws.computerId)?.name;
+	const target = machineName ? `${machineName}:${localTarget}` : localTarget;
 	const sameHostWorkspaces = lattice.workspaces.filter((w) => w.computerId === ws.computerId);
 	const canMoveLeft = tab.panes.length > 1 && paneIdx > 0;
 	const canMoveRight = tab.panes.length > 1 && paneIdx < tab.panes.length - 1;
@@ -251,6 +254,17 @@ export function openPaneMenu(
 			id: 'pane-watch-loop',
 			label: 'Timed watch / loop…',
 			onSelect: () => void lattice.openWatchModal(pane.id)
+		},
+		{
+			id: 'pane-copy-address',
+			label: 'Copy target address',
+			shortcut: target,
+			onSelect: () => {
+				void navigator.clipboard
+					?.writeText(target)
+					.then(() => lattice.showToast(`Copied ${target}`))
+					.catch(() => lattice.showToast(target));
+			}
 		}
 	];
 

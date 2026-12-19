@@ -10,10 +10,14 @@ Run `lattice` in shell (`--json` for JSON; `lattice <cmd> --help` for flags). Ca
 `lattice` is the CLI, TUI, and daemon (process name `latticed`). Bare `lattice` auto-starts the daemon and opens the TUI. The Web UI (`web/`, port 3478) is the browser client of that daemon. `lattice daemon start|stop|status|version`.
 
 ## Targeting (Comms + Per-Agent DAGs)
-Accepts: partial label (`rev`), exact label (`Reviewer`), harness (`opencode|codex|claude|grok|agy`), `self`, `other`, `last`, tab, or `w:t:p`.
-- `lattice agents [--all] --json` — live agents (`name`, `harness`, `target`, `state`, `cwd`)
-- `lattice find <partial> --json` — fuzzy-search peers (custom labels rank first)
-- `lattice whoami --json` — self pane, peers, last sender
+Accepts: partial label (`rev`), exact label (`Reviewer`), harness (`opencode|codex|claude|grok|agy`), `self`, `other`, `last`, tab, `w:t:p`, or a **machine-qualified address** for panes on other connected computers:
+- `m:w:t:p` (e.g. `laptop:w1:t2:p1`) or `<label>@m` (e.g. `reviewer@devbox`). `m` is the machine's mesh name (shown by `lattice machines mesh`).
+- Works from ANY connected host. A remote reaches the hub Web UI's agents (and other remotes) through the hub's relay. `last` / `lattice reply` route back across machines automatically.
+- Unqualified targets resolve locally first. If nothing matches locally, `ask`/`tell`/`read`/`wait` use a match on another machine only when exactly one machine has it.
+- `lattice agents [--all] [--mesh] --json`: live agents (`name`, `harness`, `target`, `address` = `m:w:t:p`, `machine`, `state`, `cwd`); `--mesh` includes every connected machine
+- `lattice find <partial> --json`: fuzzy-search peers (custom labels rank first)
+- `lattice whoami --json`: self pane (with `address`), machine identity, peers, last sender
+- `lattice machines mesh --json`: this machine's identity + every reachable machine (`tunnel` direct / `relay` via hub)
 
 ## Spawn & Lifecycle
 Every new pane auto-creates a blank DAG at `~/.local/share/lattice/dags/<seat_id>.dag.json` (auto-deleted when pane closes). Always pass `--cwd <dir> --wait-ready`.

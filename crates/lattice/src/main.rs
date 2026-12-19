@@ -84,6 +84,9 @@ enum Commands {
         /// Show only peer agents (exclude your own pane)
         #[arg(long)]
         peers: bool,
+        /// Include agents on every connected machine (direct tunnels and hub relays), addressed as m:w:t:p
+        #[arg(long, alias = "machines")]
+        mesh: bool,
     },
     /// Identify your own Lattice pane and list peer agents you can message
     Whoami,
@@ -122,7 +125,7 @@ enum Commands {
     },
     /// Ask another agent & get its clean reply (`lattice ask codex "question"`), or match a Bundle with 1 arg
     Ask {
-        /// Target agent (codex, opencode, other, w:t:p...) OR a 1-arg Bundle goal when message is omitted
+        /// Target agent (codex, opencode, other, [m:]w:t:p, label@machine...) OR a 1-arg Bundle goal when message is omitted
         target_or_request: String,
         /// Question/prompt to send to the target agent (waits for clean extracted reply)
         message: Option<String>,
@@ -156,10 +159,10 @@ enum Commands {
         #[arg(long)]
         clear: bool,
     },
-    /// Read visible screen lines from an agent/pane by label, partial name, harness, or w:t:p
+    /// Read visible screen lines from an agent/pane by label, partial name, harness, or [m:]w:t:p
     #[command(alias = "screen", alias = "peek")]
     Read {
-        /// Target agent/pane label, partial name, harness, or w:t:p
+        /// Target agent/pane label, partial name, harness, [m:]w:t:p, or label@machine
         target: String,
         #[arg(long, short = 'n', default_value_t = 60)]
         lines: usize,
@@ -222,7 +225,7 @@ enum Commands {
         #[command(subcommand)]
         action: TabAction,
     },
-    /// Control session panes using Herdr-style w:t:p targeting (open, split, tell, ask, wait, attach, scroll, read, run...)
+    /// Control session panes using Herdr-style [m:]w:t:p targeting (open, split, tell, ask, wait, attach, scroll, read, run...)
     Pane {
         #[command(subcommand)]
         action: PaneAction,
@@ -278,7 +281,7 @@ enum Commands {
     },
     /// Push a top-center notification pill with harness logo into all connected WebUI views
     Notify {
-        /// Optional pane target (w:t:p, 1:2:1, name, seat_id, or 'current')
+        /// Optional pane target ([m:]w:t:p, 1:2:1, name, seat_id, or 'current')
         target: String,
         /// Notification message body
         message: String,
@@ -744,7 +747,7 @@ enum TabAction {
 
 #[derive(Subcommand)]
 enum PaneAction {
-    /// List all session panes with their w:t:p target coordinates, live harness, and status
+    /// List all session panes with their [m:]w:t:p target coordinates, live harness, and status
     List,
     /// Show metadata for a pane target (e.g. w1:t1:p1, 1:1:1, name, or pane-1)
     Get { target: String },
@@ -795,7 +798,7 @@ enum PaneAction {
         #[arg(long)]
         session: Option<String>,
     },
-    /// Read visible screen output from a pane target (w:t:p)
+    /// Read visible screen output from a pane target ([m:]w:t:p)
     Read {
         target: String,
         #[arg(long)]
@@ -884,7 +887,7 @@ enum PaneAction {
         #[arg(long, default_value_t = 3)]
         steps: u32,
     },
-    /// Send literal text to a pane target (w:t:p)
+    /// Send literal text to a pane target ([m:]w:t:p)
     SendText {
         target: String,
         text: String,
@@ -894,7 +897,7 @@ enum PaneAction {
         #[arg(long)]
         enter: bool,
     },
-    /// Send named key presses (Enter, Shift+Enter, Escape, Tab, Up, Down, Ctrl+C, ...) to a pane target (w:t:p)
+    /// Send named key presses (Enter, Shift+Enter, Escape, Tab, Up, Down, Ctrl+C, ...) to a pane target ([m:]w:t:p)
     SendKeys {
         target: String,
         #[arg(required = true)]
@@ -982,7 +985,7 @@ enum PaneAction {
         #[arg(long)]
         cwd: Option<String>,
     },
-    /// Close a pane (and kill its PTY) by w:t:p target
+    /// Close a pane (and kill its PTY) by [m:]w:t:p target
     #[command(alias = "rm", alias = "delete")]
     Close {
         target: String,
@@ -1154,6 +1157,10 @@ enum MachinesAction {
     /// Remove a remote machine configuration
     #[command(alias = "rm", alias = "delete")]
     Remove { id: String },
+    /// Show this machine's mesh identity and every machine reachable for m:w:t:p targeting
+    /// (direct SSH/Tailcat tunnels plus machines relayed through a connected hub Web UI)
+    #[command(alias = "peers")]
+    Mesh,
 }
 
 #[derive(Subcommand)]
@@ -1333,7 +1340,7 @@ enum SeatAction {
 enum WatchAction {
     /// Start an idle-gated repeating or multi-step timed goal prompt on a target pane
     Start {
-        /// Target pane (label, partial name, harness, w:t:p, or seat_id; also accepts --target)
+        /// Target pane (label, partial name, harness, [m:]w:t:p, or seat_id; also accepts --target)
         target_pos: Option<String>,
         #[arg(long = "target", short = 't')]
         target: Option<String>,
@@ -1578,7 +1585,7 @@ enum DagAction {
         nodes: Option<String>,
         /// Optional positional nodes spec when --nodes is omitted
         nodes_pos: Option<String>,
-        /// Target agent/pane label, partial name, or w:t:p (defaults to caller's own pane)
+        /// Target agent/pane label, partial name, or [m:]w:t:p (defaults to caller's own pane)
         #[arg(long, short = 't', alias = "for")]
         target: Option<String>,
     },
@@ -1613,7 +1620,7 @@ enum DagAction {
     },
     /// Clone one agent's DAG tree onto another agent's DAG
     Clone {
-        /// Source agent/pane label, partial name, or w:t:p
+        /// Source agent/pane label, partial name, or [m:]w:t:p
         source: String,
         /// Destination agent/pane (defaults to self)
         #[arg(long, short = 't', alias = "to", alias = "for")]
@@ -2172,7 +2179,7 @@ fn run_rust_mcp_stdio(
         })),
         ("lattice_read_pane", "session.pane.read", true, json!({
             "name": "lattice_read_pane",
-            "description": "Read visible screen text from a pane target (w:t:p, 1:2:1, seat_id, or agent name).",
+            "description": "Read visible screen text from a pane target ([m:]w:t:p, 1:2:1, seat_id, or agent name).",
             "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "lines": { "type": "number" } }, "required": ["target"] }
         })),
         ("lattice_machines_list", "machines.list", true, json!({
@@ -2302,7 +2309,7 @@ fn run_rust_mcp_stdio(
         })),
         ("lattice_agent_ask", "agent.ask", false, json!({
             "name": "lattice_agent_ask",
-            "description": "Ask another agent by natural name (codex, opencode, claude, grok, other, tab name, or w:t:p) and return its clean extracted reply.",
+            "description": "Ask another agent by natural name (codex, opencode, claude, grok, other, tab name, or [m:]w:t:p) and return its clean extracted reply.",
             "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target", "message"] }
         })),
         ("lattice_agent_tell", "agent.tell", false, json!({
@@ -2443,7 +2450,7 @@ fn format_agent_roster_human(out: &Value) {
         };
         println!(
             "YOU: {} ({}{}, tab=\"{}\", ws=\"{}\", {})",
-            self_obj["target"].as_str().unwrap_or(""),
+            self_obj["address"].as_str().or_else(|| self_obj["target"].as_str()).unwrap_or(""),
             name_part,
             self_obj["harness"].as_str().unwrap_or(""),
             self_obj["tab_name"].as_str().unwrap_or(""),
@@ -2464,10 +2471,10 @@ fn format_agent_roster_human(out: &Value) {
         println!("No matching live agents found. Use `lattice agent open <codex|opencode|claude|grok>` to start one.");
         return;
     }
-    println!("{:<12} {:<18} {:<10} {:<14} {:<14} {:<9} {}", "TARGET", "NAME", "HARNESS", "TAB", "WORKSPACE", "STATE", "CWD");
+    println!("{:<24} {:<18} {:<10} {:<14} {:<14} {:<9} {}", "TARGET (m:w:t:p)", "NAME", "HARNESS", "TAB", "WORKSPACE", "STATE", "CWD");
     for item in items {
         let is_self = item["is_self"].as_bool().unwrap_or(false);
-        let target = item["target"].as_str().unwrap_or("");
+        let target = item["address"].as_str().or_else(|| item["target"].as_str()).unwrap_or("");
         let name = item["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("-");
         let harness = item["harness"].as_str().unwrap_or("");
         let tab = item["tab_name"].as_str().unwrap_or("");
@@ -2475,7 +2482,16 @@ fn format_agent_roster_human(out: &Value) {
         let state = item["state"].as_str().unwrap_or("idle");
         let cwd = item["cwd"].as_str().unwrap_or("");
         let mark = if is_self { " (you)" } else { "" };
-        println!("{target:<12} {name:<18} {harness:<10} {tab:<14} {ws:<14} {state:<9} {cwd}{mark}");
+        println!("{target:<24} {name:<18} {harness:<10} {tab:<14} {ws:<14} {state:<9} {cwd}{mark}");
+    }
+    if let Some(machines) = out.get("machines").and_then(|v| v.as_array()) {
+        for m in machines.iter().filter(|m| !m["ok"].as_bool().unwrap_or(true)) {
+            eprintln!(
+                "warning: machine {} unreachable: {}",
+                m["name"].as_str().unwrap_or("?"),
+                m["error"].as_str().unwrap_or("unknown error")
+            );
+        }
     }
 }
 
@@ -2582,11 +2598,11 @@ fn try_run_fast_bus_command(
     json_mode: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match command {
-        Commands::Agents { all, peers } => {
+        Commands::Agents { all, peers, mesh } => {
             let resp = call_session_rpc_sync(
                 bind,
                 "agent.list",
-                json!({ "include_shells": all, "peers_only": peers }),
+                json!({ "include_shells": all, "peers_only": peers, "mesh": mesh }),
             )?;
             print_agent_result(&resp, json_mode, "list")?;
             return Ok(true);
@@ -3517,6 +3533,7 @@ fn try_run_fast_bus_command(
                 MachinesAction::Reconnect { id } => call_session_rpc_sync(bind, "machines.reconnect", json!({ "id": id }))?,
                 MachinesAction::Rename { id, label } => call_session_rpc_sync(bind, "machines.rename", json!({ "id": id, "label": label }))?,
                 MachinesAction::Remove { id } => call_session_rpc_sync(bind, "machines.remove", json!({ "id": id }))?,
+                MachinesAction::Mesh => call_session_rpc_sync(bind, "mesh.peers", json!({}))?,
             };
             print_session_rpc_result(&resp)?;
             return Ok(true);

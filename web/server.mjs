@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import {
@@ -69,6 +70,16 @@ import { createPresenceHub } from './presence.mjs'
 import { createUsageService } from './usage-metrics.mjs'
 import { AgentStatusTracker, extractOscSignalsFromRawChunk } from './agent-status.mjs'
 import { createControlBus } from './control-bus.mjs'
+import {
+	MAX_MESH_HOPS,
+	createMeshLinks,
+	createRelayEndpoint,
+	machineNameFor,
+	machineSlug,
+	matchMachine,
+	meshTimeoutFor,
+	newMachineId
+} from './mesh.mjs'
 import { syncHarnessIntegrations } from './harness-integration.mjs'
 import {
 	DEFAULT_LATTICE_PORT,
@@ -141,22 +152,59 @@ const stateDir =
 const tunnelFile = process.env.LATTICE_TUNNELS || path.join(stateDir, 'web/tunnels.json')
 const localMachineFile = path.join(path.dirname(tunnelFile), 'local-machine.json')
 
-function readLocalMachineLabel() {
+function readLocalMachineFile() {
 	try {
 		const raw = JSON.parse(fs.readFileSync(localMachineFile, 'utf8'))
-		const label = String(raw?.label || '').trim().slice(0, 80)
-		return label || 'This computer'
+		return raw && typeof raw === 'object' ? raw : {}
 	} catch {
-		return 'This computer'
+		return {}
 	}
+}
+
+function writeLocalMachineFile(next) {
+	fs.mkdirSync(path.dirname(localMachineFile), { recursive: true, mode: 0o700 })
+	fs.writeFileSync(localMachineFile, JSON.stringify(next, null, 2), { mode: 0o600 })
+}
+
+function readLocalMachineLabel() {
+	const label = String(readLocalMachineFile().label || '').trim().slice(0, 80)
+	return label || 'This computer'
 }
 
 function writeLocalMachineLabel(label) {
 	const clean = String(label || '').trim().slice(0, 80) || 'This computer'
-	fs.mkdirSync(path.dirname(localMachineFile), { recursive: true, mode: 0o700 })
-	fs.writeFileSync(localMachineFile, JSON.stringify({ label: clean }, null, 2), { mode: 0o600 })
+	writeLocalMachineFile({ ...readLocalMachineFile(), label: clean })
+	localIdentityCache = null
 	broadcastMachinesCatalogNow()
 	return clean
+}
+
+/**
+ * Stable mesh identity of this host: `machine_id` (persisted UUID), `name` (address prefix in
+ * `m:w:t:p`; custom label slug, else hostname; `LATTICE_MACHINE_NAME` overrides), and `label`.
+ */
+let localIdentityCache = null
+function localIdentity() {
+	if (localIdentityCache) return localIdentityCache
+	const raw = readLocalMachineFile()
+	let machineId = String(raw.machine_id || '').trim()
+	if (!machineId) {
+		machineId = newMachineId()
+		try {
+			writeLocalMachineFile({ ...raw, machine_id: machineId })
+		} catch {
+			/* read-only state dir: identity lasts for this process */
+		}
+	}
+	const label = readLocalMachineLabel()
+	const envName = machineSlug(process.env.LATTICE_MACHINE_NAME || '')
+	localIdentityCache = {
+		machine_id: machineId,
+		name: envName || machineNameFor(label),
+		label,
+		hostname: os.hostname()
+	}
+	return localIdentityCache
 }
 
 // Reuse sockets where supported and always disable Nagle's algorithm to avoid 40ms Delayed ACK spikes
@@ -479,6 +527,8 @@ function tunnelTarget(id, suffix, query) {
 		cleanSuffix === 'api/panes' ||
 		cleanSuffix === 'api/bootstrap' ||
 		cleanSuffix === 'api/rpc' ||
+		cleanSuffix === 'api/mesh/poll' ||
+		cleanSuffix === 'api/mesh/result' ||
 		cleanSuffix === 'api/usage' ||
 		cleanSuffix === 'ws/raw' ||
 		cleanSuffix === 'ws/presence'
@@ -593,9 +643,12 @@ function buildMachinesCatalogPayload() {
 	const extra = saved.map((item) => {
 		const mode = machineMode(item)
 		const rt = states[item.id]
+		const ident = meshLinks?.getIdentity(item.id) || item.mesh_identity || null
 		return {
 			id: item.id,
 			label: item.label,
+			name: ident?.name || machineSlug(item.label) || item.id,
+			machine_id: ident?.machine_id || null,
 			mode,
 			ssh: item.ssh,
 			tailcat: item.tailcat || (mode === 'tailcat' ? item.endpoint : undefined),
@@ -612,10 +665,13 @@ function buildMachinesCatalogPayload() {
 		}
 	})
 	const localRt = states.local
+	const self = localIdentity()
 	return {
 		local: {
 			id: 'local',
 			label: readLocalMachineLabel(),
+			name: self.name,
+			machine_id: self.machine_id,
 			status: localRt?.status || 'connected',
 			daemon_ok: localRt ? localRt.daemon_ok : true,
 			latency_ms: localRt?.latency_ms ?? null,
@@ -645,6 +701,8 @@ const agentStatus = new AgentStatusTracker({
 })
 let machineSupervisor = null
 let controlBusRef = null
+/** Hub-side relay links to connected remotes (see web/mesh.mjs) */
+let meshLinks = null
 const presence = createPresenceHub({
 	devices,
 	getBootId: () => serverBootId,
@@ -676,6 +734,7 @@ machineSupervisor = createMachineSupervisor({
 	onChange: (machines) => {
 		presence.broadcastMachineStates(machines)
 		broadcastMachinesCatalogNow()
+		meshLinks?.sync()
 	},
 	hasViewers: () => presence.snapshotViewers().length > 0,
 	pingTailcat: pingTailcatPeer
@@ -801,6 +860,165 @@ async function addRemoteMachine(payload) {
 	return { ...candidate, ...(live || {}) }
 }
 
+// ── Machine mesh: `m:w:t:p` routing across hosts ─────────────────────────────
+// Downstream: an upstream hub long-polls `/api/mesh/poll` and executes what this host queues.
+// Upstream: this host polls every connected remote so those remotes can route through it.
+const MESH_ENABLED = process.env.LATTICE_MESH !== '0'
+const relayEndpoint = createRelayEndpoint()
+
+function tunnelIsOpen(id) {
+	const st = machineSupervisor ? machineSupervisor.snapshot()[id] : null
+	return Boolean(st && (st.tunnel_open || st.status === 'connected' || st.status === 'degraded'))
+}
+
+function meshTunnelDirectory() {
+	return readTunnels().map((t) => ({
+		id: t.id,
+		label: t.label,
+		identity: meshLinks?.getIdentity(t.id) || t.mesh_identity || null
+	}))
+}
+
+function meshDirectory() {
+	return { self: localIdentity(), tunnels: meshTunnelDirectory(), peers: relayEndpoint.listPeers() }
+}
+
+async function forwardViaTunnel(tunnelId, method, params, timeoutMs) {
+	if (!tunnelIsOpen(tunnelId)) throw new Error(`machine ${tunnelId} is not connected`)
+	const target = tunnelTarget(tunnelId, '/api/rpc', '')
+	if (!target) throw new Error(`machine ${tunnelId} has no active tunnel endpoint`)
+	const res = await fetch(target, {
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({ method, params }),
+		signal: AbortSignal.timeout(Math.max(1_000, timeoutMs || meshTimeoutFor(method, params)))
+	})
+	const body = await res.json().catch(() => ({}))
+	if (!res.ok || body.error) {
+		throw new Error(body?.error?.message || body?.error || `remote HTTP ${res.status}`)
+	}
+	return body.result ?? body
+}
+
+/** Deliver `method` to a resolved machine (self / tunnel / relay-through-hub). */
+async function meshForward(match, method, params, { timeoutMs } = {}) {
+	const deadline = timeoutMs || meshTimeoutFor(method, params)
+	if (match.kind === 'self') return controlBus.dispatch(method, params)
+	if (match.kind === 'tunnel') return forwardViaTunnel(match.id, method, params, deadline)
+	if (match.kind === 'relay') {
+		return relayEndpoint.request(match.via, { to: match.machine_id, method, params }, { timeoutMs: deadline })
+	}
+	throw new Error(`cannot route to machine kind ${match.kind}`)
+}
+
+/** Remote machines this host can reach right now (deduped; direct tunnels win over relays). */
+function meshListMachines() {
+	const dir = meshDirectory()
+	const out = []
+	const seen = new Set([dir.self.machine_id])
+	for (const t of dir.tunnels) {
+		if (!tunnelIsOpen(t.id)) continue
+		const mid = t.identity?.machine_id || null
+		if (mid && seen.has(mid)) continue
+		if (mid) seen.add(mid)
+		out.push({ kind: 'tunnel', id: t.id, name: t.identity?.name || machineSlug(t.label) || t.id, machine_id: mid, label: t.label })
+	}
+	const relays = dir.peers.slice().sort((a, b) => (a.hops || 1) - (b.hops || 1))
+	for (const p of relays) {
+		if (seen.has(p.machine_id)) continue
+		seen.add(p.machine_id)
+		out.push({ kind: 'relay', via: p.via, name: p.name, machine_id: p.machine_id, label: p.label || '' })
+	}
+	return out
+}
+
+function meshDescribe() {
+	const self = localIdentity()
+	const hubs = new Map(relayEndpoint.listHubs().map((h) => [h.machine_id, h]))
+	const reachable = meshListMachines()
+	const rows = [{ name: self.name, kind: 'self', machine_id: self.machine_id, label: self.label, connected: true }]
+	for (const t of meshTunnelDirectory()) {
+		rows.push({
+			name: t.identity?.name || machineSlug(t.label) || t.id,
+			kind: 'tunnel',
+			id: t.id,
+			label: t.label,
+			machine_id: t.identity?.machine_id || null,
+			connected: tunnelIsOpen(t.id)
+		})
+	}
+	for (const m of reachable) {
+		if (m.kind !== 'relay') continue
+		rows.push({ ...m, via_name: hubs.get(m.via)?.name || m.via, connected: true })
+	}
+	return rows
+}
+
+/** What this hub tells remote `remoteId` it can route to on its behalf. */
+function meshAdvertisePeers(remoteId, remoteIdentity) {
+	const self = localIdentity()
+	const byId = new Map()
+	const put = (p) => {
+		if (!p.machine_id || p.machine_id === remoteIdentity?.machine_id) return
+		const prev = byId.get(p.machine_id)
+		if (!prev || (p.hops || 1) < (prev.hops || 1)) byId.set(p.machine_id, p)
+	}
+	put({ machine_id: self.machine_id, name: self.name, label: self.label, aliases: [], hops: 1 })
+	for (const t of meshTunnelDirectory()) {
+		if (t.id === remoteId || !t.identity?.machine_id || !tunnelIsOpen(t.id)) continue
+		put({ machine_id: t.identity.machine_id, name: t.identity.name, label: t.label, aliases: [machineSlug(t.label)], hops: 2 })
+	}
+	for (const p of relayEndpoint.listPeers()) {
+		put({ machine_id: p.machine_id, name: p.name, label: p.label, aliases: p.aliases || [], hops: (p.hops || 1) + 1 })
+	}
+	return Array.from(byId.values())
+}
+
+/** A remote asked this hub to route a request (`to` = destination machine_id or name). */
+async function meshExecuteRelayed(req) {
+	const params = req?.params && typeof req.params === 'object' ? req.params : {}
+	const hops = Number(params._hops) || 0
+	if (hops > MAX_MESH_HOPS) throw new Error('mesh hop limit exceeded')
+	const match = matchMachine(req.to, meshDirectory())
+	if (!match) throw new Error(`${localIdentity().name} cannot route to machine ${req.to}`)
+	return meshForward(match, String(req.method || ''), { ...params, _hops: hops + 1 })
+}
+
+meshLinks = createMeshLinks({
+	listRemotes: () =>
+		readTunnels()
+			.filter((t) => tunnelIsOpen(t.id))
+			.map((t) => {
+				const u = tunnelTarget(t.id, 'api/mesh/poll', '')
+				return u ? { id: t.id, baseUrl: u.origin } : null
+			})
+			.filter(Boolean),
+	identity: () => localIdentity(),
+	advertisePeers: meshAdvertisePeers,
+	execute: meshExecuteRelayed,
+	onIdentity: (remoteId, ident) => {
+		// Persist so routing by the remote's own name works before the first poll after a restart
+		const list = readTunnels()
+		const t = list.find((x) => x.id === remoteId)
+		if (!t) return
+		if (t.mesh_identity?.machine_id === ident.machine_id && t.mesh_identity?.name === ident.name) return
+		t.mesh_identity = { machine_id: ident.machine_id, name: ident.name, label: ident.label || '' }
+		writeTunnels(list)
+	},
+	log: (line) => {
+		if (process.env.LATTICE_MESH_DEBUG === '1') console.warn(line)
+	}
+})
+
+const meshBridge = {
+	identity: () => localIdentity(),
+	resolveMachine: (ref) => matchMachine(ref, meshDirectory()),
+	forward: meshForward,
+	listMachines: meshListMachines,
+	describe: meshDescribe,
+	describeNames: () => meshDescribe().map((m) => m.name).join(', ')
+}
+
 const controlBus = createControlBus({
 	devices,
 	presence,
@@ -879,29 +1097,11 @@ const controlBus = createControlBus({
 		tailcatStop: ({ remove_identity = false } = {}) =>
 			disconnectHostTailcat({ removeIdentity: Boolean(remove_identity) })
 	},
-	forwardToMachine: async (machineRef, method, params) => {
-		const q = String(machineRef || '').trim().toLowerCase()
-		if (!q || q === 'local') {
-			return controlBus.dispatch(method, params)
-		}
-		const list = readTunnels()
-		const m = list.find(
-			(item) => item.id.toLowerCase() === q || String(item.label || '').toLowerCase() === q
-		)
-		if (!m) throw new Error(`unknown remote machine: ${machineRef}`)
-		const target = tunnelTarget(m.id, '/api/rpc', '')
-		if (!target) throw new Error(`machine ${machineRef} has no active tunnel endpoint`)
-		const res = await fetch(target, {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ method, params }),
-			signal: AbortSignal.timeout(15000)
-		})
-		const body = await res.json().catch(() => ({}))
-		if (!res.ok || body.error) {
-			throw new Error(body?.error?.message || body?.error || `remote HTTP ${res.status}`)
-		}
-		return body.result ?? body
+	mesh: MESH_ENABLED ? meshBridge : null,
+	forwardToMachine: async (machineRef, method, params, { timeoutMs } = {}) => {
+		const match = matchMachine(machineRef, meshDirectory())
+		if (!match) throw new Error(`unknown machine: ${machineRef} (known: ${meshBridge.describeNames()})`)
+		return meshForward(match, method, params, { timeoutMs })
 	},
 	getBindingsInfo: () => ({
 		web_http: `http://${bindHost}:${port}`,
@@ -925,6 +1125,11 @@ const controlBus = createControlBus({
 })
 controlBusRef = controlBus
 controlBus.startBusSocket()
+if (MESH_ENABLED) {
+	meshLinks.start()
+	const meshSyncTimer = setInterval(() => meshLinks.sync(), 5_000)
+	meshSyncTimer.unref?.()
+}
 
 // Adaptive Event-Driven Status Monitor:
 // - 450ms cadence while any seat is working/blocked or had live PTY activity within 6s
@@ -1935,6 +2140,48 @@ const server = http.createServer(async (req, res) => {
 			sendJson(res, 200, { templates: controlBus.getDagTemplates() })
 			return
 		}
+		if (url.pathname === '/api/mesh' && req.method === 'GET') {
+			sendJson(res, 200, {
+				enabled: MESH_ENABLED,
+				self: localIdentity(),
+				machines: meshDescribe(),
+				hubs: relayEndpoint.listHubs()
+			})
+			return
+		}
+		if ((url.pathname === '/api/mesh/poll' || url.pathname === '/api/mesh/result') && req.method === 'POST') {
+			// Only a hub reaching this host through its own SSH/Tailcat forward (loopback, no proxy
+			// headers) may take relay work; paired browser devices never can.
+			if (!MESH_ENABLED || reqAuth?.via !== 'local') {
+				sendJson(res, 403, { error: 'mesh relay is only available to a loopback hub link' })
+				return
+			}
+			let payload = {}
+			try {
+				payload = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			if (url.pathname === '/api/mesh/result') {
+				sendJson(res, 200, { ok: relayEndpoint.result(payload) })
+				return
+			}
+			let requests
+			try {
+				const waitMs = Math.min(30_000, Math.max(1_000, Number(payload.timeout_ms) || 25_000))
+				requests = await relayEndpoint.poll(payload, { timeoutMs: waitMs })
+			} catch (err) {
+				sendJson(res, 400, { error: err instanceof Error ? err.message : 'bad poll' })
+				return
+			}
+			if (res.destroyed || res.writableEnded || req.socket?.destroyed) {
+				relayEndpoint.requeue(payload?.hub?.machine_id, requests)
+				return
+			}
+			sendJson(res, 200, { self: localIdentity(), requests })
+			return
+		}
 		if (url.pathname === '/api/rpc' && req.method === 'POST') {
 			const raw = await readBody(req)
 			let parsed
@@ -2325,6 +2572,8 @@ const shutdownAll = () => {
 	wakeDetector.stop()
 	usageService.stopBackgroundPoller()
 	machineSupervisor.stopAll()
+	meshLinks?.stop()
+	relayEndpoint.shutdown()
 	void disconnectHostTailcat({ removeIdentity: false })
 	controlBus.shutdown()
 	try {

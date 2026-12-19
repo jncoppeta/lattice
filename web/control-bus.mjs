@@ -51,6 +51,14 @@ import {
 	resolveSmartAgentTarget
 } from './agent-comms.mjs'
 import { saveAttachment } from './attachments.mjs'
+import {
+	MAX_MESH_HOPS,
+	formatAddress,
+	meshTimeoutFor,
+	parseAddress,
+	remoteSenderKey,
+	stripCallerHints
+} from './mesh.mjs'
 import { createDagStore } from './dag-store.mjs'
 import { createWatchStore } from './watch-store.mjs'
 import {
@@ -372,12 +380,16 @@ export function createControlBus({
 	agentStatus = null,
 	machines = null,
 	forwardToMachine = null,
+	/** Machine mesh (`m:w:t:p` routing); see web/mesh.mjs and server.mjs `meshBridge` */
+	mesh = null,
 	getBindingsInfo = null,
 	onInboxMessage = null,
 	getInbox = null,
-	clearInbox = null
+	clearInbox = null,
+	/** Test seam: replaces the daemon `control.sock` client */
+	rpcClient: injectedRpcClient = null
 } = {}) {
-	const rpcClient = new PersistentControlRpc(runtimeDir)
+	const rpcClient = injectedRpcClient || new PersistentControlRpc(runtimeDir)
 	let sessionRev = 0
 	let cachedDoc = null
 	let cachedDocAt = 0
@@ -1098,12 +1110,14 @@ export function createControlBus({
 	}
 
 	function resolveTargetOrThrow(doc, rawTarget, callerSeatId = null, { allowSelf = false } = {}) {
-		const lastSenderSeatId = callerSeatId ? lastSenderBySeat.get(callerSeatId)?.seat_id || null : null
+		const lastEntry = callerSeatId ? lastSenderBySeat.get(callerSeatId) || null : null
+		const lastSenderSeatId = lastEntry && !lastEntry.remote ? lastEntry.seat_id : null
 		const res = resolveSmartAgentTarget(doc, rawTarget, {
 			callerSeatId,
 			lastSenderSeatId,
 			agentStatus,
-			allowSelf
+			allowSelf,
+			machine: selfMachineName()
 		})
 		if (!res.resolved) {
 			const err = new Error(res.error || `unknown pane target: ${rawTarget}`)
@@ -1116,6 +1130,8 @@ export function createControlBus({
 		return res.resolved
 	}
 
+	// `callerSeatId` / `toSeatId` below are sender keys: a local seat id, or `<machine_id>/<seat_id>`
+	// for a caller on another machine (see `remoteSenderKey`).
 	function registerReplyWaiter(targetSeatId, callerSeatId, resolveFn) {
 		let set = pendingReplyWaiters.get(targetSeatId)
 		if (!set) {
@@ -1510,14 +1526,250 @@ export function createControlBus({
 		})
 	}
 
+	// ── Machine mesh routing (`m:w:t:p`, `<query>@m`) ─────────────────────────
+	function selfMachineName() {
+		try {
+			return mesh?.identity?.()?.name || null
+		} catch {
+			return null
+		}
+	}
+
+	const NOT_ROUTED = Symbol('not-routed')
+	const MESH_LOCAL_METHODS = new Set([
+		'agent.reply',
+		'session.pane.reply',
+		'agent.list',
+		'agent.roster',
+		'agent.whoami',
+		'agent.find',
+		'agent.resolve',
+		'session.batch',
+		'batch',
+		'events.subscribe',
+		'bindings.info',
+		'notifications.push'
+	])
+	const MESH_FALLBACK_METHODS = new Set([
+		'agent.ask',
+		'agent.tell',
+		'agent.read',
+		'agent.wait',
+		'session.pane.ask',
+		'session.pane.tell',
+		'session.pane.wait'
+	])
+	function isMeshLocalMethod(method) {
+		return MESH_LOCAL_METHODS.has(method) || method.startsWith('machines.') || method.startsWith('mesh.')
+	}
+
+	/** Sender identity that travels with a cross-machine request (`_from`). */
+	function buildFromIdentity(caller) {
+		const ident = mesh?.identity?.() || null
+		if (!caller || !ident) return null
+		return {
+			machine_id: ident.machine_id,
+			machine: ident.name,
+			seat_id: caller.seat_id,
+			target: caller.target,
+			address: formatAddress(ident.name, caller.target),
+			name: caller.name || '',
+			harness: caller.live_program || caller.program || 'agent'
+		}
+	}
+
+	function remoteFromParams(p, caller) {
+		if (caller) return null
+		const f = p?._from
+		return f && typeof f === 'object' && f.seat_id ? f : null
+	}
+
+	function describeSender(caller, remoteFrom) {
+		if (caller) {
+			return caller.name
+				? `${caller.name} (${caller.live_program || caller.program} ${caller.address || caller.target})`
+				: `${caller.live_program || caller.program} ${caller.address || caller.target}`
+		}
+		if (remoteFrom) {
+			return remoteFrom.name
+				? `${remoteFrom.name} (${remoteFrom.harness || 'agent'} ${remoteFrom.address})`
+				: `${remoteFrom.harness || 'agent'} ${remoteFrom.address}`
+		}
+		return ''
+	}
+
+	function senderEntryFor(caller, remoteFrom) {
+		if (caller) {
+			return {
+				seat_id: caller.seat_id,
+				target: caller.target,
+				address: caller.address || caller.target,
+				harness: caller.live_program || caller.program || 'agent',
+				key: caller.seat_id,
+				remote: null,
+				ts: Date.now()
+			}
+		}
+		if (remoteFrom) {
+			return {
+				seat_id: remoteFrom.seat_id,
+				target: remoteFrom.address,
+				address: remoteFrom.address,
+				harness: remoteFrom.harness || 'agent',
+				key: remoteSenderKey(remoteFrom),
+				remote: { machine_id: remoteFrom.machine_id || null, name: remoteFrom.machine || null },
+				ts: Date.now()
+			}
+		}
+		return null
+	}
+
+	function hasRemoteSenders() {
+		for (const v of lastSenderBySeat.values()) if (v.remote) return true
+		return false
+	}
+
+	function decorateRemoteResult(result, name) {
+		if (!result || typeof result !== 'object' || Array.isArray(result)) return result
+		const out = { ...result, machine: result.machine || name }
+		if (typeof result.target === 'string' && result.target) out.address = formatAddress(name, result.target)
+		return out
+	}
+
+	/**
+	 * Classify a raw target against the mesh.
+	 * @returns {Promise<null | { self: true, rest: string } | { self: false, match: any, rest: string, address: string }>}
+	 */
+	async function resolveMachineRef(value, docHint = null) {
+		if (!mesh) return null
+		const parsed = parseAddress(value)
+		if (!parsed.machine) return null
+		const match = mesh.resolveMachine(parsed.machine)
+		if (!match) {
+			if (parsed.explicit) {
+				throw new Error(
+					`unknown machine "${parsed.machine}" in target "${value}" — known machines: ${mesh.describeNames?.() || 'local'}`
+				)
+			}
+			return null
+		}
+		if (!parsed.explicit) {
+			// `m:<query>` is a convenience form: anything that already resolves locally wins
+			const doc = docHint || (await getEnrichedSession())
+			if (resolvePaneTarget(doc, value)) return null
+		}
+		if (match.kind === 'self') return { self: true, rest: parsed.rest }
+		return { self: false, match, rest: parsed.rest, address: formatAddress(match.name, parsed.rest) }
+	}
+
+	async function forwardRemote(match, method, params, { field = 'target', rest = null, caller = null } = {}) {
+		const hops = (Number(params._hops) || 0) + 1
+		if (hops > MAX_MESH_HOPS) throw new Error(`mesh hop limit exceeded routing ${method} to ${match.name}`)
+		const out = stripCallerHints(params)
+		if (field && rest !== null) out[field] = rest
+		out._hops = hops
+		const from = params._from || buildFromIdentity(caller)
+		if (from) out._from = from
+		const result = await mesh.forward(match, method, out, { timeoutMs: meshTimeoutFor(method, params) })
+		return decorateRemoteResult(result, match.name)
+	}
+
+	async function maybeRouteRemote(method, p) {
+		if (!mesh || p._machine || isMeshLocalMethod(method)) return NOT_ROUTED
+		let field = null
+		if (typeof p.target === 'string' && p.target.trim()) field = 'target'
+		else if (typeof p.seat_id === 'string' && /[:@]/.test(p.seat_id)) field = 'seat_id'
+		if (!field) return NOT_ROUTED
+		let value = p[field].trim()
+		let doc = null
+		let caller = null
+		const loadCaller = async () => {
+			if (!doc) {
+				doc = await getEnrichedSession()
+				caller = resolveCallerSeat(doc, p)
+			}
+			return caller
+		}
+		// `last` / `sender` when the last message came from another machine
+		if (/^(?:last|sender|reply)$/i.test(value) && hasRemoteSenders()) {
+			await loadCaller()
+			const last = caller ? lastSenderBySeat.get(caller.seat_id) : null
+			if (last?.remote) value = last.address
+		}
+		const ref = await resolveMachineRef(value, doc)
+		if (!ref) return NOT_ROUTED
+		if (ref.self) {
+			p[field] = ref.rest
+			return NOT_ROUTED
+		}
+		if (!p._from) await loadCaller()
+		return forwardRemote(ref.match, method, p, { field, rest: ref.rest, caller })
+	}
+
+	/** Unqualified target that matched nothing locally: look for exactly one match on other machines. */
+	async function meshFindUnique(query) {
+		const machines = mesh?.listMachines?.() || []
+		if (machines.length === 0) return null
+		const results = await Promise.all(
+			machines.map(async (m) => {
+				try {
+					const r = await mesh.forward(m, 'agent.resolve', { target: query, _hops: 1 }, { timeoutMs: 4_000 })
+					return r?.resolved ? { m, r: r.resolved } : null
+				} catch {
+					return null
+				}
+			})
+		)
+		const hits = results.filter(Boolean)
+		if (hits.length === 1) return formatAddress(hits[0].m.name, hits[0].r.target)
+		if (hits.length > 1) {
+			const list = hits
+				.map((h) => `${formatAddress(h.m.name, h.r.target)} (${h.r.name || h.r.harness || 'pane'})`)
+				.join('; ')
+			throw new Error(`"${query}" matches panes on several machines: ${list} — use an m:w:t:p address`)
+		}
+		return null
+	}
+
 	async function dispatch(method, params = {}) {
+		const p = params && typeof params === 'object' ? params : {}
+		const routed = await maybeRouteRemote(method, p)
+		if (routed !== NOT_ROUTED) return routed
+		try {
+			return await dispatchCore(method, p)
+		} catch (err) {
+			if (
+				mesh &&
+				MESH_FALLBACK_METHODS.has(method) &&
+				!p._hops &&
+				!p._machine &&
+				typeof p.target === 'string' &&
+				/^no agent or pane matching/.test(err?.message || '')
+			) {
+				const hit = await meshFindUnique(p.target)
+				if (hit) return dispatch(method, { ...p, target: hit })
+			}
+			throw err
+		}
+	}
+
+	async function dispatchCore(method, params = {}) {
 		const p = params && typeof params === 'object' ? params : {}
 
 		// Remote machine forwarding (`--machine <id-or-label>` Herdr parity)
 		if (p._machine && forwardToMachine) {
 			const machineRef = String(p._machine).trim()
-			const { _machine, ...cleanParams } = p
-			return forwardToMachine(machineRef, method, cleanParams)
+			let caller = null
+			if (!p._from) {
+				const doc = await getEnrichedSession().catch(() => null)
+				caller = doc ? resolveCallerSeat(doc, p) : null
+			}
+			const from = p._from || buildFromIdentity(caller)
+			const cleanParams = stripCallerHints(p)
+			if (from) cleanParams._from = from
+			const result = await forwardToMachine(machineRef, method, cleanParams, { timeoutMs: meshTimeoutFor(method, p) })
+			const match = mesh?.resolveMachine?.(machineRef)
+			return match && match.kind !== 'self' ? decorateRemoteResult(result, match.name) : result
 		}
 
 		// ── Notifications & Bindings Discovery ─────────────────────────────────
@@ -2457,20 +2709,74 @@ export function createControlBus({
 				callerSeatId: caller?.seat_id || null,
 				agentStatus,
 				getInbox,
-				getSeatPid
+				getSeatPid,
+				machine: selfMachineName()
 			})
 			let agents = p.include_shells ? all : all.filter((x) => x.is_agent)
 			if (p.peers_only && caller) {
 				agents = agents.filter((x) => x.seat_id !== caller.seat_id)
 			}
+			const machineReport = [{ name: selfMachineName() || 'local', kind: 'self', ok: true, count: agents.length }]
+			// `lattice agents --mesh`: merge rosters from every reachable machine (tunnels + relay peers)
+			if ((p.mesh || p.all_machines) && mesh && !p._hops) {
+				const remotes = mesh.listMachines?.() || []
+				const subs = await Promise.all(
+					remotes.map(async (m) => {
+						try {
+							const r = await mesh.forward(m, 'agent.list', { include_shells: Boolean(p.include_shells), _hops: 1 }, { timeoutMs: 5_000 })
+							return { m, r }
+						} catch (err) {
+							return { m, err }
+						}
+					})
+				)
+				for (const { m, r, err } of subs) {
+					if (err) {
+						machineReport.push({ name: m.name, kind: m.kind, ok: false, count: 0, error: err?.message || String(err) })
+						continue
+					}
+					const items = (Array.isArray(r?.agents) ? r.agents : []).map((x) => ({
+						...x,
+						machine: m.name,
+						address: formatAddress(m.name, x.target),
+						is_self: false
+					}))
+					agents = agents.concat(items)
+					machineReport.push({ name: m.name, kind: m.kind, ok: true, count: items.length })
+				}
+			}
 			return {
 				rev: sessionRev,
+				machine: mesh?.identity?.() || null,
 				self: caller
 					? all.find((x) => x.seat_id === caller.seat_id) || caller
 					: null,
 				agents,
 				panes: all,
-				peer_count: all.filter((x) => x.is_agent && (!caller || x.seat_id !== caller.seat_id)).length
+				machines: machineReport,
+				peer_count: agents.filter((x) => x.is_agent && !x.is_self).length
+			}
+		}
+
+		if (method === 'agent.resolve') {
+			const doc = await getEnrichedSession()
+			const res = resolveSmartAgentTarget(doc, p.target || p.query || '', {
+				agentStatus,
+				allowSelf: true,
+				machine: selfMachineName()
+			})
+			if (!res.resolved) return { resolved: null, ambiguous: Boolean(res.ambiguous), error: res.error || 'no match' }
+			return { resolved: res.resolved }
+		}
+
+		if (method === 'mesh.identity') {
+			return mesh?.identity?.() || null
+		}
+
+		if (method === 'mesh.peers' || method === 'machines.mesh') {
+			return {
+				self: mesh?.identity?.() || null,
+				machines: mesh?.describe?.() || []
 			}
 		}
 
@@ -2481,13 +2787,15 @@ export function createControlBus({
 				callerSeatId: caller?.seat_id || null,
 				agentStatus,
 				getInbox,
-				getSeatPid
+				getSeatPid,
+				machine: selfMachineName()
 			})
 			const self = caller ? all.find((x) => x.seat_id === caller.seat_id) || caller : null
 			const peers = all.filter((x) => x.is_agent && (!caller || x.seat_id !== caller.seat_id))
 			const lastSender = caller ? lastSenderBySeat.get(caller.seat_id) || null : null
 			return {
 				rev: sessionRev,
+				machine: mesh?.identity?.() || null,
 				in_lattice_pane: Boolean(self),
 				self,
 				peers,
@@ -2503,7 +2811,8 @@ export function createControlBus({
 				callerSeatId: caller?.seat_id || null,
 				agentStatus,
 				getInbox,
-				getSeatPid
+				getSeatPid,
+				machine: selfMachineName()
 			})
 			const q = String(p.query || p.target || p.harness || '').trim().replace(/^@+/, '')
 			let matches = p.include_self ? all : all.filter((x) => !caller || x.seat_id !== caller.seat_id)
@@ -2659,14 +2968,66 @@ export function createControlBus({
 		if (method === 'agent.reply' || method === 'session.pane.reply') {
 			const doc = await getEnrichedSession()
 			const caller = resolveCallerSeat(doc, p)
+			const remoteFrom = remoteFromParams(p, caller)
 			const msg = String(p.message || '').trim()
 			if (!msg) throw new Error('reply message is required')
 			const explicitTo = String(p.target || p.to || '').trim()
+			const last = caller ? lastSenderBySeat.get(caller.seat_id) || null : null
+
+			// Recipient on another machine: explicit `--to m:w:t:p` / `x@m`, or the last sender was remote
+			let remoteRoute = null
+			if (explicitTo) {
+				const ref = await resolveMachineRef(explicitTo, doc)
+				if (ref && !ref.self) {
+					const key = last?.remote && last.address === ref.address ? last.key : null
+					remoteRoute = { match: ref.match, rest: ref.rest, address: ref.address, key }
+				}
+			} else if (last?.remote) {
+				const match =
+					(last.remote.machine_id && mesh?.resolveMachine(last.remote.machine_id)) ||
+					(last.remote.name && mesh?.resolveMachine(last.remote.name)) ||
+					null
+				if (!match || match.kind === 'self') {
+					throw new Error(`last sender ${last.address} is on a machine that is no longer connected`)
+				}
+				remoteRoute = { match, rest: last.seat_id, address: last.address, key: last.key }
+			}
+			if (remoteRoute) {
+				// 1. A relayed `lattice ask` from that machine is waiting on this pane → wake it in <1ms
+				const woken = caller && remoteRoute.key ? wakeReplyWaiters(caller.seat_id, remoteRoute.key, msg) : 0
+				if (woken > 0) {
+					return { ok: true, target: remoteRoute.address, address: remoteRoute.address, woken_waiters: woken, via: 'reply_bus' }
+				}
+				// 2. Async conversation → deliver into the remote pane as a reply
+				const delivered = await forwardRemote(
+					remoteRoute.match,
+					'session.pane.tell',
+					{
+						message: msg,
+						_reply: true,
+						raw: Boolean(p.raw),
+						submit: p.submit !== false,
+						no_header: p.no_header === true,
+						_from: remoteFrom || undefined,
+						_hops: p._hops
+					},
+					{ rest: remoteRoute.rest, caller }
+				)
+				return {
+					ok: true,
+					target: remoteRoute.address,
+					address: remoteRoute.address,
+					seat_id: delivered?.seat_id || null,
+					woken_waiters: 0,
+					via: 'mesh',
+					delivered
+				}
+			}
+
 			let recipient = null
 			if (explicitTo) {
 				recipient = resolveTargetOrThrow(doc, explicitTo, caller?.seat_id || null)
-			} else if (caller && lastSenderBySeat.has(caller.seat_id)) {
-				const last = lastSenderBySeat.get(caller.seat_id)
+			} else if (last) {
 				recipient = resolvePaneTarget(doc, last.seat_id)
 			} else {
 				// If only one pending waiter exists globally (e.g. external CLI caller), wake it
@@ -2685,21 +3046,20 @@ export function createControlBus({
 			const entry = {
 				id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
 				kind: 'reply',
-				from: caller ? `${caller.live_program || caller.program} (${caller.target})` : p.from || 'agent',
-				from_seat_id: caller?.seat_id || null,
-				from_target: caller?.target || null,
+				from: caller
+					? `${caller.live_program || caller.program} (${caller.target})`
+					: remoteFrom
+						? `${remoteFrom.harness || 'agent'} (${remoteFrom.address})`
+						: p.from || 'agent',
+				from_seat_id: caller?.seat_id || remoteFrom?.seat_id || null,
+				from_target: caller?.target || remoteFrom?.address || null,
 				to: recipient.target,
 				seat_id: recipient.seat_id,
 				message: msg,
 				ts: new Date().toISOString()
 			}
-			if (caller) {
-				lastSenderBySeat.set(recipient.seat_id, {
-					seat_id: caller.seat_id,
-					target: caller.target,
-					harness: caller.live_program || caller.program || 'agent',
-					ts: Date.now()
-				})
+			if (caller || remoteFrom) {
+				lastSenderBySeat.set(recipient.seat_id, senderEntryFor(caller, remoteFrom))
 			}
 			onInboxMessage?.(recipient.seat_id, entry)
 			emitBusEvent({ kind: 'agent_reply', ...entry })
@@ -2709,10 +3069,8 @@ export function createControlBus({
 			if (woken === 0 && p.deliver_pty !== false) {
 				const recipProg = (recipient.live_program || recipient.program || 'sh').toLowerCase()
 				const isShell = ['sh', 'bash', 'zsh', 'fish', 'dash'].includes(recipProg)
-				const header =
-					!isShell && caller && p.no_header !== true
-						? `[reply from ${caller.live_program || caller.program} (${caller.target})]: `
-						: ''
+				const senderTag = describeSender(caller, remoteFrom)
+				const header = !isShell && senderTag && p.no_header !== true ? `[reply from ${senderTag}]: ` : ''
 				delivered = await tellSeat(recipient.seat_id, `${header}${msg}`, {
 					raw: Boolean(p.raw),
 					submit: p.submit !== false,
@@ -2723,6 +3081,7 @@ export function createControlBus({
 			return {
 				ok: true,
 				target: recipient.target,
+				address: recipient.address || recipient.target,
 				seat_id: recipient.seat_id,
 				woken_waiters: woken,
 				via: woken > 0 ? 'reply_bus' : delivered?.via || 'inbox',
@@ -2733,6 +3092,7 @@ export function createControlBus({
 		if (method === 'session.pane.tell' || method === 'agent.tell') {
 			const doc = await getEnrichedSession()
 			const caller = resolveCallerSeat(doc, p)
+			const remoteFrom = remoteFromParams(p, caller)
 			const r = resolveTargetOrThrow(doc, p.target || p.seat_id, caller?.seat_id || null, {
 				allowSelf: Boolean(p.allow_self)
 			})
@@ -2759,15 +3119,13 @@ export function createControlBus({
 				!p.raw &&
 				p.no_header !== true &&
 				p._from_ask !== true &&
-				Boolean(caller) &&
+				Boolean(caller || remoteFrom) &&
 				!rawMsg.startsWith('[')
-			const callerTag = caller
-				? caller.name
-					? `${caller.name} (${caller.live_program || caller.program} ${caller.target})`
-					: `${caller.live_program || caller.program} ${caller.target}`
-				: ''
+			const callerTag = describeSender(caller, remoteFrom)
 			const wireMsg = shouldAddHeader
-				? `[from ${callerTag} — reply via: lattice reply "<msg>"]: ${rawMsg}`
+				? p._reply === true
+					? `[reply from ${callerTag}]: ${rawMsg}`
+					: `[from ${callerTag} — reply via: lattice reply "<msg>"]: ${rawMsg}`
 				: rawMsg
 
 			const delivery = await tellSeat(r.seat_id, wireMsg, {
@@ -2778,31 +3136,34 @@ export function createControlBus({
 			})
 			const fromLabel =
 				p.from ||
-				(caller ? `${caller.live_program || caller.program} (${caller.target})` : 'agent')
+				(caller
+					? `${caller.live_program || caller.program} (${caller.target})`
+					: remoteFrom
+						? `${remoteFrom.harness || 'agent'} (${remoteFrom.address})`
+						: 'agent')
 			const entry = {
 				id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+				kind: p._reply === true ? 'reply' : undefined,
 				from: fromLabel,
-				from_seat_id: caller?.seat_id || null,
-				from_target: caller?.target || null,
+				from_seat_id: caller?.seat_id || remoteFrom?.seat_id || null,
+				from_target: caller?.target || remoteFrom?.address || null,
+				from_machine: remoteFrom?.machine || null,
 				to: r.target,
+				to_address: r.address || r.target,
 				seat_id: r.seat_id,
 				message: rawMsg,
 				metadata: p.metadata || null,
 				ts: new Date().toISOString()
 			}
-			if (caller && caller.seat_id !== r.seat_id) {
-				lastSenderBySeat.set(r.seat_id, {
-					seat_id: caller.seat_id,
-					target: caller.target,
-					harness: caller.live_program || caller.program || 'agent',
-					ts: Date.now()
-				})
+			if ((caller && caller.seat_id !== r.seat_id) || remoteFrom) {
+				lastSenderBySeat.set(r.seat_id, senderEntryFor(caller, remoteFrom))
 			}
 			onInboxMessage?.(r.seat_id, entry)
 			emitBusEvent({ kind: 'pane_inbox', ...entry })
 			return {
 				ok: true,
 				target: r.target,
+				address: r.address || r.target,
 				seat_id: r.seat_id,
 				harness: targetProg,
 				tab_name: r.tab_name,
@@ -2826,9 +3187,9 @@ export function createControlBus({
 				timeoutMs: p.timeout_ms || 120000,
 				settleMs: p.settle_ms || 800,
 				program: r.live_program || r.program || 'sh',
-				callerSeatId: caller?.seat_id || null
+				callerSeatId: caller?.seat_id || remoteSenderKey(remoteFromParams(p, caller))
 			})
-			return { target: r.target, seat_id: r.seat_id, harness: r.live_program || r.program, ...res }
+			return { target: r.target, address: r.address || r.target, seat_id: r.seat_id, harness: r.live_program || r.program, ...res }
 		}
 
 		if (method === 'session.pane.ask' || method === 'agent.ask') {
@@ -2851,13 +3212,22 @@ export function createControlBus({
 				program: targetProg,
 				beforeLines,
 				sentMessage: String(p.message || ''),
-				callerSeatId: caller?.seat_id || null
+				// Remote askers are keyed `<machine_id>/<seat_id>` so their `lattice reply` wakes this wait
+				callerSeatId: caller?.seat_id || remoteSenderKey(remoteFromParams(p, caller))
 			})
+			const remoteAsker = remoteFromParams(p, caller)
 			const sent = await dispatch('session.pane.tell', {
 				target: r.seat_id,
 				message: p.message,
-				from: p.from || (caller ? `${caller.live_program || caller.program} (${caller.target})` : 'agent'),
+				from:
+					p.from ||
+					(caller
+						? `${caller.live_program || caller.program} (${caller.target})`
+						: remoteAsker
+							? `${remoteAsker.harness || 'agent'} (${remoteAsker.address})`
+							: 'agent'),
 				_caller_seat_id: caller?.seat_id || undefined,
+				_from: remoteAsker || undefined,
 				_from_ask: true,
 				raw: Boolean(p.raw),
 				submit: true,
@@ -2867,6 +3237,7 @@ export function createControlBus({
 			const awaited = await waitPromise
 			return {
 				target: r.target,
+				address: r.address || r.target,
 				seat_id: r.seat_id,
 				matched_label: r.name || r.tab_name || targetProg,
 				resolved_from: String(p.target || p.seat_id || ''),
@@ -2887,7 +3258,7 @@ export function createControlBus({
 			while (trimmed.length > 0 && trimmed[trimmed.length - 1] === '') trimmed.pop()
 			const maxLines = p.lines ? Math.max(1, Number(p.lines)) : 0
 			const sliced = maxLines > 0 ? trimmed.slice(-maxLines) : trimmed
-			return { target: r.target, seat_id: r.seat_id, harness: r.live_program || r.program, lines: sliced, text: sliced.join('\n') }
+			return { target: r.target, address: r.address || r.target, seat_id: r.seat_id, harness: r.live_program || r.program, lines: sliced, text: sliced.join('\n') }
 		}
 
 		if (method === 'session.pane.broadcast' || method === 'agent.broadcast') {
@@ -2896,11 +3267,11 @@ export function createControlBus({
 			let targets = []
 			if (Array.isArray(p.targets) && p.targets.length > 0) {
 				for (const t of p.targets) {
-					const r = resolveSmartAgentTarget(doc, t, { callerSeatId: caller?.seat_id || null, agentStatus }).resolved
+					const r = resolveSmartAgentTarget(doc, t, { callerSeatId: caller?.seat_id || null, agentStatus, machine: selfMachineName() }).resolved
 					if (r) targets.push(r)
 				}
 			} else if (p.workspace === 'all' || p.workspace === 'peers' || p.peers_only) {
-				const roster = buildAgentRoster(doc, { callerSeatId: caller?.seat_id || null, agentStatus })
+				const roster = buildAgentRoster(doc, { callerSeatId: caller?.seat_id || null, agentStatus, machine: selfMachineName() })
 				targets = roster.filter((x) => x.is_agent && (!caller || x.seat_id !== caller.seat_id))
 			} else if (p.workspace) {
 				const w = String(p.workspace).toLowerCase()

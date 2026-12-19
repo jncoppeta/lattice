@@ -189,7 +189,10 @@ function isStructuralTarget(q) {
 /**
  * Flatten session panes into an agent-first roster with caller identity marked.
  */
-export function buildAgentRoster(doc, { callerSeatId = null, agentStatus = null, getInbox = null, getSeatPid = null } = {}) {
+export function buildAgentRoster(
+	doc,
+	{ callerSeatId = null, agentStatus = null, getInbox = null, getSeatPid = null, machine = null } = {}
+) {
 	const items = []
 	const workspaces = doc?.workspaces || []
 	for (let wi = 0; wi < workspaces.length; wi++) {
@@ -205,8 +208,12 @@ export function buildAgentRoster(doc, { callerSeatId = null, agentStatus = null,
 				const inboxMsgs = getInbox ? getInbox(pane.seat_id) : []
 				const customName = String(pane.name || '').trim()
 				const displayName = customName || (isCodingHarness(liveProg) ? liveProg : tab.name || liveProg)
+				const target = `${ws.id}:${tab.id}:${pane.id}`
 				items.push({
-					target: `${ws.id}:${tab.id}:${pane.id}`,
+					target,
+					// Machine-qualified `m:w:t:p` address (routable from any connected host)
+					address: machine ? `${machine}:${target}` : target,
+					machine: machine || null,
 					position: `${wi + 1}:${ti + 1}:${pi + 1}`,
 					workspace_id: ws.id,
 					workspace_name: ws.name || ws.id,
@@ -243,7 +250,7 @@ function formatCandidateList(candidates) {
 	return candidates
 		.map(
 			(c) =>
-				`${c.target} (${c.name ? `name="${c.name}", ` : ''}${c.harness}, tab="${c.tab_name}", ws="${c.workspace_name}", ${c.state})`
+				`${c.address || c.target} (${c.name ? `name="${c.name}", ` : ''}${c.harness}, tab="${c.tab_name}", ws="${c.workspace_name}", ${c.state})`
 		)
 		.join('; ')
 }
@@ -259,7 +266,7 @@ function formatCandidateList(candidates) {
 export function resolveSmartAgentTarget(
 	doc,
 	rawQuery,
-	{ callerSeatId = null, lastSenderSeatId = null, agentStatus = null, allowSelf = false } = {}
+	{ callerSeatId = null, lastSenderSeatId = null, agentStatus = null, allowSelf = false, machine = null } = {}
 ) {
 	const raw = String(rawQuery || '').trim()
 	if (!raw) {
@@ -267,7 +274,7 @@ export function resolveSmartAgentTarget(
 	}
 	const q = raw.replace(/^@+/, '').trim()
 	const lower = q.toLowerCase()
-	const roster = buildAgentRoster(doc, { callerSeatId, agentStatus })
+	const roster = buildAgentRoster(doc, { callerSeatId, agentStatus, machine })
 	const caller = callerSeatId ? roster.find((p) => p.seat_id === callerSeatId) || null : null
 
 	// 1. Self keywords
@@ -311,7 +318,7 @@ export function resolveSmartAgentTarget(
 			resolved: null,
 			ambiguous: true,
 			candidates: matches,
-			error: `multiple agents match "${label}": ${formatCandidateList(matches)} — specify a target like ${matches[0].target}`
+			error: `multiple agents match "${label}": ${formatCandidateList(matches)} — specify a target like ${matches[0].address || matches[0].target}`
 		}
 	}
 

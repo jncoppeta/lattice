@@ -39,6 +39,7 @@ Consolidated from `design_decisions.pdf` ("Deferred and unresolved") and `system
 | **OQ-12** | **Operating system support matrix:** Decide target OS priority. | Stage 1 (Socket/PTY/Sandbox design) | **Resolved** ([ADR-0009](../decisions/0009-platform-v1-scope-and-adapter-priority.md): Linux + macOS; Windows deferred) |
 | **OQ-13** | **Delivery phasing & v1 MVP boundary:** Define v1 scope cutoff vs. post-v1 optional modules. | Planning & Roadmap | **Resolved** ([ADR-0009](../decisions/0009-platform-v1-scope-and-adapter-priority.md): v1 = Stages 1–6; Stage 7 post-v1) |
 | **OQ-14** | **Third-party dependency versions & licensing:** Select project license and audit/pin third-party crate & library licenses. | Repo bootstrap / Stage 1 | **Resolved** ([ADR-0018](../decisions/0018-licensing-and-dependency-policy.md) & [ADR-0008](../decisions/0008-proposed-implementation-stack.md): dual `MIT OR Apache-2.0`, core v1 crates pinned & verified 100% permissive in Spikes A–C) |
+| **OQ-15** | **Cross-machine trust in the mesh relay:** with [ADR-0023](../decisions/0023-machine-qualified-pane-addresses.md), a connected remote can drive the hub's agents and, through the hub, other remotes. Decide whether to add a per-machine allowlist or per-method policy (for example, read-only peers) beyond the global `LATTICE_MESH=0` switch. | Web bridge / remote access | **Open** (ADR-0023 `proposed`) |
 
 ---
 
