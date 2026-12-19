@@ -16,7 +16,7 @@ lattice
 
 What typing bare `lattice` does automatically:
 1. **Auto-builds if newer source exists:** Checks Cargo manifests, Rust sources, JSON Schemas, and starter bundle YAML files against `target/debug/.lattice-build-stamp` (~10 ms when unchanged; runs `cargo build --workspace` automatically whenever anything changed).
-2. **Auto-starts the daemon if not running:** Spawns `lattice daemon start --load-examples` cleanly detached in its own OS session (`setsid`, logging to `<runtime_dir>/latticed.log`), registers the 3 starter Agent Bundles, and immediately launches the **real native interactive `codex` (or `opencode`) TUI** inside the Orchestrator Seat PTY with `LATTICE_ENV=1`, `LATTICE_RUNTIME_DIR`, `PATH`, and the full Lattice Orchestrator Skill (`lattice --skill`).
+2. **Auto-starts the daemon if not running:** Spawns `lattice daemon start --load-examples` cleanly detached in its own OS session (`setsid`, logging to `<runtime_dir>/lattice-daemon.log`), registers the 3 starter Agent Bundles, and immediately launches the **real native interactive `codex` (or `opencode`) TUI** inside the Orchestrator Seat PTY with `LATTICE_ENV=1`, `LATTICE_RUNTIME_DIR`, `PATH`, and the full Lattice Orchestrator Skill (`lattice --skill`).
 3. **Opens the detachable TUI immediately** — or reattaches seamlessly if the daemon is already running (`AT-02`).
 
 Stop the background daemon anytime:
@@ -38,7 +38,7 @@ Top Navigation Bar: **`Orchestrator`** │ **`Graph`** │ **`Catalog`** │ **`
 | `↓` / `Enter` *(on Nav Bar)* | Enter the active tab |
 | `Ctrl+←` / `Ctrl+→` *(or `Alt+←/→`)* | Instant tab switch from anywhere (including inside a live PTY) |
 | **Mouse Click** | Click any Top Nav Tab, Graph Run Sub-Tab, Graph Node Box, or action button |
-| `Ctrl-b d` *(or click `[Detach]`)* | **Detach cleanly** without stopping `latticed`, the live Orchestrator PTY, or any Bundle Runs (`AT-02`) |
+| `Ctrl-b d` *(or click `[Detach]`)* | **Detach cleanly** without stopping `lattice daemon`, the live Orchestrator PTY, or any Bundle Runs (`AT-02`) |
 
 ### The 5 Tabs
 

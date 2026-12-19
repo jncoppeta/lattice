@@ -7,7 +7,7 @@ description: "REQUIRED whenever the user asks to make, create, build, load, upda
 
 Run `lattice` in shell (`--json` for JSON; `lattice <cmd> --help` for flags). Caller pane & workspace auto-detect via PID/CWD; peer queries auto-exclude self.
 
-`lattice` is the CLI, TUI, and daemon (process name `latticed`). Bare `lattice` auto-starts the daemon and opens the TUI. The Web UI (`web/`, port 3478) is the browser client of that daemon. `lattice daemon start|stop|status|version`.
+`lattice` is the single binary for the CLI, TUI, and daemon (`lattice daemon start|stop|status|version`). Bare `lattice` auto-starts the daemon and opens the TUI. The Web UI (`web/`, port 3478) is the browser client of that daemon.
 
 ## Targeting (Comms + Per-Agent DAGs)
 Accepts: partial label (`rev`), exact label (`Reviewer`), harness (`opencode|codex|claude|grok|agy`), `self`, `other`, `last`, tab, `w:t:p`, or a **machine-qualified address** for panes on other connected computers:

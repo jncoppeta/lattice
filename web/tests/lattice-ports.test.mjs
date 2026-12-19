@@ -80,7 +80,7 @@ async function failingTailcatError(pingResult) {
 	}
 	const sup = createMachineSupervisor({
 		getMachines: () => [machine],
-		localBridgeUrl: 'local://latticed',
+		localBridgeUrl: 'local://lattice',
 		spawnFn: fakeSpawn,
 		probeHealth: async () => ({ reachable: false, daemon_ok: false, latency_ms: null }),
 		pingTailcat: pingResult === undefined ? null : async () => pingResult

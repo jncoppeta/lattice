@@ -1,7 +1,7 @@
 # CLI & TUI Reference (`lattice`) (v1)
 
 **Status:** Draft v1 (Active Reference — Stage 1 CLI Implemented; Stage 2 Interactive TUI Specified)  
-**Binaries:** `lattice` (CLI, TUI, and daemon). There is no separate `latticed` binary.  
+**Binaries:** `lattice` (CLI, TUI, and daemon). Everything ships in the single `lattice` binary.  
 **Governing ADRs:** [ADR-0001](../decisions/0001-local-first-daemon-and-tui.md), [ADR-0008](../decisions/0008-proposed-implementation-stack.md), [ADR-0012](../decisions/0012-nested-bundle-semantics-and-step-graph.md), [ADR-0013](../decisions/0013-local-socket-protocol-and-auth.md), [ADR-0019](../decisions/0019-pure-rust-terminal-emulation-stack.md), [ADR-0022](../decisions/0022-all-in-one-cli-host.md)
 
 ---
@@ -12,11 +12,11 @@ Lattice ships as **two components**: the `lattice` binary and the Web UI ([`web/
 
 | Component | Role | Lifecycle |
 | --- | --- | --- |
-| **`lattice daemon`** (inside `lattice`) | Authoritative background daemon owning SQLite WAL/FTS5 durable state, Bundle Registry, Execution Engine, Seats, PTYs, watchdogs, and Unix sockets (`control.sock`, `pty.sock`). Its process is named `latticed`. | Long-lived local service; survives TUI disconnects and reconciles state on restart (`AT-02`, `AT-03`). Auto-started by the CLI/TUI from the same binary, so versions always match. |
+| **`lattice daemon`** (inside `lattice`) | Authoritative background daemon owning SQLite WAL/FTS5 durable state, Bundle Registry, Execution Engine, Seats, PTYs, watchdogs, and Unix sockets (`control.sock`, `pty.sock`). | Long-lived local service; survives TUI disconnects and reconciles state on restart (`AT-02`, `AT-03`). Auto-started by the CLI/TUI from the same binary, so versions always match. |
 | **`lattice`** (CLI/TUI) | Detachable native TUI (`ratatui 0.30.2`) and scriptable CLI client authenticating via `control.token` over `control.sock` and `pty.sock`. Also starts the host API and Tailcat for remote Web UIs. | Stateless with respect to execution truth; closing or crashing the TUI never interrupts active Bundle Runs (`CON-03`). |
 | **Web UI** (`web/`) | Browser client and host API (`/api/*`, `/ws*`) on port 3478. The `lattice` binary embeds a headless copy of the host API for CLI-only computers. | Optional; the daemon runs without it (`CON-01`). |
 
-`scripts/install.sh` installs the single `lattice` file and removes leftover `latticed` / `lattice-web` / `lattice-pane` names. Use `lattice daemon`, not a separate daemon binary.
+`scripts/install.sh` installs the single `lattice` file. Use `lattice daemon`, not a separate daemon binary.
 
 ---
 
@@ -43,7 +43,7 @@ Running `lattice` with no subcommand (or `lattice attach`) launches the interact
 
 | Command | JSON-RPC Method(s) / Behavior | Stage |
 | --- | --- | --- |
-| `lattice` / `lattice attach` | Attaches interactive TUI to running `latticed` (Orchestrator + Bundle Graph + Seat PTY panes). | Stage 2 |
+| `lattice` / `lattice attach` | Attaches interactive TUI to running `lattice daemon` (Orchestrator + Bundle Graph + Seat PTY panes). | Stage 2 |
 | `lattice ping` | `system.ping` — verifies socket connectivity, `SO_PEERCRED`, and `control.token` auth. | Stage 1 (Active) |
 | `lattice info` | `system.info` — prints daemon PID, version, enabled adapters, and active feature flags (`AT-08`). | Stage 1 (Active) |
 | `lattice bundle validate <file.bundle.yaml>` | Runs local Stage 1 (YAML 1.2 + Draft 2020-12 JSON Schema) + Stage 2 (`VAL-01`–`VAL-05`) static graph/cycle validation without contacting daemon. | Stage 1 (Active) |

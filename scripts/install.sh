@@ -44,12 +44,6 @@ install -m 0755 "target/${PROFILE}/lattice" "${PREFIX}/lattice.new"
 mv -f "${PREFIX}/lattice.new" "${PREFIX}/lattice"
 
 echo "Installed ${PREFIX}/lattice."
-for leftover in latticed lattice-web lattice-pane; do
-  if [ -e "${PREFIX}/${leftover}" ] || [ -L "${PREFIX}/${leftover}" ]; then
-    rm -f "${PREFIX}/${leftover}"
-    echo "Removed leftover ${PREFIX}/${leftover}."
-  fi
-done
 echo "This machine's systemd units: sudo scripts/install-host.sh"
 case ":${PATH}:" in
   *":${PREFIX}:"*) ;;

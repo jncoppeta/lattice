@@ -2,7 +2,7 @@
  * Lattice High-Speed Control & Event Bus (`web/control-bus.mjs`)
  *
  * Unifies:
- *   1. A persistent pipelined Unix-socket RPC client directly to `latticed`'s `control.sock`
+ *   1. A persistent pipelined Unix-socket RPC client directly to `lattice daemon`'s `control.sock`
  *      (eliminating TCP/HTTP overhead and per-call `auth.hello` handshakes: ~0.15ms/RPC).
  *   2. Full Herdr + Ovis command parity across workspaces, tabs, panes, layouts, agents,
  *      cross-pane messaging (`tell`, `ask`, `wait`, `broadcast`, `inbox`), search (`find`),
@@ -37,7 +37,7 @@ import {
 	findSeatIdForCallerPid,
 	forgetSeatPid,
 	getSeatPid,
-	listLatticedChildPids,
+	listDaemonChildPids,
 	loadSeededSeatPids,
 	recordSeatPid
 } from './harness-detect.mjs'
@@ -156,7 +156,7 @@ export function encodeKeyName(key) {
 }
 
 /**
- * Persistent pipelined JSON-RPC 2.0 client over `latticed`'s `control.sock`.
+ * Persistent pipelined JSON-RPC 2.0 client over `lattice daemon`'s `control.sock`.
  * Keeps a single warm Unix socket open, serializing calls cleanly without per-request
  * TCP/HTTP or `auth.hello` overhead (~0.15ms per RPC).
  */
@@ -313,7 +313,7 @@ export class PersistentControlRpc {
 		try {
 			await this._ensureConnected()
 		} catch {
-			// Reload control.token & retry once in case latticed restarted and rotated its token
+			// Reload control.token & retry once in case lattice daemon restarted and rotated its token
 			this._reset(null, true)
 			await this._ensureConnected()
 		}
@@ -453,7 +453,7 @@ export function createControlBus({
 	}
 
 	// Serialize PTY spawn + PID binding so concurrent `agent open` / `tab open` calls
-	// never race on `listLatticedChildPids()` and assign the same PID to two seats.
+	// never race on `listDaemonChildPids()` and assign the same PID to two seats.
 	let spawnLockTail = Promise.resolve()
 	function withSpawnLock(fn) {
 		const next = spawnLockTail.then(fn, fn)
@@ -2113,7 +2113,7 @@ export function createControlBus({
 			const assigned = new Set(Object.values(exportSeatPids() || {}).map(Number))
 			const backoffs = [2, 4, 8, 12, 18]
 			for (let attempt = 0; attempt <= backoffs.length; attempt++) {
-				const after = listLatticedChildPids()
+				const after = listDaemonChildPids()
 				const spawned = after.filter((pid) => !beforePids.has(pid) && !assigned.has(pid))
 				if (spawned.length > 0) {
 					const newest = spawned[spawned.length - 1]
@@ -2133,7 +2133,7 @@ export function createControlBus({
 			const initProg = normalizeHarnessAlias(rawProg) || String(rawProg || 'sh').trim() || 'sh'
 			const effectiveCwd = String(p.cwd || '').trim() || os.homedir()
 			const { full, doc } = await withSpawnLock(async () => {
-				const beforeWsPids = new Set(listLatticedChildPids())
+				const beforeWsPids = new Set(listDaemonChildPids())
 				const res = await rpcClient.call('session.workspace.open', {
 					name: p.name || 'workspace',
 					cwd: effectiveCwd
@@ -2147,7 +2147,7 @@ export function createControlBus({
 				let ws = (docInner.workspaces || []).find((w) => w.id === res.workspace_id)
 				let spawnBefore = beforeWsPids
 				if (ws && (!ws.tabs || ws.tabs.length === 0)) {
-					spawnBefore = new Set(listLatticedChildPids())
+					spawnBefore = new Set(listDaemonChildPids())
 					await rpcClient.call('session.tab.open', {
 						workspace_id: res.workspace_id,
 						name: p.tab_name || (initProg === 'sh' ? 'shell' : initProg),
@@ -2233,7 +2233,7 @@ export function createControlBus({
 				const explicitCwd = String(p.cwd || '').trim()
 				const effectiveCwd = explicitCwd || wsCwd || os.homedir()
 				const needsCustomCwd = Boolean(explicitCwd && explicitCwd !== wsCwd)
-				const beforeTabPids = new Set(listLatticedChildPids())
+				const beforeTabPids = new Set(listDaemonChildPids())
 				const res = await rpcClient.call('session.tab.open', {
 					workspace_id: wsId,
 					name: p.name || (program === 'sh' ? 'shell' : program),
@@ -2332,7 +2332,7 @@ export function createControlBus({
 					anchorSeatId = prevSeatIds[focusedIdx] || prevSeatIds[prevSeatIds.length - 1]
 				}
 				const program = normalizeHarnessAlias(p.program) || String(p.program || 'sh').trim() || 'sh'
-				const beforePanePids = new Set(listLatticedChildPids())
+				const beforePanePids = new Set(listDaemonChildPids())
 				const res = await rpcClient.call('session.pane.open', {
 					workspace_id: wsId,
 					tab_id: tabId,
@@ -2862,7 +2862,7 @@ export function createControlBus({
 					const onlyTab = onlyWs?.tabs?.[0] || null
 
 					if (method === 'session.pane.close' && onlyWs && onlyTab) {
-						const spawnBefore = new Set(listLatticedChildPids())
+						const spawnBefore = new Set(listDaemonChildPids())
 						const opened = await rpcClient.call('session.pane.open', {
 							workspace_id: onlyWs.id,
 							tab_id: onlyTab.id,
@@ -2902,7 +2902,7 @@ export function createControlBus({
 					}
 
 					if (method === 'session.tab.close' && onlyWs) {
-						const spawnBefore = new Set(listLatticedChildPids())
+						const spawnBefore = new Set(listDaemonChildPids())
 						const opened = await rpcClient.call('session.tab.open', {
 							workspace_id: onlyWs.id,
 							name: '1',
@@ -2943,7 +2943,7 @@ export function createControlBus({
 						}
 					}
 
-					const beforeWsPids = new Set(listLatticedChildPids())
+					const beforeWsPids = new Set(listDaemonChildPids())
 					const opened = await rpcClient.call('session.workspace.open', {
 						name: 'shell',
 						cwd: effectiveCwd
@@ -2953,7 +2953,7 @@ export function createControlBus({
 					let newWs = (spawnedDoc.workspaces || []).find((w) => w.id === newWsId)
 					let spawnBefore = beforeWsPids
 					if (newWs && (!newWs.tabs || newWs.tabs.length === 0)) {
-						spawnBefore = new Set(listLatticedChildPids())
+						spawnBefore = new Set(listDaemonChildPids())
 						await rpcClient.call('session.tab.open', {
 							workspace_id: newWsId,
 							name: 'shell',

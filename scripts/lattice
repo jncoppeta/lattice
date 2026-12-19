@@ -25,7 +25,7 @@ if [ "$needs_build" -eq 1 ]; then
   touch "$STAMP"
 fi
 
-# If launching bare `lattice` / `lattice attach` and a stale latticed daemon from an
+# If launching bare `lattice` / `lattice attach` and a stale lattice daemon from an
 # older build is running with no active runs, stop it cleanly so the new daemon starts.
 if [ $# -eq 0 ] || [ "${1:-}" = "attach" ]; then
   RUN_DIR="${LATTICE_RUNTIME_DIR:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/lattice}}"
@@ -37,7 +37,7 @@ if [ $# -eq 0 ] || [ "${1:-}" = "attach" ]; then
       ACTIVE_RUNS=$(timeout 2 "$BIN_LATTICE" --runtime-dir "$RUN_DIR" run list 2>/dev/null \
         | grep -c '"status": "running"' || true)
       if [ "${ACTIVE_RUNS:-0}" -eq 0 ]; then
-        echo "lattice: upgrading stale latticed daemon (pid=$OLD_PID)..." >&2
+        echo "lattice: upgrading stale lattice daemon (pid=$OLD_PID)..." >&2
         "$BIN_LATTICE" daemon stop --runtime-dir "$RUN_DIR" >/dev/null 2>&1 || true
         for _ in 1 2 3 4 5 6; do
           kill -0 "$OLD_PID" 2>/dev/null || break

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install systemd units and the lui nginx vhost for this machine.
-# Run as root after scripts/install.sh. Scrubs leftover latticed / lattice-web names.
+# Install the two Lattice systemd units (lattice.service + lattice-ui.service) and nginx vhost.
+# Run as root after scripts/install.sh.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,28 +26,12 @@ ln -sfn /etc/nginx/sites-available/lui.omni-project.com /etc/nginx/sites-enabled
 systemctl daemon-reload
 nginx -t
 
-# Leftover split: separate latticed binary, Node UI on 7330, Rust lattice-web on 7327.
-systemctl stop latticed.service 2>/dev/null || true
-systemctl disable latticed.service 2>/dev/null || true
-rm -f /etc/systemd/system/latticed.service
-rm -f /etc/systemd/system/multi-user.target.wants/latticed.service
+# Restart services cleanly with the installed lattice CLI and Web UI server.
 systemctl stop lattice-ui.service 2>/dev/null || true
 systemctl daemon-reload
-
-if command -v docker >/dev/null; then
-  if docker ps -aq -f name=lattice-web | grep -q .; then
-    docker stop lattice-web >/dev/null 2>&1 || true
-    docker rm lattice-web >/dev/null 2>&1 || true
-  fi
-  docker rmi lattice-web:local >/dev/null 2>&1 || true
-fi
 
 systemctl enable --now lattice.service
 systemctl enable --now lattice-ui.service
 systemctl reload nginx
-
-for leftover in latticed lattice-web lattice-pane; do
-  rm -f "${INSTALL_HOME}/.local/bin/${leftover}"
-done
 
 echo "install-host: lattice.service + lattice-ui.service on 127.0.0.1:3478"

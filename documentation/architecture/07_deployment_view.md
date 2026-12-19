@@ -90,7 +90,7 @@ The Web UI is not part of the required local topology in §7.1. When it is start
 Browser -- HTTP / WebSocket --> web/server.mjs 127.0.0.1:3478
                                   |  control.sock + pty.sock (same UID, control.token)
                                   v
-                                lattice daemon (process name latticed)
+                                lattice daemon (inside lattice CLI)
 
 Browser on this PC -- HTTP / WebSocket --> Web UI here
                                              |  Tailcat or ssh -L 127.0.0.1:<local>:127.0.0.1:3478 user@other

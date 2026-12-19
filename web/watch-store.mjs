@@ -352,7 +352,7 @@ export function createWatchStore({
 						scheduleKillTimer(k)
 					}
 				}
-				// 2. Reconcile against live panes (catches panes closed externally in TUI/latticed!)
+				// 2. Reconcile against live panes (catches panes closed externally in TUI/lattice daemon!)
 				if (typeof getLiveSeatIds === 'function') {
 					void Promise.resolve(getLiveSeatIds())
 						.then((ids) => {
@@ -1091,7 +1091,7 @@ export function createWatchStore({
 	}
 
 	/**
-	 * Safe 2-strike reconciliation against live `latticed` session seats:
+	 * Safe 2-strike reconciliation against live `lattice daemon` session seats:
 	 * catches panes closed externally (e.g. directly in TUI or shell exit) while ignoring
 	 * transient empty snapshots during daemon/tunnel reconnects.
 	 */
@@ -1312,7 +1312,7 @@ export function createWatchStore({
 					if (!w?.id) continue
 					watches.set(w.id, w)
 					if (w.status === 'running') {
-						// Stagger overdue post-restart ticks slightly so latticed RPC & agentStatus are warm
+						// Stagger overdue post-restart ticks slightly so lattice daemon RPC & agentStatus are warm
 						if (w.next_due_at && w.next_due_at < bootNow + 1500) {
 							w.next_due_at = bootNow + 2000 + bootStaggerIdx * 150
 							bootStaggerIdx += 1

@@ -8,7 +8,7 @@ members = [
     "crates/lattice-adapters",
     "crates/lattice-runtime",
     "crates/lattice-tailcat",
-    "crates/latticed",
+    "crates/lattice-daemon",
     "crates/lattice",
 ]
 exclude = [
@@ -49,7 +49,7 @@ lattice-pty = { path = "crates/lattice-pty", default-features = false }
 lattice-adapters = { path = "crates/lattice-adapters" }
 lattice-runtime = { path = "crates/lattice-runtime" }
 lattice-tailcat = { path = "crates/lattice-tailcat" }
-latticed = { path = "crates/latticed" }
+lattice-daemon = { path = "crates/lattice-daemon" }
 
 [profile.release]
 opt-level = 3

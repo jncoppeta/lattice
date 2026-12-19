@@ -994,9 +994,9 @@ dependencies = [
  "clap",
  "crossterm",
  "lattice-core",
+ "lattice-daemon",
  "lattice-ipc",
  "lattice-tailcat",
- "latticed",
  "libc",
  "ratatui",
  "serde",
@@ -1026,6 +1026,25 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lattice-daemon"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "lattice-adapters",
+ "lattice-core",
+ "lattice-ipc",
+ "lattice-pty",
+ "lattice-runtime",
+ "lattice-storage",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1092,25 +1111,6 @@ name = "lattice-tailcat"
 version = "0.1.0"
 dependencies = [
  "serde_json",
-]
-
-[[package]]
-name = "latticed"
-version = "0.1.0"
-dependencies = [
- "clap",
- "lattice-adapters",
- "lattice-core",
- "lattice-ipc",
- "lattice-pty",
- "lattice-runtime",
- "lattice-storage",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
 ]
 
 [[package]]

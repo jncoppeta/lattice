@@ -56,7 +56,12 @@ pub fn daemon_running(runtime_dir: &Path) -> bool {
 
 /// Command that starts the daemon: this same binary (`lattice daemon start`),
 /// so the daemon always matches the CLI version.
-pub fn daemon_command(runtime_dir: &Path, data_dir: Option<&Path>, harness: Option<&str>) -> Command {
+pub fn daemon_command(
+    runtime_dir: &Path,
+    data_dir: Option<&Path>,
+    harness: Option<&str>,
+    tui_only: bool,
+) -> Command {
     let mut cmd = match std::env::current_exe() {
         Ok(me) => Command::new(me),
         Err(_) => Command::new("lattice"),
@@ -69,6 +74,9 @@ pub fn daemon_command(runtime_dir: &Path, data_dir: Option<&Path>, harness: Opti
     if let Some(h) = harness {
         cmd.arg("--orchestrator-harness").arg(h);
     }
+    if tui_only {
+        cmd.args(["--tui-only", "--no-orchestrator-bootstrap"]);
+    }
     cmd
 }
 
@@ -79,12 +87,15 @@ pub fn ensure_daemon(opts: &HostOptions) -> HostResult<bool> {
     }
     fs::create_dir_all(&opts.runtime_dir)?;
     let _ = fs::set_permissions(&opts.runtime_dir, fs::Permissions::from_mode(0o700));
-    let log_path = opts.runtime_dir.join("latticed.log");
+    let log_path = opts.runtime_dir.join("lattice-daemon.log");
     let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
+    // When `ensure_host` starts the daemon (for SSH `host start` or `tailcat serve`),
+    // run the daemon in `--tui-only` socket mode so only one transport is active at a time.
     let mut cmd = daemon_command(
         &opts.runtime_dir,
         opts.data_dir.as_deref(),
         opts.orchestrator_harness.as_deref(),
+        true,
     );
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
@@ -210,6 +221,10 @@ fn read_pid(runtime_dir: &Path) -> Option<i32> {
 
 /// Make sure the daemon and a host runtime are serving `bind:port`.
 pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
+    lattice_daemon::validate_unprivileged_port(
+        opts.port,
+        lattice_daemon::current_process_is_root(),
+    )?;
     let daemon_started = ensure_daemon(opts)?;
     let addr = host_addr(opts)?;
     if let Some(bridge) = probe_host(addr, Duration::from_millis(1500))? {

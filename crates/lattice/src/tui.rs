@@ -52,6 +52,7 @@ pub struct TuiLaunchOptions {
     pub data_dir: Option<PathBuf>,
     pub orchestrator_harness: Option<String>,
     pub auto_start: bool,
+    pub tui_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2077,7 +2078,7 @@ async fn connect_or_autostart(
 
     fs::create_dir_all(&opts.runtime_dir)?;
     let _ = fs::set_permissions(&opts.runtime_dir, fs::Permissions::from_mode(0o700));
-    let log_path = opts.runtime_dir.join("latticed.log");
+    let log_path = opts.runtime_dir.join("lattice-daemon.log");
     let log_out = OpenOptions::new().create(true).append(true).open(&log_path)?;
     let log_err = log_out.try_clone()?;
 
@@ -2085,6 +2086,7 @@ async fn connect_or_autostart(
         &opts.runtime_dir,
         opts.data_dir.as_deref(),
         opts.orchestrator_harness.as_deref(),
+        opts.tui_only,
     );
     let daemon_bin = PathBuf::from(std_cmd.get_program());
     let mut cmd = Command::from(std_cmd);
@@ -2297,6 +2299,7 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<(), Box<dyn std::error::E
         &mut terminal,
         &mut client,
         &opts.runtime_dir,
+        opts.tui_only,
         &mut app,
         &pty_tx,
         &mut pty_rx,
@@ -2325,10 +2328,12 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::BufWriter<io::Stdout>>>,
     client: &mut ControlClient,
     runtime_dir: &Path,
+    tui_only: bool,
     app: &mut TuiApp,
     pty_tx: &mpsc::UnboundedSender<PtyInbound>,
     pty_rx: &mut mpsc::UnboundedReceiver<PtyInbound>,
@@ -2376,6 +2381,9 @@ async fn run_event_loop(
     let bus_notify = sync_notify.clone();
     let bus_sock_path = runtime_dir.join("bus.sock");
     let bus_task = tokio::spawn(async move {
+        if tui_only {
+            return;
+        }
         loop {
             if let Ok(stream) = UnixStream::connect(&bus_sock_path).await {
                 let (rd, mut wr) = stream.into_split();
@@ -2418,7 +2426,13 @@ async fn run_event_loop(
             }
 
             let (machines_opt, dags) = tokio::join!(
-                fetch_all_machines(&bg_run_dir, &bg_hostname),
+                async {
+                    if tui_only {
+                        None
+                    } else {
+                        fetch_all_machines(&bg_run_dir, &bg_hostname).await
+                    }
+                },
                 async {
                     tokio::task::spawn_blocking(read_local_dags)
                         .await

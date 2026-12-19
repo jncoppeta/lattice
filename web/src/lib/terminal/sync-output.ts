@@ -23,7 +23,7 @@ export const DEC_2026_ESU = '\x1b[?2026l';
  * (`term.onData`) in response to DSR (`\x1b[6n`), DA1/DA2/DA3 (`\x1b[c`), DECRQM,
  * XTVERSION, Kitty keyboard query, or OSC 10/11/12 color queries.
  *
- * `latticed`'s server-side VT emulator (`libghostty-vt`) ALREADY answers every query
+ * `lattice daemon`'s server-side VT emulator (`libghostty-vt`) ALREADY answers every query
  * authoritatively on the host PTY. Forwarding browser xterm.js auto-replies back to
  * the PTY causes duplicate escape floods (up to 300/sec in Codex), hidden tabs
  * accidentally un-observing themselves, and violent screen flicker/jumping.

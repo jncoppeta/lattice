@@ -1,5 +1,5 @@
 /**
- * Direct same-UID loopback raw PTY bridge over `latticed`'s `pty.sock`.
+ * Direct same-UID loopback raw PTY bridge over `lattice daemon`'s `pty.sock`.
  *
  * Speaks Lattice's 16-byte big-endian `PtyFrame` binary wire protocol (ADR-0013 / ADR-0021)
  * in `mode: "raw_pty"`, converting the initial compact binary `ScreenSnapshot` into
@@ -613,7 +613,7 @@ const activeSeatHubs = new Map()
 let globalActivitySeq = 0
 
 // Filter browser xterm.js query auto-replies (CPR, DA1/DA2, DECRPM, OSC 10/11) server-side too,
-// since latticed's libghostty-vt already answers terminal queries authoritatively.
+// since lattice daemon's libghostty-vt already answers terminal queries authoritatively.
 const TERMINAL_AUTO_RESPONSE_RE =
 	/^(?:\x1b\[\??\d+;\d+R|\x1b\[[?>=][\d;]*c|\x1b\[\??\d+n|\x1b\[\??\d+;\d+\$y|\x1b\]1[012];[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP>\|[^\x1b]*\x1b\\|\x1b\[\?\d+u|\x1b\[4;\d+;\d+t|\x1b\[8;\d+;\d+t)+$/
 
@@ -745,7 +745,7 @@ export async function writeToSeatFast(seatId, bytes, { runtimeDir = defaultRunti
 
 /**
  * Warm incremental `screen_state` cache pool (`seatScreenPool`).
- * Subscribes once per recently-read seat to `latticed`'s binary `ScreenSnapshot` +
+ * Subscribes once per recently-read seat to `lattice daemon`'s binary `ScreenSnapshot` +
  * incremental `ScreenDiff` stream (auto-closed after 30s idle), turning repeated
  * `readSeatScreenLines()` / `lattice agent read` / `waitSeat` calls from ~6.75ms
  * socket round-trips into ~0.005ms RAM reads with 100% live accuracy.

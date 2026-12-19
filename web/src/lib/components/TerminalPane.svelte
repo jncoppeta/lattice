@@ -1100,7 +1100,7 @@
 
 			term.onData((data) => {
 				// Never forward xterm parser auto-replies (CPR \x1b[r;cR, DA1/DA2, OSC 10/11, DECRPM)
-				// because latticed's server-side libghostty-vt already answers every query authoritatively,
+				// because lattice daemon's server-side libghostty-vt already answers every query authoritatively,
 				// and never send terminal input from a hidden/inactive tab layer!
 				if (!visibleRef || isTerminalAutoResponse(data)) return;
 				if (hasActiveModifier(modifierLatch)) {

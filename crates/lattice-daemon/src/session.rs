@@ -1,7 +1,7 @@
 //! Durable workspace, tab, and pane layout.
 //!
 //! The file lives in the data directory, not the runtime directory, so stopping
-//! `latticed` and starting it again restores the same sessions. Each pane is
+//! `lattice daemon` and starting it again restores the same sessions. Each pane is
 //! respawned in its saved working directory and its last screen is painted back
 //! into the terminal emulator.
 

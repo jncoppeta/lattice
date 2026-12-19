@@ -79,7 +79,7 @@ test('createMachineSupervisor supervises Tailcat/SSH tunnels with 2-strike hyste
 				remote_port: 3478
 			}
 		],
-		localBridgeUrl: 'local://latticed',
+		localBridgeUrl: 'local://lattice',
 		spawnFn: mockSpawn,
 		now: () => fakeNow,
 		probeHealth: async () => ({
@@ -166,7 +166,7 @@ test('createMachineSupervisor zero-flap: noteProxyFailure probes calmly without 
 				remote_port: 3478
 			}
 		],
-		localBridgeUrl: 'local://latticed',
+		localBridgeUrl: 'local://lattice',
 		spawnFn: mockSpawn,
 		now: () => fakeNow,
 		probeHealth: async () => ({

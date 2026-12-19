@@ -4563,7 +4563,7 @@ fn draw_platform_hub(
                 .as_str()
                 .unwrap_or("0.1.0");
             let pid = app.platform.system_info["pid"].as_u64().unwrap_or(0);
-            banner_left = format!("latticed v{ver}   ·   pid {pid}   ·   SEC-03 local guardrail evals");
+            banner_left = format!("lattice v{ver}   ·   pid {pid}   ·   SEC-03 local guardrail evals");
             let mut idx = 0usize;
             if let Some(obj) = app.platform.system_info.as_object() {
                 for (k, v) in obj.iter().take(8) {

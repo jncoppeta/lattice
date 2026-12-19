@@ -22,13 +22,13 @@ use tokio::process::Command;
 /// (`codex` / `opencode`) at daemon bootstrap and accessible via `lattice --skill` (Herdr-style).
 pub const LATTICE_ORCHESTRATOR_SKILL: &str = r#"---
 name: lattice-orchestrator
-description: "Operate as the Lattice Orchestrator Seat inside a latticed-managed session. Discover and launch registered Agent Bundles, monitor live Bundle Graphs, inspect Seat outputs and artifacts, and resolve escalations via the `lattice` CLI. Requires LATTICE_ENV=1."
+description: "Operate as the Lattice Orchestrator Seat inside a lattice-managed session. Discover and launch registered Agent Bundles, monitor live Bundle Graphs, inspect Seat outputs and artifacts, and resolve escalations via the `lattice` CLI. Requires LATTICE_ENV=1."
 ---
 
 # Lattice Orchestrator Operating Manual
 
 You are the **Orchestrator Seat** (`orchestrator:main`) for this live **Lattice** session.
-Lattice is a local-first multi-agent orchestration framework where **Agent Bundles** define structured, versioned, multi-step agent graphs executed by the authoritative `latticed` daemon.
+Lattice is a local-first multi-agent orchestration framework where **Agent Bundles** define structured, versioned, multi-step agent graphs executed by the authoritative `lattice daemon`.
 
 ## Environment & Authority Verification
 
@@ -39,7 +39,7 @@ test "${LATTICE_ENV:-}" = 1
 ```
 
 Your environment already sets `LATTICE_RUNTIME_DIR` and places the `lattice` CLI on `PATH`.
-All `lattice` commands communicate with the live `latticed` daemon over its local Unix socket (`control.sock`) and return JSON by default (pass `--json` when you need raw JSON for graph/ask output).
+All `lattice` commands communicate with the live `lattice daemon` over its local Unix socket (`control.sock`) and return JSON by default (pass `--json` when you need raw JSON for graph/ask output).
 
 ## Core Operating Rules (Lattice Invariants)
 

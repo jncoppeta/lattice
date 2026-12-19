@@ -55,6 +55,138 @@ pub const EXAMPLE_BUNDLES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Default unprivileged Lattice transport/host port (STUN/TURN 3478 — NEVER privileged port 22).
+pub const DEFAULT_TRANSPORT_PORT: u16 = 3478;
+
+/// Mutually-exclusive remote transport mode for `lattice daemon start`.
+/// Only ONE remote transport may be active at a time (`Tailcat` default, or `Ssh`),
+/// or `TuiOnly` for purely local Unix-socket TUI operation with zero network listeners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonTransport {
+    /// Default: unprivileged native Tailcat WireGuard/DERP plane (SSH off, never binds port 22).
+    Tailcat,
+    /// Opt-in: loopback host API on an unprivileged port for SSH forwarding (Tailcat off, never binds port 22).
+    Ssh,
+    /// Local TUI-only mode: Unix sockets (`control.sock` + `pty.sock`) only; zero Tailcat/SSH/TCP/UDP listeners.
+    TuiOnly,
+}
+
+impl DaemonTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tailcat => "tailcat",
+            Self::Ssh => "ssh",
+            Self::TuiOnly => "tui_only",
+        }
+    }
+}
+
+/// Live transport status reported by `system.info` / `lattice daemon status`.
+#[derive(Debug, Clone)]
+pub struct TransportStatus {
+    pub mode: DaemonTransport,
+    pub port: Option<u16>,
+    pub bind: Option<String>,
+    pub tailcat_address: Option<String>,
+    pub tailcat_error: Option<String>,
+    pub host_api_started: bool,
+}
+
+impl Default for TransportStatus {
+    fn default() -> Self {
+        Self {
+            mode: DaemonTransport::TuiOnly,
+            port: None,
+            bind: None,
+            tailcat_address: None,
+            tailcat_error: None,
+            host_api_started: false,
+        }
+    }
+}
+
+impl TransportStatus {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "mode": self.mode.as_str(),
+            "tailcat_active": self.mode == DaemonTransport::Tailcat,
+            "ssh_active": self.mode == DaemonTransport::Ssh,
+            "tui_only": self.mode == DaemonTransport::TuiOnly,
+            "port": self.port,
+            "bind": self.bind,
+            "privileged_port_22": false,
+            "tailcat_address": self.tailcat_address,
+            "tailcat_error": self.tailcat_error,
+            "host_api_started": self.host_api_started,
+        })
+    }
+}
+
+/// Validates a daemon/host/tailcat port selection:
+/// - Port 0 is invalid.
+/// - Port 22 (SSH) is NEVER auto-started or allowed to be bound by Lattice (privileged port).
+/// - Any privileged port `< 1024` is rejected when running without root (`is_root == false`).
+pub fn validate_unprivileged_port(port: u16, is_root: bool) -> Result<u16, String> {
+    if port == 0 {
+        return Err(format!(
+            "port 0 is invalid; choose an unprivileged port between 1024 and 65535 (default {DEFAULT_TRANSPORT_PORT})"
+        ));
+    }
+    if port == 22 {
+        return Err(format!(
+            "port 22 is a privileged SSH port and Lattice will not auto-start or bind it; choose an unprivileged port (>= 1024, default {DEFAULT_TRANSPORT_PORT}) or use the default Tailcat transport"
+        ));
+    }
+    if port < 1024 && !is_root {
+        return Err(format!(
+            "port {port} is a privileged port (< 1024) and requires root privileges; choose an unprivileged port (>= 1024, default {DEFAULT_TRANSPORT_PORT}) or use the default Tailcat transport"
+        ));
+    }
+    Ok(port)
+}
+
+pub fn current_process_is_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Resolve mutually-exclusive transport flags for `lattice daemon start`.
+/// Defaults to `DaemonTransport::Tailcat`; only ONE transport may be active at a time.
+pub fn resolve_transport(
+    tailcat: bool,
+    ssh: bool,
+    no_tailcat: bool,
+    tui_only: bool,
+) -> Result<DaemonTransport, String> {
+    if tailcat && ssh {
+        return Err(
+            "only one remote transport can be active at a time: pass either --tailcat or --ssh, not both"
+                .to_string(),
+        );
+    }
+    if tui_only && (tailcat || ssh) {
+        return Err("--tui-only cannot be combined with --tailcat or --ssh".to_string());
+    }
+    if tailcat && no_tailcat {
+        return Err("cannot pass both --tailcat and --no-tailcat".to_string());
+    }
+    if tui_only {
+        Ok(DaemonTransport::TuiOnly)
+    } else if ssh {
+        Ok(DaemonTransport::Ssh)
+    } else if no_tailcat {
+        Ok(DaemonTransport::TuiOnly)
+    } else {
+        Ok(DaemonTransport::Tailcat)
+    }
+}
+
 #[derive(Clone)]
 pub struct DaemonState {
     pub control_token: String,
@@ -66,6 +198,7 @@ pub struct DaemonState {
     pub orchestrator: OrchestratorSeat,
     pub runtime_dir: PathBuf,
     pub started_at: String,
+    pub transport: Arc<Mutex<TransportStatus>>,
 }
 
 enum ClientRole {
@@ -143,6 +276,7 @@ impl RunningDaemon {
             orchestrator,
             runtime_dir: runtime_dir.to_path_buf(),
             started_at: now_rfc3339(),
+            transport: Arc::new(Mutex::new(TransportStatus::default())),
         };
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -288,10 +422,38 @@ pub struct StartOptions {
     pub load_examples: bool,
     pub orchestrator_harness: Option<String>,
     pub no_orchestrator_bootstrap: bool,
+    pub transport: DaemonTransport,
+    pub port: u16,
+    pub bind: String,
+    pub tailcat_key: String,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        Self {
+            data_dir: lattice_ipc::default_data_dir(),
+            runtime_dir: lattice_ipc::default_runtime_dir(),
+            load_examples: false,
+            orchestrator_harness: None,
+            no_orchestrator_bootstrap: false,
+            transport: DaemonTransport::Tailcat,
+            port: DEFAULT_TRANSPORT_PORT,
+            bind: "127.0.0.1".to_string(),
+            tailcat_key: "lattice".to_string(),
+        }
+    }
 }
 
 /// Start the daemon and block until SIGINT/SIGTERM, then shut down cleanly.
 pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std::error::Error>> {
+    // Validate port up-front BEFORE opening sockets when a network transport is enabled.
+    let validated_port = match opts.transport {
+        DaemonTransport::Tailcat | DaemonTransport::Ssh => {
+            Some(validate_unprivileged_port(opts.port, current_process_is_root())?)
+        }
+        DaemonTransport::TuiOnly => None,
+    };
+
     let data = opts.data_dir;
     let run = opts.runtime_dir;
     let daemon = RunningDaemon::start(&data, &run)?;
@@ -327,18 +489,159 @@ pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std
             Err(e) => eprintln!("warning: failed to start Orchestrator PTY ({effective_harness}): {e}"),
         }
     }
-    println!(
-        "lattice daemon listening on {} and {} (data_dir={}, pid={})",
-        run.join("control.sock").display(),
-        run.join("pty.sock").display(),
-        data.display(),
-        std::process::id()
-    );
+
+    // Activate at most ONE remote transport (default: Tailcat; `--ssh` enables SSH loopback host API
+    // & disables Tailcat; `--tui-only` starts zero remote services and opens zero TCP/UDP ports).
+    {
+        let mut st = daemon.state.transport.lock().unwrap();
+        st.mode = opts.transport;
+        st.port = validated_port;
+        st.bind = validated_port.map(|_| opts.bind.clone());
+    }
+
+    let mut managed_tailcat: Option<tokio::process::Child> = None;
+    let mut started_ssh_host = false;
+
+    match opts.transport {
+        DaemonTransport::Tailcat => {
+            let port = validated_port.unwrap_or(DEFAULT_TRANSPORT_PORT);
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lattice"));
+            let mut cmd = tokio::process::Command::new(&exe);
+            cmd.args([
+                "tailcat",
+                "serve",
+                "--standalone",
+                "--no-host",
+                "--key",
+                &opts.tailcat_key,
+                "--port",
+                &port.to_string(),
+            ])
+            .env("LATTICE_HOST_CHILD", "1")
+            .env("LATTICE_RUNTIME_DIR", &run)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    let transport_ref = daemon.state.transport.clone();
+                    if let Some(stdout) = child.stdout.take() {
+                        tokio::spawn(async move {
+                            let mut lines = BufReader::new(stdout).lines();
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                                    && let Some(addr) = v["listenAddr"].as_str()
+                                {
+                                    transport_ref.lock().unwrap().tailcat_address =
+                                        Some(addr.to_string());
+                                    println!("tailcat transport ready: {addr} (forwarding -> 127.0.0.1:{port})");
+                                }
+                            }
+                        });
+                    }
+                    let err_ref = daemon.state.transport.clone();
+                    if let Some(stderr) = child.stderr.take() {
+                        tokio::spawn(async move {
+                            let mut lines = BufReader::new(stderr).lines();
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    err_ref.lock().unwrap().tailcat_error =
+                                        Some(trimmed.to_string());
+                                }
+                            }
+                        });
+                    }
+                    managed_tailcat = Some(child);
+                }
+                Err(e) => {
+                    daemon.state.transport.lock().unwrap().tailcat_error =
+                        Some(format!("failed to spawn tailcat transport: {e}"));
+                    eprintln!("warning: failed to start Tailcat transport: {e}");
+                }
+            }
+            println!(
+                "lattice daemon listening on {} and {} (transport=tailcat, tailcat=on, ssh=off, port={port}, privileged_port_22=disabled, data_dir={}, pid={})",
+                run.join("control.sock").display(),
+                run.join("pty.sock").display(),
+                data.display(),
+                std::process::id()
+            );
+        }
+        DaemonTransport::Ssh => {
+            let port = validated_port.unwrap_or(DEFAULT_TRANSPORT_PORT);
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lattice"));
+            let out = tokio::process::Command::new(&exe)
+                .args([
+                    "--runtime-dir",
+                    &run.display().to_string(),
+                    "--data-dir",
+                    &data.display().to_string(),
+                    "host",
+                    "start",
+                    "--bind",
+                    &opts.bind,
+                    "--port",
+                    &port.to_string(),
+                    "--json",
+                ])
+                .env("LATTICE_HOST_CHILD", "1")
+                .output()
+                .await;
+            match out {
+                Ok(res) if res.status.success() => {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&res.stdout) {
+                        started_ssh_host = v["started"].as_bool().unwrap_or(false);
+                        daemon.state.transport.lock().unwrap().host_api_started = started_ssh_host;
+                    }
+                }
+                Ok(res) => {
+                    let msg = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                    if !msg.is_empty() {
+                        eprintln!("warning: SSH loopback host API note: {msg}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("warning: failed to start SSH loopback host API: {e}");
+                }
+            }
+            println!(
+                "lattice daemon listening on {} and {} (transport=ssh, ssh=on, tailcat=off, host_api={}:{port}, privileged_port_22=disabled, data_dir={}, pid={})",
+                run.join("control.sock").display(),
+                run.join("pty.sock").display(),
+                opts.bind,
+                data.display(),
+                std::process::id()
+            );
+        }
+        DaemonTransport::TuiOnly => {
+            println!(
+                "lattice daemon listening on {} and {} (transport=tui_only, tailcat=off, ssh=off, network_ports=none, data_dir={}, pid={})",
+                run.join("control.sock").display(),
+                run.join("pty.sock").display(),
+                data.display(),
+                std::process::id()
+            );
+        }
+    }
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = sigterm.recv() => {}
+    }
+
+    if let Some(mut tc) = managed_tailcat {
+        let _ = tc.kill().await;
+        let _ = tc.wait().await;
+    }
+    if started_ssh_host {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lattice"));
+        let _ = tokio::process::Command::new(&exe)
+            .args(["--runtime-dir", &run.display().to_string(), "host", "stop"])
+            .output()
+            .await;
     }
     daemon.state.pty.kill_all();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), daemon.shutdown()).await;
@@ -747,6 +1050,7 @@ async fn dispatch(
                     st.cron_scheduler_enabled(),
                 )
             };
+            let transport_json = state.transport.lock().unwrap().to_json();
             jsonrpc_ok(
                 id,
                 json!({
@@ -757,6 +1061,7 @@ async fn dispatch(
                     "started_at": state.started_at,
                     "runtime_dir": state.runtime_dir.display().to_string(),
                     "pty_socket": state.runtime_dir.join("pty.sock").display().to_string(),
+                    "transport": transport_json,
                     "unacked_outbox_messages": unacked,
                     "v1_adapters": ["codex", "opencode", "mock"],
                     "optional_modules": {
@@ -2986,5 +3291,59 @@ mod tests {
 
         drop(cli);
         daemon.shutdown().await;
+    }
+
+    #[test]
+    fn port_validation_blocks_privileged_port_22_and_low_ports_for_non_root() {
+        // Port 22 is NEVER allowed (even if root!) so Lattice never collides with or auto-starts sshd.
+        assert!(validate_unprivileged_port(22, false).is_err());
+        assert!(validate_unprivileged_port(22, true).is_err());
+        assert!(validate_unprivileged_port(0, false).is_err());
+        assert!(validate_unprivileged_port(80, false).is_err());
+        assert!(validate_unprivileged_port(443, false).is_err());
+        assert!(validate_unprivileged_port(1023, false).is_err());
+        assert_eq!(validate_unprivileged_port(1024, false).unwrap(), 1024);
+        assert_eq!(
+            validate_unprivileged_port(DEFAULT_TRANSPORT_PORT, false).unwrap(),
+            3478
+        );
+        assert_eq!(validate_unprivileged_port(8080, false).unwrap(), 8080);
+    }
+
+    #[test]
+    fn transport_resolution_defaults_to_tailcat_and_enforces_single_active_transport() {
+        // Default: Tailcat ON, SSH OFF
+        assert_eq!(
+            resolve_transport(false, false, false, false).unwrap(),
+            DaemonTransport::Tailcat
+        );
+        // Explicit --tailcat
+        assert_eq!(
+            resolve_transport(true, false, false, false).unwrap(),
+            DaemonTransport::Tailcat
+        );
+        // Explicit --ssh (and --ssh --no-tailcat): SSH ON, Tailcat OFF
+        assert_eq!(
+            resolve_transport(false, true, false, false).unwrap(),
+            DaemonTransport::Ssh
+        );
+        assert_eq!(
+            resolve_transport(false, true, true, false).unwrap(),
+            DaemonTransport::Ssh
+        );
+        // TUI-only / --no-tailcat alone: zero remote transports
+        assert_eq!(
+            resolve_transport(false, false, false, true).unwrap(),
+            DaemonTransport::TuiOnly
+        );
+        assert_eq!(
+            resolve_transport(false, false, true, false).unwrap(),
+            DaemonTransport::TuiOnly
+        );
+        // Mutually exclusive combinations strictly rejected!
+        assert!(resolve_transport(true, true, false, false).is_err());
+        assert!(resolve_transport(true, false, true, false).is_err());
+        assert!(resolve_transport(true, false, false, true).is_err());
+        assert!(resolve_transport(false, true, false, true).is_err());
     }
 }

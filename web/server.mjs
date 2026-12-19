@@ -496,7 +496,7 @@ async function probeDaemonFingerprint(baseUrl, timeoutMs = 1200) {
 }
 
 async function fetchUpstreamMachines() {
-	// Lattice UI manages remote machines directly with latticed/CLI (zero lattice-web sidecar needed)
+	// Lattice UI manages remote machines directly with lattice CLI (zero sidecar needed)
 	return []
 }
 
@@ -770,7 +770,7 @@ async function probeLocalDaemonHealth() {
 			daemon_ok: false,
 			latency_ms: Math.round(performance.now() - t0),
 			runtime_dir: defaultRuntimeDir(),
-			error: err instanceof Error ? err.message : 'latticed unreachable'
+			error: err instanceof Error ? err.message : 'lattice daemon unreachable'
 		}
 	}
 }
@@ -799,7 +799,7 @@ function pingTailcatPeer(address) {
 }
 
 async function probeBridgeHealth(baseUrl, timeoutMs = 2000) {
-	if (!baseUrl || baseUrl === 'local://latticed') {
+	if (!baseUrl || baseUrl === 'local://lattice') {
 		return probeLocalDaemonHealth()
 	}
 	try {
@@ -946,7 +946,7 @@ const presence = createPresenceHub({
 presenceRef = presence
 machineSupervisor = createMachineSupervisor({
 	getMachines: () => readTunnels(),
-	localBridgeUrl: 'local://latticed',
+	localBridgeUrl: 'local://lattice',
 	probeHealth: probeBridgeHealth,
 	onChange: (machines) => {
 		// Only push lightweight machine_states on health transitions (catalog is pushed on
@@ -1502,7 +1502,7 @@ function publicOriginForRequest(req) {
 const server = http.createServer(async (req, res) => {
 	const url = new URL(req.url || '/', 'http://127.0.0.1')
 	try {
-		// Fast local liveness check for browser offline verification (works even if latticed is restarting)
+		// Fast local liveness check for browser offline verification (works even if lattice daemon is restarting)
 		if (url.pathname === '/api/health' && req.method === 'GET') {
 			sendJson(res, 200, { ok: true, ts: Date.now(), boot_id: serverBootId })
 			return

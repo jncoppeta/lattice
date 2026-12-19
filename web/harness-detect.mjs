@@ -2,7 +2,7 @@
  * Real-time foreground coding harness detection for Lattice PTY seats.
  *
  * Inspects `/proc/<pid>/stat` (`tpgid`) and `/proc/<tpgid>/{comm,cmdline}` of
- * `latticed`'s child PTY processes so that launching `codex`, `claude`, `opencode`,
+ * `lattice daemon`'s child PTY processes so that launching `codex`, `claude`, `opencode`,
  * `grok`, `agy`, or `gemini` inside a shell pane dynamically promotes the pane from
  * `shell` to that harness — and closing the harness reverts it cleanly back to `shell`.
  */
@@ -93,10 +93,51 @@ function scanAllProcs() {
 	return procs
 }
 
-function findLatticedPid(procs) {
-	// Prefer a latticed owned by current UID
+function candidateDaemonPidFiles() {
+	const out = []
+	if (process.env.LATTICE_RUNTIME_DIR) {
+		out.push(path.join(process.env.LATTICE_RUNTIME_DIR, 'daemon.pid'))
+	}
+	const xdgState = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state')
+	out.push(path.join(xdgState, 'lattice', 'run', 'daemon.pid'))
+	if (process.env.XDG_RUNTIME_DIR) {
+		out.push(path.join(process.env.XDG_RUNTIME_DIR, 'lattice', 'daemon.pid'))
+	}
+	const uid = typeof process.getuid === 'function' ? process.getuid() : 1000
+	out.push(path.join('/tmp', `lattice-${uid}`, 'daemon.pid'))
+	return [...new Set(out)]
+}
+
+function readLiveDaemonPidFromFile() {
+	for (const p of candidateDaemonPidFiles()) {
+		try {
+			const pid = Number(fs.readFileSync(p, 'utf8').trim())
+			if (!Number.isInteger(pid) || pid <= 0) continue
+			const st = parseProcStat(pid)
+			if (st && st.state !== 'Z') return pid
+		} catch {
+			/* ignore missing pidfile */
+		}
+	}
+	return null
+}
+
+function isLatticeDaemonProc(p) {
+	if (!p || p.state === 'Z') return false
+	if (p.comm === 'lattice-daemon') return true
+	if (p.comm === 'lattice') {
+		const cmd = readProcCmdline(p.pid)
+		return /\bdaemon\b/.test(cmd) && /\bstart\b/.test(cmd)
+	}
+	return false
+}
+
+function findDaemonPid(procs) {
+	const fromFile = readLiveDaemonPidFromFile()
+	if (fromFile) return fromFile
+	// Fallback: prefer a `lattice daemon start` owned by current UID
 	const myUid = typeof process.getuid === 'function' ? process.getuid() : null
-	const candidates = procs.filter((p) => p.comm === 'latticed')
+	const candidates = procs.filter(isLatticeDaemonProc)
 	if (candidates.length === 0) return null
 	if (myUid == null || candidates.length === 1) return candidates[0].pid
 	for (const c of candidates) {
@@ -121,7 +162,7 @@ export function recordSeatPid(seatId, pid) {
 
 export function loadSeededSeatPids(pidMap) {
 	if (!pidMap || typeof pidMap !== 'object') return
-	const daemonPid = findLatticedPidFast()
+	const daemonPid = findDaemonPidFast()
 	for (const [seatId, rawPid] of Object.entries(pidMap)) {
 		const pid = Number(rawPid)
 		if (!seatId || !Number.isInteger(pid) || pid <= 0) continue
@@ -343,8 +384,8 @@ export function resolveLiveSeatCwd(seatId, { fallbackCwd = null, sessionDoc = nu
 /**
  * Resolve which Lattice pane (`seat_id`) owns a calling CLI process (`callerPid`)
  * in O(process-tree depth) (~0.04ms) by walking `/proc/<pid>/stat` parent PIDs up
- * until hitting a cached seat root PID (or direct `latticed` child).
- * Works on existing seats without env vars or restarting `latticed`.
+ * until hitting a cached seat root PID (or direct `lattice daemon` child).
+ * Works on existing seats without env vars or restarting `lattice daemon`.
  */
 export function findSeatIdForCallerPid(callerPid, sessionDoc = null) {
 	const startPid = Number(callerPid)
@@ -372,7 +413,7 @@ export function findSeatIdForCallerPid(callerPid, sessionDoc = null) {
 	return null
 }
 
-let cachedLatticedPid = null
+let cachedDaemonPid = null
 
 function readDirectChildPids(pid, numThreads = 0) {
 	const out = []
@@ -415,22 +456,27 @@ function readDirectChildPids(pid, numThreads = 0) {
 	return out
 }
 
-function findLatticedPidFast() {
-	if (cachedLatticedPid) {
-		const st = parseProcStat(cachedLatticedPid)
-		if (st && st.comm === 'latticed' && st.state !== 'Z') {
-			return cachedLatticedPid
+function findDaemonPidFast() {
+	if (cachedDaemonPid) {
+		const st = parseProcStat(cachedDaemonPid)
+		if (st && st.state !== 'Z') {
+			return cachedDaemonPid
 		}
-		cachedLatticedPid = null
+		cachedDaemonPid = null
+	}
+	const fromFile = readLiveDaemonPidFromFile()
+	if (fromFile) {
+		cachedDaemonPid = fromFile
+		return cachedDaemonPid
 	}
 	// One-time discovery fallback (runs only once per daemon lifetime)
 	const procs = scanAllProcs()
-	cachedLatticedPid = findLatticedPid(procs)
-	return cachedLatticedPid
+	cachedDaemonPid = findDaemonPid(procs)
+	return cachedDaemonPid
 }
 
-export function listLatticedChildPids() {
-	const daemonPid = findLatticedPidFast()
+export function listDaemonChildPids() {
+	const daemonPid = findDaemonPidFast()
 	if (!daemonPid) return []
 	const childPids = readDirectChildPids(daemonPid)
 	const active = []
@@ -531,7 +577,7 @@ export function detectLiveSeatProgramFast(seatId) {
 
 /**
  * Map every seat in `sessionDoc` to its live foreground program (`sh`, `codex`, `claude`,
- * `opencode`, `grok`, `agy`, `gemini`) by inspecting ONLY `latticed`'s child PTY subtrees.
+ * `opencode`, `grok`, `agy`, `gemini`) by inspecting ONLY `lattice daemon`'s child PTY subtrees.
  */
 export function detectLiveSeatPrograms(sessionDoc, { screenHints = null } = {}) {
 	const result = new Map()
@@ -555,7 +601,7 @@ export function detectLiveSeatPrograms(sessionDoc, { screenHints = null } = {}) 
 	}
 	if (panes.length === 0) return result
 
-	const daemonPid = findLatticedPidFast()
+	const daemonPid = findDaemonPidFast()
 	if (!daemonPid) return result
 
 	const usedPids = new Set()
@@ -593,7 +639,7 @@ export function detectLiveSeatPrograms(sessionDoc, { screenHints = null } = {}) 
 		}
 	}
 
-	// Pass 2: ONLY if any pane is unbound, read latticed's direct child PIDs via `/proc/<pid>/task/*/children`
+	// Pass 2: ONLY if any pane is unbound, read lattice daemon's direct child PIDs via `/proc/<pid>/task/*/children`
 	if (matched.size < panes.length) {
 		const childPids = readDirectChildPids(daemonPid).sort((a, b) => a - b)
 		const childInfo = []

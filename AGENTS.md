@@ -2,6 +2,22 @@
 
 This repository houses **Lattice**, a local-first, extensible multi-agent bundle framework.
 
+## Strictly Two Components (No Third Binary or Service)
+
+Lattice ships and runs as **ONLY TWO components** — never add, build, install, or reference a third binary or service:
+
+1. **`lattice` CLI binary** (`crates/lattice/src/main.rs` — the **only** executable binary in the Cargo workspace). This single binary acts as:
+   - The **CLI** (`lattice workspace|tab|pane|dag|watch|ask|tell|...`),
+   - The **interactive TUI** (bare `lattice` / `lattice attach`),
+   - The **background daemon** (`lattice daemon start|stop|status|version`, systemd unit `lattice.service`, internal library crate `crates/lattice-daemon`), and
+   - The **remote host / Tailcat transport** (`lattice tailcat serve` / `lattice host start`).
+2. **Web UI server** (`web/server.mjs` + SvelteKit build, systemd unit `lattice-ui.service`, default port `3478`).
+
+**Hard rules for all agents and contributors:**
+- **No third binary or service:** Do NOT create, package, or reference a separate daemon binary (`latticed`), sidecar (`lattice-web`, `lattice-pane`), or any third systemd/Docker service.
+- **All daemon updates and checks use the `lattice` CLI:** Use `lattice daemon start|stop|status|version`, `lattice ping`, `lattice info`, and `<runtime_dir>/daemon.pid` — never inspect, spawn, or signal a separate daemon binary name.
+- **Build the CLI with `cargo build -p lattice`:** Only the `lattice` crate defines a binary target; all other crates under `crates/` are internal libraries.
+
 ## Canonical System Manual
 
 Before designing, modifying, or adding any subsystem, read **[`documentation/README.md`](./documentation/README.md)** and follow its **Reading Routing Table**.
@@ -29,13 +45,13 @@ Lattice's documentation uses a Docs-as-Code stack (**arc42 + MADR 4.0 + C4 in Me
 - **Canonical Terminology (`ADR-0011`):** Use **Agent Bundle**, **Bundle Run**, **Bundle Registry**, and **Execution Engine** everywhere in code, schemas, CLI, and living docs (the frozen PDFs in `documentation/sources/` use the legacy v0.1 term "workflow").
 - **Agent Bundles & Step Graph (`ADR-0010`, `ADR-0012`):** **YAML (1.2 core schema) backed by a strict JSON Schema** ([`agent-bundle-schema.md`](./documentation/reference/agent-bundle-schema.md)). Hybrid named-step state machine (`agent`, `bundle`, `parallel` steps) with mandatory runtime-enforced `max_iterations` cycle guards, isolated per-run nested Coordinators, explicit nested workspace binding, cascading parent -> child cancellation, and a required live **TUI Bundle Graph visualization** (`AT-10`).
 - **Local Socket API (`ADR-0013`):** Dual Unix domain sockets ([`socket-api.md`](./documentation/reference/socket-api.md)) — JSON-RPC 2.0 (NDJSON) aligned with A2A `Part`/`Artifact` semantics on `control.sock` + dedicated binary-framed PTY stream on `pty.sock`, secured by `0700`/`0600` permissions, OS peer UID checks (`SO_PEERCRED`/`getpeereid`), `control.token` (`tui`/`cli`), and ephemeral Seat-scoped `seat_token` (`adapter`).
-- **Optional Web Bridge (`ADR-0021`, `ADR-0022`, proposed `ADR-0023`):** The SvelteKit Web UI (`web/server.mjs`) is a same-UID loopback client of those sockets on port 3478. Pane targets may be machine-qualified (`m:w:t:p`, `x@m`); the hub relays between connected hosts (`web/mesh.mjs`). `lattice` embeds a headless copy of that host for CLI-only computers (`lattice host start` / `lattice tailcat serve`). The `lattice-web` crate is retired. A container may reverse-proxy the port and must not receive the runtime directory.
+- **Web UI Server (`ADR-0021`, `ADR-0022`, proposed `ADR-0023`):** The SvelteKit Web UI (`web/server.mjs`, `lattice-ui.service`) is a same-UID loopback client of those sockets on port 3478. Pane targets may be machine-qualified (`m:w:t:p`, `x@m`); the hub relays between connected hosts (`web/mesh.mjs`). `lattice` embeds a headless copy of that server for CLI-only computers (`lattice host start` / `lattice tailcat serve`). A container may reverse-proxy the port and must not receive the runtime directory.
 - **Durable Storage & Artifacts (`ADR-0014`):** Relational + outbox contract ([`storage-schema.md`](./documentation/reference/storage-schema.md)) targeting SQLite WAL (`synchronous=FULL`, single-writer serialized daemon connection) + built-in FTS5 transcript search, per-run artifact dirs (`runs/<run_id>/artifacts/<name>` with atomic write-then-rename + `sha256`), and forward-only SQL migrations with pre-migration DB backups.
 - **Harness Adapter Contract (`ADR-0015`):** Dual-mode contract ([`adapter-contract.md`](./documentation/reference/adapter-contract.md)) — default `interactive_pty` + hooks/sidecar plus `structured_stream`, structured Seat swap handoff packets with explicit `fidelity_tier` (`AT-04`), and built-in Codex/OpenCode + external `control.sock` plugin packaging.
 - **Workspaces, Sandboxing, Config & Secrets (`ADR-0016`):** Branch-per-seat Git worktrees (`lattice/<run_id>/<seat_id>`) with no silent auto-merge, container-free OS sandboxing (Linux `bwrap`/Landlock, macOS Seatbelt; fail-closed on `strict`), YAML 1.2 + JSON Schema `config.yaml`, and typed `env:`/`keychain:`/`file:` secret refs ([`configuration.md`](./documentation/reference/configuration.md)).
 - **Telemetry & Evaluation (`ADR-0017`):** Local OpenTelemetry span/tag taxonomy (`bundle_id`, `bundle_version`, `run_id`, `seat_id`, `agent`, `correlation_id`), deterministic baseline replay non-regression gate, and tiered `SEC-03` Evaluator mutation guardrails ([`telemetry-and-eval.md`](./documentation/reference/telemetry-and-eval.md)).
 - **Licensing (`ADR-0018`):** Dual `MIT OR Apache-2.0` project license; permissive dependency allowlist only (no GPL/AGPL copyleft).
-- **Implementation Stack (`ADR-0008`, `ADR-0019`):** Accepted Rust Cargo workspace (`crates/lattice-core`, `lattice-storage`, `lattice-ipc`, `latticed`, `lattice`) using `tokio 1.54.1`, bundled `rusqlite 0.44.0` (SQLite WAL/FTS5), `serde-saphyr 3.0.0` (`strict_booleans=true`), `jsonschema 0.65.0` (`default-features=false`), and `alacritty_terminal 0.26.0` + `portable-pty 0.9.0` + `ratatui 0.30.2` behind `TerminalEmulator`.
+- **Implementation Stack (`ADR-0008`, `ADR-0019`):** Accepted Rust Cargo workspace (`crates/lattice-core`, `lattice-storage`, `lattice-ipc`, `lattice-daemon` library, and the sole binary crate `crates/lattice`) using `tokio 1.54.1`, bundled `rusqlite 0.44.0` (SQLite WAL/FTS5), `serde-saphyr 3.0.0` (`strict_booleans=true`), `jsonschema 0.65.0` (`default-features=false`), and `alacritty_terminal 0.26.0` + `portable-pty 0.9.0` + `ratatui 0.30.2` behind `TerminalEmulator`.
 
 ## Required Documentation Updates With Code Changes
 

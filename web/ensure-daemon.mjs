@@ -62,9 +62,9 @@ export async function ensureLocalDaemon(opts = {}) {
 
 	const bin = resolveLatticeCliBinary()
 	fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 })
-	const logPath = path.join(runtimeDir, 'latticed.log')
+	const logPath = path.join(runtimeDir, 'lattice-daemon.log')
 	const logFd = fs.openSync(logPath, 'a')
-	const args = ['daemon', 'start', '--runtime-dir', runtimeDir]
+	const args = ['daemon', 'start', '--tui-only', '--runtime-dir', runtimeDir]
 	const dataDir = opts.dataDir || process.env.LATTICE_DATA_DIR
 	if (dataDir) args.push('--data-dir', dataDir)
 	const harness = opts.harness || process.env.LATTICE_ORCHESTRATOR_HARNESS

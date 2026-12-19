@@ -1,6 +1,6 @@
 /**
  * Durable workspace / tab / pane management operations on Lattice's `session.json`.
- * Matches `latticed/src/session.rs` schema and atomic write (`tmp` + `rename`, mode 0600).
+ * Matches `lattice-daemon/src/session.rs` schema and atomic write (`tmp` + `rename`, mode 0600).
  */
 
 import fs from 'node:fs'

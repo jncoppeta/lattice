@@ -32,7 +32,7 @@ const LATTICE_CLI_SKILL: &str = include_str!("../../../skills/lattice/SKILL.md")
     name = "lattice",
     version,
     about = "CLI, TUI, and daemon in one binary. Bare `lattice` auto-starts the daemon and opens the TUI. The Web UI (web/, port 3478) is the browser client of that daemon.",
-    after_help = "Daemon (process name latticed):\n  lattice daemon start|stop|status|version\n\nReach this computer from a Web UI:\n  lattice tailcat serve              Daemon + host API + Tailcat; prints a tc... address\n  lattice host start                 Daemon + host API for SSH\n\nAgents (auto-detects you, excludes self):\n  lattice agents | whoami | ask <agent> \"...\" | tell <agent> \"...\" | reply \"...\""
+    after_help = "Daemon:\n  lattice daemon start|stop|status|version\n\nReach this computer from a Web UI:\n  lattice tailcat serve              Daemon + host API + Tailcat; prints a tc... address\n  lattice host start                 Daemon + host API for SSH\n\nAgents (auto-detects you, excludes self):\n  lattice agents | whoami | ask <agent> \"...\" | tell <agent> \"...\" | reply \"...\""
 )]
 struct Cli {
     /// Runtime directory holding the daemon and session sockets (control.sock, pty.sock, bus.sock)
@@ -56,6 +56,9 @@ struct Cli {
     /// Do not auto-start the bundled daemon when attaching the TUI
     #[arg(long, global = true)]
     no_auto_start: bool,
+    /// Pure local TUI mode: start/use ONLY local Unix sockets (zero Tailcat, SSH, or network ports)
+    #[arg(long, alias = "local-only", global = true)]
+    tui_only: bool,
     /// Print machine-readable JSON
     #[arg(long, global = true)]
     json: bool,
@@ -290,7 +293,7 @@ enum Commands {
         #[command(subcommand)]
         action: Option<HostAction>,
     },
-    /// Start, stop, status, or version the bundled daemon (process name latticed)
+    /// Start, stop, status, or version the bundled Lattice daemon
     #[command(disable_help_flag = true)]
     Daemon {
         /// Arguments passed to the daemon, e.g. `start --load-examples`
@@ -3903,6 +3906,14 @@ fn try_run_fast_bus_command(
                 } => {
                     // The host (daemon + host API) was already ensured in main().
                     let port = port.clone().unwrap_or_else(|| bind.web_port.to_string());
+                    let is_root = lattice_daemon::current_process_is_root();
+                    for raw_p in port.split(',') {
+                        let parsed: u16 = raw_p
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid --port '{raw_p}'"))?;
+                        lattice_daemon::validate_unprivileged_port(parsed, is_root)?;
+                    }
                     if *standalone {
                         let key_path = lattice_tailcat::key_file_path(key);
                         lattice_tailcat::serve(&key_path, *regenerate, &port)
@@ -4252,7 +4263,7 @@ fn bundled_daemon_args() -> Option<Vec<std::ffi::OsString>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(args) = bundled_daemon_args() {
-        return latticed::cli::run_cli(args);
+        return lattice_daemon::cli::run_cli(args);
     }
     let cli = Cli::parse();
     // `lattice --runtime-dir X daemon start`: global flags came first, so clap
@@ -4273,8 +4284,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(h) = &cli.orchestrator_harness {
                 argv.extend(["--orchestrator-harness".into(), h.into()]);
             }
+            if cli.tui_only && !args.iter().any(|a| a == "--tui-only" || a == "--local-only") {
+                argv.push("--tui-only".into());
+            }
         }
-        return latticed::cli::run_cli(argv);
+        return lattice_daemon::cli::run_cli(argv);
     }
     if cli.skill {
         print!("{LATTICE_CLI_SKILL}");
@@ -4360,6 +4374,10 @@ fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std:
                     .parse()
                     .map_err(|_| format!("invalid --port '{p}'"))?,
             };
+            lattice_daemon::validate_unprivileged_port(
+                first,
+                lattice_daemon::current_process_is_root(),
+            )?;
             let status = host::ensure_host(&host_options(cli, bind, "127.0.0.1", first))?;
             print_host_summary(&status, false)?;
             Ok(false)
@@ -4377,6 +4395,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 data_dir: cli.data_dir,
                 orchestrator_harness: cli.orchestrator_harness,
                 auto_start: !cli.no_auto_start,
+                tui_only: cli.tui_only,
             })
             .await;
         }

@@ -15,13 +15,13 @@ Lattice needs the same control path: a browser on this machine, and a browser re
 
 ## Considered Options
 
-1. **One Lattice repo, two processes.** `latticed` stays authoritative. An optional `lattice-web` process, same UID, on loopback, is the only web peer of `control.sock` and `pty.sock`. A remote computer is an SSH local forward to that process. A container or nginx may reverse-proxy HTTP and must not receive the runtime directory.
+1. **One Lattice repo, two processes.** `lattice daemon` stays authoritative. An optional `lattice-web` process, same UID, on loopback, is the only web peer of `control.sock` and `pty.sock`. A remote computer is an SSH local forward to that process. A container or nginx may reverse-proxy HTTP and must not receive the runtime directory.
 2. **A second product repo**, the way Ovis is separate from Herdr.
-3. **Put the web server inside `latticed`** and publish it in a container that bind-mounts the sockets.
+3. **Put the web server inside `lattice daemon`** and publish it in a container that bind-mounts the sockets.
 
 ## Decision Outcome
 
-Chosen option: **1. One Lattice repo, two processes**, because Lattice already splits daemon and client inside one Cargo workspace, and Ovis is a second repo only because it is its own product. The web UI is optional in the same way remote backup is optional: `latticed` and `lattice` run with it absent (`CON-01`, `CON-10`).
+Chosen option: **1. One Lattice repo, two processes**, because Lattice already splits daemon and client inside one Cargo workspace, and Ovis is a second repo only because it is its own product. The web UI is optional in the same way remote backup is optional: `lattice daemon` and `lattice` run with it absent (`CON-01`, `CON-10`).
 
 Implementation ([ADR-0022](./0022-all-in-one-cli-host.md)): the browser peer is `web/server.mjs` (SvelteKit Web UI on port 3478; a headless copy is embedded in `lattice`). The `lattice-web` crate is retired.
 
@@ -32,7 +32,7 @@ Implementation ([ADR-0022](./0022-all-in-one-cli-host.md)): the browser peer is 
 
 ### Invariants Enforced
 
-* `latticed` remains the only owner of PTYs, execution, and both sockets (`CON-02`).
+* `lattice daemon` remains the only owner of PTYs, execution, and both sockets (`CON-02`).
 * The Web UI / host runs as the same user as the daemon, reads `control.token` itself, and sends `auth.hello` with role `tui`. Browsers never receive `control.token`, `control.sock`, or `pty.sock`.
 * The host binds a loopback address only. Tailcat and SSH reach it locally on that computer.
 * A remote Lattice is reached by Tailcat or by `ssh -N -L 127.0.0.1:<local>:127.0.0.1:3478`. The connection server proxies HTTP and WebSocket only as far as that forward.
