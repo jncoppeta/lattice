@@ -2853,10 +2853,96 @@ export function createControlBus({
 					if (!wouldEmpty) {
 						return runLocalDocMutation(method, p, { allowLast: false })
 					}
-					// Closing the LAST workspace on this host: atomically spawn a fresh default
-					// workspace + shell FIRST so `session.json` is never empty for even 1ms,
-					// then remove the closed workspace and kill its seats.
+					// Closing the LAST workspace / tab / pane on this host:
+					// - workspace close -> fresh blank workspace (with fresh tab + blank shell)
+					// - tab close       -> fresh blank tab inside the SAME workspace
+					// - pane close      -> fresh blank pane inside the SAME tab & workspace
 					const effectiveCwd = String(lastCwd || '').trim() || os.homedir()
+					const onlyWs = (docBefore.workspaces || [])[0] || null
+					const onlyTab = onlyWs?.tabs?.[0] || null
+
+					if (method === 'session.pane.close' && onlyWs && onlyTab) {
+						const spawnBefore = new Set(listLatticedChildPids())
+						const opened = await rpcClient.call('session.pane.open', {
+							workspace_id: onlyWs.id,
+							tab_id: onlyTab.id,
+							program: '',
+							cwd: effectiveCwd
+						})
+						const newSeatId = opened?.seat_id || null
+						const newPaneId = opened?.pane_id || null
+						if (newSeatId) {
+							await bindNewSeatPid(newSeatId, spawnBefore)
+							dagStore.ensurePaneDag(newSeatId, {
+								target: `${onlyWs.id}:${onlyTab.id}:${newPaneId || newSeatId}`,
+								workspace_id: onlyWs.id,
+								agent: 'sh',
+								emit: true
+							})
+						}
+						// Now close the original pane cleanly (tab now has 2 panes -> removes old pane, keeps workspace & tab!)
+						const { result, doc } = runLocalDocMutation(method, p, { allowLast: true })
+						const nextFocus = {
+							workspace_id: onlyWs.id,
+							tab_id: onlyTab.id,
+							seat_id: newSeatId
+						}
+						return {
+							doc,
+							result: {
+								...result,
+								respawned: true,
+								respawned_workspace_id: onlyWs.id,
+								respawned_tab_id: onlyTab.id,
+								respawned_pane_id: newPaneId,
+								respawned_seat_id: newSeatId,
+								next_focus: nextFocus
+							}
+						}
+					}
+
+					if (method === 'session.tab.close' && onlyWs) {
+						const spawnBefore = new Set(listLatticedChildPids())
+						const opened = await rpcClient.call('session.tab.open', {
+							workspace_id: onlyWs.id,
+							name: '1',
+							program: '',
+							cwd: effectiveCwd
+						})
+						const newTabId = opened?.tab_id || null
+						const spawnedDoc = await getEnrichedSession({ fresh: true, skipProc: true })
+						const wsNow = (spawnedDoc.workspaces || []).find((w) => w.id === onlyWs.id)
+						const newTab = (wsNow?.tabs || []).find((t) => t.id === newTabId) || null
+						const newPane = newTab?.panes?.[0] || null
+						if (newPane?.seat_id) {
+							await bindNewSeatPid(newPane.seat_id, spawnBefore)
+							dagStore.ensurePaneDag(newPane.seat_id, {
+								target: `${onlyWs.id}:${newTab.id}:${newPane.id}`,
+								workspace_id: onlyWs.id,
+								agent: 'sh',
+								emit: true
+							})
+						}
+						// Now close the original tab cleanly (workspace now has 2 tabs -> removes old tab, keeps workspace!)
+						const { result, doc } = runLocalDocMutation(method, p, { allowLast: true })
+						const nextFocus = {
+							workspace_id: onlyWs.id,
+							tab_id: newTab?.id || newTabId,
+							seat_id: newPane?.seat_id || null
+						}
+						return {
+							doc,
+							result: {
+								...result,
+								respawned: true,
+								respawned_workspace_id: onlyWs.id,
+								respawned_tab_id: newTab?.id || newTabId,
+								respawned_seat_id: newPane?.seat_id || null,
+								next_focus: nextFocus
+							}
+						}
+					}
+
 					const beforeWsPids = new Set(listLatticedChildPids())
 					const opened = await rpcClient.call('session.workspace.open', {
 						name: 'shell',

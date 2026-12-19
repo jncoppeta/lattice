@@ -282,14 +282,17 @@ test('control-bus: infinite targeted splits, resize, swap, and last-workspace au
 		assert.equal(docAfter.workspaces.length, 1)
 		assert.equal(docAfter.workspaces[0].id, closedLast.respawned_workspace_id)
 
-		// 6) Closing the ONLY pane of the ONLY tab of the ONLY workspace also auto-respawns cleanly!
+		// 6) Closing the ONLY pane of the ONLY tab of the ONLY workspace keeps the workspace & tab and spawns a fresh blank pane!
 		const onlySeat = closedLast.respawned_seat_id
 		const closedLastPane = await bus.dispatch('session.pane.close', { target: onlySeat, session_id: 'sess-A' })
 		assert.equal(closedLastPane.respawned, true)
-		assert.notEqual(closedLastPane.respawned_workspace_id, closedLast.respawned_workspace_id)
+		assert.equal(closedLastPane.respawned_workspace_id, closedLast.respawned_workspace_id)
+		assert.equal(closedLastPane.respawned_tab_id, closedLast.respawned_tab_id)
+		assert.ok(closedLastPane.respawned_seat_id && closedLastPane.respawned_seat_id !== onlySeat)
 		const docAfter2 = JSON.parse(fs.readFileSync(sessionFile, 'utf8'))
 		assert.equal(docAfter2.workspaces.length, 1)
-		assert.equal(docAfter2.workspaces[0].id, closedLastPane.respawned_workspace_id)
+		assert.equal(docAfter2.workspaces[0].id, closedLast.respawned_workspace_id)
+		assert.equal(docAfter2.workspaces[0].tabs[0].panes[0].seat_id, closedLastPane.respawned_seat_id)
 	} finally {
 		if (prevDataDir === undefined) delete process.env.LATTICE_DATA_DIR
 		else process.env.LATTICE_DATA_DIR = prevDataDir

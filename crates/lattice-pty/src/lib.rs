@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -321,7 +322,168 @@ pub struct PtySpawnSpec {
 #[derive(Debug, Clone)]
 pub enum PtyEvent {
     Output(Vec<u8>),
+    ClipboardWrite(String),
     Exited(Option<i32>),
+}
+
+const MAX_OSC52_BYTES: usize = 100 * 1024;
+const MAX_OSC52_ENCODED_LEN: usize = (MAX_OSC52_BYTES / 3 + 2) * 4;
+
+/// Streaming scanner for child-pane OSC 52 clipboard writes (`\x1b]52;<sel>;<b64>(\x07|\x1b\\)`)
+/// and DECSET/DECRST 2004 bracketed paste mode (`\x1b[?2004h` / `\x1b[?2004l`).
+#[derive(Default)]
+struct OutputProtocolScanner {
+    in_osc52: bool,
+    osc_buf: Vec<u8>,
+    osc_overflow: bool,
+    pending_esc: bool,
+    osc_prefix_match: usize,
+    tail: Vec<u8>,
+}
+
+impl OutputProtocolScanner {
+    fn feed(&mut self, chunk: &[u8], bracketed_paste: &AtomicBool) -> Vec<String> {
+        let mut writes = Vec::new();
+        // Fast DECSET/DECRST 2004 scan across chunk boundaries
+        let mut combined = Vec::with_capacity(self.tail.len() + chunk.len());
+        combined.extend_from_slice(&self.tail);
+        combined.extend_from_slice(chunk);
+        let mut pos = 0usize;
+        while pos + 8 <= combined.len() {
+            if combined[pos] == 0x1b && combined[pos + 1] == b'[' && combined[pos + 2] == b'?' {
+                if combined[pos..].starts_with(b"\x1b[?2004h") {
+                    bracketed_paste.store(true, Ordering::Relaxed);
+                    pos += 8;
+                    continue;
+                }
+                if combined[pos..].starts_with(b"\x1b[?2004l") {
+                    bracketed_paste.store(false, Ordering::Relaxed);
+                    pos += 8;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+        let keep = combined.len().min(7);
+        self.tail.clear();
+        self.tail.extend_from_slice(&combined[combined.len() - keep..]);
+
+        // Byte-by-byte streaming OSC 52 extraction (handles arbitrary chunk splits!)
+        const OSC52_PREFIX: &[u8] = b"\x1b]52;";
+        for &b in chunk {
+            if self.in_osc52 {
+                if self.pending_esc {
+                    self.pending_esc = false;
+                    if b == b'\\' {
+                        if !self.osc_overflow
+                            && let Some(text) = parse_osc52_payload(&self.osc_buf)
+                        {
+                            writes.push(text);
+                        }
+                        self.in_osc52 = false;
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                        continue;
+                    } else {
+                        self.in_osc52 = false;
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                        self.osc_prefix_match = usize::from(b == OSC52_PREFIX[0]);
+                        continue;
+                    }
+                }
+                if b == 0x07 {
+                    if !self.osc_overflow
+                        && let Some(text) = parse_osc52_payload(&self.osc_buf)
+                    {
+                        writes.push(text);
+                    }
+                    self.in_osc52 = false;
+                    self.osc_buf.clear();
+                    self.osc_overflow = false;
+                } else if b == 0x1b {
+                    self.pending_esc = true;
+                } else if !self.osc_overflow {
+                    if self.osc_buf.len() < MAX_OSC52_ENCODED_LEN + 16 {
+                        self.osc_buf.push(b);
+                    } else {
+                        self.osc_overflow = true;
+                    }
+                }
+                continue;
+            }
+            if b == OSC52_PREFIX[self.osc_prefix_match] {
+                self.osc_prefix_match += 1;
+                if self.osc_prefix_match == OSC52_PREFIX.len() {
+                    self.osc_prefix_match = 0;
+                    self.in_osc52 = true;
+                    self.osc_buf.clear();
+                    self.osc_overflow = false;
+                    self.pending_esc = false;
+                }
+            } else {
+                self.osc_prefix_match = usize::from(b == OSC52_PREFIX[0]);
+            }
+        }
+        writes
+    }
+}
+
+fn decode_base64_bytes(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut val: u32 = 0;
+    let mut bits: i32 = -8;
+    for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let d = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        val = (val << 6) | d;
+        bits += 6;
+        if bits >= 0 {
+            out.push(((val >> bits) & 0xff) as u8);
+            bits -= 8;
+        }
+    }
+    Some(out)
+}
+
+fn parse_osc52_payload(payload: &[u8]) -> Option<String> {
+    let sep = payload.iter().position(|&b| b == b';')?;
+    let encoded = &payload[sep + 1..];
+    if encoded.is_empty() || encoded == b"?" || encoded.len() > MAX_OSC52_ENCODED_LEN {
+        return None;
+    }
+    let decoded = decode_base64_bytes(encoded)?;
+    if decoded.len() > MAX_OSC52_BYTES {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Format clipboard text for a PTY according to live DECSET 2004 bracketed-paste mode,
+/// sanitizing any embedded `\x1b[201~` end-bracket marker to prevent escape injection.
+pub fn format_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    if bracketed_paste {
+        let safe = text.replace("\x1b[201~", " [201~");
+        let mut out = Vec::with_capacity(safe.len() + 12);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(safe.as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+        out
+    } else {
+        text.replace("\r\n", "\r").into_bytes()
+    }
 }
 
 struct SeatPtyInner {
@@ -330,6 +492,7 @@ struct SeatPtyInner {
     writer_tx: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     alive: Mutex<bool>,
     exit_code: Mutex<Option<i32>>,
+    bracketed_paste: AtomicBool,
     events: broadcast::Sender<PtyEvent>,
     pid: Mutex<Option<u32>>,
 }
@@ -356,6 +519,7 @@ impl PtyManager {
                 writer_tx: Mutex::new(None),
                 alive: Mutex::new(true),
                 exit_code: Mutex::new(None),
+                bracketed_paste: AtomicBool::new(false),
                 events: tx,
                 pid: Mutex::new(None),
             })
@@ -473,6 +637,7 @@ impl PtyManager {
             writer_tx: Mutex::new(Some(writer_tx)),
             alive: Mutex::new(true),
             exit_code: Mutex::new(None),
+            bracketed_paste: AtomicBool::new(false),
             events: tx,
             pid: Mutex::new(pid),
         });
@@ -489,11 +654,13 @@ impl PtyManager {
         let reader_inner = inner.clone();
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            let mut scanner = OutputProtocolScanner::default();
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 let chunk = buf[..n].to_vec();
+                let osc52_writes = scanner.feed(&chunk, &reader_inner.bracketed_paste);
                 let replies = {
                     let mut emu = reader_inner.emulator.lock().unwrap();
                     emu.feed(&chunk);
@@ -505,6 +672,9 @@ impl PtyManager {
                     for rep in replies {
                         let _ = wtx.send(rep);
                     }
+                }
+                for clip in osc52_writes {
+                    let _ = reader_inner.events.send(PtyEvent::ClipboardWrite(clip));
                 }
                 let _ = reader_inner.events.send(PtyEvent::Output(chunk));
             }
@@ -533,6 +703,26 @@ impl PtyManager {
         let wguard = inner.writer_tx.lock().unwrap();
         if let Some(wtx) = wguard.as_ref() {
             let _ = wtx.send(bytes.to_vec());
+        }
+        Ok(())
+    }
+
+    /// Writes pasted text honoring the pane's live DECSET 2004 bracketed-paste state
+    /// and sanitizing any embedded `\x1b[201~` end-bracket marker.
+    pub fn write_paste(&self, seat_id: &str, text: &str) -> Result<(), PtyError> {
+        let inner = self
+            .seats
+            .lock()
+            .unwrap()
+            .get(seat_id)
+            .cloned()
+            .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
+        inner.emulator.lock().unwrap().scroll_to_bottom();
+        let bp = inner.bracketed_paste.load(Ordering::Relaxed);
+        let bytes = format_paste_bytes(text, bp);
+        let wguard = inner.writer_tx.lock().unwrap();
+        if let Some(wtx) = wguard.as_ref() {
+            let _ = wtx.send(bytes);
         }
         Ok(())
     }
@@ -874,12 +1064,14 @@ async fn handle_pty_client(
         }
 
         let mut changed: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut row_scratch: Vec<u8> = Vec::with_capacity(256);
         for (idx, row) in snap.grid.iter().enumerate() {
-            let mut b = Vec::with_capacity(row.len() + 4);
-            encode_row_binary(row, &mut b);
-            if last_rows[idx] != b {
-                last_rows[idx] = b.clone();
-                changed.push((idx as u16, b));
+            row_scratch.clear();
+            encode_row_binary(row, &mut row_scratch);
+            if last_rows[idx] != row_scratch {
+                last_rows[idx].clear();
+                last_rows[idx].extend_from_slice(&row_scratch);
+                changed.push((idx as u16, row_scratch.clone()));
             }
         }
         if changed.is_empty() && cur == *last_cur {
@@ -902,6 +1094,11 @@ async fn handle_pty_client(
                     Ok(frame) => match frame.frame_type {
                         PtyFrameType::PtyInput => {
                             let _ = pty_manager.write_input(&attach.seat_id, &frame.payload);
+                        }
+                        PtyFrameType::PtyPaste => {
+                            if let Ok(text) = std::str::from_utf8(&frame.payload) {
+                                let _ = pty_manager.write_paste(&attach.seat_id, text);
+                            }
                         }
                         PtyFrameType::PtyResize if frame.payload.len() == 4 => {
                             let cols = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
@@ -952,26 +1149,112 @@ async fn handle_pty_client(
                 match ev {
                     Ok(PtyEvent::Output(bytes)) => {
                         if raw_mode {
+                            let mut coalesced = bytes;
+                            let mut pending_clip: Vec<String> = Vec::new();
+                            let mut exited_code: Option<Option<i32>> = None;
+                            while coalesced.len() < 65536 {
+                                match rx.try_recv() {
+                                    Ok(PtyEvent::Output(more)) => coalesced.extend_from_slice(&more),
+                                    Ok(PtyEvent::ClipboardWrite(t)) => pending_clip.push(t),
+                                    Ok(PtyEvent::Exited(c)) => {
+                                        exited_code = Some(c);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
                             let frame = PtyFrame {
                                 frame_type: PtyFrameType::PtyOutput,
                                 flags: 0,
                                 stream_id: 1,
-                                payload: bytes,
+                                payload: coalesced,
                             };
                             writer.write_all(&frame.encode()?).await?;
-                            writer.flush().await?;
-                        } else if last_flush.elapsed() >= std::time::Duration::from_millis(8) {
-                            // 0ms first-chunk latency: flush immediately if idle >= 8ms!
-                            if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
-                                && let Some(f) = emit_diff_or_snap(&s, &mut last_rows_bin, &mut last_cursor, &mut last_dims)
-                            {
-                                writer.write_all(&f.encode()?).await?;
-                                writer.flush().await?;
+                            for t in pending_clip {
+                                let cf = PtyFrame {
+                                    frame_type: PtyFrameType::ClipboardWrite,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: t.into_bytes(),
+                                };
+                                if let Ok(enc) = cf.encode() {
+                                    let _ = writer.write_all(&enc).await;
+                                }
                             }
-                            last_flush = std::time::Instant::now();
-                            dirty = false;
+                            writer.flush().await?;
+                            if let Some(code) = exited_code {
+                                let eof = PtyFrame {
+                                    frame_type: PtyFrameType::StreamEof,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: serde_json::to_vec(&json!({"reason":"process_exited","exit_code":code}))?,
+                                };
+                                let _ = writer.write_all(&eof.encode()?).await;
+                                let _ = writer.flush().await;
+                                break;
+                            }
                         } else {
-                            dirty = true;
+                            // Drain any already-queued burst chunks before snapshotting (eliminates redundant diffs!)
+                            let mut exited_code: Option<Option<i32>> = None;
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(PtyEvent::Output(_)) => {}
+                                    Ok(PtyEvent::ClipboardWrite(t)) => {
+                                        let cf = PtyFrame {
+                                            frame_type: PtyFrameType::ClipboardWrite,
+                                            flags: 0,
+                                            stream_id: 1,
+                                            payload: t.into_bytes(),
+                                        };
+                                        if let Ok(enc) = cf.encode() {
+                                            let _ = writer.write_all(&enc).await;
+                                        }
+                                    }
+                                    Ok(PtyEvent::Exited(c)) => {
+                                        exited_code = Some(c);
+                                        break;
+                                    }
+                                    Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            if exited_code.is_some()
+                                || last_flush.elapsed() >= std::time::Duration::from_millis(8)
+                            {
+                                if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
+                                    && let Some(f) = emit_diff_or_snap(&s, &mut last_rows_bin, &mut last_cursor, &mut last_dims)
+                                {
+                                    writer.write_all(&f.encode()?).await?;
+                                    writer.flush().await?;
+                                }
+                                last_flush = std::time::Instant::now();
+                                dirty = false;
+                            } else {
+                                dirty = true;
+                            }
+                            if let Some(code) = exited_code {
+                                let eof = PtyFrame {
+                                    frame_type: PtyFrameType::StreamEof,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: serde_json::to_vec(&json!({"reason":"process_exited","exit_code":code}))?,
+                                };
+                                let _ = writer.write_all(&eof.encode()?).await;
+                                let _ = writer.flush().await;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(PtyEvent::ClipboardWrite(text)) => {
+                        let clip_frame = PtyFrame {
+                            frame_type: PtyFrameType::ClipboardWrite,
+                            flags: 0,
+                            stream_id: 1,
+                            payload: text.into_bytes(),
+                        };
+                        if let Ok(enc) = clip_frame.encode() {
+                            let _ = writer.write_all(&enc).await;
+                            let _ = writer.flush().await;
                         }
                     }
                     Ok(PtyEvent::Exited(code)) => {
@@ -1169,5 +1452,37 @@ mod tests {
             .flat_map(|r| r.iter().map(|c| c.text.as_str()))
             .collect();
         assert!(back_txt.contains("LINE_60"));
+    }
+
+    #[test]
+    fn protocol_scanner_extracts_osc52_and_tracks_bracketed_paste() {
+        let mut scanner = OutputProtocolScanner::default();
+        let bp = AtomicBool::new(false);
+
+        // DECSET 2004 split across two chunks
+        let w1 = scanner.feed(b"hello \x1b[?20", &bp);
+        assert!(w1.is_empty());
+        assert!(!bp.load(Ordering::Relaxed));
+        let w2 = scanner.feed(b"04h world", &bp);
+        assert!(w2.is_empty());
+        assert!(bp.load(Ordering::Relaxed));
+
+        // OSC 52 BEL write split across chunks + query ignored
+        let w3 = scanner.feed(b"pre\x1b]52;c;aGVs", &bp);
+        assert!(w3.is_empty());
+        let w4 = scanner.feed(b"bG8=\x07\x1b]52;c;?\x07", &bp);
+        assert_eq!(w4, vec!["hello".to_string()]);
+
+        // OSC 52 ST terminator write + DECRST 2004
+        let w5 = scanner.feed(b"\x1b]52;c;d29ybGQ=\x1b\\\x1b[?2004l", &bp);
+        assert_eq!(w5, vec!["world".to_string()]);
+        assert!(!bp.load(Ordering::Relaxed));
+
+        // format_paste_bytes respects mode 2004 & sanitizes embedded end-bracket
+        assert_eq!(
+            format_paste_bytes("a\x1b[201~b", true),
+            b"\x1b[200~a [201~b\x1b[201~"
+        );
+        assert_eq!(format_paste_bytes("line1\r\nline2", false), b"line1\rline2");
     }
 }

@@ -571,7 +571,7 @@ async fn dispatch(
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
             let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
             let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("sh");
+            let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("");
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
             match session::open_pane(&data, &state.pty, workspace_id, tab_id, cwd, program) {
                 Ok(v) => jsonrpc_ok(id, v),
@@ -700,6 +700,18 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
             }
         }
+        (ClientRole::Control, "session.pane.respawn") => {
+            let target = params
+                .get("target")
+                .or_else(|| params.get("seat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::respawn_pane(&data, &state.pty, target) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
         (ClientRole::Control, "session.pane.move") => {
             let target = params
                 .get("target")
@@ -710,6 +722,16 @@ async fn dispatch(
             let direction = params.get("direction").and_then(|v| v.as_str());
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
             match session::move_pane(&data, target, target_ws, direction) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "session.focus") => {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+            let tab_id = params.get("tab_id").and_then(|v| v.as_str());
+            let pane_id = params.get("pane_id").and_then(|v| v.as_str());
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match session::focus_pane(&data, workspace_id, tab_id, pane_id) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }

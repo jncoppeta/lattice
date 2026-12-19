@@ -62,6 +62,10 @@ pub enum PtyFrameType {
     StreamEof = 0x08,
     Error = 0x09,
     PtyScroll = 0x0A,
+    /// Child-pane OSC 52 clipboard write forwarded up to attached TUI clients (UTF-8 payload).
+    ClipboardWrite = 0x0B,
+    /// Smart clipboard paste: daemon checks live DECSET 2004 bracketed-paste mode and sanitizes payload.
+    PtyPaste = 0x0C,
 }
 
 impl TryFrom<u8> for PtyFrameType {
@@ -78,6 +82,8 @@ impl TryFrom<u8> for PtyFrameType {
             0x08 => Ok(Self::StreamEof),
             0x09 => Ok(Self::Error),
             0x0A => Ok(Self::PtyScroll),
+            0x0B => Ok(Self::ClipboardWrite),
+            0x0C => Ok(Self::PtyPaste),
             other => Err(IpcError::UnknownFrameType(other)),
         }
     }

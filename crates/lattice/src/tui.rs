@@ -1,10 +1,9 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -15,282 +14,38 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use lattice_core::terminal::{ScreenSnapshot, TerminalColor};
+use lattice_core::terminal::ScreenSnapshot;
 use lattice_ipc::{
     ControlClient, PtyFrame, PtyFrameType, ScreenDiffPacket, decode_screen_diff_binary,
     decode_screen_snapshot_binary,
 };
+use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::{Frame, Terminal};
+use ratatui::layout::Rect;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::process::Command;
 use tokio::sync::{Notify, mpsc};
 
-use crate::graph_widget::{GraphHitBox, render_visual_graph};
 use crate::theme::{THEMES, ThemePalette, theme_by_id};
-
-const ORCHESTRATOR_SEAT_ID: &str = "orchestrator:main";
-const PROVIDER_CHOICES: &[&str] = &["codex", "opencode", "claude", "agy", "mock"];
-const AUTH_MODE_CHOICES: &[&str] = &["subscription", "endpoint"];
-const WIRE_API_CHOICES: &[&str] = &["responses", "chat", "anthropic", "opencode"];
-const ANIM_CHOICES: &[&str] = &["smooth", "subtle", "off"];
-
-const RETENTION_CHOICES: &[u64] = &[30, 90, 365, 0];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsSection {
-    General,
-    Endpoints,
-    Harnesses,
-    Schedules,
-    Traces,
-}
-
-impl SettingsSection {
-    pub fn next(self) -> Self {
-        match self {
-            Self::General => Self::Endpoints,
-            Self::Endpoints => Self::Harnesses,
-            Self::Harnesses => Self::Schedules,
-            Self::Schedules => Self::Traces,
-            Self::Traces => Self::General,
-        }
-    }
-    pub fn prev(self) -> Self {
-        match self {
-            Self::General => Self::Traces,
-            Self::Endpoints => Self::General,
-            Self::Harnesses => Self::Endpoints,
-            Self::Schedules => Self::Harnesses,
-            Self::Traces => Self::Schedules,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetricsGroupBy {
-    ByRun,
-    ByBundle,
-}
-
-impl MetricsGroupBy {
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::ByRun => Self::ByBundle,
-            Self::ByBundle => Self::ByRun,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ByRun => "Runs",
-            Self::ByBundle => "Bundles",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetricsSort {
-    Tokens,
-    Latency,
-    ToolCalls,
-    Recent,
-}
-
-impl MetricsSort {
-    pub const ALL: [MetricsSort; 4] = [
-        MetricsSort::Tokens,
-        MetricsSort::Latency,
-        MetricsSort::ToolCalls,
-        MetricsSort::Recent,
-    ];
-
-    pub fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Tokens => "Tokens",
-            Self::Latency => "Latency",
-            Self::ToolCalls => "Tools",
-            Self::Recent => "Recent",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavTab {
-    Orchestrator,
-    Graph,
-    Catalog,
-    Metrics,
-    Memory,
-    Settings,
-}
-
-impl NavTab {
-    pub const ALL: [NavTab; 6] = [
-        NavTab::Orchestrator,
-        NavTab::Graph,
-        NavTab::Catalog,
-        NavTab::Metrics,
-        NavTab::Memory,
-        NavTab::Settings,
-    ];
-
-    pub fn index(self) -> usize {
-        Self::ALL.iter().position(|&t| t == self).unwrap_or(0)
-    }
-
-    pub fn next(self) -> Self {
-        Self::ALL[(self.index() + 1) % Self::ALL.len()]
-    }
-
-    pub fn prev(self) -> Self {
-        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GraphFocus {
-    Sidebar,
-    Canvas,
-    LiveAgentPane,
-}
-
-#[derive(Debug, Clone)]
-pub enum SidebarEntry {
-    Run {
-        run_idx: usize,
-        run_id: String,
-        label: String,
-        status: String,
-        done_count: usize,
-        total_count: usize,
-        collapsed: bool,
-    },
-    Task {
-        run_idx: usize,
-        run_id: String,
-        label: String,
-        status: String,
-        tool_icon: Option<String>,
-        seat_id: Option<String>,
-        child_run_id: Option<String>,
-        is_last: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentPaneView {
-    LivePty,
-    Transcript,
-    Traces,
-}
-
-impl AgentPaneView {
-    pub fn next(self) -> Self {
-        match self {
-            Self::LivePty => Self::Transcript,
-            Self::Transcript => Self::Traces,
-            Self::Traces => Self::LivePty,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatalogView {
-    Blueprint,
-    GraphPreview,
-    SpecYaml,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModalMode {
-    None,
-    Help,
-    LaunchBundle {
-        bundle_id: String,
-        version: Option<String>,
-        harness_idx: usize,
-        input_field: usize, // 0 = task, 1 = repo
-        prompt_text: String,
-        repo_path: String,
-    },
-    RenameBundle {
-        bundle_id: String,
-        version: Option<String>,
-        new_name: String,
-    },
-    EscalationReply {
-        record_id: String,
-        question: String,
-        answer: String,
-    },
-    SwapHarness {
-        seat_id: String,
-        harness_idx: usize,
-    },
-    Search {
-        query: String,
-        results: Vec<Value>,
-    },
-    ConfirmDeleteRun {
-        run_id: String,
-        label: String,
-        status: String,
-    },
-    ConfirmDeleteBundle {
-        bundle_id: String,
-        version: Option<String>,
-        name: String,
-    },
-    AddEndpoint {
-        field: usize, // 0=id, 1=base_url, 2=wire_api, 3=api_key_env, 4=provider_name
-        id: String,
-        base_url: String,
-        wire_api_idx: usize,
-        api_key_env: String,
-        provider_name: String,
-    },
-    AddHarnessProfile {
-        field: usize, // 0=name, 1=provider, 2=auth_mode, 3=endpoint, 4=model, 5=native_profile
-        name: String,
-        provider_idx: usize,
-        auth_mode_idx: usize,
-        endpoint_idx: usize,
-        model: String,
-        native_profile: String,
-    },
-    EditOrchestratorModel {
-        model: String,
-    },
-    Inbox {
-        selected_idx: usize,
-    },
-    AddMemory {
-        field: usize,
-        scope_idx: usize,
-        category_idx: usize,
-        scope_key: String,
-        title: String,
-        content: String,
-    },
-    AddSchedule {
-        field: usize,
-        name: String,
-        bundle_id: String,
-        cron_expr: String,
-        enabled: bool,
-    },
-}
+pub use crate::tui_clipboard::base64_encode;
+use crate::tui_clipboard::{
+    ClipboardContent, InputPauseHandle, detect_dropped_image_file, has_local_gui_display,
+    mime_to_ext, read_client_clipboard, stage_clipboard_image_local, write_clipboard,
+};
+use crate::tui_config::{
+    AgentPanelSort, PaneBordersMode, StatusIndicatorStyle, ToastDelivery, TuiConfig,
+    load_tui_config, save_tui_config,
+};
+use crate::tui_layout::{
+    FocusDir, SplitAxis, SplitDirection, SplitNode, find_neighbor, reconcile_tree,
+};
+use crate::tui_mesh::{
+    bus_rpc_call, fetch_all_machines, fetch_multi_machine_state, machine_code_for, pane_key,
+    slugify_machine, spawn_remote_pane_worker, split_pane_key,
+};
+use crate::tui_render::{draw_tui, normalize_selection};
 
 pub struct TuiLaunchOptions {
     pub runtime_dir: PathBuf,
@@ -299,512 +54,2086 @@ pub struct TuiLaunchOptions {
     pub auto_start: bool,
 }
 
-pub struct TuiApp {
-    pub tab: NavTab,
-    pub nav_focused: bool,
-    pub tick: u64,
-    pub ctrl_b_prefix: bool,
+#[derive(Debug, Clone, Default)]
+pub struct SessionView {
+    pub workspaces: Vec<WorkspaceView>,
+    pub active_workspace: usize,
+}
 
-    // Persisted settings & active theme
-    pub settings: Value,
-    pub theme: ThemePalette,
-    pub settings_section: SettingsSection,
-    pub settings_idx: usize,
-    pub endpoint_idx: usize,
-    pub harness_profile_idx: usize,
-    pub settings_tab_hitboxes: Vec<(Rect, SettingsSection)>,
-    pub orch_profile_catalog: Option<Value>,
+#[derive(Debug, Clone)]
+pub struct WorkspaceView {
+    pub id: String,
+    pub name: String,
+    pub cwd: String,
+    pub tabs: Vec<TabView>,
+    pub active_tab: usize,
+}
 
-    // Daemon & Orchestrator PTY status
-    pub daemon_info: Value,
-    pub orchestrator: Value,
-    pub orch_sidebar_open: bool,
-    pub orch_sidebar_focused: bool,
-    pub orch_sidebar_idx: usize,
-    pub orch_sidebar_hitboxes: Vec<(Rect, usize, String)>,
+#[derive(Debug, Clone)]
+pub struct TabView {
+    pub id: String,
+    pub name: String,
+    pub panes: Vec<PaneView>,
+    pub focused: usize,
+}
 
-    // Bundle Catalog (Tab 3)
+#[derive(Debug, Clone)]
+pub struct PaneView {
+    pub id: String,
+    #[allow(dead_code)]
+    pub seat_id: String,
+    pub name: String,
+    pub cwd: String,
+    pub program: String,
+}
+
+/// A pane from another machine (or workspace) pinned side-by-side inside the current tab's split layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedSplitPane {
+    pub machine_id: String,
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub pane_id: String,
+    #[allow(dead_code)]
+    pub seat_id: String,
+}
+
+/// Resolved metadata for any pane rendered in the main split viewport (native or pinned remote).
+#[derive(Debug, Clone)]
+pub struct RenderedPaneMeta {
+    pub key: String,
+    pub machine_id: String,
+    #[allow(dead_code)]
+    pub machine_slug: String,
+    #[allow(dead_code)]
+    pub is_remote: bool,
+    pub is_pinned: bool,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub tab_id: String,
+    pub tab_name: String,
+    pub pane_id: String,
+    #[allow(dead_code)]
+    pub seat_id: String,
+    pub label: String,
+    #[allow(dead_code)]
+    pub cwd: String,
+    pub program: String,
+    pub agent_kind: Option<String>,
+    pub state: AgentState,
+    pub short_target: String,     // e.g. `m1:w1:t2:p2` or `m2:w1:t1:p1`
+    pub canonical_target: String, // e.g. `ai-server:w1:t2:p2` or `laptop:w1:t1:p1`
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgentState {
+    Blocked,
+    Working,
+    Done,
+    Idle,
+    Unknown,
+    None,
+}
+
+impl AgentState {
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "blocked" | "needs_attention" | "approval" | "waiting" => Self::Blocked,
+            "working" | "running" | "busy" | "active" => Self::Working,
+            "done" | "completed" | "finished" => Self::Done,
+            "idle" | "ready" => Self::Idle,
+            "unknown" => Self::Unknown,
+            _ => Self::None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::Working => "working",
+            Self::Done => "done",
+            Self::Idle => "idle",
+            Self::Unknown => "unknown",
+            Self::None => "shell",
+        }
+    }
+
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::Blocked => 0,
+            Self::Working => 1,
+            Self::Done => 2,
+            Self::Idle => 3,
+            Self::Unknown => 4,
+            Self::None => 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentLifecycle {
+    pub was_working: bool,
+    pub done_unseen: bool,
+    pub idle_streak: u8,
+    pub last_working_at: Option<Instant>,
+}
+
+impl Default for AgentLifecycle {
+    fn default() -> Self {
+        Self {
+            was_working: false,
+            done_unseen: false,
+            idle_streak: 0,
+            last_working_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentInfo {
+    pub machine_id: String,
+    pub machine_code: String,
+    pub machine_index: usize,
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub pane_id: String,
+    pub pane_key: String,
+    pub agent_kind: String,
+    pub state: AgentState,
+    #[allow(dead_code)]
+    pub short_target: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MachineInfo {
+    pub id: String,
+    pub code: String,
+    pub index: usize,
+    pub slug: String,
+    pub label: String,
+    pub mode: String,
+    pub status: String,
+    pub latency_ms: Option<u64>,
+    pub is_local: bool,
+}
+
+impl MachineInfo {
+    /// Immutable machine pill label: `m7k2:ai-server`, `m3x9:laptop`, etc.
+    pub fn tag(&self) -> String {
+        format!("{}:{}", self.code, self.slug)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.is_local || self.status == "connected"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateEntityKind {
+    Workspace,
+    Tab,
+    SplitRight,
+    SplitLeft,
+    SplitDown,
+    SplitUp,
+    Agent,
+}
+
+pub const CREATE_ENTITIES: &[CreateEntityKind] = &[
+    CreateEntityKind::Workspace,
+    CreateEntityKind::Tab,
+    CreateEntityKind::Agent,
+    CreateEntityKind::SplitRight,
+    CreateEntityKind::SplitLeft,
+    CreateEntityKind::SplitDown,
+    CreateEntityKind::SplitUp,
+];
+
+impl CreateEntityKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "+ workspace",
+            Self::Tab => "+ tab",
+            Self::Agent => "+ agent",
+            Self::SplitRight => "→ split right",
+            Self::SplitLeft => "← split left",
+            Self::SplitDown => "↓ split down",
+            Self::SplitUp => "↑ split up",
+        }
+    }
+
+    pub fn is_split(self) -> bool {
+        matches!(
+            self,
+            Self::SplitRight | Self::SplitLeft | Self::SplitDown | Self::SplitUp
+        )
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Workspace => "^b N",
+            Self::Tab => "^b c",
+            Self::Agent => "^b a",
+            Self::SplitRight => "^b v",
+            Self::SplitLeft => "^b V",
+            Self::SplitDown => "^b -",
+            Self::SplitUp => "^b _",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchPlacement {
+    NewTab,
+    SplitVertical,
+    SplitHorizontal,
+    CurrentPane,
+}
+
+pub const LAUNCH_PLACEMENTS: &[LaunchPlacement] = &[
+    LaunchPlacement::NewTab,
+    LaunchPlacement::SplitVertical,
+    LaunchPlacement::SplitHorizontal,
+    LaunchPlacement::CurrentPane,
+];
+
+impl LaunchPlacement {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NewTab => "new tab",
+            Self::SplitVertical => "split vertical",
+            Self::SplitHorizontal => "split horizontal",
+            Self::CurrentPane => "current pane",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = LAUNCH_PLACEMENTS.iter().position(|p| *p == self).unwrap_or(0);
+        LAUNCH_PLACEMENTS[(i + 1) % LAUNCH_PLACEMENTS.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let i = LAUNCH_PLACEMENTS.iter().position(|p| *p == self).unwrap_or(0);
+        LAUNCH_PLACEMENTS[(i + LAUNCH_PLACEMENTS.len() - 1) % LAUNCH_PLACEMENTS.len()]
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GitInfo {
+    pub branch: String,
+    pub dirty: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiMode {
+    Normal,
+    Prefix,
+    Navigate,
+    Resize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Theme,
+    Indicators,
+    Sound,
+    Toasts,
+    Integrations,
+    Behavior,
+}
+
+pub const SETTINGS_TABS: &[SettingsTab] = &[
+    SettingsTab::Theme,
+    SettingsTab::Indicators,
+    SettingsTab::Sound,
+    SettingsTab::Toasts,
+    SettingsTab::Integrations,
+    SettingsTab::Behavior,
+];
+
+impl SettingsTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Theme => "theme",
+            Self::Indicators => "indicators",
+            Self::Sound => "sound",
+            Self::Toasts => "toasts",
+            Self::Integrations => "integrations",
+            Self::Behavior => "behavior",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = SETTINGS_TABS.iter().position(|t| *t == self).unwrap_or(0);
+        SETTINGS_TABS[(idx + 1) % SETTINGS_TABS.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = SETTINGS_TABS.iter().position(|t| *t == self).unwrap_or(0);
+        SETTINGS_TABS[(idx + SETTINGS_TABS.len() - 1) % SETTINGS_TABS.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GotoFilter {
+    All,
+    Blocked,
+    Working,
+    Idle,
+    Done,
+}
+
+impl GotoFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Blocked => "blocked",
+            Self::Working => "working",
+            Self::Idle => "idle",
+            Self::Done => "done",
+        }
+    }
+
+    pub fn matches(self, st: AgentState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Blocked => st == AgentState::Blocked,
+            Self::Working => st == AgentState::Working,
+            Self::Idle => st == AgentState::Idle,
+            Self::Done => st == AgentState::Done,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DragResizeState {
+    Sidebar,
+    SplitBorder {
+        tab_key: String,
+        path: Vec<bool>,
+        axis: SplitAxis,
+        container: Rect,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformTab {
+    Memory,
+    DagsAndRuns,
+    Bundles,
+    Watches,
+    Schedules,
+    Approvals,
+    TracesMetrics,
+    ModelsHarnesses,
+    EvalsSystem,
+}
+
+pub const PLATFORM_TABS: &[PlatformTab] = &[
+    PlatformTab::Memory,
+    PlatformTab::DagsAndRuns,
+    PlatformTab::Bundles,
+    PlatformTab::Watches,
+    PlatformTab::Schedules,
+    PlatformTab::Approvals,
+    PlatformTab::TracesMetrics,
+    PlatformTab::ModelsHarnesses,
+    PlatformTab::EvalsSystem,
+];
+
+impl PlatformTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::DagsAndRuns => "dags",
+            Self::Bundles => "bundles",
+            Self::Watches => "watches",
+            Self::Schedules => "cron",
+            Self::Approvals => "approvals",
+            Self::TracesMetrics => "metrics",
+            Self::ModelsHarnesses => "models",
+            Self::EvalsSystem => "system",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = PLATFORM_TABS.iter().position(|t| *t == self).unwrap_or(0);
+        PLATFORM_TABS[(i + 1) % PLATFORM_TABS.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let i = PLATFORM_TABS.iter().position(|t| *t == self).unwrap_or(0);
+        PLATFORM_TABS[(i + PLATFORM_TABS.len() - 1) % PLATFORM_TABS.len()]
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlatformData {
+    pub memory_enabled: bool,
+    pub memories: Vec<Value>,
     pub bundles: Vec<Value>,
-    pub selected_bundle_idx: usize,
-    pub selected_bundle_detail: Option<Value>,
-    pub catalog_view: CatalogView,
-    pub catalog_spec_scroll: u16,
-    pub catalog_blueprint_hitbox: Option<Rect>,
-    pub catalog_graph_hitbox: Option<Rect>,
-    pub catalog_spec_hitbox: Option<Rect>,
-
-    // Execution Graph (Tab 2) — sub-tabbed by runs + clickable into live agent Seat panes
-    pub runs: Vec<Value>,
-    pub last_seen_top_run_id: Option<String>,
-    pub run_stack: Vec<String>,
-    pub selected_run_idx: usize,
-    pub selected_run_id: Option<String>,
-    pub graph: Option<Value>,
-    pub graph_focus: GraphFocus,
-    pub selected_node_idx: usize,
-    pub open_agent_seat_id: Option<String>,
-    pub agent_pane_view: AgentPaneView,
-    pub agent_transcripts: Vec<Value>,
-    pub agent_scroll: u16,
-
-    // Active PTY stream (either orchestrator:main OR open_agent_seat_id)
-    pub pty_snapshot: Option<ScreenSnapshot>,
-    pub pty_alive: bool,
-    pub pty_vt_engine: Option<String>,
-    pub last_pty_inner_size: (u16, u16),
-    pub last_pty_connect_attempt: Option<Instant>,
-    pub pty_inner_rect: Option<Rect>,
-    pub pty_select_anchor: Option<(u16, u16)>,
-    pub pty_select_end: Option<(u16, u16)>,
-    pub pty_selecting: bool,
-    pub mouse_capture_enabled: bool,
-
-    // Inbox (Escalations & Approvals), Metrics, Memory, Schedules & Diagnostic Traces
+    pub default_bundle: Option<String>,
+    pub selected_graph: Option<Value>,
+    pub watches_global: bool,
+    pub watches: Vec<Value>,
+    pub cron_enabled: bool,
+    pub schedules: Vec<Value>,
     pub escalations: Vec<Value>,
     pub approvals: Vec<Value>,
+    pub metrics: Value,
     pub traces: Vec<Value>,
-    pub trace_scroll: u16,
-    pub memories: Vec<Value>,
-    pub memory_scope_filter: Option<String>,
-    pub memory_kind_filter: Option<String>,
-    pub memory_search: String,
-    pub memory_searching: bool,
-    pub memory_idx: usize,
-    pub memory_scope_hitboxes: Vec<(Rect, Option<String>)>,
-    pub memory_kind_hitboxes: Vec<(Rect, Option<String>)>,
-    pub schedules: Vec<Value>,
-    pub schedule_idx: usize,
-    pub metrics_group_by: MetricsGroupBy,
-    pub metrics_sort: MetricsSort,
-    pub metrics_bundle_idx: usize,
-    pub metrics_ledger_idx: usize,
-    pub metrics_ledger_scroll: usize,
-    pub metrics_focus_ledger: bool,
-    pub metrics_bundle_hitboxes: Vec<(Rect, usize)>,
-    pub metrics_group_hitboxes: Vec<(Rect, MetricsGroupBy)>,
-    pub metrics_sort_hitboxes: Vec<(Rect, MetricsSort)>,
-    pub metrics_ledger_hitboxes: Vec<(Rect, usize, String)>,
-    pub metrics_ledger_rect: Option<Rect>,
+    pub orchestrator: Value,
+    pub endpoints: Vec<Value>,
+    pub harnesses: Vec<Value>,
+    pub system_info: Value,
+    pub last_eval: Option<Value>,
+}
 
-    // Clickable hitboxes refreshed every frame
-    pub nav_hitboxes: Vec<(Rect, NavTab)>,
-    pub inbox_hitbox: Option<Rect>,
-    pub top_copy_hitbox: Option<Rect>,
-    pub detach_hitbox: Option<Rect>,
-    pub collapsed_runs: HashSet<String>,
-    pub sidebar_selected_idx: usize,
-    pub sidebar_scroll: usize,
-    pub sidebar_hitboxes: Vec<(Rect, SidebarEntry)>,
-    pub sidebar_cancel_hitbox: Option<Rect>,
-    pub sidebar_delete_hitbox: Option<Rect>,
-    pub graph_hitboxes: Vec<GraphHitBox>,
-    pub agent_back_hitbox: Option<Rect>,
-    pub agent_toggle_hitbox: Option<Rect>,
-    pub agent_takeover_hitbox: Option<Rect>,
-    pub agent_swap_hitbox: Option<Rect>,
-    pub agent_copy_hitbox: Option<Rect>,
-    pub agent_finish_hitbox: Option<Rect>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    // Platform & Orchestration
+    Memory,
+    DagsAndRuns,
+    Bundles,
+    Watches,
+    Schedules,
+    Approvals,
+    // Observability & Models
+    TracesMetrics,
+    ModelsHarnesses,
+    EvalsSystem,
+    // Host & TUI
+    Machines,
+    Themes,
+    Settings,
+    Keybinds,
+    ReloadConfig,
+    Detach,
+}
 
-    pub modal: ModalMode,
-    pub status_banner: String,
-    pub default_repo: String,
+impl MenuAction {
+    pub const ALL: &'static [MenuAction] = &[
+        MenuAction::Memory,
+        MenuAction::DagsAndRuns,
+        MenuAction::Bundles,
+        MenuAction::Watches,
+        MenuAction::Schedules,
+        MenuAction::Approvals,
+        MenuAction::TracesMetrics,
+        MenuAction::ModelsHarnesses,
+        MenuAction::EvalsSystem,
+        MenuAction::Machines,
+        MenuAction::Themes,
+        MenuAction::Settings,
+        MenuAction::Keybinds,
+        MenuAction::ReloadConfig,
+        MenuAction::Detach,
+    ];
+
+    pub fn section(self) -> &'static str {
+        match self {
+            Self::Memory
+            | Self::DagsAndRuns
+            | Self::Bundles
+            | Self::Watches
+            | Self::Schedules
+            | Self::Approvals => "ORCHESTRATION",
+            Self::TracesMetrics | Self::ModelsHarnesses | Self::EvalsSystem => "OBSERVABILITY",
+            Self::Machines
+            | Self::Themes
+            | Self::Settings
+            | Self::Keybinds
+            | Self::ReloadConfig
+            | Self::Detach => "TUI & HOST",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::DagsAndRuns => "dags & runs",
+            Self::Bundles => "bundles",
+            Self::Watches => "watches / loops",
+            Self::Schedules => "cron schedules",
+            Self::Approvals => "approvals",
+            Self::TracesMetrics => "traces & metrics",
+            Self::ModelsHarnesses => "models & harnesses",
+            Self::EvalsSystem => "evals & system",
+            Self::Machines => "machines",
+            Self::Themes => "themes",
+            Self::Settings => "settings",
+            Self::Keybinds => "keybinds",
+            Self::ReloadConfig => "reload config",
+            Self::Detach => "detach",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneContextAction {
+    LaunchAgent,
+    MessagePane,
+    SplitRight,
+    SplitLeft,
+    SplitDown,
+    SplitUp,
+    PinPeerPane,
+    RenamePane,
+    ZoomPane,
+    Paste,
+    CopyViewport,
+    CopyTarget,
+    ClosePane,
+}
+
+impl PaneContextAction {
+    pub const ALL: &'static [PaneContextAction] = &[
+        PaneContextAction::LaunchAgent,
+        PaneContextAction::MessagePane,
+        PaneContextAction::SplitRight,
+        PaneContextAction::SplitLeft,
+        PaneContextAction::SplitDown,
+        PaneContextAction::SplitUp,
+        PaneContextAction::PinPeerPane,
+        PaneContextAction::RenamePane,
+        PaneContextAction::ZoomPane,
+        PaneContextAction::Paste,
+        PaneContextAction::CopyViewport,
+        PaneContextAction::CopyTarget,
+        PaneContextAction::ClosePane,
+    ];
+
+    pub fn label(self, is_pinned: bool) -> &'static str {
+        match self {
+            Self::LaunchAgent => "launch agent",
+            Self::MessagePane => "message pane",
+            Self::SplitRight => "split right │",
+            Self::SplitLeft => "split left │",
+            Self::SplitDown => "split down ─",
+            Self::SplitUp => "split up ─",
+            Self::PinPeerPane => {
+                if is_pinned {
+                    "unpin split"
+                } else {
+                    "pin peer pane"
+                }
+            }
+            Self::RenamePane => "rename pane",
+            Self::ZoomPane => "toggle zoom",
+            Self::Paste => "paste clipboard",
+            Self::CopyViewport => "copy viewport",
+            Self::CopyTarget => "copy target",
+            Self::ClosePane => {
+                if is_pinned {
+                    "unpin pane"
+                } else {
+                    "close pane"
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputAction {
+    NewTab {
+        machine_id: String,
+        workspace_id: String,
+    },
+    NewWorkspace {
+        machine_id: String,
+        cwd: String,
+    },
+    RenameWorkspace {
+        machine_id: String,
+        workspace_id: String,
+    },
+    RenameTab {
+        machine_id: String,
+        workspace_id: String,
+        tab_id: String,
+    },
+    RenamePane {
+        machine_id: String,
+        target: String,
+        pane_key: String,
+    },
+    AddMemory,
+    StartBundleRun {
+        bundle_id: String,
+    },
+    RespondEscalation {
+        record_id: String,
+    },
+}
+
+impl InputAction {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::NewTab { .. } => "new tab",
+            Self::NewWorkspace { .. } => "new workspace",
+            Self::RenameWorkspace { .. } => "rename workspace",
+            Self::RenameTab { .. } => "rename tab",
+            Self::RenamePane { .. } => "rename pane",
+            Self::AddMemory => "add memory (title: content)",
+            Self::StartBundleRun { .. } => "start bundle run (goal)",
+            Self::RespondEscalation { .. } => "respond to escalation",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    CloseWorkspace {
+        machine_id: String,
+        workspace_id: String,
+    },
+    CloseTab {
+        machine_id: String,
+        workspace_id: String,
+        tab_id: String,
+    },
+    ClosePane {
+        machine_id: String,
+        target: String,
+        pane_key: String,
+    },
+}
+
+impl ConfirmAction {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::CloseWorkspace { .. } => "Close workspace?",
+            Self::CloseTab { .. } => "Close tab?",
+            Self::ClosePane { .. } => "Close pane?",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalState {
+    None,
+    CreateNew {
+        entity_idx: usize,
+        machine_idx: usize,
+        focus_col: u8, // 0 = entity type, 1 = target host
+    },
+    QuickMessage {
+        target_idx: usize,
+        message: String,
+    },
+    SidebarMenu {
+        selected: usize,
+    },
+    PaneContextMenu {
+        pane_key: String,
+        is_pinned: bool,
+        x: u16,
+        y: u16,
+        selected: usize,
+    },
+    Keybinds {
+        filter: String,
+        filtering: bool,
+        scroll: usize,
+    },
+    Goto {
+        query: String,
+        searching: bool,
+        filter: GotoFilter,
+        selected: usize,
+    },
+    Settings {
+        tab: SettingsTab,
+        selected: usize,
+    },
+    Input {
+        action: InputAction,
+        value: String,
+        replace_on_type: bool,
+    },
+    Confirm {
+        action: ConfirmAction,
+        detail: String,
+    },
+    LaunchAgent {
+        selected: usize,
+        placement: LaunchPlacement,
+        machine_id: String,
+        label: String,
+        editing_label: bool,
+    },
+    Machines {
+        selected: usize,
+    },
+    PlatformHub {
+        tab: PlatformTab,
+        selected: usize,
+        filter: String,
+        filtering: bool,
+    },
+}
+
+pub struct KeybindEntry {
+    pub section: &'static str,
+    pub keys: &'static str,
+    pub desc: &'static str,
+}
+
+pub const KEYBIND_ENTRIES: &[KeybindEntry] = &[
+    // global & multi-machine
+    KeybindEntry { section: "global", keys: "ctrl+b", desc: "prefix mode" },
+    KeybindEntry { section: "global", keys: "prefix+space", desc: "create new (host × entity)" },
+    KeybindEntry { section: "global", keys: "prefix+/", desc: "message any pane / machine" },
+    KeybindEntry { section: "global", keys: "prefix+a", desc: "launch coding agent" },
+    KeybindEntry { section: "global", keys: "prefix+m", desc: "machines switcher" },
+    KeybindEntry { section: "global", keys: "prefix+g", desc: "go to switcher (all machines)" },
+    KeybindEntry { section: "global", keys: "prefix+b", desc: "toggle sidebar" },
+    KeybindEntry { section: "global", keys: "prefix+s", desc: "settings & themes" },
+    KeybindEntry { section: "global", keys: "prefix+?", desc: "keybinds" },
+    KeybindEntry { section: "global", keys: "prefix+shift+r", desc: "reload config" },
+    KeybindEntry { section: "global", keys: "prefix+o", desc: "jump to active / blocked agent" },
+    KeybindEntry { section: "global", keys: "prefix+shift+b", desc: "dags & bundle runs" },
+    KeybindEntry { section: "global", keys: "ctrl+q / prefix+q / d", desc: "detach & exit TUI" },
+    // navigation
+    KeybindEntry { section: "navigation", keys: "prefix+w", desc: "workspace navigate mode" },
+    KeybindEntry { section: "navigation", keys: "esc", desc: "back" },
+    KeybindEntry { section: "navigation", keys: "up / down", desc: "workspace list (navigate)" },
+    KeybindEntry { section: "navigation", keys: "h / j / k / l", desc: "move pane focus" },
+    KeybindEntry { section: "navigation", keys: "tab / shift+tab", desc: "cycle pane" },
+    KeybindEntry { section: "navigation", keys: "1..9", desc: "switch workspace (navigate)" },
+    // workspaces
+    KeybindEntry { section: "workspaces", keys: "prefix+shift+1..9", desc: "switch workspace 1-9 (Herdr)" },
+    KeybindEntry { section: "workspaces", keys: "prefix+shift+n", desc: "new workspace on target host" },
+    KeybindEntry { section: "workspaces", keys: "prefix+shift+w", desc: "rename workspace" },
+    KeybindEntry { section: "workspaces", keys: "prefix+shift+d", desc: "close workspace" },
+    KeybindEntry { section: "workspaces", keys: "prefix+{ / }", desc: "move workspace up / down" },
+    // tabs
+    KeybindEntry { section: "tabs", keys: "prefix+c", desc: "new tab" },
+    KeybindEntry { section: "tabs", keys: "prefix+shift+t", desc: "rename tab" },
+    KeybindEntry { section: "tabs", keys: "prefix+p / n", desc: "previous / next tab" },
+    KeybindEntry { section: "tabs", keys: "prefix+< / >", desc: "move tab left / right" },
+    KeybindEntry { section: "tabs", keys: "prefix+1..9", desc: "switch tab 1-9" },
+    KeybindEntry { section: "tabs", keys: "prefix+shift+x", desc: "close tab" },
+    // panes & splits
+    KeybindEntry { section: "panes", keys: "prefix+v / V", desc: "split right / split left" },
+    KeybindEntry { section: "panes", keys: "prefix+- / _", desc: "split down / split up" },
+    KeybindEntry { section: "panes", keys: "prefix+shift+s", desc: "pin peer machine pane in split" },
+    KeybindEntry { section: "panes", keys: "prefix+h / j / k / l", desc: "focus pane" },
+    KeybindEntry { section: "panes", keys: "prefix+tab / shift+tab", desc: "cycle pane" },
+    KeybindEntry { section: "panes", keys: "prefix+alt+1..9", desc: "focus agent 1-9 (Herdr)" },
+    KeybindEntry { section: "panes", keys: "prefix+shift+p", desc: "rename pane" },
+    KeybindEntry { section: "panes", keys: "prefix+x", desc: "close / unpin pane" },
+    KeybindEntry { section: "panes", keys: "prefix+z", desc: "zoom pane" },
+    KeybindEntry { section: "panes", keys: "prefix+r", desc: "resize mode" },
+    KeybindEntry { section: "panes", keys: "prefix+e", desc: "export scrollback (Herdr)" },
+    KeybindEntry { section: "panes", keys: "prefix+y / shift+y", desc: "copy viewport / m:w:t:p target" },
+    KeybindEntry { section: "panes", keys: "prefix+ctrl+k / K", desc: "clear pane screen" },
+    KeybindEntry { section: "panes", keys: "shift+pgup / pgdn", desc: "scroll pane history" },
+];
+
+#[derive(Debug, Clone)]
+pub struct GotoRow {
+    pub machine_id: String,
+    pub machine_code: String,
+    pub machine_slug: String,
+    pub machine_label: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub tab_id: String,
+    pub tab_name: String,
+    pub pane_id: String,
+    #[allow(dead_code)]
+    pub seat_id: String,
+    pub pane_key: String,
+    pub target: String,       // `w1:t2:p2`
+    pub short_target: String, // `m1:w1:t2:p2`
+    pub canonical_address: String, // `ai-server:w1:t2:p2`
+    pub display_label: String,
+    pub agent_or_kind: String,
+    pub state: AgentState,
+    pub state_label: String,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TreeHitAction {
+    ToggleMachine(String),
+    SelectMachine(String),
+    QuickAddWorkspace(String),
+    ToggleWorkspace(String, String),
+    SelectWorkspace(String, String),
+    QuickAddTab(String, String),
+    CloseWorkspace(String, String),
+    ToggleTab(String, String, String),
+    SelectTab(String, String, String),
+    QuickAddPane(String, String, String),
+    CloseTab(String, String, String),
+    SelectPane {
+        machine_id: String,
+        workspace_id: String,
+        tab_id: String,
+        pane_id: String,
+        seat_id: String,
+    },
+    ClosePane {
+        machine_id: String,
+        workspace_id: String,
+        tab_id: String,
+        pane_id: String,
+        seat_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalClickTarget {
+    Close,
+    Primary,
+    ClearInput,
+    CreateEntity(usize),
+    CreateMachine(usize),
+    QuickMsgTarget(usize),
+    SettingsTab(SettingsTab),
+    SettingsRow(usize),
+    GotoRow(usize),
+    LaunchHarness(usize),
+    LaunchPlacement(LaunchPlacement),
+    LaunchMachine(String),
+    MachineRow(usize),
+    PlatformTab(PlatformTab),
+    PlatformRow(usize),
+    PlatformAction(char),
+}
+
+#[derive(Debug, Clone)]
+pub struct PaneHit {
+    pub pane_key: String,
+    pub machine_id: String,
+    #[allow(dead_code)]
+    pub seat_id: String,
+    pub is_pinned: bool,
+    pub outer: Rect,
+    pub inner: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaneSelection {
+    pub pane_key: String,
+    pub anchor: (u16, u16),
+    pub end: (u16, u16),
+    pub dragging: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastState {
+    pub message: String,
+    pub is_clipboard: bool,
+    pub is_error: bool,
+    pub expires_at: Instant,
+}
+
+pub struct TuiApp {
+    pub config: TuiConfig,
+    pub theme: ThemePalette,
+    pub saved_theme_before_settings: Option<String>,
+    pub mode: TuiMode,
+    pub modal: ModalState,
+
+    // Multi-machine authoritative session store (`"local"`, `"tc1"`, ...)
+    pub sessions_by_machine: HashMap<String, SessionView>,
+    pub machines: Vec<MachineInfo>,
+    pub active_machine_id: String,
+    pub create_target_machine_id: String,
+    pub active_ws_by_machine: HashMap<String, usize>,
+    pub active_tab_by_ws: HashMap<String, usize>,
+
+    // Per-tab split layout trees & focus (keyed by `"{machine_id}:{ws_id}:{tab_id}"`; leaves are `pane_key`)
+    pub focused_pane_by_tab: HashMap<String, String>,
+    pub split_trees: HashMap<String, SplitNode>,
+    pub pinned_splits: HashMap<String, Vec<PinnedSplitPane>>,
+    pub zoomed_tabs: HashSet<String>,
+    pub local_pane_names: HashMap<String, String>,
+
+    // Collapsible sidebar tree state & live node filter
+    pub expanded_machines: HashSet<String>,
+    pub expanded_workspaces: HashSet<String>,
+    pub expanded_tabs: HashSet<String>,
+    pub agents_collapsed: bool,
+
+    // Live PTY screens & scroll states keyed by composite `pane_key(machine_id, seat_id)`
+    pub pty_snapshots: HashMap<String, ScreenSnapshot>,
+    pub pty_alive: HashMap<String, bool>,
+    pub pane_scroll_offsets: HashMap<String, usize>,
+
+    // Live agent metadata (keyed by `pane_key`), lifecycle hysteresis, screen-promoted harnesses, git & DAGs
+    pub agents_by_seat: HashMap<String, (String, AgentState, String)>,
+    pub agent_lifecycle: HashMap<String, AgentLifecycle>,
+    pub screen_promoted_harness: HashMap<String, String>,
+    pub git_by_cwd: HashMap<String, GitInfo>,
+    pub detected_integrations: Vec<(String, bool)>,
+    pub dag_summaries: Vec<(String, String)>,
+    pub bundle_runs: Vec<Value>,
+    pub platform: PlatformData,
+
+    // State & notifications
+    pub daemon_connected: bool,
+    pub spinner_tick: u8,
+    pub toast: Option<ToastState>,
+    pub last_attention_target: Option<(String, String, String, String)>, // (machine, ws, tab, pane)
+    pub last_click: Option<(Instant, u16, u16, u8)>,
+    pub last_tree_click: Option<(Instant, TreeHitAction)>,
+    pub last_ctrl_c: Option<Instant>,
+    pub last_user_activity: Instant,
+    pub clipboard_buffer: String,
+    pub input_pause: InputPauseHandle,
+    pub cached_control_token: Option<String>,
+    pub last_agent_scan: HashMap<String, Instant>,
+    pub selection: Option<PaneSelection>,
+    pub drag_resize: Option<DragResizeState>,
+    pub hostname: String,
+    pub last_window_title: String,
+
+    // Layout & mouse hitboxes (rebuilt every frame)
+    pub last_area: Rect,
+    pub pane_viewport: Rect,
+    pub is_mobile: bool,
+    pub sidebar_divider_x: Option<u16>,
+    pub split_dividers: Vec<(Vec<bool>, SplitAxis, Rect, Rect)>,
+    pub top_machine_hitboxes: Vec<(String, Rect)>,
+    pub top_sidebar_toggle_rect: Option<Rect>,
+    pub top_search_rect: Option<Rect>,
+    pub top_msg_rect: Option<Rect>,
+    pub sidebar_spawn_rect: Option<Rect>,
+    pub footer_themes_rect: Option<Rect>,
+    pub tree_hitboxes: Vec<(TreeHitAction, Rect)>,
+    pub agent_hitboxes: Vec<(String, String, String, String, Rect)>, // (machine, ws, tab, pane, rect)
+    pub tab_hitboxes: Vec<(usize, Rect)>,
+    pub pane_hitboxes: Vec<PaneHit>,
+    pub tab_plus_rect: Option<Rect>,
+    pub tab_pin_remote_rect: Option<Rect>,
+    pub sidebar_new_rect: Option<Rect>,
+    pub sidebar_adding_to_rect: Option<Rect>,
+    pub sidebar_menu_rect: Option<Rect>,
+    pub sidebar_msg_rect: Option<Rect>,
+    pub sidebar_sort_rect: Option<Rect>,
+    pub sidebar_agents_toggle_rect: Option<Rect>,
+    pub sidebar_collapse_rect: Option<Rect>,
+    pub mobile_switch_rect: Option<Rect>,
+    pub popover_rect: Option<Rect>,
+    pub popover_item_rects: Vec<(usize, Rect)>,
+    pub modal_hitboxes: Vec<(ModalClickTarget, Rect)>,
 }
 
 impl Default for TuiApp {
     fn default() -> Self {
-        let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".to_string());
+        let config = load_tui_config();
+        let theme = theme_by_id(&config.theme);
+        let hostname = detect_hostname();
+        let slug = slugify_machine(&hostname);
+        let local_code = machine_code_for(&slug);
+        let mut expanded_machines = HashSet::new();
+        expanded_machines.insert("local".to_string());
         Self {
-            tab: NavTab::Orchestrator,
-            nav_focused: false,
-            tick: 0,
-            ctrl_b_prefix: false,
-            settings: json!({
-                "theme": "midnight_cyan",
-                "orchestrator_harness": "codex",
-                "orchestrator_model": "default",
-                "orchestrator_reasoning_effort": "default",
-                "worker_harness_override": "default",
-                "animation_mode": "smooth",
-                "default_bundle": Value::Null,
-                "endpoints": [],
-                "harness_profiles": [
-                    { "name": "codex", "provider": "codex", "auth_mode": "subscription" },
-                    { "name": "opencode", "provider": "opencode", "auth_mode": "subscription" },
-                    { "name": "mock", "provider": "mock", "auth_mode": "subscription" }
-                ]
-            }),
-            theme: theme_by_id("midnight_cyan"),
-            settings_section: SettingsSection::General,
-            settings_idx: 0,
-            endpoint_idx: 0,
-            harness_profile_idx: 0,
-            settings_tab_hitboxes: Vec::new(),
-            orch_profile_catalog: None,
-            daemon_info: json!({}),
-            orchestrator: json!({ "harness": "codex", "status": "live_pty", "pty_alive": false }),
-            orch_sidebar_open: true,
-            orch_sidebar_focused: false,
-            orch_sidebar_idx: 0,
-            orch_sidebar_hitboxes: Vec::new(),
-            bundles: Vec::new(),
-            selected_bundle_idx: 0,
-            selected_bundle_detail: None,
-            catalog_view: CatalogView::Blueprint,
-            catalog_spec_scroll: 0,
-            catalog_blueprint_hitbox: None,
-            catalog_graph_hitbox: None,
-            catalog_spec_hitbox: None,
-            runs: Vec::new(),
-            last_seen_top_run_id: None,
-            run_stack: Vec::new(),
-            selected_run_idx: 0,
-            selected_run_id: None,
-            graph: None,
-            graph_focus: GraphFocus::Sidebar,
-            selected_node_idx: 0,
-            open_agent_seat_id: None,
-            agent_pane_view: AgentPaneView::LivePty,
-            agent_transcripts: Vec::new(),
-            agent_scroll: 0,
-            pty_snapshot: None,
-            pty_alive: false,
-            pty_vt_engine: None,
-            last_pty_inner_size: (120, 34),
-            last_pty_connect_attempt: None,
-            pty_inner_rect: None,
-            pty_select_anchor: None,
-            pty_select_end: None,
-            pty_selecting: false,
-            mouse_capture_enabled: true,
-            escalations: Vec::new(),
-            approvals: Vec::new(),
-            traces: Vec::new(),
-            trace_scroll: 0,
-            memories: Vec::new(),
-            memory_scope_filter: None,
-            memory_kind_filter: None,
-            memory_search: String::new(),
-            memory_searching: false,
-            memory_idx: 0,
-            memory_scope_hitboxes: Vec::new(),
-            memory_kind_hitboxes: Vec::new(),
-            schedules: Vec::new(),
-            schedule_idx: 0,
-            metrics_group_by: MetricsGroupBy::ByRun,
-            metrics_sort: MetricsSort::Tokens,
-            metrics_bundle_idx: 0,
-            metrics_ledger_idx: 0,
-            metrics_ledger_scroll: 0,
-            metrics_focus_ledger: false,
-            metrics_bundle_hitboxes: Vec::new(),
-            metrics_group_hitboxes: Vec::new(),
-            metrics_sort_hitboxes: Vec::new(),
-            metrics_ledger_hitboxes: Vec::new(),
-            metrics_ledger_rect: None,
-            nav_hitboxes: Vec::new(),
-            inbox_hitbox: None,
-            top_copy_hitbox: None,
-            detach_hitbox: None,
-            collapsed_runs: HashSet::new(),
-            sidebar_selected_idx: 0,
-            sidebar_scroll: 0,
-            sidebar_hitboxes: Vec::new(),
-            sidebar_cancel_hitbox: None,
-            sidebar_delete_hitbox: None,
-            graph_hitboxes: Vec::new(),
-            agent_back_hitbox: None,
-            agent_toggle_hitbox: None,
-            agent_takeover_hitbox: None,
-            agent_swap_hitbox: None,
-            agent_copy_hitbox: None,
-            agent_finish_hitbox: None,
-            modal: ModalMode::None,
-            status_banner:
-                "Live Orchestrator PTY active  │  [Shift+↑] Nav Bar  │  [Ctrl-b ←/→] Switch Tabs  │  [Ctrl-b d] Detach"
-                    .to_string(),
-            default_repo: cwd,
+            config,
+            theme,
+            saved_theme_before_settings: None,
+            mode: TuiMode::Normal,
+            modal: ModalState::None,
+            sessions_by_machine: HashMap::new(),
+            machines: vec![MachineInfo {
+                id: "local".into(),
+                code: local_code,
+                index: 1,
+                slug,
+                label: "This computer".into(),
+                mode: "local".into(),
+                status: "connected".into(),
+                latency_ms: Some(0),
+                is_local: true,
+            }],
+            active_machine_id: "local".into(),
+            create_target_machine_id: "local".into(),
+            active_ws_by_machine: HashMap::new(),
+            active_tab_by_ws: HashMap::new(),
+            focused_pane_by_tab: HashMap::new(),
+            split_trees: HashMap::new(),
+            pinned_splits: HashMap::new(),
+            zoomed_tabs: HashSet::new(),
+            local_pane_names: HashMap::new(),
+            expanded_machines,
+            expanded_workspaces: HashSet::new(),
+            expanded_tabs: HashSet::new(),
+            agents_collapsed: false,
+            pty_snapshots: HashMap::new(),
+            pty_alive: HashMap::new(),
+            pane_scroll_offsets: HashMap::new(),
+            agents_by_seat: HashMap::new(),
+            agent_lifecycle: HashMap::new(),
+            screen_promoted_harness: HashMap::new(),
+            git_by_cwd: HashMap::new(),
+            detected_integrations: detect_installed_agents(),
+            dag_summaries: Vec::new(),
+            bundle_runs: Vec::new(),
+            platform: PlatformData::default(),
+            daemon_connected: true,
+            spinner_tick: 0,
+            toast: None,
+            last_attention_target: None,
+            last_click: None,
+            last_tree_click: None,
+            last_ctrl_c: None,
+            last_user_activity: Instant::now(),
+            clipboard_buffer: String::new(),
+            input_pause: InputPauseHandle::new(),
+            cached_control_token: None,
+            last_agent_scan: HashMap::new(),
+            selection: None,
+            drag_resize: None,
+            hostname,
+            last_window_title: String::new(),
+            last_area: Rect::default(),
+            pane_viewport: Rect::default(),
+            is_mobile: false,
+            sidebar_divider_x: None,
+            split_dividers: Vec::new(),
+            top_machine_hitboxes: Vec::new(),
+            top_sidebar_toggle_rect: None,
+            top_search_rect: None,
+            top_msg_rect: None,
+            sidebar_spawn_rect: None,
+            footer_themes_rect: None,
+            tree_hitboxes: Vec::new(),
+            agent_hitboxes: Vec::new(),
+            tab_hitboxes: Vec::new(),
+            pane_hitboxes: Vec::new(),
+            tab_plus_rect: None,
+            tab_pin_remote_rect: None,
+            sidebar_new_rect: None,
+            sidebar_adding_to_rect: None,
+            sidebar_menu_rect: None,
+            sidebar_msg_rect: None,
+            sidebar_sort_rect: None,
+            sidebar_agents_toggle_rect: None,
+            sidebar_collapse_rect: None,
+            mobile_switch_rect: None,
+            popover_rect: None,
+            popover_item_rects: Vec::new(),
+            modal_hitboxes: Vec::new(),
         }
     }
 }
 
 impl TuiApp {
-    /// Flattens the Herdr-style Graph left sidebar tree (Bundle Runs + expanded Tasks).
-    pub fn build_sidebar_entries(&self) -> Vec<SidebarEntry> {
-        let mut entries = Vec::new();
-        for (run_idx, r) in self.runs.iter().enumerate() {
-            let run_id = r["run_id"].as_str().unwrap_or("").to_string();
-            let raw_name = r["bundle_name"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| r["bundle_id"].as_str())
-                .unwrap_or("run");
-            let base_label = raw_name
-                .strip_prefix("lattice.")
-                .unwrap_or(raw_name);
-            let label = match r["task_summary"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(ts) => format!("{base_label} · {ts}"),
-                None => base_label.to_string(),
-            };
-            let status = r["status"].as_str().unwrap_or("queued").to_string();
-            let tasks = r["tasks"].as_array();
-            let is_coord_task = |t: &Value| {
-                t["kind"].as_str() == Some("coordinator")
-                    || t["step_id"].as_str() == Some("coordinator")
-            };
-            let total_count = tasks
-                .map(|a| a.iter().filter(|t| !is_coord_task(t)).count())
-                .unwrap_or(0);
-            let done_count = tasks
-                .map(|a| {
-                    a.iter()
-                        .filter(|t| {
-                            !is_coord_task(t)
-                                && matches!(t["status"].as_str(), Some("passed" | "completed"))
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
-            let collapsed = self.collapsed_runs.contains(&run_id);
+    pub fn clear_hitboxes(&mut self) {
+        self.sidebar_divider_x = None;
+        self.split_dividers.clear();
+        self.top_machine_hitboxes.clear();
+        self.top_sidebar_toggle_rect = None;
+        self.top_search_rect = None;
+        self.top_msg_rect = None;
+        self.sidebar_spawn_rect = None;
+        self.footer_themes_rect = None;
+        self.tree_hitboxes.clear();
+        self.agent_hitboxes.clear();
+        self.tab_hitboxes.clear();
+        self.pane_hitboxes.clear();
+        self.tab_plus_rect = None;
+        self.tab_pin_remote_rect = None;
+        self.sidebar_new_rect = None;
+        self.sidebar_adding_to_rect = None;
+        self.sidebar_menu_rect = None;
+        self.sidebar_msg_rect = None;
+        self.sidebar_sort_rect = None;
+        self.sidebar_agents_toggle_rect = None;
+        self.sidebar_collapse_rect = None;
+        self.mobile_switch_rect = None;
+        self.popover_rect = None;
+        self.popover_item_rects.clear();
+        self.modal_hitboxes.clear();
+    }
 
-            entries.push(SidebarEntry::Run {
-                run_idx,
-                run_id: run_id.clone(),
-                label,
-                status,
-                done_count,
-                total_count,
-                collapsed,
-            });
+    pub fn machine_by_id(&self, machine_id: &str) -> Option<&MachineInfo> {
+        self.machines.iter().find(|m| m.id == machine_id)
+    }
 
-            if !collapsed && let Some(tlist) = tasks {
-                let len = tlist.len();
-                for (ti, task) in tlist.iter().enumerate() {
-                    let tlabel = task["label"]
-                        .as_str()
-                        .or_else(|| task["step_id"].as_str())
-                        .unwrap_or("task")
-                        .to_string();
-                    let tstatus = task["status"].as_str().unwrap_or("pending").to_string();
-                    let tool_icon = task["active_tool_icon"].as_str().map(String::from);
-                    let seat_id = task["seat_id"].as_str().map(String::from);
-                    let child_run_id = task["child_run_id"].as_str().map(String::from);
-                    entries.push(SidebarEntry::Task {
-                        run_idx,
-                        run_id: run_id.clone(),
-                        label: tlabel,
-                        status: tstatus,
-                        tool_icon,
-                        seat_id,
-                        child_run_id,
-                        is_last: ti + 1 == len,
-                    });
-                }
-            }
+    pub fn machine_code(&self, machine_id: &str) -> String {
+        self.machine_by_id(machine_id)
+            .map(|m| m.code.clone())
+            .unwrap_or_else(|| machine_code_for(machine_id))
+    }
+
+    pub fn machine_slug(&self, machine_id: &str) -> String {
+        self.machine_by_id(machine_id)
+            .map(|m| m.slug.clone())
+            .unwrap_or_else(|| slugify_machine(machine_id))
+    }
+
+    pub fn machine_tag(&self, machine_id: &str) -> String {
+        self.machine_by_id(machine_id)
+            .map(|m| m.tag())
+            .unwrap_or_else(|| format!("{}:{}", machine_code_for(machine_id), slugify_machine(machine_id)))
+    }
+
+    pub fn active_session(&self) -> Option<&SessionView> {
+        self.sessions_by_machine.get(&self.active_machine_id)
+    }
+
+    pub fn active_ws_idx(&self) -> usize {
+        let count = self
+            .active_session()
+            .map(|s| s.workspaces.len())
+            .unwrap_or(0);
+        if count == 0 {
+            return 0;
         }
-        entries
+        self.active_ws_by_machine
+            .get(&self.active_machine_id)
+            .copied()
+            .unwrap_or(0)
+            .min(count - 1)
     }
 
-    pub fn prompt_delete_selected_run(&mut self) {
-        let target = self
-            .selected_run_id
-            .as_deref()
-            .and_then(|rid| self.runs.iter().find(|r| r["run_id"].as_str() == Some(rid)))
-            .or_else(|| self.runs.get(self.selected_run_idx));
-        if let Some(r) = target {
-            let rid = r["run_id"].as_str().unwrap_or("").to_string();
-            if rid.is_empty() {
-                return;
-            }
-            let raw_name = r["bundle_name"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| r["bundle_id"].as_str())
-                .unwrap_or(&rid);
-            let base_label = raw_name
-                .strip_prefix("lattice.")
-                .unwrap_or(raw_name);
-            let label = match r["task_summary"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(ts) => format!("{base_label} · {ts}"),
-                None => base_label.to_string(),
-            };
-            let status = r["status"].as_str().unwrap_or("unknown").to_string();
-            self.modal = ModalMode::ConfirmDeleteRun {
-                run_id: rid,
-                label,
-                status,
-            };
-        } else {
-            self.status_banner = "No bundle run selected to delete.".to_string();
+    pub fn active_workspace(&self) -> Option<&WorkspaceView> {
+        let sess = self.active_session()?;
+        sess.workspaces.get(self.active_ws_idx())
+    }
+
+    pub fn active_tab_idx(&self) -> usize {
+        let Some(ws) = self.active_workspace() else {
+            return 0;
+        };
+        if ws.tabs.is_empty() {
+            return 0;
         }
+        let ws_key = format!("{}:{}", self.active_machine_id, ws.id);
+        self.active_tab_by_ws
+            .get(&ws_key)
+            .copied()
+            .unwrap_or(ws.active_tab)
+            .min(ws.tabs.len() - 1)
     }
 
-    /// Returns which Seat ID should currently be attached over `pty.sock`.
-    pub fn active_pty_seat(&self) -> Option<String> {
-        match self.tab {
-            NavTab::Orchestrator => Some(ORCHESTRATOR_SEAT_ID.to_string()),
-            NavTab::Graph if self.graph_focus == GraphFocus::LiveAgentPane => {
-                self.open_agent_seat_id.clone()
-            }
-            _ => None,
-        }
+    pub fn active_tab(&self) -> Option<&TabView> {
+        let ws = self.active_workspace()?;
+        ws.tabs.get(self.active_tab_idx())
     }
 
-    pub fn is_live_pty_forwarding(&self) -> bool {
-        if self.nav_focused || self.modal != ModalMode::None {
-            return false;
-        }
-        match self.tab {
-            NavTab::Orchestrator => self.pty_alive && !self.orch_sidebar_focused,
-            NavTab::Graph => {
-                self.graph_focus == GraphFocus::LiveAgentPane
-                    && self.agent_pane_view == AgentPaneView::LivePty
-                    && self.pty_alive
-            }
-            _ => false,
-        }
+    pub fn current_tab_key(&self) -> Option<String> {
+        let ws = self.active_workspace()?;
+        let tab = self.active_tab()?;
+        Some(format!("{}:{}:{}", self.active_machine_id, ws.id, tab.id))
     }
 
-    fn apply_settings_value(&mut self, val: &Value) {
-        self.settings = val.clone();
-        if let Some(tid) = val["theme"].as_str() {
-            self.theme = theme_by_id(tid);
-        }
+    pub fn is_current_tab_zoomed(&self) -> bool {
+        self.current_tab_key()
+            .is_some_and(|k| self.zoomed_tabs.contains(&k))
     }
 
-    pub fn harness_profile_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.settings["harness_profiles"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| p["name"].as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for fallback in ["codex", "opencode", "mock"] {
-            if !names.iter().any(|n| n == fallback) {
-                names.push(fallback.to_string());
-            }
-        }
-        names
-    }
-
-    pub fn worker_harness_choices(&self) -> Vec<String> {
-        let mut out = vec!["default".to_string()];
-        out.extend(self.harness_profile_names());
-        out
-    }
-
-    pub fn endpoint_ids(&self) -> Vec<String> {
-        self.settings["endpoints"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|e| e["id"].as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Dynamic model choices for the currently selected Orchestrator Harness profile.
-    pub fn orchestrator_model_choices(&self) -> Vec<String> {
-        let mut out = vec!["default".to_string()];
-        let cur = self.settings["orchestrator_model"]
-            .as_str()
-            .unwrap_or("default")
-            .trim();
-        if let Some(cat) = &self.orch_profile_catalog
-            && let Some(arr) = cat["models"].as_array()
+    /// Ordered composite keys of all panes shown in the current tab (native panes + pinned cross-machine panes).
+    pub fn current_tab_pane_keys(&self) -> Vec<String> {
+        let Some(tab) = self.active_tab() else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = tab
+            .panes
+            .iter()
+            .map(|p| pane_key(&self.active_machine_id, &p.seat_id))
+            .collect();
+        if let Some(tkey) = self.current_tab_key()
+            && let Some(pins) = self.pinned_splits.get(&tkey)
         {
-            for m in arr {
-                if let Some(slug) = m["slug"].as_str()
-                    && !slug.is_empty()
-                    && !out.iter().any(|x| x == slug)
-                {
-                    out.push(slug.to_string());
+            for pin in pins {
+                let pk = pane_key(&pin.machine_id, &pin.seat_id);
+                if !keys.contains(&pk) && self.resolve_pane_by_key(&pk, true).is_some() {
+                    keys.push(pk);
                 }
             }
         }
-        if !cur.is_empty() && cur != "default" && !out.iter().any(|x| x == cur) {
-            out.push(cur.to_string());
+        keys
+    }
+
+    pub fn focused_pane_key(&self) -> Option<String> {
+        let keys = self.current_tab_pane_keys();
+        if keys.is_empty() {
+            return None;
+        }
+        if let Some(tkey) = self.current_tab_key()
+            && let Some(fk) = self.focused_pane_by_tab.get(&tkey)
+            && keys.iter().any(|k| k == fk)
+        {
+            return Some(fk.clone());
+        }
+        if let Some(tab) = self.active_tab()
+            && let Some(p) = tab
+                .panes
+                .get(tab.focused.min(tab.panes.len().saturating_sub(1)))
+        {
+            return Some(pane_key(&self.active_machine_id, &p.seat_id));
+        }
+        keys.into_iter().next()
+    }
+
+    pub fn resolve_pane_by_key(&self, key: &str, is_pinned: bool) -> Option<RenderedPaneMeta> {
+        let (mid, seat_id) = split_pane_key(key);
+        let sess = self.sessions_by_machine.get(mid)?;
+        let m_code = self.machine_code(mid);
+        let m_slug = self.machine_slug(mid);
+        for ws in &sess.workspaces {
+            for tab in &ws.tabs {
+                for pane in &tab.panes {
+                    if pane.seat_id == seat_id {
+                        let (agent_kind, state, extra_name) = match self.pane_agent(mid, pane) {
+                            Some((k, s, d)) => (Some(k), s, d),
+                            None => (None, AgentState::None, String::new()),
+                        };
+                        let label = if !pane.name.is_empty() {
+                            pane.name.clone()
+                        } else if let Some(loc) = self.local_pane_names.get(key) {
+                            loc.clone()
+                        } else {
+                            extra_name
+                        };
+                        let cwd = if !pane.cwd.is_empty() {
+                            pane.cwd.clone()
+                        } else {
+                            ws.cwd.clone()
+                        };
+                        return Some(RenderedPaneMeta {
+                            key: key.to_string(),
+                            machine_id: mid.to_string(),
+                            machine_slug: m_slug.clone(),
+                            is_remote: mid != "local",
+                            is_pinned,
+                            workspace_id: ws.id.clone(),
+                            workspace_name: ws.name.clone(),
+                            tab_id: tab.id.clone(),
+                            tab_name: tab.name.clone(),
+                            pane_id: pane.id.clone(),
+                            seat_id: pane.seat_id.clone(),
+                            label,
+                            cwd,
+                            program: pane.program.clone(),
+                            agent_kind,
+                            state,
+                            short_target: format!("{m_code}:{}:{}:{}", ws.id, tab.id, pane.id),
+                            canonical_target: format!("{m_slug}:{}:{}:{}", ws.id, tab.id, pane.id),
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn focused_pane_meta(&self) -> Option<RenderedPaneMeta> {
+        let key = self.focused_pane_key()?;
+        let is_pinned = self
+            .current_tab_key()
+            .and_then(|tk| self.pinned_splits.get(&tk))
+            .is_some_and(|pins| pins.iter().any(|p| pane_key(&p.machine_id, &p.seat_id) == key));
+        self.resolve_pane_by_key(&key, is_pinned)
+    }
+
+    pub fn current_tab_pane_rects(&self, area: Rect) -> Vec<(String, Rect)> {
+        let (rects, _) = self.current_tab_pane_layout(area);
+        rects
+    }
+
+    pub fn current_tab_pane_layout(
+        &self,
+        area: Rect,
+    ) -> (Vec<(String, Rect)>, Vec<(Vec<bool>, SplitAxis, Rect, Rect)>) {
+        let keys = self.current_tab_pane_keys();
+        if keys.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(tkey) = self.current_tab_key() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        let mut divs = Vec::with_capacity(keys.len());
+        // Zero-clone fast path when the stored split tree already matches current pane keys!
+        if let Some(existing) = self.split_trees.get(&tkey)
+            && existing.matches_leaf_set(&keys)
+        {
+            existing.layout_with_dividers(area, &mut out, &mut divs);
+            return (out, divs);
+        }
+        if let Some(t) = reconcile_tree(self.split_trees.get(&tkey).cloned(), &keys) {
+            t.layout_with_dividers(area, &mut out, &mut divs);
+        }
+        (out, divs)
+    }
+
+    pub fn ensure_current_tree(&mut self) -> Option<String> {
+        let tkey = self.current_tab_key()?;
+        let keys = self.current_tab_pane_keys();
+        let existing = self.split_trees.get(&tkey).cloned();
+        if let Some(tree) = reconcile_tree(existing, &keys) {
+            self.split_trees.insert(tkey.clone(), tree);
+        }
+        Some(tkey)
+    }
+
+    pub fn launch_agent_choices(&self) -> Vec<(String, bool)> {
+        let mut choices: Vec<(String, bool)> = self.detected_integrations.clone();
+        choices.sort_by_key(|(_, installed)| if *installed { 0 } else { 1 });
+        choices.push(("shell".to_string(), true));
+        choices
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>, is_clipboard: bool, is_error: bool) {
+        self.toast = Some(ToastState {
+            message: msg.into(),
+            is_clipboard,
+            is_error,
+            expires_at: Instant::now()
+                + Duration::from_millis(if is_clipboard { 1600 } else { 3200 }),
+        });
+    }
+
+    pub fn git_info_for_cwd(&self, cwd: &str) -> Option<&GitInfo> {
+        self.git_by_cwd.get(cwd)
+    }
+
+    pub fn pane_agent(&self, machine_id: &str, pane: &PaneView) -> Option<(String, AgentState, String)> {
+        let pk = pane_key(machine_id, &pane.seat_id);
+        if let Some(info) = self.agents_by_seat.get(&pk) {
+            return Some(info.clone());
+        }
+        if let Some(promoted) = self.screen_promoted_harness.get(&pk) {
+            let inferred = self
+                .pty_snapshots
+                .get(&pk)
+                .map(|s| infer_agent_state_from_snapshot_for_harness(promoted, s))
+                .unwrap_or(AgentState::Idle);
+            return Some((promoted.clone(), inferred, pane.name.clone()));
+        }
+        if is_known_agent_program(&pane.program) {
+            let kind = canonical_agent_kind(&pane.program).to_string();
+            let inferred = self
+                .pty_snapshots
+                .get(&pk)
+                .map(|s| infer_agent_state_from_snapshot_for_harness(&kind, s))
+                .unwrap_or(AgentState::Idle);
+            return Some((kind, inferred, pane.name.clone()));
+        }
+        None
+    }
+
+    /// Clear `Done` badge -> `Idle` once the user views or types in a completed agent pane.
+    pub fn mark_pane_seen(&mut self, pkey: &str) {
+        if let Some(lc) = self.agent_lifecycle.get_mut(pkey) {
+            lc.done_unseen = false;
+        }
+        if let Some(entry) = self.agents_by_seat.get_mut(pkey)
+            && entry.1 == AgentState::Done
+        {
+            entry.1 = AgentState::Idle;
+        }
+    }
+
+    pub fn workspace_aggregate_state(&self, machine_id: &str, workspace_id: &str) -> AgentState {
+        let Some(sess) = self.sessions_by_machine.get(machine_id) else {
+            return AgentState::None;
+        };
+        let Some(ws) = sess.workspaces.iter().find(|w| w.id == workspace_id) else {
+            return AgentState::None;
+        };
+        let mut best = AgentState::None;
+        for tab in &ws.tabs {
+            for pane in &tab.panes {
+                if let Some((_, st, _)) = self.pane_agent(machine_id, pane)
+                    && st.priority() < best.priority()
+                {
+                    best = st;
+                }
+            }
+        }
+        best
+    }
+
+    pub fn tab_aggregate_state(&self, machine_id: &str, tab: &TabView) -> AgentState {
+        let mut best = AgentState::None;
+        for pane in &tab.panes {
+            if let Some((_, st, _)) = self.pane_agent(machine_id, pane)
+                && st.priority() < best.priority()
+            {
+                best = st;
+            }
+        }
+        best
+    }
+
+    pub fn machine_agent_counts(&self, machine_id: &str) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut working = 0usize;
+        if let Some(sess) = self.sessions_by_machine.get(machine_id) {
+            for ws in &sess.workspaces {
+                for tab in &ws.tabs {
+                    for pane in &tab.panes {
+                        if let Some((_, st, _)) = self.pane_agent(machine_id, pane) {
+                            total += 1;
+                            if matches!(st, AgentState::Working | AgentState::Blocked) {
+                                working += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (total, working)
+    }
+
+    /// Unified agent roster across ALL connected machines!
+    pub fn ordered_agents(&self) -> Vec<AgentInfo> {
+        let mut out = Vec::new();
+        for m in &self.machines {
+            let Some(sess) = self.sessions_by_machine.get(&m.id) else {
+                continue;
+            };
+            for ws in &sess.workspaces {
+                for tab in &ws.tabs {
+                    for pane in &tab.panes {
+                        if let Some((kind, st, _)) = self.pane_agent(&m.id, pane) {
+                            let pk = pane_key(&m.id, &pane.seat_id);
+                            out.push(AgentInfo {
+                                machine_id: m.id.clone(),
+                                machine_code: m.code.clone(),
+                                machine_index: m.index,
+                                workspace_id: ws.id.clone(),
+                                tab_id: tab.id.clone(),
+                                pane_id: pane.id.clone(),
+                                pane_key: pk,
+                                agent_kind: kind,
+                                state: st,
+                                short_target: format!("{}:{}:{}:{}", m.code, ws.id, tab.id, pane.id),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if self.config.agent_panel_sort == AgentPanelSort::Priority {
+            out.sort_by_key(|a| (a.state.priority(), a.machine_index));
         }
         out
     }
 
-    /// Dynamic reasoning-effort choices for the currently selected Orchestrator Harness + Model.
-    pub fn orchestrator_effort_choices(&self) -> Vec<String> {
-        let mut out = vec!["default".to_string()];
-        let cur_model = self.settings["orchestrator_model"]
-            .as_str()
-            .unwrap_or("default")
-            .trim();
-        if let Some(cat) = &self.orch_profile_catalog {
-            let arr_opt = if cur_model.is_empty() || cur_model == "default" {
-                cat["default_efforts"].as_array()
-            } else {
-                cat["models"]
-                    .as_array()
-                    .and_then(|models| {
-                        models
-                            .iter()
-                            .find(|m| m["slug"].as_str() == Some(cur_model))
-                            .and_then(|m| m["efforts"].as_array())
-                    })
-                    .or_else(|| cat["default_efforts"].as_array())
+    pub fn has_working_agents(&self) -> bool {
+        self.ordered_agents()
+            .iter()
+            .any(|a| a.state == AgentState::Working)
+    }
+
+    pub fn mobile_agent_summary(&self) -> String {
+        let agents = self.ordered_agents();
+        if agents.is_empty() {
+            return format!(
+                "{} host{}",
+                self.machines.len(),
+                if self.machines.len() == 1 { "" } else { "s" }
+            );
+        }
+        let blocked = agents.iter().filter(|a| a.state == AgentState::Blocked).count();
+        let working = agents.iter().filter(|a| a.state == AgentState::Working).count();
+        let done = agents.iter().filter(|a| a.state == AgentState::Done).count();
+        let mut parts = Vec::new();
+        if blocked > 0 {
+            parts.push(format!("{blocked} blocked"));
+        }
+        if working > 0 {
+            parts.push(format!("{working} working"));
+        }
+        if done > 0 {
+            parts.push(format!("{done} done"));
+        }
+        if parts.is_empty() {
+            format!("{} idle", agents.len())
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    /// Unified Go-to & Quick-Message target list across ALL connected machines (`m:w:t:p`).
+    pub fn goto_items(&self, query: &str, filter: GotoFilter) -> Vec<GotoRow> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        for m in &self.machines {
+            let Some(sess) = self.sessions_by_machine.get(&m.id) else {
+                continue;
             };
-            if let Some(arr) = arr_opt {
-                for e in arr {
-                    if let Some(es) = e.as_str()
-                        && !es.is_empty()
-                        && !out.iter().any(|x| x == es)
-                    {
-                        out.push(es.to_string());
+            for ws in &sess.workspaces {
+                for tab in &ws.tabs {
+                    let multi_pane = tab.panes.len() > 1;
+                    for (pi, pane) in tab.panes.iter().enumerate() {
+                        let (agent_or_kind, state, custom_name) = match self.pane_agent(&m.id, pane) {
+                            Some((k, s, d)) => (k, s, d),
+                            None => ("shell".to_string(), AgentState::None, String::new()),
+                        };
+                        if !filter.matches(state) {
+                            continue;
+                        }
+                        let pk = pane_key(&m.id, &pane.seat_id);
+                        let effective_name = if !pane.name.is_empty() {
+                            pane.name.clone()
+                        } else if let Some(local) = self.local_pane_names.get(&pk) {
+                            local.clone()
+                        } else if !custom_name.is_empty() {
+                            custom_name
+                        } else if multi_pane {
+                            format!("{} · {} · {}", tab.name, agent_or_kind, pi + 1)
+                        } else if tab.name != "1" && tab.name != "shell" {
+                            tab.name.clone()
+                        } else {
+                            ws.name.clone()
+                        };
+                        let target = format!("{}:{}:{}", ws.id, tab.id, pane.id);
+                        let short_target = format!("{}:{target}", m.code);
+                        let canonical_address = format!("{}:{target}", m.slug);
+                        let cwd = if pane.cwd.is_empty() {
+                            ws.cwd.clone()
+                        } else {
+                            pane.cwd.clone()
+                        };
+                        if !q.is_empty() {
+                            let hay = format!(
+                                "{} {} {} {} {} {} {} {} {}",
+                                m.tag(),
+                                m.label,
+                                ws.name,
+                                tab.name,
+                                effective_name,
+                                agent_or_kind,
+                                short_target,
+                                canonical_address,
+                                cwd
+                            )
+                            .to_ascii_lowercase();
+                            if !hay.contains(&q) {
+                                continue;
+                            }
+                        }
+                        out.push(GotoRow {
+                            machine_id: m.id.clone(),
+                            machine_code: m.code.clone(),
+                            machine_slug: m.slug.clone(),
+                            machine_label: m.label.clone(),
+                            workspace_id: ws.id.clone(),
+                            workspace_name: ws.name.clone(),
+                            tab_id: tab.id.clone(),
+                            tab_name: tab.name.clone(),
+                            pane_id: pane.id.clone(),
+                            seat_id: pane.seat_id.clone(),
+                            pane_key: pk,
+                            target,
+                            short_target,
+                            canonical_address,
+                            display_label: effective_name,
+                            agent_or_kind,
+                            state,
+                            state_label: state.label().to_string(),
+                            cwd,
+                        });
                     }
                 }
             }
         }
         out
     }
+
+    /// Plain-English destination hint shown beside each action in the `+ new` popover
+    /// (e.g. `on laptop`, `in bomb-work`, `codex / opencode`).
+    pub fn create_destination_hint(&self, entity: CreateEntityKind, machine_id: &str) -> String {
+        let host = self.machine_slug(machine_id);
+        let active_ws = self.sessions_by_machine.get(machine_id).and_then(|s| {
+            let wi = self
+                .active_ws_by_machine
+                .get(machine_id)
+                .copied()
+                .unwrap_or(0)
+                .min(s.workspaces.len().saturating_sub(1));
+            s.workspaces.get(wi)
+        });
+        match entity {
+            CreateEntityKind::Workspace => format!("on {host}"),
+            CreateEntityKind::Tab => match active_ws {
+                Some(ws) => format!("in {}", ws.name),
+                None => format!("on {host}"),
+            },
+            CreateEntityKind::Agent => "codex / opencode".into(),
+            CreateEntityKind::SplitRight
+            | CreateEntityKind::SplitLeft
+            | CreateEntityKind::SplitDown
+            | CreateEntityKind::SplitUp => entity.shortcut().to_string(),
+        }
+    }
+
+    pub fn select_machine(&mut self, machine_id: &str) {
+        if self.machines.iter().any(|m| m.id == machine_id) {
+            self.active_machine_id = machine_id.to_string();
+            self.create_target_machine_id = machine_id.to_string();
+            self.expanded_machines.insert(machine_id.to_string());
+            if let Some(ws) = self.active_workspace() {
+                let wid = ws.id.clone();
+                let tid = self.active_tab().map(|t| t.id.clone());
+                self.expanded_workspaces.insert(format!("{machine_id}:{wid}"));
+                if let Some(tid) = tid {
+                    self.expanded_tabs
+                        .insert(format!("{machine_id}:{wid}:{tid}"));
+                }
+            }
+            self.ensure_current_tree();
+        }
+    }
+
+    pub fn select_workspace(&mut self, machine_id: &str, wi: usize) {
+        if let Some(sess) = self.sessions_by_machine.get(machine_id)
+            && wi < sess.workspaces.len()
+        {
+            self.active_machine_id = machine_id.to_string();
+            self.create_target_machine_id = machine_id.to_string();
+            self.active_ws_by_machine.insert(machine_id.to_string(), wi);
+            let ws = &sess.workspaces[wi];
+            let wid = ws.id.clone();
+            let ws_key = format!("{machine_id}:{wid}");
+            let ti = self
+                .active_tab_by_ws
+                .get(&ws_key)
+                .copied()
+                .unwrap_or(ws.active_tab)
+                .min(ws.tabs.len().saturating_sub(1));
+            self.active_tab_by_ws.insert(ws_key.clone(), ti);
+            self.expanded_machines.insert(machine_id.to_string());
+            self.expanded_workspaces.insert(ws_key);
+            if let Some(tab) = ws.tabs.get(ti) {
+                self.expanded_tabs
+                    .insert(format!("{machine_id}:{wid}:{}", tab.id));
+            }
+            self.ensure_current_tree();
+        }
+    }
+
+    pub fn select_tab(&mut self, ti: usize) {
+        let mid = self.active_machine_id.clone();
+        if let Some(ws) = self.active_workspace()
+            && ti < ws.tabs.len()
+        {
+            let wid = ws.id.clone();
+            let tid = ws.tabs[ti].id.clone();
+            self.active_tab_by_ws.insert(format!("{mid}:{wid}"), ti);
+            self.expanded_tabs.insert(format!("{mid}:{wid}:{tid}"));
+            self.ensure_current_tree();
+        }
+    }
+
+    pub fn focus_location(&mut self, machine_id: &str, ws_id: &str, tab_id: &str, pane_id: &str) {
+        let Some(sess) = self.sessions_by_machine.get(machine_id) else {
+            return;
+        };
+        if let Some(wi) = sess.workspaces.iter().position(|w| w.id == ws_id) {
+            self.active_machine_id = machine_id.to_string();
+            self.create_target_machine_id = machine_id.to_string();
+            self.active_ws_by_machine.insert(machine_id.to_string(), wi);
+            self.expanded_machines.insert(machine_id.to_string());
+            self.expanded_workspaces
+                .insert(format!("{machine_id}:{ws_id}"));
+            if let Some(ti) = sess.workspaces[wi]
+                .tabs
+                .iter()
+                .position(|t| t.id == tab_id)
+            {
+                self.active_tab_by_ws
+                    .insert(format!("{machine_id}:{ws_id}"), ti);
+                self.expanded_tabs
+                    .insert(format!("{machine_id}:{ws_id}:{tab_id}"));
+                if let Some(pane) = sess.workspaces[wi].tabs[ti]
+                    .panes
+                    .iter()
+                    .find(|p| p.id == pane_id || p.seat_id == pane_id)
+                {
+                    let tkey = format!("{machine_id}:{ws_id}:{tab_id}");
+                    let pkey = pane_key(machine_id, &pane.seat_id);
+                    self.focused_pane_by_tab.insert(tkey, pkey.clone());
+                    self.mark_pane_seen(&pkey);
+                }
+                self.ensure_current_tree();
+            }
+        }
+    }
+
+    pub fn focus_pane_key_in_current_tab(&mut self, pkey: &str) {
+        if let Some(tkey) = self.current_tab_key() {
+            self.focused_pane_by_tab.insert(tkey, pkey.to_string());
+            self.mark_pane_seen(pkey);
+        }
+    }
+
+    /// Pin any pane (typically from another machine like `m2:laptop`) into the current tab's split tree!
+    pub fn pin_pane_into_current_split(&mut self, pin: PinnedSplitPane, axis: SplitAxis) -> bool {
+        let Some(tkey) = self.ensure_current_tree() else {
+            return false;
+        };
+        let new_pk = pane_key(&pin.machine_id, &pin.seat_id);
+        let cur_keys = self.current_tab_pane_keys();
+        if cur_keys.iter().any(|k| k == &new_pk) {
+            self.focus_pane_key_in_current_tab(&new_pk);
+            return false;
+        }
+        self.pinned_splits
+            .entry(tkey.clone())
+            .or_default()
+            .push(pin);
+        if let Some(tree) = self.split_trees.get_mut(&tkey) {
+            tree.wrap_root(new_pk.clone(), axis);
+        }
+        self.zoomed_tabs.remove(&tkey);
+        self.focus_pane_key_in_current_tab(&new_pk);
+        true
+    }
+
+    pub fn unpin_pane_from_current_split(&mut self, pkey: &str) -> bool {
+        let Some(tkey) = self.current_tab_key() else {
+            return false;
+        };
+        let removed = if let Some(pins) = self.pinned_splits.get_mut(&tkey) {
+            let before = pins.len();
+            pins.retain(|p| pane_key(&p.machine_id, &p.seat_id) != pkey);
+            pins.len() != before
+        } else {
+            false
+        };
+        if removed {
+            if let Some(tree) = self.split_trees.get_mut(&tkey) {
+                tree.remove_leaf(pkey);
+            }
+            if let Some(first) = self.current_tab_pane_keys().into_iter().next() {
+                self.focus_pane_key_in_current_tab(&first);
+            }
+        }
+        removed
+    }
+
+    /// Find the first pane on a different connected machine to pin side-by-side.
+    pub fn first_unpinned_peer_pane(&self) -> Option<PinnedSplitPane> {
+        let cur_keys = self.current_tab_pane_keys();
+        for m in &self.machines {
+            if m.id == self.active_machine_id || !m.is_connected() {
+                continue;
+            }
+            if let Some(sess) = self.sessions_by_machine.get(&m.id) {
+                for ws in &sess.workspaces {
+                    for tab in &ws.tabs {
+                        for pane in &tab.panes {
+                            let pk = pane_key(&m.id, &pane.seat_id);
+                            if !cur_keys.contains(&pk) {
+                                return Some(PinnedSplitPane {
+                                    machine_id: m.id.clone(),
+                                    workspace_id: ws.id.clone(),
+                                    tab_id: tab.id.clone(),
+                                    pane_id: pane.id.clone(),
+                                    seat_id: pane.seat_id.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn cycle_pane(&mut self, forward: bool) {
+        let keys = self.current_tab_pane_keys();
+        if keys.len() <= 1 {
+            return;
+        }
+        let cur = self
+            .focused_pane_key()
+            .and_then(|k| keys.iter().position(|p| p == &k))
+            .unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % keys.len()
+        } else {
+            (cur + keys.len() - 1) % keys.len()
+        };
+        self.focus_pane_key_in_current_tab(&keys[next]);
+    }
+
+    pub fn move_focus_dir(&mut self, dir: FocusDir) {
+        let rects = self.current_tab_pane_rects(self.pane_viewport);
+        if rects.len() <= 1 {
+            return;
+        }
+        let Some(cur) = self.focused_pane_key() else {
+            return;
+        };
+        if let Some(next_key) = find_neighbor(&rects, &cur, dir) {
+            self.focus_pane_key_in_current_tab(&next_key);
+        }
+    }
+
+    pub fn resize_focused_pane(&mut self, axis: SplitAxis, delta: i16) {
+        let Some(tkey) = self.ensure_current_tree() else {
+            return;
+        };
+        let Some(pk) = self.focused_pane_key() else {
+            return;
+        };
+        if let Some(tree) = self.split_trees.get_mut(&tkey) {
+            tree.resize_axis(&pk, axis, delta);
+        }
+    }
+
+    pub fn toggle_zoom(&mut self) {
+        let Some(tkey) = self.current_tab_key() else {
+            return;
+        };
+        if self.current_tab_pane_keys().len() <= 1 {
+            self.zoomed_tabs.remove(&tkey);
+            return;
+        }
+        if !self.zoomed_tabs.remove(&tkey) {
+            self.zoomed_tabs.insert(tkey);
+        }
+    }
+
+    /// Merge a fresh `SessionView` for `machine_id`, preserving active workspace/tab selection & split trees.
+    pub fn apply_machine_session(&mut self, machine_id: &str, sess: SessionView) {
+        if sess.workspaces.is_empty() {
+            return;
+        }
+        let prev_ws_id = self
+            .sessions_by_machine
+            .get(machine_id)
+            .and_then(|s| {
+                let wi = self
+                    .active_ws_by_machine
+                    .get(machine_id)
+                    .copied()
+                    .unwrap_or(0);
+                s.workspaces.get(wi).map(|w| w.id.clone())
+            });
+
+        // Reconcile split trees for every tab on this machine
+        for ws in &sess.workspaces {
+            for tab in &ws.tabs {
+                let tkey = format!("{machine_id}:{}:{}", ws.id, tab.id);
+                let mut keys: Vec<String> = tab
+                    .panes
+                    .iter()
+                    .map(|p| pane_key(machine_id, &p.seat_id))
+                    .collect();
+                if let Some(pins) = self.pinned_splits.get(&tkey) {
+                    for pin in pins {
+                        let pk = pane_key(&pin.machine_id, &pin.seat_id);
+                        if !keys.contains(&pk) {
+                            keys.push(pk);
+                        }
+                    }
+                }
+                let existing = self.split_trees.get(&tkey).cloned();
+                if let Some(tree) = reconcile_tree(existing, &keys) {
+                    self.split_trees.insert(tkey, tree);
+                }
+            }
+        }
+
+        // Preserve user's workspace selection on this machine; on first load, honor daemon's `active_workspace`
+        let is_first_load = !self.sessions_by_machine.contains_key(machine_id);
+        let new_wi = if let Some(ref wid) = prev_ws_id {
+            sess.workspaces
+                .iter()
+                .position(|w| &w.id == wid)
+                .unwrap_or(0)
+        } else if is_first_load {
+            sess.active_workspace
+                .min(sess.workspaces.len().saturating_sub(1))
+        } else {
+            self.active_ws_by_machine
+                .get(machine_id)
+                .copied()
+                .unwrap_or(0)
+                .min(sess.workspaces.len().saturating_sub(1))
+        };
+        self.active_ws_by_machine
+            .insert(machine_id.to_string(), new_wi);
+
+        // Auto-expand active machine's first/active workspace on initial load
+        if is_first_load {
+            self.expanded_machines.insert(machine_id.to_string());
+            if let Some(ws) = sess.workspaces.get(new_wi) {
+                self.expanded_workspaces
+                    .insert(format!("{machine_id}:{}", ws.id));
+                let ti = ws.active_tab.min(ws.tabs.len().saturating_sub(1));
+                self.active_tab_by_ws
+                    .insert(format!("{machine_id}:{}", ws.id), ti);
+                if let Some(tab) = ws.tabs.get(ti) {
+                    self.expanded_tabs
+                        .insert(format!("{machine_id}:{}:{}", ws.id, tab.id));
+                }
+            }
+        } else if let Some(ws) = sess.workspaces.get(new_wi) {
+            let ws_key = format!("{machine_id}:{}", ws.id);
+            let max_t = ws.tabs.len().saturating_sub(1);
+            let cur_ti = self
+                .active_tab_by_ws
+                .get(&ws_key)
+                .copied()
+                .unwrap_or(ws.active_tab)
+                .min(max_t);
+            self.active_tab_by_ws.insert(ws_key, cur_ti);
+        }
+
+        self.sessions_by_machine
+            .insert(machine_id.to_string(), sess);
+    }
+
+    pub fn apply_session_json(&mut self, machine_id: &str, val: &Value) {
+        let (sess, pane_agents) = crate::tui_mesh::parse_session_and_agents(machine_id, val);
+        self.apply_machine_session(machine_id, sess);
+        for (k, v) in pane_agents {
+            self.agents_by_seat.insert(k, v);
+        }
+    }
+
+    pub fn apply_theme_preview(&mut self, theme_id: &str) {
+        self.theme = theme_by_id(theme_id);
+    }
+
+    pub fn reload_config(&mut self) {
+        self.config = load_tui_config();
+        self.theme = theme_by_id(&self.config.theme);
+        self.detected_integrations = detect_installed_agents();
+    }
 }
 
-struct PtyConnectionHandle {
-    seat_id: String,
+enum PtyWriteCmd {
+    Raw(Vec<u8>),
+    Paste(String),
+}
+
+struct PtyConn {
     last_sent_size: (u16, u16),
-    input_tx: mpsc::UnboundedSender<Vec<u8>>,
+    last_resize_at: Instant,
+    write_tx: mpsc::UnboundedSender<PtyWriteCmd>,
     resize_tx: mpsc::UnboundedSender<(u16, u16)>,
     scroll_tx: mpsc::UnboundedSender<(i32, u16, u16)>,
     abort: tokio::task::AbortHandle,
 }
 
-enum PtyInbound {
-    Snapshot(ScreenSnapshot),
-    Diff(ScreenDiffPacket),
-    Status {
-        alive: bool,
-        vt_engine: Option<String>,
+pub enum PtyInbound {
+    Snapshot {
+        seat_id: String, // composite pane_key
+        snap: ScreenSnapshot,
     },
-    Disconnected,
+    Diff {
+        seat_id: String, // composite pane_key
+        diff: ScreenDiffPacket,
+    },
+    Status {
+        seat_id: String, // composite pane_key
+        alive: bool,
+    },
+    ClipboardWrite {
+        text: String,
+    },
+    Disconnected {
+        seat_id: String, // composite pane_key
+    },
 }
 
-/// Bounded RPC helper for interactive TUI actions: never blocks longer than 3s, and
-/// transparently reconnects once if the daemon restarted or the socket closed.
-async fn ui_call(
+struct BgPollUpdate {
+    connected: bool,
+    machines: Option<Vec<MachineInfo>>,
+    sessions: HashMap<String, SessionView>,
+    agents: HashMap<String, (String, AgentState, String)>,
+    has_authoritative_agents: bool,
+    git: HashMap<String, GitInfo>,
+    dags: Vec<(String, String)>,
+    runs: Option<Vec<Value>>,
+}
+
+pub fn default_tui_runtime(custom: Option<PathBuf>) -> PathBuf {
+    custom.unwrap_or_else(lattice_ipc::default_runtime_dir)
+}
+
+async fn connect_or_autostart(
+    opts: &TuiLaunchOptions,
+) -> Result<ControlClient, Box<dyn std::error::Error>> {
+    if let Ok(client) = ControlClient::connect_and_auth_cli(&opts.runtime_dir, "tui").await {
+        return Ok(client);
+    }
+    if !opts.auto_start {
+        eprintln!(
+            "Could not connect to the Lattice daemon at {}.",
+            opts.runtime_dir.display()
+        );
+        eprintln!("Start the daemon first (or omit --no-auto-start):");
+        eprintln!("  lattice daemon start");
+        return Err("the Lattice daemon is not running".into());
+    }
+
+    fs::create_dir_all(&opts.runtime_dir)?;
+    let _ = fs::set_permissions(&opts.runtime_dir, fs::Permissions::from_mode(0o700));
+    let log_path = opts.runtime_dir.join("latticed.log");
+    let log_out = OpenOptions::new().create(true).append(true).open(&log_path)?;
+    let log_err = log_out.try_clone()?;
+
+    let std_cmd = crate::host::daemon_command(
+        &opts.runtime_dir,
+        opts.data_dir.as_deref(),
+        opts.orchestrator_harness.as_deref(),
+    );
+    let daemon_bin = PathBuf::from(std_cmd.get_program());
+    let mut cmd = Command::from(std_cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
+
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    cmd.spawn().map_err(|e| {
+        format!(
+            "Failed to auto-start '{}' (log: {}): {e}",
+            daemon_bin.display(),
+            log_path.display()
+        )
+    })?;
+
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(client) = ControlClient::connect_and_auth_cli(&opts.runtime_dir, "tui").await {
+            return Ok(client);
+        }
+    }
+
+    Err(format!(
+        "Timed out waiting for the auto-started Lattice daemon at {} (check {})",
+        opts.runtime_dir.display(),
+        log_path.display()
+    )
+    .into())
+}
+
+/// Direct local `control.sock` call (used as fallback if `bus.sock` is not running).
+async fn control_call(
     client: &mut ControlClient,
     runtime_dir: &Path,
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
     let timeout = Duration::from_secs(3);
-    match client.call_with_timeout(method, params.clone(), timeout).await {
+    match client
+        .call_with_timeout(method, params.clone(), timeout)
+        .await
+    {
         Ok(v) => Ok(v),
         Err(first_err) => {
             if let Ok(new_client) = ControlClient::connect_and_auth_cli(runtime_dir, "tui").await {
@@ -820,138 +2149,106 @@ async fn ui_call(
     }
 }
 
-struct SyncQuery {
-    tab: NavTab,
-    selected_run_id: Option<String>,
-    selected_bundle: Option<(String, Option<String>)>,
-    open_agent_seat_id: Option<String>,
-}
-
-struct DaemonPollUpdate {
-    daemon_info: Option<Value>,
-    settings: Option<Value>,
-    orch_profile_catalog: Option<Value>,
-    orchestrator: Option<Value>,
-    bundles: Option<Vec<Value>>,
-    bundle_detail: Option<Value>,
-    runs: Option<Vec<Value>>,
-    escalations: Option<Vec<Value>>,
-    approvals: Option<Vec<Value>>,
-    graph: Option<Value>,
-    agent_transcripts: Option<Vec<Value>>,
-    traces: Option<Vec<Value>>,
-    memories: Option<Vec<Value>>,
-    schedules: Option<Vec<Value>>,
-}
-
-async fn connect_or_autostart(
-    opts: &TuiLaunchOptions,
-) -> Result<(ControlClient, bool), Box<dyn std::error::Error>> {
-    if let Ok(client) = ControlClient::connect_and_auth_cli(&opts.runtime_dir, "tui").await {
-        return Ok((client, false));
-    }
-    if !opts.auto_start {
-        eprintln!(
-            "Could not connect to the Lattice daemon at {}.",
-            opts.runtime_dir.display()
-        );
-        eprintln!("Start the daemon first (or omit --no-auto-start):");
-        eprintln!("  lattice daemon start --load-examples");
-        return Err("the Lattice daemon is not running".into());
-    }
-
-    fs::create_dir_all(&opts.runtime_dir)?;
-    let _ = fs::set_permissions(&opts.runtime_dir, fs::Permissions::from_mode(0o700));
-    let log_path = opts.runtime_dir.join("latticed.log");
-    let log_out = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
-    let log_err = log_out.try_clone()?;
-
-    // The daemon is bundled into this binary (`lattice daemon start`).
-    let std_cmd = crate::host::daemon_command(
-        &opts.runtime_dir,
-        opts.data_dir.as_deref(),
-        opts.orchestrator_harness.as_deref(),
-    );
-    let daemon_bin = PathBuf::from(std_cmd.get_program());
-    let mut cmd = Command::from(std_cmd);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err));
-
-    // Detach daemon cleanly into its own OS session so TUI detach never interrupts it (AT-02)
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-
-    cmd.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            format!(
-                "Failed to auto-start '{}': executable not found.",
-                daemon_bin.display()
-            )
-        } else {
-            format!(
-                "Failed to auto-start '{}' (log: {}): {e}",
-                daemon_bin.display(),
-                log_path.display()
-            )
+/// Unified multi-machine RPC:
+/// - For remote machines (`machine_id != "local"`): forwards over `bus.sock` with `_machine`.
+/// - For local machine: uses `bus.sock` first (so Lattice Web UI gets instant <2ms presence updates!),
+///   falling back seamlessly to `control.sock` when `bus.sock` isn't active.
+async fn machine_rpc(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    machine_id: &str,
+    method: &str,
+    mut params: Value,
+) -> Result<Value, String> {
+    if machine_id != "local" {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("_machine".to_string(), Value::String(machine_id.to_string()));
         }
-    })?;
-
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if let Ok(client) = ControlClient::connect_and_auth_cli(&opts.runtime_dir, "tui").await {
-            return Ok((client, true));
-        }
+        return bus_rpc_call(runtime_dir, method, params, Duration::from_secs(4)).await;
     }
 
-    Err(format!(
-        "Timed out waiting for the auto-started Lattice daemon at {} (check {})",
-        opts.runtime_dir.display(),
-        log_path.display()
+    // Prefer bus.sock for local mutations so Web UI stays in <2ms sync; fallback to control.sock
+    if let Ok(res) = bus_rpc_call(
+        runtime_dir,
+        method,
+        params.clone(),
+        Duration::from_millis(2500),
     )
-    .into())
+    .await
+    {
+        return Ok(res);
+    }
+
+    let raw = control_call(client, runtime_dir, method, params).await?;
+    if let Some(err) = raw.get("error") {
+        let msg = err["message"].as_str().unwrap_or("rpc error").to_string();
+        return Err(msg);
+    }
+    Ok(raw.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn refresh_machine_session_now(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    machine_id: &str,
+    app: &mut TuiApp,
+) {
+    if let Ok(val) = machine_rpc(
+        client,
+        runtime_dir,
+        machine_id,
+        "session.get",
+        json!({ "fresh": true }),
+    )
+    .await
+    {
+        app.apply_session_json(machine_id, &val);
+    }
+}
+
+/// Zero-flicker atomic frame draw using DEC 2026 Synchronized Output + 64 KiB userspace BufWriter
+/// (emits the entire frame in 1 kernel `write()` syscall instead of ~6,900 tiny unbuffered writes!).
+fn draw_synchronized(
+    terminal: &mut Terminal<CrosstermBackend<io::BufWriter<io::Stdout>>>,
+    app: &mut TuiApp,
+) -> io::Result<()> {
+    let _ = terminal.backend_mut().write_all(b"\x1b[?2026h");
+    let res = terminal.draw(|f| draw_tui(f, app)).map(|_| ());
+    let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
+    let _ = terminal.backend_mut().flush();
+    res
 }
 
 pub async fn run_tui(opts: TuiLaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut client, auto_started) = connect_or_autostart(&opts).await?;
-
+    let mut client = connect_or_autostart(&opts).await?;
     let mut app = TuiApp::default();
-    if let Ok(v) = client.call("settings.get", json!({})).await
+    app.cached_control_token = fs::read_to_string(opts.runtime_dir.join("control.token"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Instant Frame-1 startup: fetch local `session.get` (<1ms over local control.sock)
+    // and paint Frame 1 immediately while `bg_task` fetches remote peer machines asynchronously!
+    if let Ok(v) = client.call("session.get", json!({})).await
         && let Some(r) = v.get("result")
     {
-        app.apply_settings_value(r);
+        app.apply_session_json("local", r);
     }
-    // Ensure Orchestrator live PTY is running if daemon was started without bootstrap
-    let _ = client
-        .call("orchestrator.bootstrap", json!({ "cols": 120, "rows": 34 }))
-        .await;
-    if auto_started {
-        app.status_banner =
-            "Auto-started daemon  │  [Shift+↑] Nav Bar  │  [Ctrl-b ←/→] Tabs  │  [Ctrl-b d] Detach"
-                .to_string();
-    }
-    refresh_state(&mut client, &mut app).await;
 
     enable_raw_mode()?;
-    let mut stdout = io::stdout();
+    let mut stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout());
     execute!(
         stdout,
         EnterAlternateScreen,
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<PtyInbound>();
-    let mut pty_conn: Option<PtyConnectionHandle> = None;
+    let mut pty_pool: HashMap<String, PtyConn> = HashMap::new();
 
     let res = run_event_loop(
         &mut terminal,
@@ -960,11 +2257,11 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<(), Box<dyn std::error::E
         &mut app,
         &pty_tx,
         &mut pty_rx,
-        &mut pty_conn,
+        &mut pty_pool,
     )
     .await;
 
-    if let Some(conn) = pty_conn {
+    for (_, conn) in pty_pool.drain() {
         conn.abort.abort();
     }
 
@@ -980,29 +2277,47 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<(), Box<dyn std::error::E
     if let Err(err) = res {
         eprintln!("TUI exited with error: {err}");
     } else {
-        println!(
-            "Detached cleanly from the daemon (live Orchestrator PTY & all Bundle Runs continue in background)."
-        );
+        println!("Detached from Lattice (workspaces & panes continue in background).");
     }
     Ok(())
 }
 
 async fn run_event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<io::BufWriter<io::Stdout>>>,
     client: &mut ControlClient,
     runtime_dir: &Path,
     app: &mut TuiApp,
     pty_tx: &mpsc::UnboundedSender<PtyInbound>,
     pty_rx: &mut mpsc::UnboundedReceiver<PtyInbound>,
-    pty_conn: &mut Option<PtyConnectionHandle>,
+    pty_pool: &mut HashMap<String, PtyConn>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Dedicated OS thread for zero-latency terminal input (0ms wakeup in tokio::select!)
+    // 1. Dedicated OS thread for zero-latency terminal input (with pause handoff for OSC 5522/52 clipboard read)
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
     let input_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_flag = input_stop.clone();
+    let input_pause = app.input_pause.clone();
     std::thread::spawn(move || {
         while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            if event::poll(Duration::from_millis(25)).unwrap_or(false)
+            if input_pause
+                .pause_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                input_pause
+                    .reader_parked
+                    .store(true, std::sync::atomic::Ordering::Release);
+                while input_pause
+                    .pause_requested
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && !stop_flag.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                input_pause
+                    .reader_parked
+                    .store(false, std::sync::atomic::Ordering::Release);
+                continue;
+            }
+            if event::poll(Duration::from_millis(4)).unwrap_or(false)
                 && let Ok(ev) = event::read()
                 && ev_tx.send(ev).is_err()
             {
@@ -1011,31 +2326,24 @@ async fn run_event_loop(
         }
     });
 
-    // 2. Background daemon metadata poller (NEVER blocks keystrokes or PTY echo!)
-    let (poll_tx, mut poll_rx) = mpsc::unbounded_channel::<DaemonPollUpdate>();
-    let sync_query = std::sync::Arc::new(std::sync::Mutex::new(SyncQuery {
-        tab: app.tab,
-        selected_run_id: app.selected_run_id.clone(),
-        selected_bundle: None,
-        open_agent_seat_id: app.open_agent_seat_id.clone(),
-    }));
+    // 2. Background multi-machine poller + <1ms bus.sock push subscriber
+    let (poll_tx, mut poll_rx) = mpsc::unbounded_channel::<BgPollUpdate>();
     let sync_notify = std::sync::Arc::new(Notify::new());
-    let bg_query = sync_query.clone();
-    let bg_notify = sync_notify.clone();
-    let bg_run_dir = runtime_dir.to_path_buf();
-    // Instant (<1ms) bus.sock push subscriber so WebUI/CLI mutations wake the TUI immediately!
+
     let bus_notify = sync_notify.clone();
     let bus_sock_path = runtime_dir.join("bus.sock");
-    let bus_events_task = tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let bus_task = tokio::spawn(async move {
         loop {
-            if let Ok(stream) = tokio::net::UnixStream::connect(&bus_sock_path).await {
+            if let Ok(stream) = UnixStream::connect(&bus_sock_path).await {
                 let (rd, mut wr) = stream.into_split();
                 let sub = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.subscribe\",\"params\":{}}\n";
                 if wr.write_all(sub.as_bytes()).await.is_ok() {
                     let mut lines = BufReader::new(rd).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        if line.contains("\"session.event\"") {
+                        if line.contains("session.event")
+                            || line.contains("agent")
+                            || line.contains("machine")
+                        {
                             bus_notify.notify_one();
                         }
                     }
@@ -1044,70 +2352,168 @@ async fn run_event_loop(
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
+
+    let bg_notify = sync_notify.clone();
+    let bg_run_dir = runtime_dir.to_path_buf();
+    let bg_hostname = app.hostname.clone();
     let bg_task = tokio::spawn(async move {
         let mut bg_client: Option<ControlClient> =
             ControlClient::connect_and_auth_cli(&bg_run_dir, "tui")
                 .await
                 .ok();
-        let mut last_activity = std::time::Instant::now();
+        let mut last_git_refresh = Instant::now() - Duration::from_secs(10);
+        let mut cached_git: HashMap<String, GitInfo> = HashMap::new();
         loop {
-            // Adaptive cadence: 450ms while active, 1600ms safety sweep when idle (bus.sock wakes in <1ms)
-            let wait_ms = if last_activity.elapsed() < Duration::from_secs(5) {
-                450
-            } else {
-                1600
-            };
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
-                _ = bg_notify.notified() => {
-                    last_activity = std::time::Instant::now();
-                }
+                _ = tokio::time::sleep(Duration::from_millis(900)) => {}
+                _ = bg_notify.notified() => {}
             }
             if bg_client.is_none() {
                 bg_client = ControlClient::connect_and_auth_cli(&bg_run_dir, "tui")
                     .await
                     .ok();
             }
-            let Some(cli) = bg_client.as_mut() else {
-                continue;
-            };
-            let q = {
-                let g = bg_query.lock().unwrap();
-                (
-                    g.tab,
-                    g.selected_run_id.clone(),
-                    g.selected_bundle.clone(),
-                    g.open_agent_seat_id.clone(),
-                )
-            };
-            let (upd, healthy) = poll_daemon_once(cli, q.0, q.1, q.2, q.3).await;
-            if !healthy {
-                bg_client = None;
+
+            let (machines_opt, dags) = tokio::join!(
+                fetch_all_machines(&bg_run_dir, &bg_hostname),
+                async {
+                    tokio::task::spawn_blocking(read_local_dags)
+                        .await
+                        .unwrap_or_default()
+                }
+            );
+            let mut sessions = HashMap::new();
+            let mut agents = HashMap::new();
+            let mut has_authoritative_agents = false;
+            let mut connected = false;
+
+            if let Some(ref machines) = machines_opt {
+                let (m_sessions, m_agents) =
+                    fetch_multi_machine_state(&bg_run_dir, machines).await;
+                if m_sessions.contains_key("local") {
+                    connected = true;
+                }
+                sessions = m_sessions;
+                agents = m_agents;
+                has_authoritative_agents = true;
             }
-            if poll_tx.send(upd).is_err() {
+
+            let mut runs_val = None;
+            if let Some(cli) = bg_client.as_mut() {
+                if !sessions.contains_key("local") {
+                    match cli
+                        .call_with_timeout("session.get", json!({}), Duration::from_secs(2))
+                        .await
+                    {
+                        Ok(v) => {
+                            connected = true;
+                            if let Some(r) = v.get("result") {
+                                let (sv, pa) = crate::tui_mesh::parse_session_and_agents("local", r);
+                                if !sv.workspaces.is_empty() {
+                                    sessions.insert("local".to_string(), sv);
+                                }
+                                agents.extend(pa);
+                            }
+                        }
+                        Err(_) => {
+                            bg_client = None;
+                        }
+                    }
+                }
+                if connected && let Some(cli2) = bg_client.as_mut() {
+                    runs_val = cli2
+                        .call_with_timeout("bundle.list", json!({}), Duration::from_millis(800))
+                        .await
+                        .ok()
+                        .and_then(|v| v["result"]["runs"].as_array().cloned());
+
+                    // Fallback local `/proc` detection when `bus.sock` isn't running
+                    if !has_authoritative_agents
+                        && let Ok(pl) = cli2
+                            .call_with_timeout(
+                                "session.pane.list",
+                                json!({}),
+                                Duration::from_millis(800),
+                            )
+                            .await
+                        && let Some(panes) = pl["result"]["panes"].as_array().cloned()
+                    {
+                        let detected = tokio::task::spawn_blocking(move || {
+                            detect_agents_from_pane_pids(&panes)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        agents = detected;
+                        has_authoritative_agents = true;
+                    }
+                }
+            }
+
+            // Refresh git status for local workspace cwds every ~3s off-thread
+            if last_git_refresh.elapsed() >= Duration::from_secs(3)
+                && let Some(local_sv) = sessions.get("local")
+            {
+                let mut cwds = HashSet::new();
+                for w in &local_sv.workspaces {
+                    if !w.cwd.is_empty() {
+                        cwds.insert(w.cwd.clone());
+                    }
+                }
+                let cwds_vec: Vec<String> = cwds.into_iter().collect();
+                if let Ok(fresh) =
+                    tokio::task::spawn_blocking(move || probe_git_for_cwds(&cwds_vec)).await
+                {
+                    cached_git = fresh;
+                }
+                last_git_refresh = Instant::now();
+            }
+
+            if poll_tx
+                .send(BgPollUpdate {
+                    connected,
+                    machines: machines_opt,
+                    sessions,
+                    agents,
+                    has_authoritative_agents,
+                    git: cached_git.clone(),
+                    dags,
+                    runs: runs_val,
+                })
+                .is_err()
+            {
                 break;
             }
         }
     });
 
-    let mut anim_interval = tokio::time::interval(Duration::from_millis(120));
-    anim_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Kick off async multi-machine discovery immediately right after Frame 1 paints!
+    sync_notify.notify_one();
 
-    // Initial draw + PTY attach immediately
-    terminal.draw(|f| draw_ui(f, app))?;
-    sync_pty_attachment(runtime_dir, app, pty_tx, pty_conn);
+    // Initial synchronized draw + PTY pool attach
+    draw_synchronized(terminal, app)?;
+    sync_pty_pool(runtime_dir, app, pty_tx, pty_pool);
+    update_window_title(app);
+
+    // 16ms frame coalescing timer (60fps ceiling during heavy PTY bursts -> zero flicker!)
+    let mut frame_timer = tokio::time::interval(Duration::from_millis(16));
+    frame_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut spinner_timer = tokio::time::interval(Duration::from_millis(160));
+    spinner_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut dirty = false;
+    let mut last_draw = Instant::now();
+    let mut pty_watchdog_ticks: u8 = 0;
 
     loop {
-        let mut needs_draw = false;
+        let mut immediate_draw = false;
         let mut should_exit = false;
-        let mut mutated_daemon = false;
+        let mut mutated_machines: Vec<String> = Vec::new();
 
         tokio::select! {
             biased;
-            // Priority 1: Instant keystroke & mouse handling (drain ALL queued events in batch!)
             maybe_ev = ev_rx.recv() => {
-                let Some(first_ev) = maybe_ev else { break };
-                let mut batch = vec![first_ev];
+                let Some(first) = maybe_ev else { break };
+                let mut batch = vec![first];
                 while let Ok(more) = ev_rx.try_recv() {
                     batch.push(more);
                 }
@@ -1117,526 +2523,4698 @@ async fn run_event_loop(
                             if key.kind == KeyEventKind::Release {
                                 continue;
                             }
-                            let was_pty = app.is_live_pty_forwarding();
-                            if handle_key(key, client, runtime_dir, app, pty_conn).await {
+                            app.last_user_activity = Instant::now();
+                            let outcome = handle_key(key, client, runtime_dir, app, pty_tx, pty_pool).await;
+                            if outcome.exit {
                                 should_exit = true;
                                 break;
                             }
-                            if !was_pty
-                                || !app.is_live_pty_forwarding()
-                                || app.nav_focused
-                                || app.ctrl_b_prefix
-                            {
-                                needs_draw = true;
-                                if !was_pty || !app.is_live_pty_forwarding() {
-                                    mutated_daemon = true;
-                                }
+                            if let Some(m) = outcome.mutated_machine {
+                                mutated_machines.push(m);
                             }
-                        }
-                        Event::Mouse(mouse) => {
-                            if matches!(mouse.kind, MouseEventKind::Moved) {
-                                continue;
+                            if outcome.redraw {
+                                immediate_draw = true;
                             }
-                            let is_click = matches!(mouse.kind, MouseEventKind::Down(_));
-                            if handle_mouse(mouse, client, runtime_dir, app, pty_conn).await {
-                                should_exit = true;
-                                break;
-                            }
-                            if is_click {
-                                mutated_daemon = true;
-                            }
-                            needs_draw = true;
                         }
                         Event::Paste(text) => {
-                            if app.is_live_pty_forwarding()
-                                && let Some(conn) = pty_conn.as_ref()
-                            {
-                                let mut bytes = Vec::with_capacity(text.len() + 12);
-                                bytes.extend_from_slice(b"\x1b[200~");
-                                bytes.extend_from_slice(text.as_bytes());
-                                bytes.extend_from_slice(b"\x1b[201~");
-                                let _ = conn.input_tx.send(bytes);
+                            app.last_user_activity = Instant::now();
+                            handle_paste(&text, client, runtime_dir, app, pty_tx, pty_pool).await;
+                            immediate_draw = true;
+                        }
+                        Event::Mouse(me) => {
+                            if !matches!(me.kind, MouseEventKind::Moved) {
+                                app.last_user_activity = Instant::now();
+                            }
+                            let outcome = handle_mouse(me, client, runtime_dir, app, pty_tx, pty_pool).await;
+                            if outcome.exit {
+                                should_exit = true;
+                                break;
+                            }
+                            if let Some(m) = outcome.mutated_machine {
+                                mutated_machines.push(m);
+                            }
+                            if outcome.redraw {
+                                immediate_draw = true;
                             }
                         }
                         Event::Resize(_, _) => {
-                            needs_draw = true;
+                            app.last_user_activity = Instant::now();
+                            immediate_draw = true;
+                        }
+                        Event::FocusGained => {
+                            // Never call terminal.clear() here (causes visible flash); diff-redraw cleanly!
+                            dirty = true;
                         }
                         _ => {}
                     }
                 }
             }
-            // Priority 2: Instant binary ScreenDiff / ScreenSnapshot from pty.sock!
             maybe_pty = pty_rx.recv() => {
-                let Some(first_msg) = maybe_pty else { break };
-                apply_pty_inbound(app, pty_conn, first_msg);
+                let Some(first) = maybe_pty else { break };
+                apply_pty_inbound(app, first);
                 while let Ok(more) = pty_rx.try_recv() {
-                    apply_pty_inbound(app, pty_conn, more);
+                    apply_pty_inbound(app, more);
                 }
-                needs_draw = true;
-            }
-            // Priority 3: Background daemon state updates (dirty-only redraw: 0 wasted idle repaints!)
-            maybe_upd = poll_rx.recv() => {
-                if let Some(upd) = maybe_upd {
-                    let mut changed = apply_daemon_update(app, upd);
-                    while let Ok(more) = poll_rx.try_recv() {
-                        if apply_daemon_update(app, more) {
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        needs_draw = true;
-                    }
+                dirty = true;
+                // Sub-frame interactive echo: paint immediately for PTY replies within 60ms of user input
+                if app.last_user_activity.elapsed() < Duration::from_millis(60)
+                    && last_draw.elapsed() >= Duration::from_millis(2)
+                {
+                    immediate_draw = true;
                 }
             }
-            // Priority 4: Graph animation tick (only redraws when Graph tab is visible!)
-            _ = anim_interval.tick() => {
-                app.tick = app.tick.wrapping_add(1);
-                if app.tab == NavTab::Graph && app.graph_focus != GraphFocus::LiveAgentPane {
-                    needs_draw = true;
+            maybe_poll = poll_rx.recv() => {
+                if let Some(upd) = maybe_poll {
+                    apply_bg_update(app, upd);
+                    dirty = true;
                 }
+            }
+            _ = spinner_timer.tick() => {
+                if app.has_working_agents() {
+                    app.spinner_tick = app.spinner_tick.wrapping_add(1);
+                    dirty = true;
+                }
+                if let Some(ref t) = app.toast
+                    && Instant::now() >= t.expires_at
+                {
+                    app.toast = None;
+                    dirty = true;
+                }
+                // Auto-recover PTY connections if the daemon restarted while TUI stayed open
+                pty_watchdog_ticks = pty_watchdog_ticks.wrapping_add(1);
+                if pty_watchdog_ticks.is_multiple_of(3) {
+                    let needs_reconnect = app.pane_hitboxes.iter().any(|ph| {
+                        pty_pool
+                            .get(&ph.pane_key)
+                            .is_none_or(|c| c.abort.is_finished())
+                    });
+                    if needs_reconnect {
+                        sync_pty_pool(runtime_dir, app, pty_tx, pty_pool);
+                        dirty = true;
+                    }
+                }
+            }
+            _ = frame_timer.tick(), if dirty => {
+                // Coalesced frame budget expired; draw below
             }
         }
 
         if should_exit {
             break;
         }
-
-        // Update background query target if user changed tabs/runs/selection
-        {
-            let mut g = sync_query.lock().unwrap();
-            g.tab = app.tab;
-            g.selected_run_id = app.selected_run_id.clone();
-            g.open_agent_seat_id = app.open_agent_seat_id.clone();
-            g.selected_bundle = app.bundles.get(app.selected_bundle_idx).and_then(|b| {
-                b["bundle_id"]
-                    .as_str()
-                    .map(|id| (id.to_string(), b["version"].as_str().map(String::from)))
-            });
-        }
-        if mutated_daemon {
+        if !mutated_machines.is_empty() {
+            mutated_machines.sort();
+            mutated_machines.dedup();
+            for mid in mutated_machines {
+                refresh_machine_session_now(client, runtime_dir, &mid, app).await;
+            }
             sync_notify.notify_one();
+            immediate_draw = true;
         }
 
-        if needs_draw {
-            terminal.draw(|f| draw_ui(f, app))?;
-            sync_pty_attachment(runtime_dir, app, pty_tx, pty_conn);
+        let due_for_draw = immediate_draw || (dirty && last_draw.elapsed() >= Duration::from_millis(16));
+        if due_for_draw {
+            draw_synchronized(terminal, app)?;
+            sync_pty_pool(runtime_dir, app, pty_tx, pty_pool);
+            update_window_title(app);
+            dirty = false;
+            last_draw = Instant::now();
         }
     }
 
     input_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    bus_events_task.abort();
+    bus_task.abort();
     bg_task.abort();
     Ok(())
 }
 
-fn apply_pty_inbound(
-    app: &mut TuiApp,
-    pty_conn: &mut Option<PtyConnectionHandle>,
-    msg: PtyInbound,
-) {
-    match msg {
-        PtyInbound::Snapshot(snap) => app.pty_snapshot = Some(snap),
-        PtyInbound::Diff(diff) => {
-            if let Some(snap) = app.pty_snapshot.as_mut()
-                && snap.cols == diff.cols
-                && snap.rows == diff.rows
-            {
-                snap.cursor_x = diff.cursor_x;
-                snap.cursor_y = diff.cursor_y;
-                for dr in diff.dirty_rows {
-                    let idx = dr.row as usize;
-                    if idx < snap.grid.len() {
-                        snap.grid[idx] = dr.cells;
-                    }
-                }
-            }
-        }
-        PtyInbound::Status { alive, vt_engine } => {
-            app.pty_alive = alive;
-            if vt_engine.is_some() {
-                app.pty_vt_engine = vt_engine;
-            }
-        }
-        PtyInbound::Disconnected => {
-            app.pty_alive = false;
-            // Clear finished connection handle so sync_pty_attachment can auto-reattach
-            // as soon as a newly-spawned replacement PTY (e.g. after harness switch) is live!
-            if pty_conn
-                .as_ref()
-                .map(|c| c.abort.is_finished())
-                .unwrap_or(false)
-            {
-                *pty_conn = None;
-            }
-        }
-    }
+#[derive(Default)]
+struct ActionOutcome {
+    exit: bool,
+    mutated_machine: Option<String>,
+    redraw: bool,
 }
 
-async fn poll_daemon_once(
+async fn handle_key(
+    key: KeyEvent,
     client: &mut ControlClient,
-    tab: NavTab,
-    selected_run_id: Option<String>,
-    selected_bundle: Option<(String, Option<String>)>,
-    open_agent_seat_id: Option<String>,
-) -> (DaemonPollUpdate, bool) {
-    let mut upd = DaemonPollUpdate {
-        daemon_info: None,
-        settings: None,
-        orch_profile_catalog: None,
-        orchestrator: None,
-        bundles: None,
-        bundle_detail: None,
-        runs: None,
-        escalations: None,
-        approvals: None,
-        graph: None,
-        agent_transcripts: None,
-        traces: None,
-        memories: None,
-        schedules: None,
-    };
-    let poll_timeout = Duration::from_secs(2);
-    if let Ok(v) = client
-        .call_with_timeout("orchestrator.status", json!({}), poll_timeout)
-        .await
-    {
-        upd.orchestrator = v.get("result").cloned();
-    } else {
-        return (upd, false);
-    }
-    if let Ok(v) = client
-        .call_with_timeout("bundle.list", json!({ "limit": 50 }), poll_timeout)
-        .await
-        && let Some(arr) = v["result"]["runs"].as_array()
-    {
-        upd.runs = Some(arr.clone());
-    }
-    if let Ok(v) = client
-        .call_with_timeout(
-            "escalation.list",
-            json!({ "status": "pending" }),
-            poll_timeout,
-        )
-        .await
-        && let Some(arr) = v["result"]["escalations"].as_array()
-    {
-        upd.escalations = Some(arr.clone());
-    }
-    if let Ok(v) = client
-        .call_with_timeout(
-            "approval.list",
-            json!({ "status": "pending" }),
-            poll_timeout,
-        )
-        .await
-        && let Some(arr) = v["result"]["approvals"].as_array()
-    {
-        upd.approvals = Some(arr.clone());
-    }
-    if let Ok(v) = client
-        .call_with_timeout("registry.list", json!({}), poll_timeout)
-        .await
-        && let Some(arr) = v["result"]["bundles"].as_array()
-    {
-        upd.bundles = Some(arr.clone());
-    }
-
-    match tab {
-        NavTab::Settings => {
-            if let Ok(v) = client
-                .call_with_timeout("system.info", json!({}), poll_timeout)
-                .await
-            {
-                upd.daemon_info = v.get("result").cloned();
-            }
-            if let Ok(v) = client
-                .call_with_timeout("settings.get", json!({}), poll_timeout)
-                .await
-            {
-                let cur_h = v["result"]["orchestrator_harness"]
-                    .as_str()
-                    .map(String::from);
-                upd.settings = v.get("result").cloned();
-                if let Ok(mv) = client
-                    .call_with_timeout(
-                        "harness.models",
-                        json!({ "name": cur_h }),
-                        poll_timeout,
-                    )
-                    .await
-                {
-                    upd.orch_profile_catalog = mv.get("result").cloned();
-                }
-            }
-            if let Ok(v) = client
-                .call_with_timeout("schedule.list", json!({}), poll_timeout)
-                .await
-                && let Some(arr) = v["result"]["schedules"].as_array()
-            {
-                upd.schedules = Some(arr.clone());
-            }
-            if let Ok(v) = client
-                .call_with_timeout("trace.list", json!({}), poll_timeout)
-                .await
-                && let Some(arr) = v["result"]["traces"].as_array()
-            {
-                upd.traces = Some(arr.clone());
-            }
-        }
-        NavTab::Catalog => {
-            if let Some((bid, ver)) = selected_bundle
-                && let Ok(det) = client
-                    .call_with_timeout(
-                        "registry.get",
-                        json!({ "bundle_id": bid, "version": ver }),
-                        poll_timeout,
-                    )
-                    .await
-            {
-                upd.bundle_detail = det.get("result").cloned();
-            }
-        }
-        NavTab::Graph => {
-            if let Some(ref rid) = selected_run_id
-                && let Ok(v) = client
-                    .call_with_timeout("bundle.graph.get", json!({ "run_id": rid }), poll_timeout)
-                    .await
-            {
-                upd.graph = v.get("result").cloned();
-            }
-            if let Some(sid) = open_agent_seat_id {
-                if let Ok(v) = client
-                    .call_with_timeout(
-                        "seat.transcript.list",
-                        json!({ "seat_id": sid }),
-                        poll_timeout,
-                    )
-                    .await
-                    && let Some(arr) = v["result"]["entries"].as_array()
-                {
-                    upd.agent_transcripts = Some(arr.clone());
-                }
-                if let Some(ref rid) = selected_run_id
-                    && let Ok(v) = client
-                        .call_with_timeout("trace.list", json!({ "run_id": rid }), poll_timeout)
-                        .await
-                    && let Some(arr) = v["result"]["traces"].as_array()
-                {
-                    upd.traces = Some(arr.clone());
-                }
-            }
-        }
-        NavTab::Metrics => {
-            if let Ok(v) = client
-                .call_with_timeout("trace.list", json!({}), poll_timeout)
-                .await
-                && let Some(arr) = v["result"]["traces"].as_array()
-            {
-                upd.traces = Some(arr.clone());
-            }
-        }
-        NavTab::Memory => {
-            if let Ok(v) = client
-                .call_with_timeout("settings.get", json!({}), poll_timeout)
-                .await
-            {
-                upd.settings = v.get("result").cloned();
-            }
-            if let Ok(v) = client
-                .call_with_timeout("memory.list", json!({ "limit": 200 }), poll_timeout)
-                .await
-                && let Some(arr) = v["result"]["memories"].as_array()
-            {
-                upd.memories = Some(arr.clone());
-            }
-        }
-        NavTab::Orchestrator => {}
-    }
-    (upd, true)
-}
-
-fn apply_daemon_update(app: &mut TuiApp, upd: DaemonPollUpdate) -> bool {
-    let mut changed = false;
-    if let Some(v) = upd.daemon_info
-        && app.daemon_info != v
-    {
-        app.daemon_info = v;
-        changed = true;
-    }
-    if let Some(s) = upd.settings {
-        app.apply_settings_value(&s);
-    }
-    if let Some(cat) = upd.orch_profile_catalog
-        && app.orch_profile_catalog.as_ref() != Some(&cat)
-    {
-        app.orch_profile_catalog = Some(cat);
-        changed = true;
-    }
-    if let Some(v) = upd.orchestrator
-        && app.orchestrator != v
-    {
-        app.orchestrator = v;
-        changed = true;
-    }
-    if let Some(arr) = upd.bundles
-        && app.bundles != arr
-    {
-        app.bundles = arr;
-        if !app.bundles.is_empty() && app.selected_bundle_idx >= app.bundles.len() {
-            app.selected_bundle_idx = 0;
-        }
-        changed = true;
-    }
-    if let Some(det) = upd.bundle_detail
-        && app.selected_bundle_detail.as_ref() != Some(&det)
-    {
-        app.selected_bundle_detail = Some(det);
-        changed = true;
-    }
-    if let Some(arr) = upd.runs {
-        let top_runs: Vec<Value> = arr
-            .iter()
-            .filter(|r| r["parent_run_id"].is_null())
-            .cloned()
-            .collect();
-        let next_runs = if top_runs.is_empty() { arr } else { top_runs };
-        if app.runs != next_runs {
-            app.runs = next_runs;
-            changed = true;
-        }
-        let newest = app
-            .runs
-            .first()
-            .and_then(|r| r["run_id"].as_str().map(String::from));
-        if newest.is_some()
-            && newest != app.last_seen_top_run_id
-            && app.run_stack.is_empty()
-            && app.open_agent_seat_id.is_none()
-        {
-            app.last_seen_top_run_id = newest.clone();
-            app.selected_run_id = newest;
-            app.selected_run_idx = 0;
-            app.selected_node_idx = 0;
-            changed = true;
-        } else if app.selected_run_id.is_none()
-            && let Some(first) = app.runs.first()
-        {
-            app.selected_run_id = first["run_id"].as_str().map(String::from);
-            app.selected_run_idx = 0;
-            changed = true;
-        }
-    }
-    if let Some(arr) = upd.escalations
-        && app.escalations != arr
-    {
-        app.escalations = arr;
-        changed = true;
-    }
-    if let Some(arr) = upd.approvals
-        && app.approvals != arr
-    {
-        app.approvals = arr;
-        changed = true;
-    }
-    if let Some(g) = upd.graph
-        && app.graph.as_ref() != Some(&g)
-    {
-        app.graph = Some(g);
-        changed = true;
-    }
-    if let Some(arr) = upd.agent_transcripts
-        && app.agent_transcripts != arr
-    {
-        app.agent_transcripts = arr;
-        changed = true;
-    }
-    if let Some(arr) = upd.traces
-        && app.traces != arr
-    {
-        app.traces = arr;
-        changed = true;
-    }
-    if let Some(arr) = upd.memories
-        && app.memories != arr
-    {
-        app.memories = arr;
-        changed = true;
-    }
-    if let Some(arr) = upd.schedules
-        && app.schedules != arr
-    {
-        app.schedules = arr;
-        changed = true;
-    }
-    changed
-}
-
-fn sync_pty_attachment(
     runtime_dir: &Path,
     app: &mut TuiApp,
     pty_tx: &mpsc::UnboundedSender<PtyInbound>,
-    pty_conn: &mut Option<PtyConnectionHandle>,
-) {
-    // Drop any finished/closed connection handle so we cleanly reattach if the Seat PTY restarted.
-    if pty_conn
-        .as_ref()
-        .map(|c| c.abort.is_finished())
-        .unwrap_or(false)
-    {
-        *pty_conn = None;
+    pty_pool: &mut HashMap<String, PtyConn>,
+) -> ActionOutcome {
+    // 1. Modal intercepts all keys first (including Ctrl+V / Ctrl+Shift+V paste into modal text fields!)
+    if app.modal != ModalState::None {
+        let is_modal_paste = (key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+            || (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+            || (key.modifiers == KeyModifiers::SHIFT && key.code == KeyCode::Insert);
+        if is_modal_paste
+            && matches!(
+                app.modal,
+                ModalState::Input { .. }
+                    | ModalState::QuickMessage { .. }
+                    | ModalState::Goto { searching: true, .. }
+                    | ModalState::Keybinds { filtering: true, .. }
+                    | ModalState::LaunchAgent { editing_label: true, .. }
+            )
+        {
+            let pause = app.input_pause.clone();
+            let fallback = app.clipboard_buffer.clone();
+            let clip = tokio::task::spawn_blocking(move || {
+                read_client_clipboard(&pause, Some(&fallback))
+            })
+            .await
+            .unwrap_or(ClipboardContent::Empty);
+            if let ClipboardContent::Text(txt) = clip {
+                handle_paste(&txt, client, runtime_dir, app, pty_tx, pty_pool).await;
+            }
+            return ActionOutcome {
+                redraw: true,
+                ..Default::default()
+            };
+        }
+        return handle_modal_key(key, client, runtime_dir, app, pty_tx, pty_pool).await;
     }
 
-    let desired = app.active_pty_seat();
-    let current = pty_conn.as_ref().map(|c| c.seat_id.clone());
-
-    if desired == current {
-        // Propagate live pane size changes cleanly to the attached PTY!
-        if let Some(conn) = pty_conn.as_mut()
-            && conn.last_sent_size != app.last_pty_inner_size
-        {
-            conn.last_sent_size = app.last_pty_inner_size;
-            let _ = conn.resize_tx.send(app.last_pty_inner_size);
+    // 2. Mode dispatch
+    match app.mode {
+        TuiMode::Prefix => {
+            return handle_prefix_key(key, client, runtime_dir, app, pty_tx, pty_pool).await;
         }
+        TuiMode::Navigate => {
+            return handle_navigate_key(key, client, runtime_dir, app).await;
+        }
+        TuiMode::Resize => {
+            return handle_resize_key(key, app);
+        }
+        TuiMode::Normal => {}
+    }
+
+    // 3. Ctrl+Shift+C copies active selection (or focused viewport) without sending ^C
+    if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+    {
+        if let Some(sel) = app.selection.as_ref()
+            && sel.anchor != sel.end
+        {
+            let pk = sel.pane_key.clone();
+            let (a, b) = (sel.anchor, sel.end);
+            app.selection = None;
+            if let Some(snap) = app.pty_snapshots.get(&pk) {
+                let text = extract_pty_selection(snap, a, b);
+                if !text.is_empty() {
+                    copy_with_toast(app, &text);
+                }
+            }
+        } else {
+            copy_focused_pane_viewport(app);
+        }
+        return ActionOutcome {
+            redraw: true,
+            ..Default::default()
+        };
+    }
+
+    // 3b. Retained selection copy (when copy_on_select = false): Ctrl+C copies & clears selection; Esc clears
+    if let Some(sel) = app.selection.as_ref()
+        && !sel.dragging
+        && sel.anchor != sel.end
+    {
+        if key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            let pk = sel.pane_key.clone();
+            let (a, b) = (sel.anchor, sel.end);
+            app.selection = None;
+            if let Some(snap) = app.pty_snapshots.get(&pk) {
+                let text = extract_pty_selection(snap, a, b);
+                if !text.is_empty() {
+                    copy_with_toast(app, &text);
+                }
+            }
+            return ActionOutcome {
+                redraw: true,
+                ..Default::default()
+            };
+        }
+        if key.code == KeyCode::Esc {
+            app.selection = None;
+            return ActionOutcome {
+                redraw: true,
+                ..Default::default()
+            };
+        }
+    }
+
+    // 3c. Explicit clipboard paste shortcuts: Ctrl+Shift+V, Shift+Insert, Alt+V
+    let is_explicit_paste = (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+        || (key.modifiers == KeyModifiers::SHIFT && key.code == KeyCode::Insert)
+        || (key.modifiers == KeyModifiers::ALT
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')));
+    if is_explicit_paste {
+        if !paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool).await {
+            app.show_toast("clipboard empty · copy first or enable terminal clipboard-read", false, false);
+        }
+        return ActionOutcome {
+            redraw: true,
+            ..Default::default()
+        };
+    }
+
+    // 3d. Smart Ctrl+V paste bridge (prevents Codex/Claude/OpenCode X11 timeout over SSH/headless/Electron!)
+    if key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+    {
+        let is_agent_pane = app.focused_pane_meta().is_some_and(|m| {
+            m.agent_kind.is_some()
+                || matches!(
+                    m.program.to_ascii_lowercase().as_str(),
+                    "codex" | "claude" | "opencode" | "gemini" | "amp" | "aider" | "grok" | "cursor-agent"
+                )
+        });
+        if is_agent_pane || has_local_gui_display() {
+            if paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool).await {
+                return ActionOutcome {
+                    redraw: true,
+                    ..Default::default()
+                };
+            }
+            // Never forward raw 0x16 to a headless coding agent (avoids Codex X11 timeout error!)
+            if is_agent_pane && !has_local_gui_display() {
+                app.show_toast(
+                    "clipboard unavailable · enable terminal clipboard-read or paste text with ctrl+shift+v",
+                    false,
+                    true,
+                );
+                return ActionOutcome {
+                    redraw: true,
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    // 4. Shift+PageUp / Shift+PageDown scroll focused pane history cleanly
+    if key.modifiers.contains(KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+    {
+        if let Some(pk) = app.focused_pane_key()
+            && let Some(conn) = pty_pool.get(&pk)
+        {
+            let delta = if key.code == KeyCode::PageUp { 10 } else { -10 };
+            let _ = conn.scroll_tx.send((delta, 0, 0));
+            let entry = app.pane_scroll_offsets.entry(pk).or_insert(0);
+            if delta > 0 {
+                *entry = entry.saturating_add(delta as usize);
+            } else {
+                *entry = entry.saturating_sub((-delta) as usize);
+            }
+        }
+        return ActionOutcome {
+            redraw: true,
+            ..Default::default()
+        };
+    }
+
+    // 5. Direct `Ctrl+q` detaches cleanly in 1 keystroke (never conflicts with shells or agents)
+    if key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
+    {
+        return ActionOutcome {
+            exit: true,
+            redraw: true,
+            ..Default::default()
+        };
+    }
+
+    // 5b. Normal terminal mode: Ctrl+b enters Prefix mode (Herdr default!)
+    if key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B'))
+    {
+        app.mode = TuiMode::Prefix;
+        return ActionOutcome {
+            redraw: true,
+            ..Default::default()
+        };
+    }
+
+    // Gentle double-Ctrl+C hint when already sitting on an idle shell prompt (still forwards ^C to PTY!)
+    if key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+    {
+        let now = Instant::now();
+        let rapid = app
+            .last_ctrl_c
+            .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(600));
+        app.last_ctrl_c = Some(now);
+        if rapid
+            && let Some(pk) = app.focused_pane_key()
+            && app
+                .pty_snapshots
+                .get(&pk)
+                .is_some_and(is_plain_shell_prompt)
+        {
+            app.show_toast("detach lattice: ctrl+q  or  ctrl+b q", false, false);
+        }
+    }
+
+    // Forward keystroke directly to focused pane (local pty.sock OR remote bus.sock worker!)
+    if let Some(pk) = app.focused_pane_key() {
+        let bytes = encode_key_to_pty(key);
+        if !bytes.is_empty() {
+            // Auto-respawn dead/exited shell on keypress so typing NEVER silently vanishes!
+            let mut just_respawned = false;
+            let mut active_pk = pk.clone();
+            if app.pty_alive.get(&pk) == Some(&false) {
+                let (mid, seat_id) = split_pane_key(&pk);
+                let respawn_ok = if mid == "local" {
+                    control_call(
+                        client,
+                        runtime_dir,
+                        "session.pane.respawn",
+                        json!({ "target": seat_id }),
+                    )
+                    .await
+                    .is_ok_and(|v| v.get("error").is_none())
+                } else {
+                    match machine_rpc(
+                        client,
+                        runtime_dir,
+                        &mid,
+                        "session.pane.respawn",
+                        json!({ "target": seat_id }),
+                    )
+                    .await
+                    {
+                        Ok(_) => true,
+                        Err(_) => {
+                            let restarted = machine_rpc(
+                                client,
+                                runtime_dir,
+                                &mid,
+                                "session.pane.restart",
+                                json!({ "target": seat_id }),
+                            )
+                            .await
+                            .is_ok();
+                            if restarted {
+                                refresh_machine_session_now(client, runtime_dir, &mid, app).await;
+                                if let Some(new_pk) = app.focused_pane_key() {
+                                    active_pk = new_pk;
+                                }
+                            }
+                            restarted
+                        }
+                    }
+                };
+                if respawn_ok {
+                    if let Some(old) = pty_pool.remove(&pk) {
+                        old.abort.abort();
+                    }
+                    app.pty_alive.insert(active_pk.clone(), true);
+                    app.show_toast("restarted shell", false, false);
+                    just_respawned = true;
+                }
+            }
+
+            // Guarantee a live PtyConn exists before sending bytes (eliminates click/tab-switch race!)
+            ensure_pty_conn(runtime_dir, app, pty_tx, pty_pool, &active_pk);
+            if let Some(conn) = pty_pool.get(&active_pk) {
+                let ui_changed = just_respawned
+                    || app.pane_scroll_offsets.remove(&active_pk).is_some()
+                    || app.selection.take().is_some();
+                app.mark_pane_seen(&active_pk);
+                // If bare Enter was pressed solely to restart an exited shell, don't send an extra CR
+                if !(just_respawned
+                    && key.code == KeyCode::Enter
+                    && key.modifiers.is_empty())
+                {
+                    let _ = conn.write_tx.send(PtyWriteCmd::Raw(bytes));
+                }
+                return ActionOutcome {
+                    redraw: ui_changed,
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    ActionOutcome {
+        redraw: false,
+        ..Default::default()
+    }
+}
+
+async fn handle_prefix_key(
+    key: KeyEvent,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+) -> ActionOutcome {
+    app.mode = TuiMode::Normal;
+    let mut out = ActionOutcome {
+        redraw: true,
+        ..Default::default()
+    };
+
+    // Ctrl+b Ctrl+b sends literal Ctrl+b to focused pane
+    if key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B'))
+    {
+        if let Some(pk) = app.focused_pane_key()
+            && let Some(conn) = pty_pool.get(&pk)
+        {
+            let _ = conn.write_tx.send(PtyWriteCmd::Raw(vec![0x02]));
+        }
+        return out;
+    }
+
+    // Ctrl+b Ctrl+v sends literal Ctrl+v (0x16) to focused pane (for vim visual-block / quoted insert)
+    if key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+    {
+        if let Some(pk) = app.focused_pane_key() {
+            ensure_pty_conn(runtime_dir, app, pty_tx, pty_pool, &pk);
+            if let Some(conn) = pty_pool.get(&pk) {
+                let _ = conn.write_tx.send(PtyWriteCmd::Raw(vec![0x16]));
+            }
+        }
+        return out;
+    }
+
+    // tmux/Herdr paste-buffer shortcut: `^b ]` pastes from clipboard / internal buffer
+    if key.code == KeyCode::Char(']') && key.modifiers.is_empty() {
+        if !paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool).await {
+            app.show_toast("clipboard empty", false, false);
+        }
+        return out;
+    }
+
+    // Herdr-compatible `prefix+ctrl+k` clears pane screen
+    if key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
+    {
+        if let Some(pk) = app.focused_pane_key()
+            && let Some(conn) = pty_pool.get(&pk)
+        {
+            let _ = conn.write_tx.send(PtyWriteCmd::Raw(vec![0x0c]));
+        }
+        return out;
+    }
+
+    // Herdr-compatible `prefix+alt+1..9` focuses agent 1..9 across all machines
+    if key.modifiers == KeyModifiers::ALT
+        && let KeyCode::Char(d @ '1'..='9') = key.code
+    {
+        let idx = (d as u8 - b'1') as usize;
+        let agents = app.ordered_agents();
+        if let Some(ag) = agents.get(idx) {
+            app.focus_location(&ag.machine_id, &ag.workspace_id, &ag.tab_id, &ag.pane_id);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        return out;
+    }
+
+    // Extensible config keybind remapping (`~/.config/lattice/tui.json` -> `keybinds`)
+    let effective_code = resolve_configured_prefix_key(&app.config, key.code);
+
+    match effective_code {
+        KeyCode::Esc => {}
+        KeyCode::Char(' ') => {
+            open_create_new_popover(app);
+        }
+        KeyCode::Char('/') => {
+            open_quick_message_modal(app, None);
+        }
+        KeyCode::Char('?') => {
+            app.modal = ModalState::Keybinds {
+                filter: String::new(),
+                filtering: false,
+                scroll: 0,
+            };
+        }
+        KeyCode::Char('s') => {
+            app.saved_theme_before_settings = Some(app.config.theme.clone());
+            let idx = THEMES
+                .iter()
+                .position(|t| t.id == app.config.theme)
+                .unwrap_or(0);
+            app.modal = ModalState::Settings {
+                tab: SettingsTab::Theme,
+                selected: idx,
+            };
+        }
+        KeyCode::Char('q') | KeyCode::Char('d') => {
+            out.exit = true;
+        }
+        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+            out.exit = true;
+        }
+        KeyCode::Char('R') => {
+            app.reload_config();
+            app.show_toast("config reloaded", false, false);
+        }
+        KeyCode::Char('w') => {
+            app.mode = TuiMode::Navigate;
+        }
+        KeyCode::Char('g') => {
+            let cur_pk = app.focused_pane_key();
+            let rows = app.goto_items("", GotoFilter::All);
+            let sel = cur_pk
+                .as_deref()
+                .and_then(|k| rows.iter().position(|r| r.pane_key == k))
+                .unwrap_or(0);
+            app.modal = ModalState::Goto {
+                query: String::new(),
+                searching: false,
+                filter: GotoFilter::All,
+                selected: sel,
+            };
+        }
+        KeyCode::Char('o') => {
+            if let Some((mid, wid, tid, pid)) = app.last_attention_target.clone() {
+                app.focus_location(&mid, &wid, &tid, &pid);
+                persist_focus(client, runtime_dir, app).await;
+            } else if let Some(ag) = app
+                .ordered_agents()
+                .into_iter()
+                .find(|a| matches!(a.state, AgentState::Blocked | AgentState::Working | AgentState::Done))
+            {
+                app.focus_location(&ag.machine_id, &ag.workspace_id, &ag.tab_id, &ag.pane_id);
+                persist_focus(client, runtime_dir, app).await;
+            }
+        }
+        KeyCode::Char('b') => {
+            app.config.sidebar_collapsed = !app.config.sidebar_collapsed;
+            save_tui_config(&app.config);
+        }
+        KeyCode::Char('a') => {
+            app.modal = ModalState::LaunchAgent {
+                selected: 0,
+                placement: LaunchPlacement::NewTab,
+                machine_id: app.create_target_machine_id.clone(),
+                label: String::new(),
+                editing_label: false,
+            };
+        }
+        KeyCode::Char('m') => {
+            let sel = app
+                .machines
+                .iter()
+                .position(|m| m.id == app.active_machine_id)
+                .unwrap_or(0);
+            app.modal = ModalState::Machines { selected: sel };
+        }
+        KeyCode::Char('B') => {
+            app.modal = ModalState::PlatformHub {
+                tab: PlatformTab::DagsAndRuns,
+                selected: 0,
+                filter: String::new(),
+                filtering: false,
+            };
+            refresh_platform_tab(PlatformTab::DagsAndRuns, client, runtime_dir, app).await;
+        }
+        KeyCode::Char('S') => {
+            if let Some(pin) = app.first_unpinned_peer_pane() {
+                let tag = app.machine_tag(&pin.machine_id);
+                if app.pin_pane_into_current_split(pin, SplitAxis::Vertical) {
+                    app.show_toast(format!("pinned {tag} pane in split"), false, false);
+                }
+            } else {
+                app.show_toast("no other connected machine pane to pin", false, false);
+            }
+        }
+        KeyCode::Char('{') => {
+            let mid = app.active_machine_id.clone();
+            if let Some(ws) = app.active_workspace() {
+                let wid = ws.id.clone();
+                if machine_rpc(
+                    client,
+                    runtime_dir,
+                    &mid,
+                    "session.workspace.move",
+                    json!({ "workspace_id": wid, "direction": "up" }),
+                )
+                .await
+                .is_ok()
+                {
+                    out.mutated_machine = Some(mid);
+                }
+            }
+        }
+        KeyCode::Char('}') => {
+            let mid = app.active_machine_id.clone();
+            if let Some(ws) = app.active_workspace() {
+                let wid = ws.id.clone();
+                if machine_rpc(
+                    client,
+                    runtime_dir,
+                    &mid,
+                    "session.workspace.move",
+                    json!({ "workspace_id": wid, "direction": "down" }),
+                )
+                .await
+                .is_ok()
+                {
+                    out.mutated_machine = Some(mid);
+                }
+            }
+        }
+        KeyCode::Char('<') => {
+            let mid = app.active_machine_id.clone();
+            if let (Some(ws), Some(tab)) = (app.active_workspace(), app.active_tab()) {
+                let (wid, tid) = (ws.id.clone(), tab.id.clone());
+                if machine_rpc(
+                    client,
+                    runtime_dir,
+                    &mid,
+                    "session.tab.move",
+                    json!({ "workspace_id": wid, "tab_id": tid, "direction": "left" }),
+                )
+                .await
+                .is_ok()
+                {
+                    out.mutated_machine = Some(mid);
+                }
+            }
+        }
+        KeyCode::Char('>') => {
+            let mid = app.active_machine_id.clone();
+            if let (Some(ws), Some(tab)) = (app.active_workspace(), app.active_tab()) {
+                let (wid, tid) = (ws.id.clone(), tab.id.clone());
+                if machine_rpc(
+                    client,
+                    runtime_dir,
+                    &mid,
+                    "session.tab.move",
+                    json!({ "workspace_id": wid, "tab_id": tid, "direction": "right" }),
+                )
+                .await
+                .is_ok()
+                {
+                    out.mutated_machine = Some(mid);
+                }
+            }
+        }
+        KeyCode::Char('N') => {
+            let mid = app.create_target_machine_id.clone();
+            open_new_workspace_flow(client, runtime_dir, &mid, app, &mut out).await;
+        }
+        KeyCode::Char('W') => {
+            let mid = app.active_machine_id.clone();
+            if let Some(ws) = app.active_workspace() {
+                app.modal = ModalState::Input {
+                    action: InputAction::RenameWorkspace {
+                        machine_id: mid,
+                        workspace_id: ws.id.clone(),
+                    },
+                    value: ws.name.clone(),
+                    replace_on_type: true,
+                };
+            }
+        }
+        KeyCode::Char('D') => {
+            let mid = app.active_machine_id.clone();
+            if let Some(ws) = app.active_workspace() {
+                let pane_count: usize = ws.tabs.iter().map(|t| t.panes.len()).sum();
+                let ws_id = ws.id.clone();
+                let mtag = app.machine_tag(&mid);
+                let detail = format!(
+                    "{mtag} · {} — {} pane{}",
+                    ws.name,
+                    pane_count,
+                    if pane_count == 1 { "" } else { "s" }
+                );
+                if app.config.confirm_close {
+                    app.modal = ModalState::Confirm {
+                        action: ConfirmAction::CloseWorkspace {
+                            machine_id: mid,
+                            workspace_id: ws_id,
+                        },
+                        detail,
+                    };
+                } else if machine_rpc(
+                    client,
+                    runtime_dir,
+                    &mid,
+                    "session.workspace.close",
+                    json!({ "workspace_id": ws_id }),
+                )
+                .await
+                .is_ok()
+                {
+                    out.mutated_machine = Some(mid);
+                }
+            }
+        }
+        KeyCode::Char('c') => {
+            let mid = app.active_machine_id.clone();
+            open_new_tab_flow(client, runtime_dir, &mid, app, &mut out).await;
+        }
+        KeyCode::Char('T') => {
+            let mid = app.active_machine_id.clone();
+            if let (Some(ws), Some(tab)) = (app.active_workspace(), app.active_tab()) {
+                app.modal = ModalState::Input {
+                    action: InputAction::RenameTab {
+                        machine_id: mid,
+                        workspace_id: ws.id.clone(),
+                        tab_id: tab.id.clone(),
+                    },
+                    value: tab.name.clone(),
+                    replace_on_type: true,
+                };
+            }
+        }
+        KeyCode::Char('p') => {
+            if let Some(ws) = app.active_workspace()
+                && !ws.tabs.is_empty()
+            {
+                let cur = app.active_tab_idx();
+                let next = (cur + ws.tabs.len() - 1) % ws.tabs.len();
+                app.select_tab(next);
+                persist_focus(client, runtime_dir, app).await;
+            }
+        }
+        KeyCode::Char('n') => {
+            if let Some(ws) = app.active_workspace()
+                && !ws.tabs.is_empty()
+            {
+                let cur = app.active_tab_idx();
+                let next = (cur + 1) % ws.tabs.len();
+                app.select_tab(next);
+                persist_focus(client, runtime_dir, app).await;
+            }
+        }
+        KeyCode::Char(d @ '1'..='9') => {
+            let idx = (d as u8 - b'1') as usize;
+            app.select_tab(idx);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        // Herdr-compatible `prefix+shift+1..9` (`!@#$%^&*(`) switches workspace 1..9
+        KeyCode::Char(s @ ('!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '(')) => {
+            let idx = match s {
+                '!' => 0,
+                '@' => 1,
+                '#' => 2,
+                '$' => 3,
+                '%' => 4,
+                '^' => 5,
+                '&' => 6,
+                '*' => 7,
+                '(' => 8,
+                _ => 0,
+            };
+            let mid = app.active_machine_id.clone();
+            app.select_workspace(&mid, idx);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        // Herdr-compatible `prefix+e` exports focused pane viewport scrollback cleanly
+        KeyCode::Char('e') => {
+            export_focused_pane_scrollback(app);
+        }
+        KeyCode::Char('X') => {
+            let mid = app.active_machine_id.clone();
+            if let (Some(ws), Some(tab)) = (app.active_workspace(), app.active_tab()) {
+                let ws_id = ws.id.clone();
+                let tab_id = tab.id.clone();
+                let pane_count = tab.panes.len();
+                let mtag = app.machine_tag(&mid);
+                let detail = format!(
+                    "{mtag} · {} — {} pane{}",
+                    tab.name,
+                    pane_count,
+                    if pane_count == 1 { "" } else { "s" }
+                );
+                if app.config.confirm_close {
+                    app.modal = ModalState::Confirm {
+                        action: ConfirmAction::CloseTab {
+                            machine_id: mid,
+                            workspace_id: ws_id,
+                            tab_id,
+                        },
+                        detail,
+                    };
+                } else if machine_rpc(
+                    client,
+                    runtime_dir,
+                    &mid,
+                    "session.tab.close",
+                    json!({ "workspace_id": ws_id, "tab_id": tab_id }),
+                )
+                .await
+                .is_ok()
+                {
+                    out.mutated_machine = Some(mid);
+                }
+            }
+        }
+        KeyCode::Char('P') => {
+            if let Some(meta) = app.focused_pane_meta() {
+                app.modal = ModalState::Input {
+                    action: InputAction::RenamePane {
+                        machine_id: meta.machine_id,
+                        target: format!("{}:{}:{}", meta.workspace_id, meta.tab_id, meta.pane_id),
+                        pane_key: meta.key,
+                    },
+                    value: meta.label,
+                    replace_on_type: true,
+                };
+            }
+        }
+        KeyCode::Char('v') => {
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Right, &mut out).await;
+        }
+        KeyCode::Char('V') => {
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Left, &mut out).await;
+        }
+        KeyCode::Char('-') => {
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Down, &mut out).await;
+        }
+        KeyCode::Char('_') => {
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Up, &mut out).await;
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            app.move_focus_dir(FocusDir::Left);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            app.move_focus_dir(FocusDir::Down);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.move_focus_dir(FocusDir::Up);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            app.move_focus_dir(FocusDir::Right);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Tab => {
+            app.cycle_pane(true);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::BackTab => {
+            app.cycle_pane(false);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Char('x') => {
+            close_focused_pane_flow(client, runtime_dir, app, &mut out).await;
+        }
+        KeyCode::Char('z') => {
+            app.toggle_zoom();
+        }
+        KeyCode::Char('r') => {
+            if app.current_tab_pane_keys().len() > 1 {
+                app.mode = TuiMode::Resize;
+            }
+        }
+        KeyCode::Char('y') => {
+            copy_focused_pane_viewport(app);
+        }
+        KeyCode::Char('Y') => {
+            copy_focused_pane_target(app);
+        }
+        KeyCode::Char('K') => {
+            if let Some(pk) = app.focused_pane_key()
+                && let Some(conn) = pty_pool.get(&pk)
+            {
+                let _ = conn.write_tx.send(PtyWriteCmd::Raw(vec![0x0c]));
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
+fn open_create_new_popover(app: &mut TuiApp) {
+    let midx = app
+        .machines
+        .iter()
+        .position(|m| m.id == app.create_target_machine_id)
+        .unwrap_or(0);
+    app.modal = ModalState::CreateNew {
+        entity_idx: 0,
+        machine_idx: midx,
+        focus_col: 0,
+    };
+}
+
+fn open_quick_message_modal(app: &mut TuiApp, preselect_key: Option<&str>) {
+    let rows = app.goto_items("", GotoFilter::All);
+    let idx = if let Some(pk) = preselect_key {
+        rows.iter().position(|r| r.pane_key == pk).unwrap_or(0)
+    } else {
+        // Default to first remote peer pane if any, otherwise first agent, otherwise focused pane
+        rows.iter()
+            .position(|r| r.machine_id != app.active_machine_id)
+            .or_else(|| rows.iter().position(|r| r.state != AgentState::None))
+            .unwrap_or(0)
+    };
+    app.modal = ModalState::QuickMessage {
+        target_idx: idx,
+        message: String::new(),
+    };
+}
+
+async fn handle_navigate_key(
+    key: KeyEvent,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+) -> ActionOutcome {
+    let out = ActionOutcome {
+        redraw: true,
+        ..Default::default()
+    };
+    let mid = app.active_machine_id.clone();
+    let ws_len = app
+        .sessions_by_machine
+        .get(&mid)
+        .map(|s| s.workspaces.len())
+        .unwrap_or(0);
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter => {
+            app.mode = TuiMode::Normal;
+        }
+        KeyCode::Char('?') => {
+            app.mode = TuiMode::Normal;
+            app.modal = ModalState::Keybinds {
+                filter: String::new(),
+                filtering: false,
+                scroll: 0,
+            };
+        }
+        KeyCode::Up => {
+            if ws_len > 0 {
+                let next = (app.active_ws_idx() + ws_len - 1) % ws_len;
+                app.select_workspace(&mid, next);
+                persist_focus(client, runtime_dir, app).await;
+            }
+        }
+        KeyCode::Down => {
+            if ws_len > 0 {
+                let next = (app.active_ws_idx() + 1) % ws_len;
+                app.select_workspace(&mid, next);
+                persist_focus(client, runtime_dir, app).await;
+            }
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            app.move_focus_dir(FocusDir::Left);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Char('j') => {
+            app.move_focus_dir(FocusDir::Down);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Char('k') => {
+            app.move_focus_dir(FocusDir::Up);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            app.move_focus_dir(FocusDir::Right);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Tab => {
+            app.cycle_pane(true);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::BackTab => {
+            app.cycle_pane(false);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Char(d @ '1'..='9') => {
+            let idx = (d as u8 - b'1') as usize;
+            app.select_workspace(&mid, idx);
+            persist_focus(client, runtime_dir, app).await;
+        }
+        KeyCode::Char('b') if key.modifiers == KeyModifiers::CONTROL => {
+            app.mode = TuiMode::Prefix;
+        }
+        _ => {}
+    }
+    out
+}
+
+fn handle_resize_key(key: KeyEvent, app: &mut TuiApp) -> ActionOutcome {
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+            app.mode = TuiMode::Normal;
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            app.resize_focused_pane(SplitAxis::Vertical, -5);
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            app.resize_focused_pane(SplitAxis::Vertical, 5);
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.resize_focused_pane(SplitAxis::Horizontal, -5);
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            app.resize_focused_pane(SplitAxis::Horizontal, 5);
+        }
+        _ => {}
+    }
+    ActionOutcome {
+        redraw: true,
+        ..Default::default()
+    }
+}
+
+async fn handle_modal_key(
+    key: KeyEvent,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+) -> ActionOutcome {
+    let mut out = ActionOutcome {
+        redraw: true,
+        ..Default::default()
+    };
+    let modal = app.modal.clone();
+
+    match modal {
+        ModalState::CreateNew {
+            mut entity_idx,
+            mut machine_idx,
+            ..
+        } => {
+            let m_len = app.machines.len().max(1);
+            let e_len = CREATE_ENTITIES.len();
+            match key.code {
+                KeyCode::Esc => app.modal = ModalState::None,
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                    machine_idx = (machine_idx + 1) % m_len;
+                    if let Some(m) = app.machines.get(machine_idx) {
+                        app.create_target_machine_id = m.id.clone();
+                    }
+                    app.modal = ModalState::CreateNew {
+                        entity_idx,
+                        machine_idx,
+                        focus_col: 0,
+                    };
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                    machine_idx = (machine_idx + m_len - 1) % m_len;
+                    if let Some(m) = app.machines.get(machine_idx) {
+                        app.create_target_machine_id = m.id.clone();
+                    }
+                    app.modal = ModalState::CreateNew {
+                        entity_idx,
+                        machine_idx,
+                        focus_col: 0,
+                    };
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    entity_idx = (entity_idx + e_len - 1) % e_len;
+                    app.modal = ModalState::CreateNew {
+                        entity_idx,
+                        machine_idx,
+                        focus_col: 0,
+                    };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    entity_idx = (entity_idx + 1) % e_len;
+                    app.modal = ModalState::CreateNew {
+                        entity_idx,
+                        machine_idx,
+                        focus_col: 0,
+                    };
+                }
+                KeyCode::Enter => {
+                    let entity = CREATE_ENTITIES[entity_idx.min(e_len - 1)];
+                    let mid = app
+                        .machines
+                        .get(machine_idx.min(m_len - 1))
+                        .map(|m| m.id.clone())
+                        .unwrap_or_else(|| "local".to_string());
+                    app.create_target_machine_id = mid.clone();
+                    app.modal = ModalState::None;
+                    execute_create_new(entity, &mid, client, runtime_dir, app, &mut out).await;
+                }
+                _ => {}
+            }
+        }
+        ModalState::QuickMessage {
+            mut target_idx,
+            mut message,
+        } => {
+            let rows = app.goto_items("", GotoFilter::All);
+            let rlen = rows.len().max(1);
+            match key.code {
+                KeyCode::Esc => app.modal = ModalState::None,
+                KeyCode::Up | KeyCode::BackTab => {
+                    target_idx = (target_idx + rlen - 1) % rlen;
+                    app.modal = ModalState::QuickMessage {
+                        target_idx,
+                        message,
+                    };
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    target_idx = (target_idx + 1) % rlen;
+                    app.modal = ModalState::QuickMessage {
+                        target_idx,
+                        message,
+                    };
+                }
+                KeyCode::Backspace => {
+                    message.pop();
+                    app.modal = ModalState::QuickMessage {
+                        target_idx,
+                        message,
+                    };
+                }
+                KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                    message.clear();
+                    app.modal = ModalState::QuickMessage {
+                        target_idx,
+                        message,
+                    };
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    message.push(c);
+                    app.modal = ModalState::QuickMessage {
+                        target_idx,
+                        message,
+                    };
+                }
+                KeyCode::Enter => {
+                    let msg = message.trim().to_string();
+                    app.modal = ModalState::None;
+                    if !msg.is_empty()
+                        && let Some(row) = rows.get(target_idx.min(rows.len().saturating_sub(1)))
+                    {
+                        send_quick_message(row, &msg, client, runtime_dir, app).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+        ModalState::SidebarMenu { mut selected } => match key.code {
+            KeyCode::Esc => app.modal = ModalState::None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                selected = (selected + MenuAction::ALL.len() - 1) % MenuAction::ALL.len();
+                app.modal = ModalState::SidebarMenu { selected };
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                selected = (selected + 1) % MenuAction::ALL.len();
+                app.modal = ModalState::SidebarMenu { selected };
+            }
+            KeyCode::Enter => {
+                let act = MenuAction::ALL[selected];
+                execute_menu_action(act, client, runtime_dir, app, &mut out).await;
+            }
+            _ => {}
+        },
+        ModalState::PaneContextMenu {
+            pane_key: pk,
+            is_pinned,
+            x,
+            y,
+            mut selected,
+        } => match key.code {
+            KeyCode::Esc => app.modal = ModalState::None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                selected =
+                    (selected + PaneContextAction::ALL.len() - 1) % PaneContextAction::ALL.len();
+                app.modal = ModalState::PaneContextMenu {
+                    pane_key: pk,
+                    is_pinned,
+                    x,
+                    y,
+                    selected,
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                selected = (selected + 1) % PaneContextAction::ALL.len();
+                app.modal = ModalState::PaneContextMenu {
+                    pane_key: pk,
+                    is_pinned,
+                    x,
+                    y,
+                    selected,
+                };
+            }
+            KeyCode::Enter => {
+                let act = PaneContextAction::ALL[selected];
+                app.modal = ModalState::None;
+                execute_pane_context_action(
+                    act,
+                    &pk,
+                    is_pinned,
+                    client,
+                    runtime_dir,
+                    app,
+                    pty_tx,
+                    pty_pool,
+                    &mut out,
+                )
+                .await;
+            }
+            _ => {}
+        },
+        ModalState::Keybinds {
+            mut filter,
+            mut filtering,
+            mut scroll,
+        } => {
+            if filtering {
+                match key.code {
+                    KeyCode::Esc => {
+                        if filter.is_empty() {
+                            filtering = false;
+                        } else {
+                            filter.clear();
+                            scroll = 0;
+                        }
+                        app.modal = ModalState::Keybinds {
+                            filter,
+                            filtering,
+                            scroll,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        filtering = false;
+                        app.modal = ModalState::Keybinds {
+                            filter,
+                            filtering,
+                            scroll,
+                        };
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        scroll = 0;
+                        app.modal = ModalState::Keybinds {
+                            filter,
+                            filtering,
+                            scroll,
+                        };
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        filter.push(c);
+                        scroll = 0;
+                        app.modal = ModalState::Keybinds {
+                            filter,
+                            filtering,
+                            scroll,
+                        };
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                        app.modal = ModalState::None;
+                    }
+                    KeyCode::Char('/') => {
+                        app.modal = ModalState::Keybinds {
+                            filter,
+                            filtering: true,
+                            scroll,
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        scroll = scroll.saturating_add(1);
+                        app.modal = ModalState::Keybinds {
+                            filter,
+                            filtering,
+                            scroll,
+                        };
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        scroll = scroll.saturating_sub(1);
+                        app.modal = ModalState::Keybinds {
+                            filter,
+                            filtering,
+                            scroll,
+                        };
+                    }
+                    KeyCode::PageDown => {
+                        scroll = scroll.saturating_add(10);
+                        app.modal = ModalState::Keybinds {
+                            filter,
+                            filtering,
+                            scroll,
+                        };
+                    }
+                    KeyCode::PageUp => {
+                        scroll = scroll.saturating_sub(10);
+                        app.modal = ModalState::Keybinds {
+                            filter,
+                            filtering,
+                            scroll,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ModalState::Goto {
+            mut query,
+            mut searching,
+            mut filter,
+            mut selected,
+        } => {
+            let items = app.goto_items(&query, filter);
+            if searching {
+                match key.code {
+                    KeyCode::Esc => {
+                        if query.is_empty() {
+                            searching = false;
+                        } else {
+                            query.clear();
+                            selected = 0;
+                        }
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        if let Some(row) = items.get(selected.min(items.len().saturating_sub(1))) {
+                            app.focus_location(
+                                &row.machine_id,
+                                &row.workspace_id,
+                                &row.tab_id,
+                                &row.pane_id,
+                            );
+                            app.modal = ModalState::None;
+                            persist_focus(client, runtime_dir, app).await;
+                        } else {
+                            app.modal = ModalState::Goto {
+                                query,
+                                searching: false,
+                                filter,
+                                selected,
+                            };
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        selected = 0;
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected,
+                        };
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected,
+                        };
+                    }
+                    KeyCode::Down => {
+                        if !items.is_empty() {
+                            selected = (selected + 1).min(items.len() - 1);
+                        }
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected,
+                        };
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        query.push(c);
+                        selected = 0;
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected,
+                        };
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => app.modal = ModalState::None,
+                    KeyCode::Char('/') => {
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching: true,
+                            filter,
+                            selected,
+                        };
+                    }
+                    KeyCode::Char('a') => {
+                        filter = GotoFilter::All;
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected: 0,
+                        };
+                    }
+                    KeyCode::Char('b') => {
+                        filter = GotoFilter::Blocked;
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected: 0,
+                        };
+                    }
+                    KeyCode::Char('w') => {
+                        filter = GotoFilter::Working;
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected: 0,
+                        };
+                    }
+                    KeyCode::Char('i') => {
+                        filter = GotoFilter::Idle;
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected: 0,
+                        };
+                    }
+                    KeyCode::Char('d') => {
+                        filter = GotoFilter::Done;
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected: 0,
+                        };
+                    }
+                    KeyCode::Char('c') => {
+                        if let Some(row) = items.get(selected.min(items.len().saturating_sub(1))) {
+                            app.clipboard_buffer = row.canonical_address.clone();
+                            copy_to_clipboard(&row.canonical_address);
+                            app.show_toast(format!("copied {}", row.canonical_address), true, false);
+                        }
+                    }
+                    KeyCode::Char('p') => {
+                        // Pin selected pane into current split view!
+                        if let Some(row) = items.get(selected.min(items.len().saturating_sub(1))) {
+                            let pin = PinnedSplitPane {
+                                machine_id: row.machine_id.clone(),
+                                workspace_id: row.workspace_id.clone(),
+                                tab_id: row.tab_id.clone(),
+                                pane_id: row.pane_id.clone(),
+                                seat_id: row.seat_id.clone(),
+                            };
+                            app.modal = ModalState::None;
+                            if app.pin_pane_into_current_split(pin, SplitAxis::Vertical) {
+                                app.show_toast(
+                                    format!("pinned {} in split", row.short_target),
+                                    false,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if !items.is_empty() {
+                            selected = (selected + items.len() - 1) % items.len();
+                        }
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected,
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !items.is_empty() {
+                            selected = (selected + 1) % items.len();
+                        }
+                        app.modal = ModalState::Goto {
+                            query,
+                            searching,
+                            filter,
+                            selected,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        if let Some(row) = items.get(selected.min(items.len().saturating_sub(1))) {
+                            app.focus_location(
+                                &row.machine_id,
+                                &row.workspace_id,
+                                &row.tab_id,
+                                &row.pane_id,
+                            );
+                            app.modal = ModalState::None;
+                            persist_focus(client, runtime_dir, app).await;
+                        } else {
+                            app.modal = ModalState::None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ModalState::Settings {
+            mut tab,
+            mut selected,
+        } => {
+            let max_len = match tab {
+                SettingsTab::Theme => THEMES.len(),
+                SettingsTab::Indicators => 2,
+                SettingsTab::Sound => 2,
+                SettingsTab::Toasts => 4,
+                SettingsTab::Integrations => app.detected_integrations.len().max(1),
+                SettingsTab::Behavior => 4,
+            };
+            match key.code {
+                KeyCode::Esc => {
+                    if let Some(saved) = app.saved_theme_before_settings.take() {
+                        app.theme = theme_by_id(&saved);
+                    }
+                    app.modal = ModalState::None;
+                }
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                    tab = tab.next();
+                    selected = initial_settings_selection(app, tab);
+                    app.modal = ModalState::Settings { tab, selected };
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                    tab = tab.prev();
+                    selected = initial_settings_selection(app, tab);
+                    app.modal = ModalState::Settings { tab, selected };
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    selected = (selected + max_len - 1) % max_len;
+                    if tab == SettingsTab::Theme
+                        && let Some(t) = THEMES.get(selected)
+                    {
+                        app.apply_theme_preview(t.id);
+                    }
+                    app.modal = ModalState::Settings { tab, selected };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    selected = (selected + 1) % max_len;
+                    if tab == SettingsTab::Theme
+                        && let Some(t) = THEMES.get(selected)
+                    {
+                        app.apply_theme_preview(t.id);
+                    }
+                    app.modal = ModalState::Settings { tab, selected };
+                }
+                KeyCode::Enter => match tab {
+                    SettingsTab::Theme => {
+                        if let Some(t) = THEMES.get(selected) {
+                            app.config.theme = t.id.to_string();
+                            app.theme = *t;
+                            app.saved_theme_before_settings = Some(t.id.to_string());
+                            save_tui_config(&app.config);
+                            app.show_toast(format!("theme: {}", t.label), false, false);
+                        }
+                    }
+                    SettingsTab::Indicators => {
+                        app.config.status_indicators = if selected == 0 {
+                            StatusIndicatorStyle::Dots
+                        } else {
+                            StatusIndicatorStyle::Symbols
+                        };
+                        save_tui_config(&app.config);
+                    }
+                    SettingsTab::Sound => {
+                        app.config.sound_enabled = selected == 0;
+                        save_tui_config(&app.config);
+                    }
+                    SettingsTab::Toasts => {
+                        app.config.toast_delivery = match selected {
+                            0 => ToastDelivery::Off,
+                            1 => ToastDelivery::InApp,
+                            2 => ToastDelivery::Terminal,
+                            _ => ToastDelivery::System,
+                        };
+                        save_tui_config(&app.config);
+                    }
+                    SettingsTab::Integrations => {
+                        app.detected_integrations = detect_installed_agents();
+                        app.show_toast("refreshed agent integrations", false, false);
+                    }
+                    SettingsTab::Behavior => {
+                        apply_behavior_toggle(app, selected);
+                    }
+                },
+                _ => {}
+            }
+        }
+        ModalState::Input {
+            action,
+            mut value,
+            mut replace_on_type,
+        } => match key.code {
+            KeyCode::Esc => app.modal = ModalState::None,
+            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                value.clear();
+                replace_on_type = false;
+                app.modal = ModalState::Input {
+                    action,
+                    value,
+                    replace_on_type,
+                };
+            }
+            KeyCode::Backspace => {
+                if replace_on_type {
+                    value.clear();
+                    replace_on_type = false;
+                } else {
+                    value.pop();
+                }
+                app.modal = ModalState::Input {
+                    action,
+                    value,
+                    replace_on_type,
+                };
+            }
+            KeyCode::Enter => {
+                let trimmed = value.trim().to_string();
+                app.modal = ModalState::None;
+                submit_input_action(action, trimmed, client, runtime_dir, app, &mut out).await;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if replace_on_type {
+                    value.clear();
+                    replace_on_type = false;
+                }
+                value.push(c);
+                app.modal = ModalState::Input {
+                    action,
+                    value,
+                    replace_on_type,
+                };
+            }
+            _ => {}
+        },
+        ModalState::Confirm { action, .. } => match key.code {
+            KeyCode::Esc | KeyCode::Char('n') => app.modal = ModalState::None,
+            KeyCode::Enter | KeyCode::Char('y') => {
+                app.modal = ModalState::None;
+                submit_confirm_action(action, client, runtime_dir, app, &mut out).await;
+            }
+            _ => {}
+        },
+        ModalState::LaunchAgent {
+            mut selected,
+            mut placement,
+            mut machine_id,
+            mut label,
+            mut editing_label,
+        } => {
+            let choices = app.launch_agent_choices();
+            let max_len = choices.len().max(1);
+            if editing_label {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => {
+                        editing_label = false;
+                        app.modal = ModalState::LaunchAgent {
+                            selected,
+                            placement,
+                            machine_id,
+                            label,
+                            editing_label,
+                        };
+                    }
+                    KeyCode::Backspace => {
+                        label.pop();
+                        app.modal = ModalState::LaunchAgent {
+                            selected,
+                            placement,
+                            machine_id,
+                            label,
+                            editing_label,
+                        };
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        label.push(c);
+                        app.modal = ModalState::LaunchAgent {
+                            selected,
+                            placement,
+                            machine_id,
+                            label,
+                            editing_label,
+                        };
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => app.modal = ModalState::None,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = (selected + max_len - 1) % max_len;
+                        app.modal = ModalState::LaunchAgent {
+                            selected,
+                            placement,
+                            machine_id,
+                            label,
+                            editing_label,
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        selected = (selected + 1) % max_len;
+                        app.modal = ModalState::LaunchAgent {
+                            selected,
+                            placement,
+                            machine_id,
+                            label,
+                            editing_label,
+                        };
+                    }
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                        placement = placement.next();
+                        app.modal = ModalState::LaunchAgent {
+                            selected,
+                            placement,
+                            machine_id,
+                            label,
+                            editing_label,
+                        };
+                    }
+                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                        placement = placement.prev();
+                        app.modal = ModalState::LaunchAgent {
+                            selected,
+                            placement,
+                            machine_id,
+                            label,
+                            editing_label,
+                        };
+                    }
+                    KeyCode::Char('[') | KeyCode::Char(']') => {
+                        if !app.machines.is_empty() {
+                            let cur = app
+                                .machines
+                                .iter()
+                                .position(|m| m.id == machine_id)
+                                .unwrap_or(0);
+                            let next = if key.code == KeyCode::Char(']') {
+                                (cur + 1) % app.machines.len()
+                            } else {
+                                (cur + app.machines.len() - 1) % app.machines.len()
+                            };
+                            machine_id = app.machines[next].id.clone();
+                        }
+                        app.modal = ModalState::LaunchAgent {
+                            selected,
+                            placement,
+                            machine_id,
+                            label,
+                            editing_label,
+                        };
+                    }
+                    KeyCode::Char('/') => {
+                        app.modal = ModalState::LaunchAgent {
+                            selected,
+                            placement,
+                            machine_id,
+                            label,
+                            editing_label: true,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        if let Some((prog, _)) = choices.get(selected) {
+                            let prog = prog.clone();
+                            app.modal = ModalState::None;
+                            launch_agent_now(
+                                &prog,
+                                placement,
+                                &machine_id,
+                                &label,
+                                client,
+                                runtime_dir,
+                                app,
+                                pty_pool,
+                                &mut out,
+                            )
+                            .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ModalState::Machines { mut selected } => {
+            let max_len = app.machines.len().max(1);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => app.modal = ModalState::None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    selected = (selected + max_len - 1) % max_len;
+                    app.modal = ModalState::Machines { selected };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    selected = (selected + 1) % max_len;
+                    app.modal = ModalState::Machines { selected };
+                }
+                KeyCode::Char('n') => {
+                    if let Some(m) = app.machines.get(selected).cloned() {
+                        app.modal = ModalState::None;
+                        open_new_workspace_flow(client, runtime_dir, &m.id, app, &mut out).await;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(m) = app.machines.get(selected).cloned() {
+                        app.select_machine(&m.id);
+                        app.modal = ModalState::None;
+                        app.show_toast(format!("host: {} ({})", m.tag(), m.mode), false, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ModalState::PlatformHub {
+            mut tab,
+            mut selected,
+            mut filter,
+            mut filtering,
+        } => {
+            if filtering {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => {
+                        filtering = false;
+                        app.modal = ModalState::PlatformHub {
+                            tab,
+                            selected: 0,
+                            filter,
+                            filtering,
+                        };
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        app.modal = ModalState::PlatformHub {
+                            tab,
+                            selected: 0,
+                            filter,
+                            filtering,
+                        };
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        filter.push(c);
+                        app.modal = ModalState::PlatformHub {
+                            tab,
+                            selected: 0,
+                            filter,
+                            filtering,
+                        };
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => app.modal = ModalState::None,
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                        tab = tab.next();
+                        selected = 0;
+                        filter.clear();
+                        app.modal = ModalState::PlatformHub {
+                            tab,
+                            selected,
+                            filter,
+                            filtering: false,
+                        };
+                        refresh_platform_tab(tab, client, runtime_dir, app).await;
+                    }
+                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                        tab = tab.prev();
+                        selected = 0;
+                        filter.clear();
+                        app.modal = ModalState::PlatformHub {
+                            tab,
+                            selected,
+                            filter,
+                            filtering: false,
+                        };
+                        refresh_platform_tab(tab, client, runtime_dir, app).await;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = selected.saturating_sub(1);
+                        app.modal = ModalState::PlatformHub {
+                            tab,
+                            selected,
+                            filter,
+                            filtering,
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        selected = selected.saturating_add(1);
+                        app.modal = ModalState::PlatformHub {
+                            tab,
+                            selected,
+                            filter,
+                            filtering,
+                        };
+                    }
+                    KeyCode::Char('/') if tab == PlatformTab::Memory => {
+                        app.modal = ModalState::PlatformHub {
+                            tab,
+                            selected,
+                            filter,
+                            filtering: true,
+                        };
+                    }
+                    KeyCode::Char('r') => {
+                        refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        app.show_toast(format!("refreshed {}", tab.label()), false, false);
+                    }
+                    KeyCode::Enter => {
+                        execute_platform_action(
+                            '\r',
+                            tab,
+                            selected,
+                            &filter,
+                            client,
+                            runtime_dir,
+                            app,
+                        )
+                        .await;
+                    }
+                    KeyCode::Char(c)
+                        if matches!(
+                            c,
+                            'e' | 'a' | 'p' | 'd' | 'P' | 'i' | 's' | 'u' | 'f' | 'c' | 'g'
+                                | 't' | 'x' | 'y' | 'n'
+                        ) =>
+                    {
+                        execute_platform_action(
+                            c,
+                            tab,
+                            selected,
+                            &filter,
+                            client,
+                            runtime_dir,
+                            app,
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ModalState::None => {}
+    }
+
+    out
+}
+
+fn initial_settings_selection(app: &TuiApp, tab: SettingsTab) -> usize {
+    match tab {
+        SettingsTab::Theme => THEMES
+            .iter()
+            .position(|t| t.id == app.config.theme)
+            .unwrap_or(0),
+        SettingsTab::Indicators => match app.config.status_indicators {
+            StatusIndicatorStyle::Dots => 0,
+            StatusIndicatorStyle::Symbols => 1,
+        },
+        SettingsTab::Sound => {
+            if app.config.sound_enabled {
+                0
+            } else {
+                1
+            }
+        }
+        SettingsTab::Toasts => match app.config.toast_delivery {
+            ToastDelivery::Off => 0,
+            ToastDelivery::InApp => 1,
+            ToastDelivery::Terminal => 2,
+            ToastDelivery::System => 3,
+        },
+        SettingsTab::Integrations => 0,
+        SettingsTab::Behavior => 0,
+    }
+}
+
+fn apply_behavior_toggle(app: &mut TuiApp, selected: usize) {
+    match selected {
+        0 => {
+            app.config.copy_on_select = !app.config.copy_on_select;
+        }
+        1 => {
+            app.config.pane_borders = match app.config.pane_borders {
+                PaneBordersMode::Auto => PaneBordersMode::Always,
+                PaneBordersMode::Always => PaneBordersMode::Off,
+                PaneBordersMode::Off => PaneBordersMode::Auto,
+            };
+        }
+        2 => {
+            app.config.confirm_close = !app.config.confirm_close;
+        }
+        _ => {
+            app.config.prompt_new_tab_name = !app.config.prompt_new_tab_name;
+        }
+    }
+    save_tui_config(&app.config);
+}
+
+async fn execute_menu_action(
+    act: MenuAction,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    out: &mut ActionOutcome,
+) {
+    app.modal = ModalState::None;
+    let open_platform = |tab: PlatformTab| ModalState::PlatformHub {
+        tab,
+        selected: 0,
+        filter: String::new(),
+        filtering: false,
+    };
+    match act {
+        MenuAction::Memory => {
+            app.modal = open_platform(PlatformTab::Memory);
+            refresh_platform_tab(PlatformTab::Memory, client, runtime_dir, app).await;
+        }
+        MenuAction::DagsAndRuns => {
+            app.modal = open_platform(PlatformTab::DagsAndRuns);
+            refresh_platform_tab(PlatformTab::DagsAndRuns, client, runtime_dir, app).await;
+        }
+        MenuAction::Bundles => {
+            app.modal = open_platform(PlatformTab::Bundles);
+            refresh_platform_tab(PlatformTab::Bundles, client, runtime_dir, app).await;
+        }
+        MenuAction::Watches => {
+            app.modal = open_platform(PlatformTab::Watches);
+            refresh_platform_tab(PlatformTab::Watches, client, runtime_dir, app).await;
+        }
+        MenuAction::Schedules => {
+            app.modal = open_platform(PlatformTab::Schedules);
+            refresh_platform_tab(PlatformTab::Schedules, client, runtime_dir, app).await;
+        }
+        MenuAction::Approvals => {
+            app.modal = open_platform(PlatformTab::Approvals);
+            refresh_platform_tab(PlatformTab::Approvals, client, runtime_dir, app).await;
+        }
+        MenuAction::TracesMetrics => {
+            app.modal = open_platform(PlatformTab::TracesMetrics);
+            refresh_platform_tab(PlatformTab::TracesMetrics, client, runtime_dir, app).await;
+        }
+        MenuAction::ModelsHarnesses => {
+            app.modal = open_platform(PlatformTab::ModelsHarnesses);
+            refresh_platform_tab(PlatformTab::ModelsHarnesses, client, runtime_dir, app).await;
+        }
+        MenuAction::EvalsSystem => {
+            app.modal = open_platform(PlatformTab::EvalsSystem);
+            refresh_platform_tab(PlatformTab::EvalsSystem, client, runtime_dir, app).await;
+        }
+        MenuAction::Machines => {
+            let sel = app
+                .machines
+                .iter()
+                .position(|m| m.id == app.active_machine_id)
+                .unwrap_or(0);
+            app.modal = ModalState::Machines { selected: sel };
+        }
+        MenuAction::Themes | MenuAction::Settings => {
+            app.saved_theme_before_settings = Some(app.config.theme.clone());
+            let idx = THEMES
+                .iter()
+                .position(|t| t.id == app.config.theme)
+                .unwrap_or(0);
+            app.modal = ModalState::Settings {
+                tab: SettingsTab::Theme,
+                selected: idx,
+            };
+        }
+        MenuAction::Keybinds => {
+            app.modal = ModalState::Keybinds {
+                filter: String::new(),
+                filtering: false,
+                scroll: 0,
+            };
+        }
+        MenuAction::ReloadConfig => {
+            app.reload_config();
+            app.show_toast("config reloaded", false, false);
+        }
+        MenuAction::Detach => {
+            out.exit = true;
+        }
+    }
+}
+
+async fn control_rpc(
+    client: &mut ControlClient,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let env = client
+        .call(method, params)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(err) = env.get("error") {
+        let msg = err["message"]
+            .as_str()
+            .unwrap_or("daemon RPC error")
+            .to_string();
+        return Err(msg);
+    }
+    Ok(env.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn refresh_platform_tab(
+    tab: PlatformTab,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+) {
+    match tab {
+        PlatformTab::Memory => {
+            if let Ok(v) = control_rpc(client, "memory.list", json!({ "limit": 80 })).await {
+                app.platform.memory_enabled = v["enabled"].as_bool().unwrap_or(false);
+                app.platform.memories = v["memories"].as_array().cloned().unwrap_or_default();
+            }
+        }
+        PlatformTab::DagsAndRuns => {
+            app.dag_summaries = read_local_dags();
+            if let Ok(v) = control_rpc(client, "bundle.list", json!({ "limit": 30 })).await {
+                app.bundle_runs = v["runs"].as_array().cloned().unwrap_or_default();
+            }
+        }
+        PlatformTab::Bundles => {
+            if let Ok(v) = control_rpc(client, "registry.list", json!({})).await {
+                app.platform.bundles = v["bundles"].as_array().cloned().unwrap_or_default();
+                app.platform.default_bundle = v["default_bundle"].as_str().map(String::from);
+            }
+        }
+        PlatformTab::Watches => {
+            if let Ok(v) = bus_rpc_call(
+                runtime_dir,
+                "watch.status",
+                json!({ "id": Value::Null }),
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                app.platform.watches = v["watches"]
+                    .as_array()
+                    .cloned()
+                    .or_else(|| v.as_array().cloned())
+                    .unwrap_or_default();
+                if let Some(g) = v["global_enabled"].as_bool() {
+                    app.platform.watches_global = g;
+                }
+            }
+            if let Ok(g) = bus_rpc_call(
+                runtime_dir,
+                "watch.global",
+                json!({ "enabled": Value::Null }),
+                Duration::from_secs(2),
+            )
+            .await
+                && let Some(en) = g["enabled"].as_bool()
+            {
+                app.platform.watches_global = en;
+            }
+        }
+        PlatformTab::Schedules => {
+            if let Ok(v) = control_rpc(client, "schedule.list", json!({})).await {
+                app.platform.cron_enabled = v["cron_scheduler_enabled"].as_bool().unwrap_or(false);
+                app.platform.schedules = v["schedules"].as_array().cloned().unwrap_or_default();
+            }
+        }
+        PlatformTab::Approvals => {
+            if let Ok(v) = control_rpc(client, "approval.list", json!({})).await {
+                app.platform.approvals = v["approvals"]
+                    .as_array()
+                    .or_else(|| v["records"].as_array())
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            if let Ok(v) = control_rpc(client, "escalation.list", json!({})).await {
+                app.platform.escalations = v["escalations"]
+                    .as_array()
+                    .or_else(|| v["records"].as_array())
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+        PlatformTab::TracesMetrics => {
+            if let Ok(v) = control_rpc(client, "metrics.summary", json!({})).await {
+                app.platform.metrics = v;
+            }
+            if let Ok(v) = control_rpc(client, "trace.list", json!({ "limit": 30 })).await {
+                app.platform.traces = v["traces"]
+                    .as_array()
+                    .or_else(|| v["spans"].as_array())
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+        PlatformTab::ModelsHarnesses => {
+            if let Ok(v) = control_rpc(client, "orchestrator.status", json!({})).await {
+                app.platform.orchestrator = v;
+            }
+            if let Ok(v) = control_rpc(client, "endpoint.list", json!({})).await {
+                app.platform.endpoints = v["endpoints"].as_array().cloned().unwrap_or_default();
+            }
+            if let Ok(v) = control_rpc(client, "harness.list", json!({})).await {
+                app.platform.harnesses = v["harnesses"].as_array().cloned().unwrap_or_default();
+            }
+        }
+        PlatformTab::EvalsSystem => {
+            if let Ok(v) = control_rpc(client, "system.info", json!({})).await {
+                app.platform.system_info = v;
+            }
+            if app.platform.bundles.is_empty()
+                && let Ok(v) = control_rpc(client, "registry.list", json!({})).await
+            {
+                app.platform.bundles = v["bundles"].as_array().cloned().unwrap_or_default();
+                app.platform.default_bundle = v["default_bundle"].as_str().map(String::from);
+            }
+        }
+    }
+}
+
+async fn execute_platform_action(
+    ch: char,
+    tab: PlatformTab,
+    selected: usize,
+    filter: &str,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+) {
+    match tab {
+        PlatformTab::Memory => {
+            let q = filter.trim().to_ascii_lowercase();
+            let filtered: Vec<Value> = app
+                .platform
+                .memories
+                .iter()
+                .filter(|m| {
+                    q.is_empty()
+                        || m["title"].as_str().unwrap_or("").to_ascii_lowercase().contains(&q)
+                        || m["content"].as_str().unwrap_or("").to_ascii_lowercase().contains(&q)
+                        || m["scope"].as_str().unwrap_or("").to_ascii_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            match ch {
+                'e' => {
+                    let next = !app.platform.memory_enabled;
+                    match control_rpc(
+                        client,
+                        "settings.update",
+                        json!({ "semantic_memory_enabled": next }),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            app.show_toast(
+                                format!("semantic memory {}", if next { "enabled" } else { "disabled" }),
+                                false,
+                                false,
+                            );
+                            refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        }
+                        Err(e) => app.show_toast(format!("toggle failed: {e}"), false, true),
+                    }
+                }
+                'a' => {
+                    app.modal = ModalState::Input {
+                        action: InputAction::AddMemory,
+                        value: String::new(),
+                        replace_on_type: false,
+                    };
+                }
+                'p' => {
+                    if let Some(mem) = filtered.get(selected)
+                        && let Some(mid) = mem["memory_id"].as_str().or_else(|| mem["id"].as_str())
+                    {
+                        let next_pin = !mem["pinned"].as_bool().unwrap_or(false);
+                        match control_rpc(
+                            client,
+                            "memory.pin",
+                            json!({ "memory_id": mid, "pinned": next_pin }),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                app.show_toast(
+                                    if next_pin { "memory pinned" } else { "memory unpinned" },
+                                    false,
+                                    false,
+                                );
+                                refresh_platform_tab(tab, client, runtime_dir, app).await;
+                            }
+                            Err(e) => app.show_toast(format!("pin failed: {e}"), false, true),
+                        }
+                    }
+                }
+                'd' => {
+                    if let Some(mem) = filtered.get(selected)
+                        && let Some(mid) = mem["memory_id"].as_str().or_else(|| mem["id"].as_str())
+                    {
+                        match control_rpc(client, "memory.delete", json!({ "memory_id": mid })).await {
+                            Ok(_) => {
+                                app.show_toast("memory deleted", false, false);
+                                refresh_platform_tab(tab, client, runtime_dir, app).await;
+                            }
+                            Err(e) => app.show_toast(format!("delete failed: {e}"), false, true),
+                        }
+                    }
+                }
+                'P' => match control_rpc(client, "memory.prune", json!({})).await {
+                    Ok(v) => {
+                        let n = v["pruned"].as_u64().unwrap_or(0);
+                        app.show_toast(format!("pruned {n} expired memories"), false, false);
+                        refresh_platform_tab(tab, client, runtime_dir, app).await;
+                    }
+                    Err(e) => app.show_toast(format!("prune failed: {e}"), false, true),
+                },
+                _ => {}
+            }
+        }
+        PlatformTab::DagsAndRuns => {
+            let dag_count = app.dag_summaries.len();
+            let run = selected
+                .checked_sub(dag_count)
+                .and_then(|ri| app.bundle_runs.get(ri).cloned());
+            if let Some(run) = run
+                && let Some(run_id) = run["run_id"]
+                    .as_str()
+                    .or_else(|| run["id"].as_str())
+            {
+                match ch {
+                    '\r' => {
+                        if let Ok(g) = control_rpc(client, "bundle.graph.get", json!({ "run_id": run_id })).await {
+                            app.platform.selected_graph = Some(g);
+                            app.show_toast(format!("loaded graph for {run_id}"), false, false);
+                        }
+                    }
+                    'f' => match control_rpc(client, "bundle.finish_step", json!({ "run_id": run_id })).await {
+                        Ok(_) => {
+                            app.show_toast("advanced waiting step", false, false);
+                            refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        }
+                        Err(e) => app.show_toast(format!("finish step: {e}"), false, true),
+                    },
+                    'c' => match control_rpc(client, "bundle.cancel", json!({ "run_id": run_id })).await {
+                        Ok(_) => {
+                            app.show_toast(format!("cancelled {run_id}"), false, false);
+                            refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        }
+                        Err(e) => app.show_toast(format!("cancel failed: {e}"), false, true),
+                    },
+                    'd' => match control_rpc(client, "bundle.delete", json!({ "run_id": run_id })).await {
+                        Ok(_) => {
+                            app.platform.selected_graph = None;
+                            app.show_toast(format!("deleted {run_id}"), false, false);
+                            refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        }
+                        Err(e) => app.show_toast(format!("delete failed: {e}"), false, true),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        PlatformTab::Bundles => match ch {
+            'i' => match control_rpc(client, "registry.register_examples", json!({})).await {
+                Ok(_) => {
+                    app.show_toast("registered starter bundles", false, false);
+                    refresh_platform_tab(tab, client, runtime_dir, app).await;
+                }
+                Err(e) => app.show_toast(format!("init examples failed: {e}"), false, true),
+            },
+            's' | '\r' => {
+                if let Some(b) = app.platform.bundles.get(selected)
+                    && let Some(bid) = b["bundle_id"].as_str().or_else(|| b["id"].as_str())
+                {
+                    app.modal = ModalState::Input {
+                        action: InputAction::StartBundleRun {
+                            bundle_id: bid.to_string(),
+                        },
+                        value: String::new(),
+                        replace_on_type: false,
+                    };
+                }
+            }
+            'u' => {
+                if let Some(b) = app.platform.bundles.get(selected)
+                    && let Some(bid) = b["bundle_id"].as_str().or_else(|| b["id"].as_str())
+                {
+                    match control_rpc(client, "registry.set_default", json!({ "bundle_id": bid })).await {
+                        Ok(_) => {
+                            app.show_toast(format!("default bundle: {bid}"), false, false);
+                            refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        }
+                        Err(e) => app.show_toast(format!("set default failed: {e}"), false, true),
+                    }
+                }
+            }
+            'd' => {
+                if let Some(b) = app.platform.bundles.get(selected)
+                    && let Some(bid) = b["bundle_id"].as_str().or_else(|| b["id"].as_str())
+                {
+                    match control_rpc(client, "registry.delete", json!({ "bundle_id": bid })).await {
+                        Ok(_) => {
+                            app.show_toast(format!("deleted bundle {bid}"), false, false);
+                            refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        }
+                        Err(e) => app.show_toast(format!("delete failed: {e}"), false, true),
+                    }
+                }
+            }
+            _ => {}
+        },
+        PlatformTab::Watches => match ch {
+            'g' => {
+                let next = !app.platform.watches_global;
+                if bus_rpc_call(
+                    runtime_dir,
+                    "watch.global",
+                    json!({ "enabled": next }),
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_ok()
+                {
+                    app.show_toast(
+                        format!("global watches {}", if next { "ON" } else { "OFF" }),
+                        false,
+                        false,
+                    );
+                    refresh_platform_tab(tab, client, runtime_dir, app).await;
+                }
+            }
+            't' | '\r' => {
+                if let Some(w) = app.platform.watches.get(selected)
+                    && let Some(wid) = w["id"].as_str()
+                {
+                    let _ = bus_rpc_call(
+                        runtime_dir,
+                        "watch.toggle",
+                        json!({ "id": wid }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                    app.show_toast(format!("toggled watch {wid}"), false, false);
+                    refresh_platform_tab(tab, client, runtime_dir, app).await;
+                }
+            }
+            'x' => {
+                if let Some(w) = app.platform.watches.get(selected)
+                    && let Some(wid) = w["id"].as_str()
+                {
+                    let _ = bus_rpc_call(
+                        runtime_dir,
+                        "watch.stop",
+                        json!({ "id": wid, "reason": "stopped from TUI" }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                    app.show_toast(format!("stopped watch {wid}"), false, false);
+                    refresh_platform_tab(tab, client, runtime_dir, app).await;
+                }
+            }
+            _ => {}
+        },
+        PlatformTab::Schedules => match ch {
+            'e' => {
+                let next = !app.platform.cron_enabled;
+                match control_rpc(
+                    client,
+                    "settings.update",
+                    json!({ "cron_scheduler_enabled": next }),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        app.show_toast(
+                            format!("cron scheduler {}", if next { "enabled" } else { "disabled" }),
+                            false,
+                            false,
+                        );
+                        refresh_platform_tab(tab, client, runtime_dir, app).await;
+                    }
+                    Err(e) => app.show_toast(format!("toggle failed: {e}"), false, true),
+                }
+            }
+            't' => {
+                if let Some(s) = app.platform.schedules.get(selected)
+                    && let Some(sid) = s["schedule_id"].as_str().or_else(|| s["id"].as_str())
+                {
+                    let next = !s["enabled"].as_bool().unwrap_or(false);
+                    match control_rpc(
+                        client,
+                        "schedule.toggle",
+                        json!({ "schedule_id": sid, "enabled": next }),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            app.show_toast("schedule toggled", false, false);
+                            refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        }
+                        Err(e) => app.show_toast(format!("toggle failed: {e}"), false, true),
+                    }
+                }
+            }
+            '\r' => {
+                if let Some(s) = app.platform.schedules.get(selected)
+                    && let Some(sid) = s["schedule_id"].as_str().or_else(|| s["id"].as_str())
+                {
+                    match control_rpc(client, "schedule.run_now", json!({ "schedule_id": sid })).await {
+                        Ok(_) => {
+                            app.show_toast(format!("triggered schedule {sid}"), false, false);
+                            refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        }
+                        Err(e) => app.show_toast(format!("run now failed: {e}"), false, true),
+                    }
+                }
+            }
+            'd' => {
+                if let Some(s) = app.platform.schedules.get(selected)
+                    && let Some(sid) = s["schedule_id"].as_str().or_else(|| s["id"].as_str())
+                {
+                    match control_rpc(client, "schedule.delete", json!({ "schedule_id": sid })).await {
+                        Ok(_) => {
+                            app.show_toast("schedule deleted", false, false);
+                            refresh_platform_tab(tab, client, runtime_dir, app).await;
+                        }
+                        Err(e) => app.show_toast(format!("delete failed: {e}"), false, true),
+                    }
+                }
+            }
+            _ => {}
+        },
+        PlatformTab::Approvals => {
+            let app_len = app.platform.approvals.len();
+            if selected < app_len {
+                if let Some(rec) = app.platform.approvals.get(selected)
+                    && let Some(rid) = rec["id"].as_str().or_else(|| rec["record_id"].as_str())
+                {
+                    let decision = match ch {
+                        'y' | '\r' => Some("approved"),
+                        'n' => Some("rejected"),
+                        _ => None,
+                    };
+                    if let Some(dec) = decision {
+                        match control_rpc(
+                            client,
+                            "approval.resolve",
+                            json!({ "record_id": rid, "decision": dec }),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                app.show_toast(format!("approval {dec}"), false, false);
+                                refresh_platform_tab(tab, client, runtime_dir, app).await;
+                            }
+                            Err(e) => app.show_toast(format!("resolve failed: {e}"), false, true),
+                        }
+                    }
+                }
+            } else if let Some(esc) = app.platform.escalations.get(selected - app_len)
+                && let Some(rid) = esc["id"].as_str().or_else(|| esc["record_id"].as_str())
+                && matches!(ch, '\r' | 'y')
+            {
+                app.modal = ModalState::Input {
+                    action: InputAction::RespondEscalation {
+                        record_id: rid.to_string(),
+                    },
+                    value: String::new(),
+                    replace_on_type: false,
+                };
+            }
+        }
+        PlatformTab::EvalsSystem => {
+            if matches!(ch, '\r' | 'e') {
+                let bid = app
+                    .platform
+                    .default_bundle
+                    .clone()
+                    .or_else(|| {
+                        app.platform
+                            .bundles
+                            .first()
+                            .and_then(|b| b["bundle_id"].as_str().or_else(|| b["id"].as_str()))
+                            .map(String::from)
+                    });
+                if let Some(bundle_id) = bid {
+                    match control_rpc(client, "eval.run", json!({ "bundle_id": bundle_id })).await {
+                        Ok(v) => {
+                            app.platform.last_eval = Some(v);
+                            app.show_toast(format!("eval completed for {bundle_id}"), false, false);
+                        }
+                        Err(e) => app.show_toast(format!("eval failed: {e}"), false, true),
+                    }
+                } else {
+                    app.show_toast("register a bundle first (bundles → [i])", false, true);
+                }
+            }
+        }
+        PlatformTab::TracesMetrics | PlatformTab::ModelsHarnesses => {}
+    }
+}
+
+async fn execute_create_new(
+    entity: CreateEntityKind,
+    machine_id: &str,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    out: &mut ActionOutcome,
+) {
+    match entity {
+        CreateEntityKind::Workspace => {
+            open_new_workspace_flow(client, runtime_dir, machine_id, app, out).await;
+        }
+        CreateEntityKind::Tab => {
+            app.select_machine(machine_id);
+            open_new_tab_flow(client, runtime_dir, machine_id, app, out).await;
+        }
+        CreateEntityKind::SplitRight => {
+            app.select_machine(machine_id);
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Right, out).await;
+        }
+        CreateEntityKind::SplitLeft => {
+            app.select_machine(machine_id);
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Left, out).await;
+        }
+        CreateEntityKind::SplitDown => {
+            app.select_machine(machine_id);
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Down, out).await;
+        }
+        CreateEntityKind::SplitUp => {
+            app.select_machine(machine_id);
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Up, out).await;
+        }
+        CreateEntityKind::Agent => {
+            app.modal = ModalState::LaunchAgent {
+                selected: 0,
+                placement: LaunchPlacement::NewTab,
+                machine_id: machine_id.to_string(),
+                label: String::new(),
+                editing_label: false,
+            };
+        }
+    }
+}
+
+async fn send_quick_message(
+    row: &GotoRow,
+    msg: &str,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+) {
+    let is_agent = row.state != AgentState::None;
+    let res = if is_agent {
+        machine_rpc(
+            client,
+            runtime_dir,
+            &row.machine_id,
+            "agent.tell",
+            json!({
+                "target": row.target,
+                "message": msg,
+                "submit": true,
+            }),
+        )
+        .await
+    } else {
+        machine_rpc(
+            client,
+            runtime_dir,
+            &row.machine_id,
+            "session.pane.send_text",
+            json!({
+                "target": row.target,
+                "text": msg,
+                "enter": true,
+            }),
+        )
+        .await
+    };
+
+    match res {
+        Ok(_) => app.show_toast(format!("sent → {}", row.short_target), false, false),
+        Err(e) => app.show_toast(format!("send failed: {e}"), false, true),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_pane_context_action(
+    act: PaneContextAction,
+    pk: &str,
+    is_pinned: bool,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+    out: &mut ActionOutcome,
+) {
+    app.focus_pane_key_in_current_tab(pk);
+    match act {
+        PaneContextAction::LaunchAgent => {
+            let (mid, _) = split_pane_key(pk);
+            app.modal = ModalState::LaunchAgent {
+                selected: 0,
+                placement: LaunchPlacement::SplitVertical,
+                machine_id: mid.to_string(),
+                label: String::new(),
+                editing_label: false,
+            };
+        }
+        PaneContextAction::MessagePane => {
+            open_quick_message_modal(app, Some(pk));
+        }
+        PaneContextAction::SplitRight => {
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Right, out).await;
+        }
+        PaneContextAction::SplitLeft => {
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Left, out).await;
+        }
+        PaneContextAction::SplitDown => {
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Down, out).await;
+        }
+        PaneContextAction::SplitUp => {
+            split_focused_pane(client, runtime_dir, app, SplitDirection::Up, out).await;
+        }
+        PaneContextAction::PinPeerPane => {
+            if is_pinned {
+                app.unpin_pane_from_current_split(pk);
+                app.show_toast("unpinned split pane", false, false);
+            } else if let Some(pin) = app.first_unpinned_peer_pane() {
+                let tag = app.machine_tag(&pin.machine_id);
+                if app.pin_pane_into_current_split(pin, SplitAxis::Vertical) {
+                    app.show_toast(format!("pinned {tag} pane"), false, false);
+                }
+            } else {
+                app.show_toast("no peer machine pane available", false, false);
+            }
+        }
+        PaneContextAction::RenamePane => {
+            if let Some(meta) = app.resolve_pane_by_key(pk, is_pinned) {
+                app.modal = ModalState::Input {
+                    action: InputAction::RenamePane {
+                        machine_id: meta.machine_id,
+                        target: format!("{}:{}:{}", meta.workspace_id, meta.tab_id, meta.pane_id),
+                        pane_key: meta.key,
+                    },
+                    value: meta.label,
+                    replace_on_type: true,
+                };
+            }
+        }
+        PaneContextAction::ZoomPane => {
+            app.toggle_zoom();
+        }
+        PaneContextAction::Paste => {
+            if !paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool).await
+            {
+                app.show_toast("clipboard empty", false, false);
+            }
+        }
+        PaneContextAction::CopyViewport => {
+            copy_focused_pane_viewport(app);
+        }
+        PaneContextAction::CopyTarget => {
+            copy_focused_pane_target(app);
+        }
+        PaneContextAction::ClosePane => {
+            close_focused_pane_flow(client, runtime_dir, app, out).await;
+        }
+    }
+}
+
+async fn launch_agent_now(
+    prog: &str,
+    placement: LaunchPlacement,
+    machine_id: &str,
+    label: &str,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    pty_pool: &HashMap<String, PtyConn>,
+    out: &mut ActionOutcome,
+) {
+    let bin = match prog {
+        "shell" => default_shell_name(),
+        "cursor" => "cursor-agent".to_string(),
+        other => other.to_string(),
+    };
+    let display_label = if !label.trim().is_empty() {
+        label.trim().to_string()
+    } else {
+        prog.to_string()
+    };
+
+    app.select_machine(machine_id);
+
+    match placement {
+        LaunchPlacement::CurrentPane => {
+            if let Some(pk) = app.focused_pane_key()
+                && let Some(conn) = pty_pool.get(&pk)
+            {
+                let cmd = format!("{bin}\r");
+                let _ = conn.write_tx.send(PtyWriteCmd::Raw(cmd.into_bytes()));
+                app.show_toast(
+                    format!("started {prog} on {}", app.machine_tag(machine_id)),
+                    false,
+                    false,
+                );
+            }
+        }
+        LaunchPlacement::NewTab => {
+            let Some(ws) = app.active_workspace() else {
+                return;
+            };
+            let ws_id = ws.id.clone();
+            match machine_rpc(
+                client,
+                runtime_dir,
+                machine_id,
+                "session.tab.open",
+                json!({
+                    "workspace_id": ws_id,
+                    "name": display_label,
+                    "program": bin,
+                }),
+            )
+            .await
+            {
+                Ok(res) => {
+                    out.mutated_machine = Some(machine_id.to_string());
+                    let new_tid = res["tab_id"].as_str().map(String::from);
+                    refresh_machine_session_now(client, runtime_dir, machine_id, app).await;
+                    if let Some(tid) = new_tid
+                        && let Some(ws2) = app.active_workspace()
+                        && let Some(ti) = ws2.tabs.iter().position(|t| t.id == tid)
+                    {
+                        app.select_tab(ti);
+                    }
+                    app.show_toast(
+                        format!("launched {prog} on {}", app.machine_tag(machine_id)),
+                        false,
+                        false,
+                    );
+                }
+                Err(e) => app.show_toast(format!("launch failed: {e}"), false, true),
+            }
+        }
+        LaunchPlacement::SplitVertical | LaunchPlacement::SplitHorizontal => {
+            let axis = if placement == LaunchPlacement::SplitVertical {
+                SplitAxis::Vertical
+            } else {
+                SplitAxis::Horizontal
+            };
+            let Some(ws) = app.active_workspace() else {
+                return;
+            };
+            let Some(tab) = app.active_tab() else {
+                return;
+            };
+            let (ws_id, tab_id) = (ws.id.clone(), tab.id.clone());
+            let focused_pk = app.focused_pane_key();
+            let tkey = app.ensure_current_tree();
+            match machine_rpc(
+                client,
+                runtime_dir,
+                machine_id,
+                "session.pane.open",
+                json!({
+                    "workspace_id": ws_id,
+                    "tab_id": tab_id,
+                    "program": bin,
+                    "name": display_label,
+                }),
+            )
+            .await
+            {
+                Ok(res) => {
+                    out.mutated_machine = Some(machine_id.to_string());
+                    let new_seat = res["seat_id"].as_str().map(String::from);
+                    if let (Some(seat), Some(tkey), Some(fpk)) = (new_seat.clone(), tkey, focused_pk)
+                    {
+                        let new_pk = pane_key(machine_id, &seat);
+                        if !display_label.is_empty() {
+                            app.local_pane_names
+                                .insert(new_pk.clone(), display_label.clone());
+                        }
+                        if let Some(tree) = app.split_trees.get_mut(&tkey) {
+                            tree.split_leaf(&fpk, new_pk.clone(), axis);
+                        }
+                        refresh_machine_session_now(client, runtime_dir, machine_id, app).await;
+                        app.zoomed_tabs.remove(&tkey);
+                        app.focus_pane_key_in_current_tab(&new_pk);
+                    }
+                    app.show_toast(
+                        format!("split {prog} on {}", app.machine_tag(machine_id)),
+                        false,
+                        false,
+                    );
+                }
+                Err(e) => app.show_toast(format!("split failed: {e}"), false, true),
+            }
+        }
+    }
+}
+
+async fn open_new_workspace_flow(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    machine_id: &str,
+    app: &mut TuiApp,
+    out: &mut ActionOutcome,
+) {
+    let cwd = app
+        .sessions_by_machine
+        .get(machine_id)
+        .and_then(|s| s.workspaces.first())
+        .map(|w| w.cwd.clone())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(default_cwd_str);
+    let suggested = if machine_id == "local" {
+        Path::new(&cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace")
+            .to_string()
+    } else {
+        format!("ws-{}", app.machine_slug(machine_id))
+    };
+
+    if app.config.prompt_new_workspace_name {
+        app.modal = ModalState::Input {
+            action: InputAction::NewWorkspace {
+                machine_id: machine_id.to_string(),
+                cwd,
+            },
+            value: suggested,
+            replace_on_type: true,
+        };
         return;
     }
 
-    if let Some(old) = pty_conn.take() {
+    match machine_rpc(
+        client,
+        runtime_dir,
+        machine_id,
+        "session.workspace.open",
+        json!({ "name": suggested, "cwd": cwd }),
+    )
+    .await
+    {
+        Ok(res) => {
+            out.mutated_machine = Some(machine_id.to_string());
+            let new_wid = res["workspace_id"].as_str().map(String::from);
+            refresh_machine_session_now(client, runtime_dir, machine_id, app).await;
+            if let Some(wid) = new_wid
+                && let Some(sess) = app.sessions_by_machine.get(machine_id)
+                && let Some(wi) = sess.workspaces.iter().position(|w| w.id == wid)
+            {
+                app.select_workspace(machine_id, wi);
+            }
+            app.show_toast(
+                format!("opened workspace on {}", app.machine_tag(machine_id)),
+                false,
+                false,
+            );
+        }
+        Err(e) => app.show_toast(format!("workspace open failed: {e}"), false, true),
+    }
+}
+
+async fn open_new_tab_flow(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    machine_id: &str,
+    app: &mut TuiApp,
+    out: &mut ActionOutcome,
+) {
+    let Some(ws) = app
+        .sessions_by_machine
+        .get(machine_id)
+        .and_then(|s| {
+            let wi = app
+                .active_ws_by_machine
+                .get(machine_id)
+                .copied()
+                .unwrap_or(0)
+                .min(s.workspaces.len().saturating_sub(1));
+            s.workspaces.get(wi)
+        })
+    else {
+        return;
+    };
+    let ws_id = ws.id.clone();
+    let default_name = format!("{}", ws.tabs.len() + 1);
+    if app.config.prompt_new_tab_name {
+        app.modal = ModalState::Input {
+            action: InputAction::NewTab {
+                machine_id: machine_id.to_string(),
+                workspace_id: ws_id,
+            },
+            value: default_name,
+            replace_on_type: true,
+        };
+    } else {
+        match machine_rpc(
+            client,
+            runtime_dir,
+            machine_id,
+            "session.tab.open",
+            json!({
+                "workspace_id": ws_id,
+                "name": default_name,
+                "program": default_shell_name(),
+            }),
+        )
+        .await
+        {
+            Ok(res) => {
+                out.mutated_machine = Some(machine_id.to_string());
+                let new_tid = res["tab_id"].as_str().map(String::from);
+                refresh_machine_session_now(client, runtime_dir, machine_id, app).await;
+                if let Some(tid) = new_tid
+                    && let Some(ws2) = app.active_workspace()
+                    && let Some(ti) = ws2.tabs.iter().position(|t| t.id == tid)
+                {
+                    app.select_tab(ti);
+                }
+            }
+            Err(e) => app.show_toast(format!("tab open failed: {e}"), false, true),
+        }
+    }
+}
+
+async fn split_focused_pane(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    dir: SplitDirection,
+    out: &mut ActionOutcome,
+) {
+    let mid = app.active_machine_id.clone();
+    let Some(ws) = app.active_workspace() else {
+        return;
+    };
+    let Some(tab) = app.active_tab() else {
+        return;
+    };
+    let (ws_id, tab_id) = (ws.id.clone(), tab.id.clone());
+    let focused_pk = app.focused_pane_key();
+    let tkey = app.ensure_current_tree();
+    match machine_rpc(
+        client,
+        runtime_dir,
+        &mid,
+        "session.pane.open",
+        json!({
+            "workspace_id": ws_id,
+            "tab_id": tab_id,
+            "program": default_shell_name(),
+            "direction": dir.rpc_str(),
+        }),
+    )
+    .await
+    {
+        Ok(res) => {
+            out.mutated_machine = Some(mid.clone());
+            let new_seat = res["seat_id"].as_str().map(String::from);
+            if let (Some(seat), Some(tkey), Some(fpk)) = (new_seat, tkey, focused_pk) {
+                let new_pk = pane_key(&mid, &seat);
+                if let Some(tree) = app.split_trees.get_mut(&tkey) {
+                    tree.split_leaf_dir(&fpk, new_pk.clone(), dir);
+                }
+                refresh_machine_session_now(client, runtime_dir, &mid, app).await;
+                app.zoomed_tabs.remove(&tkey);
+                app.focus_pane_key_in_current_tab(&new_pk);
+            }
+        }
+        Err(e) => app.show_toast(format!("split failed: {e}"), false, true),
+    }
+}
+
+async fn close_focused_pane_flow(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    out: &mut ActionOutcome,
+) {
+    let Some(meta) = app.focused_pane_meta() else {
+        return;
+    };
+    // Unpinning a cross-machine pinned split never destroys the remote pane!
+    if meta.is_pinned {
+        app.unpin_pane_from_current_split(&meta.key);
+        app.show_toast(format!("unpinned {}", meta.short_target), false, false);
+        return;
+    }
+
+    let pane_count = app.active_tab().map(|t| t.panes.len()).unwrap_or(1);
+    let target = format!("{}:{}:{}", meta.workspace_id, meta.tab_id, meta.pane_id);
+    if pane_count <= 1 && app.config.confirm_close {
+        app.modal = ModalState::Confirm {
+            action: ConfirmAction::ClosePane {
+                machine_id: meta.machine_id,
+                target,
+                pane_key: meta.key,
+            },
+            detail: format!("Close pane {} in tab '{}'?", meta.short_target, meta.tab_name),
+        };
+    } else {
+        if let Some(tkey) = app.current_tab_key()
+            && let Some(tree) = app.split_trees.get_mut(&tkey)
+        {
+            tree.remove_leaf(&meta.key);
+        }
+        match machine_rpc(
+            client,
+            runtime_dir,
+            &meta.machine_id,
+            "session.pane.close",
+            json!({ "target": target }),
+        )
+        .await
+        {
+            Ok(res) => {
+                out.mutated_machine = Some(meta.machine_id);
+                if res["respawned"].as_bool().unwrap_or(false) {
+                    app.show_toast("closed pane · fresh shell", false, false);
+                }
+            }
+            Err(e) => app.show_toast(e, false, true),
+        }
+    }
+}
+
+async fn submit_input_action(
+    action: InputAction,
+    value: String,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    out: &mut ActionOutcome,
+) {
+    match action {
+        InputAction::NewTab {
+            machine_id,
+            workspace_id,
+        } => {
+            match machine_rpc(
+                client,
+                runtime_dir,
+                &machine_id,
+                "session.tab.open",
+                json!({
+                    "workspace_id": workspace_id,
+                    "name": value,
+                    "program": default_shell_name(),
+                }),
+            )
+            .await
+            {
+                Ok(res) => {
+                    out.mutated_machine = Some(machine_id.clone());
+                    let new_tid = res["tab_id"].as_str().map(String::from);
+                    refresh_machine_session_now(client, runtime_dir, &machine_id, app).await;
+                    app.select_machine(&machine_id);
+                    if let Some(tid) = new_tid
+                        && let Some(ws) = app.active_workspace()
+                        && let Some(ti) = ws.tabs.iter().position(|t| t.id == tid)
+                    {
+                        app.select_tab(ti);
+                    }
+                }
+                Err(e) => app.show_toast(format!("new tab failed: {e}"), false, true),
+            }
+        }
+        InputAction::NewWorkspace { machine_id, cwd } => {
+            match machine_rpc(
+                client,
+                runtime_dir,
+                &machine_id,
+                "session.workspace.open",
+                json!({ "name": value, "cwd": cwd }),
+            )
+            .await
+            {
+                Ok(res) => {
+                    out.mutated_machine = Some(machine_id.clone());
+                    let new_wid = res["workspace_id"].as_str().map(String::from);
+                    refresh_machine_session_now(client, runtime_dir, &machine_id, app).await;
+                    if let Some(wid) = new_wid
+                        && let Some(sess) = app.sessions_by_machine.get(&machine_id)
+                        && let Some(wi) = sess.workspaces.iter().position(|w| w.id == wid)
+                    {
+                        app.select_workspace(&machine_id, wi);
+                    }
+                }
+                Err(e) => app.show_toast(format!("new workspace failed: {e}"), false, true),
+            }
+        }
+        InputAction::RenameWorkspace {
+            machine_id,
+            workspace_id,
+        } => {
+            if !value.is_empty()
+                && machine_rpc(
+                    client,
+                    runtime_dir,
+                    &machine_id,
+                    "session.workspace.rename",
+                    json!({ "workspace_id": workspace_id, "name": value }),
+                )
+                .await
+                .is_ok()
+            {
+                out.mutated_machine = Some(machine_id);
+            }
+        }
+        InputAction::RenameTab {
+            machine_id,
+            workspace_id,
+            tab_id,
+        } => {
+            if !value.is_empty()
+                && machine_rpc(
+                    client,
+                    runtime_dir,
+                    &machine_id,
+                    "session.tab.rename",
+                    json!({ "workspace_id": workspace_id, "tab_id": tab_id, "name": value }),
+                )
+                .await
+                .is_ok()
+            {
+                out.mutated_machine = Some(machine_id);
+            }
+        }
+        InputAction::RenamePane {
+            machine_id,
+            target,
+            pane_key: pk,
+        } => {
+            if value.is_empty() {
+                app.local_pane_names.remove(&pk);
+            } else {
+                app.local_pane_names.insert(pk, value.clone());
+            }
+            if machine_rpc(
+                client,
+                runtime_dir,
+                &machine_id,
+                "session.pane.rename",
+                json!({ "target": target, "name": value }),
+            )
+            .await
+            .is_ok()
+            {
+                out.mutated_machine = Some(machine_id);
+            }
+        }
+        InputAction::AddMemory => {
+            if !value.is_empty() {
+                let (title, content) = match value.split_once(':') {
+                    Some((t, c)) if !t.trim().is_empty() && !c.trim().is_empty() => {
+                        (t.trim().to_string(), c.trim().to_string())
+                    }
+                    _ => (value.chars().take(48).collect(), value.clone()),
+                };
+                match control_rpc(
+                    client,
+                    "memory.add",
+                    json!({
+                        "scope": "global",
+                        "category": "lesson",
+                        "title": title,
+                        "content": content,
+                        "pinned": false,
+                    }),
+                )
+                .await
+                {
+                    Ok(_) => app.show_toast("memory added", false, false),
+                    Err(e) => app.show_toast(format!("memory add failed: {e}"), false, true),
+                }
+            }
+            app.modal = ModalState::PlatformHub {
+                tab: PlatformTab::Memory,
+                selected: 0,
+                filter: String::new(),
+                filtering: false,
+            };
+            refresh_platform_tab(PlatformTab::Memory, client, runtime_dir, app).await;
+        }
+        InputAction::StartBundleRun { bundle_id } => {
+            if !value.is_empty() {
+                match control_rpc(
+                    client,
+                    "bundle.start",
+                    json!({
+                        "bundle_id": bundle_id,
+                        "inputs": { "goal": value },
+                    }),
+                )
+                .await
+                {
+                    Ok(v) => {
+                        let rid = v["run_id"].as_str().unwrap_or("started");
+                        app.show_toast(format!("bundle run {rid}"), false, false);
+                    }
+                    Err(e) => app.show_toast(format!("bundle start failed: {e}"), false, true),
+                }
+            }
+            app.modal = ModalState::PlatformHub {
+                tab: PlatformTab::DagsAndRuns,
+                selected: 0,
+                filter: String::new(),
+                filtering: false,
+            };
+            refresh_platform_tab(PlatformTab::DagsAndRuns, client, runtime_dir, app).await;
+        }
+        InputAction::RespondEscalation { record_id } => {
+            if !value.is_empty() {
+                match control_rpc(
+                    client,
+                    "escalation.respond",
+                    json!({ "record_id": record_id, "answer": value }),
+                )
+                .await
+                {
+                    Ok(_) => app.show_toast("escalation responded", false, false),
+                    Err(e) => app.show_toast(format!("respond failed: {e}"), false, true),
+                }
+            }
+            app.modal = ModalState::PlatformHub {
+                tab: PlatformTab::Approvals,
+                selected: 0,
+                filter: String::new(),
+                filtering: false,
+            };
+            refresh_platform_tab(PlatformTab::Approvals, client, runtime_dir, app).await;
+        }
+    }
+}
+
+async fn submit_confirm_action(
+    action: ConfirmAction,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    out: &mut ActionOutcome,
+) {
+    match action {
+        ConfirmAction::CloseWorkspace {
+            machine_id,
+            workspace_id,
+        } => {
+            match machine_rpc(
+                client,
+                runtime_dir,
+                &machine_id,
+                "session.workspace.close",
+                json!({ "workspace_id": workspace_id }),
+            )
+            .await
+            {
+                Ok(_) => out.mutated_machine = Some(machine_id),
+                Err(e) => app.show_toast(e, false, true),
+            }
+        }
+        ConfirmAction::CloseTab {
+            machine_id,
+            workspace_id,
+            tab_id,
+        } => {
+            match machine_rpc(
+                client,
+                runtime_dir,
+                &machine_id,
+                "session.tab.close",
+                json!({ "workspace_id": workspace_id, "tab_id": tab_id }),
+            )
+            .await
+            {
+                Ok(_) => out.mutated_machine = Some(machine_id),
+                Err(e) => app.show_toast(e, false, true),
+            }
+        }
+        ConfirmAction::ClosePane {
+            machine_id,
+            target,
+            pane_key: pk,
+        } => {
+            if let Some(tkey) = app.current_tab_key()
+                && let Some(tree) = app.split_trees.get_mut(&tkey)
+            {
+                tree.remove_leaf(&pk);
+            }
+            match machine_rpc(
+                client,
+                runtime_dir,
+                &machine_id,
+                "session.pane.close",
+                json!({ "target": target }),
+            )
+            .await
+            {
+                Ok(_) => out.mutated_machine = Some(machine_id),
+                Err(e) => app.show_toast(e, false, true),
+            }
+        }
+    }
+}
+
+async fn handle_mouse(
+    me: MouseEvent,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+) -> ActionOutcome {
+    let mut out = ActionOutcome::default();
+    let (x, y) = (me.column, me.row);
+
+    // 1. Popover clicks (SidebarMenu or PaneContextMenu)
+    if matches!(
+        app.modal,
+        ModalState::SidebarMenu { .. } | ModalState::PaneContextMenu { .. }
+    ) {
+        if let MouseEventKind::Down(MouseButton::Left) = me.kind {
+            if let Some((idx, _)) = app
+                .popover_item_rects
+                .iter()
+                .find(|(_, r)| hit(*r, x, y))
+                .copied()
+            {
+                match app.modal.clone() {
+                    ModalState::SidebarMenu { .. } => {
+                        if let Some(&act) = MenuAction::ALL.get(idx) {
+                            execute_menu_action(act, client, runtime_dir, app, &mut out).await;
+                        }
+                    }
+                    ModalState::PaneContextMenu {
+                        pane_key: pk,
+                        is_pinned,
+                        ..
+                    } => {
+                        app.modal = ModalState::None;
+                        if let Some(&act) = PaneContextAction::ALL.get(idx) {
+                            execute_pane_context_action(
+                                act,
+                                &pk,
+                                is_pinned,
+                                client,
+                                runtime_dir,
+                                app,
+                                pty_tx,
+                                pty_pool,
+                                &mut out,
+                            )
+                            .await;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                app.modal = ModalState::None;
+            }
+            out.redraw = true;
+        }
+        return out;
+    }
+
+    // 2. Interactive clicks & scroll inside CreateNew popover or centered modals
+    if app.modal != ModalState::None {
+        if let MouseEventKind::Down(MouseButton::Left) = me.kind {
+            if let Some((target, _)) = app
+                .modal_hitboxes
+                .iter()
+                .find(|(_, r)| hit(*r, x, y))
+                .cloned()
+            {
+                handle_modal_click(target, client, runtime_dir, app, pty_pool, &mut out).await;
+                out.redraw = true;
+            } else if matches!(app.modal, ModalState::CreateNew { .. })
+                && app.popover_rect.is_some_and(|pr| !hit(pr, x, y))
+            {
+                app.modal = ModalState::None;
+                out.redraw = true;
+            }
+            return out;
+        }
+        match (&mut app.modal, me.kind) {
+            (ModalState::Keybinds { scroll, .. }, MouseEventKind::ScrollDown) => {
+                *scroll = scroll.saturating_add(3);
+                out.redraw = true;
+            }
+            (ModalState::Keybinds { scroll, .. }, MouseEventKind::ScrollUp) => {
+                *scroll = scroll.saturating_sub(3);
+                out.redraw = true;
+            }
+            (ModalState::PlatformHub { selected, .. }, MouseEventKind::ScrollDown) => {
+                *selected = selected.saturating_add(1);
+                out.redraw = true;
+            }
+            (ModalState::PlatformHub { selected, .. }, MouseEventKind::ScrollUp) => {
+                *selected = selected.saturating_sub(1);
+                out.redraw = true;
+            }
+            _ => {}
+        }
+        return out;
+    }
+
+    match me.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            app.mode = TuiMode::Normal;
+
+            // Top bar sidebar collapse toggle icon `◫`
+            if let Some(r) = app.top_sidebar_toggle_rect
+                && hit(r, x, y)
+            {
+                app.config.sidebar_collapsed = !app.config.sidebar_collapsed;
+                save_tui_config(&app.config);
+                out.redraw = true;
+                return out;
+            }
+
+            // Top bar search / Go To pill (`⌕ ^B G`)
+            if let Some(r) = app.top_search_rect
+                && hit(r, x, y)
+            {
+                let cur_pk = app.focused_pane_key();
+                let rows = app.goto_items("", GotoFilter::All);
+                let sel = cur_pk
+                    .as_deref()
+                    .and_then(|k| rows.iter().position(|r| r.pane_key == k))
+                    .unwrap_or(0);
+                app.modal = ModalState::Goto {
+                    query: String::new(),
+                    searching: true,
+                    filter: GotoFilter::All,
+                    selected: sel,
+                };
+                out.redraw = true;
+                return out;
+            }
+
+            // Sidebar `+ spawn` -> opens Launch Agent modal
+            if let Some(r) = app.sidebar_spawn_rect
+                && hit(r, x, y)
+            {
+                app.modal = ModalState::LaunchAgent {
+                    selected: 0,
+                    placement: LaunchPlacement::NewTab,
+                    machine_id: app.create_target_machine_id.clone(),
+                    label: String::new(),
+                    editing_label: false,
+                };
+                out.redraw = true;
+                return out;
+            }
+
+            // Footer `themes` trigger -> opens built-in WebUI Theme Picker directly
+            if let Some(r) = app.footer_themes_rect
+                && hit(r, x, y)
+            {
+                app.saved_theme_before_settings = Some(app.config.theme.clone());
+                let idx = THEMES
+                    .iter()
+                    .position(|t| t.id == app.config.theme)
+                    .unwrap_or(0);
+                app.modal = ModalState::Settings {
+                    tab: SettingsTab::Theme,
+                    selected: idx,
+                };
+                out.redraw = true;
+                return out;
+            }
+
+            // Sidebar top-right `[+ new]` & `«` collapse (checked BEFORE divider drag so clicks never slip into a drag!)
+            if let Some(r) = app.sidebar_new_rect
+                && hit(r, x, y)
+            {
+                open_create_new_popover(app);
+                out.redraw = true;
+                return out;
+            }
+            if let Some(r) = app.sidebar_collapse_rect
+                && hit(r, x, y)
+            {
+                app.config.sidebar_collapsed = !app.config.sidebar_collapsed;
+                save_tui_config(&app.config);
+                out.redraw = true;
+                return out;
+            }
+
+            // Native drag-resize handle: sidebar vertical divider `│` (full height, ±1 col grab zone)
+            if !app.config.sidebar_collapsed
+                && let Some(div_x) = app.sidebar_divider_x
+                && (x as i32 - div_x as i32).abs() <= 1
+            {
+                app.drag_resize = Some(DragResizeState::Sidebar);
+                app.selection = None;
+                out.redraw = true;
+                return out;
+            }
+
+            // Native drag-resize handle: shared 1-cell split-pane `│` or `─` seam (±1 cell grab forgiveness)
+            if !app.is_current_tab_zoomed()
+                && let Some((path, axis, _, container)) = app
+                    .split_dividers
+                    .iter()
+                    .find(|(_, axis, r, _)| match axis {
+                        SplitAxis::Vertical => {
+                            y >= r.y
+                                && y < r.y.saturating_add(r.height)
+                                && (x as i32 - r.x as i32).abs() <= 1
+                        }
+                        SplitAxis::Horizontal => {
+                            x >= r.x
+                                && x < r.x.saturating_add(r.width)
+                                && (y as i32 - r.y as i32).abs() <= 1
+                        }
+                    })
+                    .cloned()
+                && let Some(tkey) = app.ensure_current_tree()
+            {
+                app.drag_resize = Some(DragResizeState::SplitBorder {
+                    tab_key: tkey,
+                    path,
+                    axis,
+                    container,
+                });
+                app.selection = None;
+                out.redraw = true;
+                return out;
+            }
+
+            // Global Top Bar: machine pills
+            if let Some((mid, _)) = app
+                .top_machine_hitboxes
+                .iter()
+                .find(|(_, r)| hit(*r, x, y))
+                .cloned()
+            {
+                app.select_machine(&mid);
+                persist_focus(client, runtime_dir, app).await;
+                out.redraw = true;
+                return out;
+            }
+            // Global Top Bar: `@machine: message…` box
+            if let Some(r) = app.top_msg_rect
+                && hit(r, x, y)
+            {
+                open_quick_message_modal(app, None);
+                out.redraw = true;
+                return out;
+            }
+
+            // Mobile switch button
+            if let Some(r) = app.mobile_switch_rect
+                && hit(r, x, y)
+            {
+                let cur_pk = app.focused_pane_key();
+                let rows = app.goto_items("", GotoFilter::All);
+                let sel = cur_pk
+                    .as_deref()
+                    .and_then(|k| rows.iter().position(|r| r.pane_key == k))
+                    .unwrap_or(0);
+                app.modal = ModalState::Goto {
+                    query: String::new(),
+                    searching: false,
+                    filter: GotoFilter::All,
+                    selected: sel,
+                };
+                out.redraw = true;
+                return out;
+            }
+
+            // Sidebar `[+ new]` -> opens inline dual-column CREATE NEW popover!
+            if let Some(r) = app.sidebar_new_rect
+                && hit(r, x, y)
+            {
+                open_create_new_popover(app);
+                out.redraw = true;
+                return out;
+            }
+            // Sidebar `adding to → m1:host` -> cycle target host
+            if let Some(r) = app.sidebar_adding_to_rect
+                && hit(r, x, y)
+            {
+                if !app.machines.is_empty() {
+                    let cur = app
+                        .machines
+                        .iter()
+                        .position(|m| m.id == app.create_target_machine_id)
+                        .unwrap_or(0);
+                    let next = (cur + 1) % app.machines.len();
+                    app.create_target_machine_id = app.machines[next].id.clone();
+                }
+                out.redraw = true;
+                return out;
+            }
+            // Sidebar `menu`
+            if let Some(r) = app.sidebar_menu_rect
+                && hit(r, x, y)
+            {
+                app.modal = ModalState::SidebarMenu { selected: 0 };
+                out.redraw = true;
+                return out;
+            }
+            // Sidebar `msg`
+            if let Some(r) = app.sidebar_msg_rect
+                && hit(r, x, y)
+            {
+                open_quick_message_modal(app, None);
+                out.redraw = true;
+                return out;
+            }
+            // Sidebar `agents` tray collapse/expand toggle (` ▼  agents` <-> ` ▶  agents`)
+            if let Some(r) = app.sidebar_agents_toggle_rect
+                && hit(r, x, y)
+            {
+                app.agents_collapsed = !app.agents_collapsed;
+                out.redraw = true;
+                return out;
+            }
+            // Sidebar `grouped` / `priority`
+            if let Some(r) = app.sidebar_sort_rect
+                && hit(r, x, y)
+            {
+                app.config.agent_panel_sort = match app.config.agent_panel_sort {
+                    AgentPanelSort::Grouped => AgentPanelSort::Priority,
+                    AgentPanelSort::Priority => AgentPanelSort::Grouped,
+                };
+                save_tui_config(&app.config);
+                out.redraw = true;
+                return out;
+            }
+            // Sidebar `«` / `»` collapse toggle
+            if let Some(r) = app.sidebar_collapse_rect
+                && hit(r, x, y)
+            {
+                app.config.sidebar_collapsed = !app.config.sidebar_collapsed;
+                save_tui_config(&app.config);
+                out.redraw = true;
+                return out;
+            }
+
+            // Collapsible Multi-Machine Tree clicks (with double-click workspace -> new tab & tab -> new pane!)
+            if let Some((act, _)) = app
+                .tree_hitboxes
+                .iter()
+                .find(|(_, r)| hit(*r, x, y))
+                .cloned()
+            {
+                let is_double_click = matches!(
+                    &app.last_tree_click,
+                    Some((t, prev)) if t.elapsed() < Duration::from_millis(450) && *prev == act
+                );
+                if is_double_click {
+                    app.last_tree_click = None;
+                } else {
+                    app.last_tree_click = Some((Instant::now(), act.clone()));
+                }
+
+                match act {
+                    TreeHitAction::ToggleMachine(mid) => {
+                        if !app.expanded_machines.remove(&mid) {
+                            app.expanded_machines.insert(mid);
+                        }
+                    }
+                    TreeHitAction::SelectMachine(mid) => {
+                        app.select_machine(&mid);
+                        persist_focus(client, runtime_dir, app).await;
+                    }
+                    TreeHitAction::QuickAddWorkspace(mid) => {
+                        app.last_tree_click = None;
+                        app.select_machine(&mid);
+                        open_new_workspace_flow(client, runtime_dir, &mid, app, &mut out).await;
+                    }
+                    TreeHitAction::QuickAddTab(mid, wid) => {
+                        app.last_tree_click = None;
+                        if let Some(wi) = app
+                            .sessions_by_machine
+                            .get(&mid)
+                            .and_then(|s| s.workspaces.iter().position(|w| w.id == wid))
+                        {
+                            app.select_workspace(&mid, wi);
+                            app.expanded_workspaces.insert(format!("{mid}:{wid}"));
+                        }
+                        let next_name = app
+                            .sessions_by_machine
+                            .get(&mid)
+                            .and_then(|s| s.workspaces.iter().find(|w| w.id == wid))
+                            .map(|w| format!("{}", w.tabs.len() + 1))
+                            .unwrap_or_else(|| "1".into());
+                        match machine_rpc(
+                            client,
+                            runtime_dir,
+                            &mid,
+                            "session.tab.open",
+                            json!({
+                                "workspace_id": wid,
+                                "name": next_name,
+                                "program": default_shell_name(),
+                            }),
+                        )
+                        .await
+                        {
+                            Ok(res) => {
+                                out.mutated_machine = Some(mid.clone());
+                                let new_tid = res["tab_id"].as_str().map(String::from);
+                                refresh_machine_session_now(client, runtime_dir, &mid, app).await;
+                                if let Some(tid) = new_tid {
+                                    app.expanded_tabs.insert(format!("{mid}:{wid}:{tid}"));
+                                    if let Some(ws2) = app.active_workspace()
+                                        && let Some(ti) = ws2.tabs.iter().position(|t| t.id == tid)
+                                    {
+                                        app.select_tab(ti);
+                                    }
+                                }
+                                app.show_toast("new tab", false, false);
+                            }
+                            Err(e) => {
+                                app.show_toast(format!("tab open failed: {e}"), false, true)
+                            }
+                        }
+                    }
+                    TreeHitAction::QuickAddPane(mid, wid, tid) => {
+                        app.last_tree_click = None;
+                        if let Some(sess) = app.sessions_by_machine.get(&mid)
+                            && let Some(wi) = sess.workspaces.iter().position(|w| w.id == wid)
+                            && let Some(ti) = sess.workspaces[wi]
+                                .tabs
+                                .iter()
+                                .position(|t| t.id == tid)
+                            && let Some(p) = sess.workspaces[wi].tabs[ti].panes.first()
+                        {
+                            let pid = p.id.clone();
+                            app.focus_location(&mid, &wid, &tid, &pid);
+                            app.expanded_tabs.insert(format!("{mid}:{wid}:{tid}"));
+                            split_focused_pane(
+                                client,
+                                runtime_dir,
+                                app,
+                                SplitDirection::Right,
+                                &mut out,
+                            )
+                            .await;
+                            app.show_toast("new pane", false, false);
+                        }
+                    }
+                    TreeHitAction::CloseWorkspace(mid, wid) => {
+                        app.last_tree_click = None;
+                        match machine_rpc(
+                            client,
+                            runtime_dir,
+                            &mid,
+                            "session.workspace.close",
+                            json!({ "workspace_id": wid }),
+                        )
+                        .await
+                        {
+                            Ok(res) => {
+                                out.mutated_machine = Some(mid.clone());
+                                refresh_machine_session_now(client, runtime_dir, &mid, app)
+                                    .await;
+                                let msg = if res["respawned"].as_bool().unwrap_or(false) {
+                                    format!("closed {wid} · fresh workspace")
+                                } else {
+                                    format!("closed {wid}")
+                                };
+                                app.show_toast(msg, false, false);
+                            }
+                            Err(e) => {
+                                app.show_toast(format!("close failed: {e}"), false, true)
+                            }
+                        }
+                    }
+                    TreeHitAction::CloseTab(mid, wid, tid) => {
+                        app.last_tree_click = None;
+                        match machine_rpc(
+                            client,
+                            runtime_dir,
+                            &mid,
+                            "session.tab.close",
+                            json!({ "workspace_id": wid, "tab_id": tid }),
+                        )
+                        .await
+                        {
+                            Ok(res) => {
+                                out.mutated_machine = Some(mid.clone());
+                                refresh_machine_session_now(client, runtime_dir, &mid, app)
+                                    .await;
+                                let msg = if res["respawned"].as_bool().unwrap_or(false) {
+                                    format!("closed {tid} · fresh tab")
+                                } else {
+                                    format!("closed {tid}")
+                                };
+                                app.show_toast(msg, false, false);
+                            }
+                            Err(e) => {
+                                app.show_toast(format!("close failed: {e}"), false, true)
+                            }
+                        }
+                    }
+                    TreeHitAction::ClosePane {
+                        machine_id,
+                        workspace_id,
+                        tab_id,
+                        pane_id,
+                        seat_id,
+                    } => {
+                        app.last_tree_click = None;
+                        let tkey = format!("{machine_id}:{workspace_id}:{tab_id}");
+                        let pk = pane_key(&machine_id, &seat_id);
+                        if let Some(tree) = app.split_trees.get_mut(&tkey) {
+                            tree.remove_leaf(&pk);
+                        }
+                        let target = format!("{workspace_id}:{tab_id}:{pane_id}");
+                        match machine_rpc(
+                            client,
+                            runtime_dir,
+                            &machine_id,
+                            "session.pane.close",
+                            json!({ "target": target }),
+                        )
+                        .await
+                        {
+                            Ok(res) => {
+                                out.mutated_machine = Some(machine_id.clone());
+                                refresh_machine_session_now(
+                                    client,
+                                    runtime_dir,
+                                    &machine_id,
+                                    app,
+                                )
+                                .await;
+                                let msg = if res["respawned"].as_bool().unwrap_or(false) {
+                                    format!("closed {pane_id} · fresh pane")
+                                } else {
+                                    format!("closed {pane_id}")
+                                };
+                                app.show_toast(msg, false, false);
+                            }
+                            Err(e) => {
+                                app.show_toast(format!("close failed: {e}"), false, true)
+                            }
+                        }
+                    }
+                    TreeHitAction::ToggleWorkspace(mid, wid) => {
+                        let k = format!("{mid}:{wid}");
+                        if !app.expanded_workspaces.remove(&k) {
+                            app.expanded_workspaces.insert(k);
+                        }
+                    }
+                    TreeHitAction::SelectWorkspace(mid, wid) => {
+                        if let Some(wi) = app
+                            .sessions_by_machine
+                            .get(&mid)
+                            .and_then(|s| s.workspaces.iter().position(|w| w.id == wid))
+                        {
+                            app.select_workspace(&mid, wi);
+                            app.expanded_workspaces.insert(format!("{mid}:{wid}"));
+                            persist_focus(client, runtime_dir, app).await;
+                            if is_double_click {
+                                let next_name = app
+                                    .active_workspace()
+                                    .map(|w| format!("{}", w.tabs.len() + 1))
+                                    .unwrap_or_else(|| "1".into());
+                                match machine_rpc(
+                                    client,
+                                    runtime_dir,
+                                    &mid,
+                                    "session.tab.open",
+                                    json!({
+                                        "workspace_id": wid,
+                                        "name": next_name,
+                                        "program": default_shell_name(),
+                                    }),
+                                )
+                                .await
+                                {
+                                    Ok(res) => {
+                                        out.mutated_machine = Some(mid.clone());
+                                        let new_tid = res["tab_id"].as_str().map(String::from);
+                                        refresh_machine_session_now(client, runtime_dir, &mid, app)
+                                            .await;
+                                        if let Some(tid) = new_tid {
+                                            app.expanded_tabs
+                                                .insert(format!("{mid}:{wid}:{tid}"));
+                                            if let Some(ws2) = app.active_workspace()
+                                                && let Some(ti) =
+                                                    ws2.tabs.iter().position(|t| t.id == tid)
+                                            {
+                                                app.select_tab(ti);
+                                            }
+                                        }
+                                        app.show_toast("new tab", false, false);
+                                    }
+                                    Err(e) => {
+                                        app.show_toast(format!("tab open failed: {e}"), false, true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TreeHitAction::ToggleTab(mid, wid, tid) => {
+                        let k = format!("{mid}:{wid}:{tid}");
+                        if !app.expanded_tabs.remove(&k) {
+                            app.expanded_tabs.insert(k);
+                        }
+                    }
+                    TreeHitAction::SelectTab(mid, wid, tid) => {
+                        if let Some(sess) = app.sessions_by_machine.get(&mid)
+                            && let Some(wi) = sess.workspaces.iter().position(|w| w.id == wid)
+                            && let Some(ti) = sess.workspaces[wi]
+                                .tabs
+                                .iter()
+                                .position(|t| t.id == tid)
+                            && let Some(p) = sess.workspaces[wi].tabs[ti].panes.first()
+                        {
+                            let pid = p.id.clone();
+                            app.focus_location(&mid, &wid, &tid, &pid);
+                            app.expanded_tabs.insert(format!("{mid}:{wid}:{tid}"));
+                            persist_focus(client, runtime_dir, app).await;
+                            if is_double_click {
+                                split_focused_pane(
+                                    client,
+                                    runtime_dir,
+                                    app,
+                                    SplitDirection::Right,
+                                    &mut out,
+                                )
+                                .await;
+                                app.show_toast("new pane", false, false);
+                            }
+                        }
+                    }
+                    TreeHitAction::SelectPane {
+                        machine_id,
+                        workspace_id,
+                        tab_id,
+                        pane_id,
+                        seat_id,
+                    } => {
+                        if me.modifiers.contains(KeyModifiers::SHIFT) {
+                            let pin = PinnedSplitPane {
+                                machine_id: machine_id.clone(),
+                                workspace_id,
+                                tab_id,
+                                pane_id,
+                                seat_id,
+                            };
+                            if app.pin_pane_into_current_split(pin, SplitAxis::Vertical) {
+                                app.show_toast(
+                                    format!("pinned {} in split", app.machine_tag(&machine_id)),
+                                    false,
+                                    false,
+                                );
+                            }
+                        } else {
+                            app.focus_location(&machine_id, &workspace_id, &tab_id, &pane_id);
+                            persist_focus(client, runtime_dir, app).await;
+                        }
+                    }
+                }
+                out.redraw = true;
+                return out;
+            }
+
+            // Sidebar agents (across ALL connected machines!)
+            if let Some((mid, wid, tid, pid, _)) = app
+                .agent_hitboxes
+                .iter()
+                .find(|(_, _, _, _, r)| hit(*r, x, y))
+                .cloned()
+            {
+                app.focus_location(&mid, &wid, &tid, &pid);
+                persist_focus(client, runtime_dir, app).await;
+                out.redraw = true;
+                return out;
+            }
+
+            // Tab bar `+`
+            if let Some(r) = app.tab_plus_rect
+                && hit(r, x, y)
+            {
+                let mid = app.active_machine_id.clone();
+                open_new_tab_flow(client, runtime_dir, &mid, app, &mut out).await;
+                out.redraw = true;
+                return out;
+            }
+            // Tab bar `[+split peer]` quick button
+            if let Some(r) = app.tab_pin_remote_rect
+                && hit(r, x, y)
+            {
+                if let Some(pin) = app.first_unpinned_peer_pane() {
+                    let tag = app.machine_tag(&pin.machine_id);
+                    if app.pin_pane_into_current_split(pin, SplitAxis::Vertical) {
+                        app.show_toast(format!("pinned {tag} pane in split"), false, false);
+                    }
+                }
+                out.redraw = true;
+                return out;
+            }
+            // Tab pills
+            if let Some((ti, _)) = app.tab_hitboxes.iter().find(|(_, r)| hit(*r, x, y)).copied() {
+                app.select_tab(ti);
+                persist_focus(client, runtime_dir, app).await;
+                out.redraw = true;
+                return out;
+            }
+
+            // Pane focus + drag / double-click / triple-click selection
+            if let Some(ph) = app.pane_hitboxes.iter().find(|p| hit(p.outer, x, y)).cloned() {
+                app.focus_pane_key_in_current_tab(&ph.pane_key);
+                persist_focus(client, runtime_dir, app).await;
+                if hit(ph.inner, x, y) {
+                    let col = x - ph.inner.x;
+                    let row = y - ph.inner.y;
+                    let click_count = match app.last_click {
+                        Some((t, lx, ly, prev_n))
+                            if t.elapsed() < Duration::from_millis(420) && lx == x && ly == y =>
+                        {
+                            (prev_n % 3) + 1
+                        }
+                        _ => 1,
+                    };
+                    app.last_click = Some((Instant::now(), x, y, click_count));
+                    if click_count == 3
+                        && let Some(snap) = app.pty_snapshots.get(&ph.pane_key)
+                        && let Some(line) = snap.grid.get(row as usize)
+                    {
+                        let last_col = line.len().saturating_sub(1) as u16;
+                        app.selection = Some(PaneSelection {
+                            pane_key: ph.pane_key.clone(),
+                            anchor: (0, row),
+                            end: (last_col, row),
+                            dragging: false,
+                        });
+                        if app.config.copy_on_select {
+                            let text = extract_pty_selection(snap, (0, row), (last_col, row));
+                            if !text.is_empty() {
+                                copy_to_clipboard(&text);
+                                app.show_toast("copied", true, false);
+                            }
+                        }
+                    } else if click_count == 2
+                        && let Some(snap) = app.pty_snapshots.get(&ph.pane_key)
+                        && let Some((w0, w1)) = word_bounds_at(snap, col, row)
+                    {
+                        app.selection = Some(PaneSelection {
+                            pane_key: ph.pane_key.clone(),
+                            anchor: (w0, row),
+                            end: (w1, row),
+                            dragging: false,
+                        });
+                        if app.config.copy_on_select {
+                            let text = extract_pty_selection(snap, (w0, row), (w1, row));
+                            if !text.is_empty() {
+                                copy_to_clipboard(&text);
+                                app.show_toast("copied", true, false);
+                            }
+                        }
+                    } else {
+                        app.selection = Some(PaneSelection {
+                            pane_key: ph.pane_key.clone(),
+                            anchor: (col, row),
+                            end: (col, row),
+                            dragging: true,
+                        });
+                    }
+                }
+                out.redraw = true;
+            }
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            // Right-click a tree pane row -> pin directly into split view!
+            if let Some((
+                TreeHitAction::SelectPane {
+                    machine_id,
+                    workspace_id,
+                    tab_id,
+                    pane_id,
+                    seat_id,
+                },
+                _,
+            )) = app.tree_hitboxes.iter().find(|(_, r)| hit(*r, x, y)).cloned()
+            {
+                let pin = PinnedSplitPane {
+                    machine_id: machine_id.clone(),
+                    workspace_id,
+                    tab_id,
+                    pane_id,
+                    seat_id,
+                };
+                if app.pin_pane_into_current_split(pin, SplitAxis::Vertical) {
+                    app.show_toast(
+                        format!("pinned {} in split", app.machine_tag(&machine_id)),
+                        false,
+                        false,
+                    );
+                }
+                out.redraw = true;
+                return out;
+            }
+
+            // Right-click pane -> context menu
+            if let Some(ph) = app.pane_hitboxes.iter().find(|p| hit(p.outer, x, y)).cloned() {
+                app.focus_pane_key_in_current_tab(&ph.pane_key);
+                app.modal = ModalState::PaneContextMenu {
+                    pane_key: ph.pane_key,
+                    is_pinned: ph.is_pinned,
+                    x,
+                    y,
+                    selected: 0,
+                };
+                out.redraw = true;
+            }
+        }
+        MouseEventKind::Down(MouseButton::Middle) => {
+            if let Some((ti, _)) = app.tab_hitboxes.iter().find(|(_, r)| hit(*r, x, y)).copied()
+                && let Some(ws) = app.active_workspace()
+                && let Some(tab) = ws.tabs.get(ti)
+            {
+                let mid = app.active_machine_id.clone();
+                let ws_id = ws.id.clone();
+                let tab_id = tab.id.clone();
+                if machine_rpc(
+                    client,
+                    runtime_dir,
+                    &mid,
+                    "session.tab.close",
+                    json!({ "workspace_id": ws_id, "tab_id": tab_id }),
+                )
+                .await
+                .is_ok()
+                {
+                    out.mutated_machine = Some(mid);
+                    out.redraw = true;
+                }
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let Some(drag) = app.drag_resize.clone() {
+                match drag {
+                    DragResizeState::Sidebar => {
+                        let max_w = app.last_area.width.saturating_sub(32).clamp(24, 56);
+                        app.config.sidebar_width = (x + 1).clamp(24, max_w);
+                        out.redraw = true;
+                    }
+                    DragResizeState::SplitBorder {
+                        tab_key,
+                        path,
+                        axis,
+                        container,
+                    } => {
+                        let ratio = match axis {
+                            SplitAxis::Vertical => {
+                                let rel = x.saturating_sub(container.x) as u32;
+                                let span = container.width.max(1) as u32;
+                                ((rel * 100) / span) as u16
+                            }
+                            SplitAxis::Horizontal => {
+                                let rel = y.saturating_sub(container.y) as u32;
+                                let span = container.height.max(1) as u32;
+                                ((rel * 100) / span) as u16
+                            }
+                        };
+                        if let Some(tree) = app.split_trees.get_mut(&tab_key) {
+                            tree.set_ratio_at_path(&path, ratio);
+                        }
+                        out.redraw = true;
+                    }
+                }
+                return out;
+            }
+            if let Some(ref mut sel) = app.selection
+                && sel.dragging
+                && let Some(ph) = app
+                    .pane_hitboxes
+                    .iter()
+                    .find(|p| p.pane_key == sel.pane_key)
+            {
+                let col = x
+                    .saturating_sub(ph.inner.x)
+                    .min(ph.inner.width.saturating_sub(1));
+                let row = y
+                    .saturating_sub(ph.inner.y)
+                    .min(ph.inner.height.saturating_sub(1));
+                sel.end = (col, row);
+                out.redraw = true;
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if let Some(drag) = app.drag_resize.take() {
+                if matches!(drag, DragResizeState::Sidebar) {
+                    save_tui_config(&app.config);
+                }
+                out.redraw = true;
+                return out;
+            }
+            if let Some(mut sel) = app.selection.take() {
+                sel.dragging = false;
+                if sel.anchor != sel.end {
+                    if app.config.copy_on_select
+                        && let Some(snap) = app.pty_snapshots.get(&sel.pane_key)
+                    {
+                        let text = extract_pty_selection(snap, sel.anchor, sel.end);
+                        if !text.is_empty() {
+                            copy_with_toast(app, &text);
+                        }
+                    }
+                    if !app.config.copy_on_select {
+                        app.selection = Some(sel);
+                    }
+                }
+                out.redraw = true;
+            }
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let delta = if matches!(me.kind, MouseEventKind::ScrollUp) {
+                app.config.mouse_scroll_lines.max(1)
+            } else {
+                -app.config.mouse_scroll_lines.max(1)
+            };
+            if let Some(ph) = app.pane_hitboxes.iter().find(|p| hit(p.outer, x, y)).cloned()
+                && let Some(conn) = pty_pool.get(&ph.pane_key)
+            {
+                let col = x.saturating_sub(ph.inner.x);
+                let row = y.saturating_sub(ph.inner.y);
+                let _ = conn.scroll_tx.send((delta, col, row));
+                let entry = app.pane_scroll_offsets.entry(ph.pane_key).or_insert(0);
+                if delta > 0 {
+                    *entry = entry.saturating_add(delta as usize);
+                } else {
+                    *entry = entry.saturating_sub((-delta) as usize);
+                }
+                out.redraw = true;
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
+async fn handle_paste(
+    text: &str,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+) {
+    match &mut app.modal {
+        ModalState::Input {
+            value,
+            replace_on_type,
+            ..
+        } => {
+            if *replace_on_type {
+                value.clear();
+                *replace_on_type = false;
+            }
+            value.push_str(text.trim_end_matches(&['\r', '\n'][..]));
+            return;
+        }
+        ModalState::QuickMessage { message, .. } => {
+            message.push_str(text.trim_end_matches(&['\r', '\n'][..]));
+            return;
+        }
+        ModalState::Goto {
+            query, searching, ..
+        } if *searching => {
+            query.push_str(text.trim_end_matches(&['\r', '\n'][..]));
+            return;
+        }
+        ModalState::Keybinds {
+            filter, filtering, ..
+        } if *filtering => {
+            filter.push_str(text.trim_end_matches(&['\r', '\n'][..]));
+            return;
+        }
+        ModalState::LaunchAgent {
+            label,
+            editing_label,
+            ..
+        } if *editing_label => {
+            label.push_str(text.trim_end_matches(&['\r', '\n'][..]));
+            return;
+        }
+        ModalState::None => {}
+        _ => return,
+    }
+
+    if let Some(pk) = app.focused_pane_key() {
+        let (mid, _) = split_pane_key(&pk);
+        // Remote image file drag-and-drop: read local file & stage onto the remote peer automatically!
+        if mid != "local"
+            && let Some((img_path, mime)) = detect_dropped_image_file(text)
+            && let Ok(bytes) = fs::read(&img_path)
+            && deliver_image_to_focused_pane(
+                client,
+                runtime_dir,
+                app,
+                pty_tx,
+                pty_pool,
+                mime,
+                &bytes,
+            )
+            .await
+        {
+            return;
+        }
+        ensure_pty_conn(runtime_dir, app, pty_tx, pty_pool, &pk);
+        if let Some(conn) = pty_pool.get(&pk) {
+            app.pane_scroll_offsets.remove(&pk);
+            app.selection = None;
+            app.mark_pane_seen(&pk);
+            let _ = conn.write_tx.send(PtyWriteCmd::Paste(text.to_string()));
+        }
+    }
+}
+
+/// Read the client clipboard (image FIRST -> text -> OSC 5522/52 over SSH -> internal buffer)
+/// and deliver it cleanly into the currently focused pane (local OR remote peer).
+async fn paste_from_clipboard_into_focused(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+) -> bool {
+    let pause = app.input_pause.clone();
+    let fallback = app.clipboard_buffer.clone();
+    let content = tokio::task::spawn_blocking(move || {
+        read_client_clipboard(&pause, Some(&fallback))
+    })
+    .await
+    .unwrap_or(ClipboardContent::Empty);
+
+    match content {
+        ClipboardContent::Image { mime, bytes } => {
+            deliver_image_to_focused_pane(
+                client,
+                runtime_dir,
+                app,
+                pty_tx,
+                pty_pool,
+                &mime,
+                &bytes,
+            )
+            .await
+        }
+        ClipboardContent::Text(text) => {
+            handle_paste(&text, client, runtime_dir, app, pty_tx, pty_pool).await;
+            app.show_toast("pasted", false, false);
+            true
+        }
+        ClipboardContent::Empty => false,
+    }
+}
+
+async fn deliver_image_to_focused_pane(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+    mime: &str,
+    bytes: &[u8],
+) -> bool {
+    let Some(meta) = app.focused_pane_meta() else {
+        return false;
+    };
+    let target = format!("{}:{}:{}", meta.workspace_id, meta.tab_id, meta.pane_id);
+    let ext = mime_to_ext(mime);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let filename = format!("paste-{ts}.{ext}");
+    let b64 = base64_encode(bytes);
+
+    // Primary path: `session.pane.attach` stages cleanly on BOTH local and remote peer hosts!
+    if machine_rpc(
+        client,
+        runtime_dir,
+        &meta.machine_id,
+        "session.pane.attach",
+        json!({
+            "target": target,
+            "files": [{
+                "name": filename,
+                "content_type": mime,
+                "data_base64": b64,
+            }],
+            "mode": "terminal",
+            "submit": false,
+        }),
+    )
+    .await
+    .is_ok()
+    {
+        app.show_toast("pasted image", false, false);
+        return true;
+    }
+
+    // Fallback for local pane if `bus.sock` isn't running: stage directly on disk & paste path
+    if meta.machine_id == "local"
+        && let Ok(path) = stage_clipboard_image_local(runtime_dir, mime, bytes)
+    {
+        let path_str = format!("{} ", path.display());
+        ensure_pty_conn(runtime_dir, app, pty_tx, pty_pool, &meta.key);
+        if let Some(conn) = pty_pool.get(&meta.key) {
+            let _ = conn.write_tx.send(PtyWriteCmd::Paste(path_str));
+            app.show_toast("pasted image", false, false);
+            return true;
+        }
+    }
+
+    app.show_toast("image paste failed", false, true);
+    false
+}
+
+/// Ensures a live `PtyConn` exists in `pty_pool` for `pkey` immediately (even before the next
+/// frame draws `pane_hitboxes`), so keystrokes and pastes right after clicking/splitting are never dropped.
+fn ensure_pty_conn(
+    runtime_dir: &Path,
+    app: &TuiApp,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+    pkey: &str,
+) {
+    if pty_pool.get(pkey).is_some_and(|c| !c.abort.is_finished()) {
+        return;
+    }
+    if let Some(old) = pty_pool.remove(pkey) {
         old.abort.abort();
     }
-    app.pty_snapshot = None;
-    app.pty_alive = false;
-    app.pty_vt_engine = None;
-
-    let Some(seat_id) = desired else {
-        app.last_pty_connect_attempt = None;
-        return;
-    };
-
-    // Avoid tight reconnect loops if a seat PTY is temporarily stopped/restarting
-    if let Some(prev) = app.last_pty_connect_attempt
-        && prev.elapsed() < Duration::from_millis(200)
+    let (mid, seat_id, cols, rows) = if let Some(ph) =
+        app.pane_hitboxes.iter().find(|ph| ph.pane_key == pkey)
     {
+        (
+            ph.machine_id.clone(),
+            ph.seat_id.clone(),
+            ph.inner.width.max(10),
+            ph.inner.height.max(4),
+        )
+    } else {
+        let (m, s) = split_pane_key(pkey);
+        (m.to_string(), s.to_string(), 100, 30)
+    };
+    let token_raw = fs::read_to_string(runtime_dir.join("control.token")).ok();
+    spawn_single_pty_conn(
+        runtime_dir,
+        token_raw.as_deref(),
+        pkey.to_string(),
+        mid,
+        seat_id,
+        cols,
+        rows,
+        pty_tx,
+        pty_pool,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_single_pty_conn(
+    runtime_dir: &Path,
+    token_raw: Option<&str>,
+    pkey: String,
+    mid: String,
+    seat_id: String,
+    cols: u16,
+    rows: u16,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+) {
+    // Remote machine pane -> non-blocking bus.sock stream worker!
+    if mid != "local" {
+        let (in_tx, res_tx, scroll_tx, abort) = spawn_remote_pane_worker(
+            runtime_dir.to_path_buf(),
+            mid,
+            seat_id,
+            (cols, rows),
+            pty_tx.clone(),
+        );
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<PtyWriteCmd>();
+        tokio::spawn(async move {
+            while let Some(cmd) = write_rx.recv().await {
+                let bytes = match cmd {
+                    PtyWriteCmd::Raw(b) => b,
+                    PtyWriteCmd::Paste(txt) => txt.replace("\x1b[201~", " [201~").into_bytes(),
+                };
+                if in_tx.send(bytes).is_err() {
+                    break;
+                }
+            }
+        });
+        pty_pool.insert(
+            pkey,
+            PtyConn {
+                last_sent_size: (cols, rows),
+                last_resize_at: Instant::now(),
+                write_tx,
+                resize_tx: res_tx,
+                scroll_tx,
+                abort,
+            },
+        );
         return;
     }
-    app.last_pty_connect_attempt = Some(Instant::now());
 
-    let sock_path = runtime_dir.join("pty.sock");
-    let token_path = runtime_dir.join("control.token");
-    let Ok(token) = std::fs::read_to_string(&token_path) else {
+    // Local pane -> ultra-fast binary `pty.sock` stream!
+    let Some(token_str) = token_raw else {
         return;
     };
-    let token = token.trim().to_string();
-
-    let (cols, rows) = app.last_pty_inner_size;
-    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let token = token_str.trim().to_string();
+    let sock_path = runtime_dir.join("pty.sock");
+    let (write_tx, mut write_rx) = mpsc::unbounded_channel::<PtyWriteCmd>();
     let (res_tx, mut res_rx) = mpsc::unbounded_channel::<(u16, u16)>();
     let (scroll_tx, mut scroll_rx) = mpsc::unbounded_channel::<(i32, u16, u16)>();
     let out_tx = pty_tx.clone();
-    let seat_c = seat_id.clone();
+    let pk_c = pkey.clone();
+    let seat_c = seat_id;
 
     let handle = tokio::spawn(async move {
         let Ok(stream) = UnixStream::connect(&sock_path).await else {
-            let _ = out_tx.send(PtyInbound::Disconnected);
+            let _ = out_tx.send(PtyInbound::Disconnected { seat_id: pk_c });
             return;
         };
         let (mut reader, mut writer) = stream.into_split();
@@ -1648,17 +7226,14 @@ fn sync_pty_attachment(
                 "control_token": token,
                 "seat_id": seat_c,
                 "mode": "screen_state",
-                "cols": cols.max(20),
-                "rows": rows.max(8),
+                "cols": cols.max(10),
+                "rows": rows.max(4),
             }))
             .unwrap_or_default(),
         };
-        let Ok(enc) = attach.encode() else {
-            let _ = out_tx.send(PtyInbound::Disconnected);
-            return;
-        };
+        let Ok(enc) = attach.encode() else { return };
         if writer.write_all(&enc).await.is_err() {
-            let _ = out_tx.send(PtyInbound::Disconnected);
+            let _ = out_tx.send(PtyInbound::Disconnected { seat_id: pk_c });
             return;
         }
         let _ = writer.flush().await;
@@ -1671,8 +7246,7 @@ fn sync_pty_attachment(
                             PtyFrameType::AuthOk => {
                                 if let Ok(v) = serde_json::from_slice::<Value>(&f.payload) {
                                     let alive = v["process_alive"].as_bool().unwrap_or(false);
-                                    let vt_engine = v["vt_engine"].as_str().map(String::from);
-                                    let _ = out_tx.send(PtyInbound::Status { alive, vt_engine });
+                                    let _ = out_tx.send(PtyInbound::Status { seat_id: pk_c.clone(), alive });
                                 }
                             }
                             PtyFrameType::ScreenSnapshot => {
@@ -1682,19 +7256,23 @@ fn sync_pty_attachment(
                                     serde_json::from_slice::<ScreenSnapshot>(&f.payload).ok()
                                 };
                                 if let Some(snap) = decoded {
-                                    let _ = out_tx.send(PtyInbound::Snapshot(snap));
+                                    let _ = out_tx.send(PtyInbound::Snapshot { seat_id: pk_c.clone(), snap });
                                 }
                             }
                             PtyFrameType::ScreenDiff => {
                                 if let Some(diff) = decode_screen_diff_binary(&f.payload) {
-                                    let _ = out_tx.send(PtyInbound::Diff(diff));
+                                    let _ = out_tx.send(PtyInbound::Diff { seat_id: pk_c.clone(), diff });
+                                }
+                            }
+                            PtyFrameType::ClipboardWrite => {
+                                if let Ok(text) = String::from_utf8(f.payload)
+                                    && !text.is_empty()
+                                {
+                                    let _ = out_tx.send(PtyInbound::ClipboardWrite { text });
                                 }
                             }
                             PtyFrameType::StreamEof => {
-                                let _ = out_tx.send(PtyInbound::Status {
-                                    alive: false,
-                                    vt_engine: None,
-                                });
+                                let _ = out_tx.send(PtyInbound::Status { seat_id: pk_c.clone(), alive: false });
                                 break;
                             }
                             PtyFrameType::Error => break,
@@ -1703,19 +7281,25 @@ fn sync_pty_attachment(
                         Err(_) => break,
                     }
                 }
-                maybe_in = in_rx.recv() => {
-                    match maybe_in {
-                        Some(bytes) => {
-                            let f = PtyFrame {
-                                frame_type: PtyFrameType::PtyInput,
-                                flags: 0,
-                                stream_id: 1,
-                                payload: bytes,
+                maybe_write = write_rx.recv() => {
+                    match maybe_write {
+                        Some(cmd) => {
+                            let f = match cmd {
+                                PtyWriteCmd::Raw(bytes) => PtyFrame {
+                                    frame_type: PtyFrameType::PtyInput,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: bytes,
+                                },
+                                PtyWriteCmd::Paste(text) => PtyFrame {
+                                    frame_type: PtyFrameType::PtyPaste,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: text.into_bytes(),
+                                },
                             };
                             if let Ok(enc) = f.encode() {
-                                if writer.write_all(&enc).await.is_err() {
-                                    break;
-                                }
+                                if writer.write_all(&enc).await.is_err() { break; }
                                 let _ = writer.flush().await;
                             }
                         }
@@ -1726,8 +7310,8 @@ fn sync_pty_attachment(
                     match maybe_res {
                         Some((c, r)) => {
                             let mut p = Vec::with_capacity(4);
-                            p.extend_from_slice(&c.max(20).to_be_bytes());
-                            p.extend_from_slice(&r.max(8).to_be_bytes());
+                            p.extend_from_slice(&c.max(10).to_be_bytes());
+                            p.extend_from_slice(&r.max(4).to_be_bytes());
                             let f = PtyFrame {
                                 frame_type: PtyFrameType::PtyResize,
                                 flags: 0,
@@ -1735,9 +7319,7 @@ fn sync_pty_attachment(
                                 payload: p,
                             };
                             if let Ok(enc) = f.encode() {
-                                if writer.write_all(&enc).await.is_err() {
-                                    break;
-                                }
+                                if writer.write_all(&enc).await.is_err() { break; }
                                 let _ = writer.flush().await;
                             }
                         }
@@ -1758,9 +7340,7 @@ fn sync_pty_attachment(
                                 payload: p,
                             };
                             if let Ok(enc) = f.encode() {
-                                if writer.write_all(&enc).await.is_err() {
-                                    break;
-                                }
+                                if writer.write_all(&enc).await.is_err() { break; }
                                 let _ = writer.flush().await;
                             }
                         }
@@ -1769,3565 +7349,1284 @@ fn sync_pty_attachment(
                 }
             }
         }
-        let _ = out_tx.send(PtyInbound::Disconnected);
+        let _ = out_tx.send(PtyInbound::Disconnected { seat_id: pk_c });
     });
 
-    *pty_conn = Some(PtyConnectionHandle {
-        seat_id,
-        last_sent_size: (cols, rows),
-        input_tx: in_tx,
-        resize_tx: res_tx,
-        scroll_tx,
-        abort: handle.abort_handle(),
-    });
+    pty_pool.insert(
+        pkey,
+        PtyConn {
+            last_sent_size: (cols, rows),
+            last_resize_at: Instant::now(),
+            write_tx,
+            resize_tx: res_tx,
+            scroll_tx,
+            abort: handle.abort_handle(),
+        },
+    );
 }
 
-async fn refresh_state(client: &mut ControlClient, app: &mut TuiApp) {
-    if let Ok(v) = client.call("system.info", json!({})).await
-        && let Some(r) = v.get("result")
-    {
-        app.daemon_info = r.clone();
-    }
-    if let Ok(v) = client.call("orchestrator.status", json!({})).await
-        && let Some(r) = v.get("result")
-    {
-        app.orchestrator = r.clone();
-    }
-    if let Ok(v) = client.call("registry.list", json!({})).await
-        && let Some(arr) = v["result"]["bundles"].as_array()
-    {
-        app.bundles = arr.clone();
-        if !app.bundles.is_empty() && app.selected_bundle_idx >= app.bundles.len() {
-            app.selected_bundle_idx = 0;
-        }
-        if app.tab == NavTab::Catalog
-            && let Some(b) = app.bundles.get(app.selected_bundle_idx)
-            && let Some(bid) = b["bundle_id"].as_str()
-        {
-            let ver = b["version"].as_str();
-            if let Ok(det) = client
-                .call("registry.get", json!({ "bundle_id": bid, "version": ver }))
-                .await
-            {
-                app.selected_bundle_detail = det.get("result").cloned();
+async fn persist_focus(client: &mut ControlClient, runtime_dir: &Path, app: &TuiApp) {
+    let mid = app.active_machine_id.clone();
+    let Some(ws) = app.active_workspace() else {
+        return;
+    };
+    let tab_id = app.active_tab().map(|t| t.id.clone());
+    let pane_id = app
+        .focused_pane_meta()
+        .filter(|m| m.machine_id == mid)
+        .map(|m| m.pane_id);
+    let _ = machine_rpc(
+        client,
+        runtime_dir,
+        &mid,
+        "session.focus",
+        json!({
+            "workspace_id": ws.id,
+            "tab_id": tab_id,
+            "pane_id": pane_id,
+        }),
+    )
+    .await;
+}
+
+fn sync_pty_pool(
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    pty_tx: &mpsc::UnboundedSender<PtyInbound>,
+    pty_pool: &mut HashMap<String, PtyConn>,
+) {
+    let active_recently = app.last_user_activity.elapsed() < Duration::from_secs(3);
+
+    // Zero-allocation fast path (handles ~99% of steady-state frames!)
+    if pty_pool.len() == app.pane_hitboxes.len() {
+        let mut all_healthy = true;
+        for ph in &app.pane_hitboxes {
+            let cols = ph.inner.width.max(10);
+            let rows = ph.inner.height.max(4);
+            let Some(conn) = pty_pool.get_mut(&ph.pane_key) else {
+                all_healthy = false;
+                break;
+            };
+            if conn.abort.is_finished() {
+                all_healthy = false;
+                break;
+            }
+            let size_changed = conn.last_sent_size != (cols, rows);
+            let snap_mismatched = active_recently
+                && conn.last_resize_at.elapsed() >= Duration::from_millis(250)
+                && app
+                    .pty_snapshots
+                    .get(&ph.pane_key)
+                    .is_some_and(|s| s.cols != cols || s.rows != rows);
+            if (size_changed && active_recently) || snap_mismatched {
+                conn.last_sent_size = (cols, rows);
+                conn.last_resize_at = Instant::now();
+                let _ = conn.resize_tx.send((cols, rows));
+            } else if size_changed {
+                conn.last_sent_size = (cols, rows);
             }
         }
+        if all_healthy {
+            return;
+        }
     }
-    if let Ok(v) = client.call("bundle.list", json!({ "limit": 50 })).await
-        && let Some(arr) = v["result"]["runs"].as_array()
-    {
-        // Only show top-level runs as tabs (nested child runs are opened by clicking nested nodes!)
-        let top_runs: Vec<Value> = arr
+
+    pty_pool.retain(|_, c| !c.abort.is_finished());
+
+    let desired: HashMap<String, (String, String, u16, u16)> = app
+        .pane_hitboxes
+        .iter()
+        .map(|ph| {
+            (
+                ph.pane_key.clone(),
+                (
+                    ph.machine_id.clone(),
+                    ph.seat_id.clone(),
+                    ph.inner.width.max(10),
+                    ph.inner.height.max(4),
+                ),
+            )
+        })
+        .collect();
+
+    let to_remove: Vec<String> = pty_pool
+        .keys()
+        .filter(|k| !desired.contains_key(*k))
+        .cloned()
+        .collect();
+    for k in to_remove {
+        if let Some(old) = pty_pool.remove(&k) {
+            old.abort.abort();
+        }
+    }
+
+    if app.cached_control_token.is_none() {
+        app.cached_control_token = fs::read_to_string(runtime_dir.join("control.token"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    let token_cached = app.cached_control_token.clone();
+
+    for (pkey, (mid, seat_id, cols, rows)) in desired {
+        if let Some(conn) = pty_pool.get_mut(&pkey) {
+            let size_changed = conn.last_sent_size != (cols, rows);
+            let snap_mismatched = active_recently
+                && conn.last_resize_at.elapsed() >= Duration::from_millis(250)
+                && app
+                    .pty_snapshots
+                    .get(&pkey)
+                    .is_some_and(|s| s.cols != cols || s.rows != rows);
+            if (size_changed && active_recently) || snap_mismatched {
+                conn.last_sent_size = (cols, rows);
+                conn.last_resize_at = Instant::now();
+                let _ = conn.resize_tx.send((cols, rows));
+            } else if size_changed {
+                conn.last_sent_size = (cols, rows);
+            }
+            continue;
+        }
+        spawn_single_pty_conn(
+            runtime_dir,
+            token_cached.as_deref(),
+            pkey,
+            mid,
+            seat_id,
+            cols,
+            rows,
+            pty_tx,
+            pty_pool,
+        );
+    }
+}
+
+fn apply_pty_inbound(app: &mut TuiApp, msg: PtyInbound) {
+    match msg {
+        PtyInbound::Snapshot { seat_id, snap } => {
+            sync_pane_agent_from_snapshot(app, &seat_id, &snap);
+            app.last_agent_scan.insert(seat_id.clone(), Instant::now());
+            app.pty_snapshots.insert(seat_id, snap);
+        }
+        PtyInbound::Diff { seat_id, diff } => {
+            if let Some(mut snap) = app.pty_snapshots.remove(&seat_id) {
+                snap.cols = diff.cols;
+                snap.rows = diff.rows;
+                snap.cursor_x = diff.cursor_x;
+                snap.cursor_y = diff.cursor_y;
+                if snap.grid.len() != diff.rows as usize {
+                    snap.grid.resize(diff.rows as usize, Vec::new());
+                }
+                for dr in diff.dirty_rows {
+                    if let Some(slot) = snap.grid.get_mut(dr.row as usize) {
+                        *slot = dr.cells;
+                    }
+                }
+                // Zero-clone + 120ms throttled agent heuristic scan during rapid streaming!
+                let should_scan = app
+                    .last_agent_scan
+                    .get(&seat_id)
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(120));
+                if should_scan {
+                    sync_pane_agent_from_snapshot(app, &seat_id, &snap);
+                    app.last_agent_scan.insert(seat_id.clone(), Instant::now());
+                }
+                app.pty_snapshots.insert(seat_id, snap);
+            }
+        }
+        PtyInbound::Status { seat_id, alive } => {
+            app.pty_alive.insert(seat_id, alive);
+        }
+        PtyInbound::ClipboardWrite { text } => {
+            app.clipboard_buffer = text.clone();
+            let _ = write_clipboard(&text);
+        }
+        PtyInbound::Disconnected { seat_id } => {
+            // Preserve last rendered snapshot so panes NEVER flicker blank on reconnect!
+            app.pty_alive.insert(seat_id, false);
+            app.cached_control_token = None;
+        }
+    }
+}
+
+/// Real-time `shell -> harness` auto-flip, exit revert, and `idle / working / done / blocked`
+/// transition engine running on every PTY frame (<0.05ms, zero flicker).
+fn sync_pane_agent_from_snapshot(app: &mut TuiApp, pane_key: &str, snap: &ScreenSnapshot) {
+    let detected = detect_harness_from_snapshot(snap);
+    let plain_shell = is_plain_shell_prompt(snap);
+
+    if let Some(harness) = detected {
+        app.screen_promoted_harness
+            .insert(pane_key.to_string(), harness.to_string());
+        let observed = infer_agent_state_from_snapshot_for_harness(harness, snap);
+        let next = reconcile_agent_lifecycle(app, pane_key, observed, false);
+        let existing_name = app
+            .agents_by_seat
+            .get(pane_key)
+            .map(|e| e.2.clone())
+            .unwrap_or_default();
+        app.agents_by_seat.insert(
+            pane_key.to_string(),
+            (harness.to_string(), next, existing_name),
+        );
+        return;
+    }
+
+    // If a shell-spawned harness has exited cleanly back to a shell prompt (`$ `, `❯ `, `# `), revert immediately!
+    if plain_shell && app.screen_promoted_harness.remove(pane_key).is_some() {
+        let base_is_shell = app
+            .resolve_pane_by_key(pane_key, false)
+            .map(|m| !is_known_agent_program(&m.program))
+            .unwrap_or(true);
+        if base_is_shell {
+            app.agents_by_seat.remove(pane_key);
+            app.agent_lifecycle.remove(pane_key);
+            return;
+        }
+    }
+
+    // Otherwise, if this pane is already tracked as an agent, update its working/done/idle/blocked state
+    if let Some((kind, _, _)) = app.agents_by_seat.get(pane_key).cloned() {
+        let observed = infer_agent_state_from_snapshot_for_harness(&kind, snap);
+        let next = reconcile_agent_lifecycle(app, pane_key, observed, false);
+        if let Some(entry) = app.agents_by_seat.get_mut(pane_key) {
+            entry.1 = next;
+        }
+    }
+}
+
+/// Apply Herdr/Ovis asymmetric hysteresis + `working -> done` completion tracking until viewed.
+fn reconcile_agent_lifecycle(
+    app: &mut TuiApp,
+    pane_key: &str,
+    observed: AgentState,
+    from_authoritative_bus: bool,
+) -> AgentState {
+    let lc = app
+        .agent_lifecycle
+        .entry(pane_key.to_string())
+        .or_default();
+    match observed {
+        AgentState::Blocked => {
+            lc.idle_streak = 0;
+            lc.done_unseen = false;
+            AgentState::Blocked
+        }
+        AgentState::Working => {
+            lc.was_working = true;
+            lc.done_unseen = false;
+            lc.idle_streak = 0;
+            lc.last_working_at = Some(Instant::now());
+            AgentState::Working
+        }
+        AgentState::Done => {
+            lc.was_working = false;
+            lc.idle_streak = 0;
+            lc.done_unseen = true;
+            AgentState::Done
+        }
+        AgentState::Idle => {
+            if lc.done_unseen {
+                return AgentState::Done;
+            }
+            if lc.was_working {
+                lc.idle_streak = lc.idle_streak.saturating_add(1);
+                let cooled = lc
+                    .last_working_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(650))
+                    .unwrap_or(true);
+                if from_authoritative_bus || lc.idle_streak >= 2 || cooled {
+                    lc.was_working = false;
+                    lc.idle_streak = 0;
+                    lc.done_unseen = true;
+                    return AgentState::Done;
+                }
+                return AgentState::Working;
+            }
+            AgentState::Idle
+        }
+        other => other,
+    }
+}
+
+fn apply_bg_update(app: &mut TuiApp, upd: BgPollUpdate) {
+    app.daemon_connected = upd.connected;
+    if let Some(machines) = upd.machines {
+        for m in &machines {
+            if !app.machines.iter().any(|old| old.id == m.id) {
+                app.expanded_machines.insert(m.id.clone());
+            }
+        }
+        app.machines = machines;
+        if !app.machines.iter().any(|m| m.id == app.active_machine_id) {
+            app.active_machine_id = "local".into();
+        }
+        if !app
+            .machines
             .iter()
-            .filter(|r| r["parent_run_id"].is_null())
-            .cloned()
-            .collect();
-        app.runs = if top_runs.is_empty() {
-            arr.clone()
-        } else {
-            top_runs
-        };
-
-        let newest = app
-            .runs
-            .first()
-            .and_then(|r| r["run_id"].as_str().map(String::from));
-        if newest.is_some()
-            && newest != app.last_seen_top_run_id
-            && app.run_stack.is_empty()
-            && app.open_agent_seat_id.is_none()
+            .any(|m| m.id == app.create_target_machine_id)
         {
-            app.last_seen_top_run_id = newest.clone();
-            app.selected_run_id = newest;
-            app.selected_run_idx = 0;
-            app.selected_node_idx = 0;
-        } else if app.selected_run_id.is_none()
-            && let Some(first) = app.runs.first()
-        {
-            app.selected_run_id = first["run_id"].as_str().map(String::from);
-            app.selected_run_idx = 0;
+            app.create_target_machine_id = "local".into();
         }
     }
-    if let Ok(v) = client
-        .call("escalation.list", json!({ "status": "pending" }))
-        .await
-        && let Some(arr) = v["result"]["escalations"].as_array()
-    {
-        app.escalations = arr.clone();
-    }
-    if let Ok(v) = client
-        .call("approval.list", json!({ "status": "pending" }))
-        .await
-        && let Some(arr) = v["result"]["approvals"].as_array()
-    {
-        app.approvals = arr.clone();
+    for (mid, sv) in upd.sessions {
+        app.apply_machine_session(&mid, sv);
     }
 
-    if let Some(run_id) = app.selected_run_id.clone() {
-        if let Ok(v) = client
-            .call("bundle.graph.get", json!({ "run_id": run_id }))
-            .await
-            && let Some(g) = v.get("result")
-        {
-            app.graph = Some(g.clone());
-            if let Some(nodes) = g["nodes"].as_array()
-                && app.selected_node_idx >= nodes.len()
-                && !nodes.is_empty()
-            {
-                app.selected_node_idx = 0;
+    if upd.has_authoritative_agents {
+        let mut merged = upd.agents;
+        // Preserve screen-promoted harnesses (e.g. inside SSH/containers or before /proc poll catches up)
+        let promoted_keys: Vec<(String, String)> = app
+            .screen_promoted_harness
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (pk, kind) in promoted_keys {
+            if !merged.contains_key(&pk) {
+                if let Some(snap) = app.pty_snapshots.get(&pk) {
+                    if detect_harness_from_snapshot(snap).is_some() && !is_plain_shell_prompt(snap) {
+                        let st = infer_agent_state_from_snapshot_for_harness(&kind, snap);
+                        merged.insert(pk, (kind, st, String::new()));
+                    } else {
+                        app.screen_promoted_harness.remove(&pk);
+                    }
+                }
             }
         }
+
+        let keys: Vec<String> = merged.keys().cloned().collect();
+        for pk in keys {
+            if let Some((kind, bus_state, name)) = merged.get(&pk).cloned() {
+                let observed = if matches!(bus_state, AgentState::Unknown | AgentState::Idle) {
+                    if let Some(snap) = app.pty_snapshots.get(&pk) {
+                        let inferred = infer_agent_state_from_snapshot_for_harness(&kind, snap);
+                        if matches!(inferred, AgentState::Working | AgentState::Blocked) {
+                            inferred
+                        } else if bus_state == AgentState::Unknown {
+                            inferred
+                        } else {
+                            bus_state
+                        }
+                    } else {
+                        bus_state
+                    }
+                } else {
+                    bus_state
+                };
+                let reconciled = reconcile_agent_lifecycle(app, &pk, observed, true);
+                merged.insert(pk, (kind, reconciled, name));
+            }
+        }
+        // Track transitions into Blocked / Done for notifications & `prefix+o`
+        for (pk, (kind, st, _)) in &merged {
+            let prev = app
+                .agents_by_seat
+                .get(pk)
+                .map(|x| x.1)
+                .unwrap_or(AgentState::None);
+            if *st != prev && matches!(st, AgentState::Blocked | AgentState::Done) {
+                if let Some(meta) = app.resolve_pane_by_key(pk, false) {
+                    app.last_attention_target = Some((
+                        meta.machine_id.clone(),
+                        meta.workspace_id.clone(),
+                        meta.tab_id.clone(),
+                        meta.pane_id.clone(),
+                    ));
+                    if app.focused_pane_key().as_deref() != Some(pk.as_str())
+                        && app.config.toast_delivery != ToastDelivery::Off
+                    {
+                        app.show_toast(
+                            format!("{} {} ({})", kind, st.label(), meta.short_target),
+                            false,
+                            *st == AgentState::Blocked,
+                        );
+                    }
+                }
+            }
+        }
+        app.agents_by_seat = merged;
     }
 
-    if let Some(sid) = app.open_agent_seat_id.clone()
-        && let Ok(v) = client
-            .call("seat.transcript.list", json!({ "seat_id": sid }))
-            .await
-        && let Some(arr) = v["result"]["entries"].as_array()
-    {
-        app.agent_transcripts = arr.clone();
+    if !upd.git.is_empty() {
+        app.git_by_cwd = upd.git;
     }
-
-    if matches!(app.tab, NavTab::Metrics | NavTab::Settings)
-        && let Ok(v) = client.call("trace.list", json!({})).await
-        && let Some(arr) = v["result"]["traces"].as_array()
-    {
-        app.traces = arr.clone();
-    }
-    if app.tab == NavTab::Memory
-        && let Ok(v) = client.call("memory.list", json!({ "limit": 200 })).await
-        && let Some(arr) = v["result"]["memories"].as_array()
-    {
-        app.memories = arr.clone();
-    }
-    if app.tab == NavTab::Settings
-        && let Ok(v) = client.call("schedule.list", json!({})).await
-        && let Some(arr) = v["result"]["schedules"].as_array()
-    {
-        app.schedules = arr.clone();
+    app.dag_summaries = upd.dags;
+    if let Some(runs) = upd.runs {
+        app.bundle_runs = runs;
     }
 }
 
-async fn handle_mouse(
-    mouse: MouseEvent,
+async fn handle_modal_click(
+    target: ModalClickTarget,
     client: &mut ControlClient,
     runtime_dir: &Path,
     app: &mut TuiApp,
-    pty_conn: &mut Option<PtyConnectionHandle>,
-) -> bool {
-    if app.modal != ModalMode::None {
-        return false;
-    }
-
-    // Mouse wheel scrolling on Catalog Spec YAML view or Live Agent Transcript view
-    if app.tab == NavTab::Catalog && app.catalog_view == CatalogView::SpecYaml {
-        match mouse.kind {
-            MouseEventKind::ScrollDown => {
-                app.catalog_spec_scroll = app.catalog_spec_scroll.saturating_add(3);
-                return false;
-            }
-            MouseEventKind::ScrollUp => {
-                app.catalog_spec_scroll = app.catalog_spec_scroll.saturating_sub(3);
-                return false;
-            }
-            _ => {}
-        }
-    }
-    if app.tab == NavTab::Graph
-        && app.graph_focus == GraphFocus::LiveAgentPane
-        && matches!(
-            app.agent_pane_view,
-            AgentPaneView::Transcript | AgentPaneView::Traces
-        )
-    {
-        match mouse.kind {
-            MouseEventKind::ScrollDown => {
-                app.agent_scroll = app.agent_scroll.saturating_add(3);
-                return false;
-            }
-            MouseEventKind::ScrollUp => {
-                app.agent_scroll = app.agent_scroll.saturating_sub(3);
-                return false;
-            }
-            _ => {}
-        }
-    }
-    if app.tab == NavTab::Settings && app.settings_section == SettingsSection::Traces {
-        match mouse.kind {
-            MouseEventKind::ScrollDown => {
-                app.trace_scroll = app.trace_scroll.saturating_add(3);
-                return false;
-            }
-            MouseEventKind::ScrollUp => {
-                app.trace_scroll = app.trace_scroll.saturating_sub(3);
-                return false;
-            }
-            _ => {}
-        }
-    }
-
-    // Mouse wheel scrolling on Metrics Trace Ledger
-    if app.tab == NavTab::Metrics {
-        match mouse.kind {
-            MouseEventKind::ScrollDown => {
-                app.metrics_ledger_scroll = app.metrics_ledger_scroll.saturating_add(3);
-                return false;
-            }
-            MouseEventKind::ScrollUp => {
-                app.metrics_ledger_scroll = app.metrics_ledger_scroll.saturating_sub(3);
-                return false;
-            }
-            _ => {}
-        }
-    }
-
-    // Mouse wheel scrolling inside ANY Live PTY pane (Orchestrator, Coordinator, or Bundle Worker)
-    // Routes to libghostty-vt 2 MiB scrollback (Codex) OR SGR mouse wheel (OpenCode/full-screen TUIs)!
-    if matches!(
-        mouse.kind,
-        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-    ) && let Some(r) = app.pty_inner_rect
-        && hit(r, mouse.column, mouse.row)
-    {
-        if let Some(conn) = pty_conn.as_ref() {
-            let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
-                -3
-            } else {
-                3
-            };
-            let rel_col = mouse.column.saturating_sub(r.x).saturating_add(1);
-            let rel_row = mouse.row.saturating_sub(r.y).saturating_add(1);
-            let _ = conn.scroll_tx.send((delta, rel_col, rel_row));
-        }
-        return false;
-    }
-
-    // In-pane mouse drag-to-select & auto-copy inside any Live PTY pane
-    // (Orchestrator, Bundle Coordinator, or any Bundle Worker Seat)
-    if matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)) {
-        if app.pty_selecting
-            && let Some(r) = app.pty_inner_rect
-            && r.width > 0
-            && r.height > 0
-        {
-            let clamped_x = mouse
-                .column
-                .clamp(r.x, r.x.saturating_add(r.width.saturating_sub(1)));
-            let clamped_y = mouse
-                .row
-                .clamp(r.y, r.y.saturating_add(r.height.saturating_sub(1)));
-            app.pty_select_end = Some((clamped_x - r.x, clamped_y - r.y));
-        }
-        return false;
-    }
-    if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
-        if app.pty_selecting {
-            app.pty_selecting = false;
-            if let (Some(a), Some(b)) = (app.pty_select_anchor.take(), app.pty_select_end.take())
-                && a != b
-                && let Some(snap) = app.pty_snapshot.as_ref()
+    pty_pool: &mut HashMap<String, PtyConn>,
+    out: &mut ActionOutcome,
+) {
+    match target {
+        ModalClickTarget::Close => {
+            if matches!(app.modal, ModalState::Settings { .. })
+                && let Some(saved) = app.saved_theme_before_settings.take()
             {
-                let text = extract_pty_selection(snap, a, b);
-                if !text.is_empty() {
-                    copy_to_clipboard(&text);
-                    let line_n = text.lines().count().max(1);
-                    app.status_banner = format!(
-                        "Copied {} chars ({line_n} line{}) to clipboard (OSC 52)",
-                        text.chars().count(),
-                        if line_n == 1 { "" } else { "s" }
+                app.theme = theme_by_id(&saved);
+            }
+            app.modal = ModalState::None;
+        }
+        ModalClickTarget::ClearInput => {
+            if let ModalState::Input {
+                value,
+                replace_on_type,
+                ..
+            } = &mut app.modal
+            {
+                value.clear();
+                *replace_on_type = false;
+            }
+        }
+        ModalClickTarget::CreateEntity(idx) => {
+            if let ModalState::CreateNew { machine_idx, .. } = app.modal {
+                let entity = CREATE_ENTITIES[idx.min(CREATE_ENTITIES.len() - 1)];
+                let mid = app
+                    .machines
+                    .get(machine_idx.min(app.machines.len().saturating_sub(1)))
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "local".into());
+                app.create_target_machine_id = mid.clone();
+                app.modal = ModalState::None;
+                execute_create_new(entity, &mid, client, runtime_dir, app, out).await;
+            }
+        }
+        ModalClickTarget::CreateMachine(idx) => {
+            if let ModalState::CreateNew {
+                machine_idx,
+                focus_col,
+                ..
+            } = &mut app.modal
+            {
+                *machine_idx = idx;
+                *focus_col = 0;
+                if let Some(m) = app.machines.get(idx) {
+                    app.create_target_machine_id = m.id.clone();
+                }
+            }
+        }
+        ModalClickTarget::QuickMsgTarget(idx) => {
+            if let ModalState::QuickMessage { target_idx, .. } = &mut app.modal {
+                *target_idx = idx;
+            }
+        }
+        ModalClickTarget::SettingsTab(tab) => {
+            let sel = initial_settings_selection(app, tab);
+            app.modal = ModalState::Settings { tab, selected: sel };
+        }
+        ModalClickTarget::SettingsRow(idx) => {
+            if let ModalState::Settings { tab, .. } = app.modal {
+                app.modal = ModalState::Settings { tab, selected: idx };
+                if tab == SettingsTab::Theme
+                    && let Some(t) = THEMES.get(idx)
+                {
+                    app.apply_theme_preview(t.id);
+                } else if tab == SettingsTab::Behavior {
+                    apply_behavior_toggle(app, idx);
+                } else if tab == SettingsTab::Indicators {
+                    app.config.status_indicators = if idx == 0 {
+                        StatusIndicatorStyle::Dots
+                    } else {
+                        StatusIndicatorStyle::Symbols
+                    };
+                    save_tui_config(&app.config);
+                } else if tab == SettingsTab::Sound {
+                    app.config.sound_enabled = idx == 0;
+                    save_tui_config(&app.config);
+                } else if tab == SettingsTab::Toasts {
+                    app.config.toast_delivery = match idx {
+                        0 => ToastDelivery::Off,
+                        1 => ToastDelivery::InApp,
+                        2 => ToastDelivery::Terminal,
+                        _ => ToastDelivery::System,
+                    };
+                    save_tui_config(&app.config);
+                }
+            }
+        }
+        ModalClickTarget::GotoRow(idx) => {
+            if let ModalState::Goto {
+                ref query, filter, ..
+            } = app.modal.clone()
+            {
+                let items = app.goto_items(query, filter);
+                if let Some(row) = items.get(idx) {
+                    app.focus_location(
+                        &row.machine_id,
+                        &row.workspace_id,
+                        &row.tab_id,
+                        &row.pane_id,
                     );
-                }
-            } else {
-                app.pty_select_anchor = None;
-                app.pty_select_end = None;
-            }
-        }
-        return false;
-    }
-
-    if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-        return false;
-    }
-    app.pty_select_anchor = None;
-    app.pty_select_end = None;
-    app.pty_selecting = false;
-    let col = mouse.column;
-    let row = mouse.row;
-
-    // 1. Top Nav Bar clicks (instant tab switching, Copy, Detach from anywhere!)
-    for &(rect, target_tab) in &app.nav_hitboxes {
-        if hit(rect, col, row) {
-            app.tab = target_tab;
-            app.nav_focused = false;
-            if target_tab == NavTab::Graph {
-                app.graph_focus = GraphFocus::Sidebar;
-                app.open_agent_seat_id = None;
-            }
-            return false;
-        }
-    }
-    if let Some(r) = app.inbox_hitbox
-        && hit(r, col, row)
-    {
-        app.modal = ModalMode::Inbox { selected_idx: 0 };
-        return false;
-    }
-    if let Some(r) = app.top_copy_hitbox
-        && hit(r, col, row)
-    {
-        copy_active_view(app);
-        return false;
-    }
-    if let Some(r) = app.detach_hitbox
-        && hit(r, col, row)
-    {
-        return true;
-    }
-
-    // 2. Orchestrator tab left sidebar clicks (jump straight into that bundle's ★ Coordinator!)
-    if app.tab == NavTab::Orchestrator {
-        for (rect, run_idx, run_id) in app.orch_sidebar_hitboxes.clone() {
-            if hit(rect, col, row) {
-                app.selected_run_idx = run_idx;
-                app.selected_run_id = Some(run_id.clone());
-                app.selected_node_idx = 0;
-                app.run_stack.clear();
-                app.tab = NavTab::Graph;
-                app.nav_focused = false;
-                let interactive_sid = app
-                    .runs
-                    .get(run_idx)
-                    .and_then(|r| r["interactive_seat_id"].as_str())
-                    .map(String::from);
-                let has_coord = app
-                    .runs
-                    .get(run_idx)
-                    .and_then(|r| r["tasks"].as_array())
-                    .map(|tasks| {
-                        tasks.iter().any(|t| {
-                            t["kind"].as_str() == Some("coordinator")
-                                || t["step_id"].as_str() == Some("coordinator")
-                        })
-                    })
-                    .unwrap_or(false);
-                if let Some(isid) = interactive_sid {
-                    open_graph_node(client, runtime_dir, app, pty_conn, Some(isid), None).await;
-                } else if has_coord {
-                    let coord_sid = format!("{run_id}:coordinator");
-                    open_graph_node(client, runtime_dir, app, pty_conn, Some(coord_sid), None)
-                        .await;
-                } else {
-                    app.open_agent_seat_id = None;
-                    app.graph_focus = GraphFocus::Sidebar;
-                }
-                return false;
-            }
-        }
-        // Clicking anywhere else in the Orchestrator tab focuses the live Orchestrator PTY
-        app.orch_sidebar_focused = false;
-    }
-
-    // 3. Graph tab clicks: Herdr-style Left Sidebar (Bundles, Tasks, [x] Cancel, [d] Delete),
-    //    Graph Node boxes (-> Live Agent Pane!), or Agent Header buttons
-    if app.tab == NavTab::Graph {
-        // Sidebar footer action buttons: [x] Cancel / [d] Delete
-        if let Some(r) = app.sidebar_cancel_hitbox
-            && hit(r, col, row)
-        {
-            if let Some(rid) = app.selected_run_id.clone() {
-                match ui_call(client, runtime_dir, "bundle.cancel", json!({ "run_id": rid })).await
-                {
-                    Ok(resp) => {
-                        app.status_banner =
-                            format!("Cancelled run(s): {}", resp["result"]["cancelled_runs"]);
-                    }
-                    Err(e) => app.status_banner = format!("Cancel failed: {e}"),
+                    app.modal = ModalState::None;
+                    persist_focus(client, runtime_dir, app).await;
                 }
             }
-            return false;
         }
-        if let Some(r) = app.sidebar_delete_hitbox
-            && hit(r, col, row)
-        {
-            app.prompt_delete_selected_run();
-            return false;
-        }
-
-        // Sidebar tree rows (Bundle Run headers & indented Tasks)
-        for (idx, (rect, entry)) in app.sidebar_hitboxes.clone().into_iter().enumerate() {
-            if hit(rect, col, row) {
-                app.sidebar_selected_idx = idx;
-                match entry {
-                    SidebarEntry::Run {
-                        run_idx, run_id, ..
-                    } => {
-                        let already_selected =
-                            app.selected_run_id.as_deref() == Some(run_id.as_str());
-                        let clicked_chevron = col <= rect.x.saturating_add(2);
-                        if already_selected || clicked_chevron {
-                            if !app.collapsed_runs.remove(&run_id) {
-                                app.collapsed_runs.insert(run_id.clone());
-                            }
-                        }
-                        app.selected_run_idx = run_idx;
-                        app.selected_run_id = Some(run_id);
-                        app.selected_node_idx = 0;
-                        app.run_stack.clear();
-                        app.open_agent_seat_id = None;
-                        app.graph_focus = GraphFocus::Sidebar;
-                    }
-                    SidebarEntry::Task {
-                        run_idx,
-                        run_id,
-                        seat_id,
-                        child_run_id,
-                        ..
-                    } => {
-                        app.selected_run_idx = run_idx;
-                        app.selected_run_id = Some(run_id);
-                        app.run_stack.clear();
-                        if seat_id.is_some() || child_run_id.is_some() {
-                            open_graph_node(client, runtime_dir, app, pty_conn, seat_id, child_run_id).await;
-                        } else {
-                            app.open_agent_seat_id = None;
-                            app.graph_focus = GraphFocus::Canvas;
-                        }
-                    }
-                }
-                return false;
+        ModalClickTarget::LaunchHarness(idx) => {
+            if let ModalState::LaunchAgent { selected, .. } = &mut app.modal {
+                *selected = idx;
             }
         }
-
-        if app.graph_focus == GraphFocus::LiveAgentPane {
-            if let Some(r) = app.agent_back_hitbox
-                && hit(r, col, row)
+        ModalClickTarget::LaunchPlacement(p) => {
+            if let ModalState::LaunchAgent { placement, .. } = &mut app.modal {
+                *placement = p;
+            }
+        }
+        ModalClickTarget::LaunchMachine(mid) => {
+            if let ModalState::LaunchAgent { machine_id, .. } = &mut app.modal {
+                *machine_id = mid;
+            }
+        }
+        ModalClickTarget::MachineRow(idx) => {
+            if let Some(m) = app.machines.get(idx).cloned() {
+                app.select_machine(&m.id);
+                app.modal = ModalState::None;
+                app.show_toast(format!("host: {} ({})", m.tag(), m.mode), false, false);
+            }
+        }
+        ModalClickTarget::PlatformTab(new_tab) => {
+            app.modal = ModalState::PlatformHub {
+                tab: new_tab,
+                selected: 0,
+                filter: String::new(),
+                filtering: false,
+            };
+            refresh_platform_tab(new_tab, client, runtime_dir, app).await;
+        }
+        ModalClickTarget::PlatformRow(idx) => {
+            if let ModalState::PlatformHub {
+                tab,
+                filter,
+                filtering,
+                ..
+            } = app.modal.clone()
             {
-                app.open_agent_seat_id = None;
-                app.graph_focus = GraphFocus::Canvas;
-                return false;
-            }
-            if let Some(r) = app.agent_toggle_hitbox
-                && hit(r, col, row)
-            {
-                app.agent_pane_view = app.agent_pane_view.next();
-                app.agent_scroll = 0;
-                return false;
-            }
-            if let Some(r) = app.agent_takeover_hitbox
-                && hit(r, col, row)
-                && let Some(sid) = app.open_agent_seat_id.clone()
-            {
-                let (c, rr) = app.last_pty_inner_size;
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "seat.open_live_tui",
-                    json!({ "seat_id": sid, "cols": c, "rows": rr }),
-                )
-                .await
-                {
-                    Ok(_) => {
-                        if let Some(old) = pty_conn.take() {
-                            old.abort.abort();
-                        }
-                        app.last_pty_connect_attempt = None;
-                        app.agent_pane_view = AgentPaneView::LivePty;
-                        app.status_banner = format!("Opened live interactive agent PTY on {sid}");
-                    }
-                    Err(e) => {
-                        app.status_banner = format!("Takeover failed: {e}");
-                    }
-                }
-                return false;
-            }
-            if let Some(r) = app.agent_swap_hitbox
-                && hit(r, col, row)
-                && let Some(sid) = app.open_agent_seat_id.clone()
-            {
-                app.modal = ModalMode::SwapHarness {
-                    seat_id: sid,
-                    harness_idx: 0,
+                app.modal = ModalState::PlatformHub {
+                    tab,
+                    selected: idx,
+                    filter,
+                    filtering,
                 };
-                return false;
             }
-            if let Some(r) = app.agent_copy_hitbox
-                && hit(r, col, row)
+        }
+        ModalClickTarget::PlatformAction(ch) => {
+            if let ModalState::PlatformHub {
+                tab,
+                selected,
+                filter,
+                ..
+            } = app.modal.clone()
             {
-                copy_active_view(app);
-                return false;
-            }
-            if let Some(r) = app.agent_finish_hitbox
-                && hit(r, col, row)
-                && let Some(sid) = app.open_agent_seat_id.clone()
-                && let Some((rid, step_id)) = active_interactive_step_for_seat(app, &sid)
-            {
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "bundle.finish_step",
-                    json!({ "run_id": rid, "step_id": step_id }),
-                )
-                .await
-                {
-                    Ok(_) => {
-                        app.status_banner =
-                            format!("Finished interactive step '{step_id}' — advancing bundle graph.");
-                        refresh_state(client, app).await;
-                    }
-                    Err(e) => {
-                        app.status_banner = format!("Finish step failed: {e}");
-                    }
-                }
-                return false;
-            }
-        } else {
-            // Click directly onto ANY step node box in the 2D Visual Graph!
-            for (idx, hb) in app.graph_hitboxes.clone().into_iter().enumerate() {
-                if hit(hb.rect, col, row) {
-                    app.selected_node_idx = idx;
-                    open_graph_node(client, runtime_dir, app, pty_conn, hb.seat_id, hb.child_run_id).await;
-                    return false;
-                }
-            }
-        }
-    }
-
-    // 3. Catalog Blueprint / Graph Preview / Spec YAML view toggle clicks
-    if app.tab == NavTab::Catalog {
-        if let Some(r) = app.catalog_blueprint_hitbox
-            && hit(r, col, row)
-        {
-            app.catalog_view = CatalogView::Blueprint;
-            return false;
-        }
-        if let Some(r) = app.catalog_graph_hitbox
-            && hit(r, col, row)
-        {
-            app.catalog_view = CatalogView::GraphPreview;
-            return false;
-        }
-        if let Some(r) = app.catalog_spec_hitbox
-            && hit(r, col, row)
-        {
-            app.catalog_view = CatalogView::SpecYaml;
-            return false;
-        }
-    }
-
-    // 3b. Metrics tab clicks (group pills, sort pills, run/bundle rows, trace ledger rows -> Graph!)
-    if app.tab == NavTab::Metrics {
-        for &(rect, grp) in &app.metrics_group_hitboxes {
-            if hit(rect, col, row) {
-                app.metrics_group_by = grp;
-                app.metrics_bundle_idx = 0;
-                app.metrics_ledger_idx = 0;
-                app.metrics_ledger_scroll = 0;
-                return false;
-            }
-        }
-        for &(rect, sort_mode) in &app.metrics_sort_hitboxes {
-            if hit(rect, col, row) {
-                app.metrics_sort = sort_mode;
-                app.metrics_ledger_scroll = 0;
-                app.metrics_ledger_idx = 0;
-                return false;
-            }
-        }
-        for &(rect, bidx) in &app.metrics_bundle_hitboxes {
-            if hit(rect, col, row) {
-                app.metrics_bundle_idx = bidx;
-                app.metrics_focus_ledger = false;
-                app.metrics_ledger_scroll = 0;
-                app.metrics_ledger_idx = 0;
-                return false;
-            }
-        }
-        for (rect, lidx, run_id) in app.metrics_ledger_hitboxes.clone() {
-            if hit(rect, col, row) {
-                if app.metrics_focus_ledger && app.metrics_ledger_idx == lidx && !run_id.is_empty() {
-                    app.selected_run_id = Some(run_id);
-                    app.run_stack.clear();
-                    app.open_agent_seat_id = None;
-                    app.graph_focus = GraphFocus::Canvas;
-                    app.tab = NavTab::Graph;
+                if ch == 'r' {
+                    refresh_platform_tab(tab, client, runtime_dir, app).await;
+                    app.show_toast(format!("refreshed {}", tab.label()), false, false);
                 } else {
-                    app.metrics_focus_ledger = true;
-                    app.metrics_ledger_idx = lidx;
+                    execute_platform_action(ch, tab, selected, &filter, client, runtime_dir, app)
+                        .await;
                 }
-                return false;
             }
         }
-        if let Some(r) = app.metrics_ledger_rect
-            && hit(r, col, row)
+        ModalClickTarget::Primary => match app.modal.clone() {
+            ModalState::CreateNew {
+                entity_idx,
+                machine_idx,
+                ..
+            } => {
+                let entity = CREATE_ENTITIES[entity_idx.min(CREATE_ENTITIES.len() - 1)];
+                let mid = app
+                    .machines
+                    .get(machine_idx.min(app.machines.len().saturating_sub(1)))
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "local".to_string());
+                app.create_target_machine_id = mid.clone();
+                app.modal = ModalState::None;
+                execute_create_new(entity, &mid, client, runtime_dir, app, out).await;
+            }
+            ModalState::QuickMessage {
+                target_idx,
+                message,
+            } => {
+                let rows = app.goto_items("", GotoFilter::All);
+                let msg = message.trim().to_string();
+                app.modal = ModalState::None;
+                if !msg.is_empty()
+                    && let Some(row) = rows.get(target_idx.min(rows.len().saturating_sub(1)))
+                {
+                    send_quick_message(row, &msg, client, runtime_dir, app).await;
+                }
+            }
+            ModalState::Settings { tab, selected } => match tab {
+                SettingsTab::Theme => {
+                    if let Some(t) = THEMES.get(selected) {
+                        app.config.theme = t.id.to_string();
+                        app.theme = *t;
+                        app.saved_theme_before_settings = Some(t.id.to_string());
+                        save_tui_config(&app.config);
+                        app.show_toast(format!("theme: {}", t.label), false, false);
+                    }
+                }
+                SettingsTab::Behavior => apply_behavior_toggle(app, selected),
+                SettingsTab::Integrations => {
+                    app.detected_integrations = detect_installed_agents();
+                    app.show_toast("refreshed agent integrations", false, false);
+                }
+                _ => save_tui_config(&app.config),
+            },
+            ModalState::Input { action, value, .. } => {
+                let trimmed = value.trim().to_string();
+                app.modal = ModalState::None;
+                submit_input_action(action, trimmed, client, runtime_dir, app, out).await;
+            }
+            ModalState::Confirm { action, .. } => {
+                app.modal = ModalState::None;
+                submit_confirm_action(action, client, runtime_dir, app, out).await;
+            }
+            ModalState::LaunchAgent {
+                selected,
+                placement,
+                machine_id,
+                label,
+                ..
+            } => {
+                let choices = app.launch_agent_choices();
+                if let Some((prog, _)) = choices.get(selected) {
+                    let prog = prog.clone();
+                    app.modal = ModalState::None;
+                    launch_agent_now(
+                        &prog,
+                        placement,
+                        &machine_id,
+                        &label,
+                        client,
+                        runtime_dir,
+                        app,
+                        pty_pool,
+                        out,
+                    )
+                    .await;
+                }
+            }
+            ModalState::Machines { selected } => {
+                if let Some(m) = app.machines.get(selected).cloned() {
+                    app.select_machine(&m.id);
+                    app.modal = ModalState::None;
+                    app.show_toast(format!("host: {} ({})", m.tag(), m.mode), false, false);
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+fn copy_focused_pane_target(app: &mut TuiApp) {
+    if let Some(meta) = app.focused_pane_meta() {
+        copy_to_clipboard(&meta.canonical_target);
+        app.show_toast(format!("copied {}", meta.canonical_target), true, false);
+    }
+}
+
+fn detect_agents_from_pane_pids(panes: &[Value]) -> HashMap<String, (String, AgentState, String)> {
+    let mut out = HashMap::new();
+    for p in panes {
+        let Some(seat_id) = p["seat_id"].as_str() else {
+            continue;
+        };
+        let pk = pane_key("local", seat_id);
+        let name = p["name"].as_str().unwrap_or("").to_string();
+        if let Some(prog) = p["program"].as_str()
+            && is_known_agent_program(prog)
         {
-            app.metrics_focus_ledger = true;
-            return false;
+            out.insert(
+                pk,
+                (
+                    canonical_agent_kind(prog).to_string(),
+                    AgentState::Unknown,
+                    name,
+                ),
+            );
+            continue;
+        }
+        let Some(root_pid) = p["pid"].as_u64() else {
+            continue;
+        };
+        if let Some(kind) = find_agent_in_process_tree(root_pid as u32) {
+            out.insert(pk, (kind, AgentState::Unknown, name));
         }
     }
+    out
+}
 
-    // 3c. Memory tab scope & kind filter pills
-    if app.tab == NavTab::Memory {
-        for (rect, sc) in app.memory_scope_hitboxes.clone() {
-            if hit(rect, col, row) {
-                app.memory_scope_filter = sc;
-                app.memory_idx = 0;
-                return false;
+fn find_agent_in_process_tree(root_pid: u32) -> Option<String> {
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = HashSet::new();
+    queue.push_back(root_pid);
+    visited.insert(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
+            let c = comm.trim();
+            if is_known_agent_program(c) {
+                return Some(canonical_agent_kind(c).to_string());
             }
         }
-        for (rect, kd) in app.memory_kind_hitboxes.clone() {
-            if hit(rect, col, row) {
-                app.memory_kind_filter = kd;
-                app.memory_idx = 0;
-                return false;
+        if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
+            for part in cmdline.split(|&b| b == 0).take(4) {
+                let s = String::from_utf8_lossy(part);
+                let base = Path::new(s.as_ref())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if is_known_agent_program(base) {
+                    return Some(canonical_agent_kind(base).to_string());
+                }
+            }
+        }
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+            for entry in tasks.flatten() {
+                let children_path = entry.path().join("children");
+                if let Ok(children) = fs::read_to_string(children_path) {
+                    for tok in children.split_whitespace() {
+                        if let Ok(cpid) = tok.parse::<u32>()
+                            && visited.insert(cpid)
+                        {
+                            queue.push_back(cpid);
+                        }
+                    }
+                }
             }
         }
     }
+    None
+}
 
-    // 4. Settings sub-tab clicks (General / Endpoints / Harnesses / Schedules / Traces)
-    if app.tab == NavTab::Settings {
-        for &(rect, sec) in &app.settings_tab_hitboxes {
-            if hit(rect, col, row) {
-                app.settings_section = sec;
-                return false;
+/// Resolve extensible `~/.config/lattice/tui.json` `keybinds` overrides into the canonical prefix key.
+fn resolve_configured_prefix_key(cfg: &TuiConfig, pressed: KeyCode) -> KeyCode {
+    if cfg.keybinds.is_empty() {
+        return pressed;
+    }
+    let KeyCode::Char(ch) = pressed else {
+        return pressed;
+    };
+    let pressed_s = ch.to_string();
+    for (action, bound) in &cfg.keybinds {
+        if bound == &pressed_s {
+            let mapped = match action.as_str() {
+                "create_new" => Some(KeyCode::Char(' ')),
+                "quick_message" => Some(KeyCode::Char('/')),
+                "launch_agent" => Some(KeyCode::Char('a')),
+                "machines" => Some(KeyCode::Char('m')),
+                "goto" => Some(KeyCode::Char('g')),
+                "toggle_sidebar" => Some(KeyCode::Char('b')),
+                "settings" => Some(KeyCode::Char('s')),
+                "keybinds" => Some(KeyCode::Char('?')),
+                "reload_config" => Some(KeyCode::Char('R')),
+                "jump_attention" => Some(KeyCode::Char('o')),
+                "new_tab" => Some(KeyCode::Char('c')),
+                "split_vertical" => Some(KeyCode::Char('v')),
+                "split_horizontal" => Some(KeyCode::Char('-')),
+                "zoom" => Some(KeyCode::Char('z')),
+                "resize" => Some(KeyCode::Char('r')),
+                "export_scrollback" => Some(KeyCode::Char('e')),
+                "detach" => Some(KeyCode::Char('q')),
+                _ => None,
+            };
+            if let Some(k) = mapped {
+                return k;
             }
         }
     }
+    pressed
+}
 
-    // 5. Left-button down inside any Live PTY pane begins drag-to-select & auto-copy
-    if let Some(r) = app.pty_inner_rect
-        && hit(r, col, row)
-    {
-        let rel = (col - r.x, row - r.y);
-        app.pty_select_anchor = Some(rel);
-        app.pty_select_end = Some(rel);
-        app.pty_selecting = true;
-        app.nav_focused = false;
-        if app.tab == NavTab::Orchestrator {
-            app.orch_sidebar_focused = false;
+/// Herdr-compatible `prefix+e`: export focused pane scrollback to `/tmp/lattice-scrollback-<target>.txt`.
+fn export_focused_pane_scrollback(app: &mut TuiApp) {
+    let Some(meta) = app.focused_pane_meta() else {
+        return;
+    };
+    let Some(snap) = app.pty_snapshots.get(&meta.key) else {
+        app.show_toast("no pane screen buffer yet", false, false);
+        return;
+    };
+    let text = snap
+        .grid
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|c| c.text.as_str())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let safe_target = meta.short_target.replace(':', "-");
+    let out_path = format!("/tmp/lattice-scrollback-{safe_target}.txt");
+    match fs::write(&out_path, text.trim_end()) {
+        Ok(_) => {
+            copy_to_clipboard(&out_path);
+            app.show_toast(format!("exported scrollback → {out_path}"), true, false);
         }
+        Err(e) => {
+            app.show_toast(format!("scrollback export failed: {e}"), false, true);
+        }
+    }
+}
+
+fn non_empty_snapshot_lines(snap: &ScreenSnapshot) -> Vec<String> {
+    snap.grid
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|c| c.text.as_str())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
+/// Returns true when the last visible non-empty line is a plain interactive shell prompt (`$`, `#`, `%`, `❯`).
+pub fn is_plain_shell_prompt(snap: &ScreenSnapshot) -> bool {
+    let lines = non_empty_snapshot_lines(snap);
+    let Some(last) = lines.last().map(|s| s.trim()) else {
+        return false;
+    };
+    if last.len() > 140 {
         return false;
     }
+    let ends_prompt = last.ends_with('$')
+        || last.ends_with('#')
+        || last.ends_with('%')
+        || last.ends_with('❯');
+    if !ends_prompt {
+        return false;
+    }
+    // Reject coding-agent TUI prompts/footers that happen to contain `❯` with hints
+    let lower = last.to_ascii_lowercase();
+    if lower.contains("for shortcuts")
+        || lower.contains("ask codex")
+        || lower.contains("opencode")
+        || lower.contains("claude")
+    {
+        return false;
+    }
+    true
+}
 
-    false
+/// High-confidence screen-based coding harness detector (1:1 port of `web/harness-detect.mjs`).
+/// Detects OpenCode, Codex, Claude Code, Grok Build, Antigravity (AGY), and Gemini CLI on first frame,
+/// and returns `None` immediately when a plain shell prompt is visible so exiting reverts cleanly to `sh`.
+pub fn detect_harness_from_snapshot(snap: &ScreenSnapshot) -> Option<&'static str> {
+    let non_empty = non_empty_snapshot_lines(snap);
+    if non_empty.is_empty() {
+        return None;
+    }
+    if is_plain_shell_prompt(snap) {
+        return None;
+    }
+    let tail_start = non_empty.len().saturating_sub(14);
+    let tail = non_empty[tail_start..].join("\n").to_ascii_lowercase();
+    let all_start = non_empty.len().saturating_sub(40);
+    let all = non_empty[all_start..].join("\n").to_ascii_lowercase();
+
+    // OpenCode 1.x / 2.x
+    if tail.contains("ctrl+p commands")
+        || tail.contains("shift+tab agents")
+        || (tail.contains("opencode")
+            && (tail.contains("tok/s") || tail.contains("build") || tail.contains("plan")))
+        || (all.contains("ask anything") && all.contains("ctrl+p commands"))
+    {
+        return Some("opencode");
+    }
+    // Codex CLI
+    if tail.contains("ask codex to do anything")
+        || (tail.contains("for shortcuts") && tail.contains("gpt-"))
+        || (tail.contains("? for shortcuts") && all.contains("codex"))
+    {
+        return Some("codex");
+    }
+    // Claude Code
+    if all.contains("claude code")
+        && (tail.contains("shift+tab")
+            || tail.contains("accept edits")
+            || tail.contains("bypass permissions")
+            || tail.contains("? for shortcuts")
+            || all.contains("╭─"))
+    {
+        return Some("claude");
+    }
+    // Grok Build
+    if all.contains("grok build") || (tail.contains("grok-") && tail.contains("ctrl+")) {
+        return Some("grok");
+    }
+    // Antigravity (AGY)
+    if all.contains("antigravity")
+        && (tail.contains("agy") || tail.contains("gemini") || tail.contains("esc"))
+    {
+        return Some("agy");
+    }
+    // Gemini CLI
+    if all.contains("gemini cli")
+        || (tail.contains("gemini-") && tail.contains("type your message"))
+    {
+        return Some("gemini");
+    }
+    None
+}
+
+/// Per-harness status classifier (1:1 port of `web/agent-status.mjs` + Herdr/Ovis rules).
+pub fn infer_agent_state_from_snapshot_for_harness(
+    harness: &str,
+    snap: &ScreenSnapshot,
+) -> AgentState {
+    let lines = non_empty_snapshot_lines(snap);
+    if lines.is_empty() {
+        return AgentState::Idle;
+    }
+    let tail14 = lines[lines.len().saturating_sub(14)..].join("\n");
+    let tail8 = lines[lines.len().saturating_sub(8)..].join("\n");
+    let lower14 = tail14.to_ascii_lowercase();
+    let lower8 = tail8.to_ascii_lowercase();
+
+    // Universal approval / permission / trust dialogs -> Blocked
+    if lower14.contains("permission required")
+        || lower14.contains("allow once")
+        || lower14.contains("allow always")
+        || lower14.contains("do you want to proceed")
+        || lower14.contains("trust this folder")
+        || lower14.contains("trust and continue")
+        || lower14.contains("[y/n]")
+        || lower14.contains("(y/n)")
+        || (harness == "opencode"
+            && lower14.contains("esc dismiss")
+            && (lower14.contains("enter confirm") || lower14.contains("enter submit")))
+    {
+        return AgentState::Blocked;
+    }
+
+    const SPINNERS: &[char] = &[
+        '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷',
+        '◐', '◓', '◑', '◒', '✳', '✻', '✽', '✢',
+    ];
+    let has_opencode_bar = tail8.contains("■⬝") || tail8.contains("▪▫") || tail8.contains("■■■■");
+    if tail14.chars().any(|c| SPINNERS.contains(&c))
+        || has_opencode_bar
+        || lower14.contains("esc to cancel")
+        || lower14.contains("esc to interrupt")
+        || lower14.contains("esc interrupt")
+        || lower14.contains("ctrl+c again to interrupt")
+        || lower14.contains("working (")
+        || lower14.contains("• working")
+        || lower14.contains("thinking")
+        || lower14.contains("running command")
+        || lower14.contains("running skill")
+        || lower14.contains("generating")
+        || (harness == "opencode" && lower8.contains("shells"))
+    {
+        return AgentState::Working;
+    }
+    AgentState::Idle
+}
+
+#[allow(dead_code)]
+fn infer_agent_state_from_snapshot(snap: &ScreenSnapshot) -> AgentState {
+    infer_agent_state_from_snapshot_for_harness("", snap)
+}
+
+fn probe_git_for_cwds(cwds: &[String]) -> HashMap<String, GitInfo> {
+    let mut out = HashMap::new();
+    for cwd in cwds {
+        let branch_out = std::process::Command::new("git")
+            .args(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let Ok(bo) = branch_out else { continue };
+        if !bo.status.success() {
+            continue;
+        }
+        let branch = String::from_utf8_lossy(&bo.stdout).trim().to_string();
+        if branch.is_empty() {
+            continue;
+        }
+        let dirty = std::process::Command::new("git")
+            .args(["-C", cwd, "status", "--porcelain"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let count = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count();
+                if count > 0 {
+                    format!("*{count}")
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+        out.insert(cwd.clone(), GitInfo { branch, dirty });
+    }
+    out
+}
+
+fn read_local_dags() -> Vec<(String, String)> {
+    let dir = lattice_ipc::default_data_dir().join("dags");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(txt) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
+        let Some(nodes) = val["nodes"].as_array() else {
+            continue;
+        };
+        if nodes.is_empty() {
+            continue;
+        }
+        let title = val["title"].as_str().unwrap_or("DAG");
+        let target = val["target"]
+            .as_str()
+            .or_else(|| val["seat_id"].as_str())
+            .unwrap_or("pane");
+        let done = nodes
+            .iter()
+            .filter(|n| n["state"].as_str() == Some("done"))
+            .count();
+        let running = nodes
+            .iter()
+            .filter(|n| n["state"].as_str() == Some("running"))
+            .count();
+        out.push((
+            format!("{target} · {title}"),
+            format!("{done}/{} done · {running} running", nodes.len()),
+        ));
+    }
+    out
+}
+
+fn detect_installed_agents() -> Vec<(String, bool)> {
+    let candidates = [
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("opencode", "opencode"),
+        ("agy", "agy"),
+        ("grok", "grok"),
+        ("gemini", "gemini"),
+        ("cursor", "cursor-agent"),
+        ("pi", "pi"),
+        ("amp", "amp"),
+        ("droid", "droid"),
+    ];
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let dirs: Vec<&str> = path_var.split(':').collect();
+    candidates
+        .iter()
+        .map(|(label, bin)| {
+            let found = dirs.iter().any(|d| Path::new(d).join(bin).is_file());
+            ((*label).to_string(), found)
+        })
+        .collect()
+}
+
+pub fn is_known_agent_program(prog: &str) -> bool {
+    matches!(
+        prog.trim().to_ascii_lowercase().as_str(),
+        "codex"
+            | "claude"
+            | "opencode"
+            | "agy"
+            | "antigravity"
+            | "grok"
+            | "gemini"
+            | "cursor"
+            | "cursor-agent"
+            | "pi"
+            | "amp"
+    )
+}
+
+pub fn canonical_agent_kind(prog: &str) -> &str {
+    match prog.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => "agy",
+        "codex" => "codex",
+        "claude" => "claude",
+        "opencode" => "opencode",
+        "grok" => "grok",
+        "gemini" => "gemini",
+        "cursor" | "cursor-agent" => "cursor",
+        "pi" => "pi",
+        _ => prog,
+    }
+}
+
+fn default_cwd_str() -> String {
+    std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string())
+        .or_else(|| std::env::var("HOME").ok())
+        .unwrap_or_else(|| "/".into())
+}
+
+fn default_shell_name() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .and_then(|s| {
+            Path::new(&s)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(String::from)
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "bash".into())
+}
+
+fn detect_hostname() -> String {
+    fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "lattice".into())
+}
+
+fn update_window_title(app: &mut TuiApp) {
+    let title = if let Some(meta) = app.focused_pane_meta() {
+        format!("lattice · {} · {}", meta.short_target, meta.workspace_name)
+    } else {
+        format!("lattice · {}", app.hostname)
+    };
+    if title != app.last_window_title {
+        app.last_window_title = title.clone();
+        let _ = write!(io::stdout(), "\x1b]2;{title}\x07");
+        let _ = io::stdout().flush();
+    }
 }
 
 fn hit(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height)
 }
 
-async fn open_graph_node(
-    client: &mut ControlClient,
-    runtime_dir: &Path,
-    app: &mut TuiApp,
-    pty_conn: &mut Option<PtyConnectionHandle>,
-    seat_id: Option<String>,
-    child_run_id: Option<String>,
-) {
-    if let Some(child_run) = child_run_id
-        && let Some(parent_run) = app.selected_run_id.clone()
-    {
-        app.run_stack.push(parent_run);
-        app.selected_run_id = Some(child_run.clone());
-        app.selected_node_idx = 0;
-        app.open_agent_seat_id = None;
-        app.graph_focus = GraphFocus::Canvas;
-        app.status_banner =
-            format!("Drilled into nested child run {child_run} (Backspace to return).");
-        return;
+fn word_bounds_at(snap: &ScreenSnapshot, col: u16, row: u16) -> Option<(u16, u16)> {
+    let line = snap.grid.get(row as usize)?;
+    let idx = col as usize;
+    if idx >= line.len() {
+        return None;
     }
-    if let Some(sid) = seat_id {
-        let switched = app.open_agent_seat_id.as_deref() != Some(sid.as_str());
-        app.open_agent_seat_id = Some(sid.clone());
-        app.agent_pane_view = AgentPaneView::LivePty;
-        app.agent_scroll = 0;
-        app.graph_focus = GraphFocus::LiveAgentPane;
-        if switched {
-            if let Some(old) = pty_conn.take() {
-                old.abort.abort();
-            }
-            app.pty_snapshot = None;
-            app.pty_alive = false;
-            app.last_pty_connect_attempt = None;
-        }
-        // Ensure the ACTUAL designated coding-harness TUI is live on this Seat (force=false keeps
-        // any already-running live PTY intact, e.g. Bundle Coordinator or resumed agent session!).
-        let (c, r) = app.last_pty_inner_size;
-        match ui_call(
-            client,
-            runtime_dir,
-            "seat.open_live_tui",
-            json!({ "seat_id": sid, "cols": c.max(80), "rows": r.max(24), "force": false }),
-        )
-        .await
-        {
-            Ok(resp) if resp.get("result").is_some() => {
-                app.status_banner = format!(
-                    "Live Harness Pane: {sid}  │  [Shift+↑ / Esc] Back to Graph  │  [Ctrl+t] PTY/Transcript  │  [Ctrl+o] Restart Harness"
-                );
-            }
-            Ok(resp) => {
-                app.status_banner = format!(
-                    "Inspecting {sid} (live harness error: {})  │  [Ctrl+t] Transcript",
-                    resp["error"]
-                );
-            }
-            Err(e) => {
-                app.status_banner = format!(
-                    "Inspecting {sid} (live harness attach pending: {e})  │  [Ctrl+t] Transcript"
-                );
-            }
-        }
-    }
-}
-
-/// Returns `true` on clean detach (`AT-02`).
-async fn handle_key(
-    key: KeyEvent,
-    client: &mut ControlClient,
-    runtime_dir: &Path,
-    app: &mut TuiApp,
-    pty_conn: &mut Option<PtyConnectionHandle>,
-) -> bool {
-    // Prefix Ctrl-b navigation & detach (tmux/herdr ergonomics, works even inside live PTY!)
-    if app.ctrl_b_prefix {
-        app.ctrl_b_prefix = false;
-        match key.code {
-            KeyCode::Char('d') => return true,
-            KeyCode::Up => {
-                app.nav_focused = true;
-                return false;
-            }
-            KeyCode::Left => {
-                app.tab = app.tab.prev();
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Right => {
-                app.tab = app.tab.next();
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Char('1') => {
-                app.tab = NavTab::Orchestrator;
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Char('2') => {
-                app.tab = NavTab::Graph;
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Char('3') => {
-                app.tab = NavTab::Catalog;
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Char('4') => {
-                app.tab = NavTab::Metrics;
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Char('5') => {
-                app.tab = NavTab::Memory;
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Char('6') => {
-                app.tab = NavTab::Settings;
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Char('i') => {
-                app.modal = ModalMode::Inbox { selected_idx: 0 };
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Char('s') => {
-                app.orch_sidebar_open = !app.orch_sidebar_open;
-                return false;
-            }
-            KeyCode::Char('y') => {
-                copy_active_view(app);
-                return false;
-            }
-            KeyCode::Char('m') => {
-                app.mouse_capture_enabled = !app.mouse_capture_enabled;
-                let mut out = io::stdout();
-                if app.mouse_capture_enabled {
-                    let _ = execute!(out, EnableMouseCapture);
-                    app.status_banner =
-                        "Mouse capture ON (click tabs/nodes + drag-select inside PTY to copy)".to_string();
-                } else {
-                    let _ = execute!(out, DisableMouseCapture);
-                    app.status_banner =
-                        "Mouse capture OFF — use native terminal drag & Cmd+C ([Ctrl-b m] to re-enable)"
-                            .to_string();
-                }
-                return false;
-            }
-            KeyCode::Char('b') => {
-                // Pass literal Ctrl-b through to live PTY on double Ctrl-b
-                if app.is_live_pty_forwarding()
-                    && let Some(conn) = pty_conn
-                {
-                    let _ = conn.input_tx.send(vec![0x02]);
-                }
-                return false;
-            }
-            _ => return false,
-        }
-    }
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
-        app.ctrl_b_prefix = true;
-        app.status_banner =
-            "Prefix Ctrl-b: [↑] Nav  [1-6] Tab  [i] Inbox  [y] Copy  [m] Mouse  [s] Sidebar  [d] Detach"
-                .to_string();
-        return false;
-    }
-
-    // Global arrow-based Nav shortcuts:
-    // - Shift+Up (Mac-safe!), Alt+Up, and Ctrl+Up reach Top Nav from ANYWHERE (even inside live PTY).
-    //   (macOS intercepts Ctrl+Up/Left/Right for Mission Control & Spaces.)
-    if key.code == KeyCode::Up
-        && key
-            .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL)
-    {
-        app.nav_focused = true;
-        return false;
-    }
-    // Keyboard scrollback inside any Live PTY pane (Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End)
-    if app.is_live_pty_forwarding()
-        && key.modifiers.contains(KeyModifiers::SHIFT)
-        && let Some(conn) = pty_conn.as_ref()
-    {
-        let page = (app.last_pty_inner_size.1 as i32 / 2).max(5);
-        match key.code {
-            KeyCode::PageUp => {
-                let _ = conn.scroll_tx.send((-page, 1, 1));
-                return false;
-            }
-            KeyCode::PageDown => {
-                let _ = conn.scroll_tx.send((page, 1, 1));
-                return false;
-            }
-            KeyCode::Home => {
-                let _ = conn.scroll_tx.send((i32::MIN, 1, 1));
-                return false;
-            }
-            KeyCode::End => {
-                let _ = conn.scroll_tx.send((i32::MAX, 1, 1));
-                return false;
-            }
-            _ => {}
-        }
-    }
-    // - Ctrl+Left/Right (Linux/Windows) and Alt+Left/Right (outside live PTY; preserved for word-jump in PTY)
-    let global_lr_mod = key.modifiers.contains(KeyModifiers::CONTROL)
-        || (key.modifiers.contains(KeyModifiers::ALT) && !app.is_live_pty_forwarding());
-    if global_lr_mod && app.modal == ModalMode::None {
-        match key.code {
-            KeyCode::Left => {
-                app.tab = app.tab.prev();
-                app.nav_focused = false;
-                return false;
-            }
-            KeyCode::Right => {
-                app.tab = app.tab.next();
-                app.nav_focused = false;
-                return false;
-            }
-            _ => {}
-        }
-    }
-
-    if app.modal != ModalMode::None {
-        return handle_modal_key(key, client, runtime_dir, app).await;
-    }
-
-    // Top Nav Bar keyboard focus (`Left`/`Right` arrows switch tabs, `Down`/`Enter` enters tab!)
-    if app.nav_focused {
-        match key.code {
-            KeyCode::Left | KeyCode::Char('h') => {
-                app.tab = app.tab.prev();
-            }
-            KeyCode::Right | KeyCode::Char('l') => {
-                app.tab = app.tab.next();
-            }
-            KeyCode::Char('1') => app.tab = NavTab::Orchestrator,
-            KeyCode::Char('2') => app.tab = NavTab::Graph,
-            KeyCode::Char('3') => app.tab = NavTab::Catalog,
-            KeyCode::Char('4') => app.tab = NavTab::Metrics,
-            KeyCode::Char('5') => app.tab = NavTab::Memory,
-            KeyCode::Char('6') => app.tab = NavTab::Settings,
-            KeyCode::Char('i') => {
-                app.modal = ModalMode::Inbox { selected_idx: 0 };
-                app.nav_focused = false;
-            }
-            KeyCode::Down | KeyCode::Enter | KeyCode::Esc => {
-                app.nav_focused = false;
-                if app.tab == NavTab::Graph && app.open_agent_seat_id.is_none() {
-                    app.graph_focus = if !app.runs.is_empty() {
-                        GraphFocus::Sidebar
-                    } else {
-                        GraphFocus::Canvas
-                    };
-                }
-            }
-            KeyCode::Char('q') => return true,
-            KeyCode::Char('?') => app.modal = ModalMode::Help,
-            _ => {}
-        }
-        return false;
-    }
-
-    // Direct live PTY passthrough for Orchestrator tab & Live Agent Pane
-    match app.tab {
-        NavTab::Orchestrator => {
-            handle_orchestrator_key(key, client, runtime_dir, app, pty_conn).await
-        }
-        NavTab::Graph => handle_graph_key(key, client, runtime_dir, app, pty_conn).await,
-        NavTab::Catalog => handle_catalog_key(key, client, runtime_dir, app).await,
-        NavTab::Metrics => handle_metrics_key(key, app),
-        NavTab::Memory => handle_memory_key(key, client, runtime_dir, app).await,
-        NavTab::Settings => handle_settings_key(key, client, runtime_dir, app, pty_conn).await,
-    }
-}
-
-/// Returns `true` when pressing `Left` inside a live PTY (e.g. Codex v0.177) would NOT move
-/// the cursor left within user-typed text — specifically at the start of the prompt (`cursor_x <= 2`,
-/// where Codex intercepts `←` to open its internal Agent Command Center) or on an empty placeholder
-/// prompt line. Intercepting `←` here gives seamless Lattice TUI navigation without breaking text editing!
-fn pty_left_escapes_to_lattice(snap: Option<&ScreenSnapshot>) -> bool {
-    let Some(s) = snap else {
-        return true;
+    let is_word = |i: usize| -> bool {
+        line.get(i)
+            .and_then(|c| c.text.chars().next())
+            .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':'))
     };
-    if s.cursor_x <= 2 {
-        return true;
+    if !is_word(idx) {
+        return None;
     }
-    if let Some(row) = s.grid.get(s.cursor_y as usize) {
-        let line: String = row.iter().map(|c| c.text.as_str()).collect();
-        if line.contains("Ask Codex to do anything") {
-            return true;
-        }
-        let left_text: String = row
-            .iter()
-            .take(s.cursor_x as usize)
-            .map(|c| c.text.as_str())
-            .collect();
-        let after_sep = left_text.rsplit('│').next().unwrap_or(&left_text).trim();
-        if after_sep.is_empty() || matches!(after_sep, "›" | ">" | "$" | "%" | "#") {
-            return true;
-        }
+    let mut start = idx;
+    while start > 0 && is_word(start - 1) {
+        start -= 1;
     }
-    // When Codex is actively working (or its internal sidebar is open), the terminal cursor may sit
-    // away from the prompt row; if the visible prompt at the bottom is empty, escape cleanly to Lattice!
-    let tail_start = s.grid.len().saturating_sub(8);
-    let mut found_empty_prompt = false;
-    let mut found_non_empty_prompt = false;
-    for row in s.grid.iter().skip(tail_start) {
-        let line: String = row.iter().map(|c| c.text.as_str()).collect();
-        let pane_part = line.rsplit('│').next().unwrap_or(&line).trim();
-        if let Some(rest) = pane_part.strip_prefix('›') {
-            let rest_t = rest.trim();
-            if rest_t.is_empty() || rest_t == "Ask Codex to do anything" {
-                found_empty_prompt = true;
-            } else {
-                found_non_empty_prompt = true;
-            }
-        }
+    let mut end = idx;
+    while end + 1 < line.len() && is_word(end + 1) {
+        end += 1;
     }
-    found_empty_prompt && !found_non_empty_prompt
+    Some((start as u16, end as u16))
 }
 
-async fn handle_orchestrator_key(
-    key: KeyEvent,
-    client: &mut ControlClient,
-    runtime_dir: &Path,
-    app: &mut TuiApp,
-    pty_conn: &mut Option<PtyConnectionHandle>,
-) -> bool {
-    // Keyboard navigation when Orchestrator's Left Bundles Sidebar has focus
-    if app.orch_sidebar_focused {
-        if !app.orch_sidebar_open || app.runs.is_empty() {
-            app.orch_sidebar_focused = false;
+pub fn extract_pty_selection(
+    snap: &ScreenSnapshot,
+    anchor: (u16, u16),
+    end: (u16, u16),
+) -> String {
+    let (start, stop) = normalize_selection(anchor, end);
+    let mut lines = Vec::new();
+    for r in start.1..=stop.1 {
+        let Some(row) = snap.grid.get(r as usize) else {
+            continue;
+        };
+        let c0 = if r == start.1 { start.0 as usize } else { 0 };
+        let c1 = if r == stop.1 {
+            (stop.0 as usize).min(row.len().saturating_sub(1))
         } else {
-            if app.orch_sidebar_idx >= app.runs.len() {
-                app.orch_sidebar_idx = app.runs.len().saturating_sub(1);
-            }
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if app.orch_sidebar_idx == 0 {
-                        app.orch_sidebar_focused = false;
-                        app.nav_focused = true;
-                    } else {
-                        app.orch_sidebar_idx -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if app.orch_sidebar_idx + 1 < app.runs.len() {
-                        app.orch_sidebar_idx += 1;
-                    }
-                }
-                KeyCode::Left => {
-                    app.orch_sidebar_focused = false;
-                    app.nav_focused = true;
-                }
-                KeyCode::Right | KeyCode::Esc => {
-                    app.orch_sidebar_focused = false;
-                }
-                KeyCode::Enter => {
-                    let run_idx = app.orch_sidebar_idx;
-                    if let Some(r) = app.runs.get(run_idx).cloned() {
-                        let run_id = r["run_id"].as_str().unwrap_or("").to_string();
-                        app.selected_run_idx = run_idx;
-                        app.selected_run_id = Some(run_id.clone());
-                        app.selected_node_idx = 0;
-                        app.run_stack.clear();
-                        app.orch_sidebar_focused = false;
-                        app.tab = NavTab::Graph;
-                        app.nav_focused = false;
-                        let interactive_sid = r["interactive_seat_id"].as_str().map(String::from);
-                        let has_coord = r["tasks"]
-                            .as_array()
-                            .map(|tasks| {
-                                tasks.iter().any(|t| {
-                                    t["kind"].as_str() == Some("coordinator")
-                                        || t["step_id"].as_str() == Some("coordinator")
-                                })
-                            })
-                            .unwrap_or(false);
-                        if let Some(isid) = interactive_sid {
-                            open_graph_node(
-                                client,
-                                runtime_dir,
-                                app,
-                                pty_conn,
-                                Some(isid),
-                                None,
-                            )
-                            .await;
-                        } else if has_coord {
-                            let coord_sid = format!("{run_id}:coordinator");
-                            open_graph_node(
-                                client,
-                                runtime_dir,
-                                app,
-                                pty_conn,
-                                Some(coord_sid),
-                                None,
-                            )
-                            .await;
-                        } else {
-                            app.open_agent_seat_id = None;
-                            app.graph_focus = GraphFocus::Sidebar;
-                        }
-                    }
-                }
-                KeyCode::Char('q') => return true,
-                _ => {}
-            }
-            return false;
+            row.len().saturating_sub(1)
+        };
+        if c0 >= row.len() || c0 > c1 {
+            lines.push(String::new());
+            continue;
         }
-    }
-
-    if !app.pty_alive {
-        match key.code {
-            KeyCode::Up => app.nav_focused = true,
-            KeyCode::Left => {
-                if app.orch_sidebar_open && !app.runs.is_empty() {
-                    app.orch_sidebar_focused = true;
-                } else {
-                    app.nav_focused = true;
-                }
+        let mut s = String::new();
+        for cell in &row[c0..=c1] {
+            if cell.text.is_empty() {
+                s.push(' ');
+            } else {
+                s.push_str(&cell.text);
             }
-            KeyCode::Enter => {
-                let (c, r) = app.last_pty_inner_size;
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "orchestrator.restart_pty",
-                    json!({ "cols": c, "rows": r }),
-                )
-                .await
-                {
-                    Ok(_) => {
-                        if let Some(old) = pty_conn.take() {
-                            old.abort.abort();
-                        }
-                        app.last_pty_connect_attempt = None;
-                        app.status_banner = "Restarted live Orchestrator PTY.".to_string();
-                    }
-                    Err(e) => {
-                        app.status_banner = format!("Restart PTY failed: {e}");
-                    }
-                }
-            }
-            KeyCode::Char('q') => return true,
-            _ => {}
         }
-        return false;
+        lines.push(s.trim_end().to_string());
     }
-
-    // Intercept `Left` at empty/start-of-prompt (or Shift+Left anytime) so it navigates Lattice
-    // instead of triggering Codex v0.177's internal "← for agents" Agent Command Center!
-    if key.code == KeyCode::Left
-        && (key.modifiers.contains(KeyModifiers::SHIFT)
-            || (key.modifiers.is_empty()
-                && pty_left_escapes_to_lattice(app.pty_snapshot.as_ref())))
-    {
-        if app.orch_sidebar_open && !app.runs.is_empty() {
-            app.orch_sidebar_focused = true;
-            app.status_banner =
-                "Bundles Sidebar focused: [↑/↓] Select  [Enter] Open Coordinator  [→/Esc] Back to PTY  [←/↑] Nav Bar"
-                    .to_string();
-        } else {
-            app.nav_focused = true;
-        }
-        return false;
-    }
-
-    if let Some(conn) = pty_conn {
-        let bytes = encode_key_to_pty(key);
-        if !bytes.is_empty() {
-            let _ = conn.input_tx.send(bytes);
-        }
-    }
-    false
+    lines.join("\n")
 }
 
-async fn handle_graph_key(
-    key: KeyEvent,
-    client: &mut ControlClient,
-    runtime_dir: &Path,
-    app: &mut TuiApp,
-    pty_conn: &mut Option<PtyConnectionHandle>,
-) -> bool {
-    match app.graph_focus {
-        GraphFocus::LiveAgentPane => {
-            // Controls available inside Live Agent Pane
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
-                match key.code {
-                    KeyCode::Char('t') => {
-                        app.agent_pane_view = app.agent_pane_view.next();
-                        app.agent_scroll = 0;
-                        return false;
-                    }
-                    KeyCode::Char('o') => {
-                        if let Some(sid) = app.open_agent_seat_id.clone() {
-                            let (c, r) = app.last_pty_inner_size;
-                            match ui_call(
-                                client,
-                                runtime_dir,
-                                "seat.open_live_tui",
-                                json!({ "seat_id": sid, "cols": c, "rows": r }),
-                            )
-                            .await
-                            {
-                                Ok(_) => {
-                                    if let Some(old) = pty_conn.take() {
-                                        old.abort.abort();
-                                    }
-                                    app.last_pty_connect_attempt = None;
-                                    app.agent_pane_view = AgentPaneView::LivePty;
-                                    app.status_banner =
-                                        format!("Opened live interactive agent PTY on {sid}");
-                                }
-                                Err(e) => {
-                                    app.status_banner = format!("Takeover failed: {e}");
-                                }
-                            }
-                        }
-                        return false;
-                    }
-                    KeyCode::Char('s') => {
-                        if let Some(sid) = app.open_agent_seat_id.clone() {
-                            app.modal = ModalMode::SwapHarness {
-                                seat_id: sid,
-                                harness_idx: 0,
-                            };
-                        }
-                        return false;
-                    }
-                    KeyCode::Char('f') => {
-                        if let Some(sid) = app.open_agent_seat_id.clone()
-                            && let Some((rid, step_id)) = active_interactive_step_for_seat(app, &sid)
-                        {
-                            match ui_call(
-                                client,
-                                runtime_dir,
-                                "bundle.finish_step",
-                                json!({ "run_id": rid, "step_id": step_id }),
-                            )
-                            .await
-                            {
-                                Ok(_) => {
-                                    app.status_banner = format!(
-                                        "Finished interactive step '{step_id}' — advancing bundle graph."
-                                    );
-                                    refresh_state(client, app).await;
-                                }
-                                Err(e) => {
-                                    app.status_banner = format!("Finish step failed: {e}");
-                                }
-                            }
-                            return false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if app.agent_pane_view == AgentPaneView::LivePty && app.pty_alive {
-                if key.code == KeyCode::Esc {
-                    app.open_agent_seat_id = None;
-                    app.graph_focus = GraphFocus::Canvas;
-                    return false;
-                }
-                // Intercept `Left` at empty/start-of-prompt (or Shift+Left anytime) so it returns
-                // to the Graph Left Sidebar instead of opening Codex's internal Agent Command Center!
-                if key.code == KeyCode::Left
-                    && (key.modifiers.contains(KeyModifiers::SHIFT)
-                        || (key.modifiers.is_empty()
-                            && pty_left_escapes_to_lattice(app.pty_snapshot.as_ref())))
-                {
-                    app.open_agent_seat_id = None;
-                    app.graph_focus = GraphFocus::Sidebar;
-                    app.status_banner =
-                        "Graph Sidebar focused: [↑/↓] Agents & Bundles  [Enter] Open/Fold  [→] Graph  [↑ at top] Nav Bar"
-                            .to_string();
-                    return false;
-                }
-                if let Some(conn) = pty_conn {
-                    let bytes = encode_key_to_pty(key);
-                    if !bytes.is_empty() {
-                        let _ = conn.input_tx.send(bytes);
-                    }
-                }
-                return false;
-            }
-
-            match key.code {
-                KeyCode::Esc | KeyCode::Backspace => {
-                    app.open_agent_seat_id = None;
-                    app.graph_focus = GraphFocus::Canvas;
-                }
-                KeyCode::Char('t') => {
-                    app.agent_pane_view = app.agent_pane_view.next();
-                    app.agent_scroll = 0;
-                }
-                KeyCode::Char('o') => {
-                    if let Some(sid) = app.open_agent_seat_id.clone() {
-                        let (c, r) = app.last_pty_inner_size;
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "seat.open_live_tui",
-                            json!({ "seat_id": sid, "cols": c, "rows": r }),
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                if let Some(old) = pty_conn.take() {
-                                    old.abort.abort();
-                                }
-                                app.last_pty_connect_attempt = None;
-                                app.agent_pane_view = AgentPaneView::LivePty;
-                                app.status_banner =
-                                    format!("Opened live interactive agent PTY on {sid}");
-                            }
-                            Err(e) => {
-                                app.status_banner = format!("Takeover failed: {e}");
-                            }
-                        }
-                    }
-                }
-                KeyCode::Char('s') => {
-                    if let Some(sid) = app.open_agent_seat_id.clone() {
-                        app.modal = ModalMode::SwapHarness {
-                            seat_id: sid,
-                            harness_idx: 0,
-                        };
-                    }
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    app.agent_scroll = app.agent_scroll.saturating_sub(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    app.agent_scroll = app.agent_scroll.saturating_add(1);
-                }
-                _ => {}
-            }
-            false
-        }
-        GraphFocus::Sidebar => {
-            let entries = app.build_sidebar_entries();
-            if !entries.is_empty() && app.sidebar_selected_idx >= entries.len() {
-                app.sidebar_selected_idx = entries.len() - 1;
-            }
-            let sync_selected_run = |app: &mut TuiApp, entries: &[SidebarEntry]| {
-                if let Some(entry) = entries.get(app.sidebar_selected_idx) {
-                    let (ridx, rid) = match entry {
-                        SidebarEntry::Run {
-                            run_idx, run_id, ..
-                        } => (*run_idx, run_id.clone()),
-                        SidebarEntry::Task {
-                            run_idx, run_id, ..
-                        } => (*run_idx, run_id.clone()),
-                    };
-                    if app.selected_run_id.as_deref() != Some(rid.as_str()) {
-                        app.selected_run_idx = ridx;
-                        app.selected_run_id = Some(rid);
-                        app.selected_node_idx = 0;
-                        app.run_stack.clear();
-                    }
-                }
-            };
-
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if app.sidebar_selected_idx == 0 {
-                        app.nav_focused = true;
-                    } else {
-                        app.sidebar_selected_idx -= 1;
-                        sync_selected_run(app, &entries);
-                    }
-                    false
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if app.sidebar_selected_idx + 1 < entries.len() {
-                        app.sidebar_selected_idx += 1;
-                        sync_selected_run(app, &entries);
-                    }
-                    false
-                }
-                KeyCode::Right | KeyCode::Char('l') => {
-                    app.graph_focus = GraphFocus::Canvas;
-                    false
-                }
-                KeyCode::Char(' ') => {
-                    if let Some(SidebarEntry::Run { run_id, .. }) =
-                        entries.get(app.sidebar_selected_idx)
-                    {
-                        if !app.collapsed_runs.remove(run_id) {
-                            app.collapsed_runs.insert(run_id.clone());
-                        }
-                    }
-                    false
-                }
-                KeyCode::Enter => {
-                    if let Some(entry) = entries.get(app.sidebar_selected_idx).cloned() {
-                        match entry {
-                            SidebarEntry::Run {
-                                run_idx, run_id, ..
-                            } => {
-                                if !app.collapsed_runs.remove(&run_id) {
-                                    app.collapsed_runs.insert(run_id.clone());
-                                }
-                                app.selected_run_idx = run_idx;
-                                app.selected_run_id = Some(run_id);
-                                app.selected_node_idx = 0;
-                                app.run_stack.clear();
-                                app.open_agent_seat_id = None;
-                                app.graph_focus = GraphFocus::Sidebar;
-                            }
-                            SidebarEntry::Task {
-                                run_idx,
-                                run_id,
-                                seat_id,
-                                child_run_id,
-                                ..
-                            } => {
-                                app.selected_run_idx = run_idx;
-                                app.selected_run_id = Some(run_id);
-                                app.run_stack.clear();
-                                if seat_id.is_some() || child_run_id.is_some() {
-                                    open_graph_node(client, runtime_dir, app, pty_conn, seat_id, child_run_id).await;
-                                } else {
-                                    app.graph_focus = GraphFocus::Canvas;
-                                }
-                            }
-                        }
-                    }
-                    false
-                }
-                KeyCode::Char('x') => {
-                    sync_selected_run(app, &entries);
-                    if let Some(rid) = app.selected_run_id.clone() {
-                        match ui_call(client, runtime_dir, "bundle.cancel", json!({ "run_id": rid }))
-                            .await
-                        {
-                            Ok(resp) => {
-                                app.status_banner = format!(
-                                    "Cancelled run(s): {}",
-                                    resp["result"]["cancelled_runs"]
-                                );
-                            }
-                            Err(e) => app.status_banner = format!("Cancel failed: {e}"),
-                        }
-                    }
-                    false
-                }
-                KeyCode::Char('d') | KeyCode::Delete => {
-                    sync_selected_run(app, &entries);
-                    app.prompt_delete_selected_run();
-                    false
-                }
-                KeyCode::Char('n') | KeyCode::Char('+') => {
-                    app.tab = NavTab::Catalog;
-                    false
-                }
-                KeyCode::Char('/') => {
-                    app.modal = ModalMode::Search {
-                        query: String::new(),
-                        results: Vec::new(),
-                    };
-                    false
-                }
-                KeyCode::Char('?') => {
-                    app.modal = ModalMode::Help;
-                    false
-                }
-                KeyCode::Char('q') => true,
-                _ => false,
-            }
-        }
-        GraphFocus::Canvas => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if app.selected_node_idx == 0 {
-                    app.nav_focused = true;
-                } else {
-                    app.selected_node_idx -= 1;
-                }
-                false
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let len = app.graph_hitboxes.len();
-                if app.selected_node_idx + 1 < len {
-                    app.selected_node_idx += 1;
-                }
-                false
-            }
-            KeyCode::Left | KeyCode::Char('h') => {
-                if app.selected_node_idx == 0 {
-                    app.graph_focus = GraphFocus::Sidebar;
-                } else {
-                    app.selected_node_idx -= 1;
-                }
-                false
-            }
-            KeyCode::Right | KeyCode::Char('l') => {
-                let len = app.graph_hitboxes.len();
-                if app.selected_node_idx + 1 < len {
-                    app.selected_node_idx += 1;
-                }
-                false
-            }
-            KeyCode::Enter => {
-                if let Some(hb) = app.graph_hitboxes.get(app.selected_node_idx).cloned() {
-                    open_graph_node(client, runtime_dir, app, pty_conn, hb.seat_id, hb.child_run_id).await;
-                }
-                false
-            }
-            KeyCode::Backspace => {
-                if let Some(parent) = app.run_stack.pop() {
-                    app.selected_run_id = Some(parent.clone());
-                    app.selected_node_idx = 0;
-                    app.status_banner = format!("Returned to parent run {parent}.");
-                } else {
-                    app.graph_focus = GraphFocus::Sidebar;
-                }
-                false
-            }
-            KeyCode::Char('x') => {
-                if let Some(rid) = app.selected_run_id.clone() {
-                    match ui_call(client, runtime_dir, "bundle.cancel", json!({ "run_id": rid }))
-                        .await
-                    {
-                        Ok(resp) => {
-                            app.status_banner =
-                                format!("Cancelled run(s): {}", resp["result"]["cancelled_runs"]);
-                        }
-                        Err(e) => app.status_banner = format!("Cancel failed: {e}"),
-                    }
-                }
-                false
-            }
-            KeyCode::Char('d') | KeyCode::Delete => {
-                app.prompt_delete_selected_run();
-                false
-            }
-            KeyCode::Char('/') => {
-                app.modal = ModalMode::Search {
-                    query: String::new(),
-                    results: Vec::new(),
-                };
-                false
-            }
-            KeyCode::Char('?') => {
-                app.modal = ModalMode::Help;
-                false
-            }
-            KeyCode::Char('q') => true,
-            _ => false,
-        },
-    }
-}
-
-async fn handle_catalog_key(
-    key: KeyEvent,
-    client: &mut ControlClient,
-    runtime_dir: &Path,
-    app: &mut TuiApp,
-) -> bool {
-    match key.code {
-        KeyCode::Up | KeyCode::Char('k') => {
-            if app.selected_bundle_idx == 0 {
-                app.nav_focused = true;
-            } else {
-                app.selected_bundle_idx -= 1;
-                app.catalog_spec_scroll = 0;
-            }
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if app.selected_bundle_idx + 1 < app.bundles.len() {
-                app.selected_bundle_idx += 1;
-                app.catalog_spec_scroll = 0;
-            }
-        }
-        KeyCode::Char('g') => {
-            app.catalog_view = if app.catalog_view == CatalogView::GraphPreview {
-                CatalogView::Blueprint
-            } else {
-                CatalogView::GraphPreview
-            };
-        }
-        KeyCode::Char('v') => {
-            app.catalog_view = if app.catalog_view == CatalogView::SpecYaml {
-                CatalogView::Blueprint
-            } else {
-                CatalogView::SpecYaml
-            };
-            app.catalog_spec_scroll = 0;
-        }
-        KeyCode::Tab => {
-            app.catalog_view = match app.catalog_view {
-                CatalogView::Blueprint => CatalogView::GraphPreview,
-                CatalogView::GraphPreview => CatalogView::SpecYaml,
-                CatalogView::SpecYaml => CatalogView::Blueprint,
-            };
-            app.catalog_spec_scroll = 0;
-        }
-        KeyCode::PageDown | KeyCode::Char(']') | KeyCode::Char('J') => {
-            if app.catalog_view == CatalogView::SpecYaml {
-                app.catalog_spec_scroll = app.catalog_spec_scroll.saturating_add(10);
-            }
-        }
-        KeyCode::PageUp | KeyCode::Char('[') | KeyCode::Char('K') => {
-            if app.catalog_view == CatalogView::SpecYaml {
-                app.catalog_spec_scroll = app.catalog_spec_scroll.saturating_sub(10);
-            }
-        }
-        KeyCode::Char('r') => {
-            if let Some(b) = app.bundles.get(app.selected_bundle_idx) {
-                app.modal = ModalMode::RenameBundle {
-                    bundle_id: b["bundle_id"].as_str().unwrap_or("").to_string(),
-                    version: b["version"].as_str().map(String::from),
-                    new_name: b["name"].as_str().unwrap_or("").to_string(),
-                };
-            }
-        }
-        KeyCode::Char('s') => {
-            if let Some(b) = app.bundles.get(app.selected_bundle_idx) {
-                let bid = b["bundle_id"].as_str().unwrap_or("").to_string();
-                let currently_default = b["is_default"].as_bool().unwrap_or(false)
-                    || app.settings["default_bundle"].as_str() == Some(bid.as_str());
-                let target = if currently_default {
-                    Value::Null
-                } else {
-                    json!(bid)
-                };
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "registry.set_default",
-                    json!({ "bundle_id": target }),
-                )
-                .await
-                {
-                    Ok(resp) if resp.get("result").is_some() => {
-                        app.settings["default_bundle"] = resp["result"]["default_bundle"].clone();
-                        for entry in &mut app.bundles {
-                            let is_def = entry["bundle_id"].as_str()
-                                == app.settings["default_bundle"].as_str();
-                            entry["is_default"] = json!(is_def);
-                        }
-                        if currently_default {
-                            app.status_banner = "Cleared default bundle.".to_string();
-                        } else {
-                            app.status_banner = format!("Default bundle set to '{bid}'.");
-                        }
-                    }
-                    Ok(resp) => {
-                        app.status_banner = format!("Set default failed: {}", resp["error"]);
-                    }
-                    Err(e) => app.status_banner = format!("IPC error: {e}"),
-                }
-            }
-        }
-        KeyCode::Char('d') | KeyCode::Delete => {
-            if let Some(b) = app.bundles.get(app.selected_bundle_idx) {
-                app.modal = ModalMode::ConfirmDeleteBundle {
-                    bundle_id: b["bundle_id"].as_str().unwrap_or("").to_string(),
-                    version: b["version"].as_str().map(String::from),
-                    name: b["name"].as_str().unwrap_or("").to_string(),
-                };
-            }
-        }
-        KeyCode::Char('L') => {
-            match ui_call(client, runtime_dir, "registry.register_examples", json!({})).await {
-                Ok(resp) => {
-                    app.status_banner = format!("Starter bundles synced: {}", resp["result"]);
-                }
-                Err(e) => app.status_banner = format!("Sync failed: {e}"),
-            }
-        }
-        KeyCode::Enter => {
-            if let Some(b) = app.bundles.get(app.selected_bundle_idx) {
-                let def_worker = app.settings["worker_harness_override"]
-                    .as_str()
-                    .unwrap_or("default");
-                let choices = app.worker_harness_choices();
-                let h_idx = choices
-                    .iter()
-                    .position(|h| h == def_worker)
-                    .unwrap_or(0);
-                app.modal = ModalMode::LaunchBundle {
-                    bundle_id: b["bundle_id"].as_str().unwrap_or("").to_string(),
-                    version: b["version"].as_str().map(String::from),
-                    harness_idx: h_idx,
-                    input_field: 0,
-                    prompt_text: String::new(),
-                    repo_path: app.default_repo.clone(),
-                };
-            }
-        }
-        KeyCode::Char('?') => app.modal = ModalMode::Help,
-        KeyCode::Char('q') => return true,
-        _ => {}
-    }
-    false
-}
-
-fn handle_metrics_key(key: KeyEvent, app: &mut TuiApp) -> bool {
-    let data = compute_metrics_dashboard(app);
-    let max_left_idx = match app.metrics_group_by {
-        MetricsGroupBy::ByRun => data.runs.len(),
-        MetricsGroupBy::ByBundle => data.bundles.len(),
-    };
-    let max_ledger_idx = data.ledger.len().saturating_sub(1);
-
-    match key.code {
-        KeyCode::Tab | KeyCode::BackTab => {
-            app.metrics_focus_ledger = !app.metrics_focus_ledger;
-        }
-        KeyCode::Right | KeyCode::Char('l') => {
-            app.metrics_focus_ledger = true;
-        }
-        KeyCode::Left | KeyCode::Char('h') => {
-            app.metrics_focus_ledger = false;
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            if app.metrics_focus_ledger {
-                if app.metrics_ledger_idx == 0 {
-                    app.nav_focused = true;
-                } else {
-                    app.metrics_ledger_idx -= 1;
-                    if app.metrics_ledger_idx < app.metrics_ledger_scroll {
-                        app.metrics_ledger_scroll = app.metrics_ledger_idx;
-                    }
-                }
-            } else if app.metrics_bundle_idx == 0 {
-                app.nav_focused = true;
-            } else {
-                app.metrics_bundle_idx -= 1;
-                app.metrics_ledger_idx = 0;
-                app.metrics_ledger_scroll = 0;
-            }
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if app.metrics_focus_ledger {
-                if !data.ledger.is_empty() && app.metrics_ledger_idx < max_ledger_idx {
-                    app.metrics_ledger_idx += 1;
-                }
-            } else if app.metrics_bundle_idx < max_left_idx {
-                app.metrics_bundle_idx += 1;
-                app.metrics_ledger_idx = 0;
-                app.metrics_ledger_scroll = 0;
-            }
-        }
-        KeyCode::PageUp => {
-            app.metrics_ledger_idx = app.metrics_ledger_idx.saturating_sub(10);
-            app.metrics_ledger_scroll = app.metrics_ledger_scroll.saturating_sub(10);
-        }
-        KeyCode::PageDown => {
-            app.metrics_ledger_idx = (app.metrics_ledger_idx + 10).min(max_ledger_idx);
-            app.metrics_ledger_scroll = app.metrics_ledger_scroll.saturating_add(10);
-        }
-        KeyCode::Char('g') => {
-            app.metrics_group_by = app.metrics_group_by.toggle();
-            app.metrics_bundle_idx = 0;
-            app.metrics_ledger_idx = 0;
-            app.metrics_ledger_scroll = 0;
-            app.status_banner = format!("Metrics view: By {}", app.metrics_group_by.label());
-        }
-        KeyCode::Char('s') => {
-            app.metrics_sort = app.metrics_sort.next();
-            app.metrics_ledger_idx = 0;
-            app.metrics_ledger_scroll = 0;
-            app.status_banner = format!("Metrics sorted by {}", app.metrics_sort.label());
-        }
-        KeyCode::Char('y') => {
-            copy_active_view(app);
-        }
-        KeyCode::Enter => {
-            if app.metrics_focus_ledger {
-                if let Some(row) = data.ledger.get(app.metrics_ledger_idx)
-                    && !row.run_id.is_empty()
-                {
-                    app.selected_run_id = Some(row.run_id.clone());
-                    app.run_stack.clear();
-                    app.open_agent_seat_id = None;
-                    app.graph_focus = GraphFocus::Canvas;
-                    app.tab = NavTab::Graph;
-                }
-            } else if app.metrics_group_by == MetricsGroupBy::ByRun && app.metrics_bundle_idx > 0 {
-                if let Some(r) = data.runs.get(app.metrics_bundle_idx - 1) {
-                    app.selected_run_id = Some(r.run_id.clone());
-                    app.run_stack.clear();
-                    app.open_agent_seat_id = None;
-                    app.graph_focus = GraphFocus::Canvas;
-                    app.tab = NavTab::Graph;
-                }
-            } else {
-                app.metrics_focus_ledger = true;
-            }
-        }
-        KeyCode::Char('?') => app.modal = ModalMode::Help,
-        KeyCode::Char('q') => return true,
-        _ => {}
-    }
-    false
-}
-
-const MEMORY_SCOPE_CHOICES: &[&str] = &["global", "bundle", "repo"];
-const MEMORY_CATEGORY_CHOICES: &[&str] = &["episodic", "semantic", "procedural"];
-
-fn active_interactive_step_for_seat(app: &TuiApp, seat_id: &str) -> Option<(String, String)> {
-    for r in &app.runs {
-        if r["interactive"].as_bool() == Some(true)
-            && r["interactive_seat_id"].as_str() == Some(seat_id)
-            && let (Some(rid), Some(sid)) = (
-                r["run_id"].as_str(),
-                r["interactive_step_id"].as_str(),
-            )
-        {
-            return Some((rid.to_string(), sid.to_string()));
-        }
-    }
-    None
-}
-
-fn filtered_memories(app: &TuiApp) -> Vec<&Value> {
-    let q = app.memory_search.trim().to_ascii_lowercase();
-    app.memories
+pub fn extract_pty_all_text(snap: &ScreenSnapshot) -> String {
+    let mut lines: Vec<String> = snap
+        .grid
         .iter()
-        .filter(|m| {
-            if let Some(ref sc) = app.memory_scope_filter
-                && m["scope"].as_str() != Some(sc.as_str())
-            {
-                return false;
+        .map(|row| {
+            let mut s = String::new();
+            for cell in row {
+                if cell.text.is_empty() {
+                    s.push(' ');
+                } else {
+                    s.push_str(&cell.text);
+                }
             }
-            if let Some(ref kd) = app.memory_kind_filter
-                && m["category"].as_str() != Some(kd.as_str())
-            {
-                return false;
-            }
-            if !q.is_empty() {
-                let hay = format!(
-                    "{} {} {} {}",
-                    m["title"].as_str().unwrap_or(""),
-                    m["content"].as_str().unwrap_or(""),
-                    m["scope_key"].as_str().unwrap_or(""),
-                    m["category"].as_str().unwrap_or("")
-                )
-                .to_ascii_lowercase();
-                return hay.contains(&q);
-            }
-            true
+            s.trim_end().to_string()
         })
-        .collect()
+        .collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
-async fn handle_memory_key(
-    key: KeyEvent,
-    client: &mut ControlClient,
-    runtime_dir: &Path,
-    app: &mut TuiApp,
-) -> bool {
-    if app.memory_searching {
-        match key.code {
-            KeyCode::Esc => {
-                app.memory_searching = false;
-                app.memory_search.clear();
-                app.memory_idx = 0;
-            }
-            KeyCode::Enter => {
-                app.memory_searching = false;
-                let q = app.memory_search.trim().to_string();
-                if !q.is_empty()
-                    && let Ok(resp) = ui_call(
-                        client,
-                        runtime_dir,
-                        "memory.search",
-                        json!({
-                            "query": q,
-                            "scope": app.memory_scope_filter,
-                            "kind": app.memory_kind_filter,
-                            "limit": 100
-                        }),
-                    )
-                    .await
-                    && let Some(arr) = resp["result"]["memories"].as_array()
-                {
-                    app.memories = arr.clone();
-                    app.memory_idx = 0;
-                }
-            }
-            KeyCode::Backspace => {
-                app.memory_search.pop();
-                app.memory_idx = 0;
-            }
-            KeyCode::Char(c) => {
-                app.memory_search.push(c);
-                app.memory_idx = 0;
-            }
-            _ => {}
+fn copy_focused_pane_viewport(app: &mut TuiApp) {
+    let Some(pk) = app.focused_pane_key() else {
+        return;
+    };
+    if let Some(snap) = app.pty_snapshots.get(&pk) {
+        let text = extract_pty_all_text(snap);
+        if !text.is_empty() {
+            copy_with_toast(app, &text);
         }
-        return false;
     }
-
-    let list_len = filtered_memories(app).len();
-    match key.code {
-        KeyCode::Up | KeyCode::Char('k') => {
-            if app.memory_idx == 0 {
-                app.nav_focused = true;
-            } else {
-                app.memory_idx -= 1;
-            }
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if app.memory_idx + 1 < list_len {
-                app.memory_idx += 1;
-            }
-        }
-        KeyCode::Left | KeyCode::Right => {
-            let scopes: [Option<&str>; 4] = [None, Some("global"), Some("bundle"), Some("repo")];
-            let cur = app.memory_scope_filter.as_deref();
-            let pos = scopes.iter().position(|s| *s == cur).unwrap_or(0) as i32;
-            let delta = if key.code == KeyCode::Left { -1 } else { 1 };
-            let next = (pos + delta).rem_euclid(scopes.len() as i32) as usize;
-            app.memory_scope_filter = scopes[next].map(String::from);
-            app.memory_idx = 0;
-        }
-        KeyCode::Char('m') => {
-            let kinds: [Option<&str>; 4] = [
-                None,
-                Some("episodic"),
-                Some("semantic"),
-                Some("procedural"),
-            ];
-            let cur = app.memory_kind_filter.as_deref();
-            let pos = kinds.iter().position(|k| *k == cur).unwrap_or(0);
-            let next = (pos + 1) % kinds.len();
-            app.memory_kind_filter = kinds[next].map(String::from);
-            app.memory_idx = 0;
-        }
-        KeyCode::Char('/') => {
-            app.memory_searching = true;
-            app.status_banner = "Search memories (Enter to run hybrid FTS5 search, Esc to clear)".to_string();
-        }
-        KeyCode::Char('e') => {
-            let next = !app.settings["semantic_memory_enabled"]
-                .as_bool()
-                .unwrap_or(false);
-            app.settings["semantic_memory_enabled"] = json!(next);
-            match ui_call(
-                client,
-                runtime_dir,
-                "settings.update",
-                json!({ "semantic_memory_enabled": next }),
-            )
-            .await
-            {
-                Ok(_) => {
-                    app.status_banner = format!(
-                        "Semantic Memory {}.",
-                        if next { "ENABLED (auto-recall & notable-event capture active)" } else { "DISABLED (AT-08 clean opt-out)" }
-                    );
-                }
-                Err(e) => app.status_banner = format!("Toggle memory failed: {e}"),
-            }
-        }
-        KeyCode::Char('a') | KeyCode::Char('n') | KeyCode::Char('+') => {
-            app.modal = ModalMode::AddMemory {
-                field: 0,
-                scope_idx: 0,
-                category_idx: 0,
-                scope_key: String::new(),
-                title: String::new(),
-                content: String::new(),
-            };
-        }
-        KeyCode::Char('p') => {
-            let sel = filtered_memories(app).get(app.memory_idx).cloned().cloned();
-            if let Some(m) = sel
-                && let Some(mid) = m["memory_id"].as_str()
-            {
-                let next_pin = !m["pinned"].as_bool().unwrap_or(false);
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "memory.pin",
-                    json!({ "memory_id": mid, "pinned": next_pin }),
-                )
-                .await
-                {
-                    Ok(_) => {
-                        if let Ok(r) = ui_call(client, runtime_dir, "memory.list", json!({ "limit": 200 })).await
-                            && let Some(arr) = r["result"]["memories"].as_array()
-                        {
-                            app.memories = arr.clone();
-                        }
-                        app.status_banner = if next_pin {
-                            "Pinned memory (exempt from retention pruning).".to_string()
-                        } else {
-                            "Unpinned memory.".to_string()
-                        };
-                    }
-                    Err(e) => app.status_banner = format!("Pin failed: {e}"),
-                }
-            }
-        }
-        KeyCode::Char('d') | KeyCode::Delete => {
-            let sel = filtered_memories(app).get(app.memory_idx).cloned().cloned();
-            if let Some(m) = sel
-                && let Some(mid) = m["memory_id"].as_str()
-            {
-                match ui_call(client, runtime_dir, "memory.delete", json!({ "memory_id": mid })).await {
-                    Ok(_) => {
-                        app.memories.retain(|x| x["memory_id"].as_str() != Some(mid));
-                        app.memory_idx = app.memory_idx.saturating_sub(1);
-                        app.status_banner = format!("Deleted memory {mid}.");
-                    }
-                    Err(e) => app.status_banner = format!("Delete memory failed: {e}"),
-                }
-            }
-        }
-        KeyCode::Char('x') => {
-            match ui_call(client, runtime_dir, "memory.prune", json!({})).await {
-                Ok(resp) => {
-                    let pruned = resp["result"]["pruned"].as_u64().unwrap_or(0);
-                    if let Ok(r) = ui_call(client, runtime_dir, "memory.list", json!({ "limit": 200 })).await
-                        && let Some(arr) = r["result"]["memories"].as_array()
-                    {
-                        app.memories = arr.clone();
-                    }
-                    app.status_banner = format!("Pruned {pruned} expired unpinned memory(s).");
-                }
-                Err(e) => app.status_banner = format!("Prune failed: {e}"),
-            }
-        }
-        KeyCode::Char('y') => copy_active_view(app),
-        KeyCode::Char('?') => app.modal = ModalMode::Help,
-        KeyCode::Char('q') => return true,
-        _ => {}
-    }
-    false
 }
 
-async fn handle_settings_key(
-    key: KeyEvent,
-    client: &mut ControlClient,
-    runtime_dir: &Path,
-    app: &mut TuiApp,
-    pty_conn: &mut Option<PtyConnectionHandle>,
-) -> bool {
-    // Tab / Shift+Tab switches between General | Endpoints | Harnesses sub-tabs!
-    if key.code == KeyCode::Tab {
-        app.settings_section = app.settings_section.next();
-        return false;
+fn copy_with_toast(app: &mut TuiApp, text: &str) {
+    app.clipboard_buffer = text.to_string();
+    match write_clipboard(text) {
+        Ok(()) => app.show_toast("copied", true, false),
+        Err(msg) => app.show_toast(msg, false, true),
     }
-    if key.code == KeyCode::BackTab {
-        app.settings_section = app.settings_section.prev();
-        return false;
-    }
-
-    match app.settings_section {
-        SettingsSection::Endpoints => {
-            let eps = app.settings["endpoints"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if app.endpoint_idx == 0 {
-                        app.nav_focused = true;
-                    } else {
-                        app.endpoint_idx -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if app.endpoint_idx + 1 < eps.len() {
-                        app.endpoint_idx += 1;
-                    }
-                }
-                KeyCode::Char('a') | KeyCode::Char('n') | KeyCode::Char('+') => {
-                    app.modal = ModalMode::AddEndpoint {
-                        field: 0,
-                        id: String::new(),
-                        base_url: "https://".to_string(),
-                        wire_api_idx: 0,
-                        api_key_env: String::new(),
-                        provider_name: String::new(),
-                    };
-                }
-                KeyCode::Char('d') | KeyCode::Delete => {
-                    if let Some(ep) = eps.get(app.endpoint_idx)
-                        && let Some(eid) = ep["id"].as_str()
-                    {
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "endpoint.delete",
-                            json!({ "id": eid }),
-                        )
-                        .await
-                        {
-                            Ok(resp) if resp.get("result").is_some() => {
-                                if let Ok(s) =
-                                    ui_call(client, runtime_dir, "settings.get", json!({})).await
-                                    && let Some(r) = s.get("result")
-                                {
-                                    app.apply_settings_value(r);
-                                }
-                                app.endpoint_idx = app.endpoint_idx.saturating_sub(1);
-                                app.status_banner = format!("Deleted endpoint '{eid}'.");
-                            }
-                            Ok(resp) => {
-                                app.status_banner = format!("Delete failed: {}", resp["error"]);
-                            }
-                            Err(e) => app.status_banner = format!("IPC error: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('?') => app.modal = ModalMode::Help,
-                KeyCode::Char('q') => return true,
-                _ => {}
-            }
-            return false;
-        }
-        SettingsSection::Harnesses => {
-            let profiles = app.settings["harness_profiles"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if app.harness_profile_idx == 0 {
-                        app.nav_focused = true;
-                    } else {
-                        app.harness_profile_idx -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if app.harness_profile_idx + 1 < profiles.len() {
-                        app.harness_profile_idx += 1;
-                    }
-                }
-                KeyCode::Char('a') | KeyCode::Char('n') | KeyCode::Char('+') => {
-                    app.modal = ModalMode::AddHarnessProfile {
-                        field: 0,
-                        name: String::new(),
-                        provider_idx: 0,
-                        auth_mode_idx: 0,
-                        endpoint_idx: 0,
-                        model: String::new(),
-                        native_profile: String::new(),
-                    };
-                }
-                KeyCode::Char('d') | KeyCode::Delete => {
-                    if let Some(p) = profiles.get(app.harness_profile_idx)
-                        && let Some(pname) = p["name"].as_str()
-                    {
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "harness.delete",
-                            json!({ "name": pname }),
-                        )
-                        .await
-                        {
-                            Ok(resp) if resp.get("result").is_some() => {
-                                if let Ok(s) =
-                                    ui_call(client, runtime_dir, "settings.get", json!({})).await
-                                    && let Some(r) = s.get("result")
-                                {
-                                    app.apply_settings_value(r);
-                                }
-                                app.harness_profile_idx = app.harness_profile_idx.saturating_sub(1);
-                                app.status_banner = format!("Deleted harness profile '{pname}'.");
-                            }
-                            Ok(resp) => {
-                                app.status_banner = format!("Delete failed: {}", resp["error"]);
-                            }
-                            Err(e) => app.status_banner = format!("IPC error: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('?') => app.modal = ModalMode::Help,
-                KeyCode::Char('q') => return true,
-                _ => {}
-            }
-            return false;
-        }
-        SettingsSection::Schedules => {
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if app.schedule_idx == 0 {
-                        app.nav_focused = true;
-                    } else {
-                        app.schedule_idx -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if app.schedule_idx + 1 < app.schedules.len() {
-                        app.schedule_idx += 1;
-                    }
-                }
-                KeyCode::Char('c') => {
-                    let next = !app.settings["cron_scheduler_enabled"]
-                        .as_bool()
-                        .unwrap_or(false);
-                    app.settings["cron_scheduler_enabled"] = json!(next);
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "settings.update",
-                        json!({ "cron_scheduler_enabled": next }),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            app.status_banner = format!(
-                                "Optional Cron Scheduler {}.",
-                                if next { "ENABLED" } else { "DISABLED (manual Run Now still available)" }
-                            );
-                        }
-                        Err(e) => app.status_banner = format!("Toggle cron failed: {e}"),
-                    }
-                }
-                KeyCode::Char('a') | KeyCode::Char('n') | KeyCode::Char('+') => {
-                    app.modal = ModalMode::AddSchedule {
-                        field: 0,
-                        name: "Nightly Hotwash".to_string(),
-                        bundle_id: "lattice.hotwash".to_string(),
-                        cron_expr: "0 2 * * *".to_string(),
-                        enabled: false,
-                    };
-                }
-                KeyCode::Char(' ') | KeyCode::Enter => {
-                    if let Some(s) = app.schedules.get(app.schedule_idx).cloned()
-                        && let Some(sid) = s["schedule_id"].as_str()
-                    {
-                        let next_en = !s["enabled"].as_bool().unwrap_or(false);
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "schedule.toggle",
-                            json!({ "schedule_id": sid, "enabled": next_en }),
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                if let Ok(r) =
-                                    ui_call(client, runtime_dir, "schedule.list", json!({})).await
-                                    && let Some(arr) = r["result"]["schedules"].as_array()
-                                {
-                                    app.schedules = arr.clone();
-                                }
-                                app.status_banner = format!(
-                                    "Schedule '{}' {}.",
-                                    s["name"].as_str().unwrap_or(sid),
-                                    if next_en { "enabled" } else { "disabled" }
-                                );
-                            }
-                            Err(e) => app.status_banner = format!("Schedule toggle failed: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('r') => {
-                    if let Some(s) = app.schedules.get(app.schedule_idx).cloned()
-                        && let Some(sid) = s["schedule_id"].as_str()
-                    {
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "schedule.run_now",
-                            json!({ "schedule_id": sid }),
-                        )
-                        .await
-                        {
-                            Ok(resp) if resp.get("result").is_some() => {
-                                let rid = resp["result"]["run_id"].as_str().unwrap_or("");
-                                app.status_banner = format!(
-                                    "Triggered '{}' manually -> run {rid}.",
-                                    s["name"].as_str().unwrap_or(sid)
-                                );
-                            }
-                            Ok(resp) => {
-                                app.status_banner = format!("Run failed: {}", resp["error"]);
-                            }
-                            Err(e) => app.status_banner = format!("IPC error: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('d') | KeyCode::Delete => {
-                    if let Some(s) = app.schedules.get(app.schedule_idx).cloned()
-                        && let Some(sid) = s["schedule_id"].as_str()
-                    {
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "schedule.delete",
-                            json!({ "schedule_id": sid }),
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                app.schedules
-                                    .retain(|x| x["schedule_id"].as_str() != Some(sid));
-                                app.schedule_idx = app.schedule_idx.saturating_sub(1);
-                                app.status_banner = format!("Deleted schedule {sid}.");
-                            }
-                            Err(e) => app.status_banner = format!("Delete failed: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('?') => app.modal = ModalMode::Help,
-                KeyCode::Char('q') => return true,
-                _ => {}
-            }
-            return false;
-        }
-        SettingsSection::Traces => {
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if app.trace_scroll == 0 {
-                        app.nav_focused = true;
-                    } else {
-                        app.trace_scroll = app.trace_scroll.saturating_sub(1);
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    app.trace_scroll = app.trace_scroll.saturating_add(1);
-                }
-                KeyCode::PageUp => {
-                    app.trace_scroll = app.trace_scroll.saturating_sub(10);
-                }
-                KeyCode::PageDown => {
-                    app.trace_scroll = app.trace_scroll.saturating_add(10);
-                }
-                KeyCode::Char('/') => {
-                    app.modal = ModalMode::Search {
-                        query: String::new(),
-                        results: Vec::new(),
-                    };
-                }
-                KeyCode::Char('y') => copy_active_view(app),
-                KeyCode::Char('?') => app.modal = ModalMode::Help,
-                KeyCode::Char('q') => return true,
-                _ => {}
-            }
-            return false;
-        }
-        SettingsSection::General => {}
-    }
-
-    const NUM_ITEMS: usize = 11;
-    match key.code {
-        KeyCode::Up | KeyCode::Char('k') => {
-            if app.settings_idx == 0 {
-                app.nav_focused = true;
-            } else {
-                app.settings_idx -= 1;
-            }
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if app.settings_idx + 1 < NUM_ITEMS {
-                app.settings_idx += 1;
-            }
-        }
-        KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
-            let delta: i32 = if key.code == KeyCode::Left { -1 } else { 1 };
-            match app.settings_idx {
-                0 => {
-                    // Theme selector (live immediate update + persist!)
-                    let cur_id = app.settings["theme"].as_str().unwrap_or("midnight_cyan");
-                    let idx = THEMES.iter().position(|t| t.id == cur_id).unwrap_or(0) as i32;
-                    let next = (idx + delta).rem_euclid(THEMES.len() as i32) as usize;
-                    let new_theme = THEMES[next];
-                    app.theme = new_theme;
-                    app.settings["theme"] = json!(new_theme.id);
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "settings.update",
-                        json!({ "theme": new_theme.id }),
-                    )
-                    .await
-                    {
-                        Ok(_) => app.status_banner = format!("Theme set to {}", new_theme.label),
-                        Err(e) => app.status_banner = format!("Theme save error: {e}"),
-                    }
-                }
-                1 => {
-                    // Orchestrator Harness — dynamically picks from ALL named Harness Profiles
-                    // and reloads that profile's model & effort catalog!
-                    let choices = app.harness_profile_names();
-                    let cur = app.settings["orchestrator_harness"]
-                        .as_str()
-                        .unwrap_or("codex");
-                    let idx = choices.iter().position(|h| h == cur).unwrap_or(0) as i32;
-                    let next = (idx + delta).rem_euclid(choices.len() as i32) as usize;
-                    let new_h = choices[next].clone();
-                    app.settings["orchestrator_harness"] = json!(new_h);
-                    app.orchestrator["harness"] = json!(new_h);
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "settings.update",
-                        json!({ "orchestrator_harness": new_h }),
-                    )
-                    .await
-                    {
-                        Ok(resp) => {
-                            if let Some(saved) = resp.get("result") {
-                                app.apply_settings_value(saved);
-                            }
-                            if let Ok(mv) = ui_call(
-                                client,
-                                runtime_dir,
-                                "harness.models",
-                                json!({ "name": new_h }),
-                            )
-                            .await
-                                && let Some(cat) = mv.get("result")
-                            {
-                                app.orch_profile_catalog = Some(cat.clone());
-                            }
-                            if let Some(old) = pty_conn.take() {
-                                old.abort.abort();
-                            }
-                            app.pty_snapshot = None;
-                            app.pty_alive = false;
-                            app.last_pty_connect_attempt = None;
-                            app.status_banner = format!(
-                                "Switched Orchestrator harness to '{new_h}' — live PTY starting..."
-                            );
-                        }
-                        Err(e) => {
-                            app.status_banner = format!("Failed to switch harness: {e}");
-                        }
-                    }
-                }
-                2 => {
-                    // Orchestrator Model — Enter opens custom input modal, Left/Right cycles ONLY
-                    // the models dynamically discovered for the active Orchestrator Harness profile!
-                    let cur = app.settings["orchestrator_model"]
-                        .as_str()
-                        .unwrap_or("default")
-                        .to_string();
-                    if key.code == KeyCode::Enter {
-                        app.modal = ModalMode::EditOrchestratorModel {
-                            model: if cur == "default" { String::new() } else { cur },
-                        };
-                    } else {
-                        let choices = app.orchestrator_model_choices();
-                        let idx = choices.iter().position(|m| m == &cur).unwrap_or(0) as i32;
-                        let next = (idx + delta).rem_euclid(choices.len().max(1) as i32) as usize;
-                        let new_m = choices[next].clone();
-                        app.settings["orchestrator_model"] = json!(new_m);
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "settings.update",
-                            json!({ "orchestrator_model": new_m }),
-                        )
-                        .await
-                        {
-                            Ok(resp) => {
-                                if let Some(saved) = resp.get("result") {
-                                    app.apply_settings_value(saved);
-                                }
-                                if let Some(old) = pty_conn.take() {
-                                    old.abort.abort();
-                                }
-                                app.pty_snapshot = None;
-                                app.pty_alive = false;
-                                app.last_pty_connect_attempt = None;
-                                app.status_banner = format!(
-                                    "Orchestrator model set to '{new_m}' — live PTY restarting..."
-                                );
-                            }
-                            Err(e) => {
-                                app.status_banner = format!("Failed to update model: {e}");
-                            }
-                        }
-                    }
-                }
-                3 => {
-                    // Orchestrator Reasoning Effort — dynamically scoped to the active profile + model!
-                    let choices = app.orchestrator_effort_choices();
-                    if choices.len() <= 1 {
-                        app.status_banner =
-                            "Selected harness/model does not expose configurable reasoning efforts."
-                                .to_string();
-                    } else {
-                        let cur = app.settings["orchestrator_reasoning_effort"]
-                            .as_str()
-                            .unwrap_or("default");
-                        let idx = choices.iter().position(|e| e == cur).unwrap_or(0) as i32;
-                        let next = (idx + delta).rem_euclid(choices.len() as i32) as usize;
-                        let new_e = choices[next].clone();
-                        app.settings["orchestrator_reasoning_effort"] = json!(new_e);
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "settings.update",
-                            json!({ "orchestrator_reasoning_effort": new_e }),
-                        )
-                        .await
-                        {
-                            Ok(resp) => {
-                                if let Some(saved) = resp.get("result") {
-                                    app.apply_settings_value(saved);
-                                }
-                                if let Some(old) = pty_conn.take() {
-                                    old.abort.abort();
-                                }
-                                app.pty_snapshot = None;
-                                app.pty_alive = false;
-                                app.last_pty_connect_attempt = None;
-                                app.status_banner = format!(
-                                    "Orchestrator reasoning effort set to '{new_e}' — live PTY restarting..."
-                                );
-                            }
-                            Err(e) => {
-                                app.status_banner = format!("Failed to update effort: {e}");
-                            }
-                        }
-                    }
-                }
-                4 => {
-                    // Default Bundle (< none > or any registered bundle_id)
-                    let mut choices: Vec<Option<String>> = vec![None];
-                    for b in &app.bundles {
-                        if let Some(bid) = b["bundle_id"].as_str()
-                            && !choices.iter().any(|c| c.as_deref() == Some(bid))
-                        {
-                            choices.push(Some(bid.to_string()));
-                        }
-                    }
-                    let cur = app.settings["default_bundle"]
-                        .as_str()
-                        .map(String::from);
-                    let idx = choices.iter().position(|c| *c == cur).unwrap_or(0) as i32;
-                    let next = (idx + delta).rem_euclid(choices.len() as i32) as usize;
-                    let target = choices[next].clone();
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "registry.set_default",
-                        json!({ "bundle_id": target }),
-                    )
-                    .await
-                    {
-                        Ok(resp) if resp.get("result").is_some() => {
-                            app.settings["default_bundle"] =
-                                resp["result"]["default_bundle"].clone();
-                            for entry in &mut app.bundles {
-                                let is_def = entry["bundle_id"].as_str()
-                                    == app.settings["default_bundle"].as_str();
-                                entry["is_default"] = json!(is_def);
-                            }
-                            app.status_banner = match app.settings["default_bundle"].as_str() {
-                                Some(bid) => format!("Default bundle set to '{bid}'."),
-                                None => "Default bundle cleared.".to_string(),
-                            };
-                        }
-                        Ok(resp) => {
-                            app.status_banner = format!("Default bundle error: {}", resp["error"]);
-                        }
-                        Err(e) => app.status_banner = format!("Settings save error: {e}"),
-                    }
-                }
-                5 => {
-                    // Default Worker Harness — dynamically picks from `default` + ALL named Harness Profiles!
-                    let choices = app.worker_harness_choices();
-                    let cur = app.settings["worker_harness_override"]
-                        .as_str()
-                        .unwrap_or("default");
-                    let idx = choices.iter().position(|h| h == cur).unwrap_or(0) as i32;
-                    let next = (idx + delta).rem_euclid(choices.len() as i32) as usize;
-                    let new_w = choices[next].clone();
-                    app.settings["worker_harness_override"] = json!(new_w);
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "settings.update",
-                        json!({ "worker_harness_override": new_w }),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            app.status_banner = format!("Default worker harness set to '{new_w}'");
-                        }
-                        Err(e) => app.status_banner = format!("Settings save error: {e}"),
-                    }
-                }
-                6 => {
-                    // Graph Animation speed
-                    let cur = app.settings["animation_mode"]
-                        .as_str()
-                        .unwrap_or("smooth");
-                    let idx = ANIM_CHOICES.iter().position(|&a| a == cur).unwrap_or(0) as i32;
-                    let next = (idx + delta).rem_euclid(ANIM_CHOICES.len() as i32) as usize;
-                    let new_a = ANIM_CHOICES[next];
-                    app.settings["animation_mode"] = json!(new_a);
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "settings.update",
-                        json!({ "animation_mode": new_a }),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            app.status_banner = format!("Graph animation mode set to '{new_a}'");
-                        }
-                        Err(e) => app.status_banner = format!("Settings save error: {e}"),
-                    }
-                }
-                7 => {
-                    // Semantic Memory opt-in toggle (CON-10 / AT-08)
-                    let next = !app.settings["semantic_memory_enabled"]
-                        .as_bool()
-                        .unwrap_or(false);
-                    app.settings["semantic_memory_enabled"] = json!(next);
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "settings.update",
-                        json!({ "semantic_memory_enabled": next }),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            app.status_banner = format!(
-                                "Semantic Memory {}.",
-                                if next { "ENABLED" } else { "DISABLED" }
-                            );
-                        }
-                        Err(e) => app.status_banner = format!("Settings save error: {e}"),
-                    }
-                }
-                8 => {
-                    // Memory Retention TTL (days; 0 = forever)
-                    let cur = app.settings["memory_retention_days"].as_u64().unwrap_or(90);
-                    let idx = RETENTION_CHOICES
-                        .iter()
-                        .position(|&d| d == cur)
-                        .unwrap_or(1) as i32;
-                    let next = (idx + delta).rem_euclid(RETENTION_CHOICES.len() as i32) as usize;
-                    let new_days = RETENTION_CHOICES[next];
-                    app.settings["memory_retention_days"] = json!(new_days);
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "settings.update",
-                        json!({ "memory_retention_days": new_days }),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            app.status_banner = if new_days == 0 {
-                                "Memory retention set to forever.".to_string()
-                            } else {
-                                format!("Memory retention set to {new_days} days.")
-                            };
-                        }
-                        Err(e) => app.status_banner = format!("Settings save error: {e}"),
-                    }
-                }
-                9 => {
-                    // Optional Cron Scheduler toggle (off by default)
-                    let next = !app.settings["cron_scheduler_enabled"]
-                        .as_bool()
-                        .unwrap_or(false);
-                    app.settings["cron_scheduler_enabled"] = json!(next);
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "settings.update",
-                        json!({ "cron_scheduler_enabled": next }),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            app.status_banner = format!(
-                                "Optional Cron Scheduler {}.",
-                                if next { "ENABLED" } else { "DISABLED" }
-                            );
-                        }
-                        Err(e) => app.status_banner = format!("Settings save error: {e}"),
-                    }
-                }
-                10 if key.code == KeyCode::Enter => {
-                    let (c, r) = app.last_pty_inner_size;
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "orchestrator.restart_pty",
-                        json!({ "cols": c, "rows": r }),
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            if let Some(old) = pty_conn.take() {
-                                old.abort.abort();
-                            }
-                            app.pty_snapshot = None;
-                            app.pty_alive = false;
-                            app.last_pty_connect_attempt = None;
-                            app.tab = NavTab::Orchestrator;
-                            app.status_banner = "Restarted live Orchestrator PTY.".to_string();
-                        }
-                        Err(e) => {
-                            app.status_banner = format!("Restart PTY failed: {e}");
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        KeyCode::Char('?') => app.modal = ModalMode::Help,
-        KeyCode::Char('q') => return true,
-        _ => {}
-    }
-    false
 }
 
-async fn handle_modal_key(
-    key: KeyEvent,
-    client: &mut ControlClient,
-    runtime_dir: &Path,
-    app: &mut TuiApp,
-) -> bool {
-    if key.code == KeyCode::Esc {
-        app.modal = ModalMode::None;
-        return false;
-    }
-    let worker_choices = app.worker_harness_choices();
-    let swap_choices = app.harness_profile_names();
-    let endpoint_ids = app.endpoint_ids();
-    match &mut app.modal {
-        ModalMode::Help => {
-            if matches!(key.code, KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?')) {
-                app.modal = ModalMode::None;
-            }
-        }
-        ModalMode::RenameBundle {
-            bundle_id,
-            version,
-            new_name,
-        } => match key.code {
-            KeyCode::Backspace => {
-                new_name.pop();
-            }
-            KeyCode::Char(c) => {
-                new_name.push(c);
-            }
-            KeyCode::Enter => {
-                let bid = bundle_id.clone();
-                let ver = version.clone();
-                let nm = new_name.trim().to_string();
-                if !nm.is_empty() {
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "registry.rename",
-                        json!({ "bundle_id": bid, "version": ver, "name": nm }),
-                    )
-                    .await
-                    {
-                        Ok(resp) if resp.get("result").is_some() => {
-                            app.status_banner = format!("Renamed {bid} -> '{nm}'");
-                        }
-                        Ok(resp) => {
-                            app.status_banner = format!("Rename failed: {}", resp["error"]);
-                        }
-                        Err(e) => {
-                            app.status_banner = format!("IPC error: {e}");
-                        }
-                    }
-                }
-                app.modal = ModalMode::None;
-            }
-            _ => {}
-        },
-        ModalMode::LaunchBundle {
-            bundle_id,
-            version,
-            harness_idx,
-            input_field,
-            prompt_text,
-            repo_path,
-        } => match key.code {
-            KeyCode::Left => {
-                *harness_idx = if *harness_idx == 0 {
-                    worker_choices.len().saturating_sub(1)
-                } else {
-                    *harness_idx - 1
-                };
-            }
-            KeyCode::Right => {
-                *harness_idx = (*harness_idx + 1) % worker_choices.len().max(1);
-            }
-            KeyCode::Tab => {
-                *input_field = (*input_field + 1) % 2;
-            }
-            KeyCode::Backspace => {
-                if *input_field == 0 {
-                    prompt_text.pop();
-                } else {
-                    repo_path.pop();
-                }
-            }
-            KeyCode::Char(c) => {
-                if *input_field == 0 {
-                    prompt_text.push(c);
-                } else {
-                    repo_path.push(c);
-                }
-            }
-            KeyCode::Enter => {
-                let bid = bundle_id.clone();
-                let ver = version.clone();
-                let chosen_h = worker_choices
-                    .get(*harness_idx)
-                    .cloned()
-                    .unwrap_or_else(|| "default".to_string());
-                let harness_override = if chosen_h == "default" {
-                    Value::Null
-                } else {
-                    Value::String(chosen_h.clone())
-                };
-                let txt = if prompt_text.trim().is_empty() {
-                    "Investigate repository architecture and summarize key files.".to_string()
-                } else {
-                    prompt_text.clone()
-                };
-                let inputs = json!({
-                    "repo": repo_path.clone(),
-                    "question": txt.clone(),
-                    "requirements": txt.clone(),
-                    "backend_spec": txt.clone(),
-                    "tui_spec": txt.clone(),
-                    "audit_question": txt,
-                });
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "bundle.start",
-                    json!({
-                        "bundle_id": bid,
-                        "version": ver,
-                        "inputs": inputs,
-                        "harness_override": harness_override,
-                    }),
-                )
-                .await
-                {
-                    Ok(resp) if resp.get("result").is_some() => {
-                        let rid = resp["result"]["run_id"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        app.selected_run_id = Some(rid.clone());
-                        app.selected_node_idx = 0;
-                        app.open_agent_seat_id = None;
-                        app.tab = NavTab::Graph;
-                        app.graph_focus = GraphFocus::Canvas;
-                        app.status_banner = format!("Started {bid} (run={rid}, harness={chosen_h})");
-                    }
-                    Ok(resp) => {
-                        app.status_banner = format!("Start failed: {}", resp["error"]);
-                    }
-                    Err(e) => {
-                        app.status_banner = format!("IPC error: {e}");
-                    }
-                }
-                app.modal = ModalMode::None;
-            }
-            _ => {}
-        },
-        ModalMode::EscalationReply {
-            record_id,
-            answer,
-            ..
-        } => match key.code {
-            KeyCode::Backspace => {
-                answer.pop();
-            }
-            KeyCode::Char(c) => {
-                answer.push(c);
-            }
-            KeyCode::Enter => {
-                let rid = record_id.clone();
-                let ans = answer.clone();
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "escalation.respond",
-                    json!({ "record_id": rid, "answer": ans }),
-                )
-                .await
-                {
-                    Ok(resp) if resp.get("result").is_some() => {
-                        app.status_banner =
-                            format!("Answered escalation {rid}; blocked Seat resumed.");
-                    }
-                    Ok(resp) => {
-                        app.status_banner = format!("Escalation reply failed: {}", resp["error"]);
-                    }
-                    Err(e) => {
-                        app.status_banner = format!("IPC error: {e}");
-                    }
-                }
-                app.modal = ModalMode::None;
-            }
-            _ => {}
-        },
-        ModalMode::SwapHarness {
-            seat_id,
-            harness_idx,
-        } => match key.code {
-            KeyCode::Up | KeyCode::Left => {
-                *harness_idx = if *harness_idx == 0 {
-                    swap_choices.len().saturating_sub(1)
-                } else {
-                    *harness_idx - 1
-                };
-            }
-            KeyCode::Down | KeyCode::Right => {
-                *harness_idx = (*harness_idx + 1) % swap_choices.len().max(1);
-            }
-            KeyCode::Enter => {
-                let sid = seat_id.clone();
-                let target = swap_choices
-                    .get(*harness_idx)
-                    .cloned()
-                    .unwrap_or_else(|| "codex".to_string());
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "seat.swap_harness",
-                    json!({ "seat_id": sid, "to_harness": target }),
-                )
-                .await
-                {
-                    Ok(resp) if resp.get("result").is_some() => {
-                        let tier = resp["result"]["fidelity_tier"]
-                            .as_str()
-                            .unwrap_or("unknown");
-                        app.status_banner =
-                            format!("Swapped {sid} -> {target} (fidelity_tier={tier})");
-                    }
-                    Ok(resp) => {
-                        app.status_banner = format!("Swap failed: {}", resp["error"]);
-                    }
-                    Err(e) => {
-                        app.status_banner = format!("IPC error: {e}");
-                    }
-                }
-                app.modal = ModalMode::None;
-            }
-            _ => {}
-        },
-        ModalMode::Search { query, results } => match key.code {
-            KeyCode::Backspace => {
-                query.pop();
-            }
-            KeyCode::Char(c) => {
-                query.push(c);
-            }
-            KeyCode::Enter => {
-                let q = query.clone();
-                if !q.trim().is_empty()
-                    && let Ok(resp) = ui_call(
-                        client,
-                        runtime_dir,
-                        "seat.transcript.query",
-                        json!({ "query": q }),
-                    )
-                    .await
-                    && let Some(hits) = resp["result"]["hits"].as_array()
-                {
-                    *results = hits.clone();
-                }
-            }
-            _ => {}
-        },
-        ModalMode::ConfirmDeleteRun { run_id, label, .. } => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let rid = run_id.clone();
-                let lbl = label.clone();
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "bundle.delete",
-                    json!({ "run_id": rid }),
-                )
-                .await
-                {
-                    Ok(resp) if resp.get("result").is_some() => {
-                        app.runs.retain(|r| r["run_id"].as_str() != Some(rid.as_str()));
-                        app.collapsed_runs.remove(&rid);
-                        if app
-                            .open_agent_seat_id
-                            .as_deref()
-                            .map(|s| s.starts_with(&format!("{rid}:")))
-                            .unwrap_or(false)
-                        {
-                            app.open_agent_seat_id = None;
-                            app.graph_focus = GraphFocus::Sidebar;
-                        }
-                        if app.selected_run_id.as_deref() == Some(rid.as_str()) {
-                            app.run_stack.clear();
-                            app.selected_node_idx = 0;
-                            if let Some(first) = app.runs.first() {
-                                app.selected_run_idx = 0;
-                                app.selected_run_id =
-                                    first["run_id"].as_str().map(String::from);
-                            } else {
-                                app.selected_run_idx = 0;
-                                app.selected_run_id = None;
-                                app.graph = None;
-                            }
-                        }
-                        let new_len = app.build_sidebar_entries().len();
-                        if new_len == 0 {
-                            app.sidebar_selected_idx = 0;
-                        } else if app.sidebar_selected_idx >= new_len {
-                            app.sidebar_selected_idx = new_len - 1;
-                        }
-                        app.status_banner = format!("Deleted bundle run '{lbl}' ({rid}).");
-                    }
-                    Ok(resp) => {
-                        app.status_banner = format!("Delete failed: {}", resp["error"]);
-                    }
-                    Err(e) => {
-                        app.status_banner = format!("IPC error: {e}");
-                    }
-                }
-                app.modal = ModalMode::None;
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                app.modal = ModalMode::None;
-            }
-            _ => {}
-        },
-        ModalMode::ConfirmDeleteBundle {
-            bundle_id,
-            version,
-            name,
-        } => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let bid = bundle_id.clone();
-                let ver = version.clone();
-                let nm = name.clone();
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "registry.delete",
-                    json!({ "bundle_id": bid, "version": ver, "force": true }),
-                )
-                .await
-                {
-                    Ok(resp) if resp.get("result").is_some() => {
-                        app.bundles.retain(|b| {
-                            !(b["bundle_id"].as_str() == Some(bid.as_str())
-                                && (ver.is_none() || b["version"].as_str() == ver.as_deref()))
-                        });
-                        if app.settings["default_bundle"].as_str() == Some(bid.as_str()) {
-                            app.settings["default_bundle"] = Value::Null;
-                        }
-                        if app.bundles.is_empty() {
-                            app.selected_bundle_idx = 0;
-                            app.selected_bundle_detail = None;
-                        } else if app.selected_bundle_idx >= app.bundles.len() {
-                            app.selected_bundle_idx = app.bundles.len() - 1;
-                        }
-                        app.status_banner = format!("Removed bundle '{nm}' ({bid}) from catalog.");
-                    }
-                    Ok(resp) => {
-                        app.status_banner = format!("Delete bundle failed: {}", resp["error"]);
-                    }
-                    Err(e) => app.status_banner = format!("IPC error: {e}"),
-                }
-                app.modal = ModalMode::None;
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                app.modal = ModalMode::None;
-            }
-            _ => {}
-        },
-        ModalMode::AddEndpoint {
-            field,
-            id,
-            base_url,
-            wire_api_idx,
-            api_key_env,
-            provider_name,
-        } => match key.code {
-            KeyCode::Tab | KeyCode::Down => {
-                *field = (*field + 1) % 5;
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                *field = if *field == 0 { 4 } else { *field - 1 };
-            }
-            KeyCode::Left if *field == 2 => {
-                *wire_api_idx = if *wire_api_idx == 0 {
-                    WIRE_API_CHOICES.len() - 1
-                } else {
-                    *wire_api_idx - 1
-                };
-            }
-            KeyCode::Right if *field == 2 => {
-                *wire_api_idx = (*wire_api_idx + 1) % WIRE_API_CHOICES.len();
-            }
-            KeyCode::Backspace => match *field {
-                0 => {
-                    id.pop();
-                }
-                1 => {
-                    base_url.pop();
-                }
-                3 => {
-                    api_key_env.pop();
-                }
-                4 => {
-                    provider_name.pop();
-                }
-                _ => {}
-            },
-            KeyCode::Char(c) => match *field {
-                0 => id.push(c),
-                1 => base_url.push(c),
-                3 => api_key_env.push(c),
-                4 => provider_name.push(c),
-                _ => {}
-            },
-            KeyCode::Enter => {
-                let eid = id.trim().to_string();
-                let url = base_url.trim().to_string();
-                let wire_api = WIRE_API_CHOICES
-                    .get(*wire_api_idx)
-                    .copied()
-                    .unwrap_or("responses")
-                    .to_string();
-                let env_key = if api_key_env.trim().is_empty() {
-                    Value::Null
-                } else {
-                    json!(api_key_env.trim())
-                };
-                let prov_name = if provider_name.trim().is_empty() {
-                    Value::Null
-                } else {
-                    json!(provider_name.trim())
-                };
-                if eid.is_empty() || url.is_empty() {
-                    app.status_banner =
-                        "Endpoint ID and Base URL are required.".to_string();
-                } else {
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "endpoint.upsert",
-                        json!({
-                            "id": eid,
-                            "label": eid,
-                            "base_url": url,
-                            "wire_api": wire_api,
-                            "api_key_env": env_key,
-                            "provider_name": prov_name,
-                        }),
-                    )
-                    .await
-                    {
-                        Ok(resp) if resp.get("result").is_some() => {
-                            if let Ok(s) =
-                                ui_call(client, runtime_dir, "settings.get", json!({})).await
-                                && let Some(r) = s.get("result")
-                            {
-                                app.apply_settings_value(r);
-                            }
-                            app.status_banner = format!("Saved inference endpoint '{eid}'.");
-                            app.modal = ModalMode::None;
-                        }
-                        Ok(resp) => {
-                            app.status_banner =
-                                format!("Save endpoint failed: {}", resp["error"]);
-                        }
-                        Err(e) => app.status_banner = format!("IPC error: {e}"),
-                    }
-                }
-            }
-            _ => {}
-        },
-        ModalMode::AddHarnessProfile {
-            field,
-            name,
-            provider_idx,
-            auth_mode_idx,
-            endpoint_idx,
-            model,
-            native_profile,
-        } => match key.code {
-            KeyCode::Tab | KeyCode::Down => {
-                *field = (*field + 1) % 6;
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                *field = if *field == 0 { 5 } else { *field - 1 };
-            }
-            KeyCode::Left => match *field {
-                1 => {
-                    *provider_idx = if *provider_idx == 0 {
-                        PROVIDER_CHOICES.len() - 1
-                    } else {
-                        *provider_idx - 1
-                    };
-                }
-                2 => {
-                    *auth_mode_idx = if *auth_mode_idx == 0 {
-                        AUTH_MODE_CHOICES.len() - 1
-                    } else {
-                        *auth_mode_idx - 1
-                    };
-                }
-                3 => {
-                    let count = endpoint_ids.len() + 1; // 0 = <none>, 1.. = registered endpoints
-                    *endpoint_idx = if *endpoint_idx == 0 {
-                        count - 1
-                    } else {
-                        *endpoint_idx - 1
-                    };
-                }
-                _ => {}
-            },
-            KeyCode::Right => match *field {
-                1 => {
-                    *provider_idx = (*provider_idx + 1) % PROVIDER_CHOICES.len();
-                }
-                2 => {
-                    *auth_mode_idx = (*auth_mode_idx + 1) % AUTH_MODE_CHOICES.len();
-                }
-                3 => {
-                    let count = endpoint_ids.len() + 1;
-                    *endpoint_idx = (*endpoint_idx + 1) % count;
-                }
-                _ => {}
-            },
-            KeyCode::Backspace => match *field {
-                0 => {
-                    name.pop();
-                }
-                4 => {
-                    model.pop();
-                }
-                5 => {
-                    native_profile.pop();
-                }
-                _ => {}
-            },
-            KeyCode::Char(c) => match *field {
-                0 => name.push(c),
-                4 => model.push(c),
-                5 => native_profile.push(c),
-                _ => {}
-            },
-            KeyCode::Enter => {
-                let pname = name.trim().to_string();
-                let provider = PROVIDER_CHOICES
-                    .get(*provider_idx)
-                    .copied()
-                    .unwrap_or("codex")
-                    .to_string();
-                let auth_mode = AUTH_MODE_CHOICES
-                    .get(*auth_mode_idx)
-                    .copied()
-                    .unwrap_or("subscription")
-                    .to_string();
-                let ep_id = if auth_mode == "endpoint" && *endpoint_idx > 0 {
-                    endpoint_ids.get(*endpoint_idx - 1).cloned()
-                } else {
-                    None
-                };
-                let model_val = if model.trim().is_empty() {
-                    Value::Null
-                } else {
-                    json!(model.trim())
-                };
-                let native_val = if native_profile.trim().is_empty() {
-                    Value::Null
-                } else {
-                    json!(native_profile.trim())
-                };
-                if pname.is_empty() {
-                    app.status_banner = "Profile name is required (e.g. codex-ravix).".to_string();
-                } else if auth_mode == "endpoint" && ep_id.is_none() && native_profile.trim().is_empty()
-                {
-                    app.status_banner =
-                        "Endpoint auth requires selecting an Endpoint or setting a Native Profile."
-                            .to_string();
-                } else {
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "harness.upsert",
-                        json!({
-                            "name": pname,
-                            "provider": provider,
-                            "auth_mode": auth_mode,
-                            "endpoint_id": ep_id,
-                            "model": model_val,
-                            "native_profile": native_val,
-                            "extra_args": [],
-                        }),
-                    )
-                    .await
-                    {
-                        Ok(resp) if resp.get("result").is_some() => {
-                            if let Ok(s) =
-                                ui_call(client, runtime_dir, "settings.get", json!({})).await
-                                && let Some(r) = s.get("result")
-                            {
-                                app.apply_settings_value(r);
-                            }
-                            app.status_banner = format!("Saved harness profile '{pname}'.");
-                            app.modal = ModalMode::None;
-                        }
-                        Ok(resp) => {
-                            app.status_banner =
-                                format!("Save harness failed: {}", resp["error"]);
-                        }
-                        Err(e) => app.status_banner = format!("IPC error: {e}"),
-                    }
-                }
-            }
-            _ => {}
-        },
-        ModalMode::EditOrchestratorModel { model } => match key.code {
-            KeyCode::Backspace => {
-                model.pop();
-            }
-            KeyCode::Char(c) => {
-                model.push(c);
-            }
-            KeyCode::Enter => {
-                let val = if model.trim().is_empty() {
-                    "default".to_string()
-                } else {
-                    model.trim().to_string()
-                };
-                app.settings["orchestrator_model"] = json!(val);
-                match ui_call(
-                    client,
-                    runtime_dir,
-                    "settings.update",
-                    json!({ "orchestrator_model": val }),
-                )
-                .await
-                {
-                    Ok(_) => {
-                        app.status_banner = format!(
-                            "Orchestrator model set to '{val}' — live PTY restarting..."
-                        );
-                    }
-                    Err(e) => app.status_banner = format!("Failed to update model: {e}"),
-                }
-                app.modal = ModalMode::None;
-            }
-            _ => {}
-        },
-        ModalMode::Inbox { selected_idx } => {
-            let esc_n = app.escalations.len();
-            let total = esc_n + app.approvals.len();
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *selected_idx = selected_idx.saturating_sub(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected_idx + 1 < total {
-                        *selected_idx += 1;
-                    }
-                }
-                KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('a') => {
-                    if *selected_idx < esc_n {
-                        if let Some(e) = app.escalations.get(*selected_idx).cloned() {
-                            app.modal = ModalMode::EscalationReply {
-                                record_id: e["record_id"].as_str().unwrap_or("").to_string(),
-                                question: e["prompt"]["question"]
-                                    .as_str()
-                                    .unwrap_or("Clarification requested")
-                                    .to_string(),
-                                answer: String::new(),
-                            };
-                        }
-                    } else if let Some(a) = app.approvals.get(*selected_idx - esc_n).cloned()
-                        && let Some(rid) = a["record_id"].as_str()
-                    {
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "approval.resolve",
-                            json!({
-                                "record_id": rid,
-                                "decision": "approved",
-                                "note": "Approved from Lattice TUI Inbox"
-                            }),
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                app.approvals.retain(|x| x["record_id"].as_str() != Some(rid));
-                                app.status_banner = format!("Approved proposal {rid}.");
-                            }
-                            Err(e) => app.status_banner = format!("Approve failed: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('x') | KeyCode::Char('d') => {
-                    if *selected_idx >= esc_n
-                        && let Some(a) = app.approvals.get(*selected_idx - esc_n).cloned()
-                        && let Some(rid) = a["record_id"].as_str()
-                    {
-                        match ui_call(
-                            client,
-                            runtime_dir,
-                            "approval.resolve",
-                            json!({
-                                "record_id": rid,
-                                "decision": "rejected",
-                                "note": "Rejected from Lattice TUI Inbox"
-                            }),
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                app.approvals.retain(|x| x["record_id"].as_str() != Some(rid));
-                                app.status_banner = format!("Rejected proposal {rid}.");
-                            }
-                            Err(e) => app.status_banner = format!("Reject failed: {e}"),
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        ModalMode::AddMemory {
-            field,
-            scope_idx,
-            category_idx,
-            scope_key,
-            title,
-            content,
-        } => match key.code {
-            KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 5,
-            KeyCode::BackTab | KeyCode::Up => *field = if *field == 0 { 4 } else { *field - 1 },
-            KeyCode::Left => match *field {
-                0 => {
-                    *scope_idx = if *scope_idx == 0 {
-                        MEMORY_SCOPE_CHOICES.len() - 1
-                    } else {
-                        *scope_idx - 1
-                    };
-                }
-                1 => {
-                    *category_idx = if *category_idx == 0 {
-                        MEMORY_CATEGORY_CHOICES.len() - 1
-                    } else {
-                        *category_idx - 1
-                    };
-                }
-                _ => {}
-            },
-            KeyCode::Right => match *field {
-                0 => *scope_idx = (*scope_idx + 1) % MEMORY_SCOPE_CHOICES.len(),
-                1 => *category_idx = (*category_idx + 1) % MEMORY_CATEGORY_CHOICES.len(),
-                _ => {}
-            },
-            KeyCode::Backspace => match *field {
-                2 => {
-                    scope_key.pop();
-                }
-                3 => {
-                    title.pop();
-                }
-                4 => {
-                    content.pop();
-                }
-                _ => {}
-            },
-            KeyCode::Char(c) => match *field {
-                2 => scope_key.push(c),
-                3 => title.push(c),
-                4 => content.push(c),
-                _ => {}
-            },
-            KeyCode::Enter => {
-                if title.trim().is_empty() || content.trim().is_empty() {
-                    app.status_banner = "Memory title and content are required.".to_string();
-                } else {
-                    let scope = MEMORY_SCOPE_CHOICES[*scope_idx];
-                    let cat = MEMORY_CATEGORY_CHOICES[*category_idx];
-                    let sk = scope_key.trim().to_string();
-                    let t_s = title.trim().to_string();
-                    let c_s = content.trim().to_string();
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "memory.add",
-                        json!({
-                            "scope": scope,
-                            "scope_key": sk,
-                            "category": cat,
-                            "title": t_s,
-                            "content": c_s,
-                            "importance": 4,
-                        }),
-                    )
-                    .await
-                    {
-                        Ok(resp) if resp.get("result").is_some() => {
-                            if let Ok(r) = ui_call(
-                                client,
-                                runtime_dir,
-                                "memory.list",
-                                json!({ "limit": 200 }),
-                            )
-                            .await
-                                && let Some(arr) = r["result"]["memories"].as_array()
-                            {
-                                app.memories = arr.clone();
-                            }
-                            app.status_banner = format!("Saved memory '{t_s}'.");
-                            app.modal = ModalMode::None;
-                        }
-                        Ok(resp) => {
-                            app.status_banner = format!("Save memory failed: {}", resp["error"]);
-                        }
-                        Err(e) => app.status_banner = format!("IPC error: {e}"),
-                    }
-                }
-            }
-            _ => {}
-        },
-        ModalMode::AddSchedule {
-            field,
-            name,
-            bundle_id,
-            cron_expr,
-            enabled,
-        } => match key.code {
-            KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 4,
-            KeyCode::BackTab | KeyCode::Up => *field = if *field == 0 { 3 } else { *field - 1 },
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 3 => {
-                *enabled = !*enabled;
-            }
-            KeyCode::Backspace => match *field {
-                0 => {
-                    name.pop();
-                }
-                1 => {
-                    bundle_id.pop();
-                }
-                2 => {
-                    cron_expr.pop();
-                }
-                _ => {}
-            },
-            KeyCode::Char(c) => match *field {
-                0 => name.push(c),
-                1 => bundle_id.push(c),
-                2 => cron_expr.push(c),
-                _ => {}
-            },
-            KeyCode::Enter => {
-                let nm = name.trim().to_string();
-                let bid = bundle_id.trim().to_string();
-                let ce = cron_expr.trim().to_string();
-                let en = *enabled;
-                if nm.is_empty() || bid.is_empty() || ce.is_empty() {
-                    app.status_banner = "Name, bundle ID, and cron expression are required.".to_string();
-                } else {
-                    match ui_call(
-                        client,
-                        runtime_dir,
-                        "schedule.upsert",
-                        json!({
-                            "name": nm,
-                            "bundle_id": bid,
-                            "cron_expr": ce,
-                            "enabled": en,
-                            "inputs": { "window_hours": "24", "focus": "all" }
-                        }),
-                    )
-                    .await
-                    {
-                        Ok(resp) if resp.get("result").is_some() => {
-                            if let Ok(r) =
-                                ui_call(client, runtime_dir, "schedule.list", json!({})).await
-                                && let Some(arr) = r["result"]["schedules"].as_array()
-                            {
-                                app.schedules = arr.clone();
-                            }
-                            app.status_banner = format!("Saved schedule '{nm}' ({ce}).");
-                            app.modal = ModalMode::None;
-                        }
-                        Ok(resp) => {
-                            app.status_banner = format!("Save schedule failed: {}", resp["error"]);
-                        }
-                        Err(e) => app.status_banner = format!("IPC error: {e}"),
-                    }
-                }
-            }
-            _ => {}
-        },
-        ModalMode::None => {}
-    }
-    false
+fn copy_to_clipboard(text: &str) {
+    let _ = write_clipboard(text);
 }
 
 fn xterm_mod_code(mods: KeyModifiers) -> u8 {
@@ -5354,4946 +8653,84 @@ fn csi_arrow_or_nav(mods: KeyModifiers, suffix: u8) -> Vec<u8> {
 }
 
 fn encode_key_to_pty(key: KeyEvent) -> Vec<u8> {
+    let mods = key.modifiers;
     match key.code {
-        KeyCode::Char(c) => {
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
-                match c {
-                    'a'..='z' | 'A'..='Z' => {
-                        vec![(c.to_ascii_lowercase() as u8) - b'a' + 1]
-                    }
-                    ' ' | '@' => vec![0x00],
-                    '[' => vec![0x1b],
-                    '\\' => vec![0x1c],
-                    ']' => vec![0x1d],
-                    '^' => vec![0x1e],
-                    '_' | '/' => vec![0x1f],
-                    _ => c.to_string().into_bytes(),
-                }
-            } else if key.modifiers.contains(KeyModifiers::ALT) {
-                let mut v = vec![0x1b];
-                v.extend_from_slice(c.to_string().as_bytes());
-                v
-            } else {
-                c.to_string().into_bytes()
-            }
-        }
         KeyCode::Enter => {
-            if key.modifiers.contains(KeyModifiers::ALT)
-                || key.modifiers.contains(KeyModifiers::SHIFT)
-            {
-                vec![0x1b, b'\r']
+            if mods.contains(KeyModifiers::SHIFT) || mods.contains(KeyModifiers::ALT) {
+                b"\x1b\r".to_vec()
             } else {
-                vec![b'\r']
+                b"\r".to_vec()
             }
         }
         KeyCode::Backspace => {
-            if key.modifiers.contains(KeyModifiers::ALT) {
+            if mods.contains(KeyModifiers::ALT) {
                 vec![0x1b, 0x7f]
-            } else if key.modifiers.contains(KeyModifiers::CONTROL) {
-                vec![0x17] // Ctrl-W word delete
             } else {
                 vec![0x7f]
             }
         }
-        KeyCode::Tab => vec![b'\t'],
+        KeyCode::Tab => b"\t".to_vec(),
         KeyCode::BackTab => b"\x1b[Z".to_vec(),
         KeyCode::Esc => vec![0x1b],
-        KeyCode::Up => csi_arrow_or_nav(key.modifiers, b'A'),
-        KeyCode::Down => csi_arrow_or_nav(key.modifiers, b'B'),
-        KeyCode::Right => csi_arrow_or_nav(key.modifiers, b'C'),
-        KeyCode::Left => csi_arrow_or_nav(key.modifiers, b'D'),
-        KeyCode::Home => csi_arrow_or_nav(key.modifiers, b'H'),
-        KeyCode::End => csi_arrow_or_nav(key.modifiers, b'F'),
+        KeyCode::Up => csi_arrow_or_nav(mods, b'A'),
+        KeyCode::Down => csi_arrow_or_nav(mods, b'B'),
+        KeyCode::Right => csi_arrow_or_nav(mods, b'C'),
+        KeyCode::Left => csi_arrow_or_nav(mods, b'D'),
+        KeyCode::Home => csi_arrow_or_nav(mods, b'H'),
+        KeyCode::End => csi_arrow_or_nav(mods, b'F'),
+        KeyCode::Insert => b"\x1b[2~".to_vec(),
+        KeyCode::Delete => b"\x1b[3~".to_vec(),
         KeyCode::PageUp => b"\x1b[5~".to_vec(),
         KeyCode::PageDown => b"\x1b[6~".to_vec(),
-        KeyCode::Delete => {
-            let m = xterm_mod_code(key.modifiers);
-            if m == 1 {
-                b"\x1b[3~".to_vec()
+        KeyCode::F(n) => match n {
+            1 => b"\x1bOP".to_vec(),
+            2 => b"\x1bOQ".to_vec(),
+            3 => b"\x1bOR".to_vec(),
+            4 => b"\x1bOS".to_vec(),
+            5 => b"\x1b[15~".to_vec(),
+            6 => b"\x1b[17~".to_vec(),
+            7 => b"\x1b[18~".to_vec(),
+            8 => b"\x1b[19~".to_vec(),
+            9 => b"\x1b[20~".to_vec(),
+            10 => b"\x1b[21~".to_vec(),
+            11 => b"\x1b[23~".to_vec(),
+            12 => b"\x1b[24~".to_vec(),
+            _ => Vec::new(),
+        },
+        KeyCode::Char(c) => {
+            if mods.contains(KeyModifiers::CONTROL) {
+                let lc = c.to_ascii_lowercase();
+                let ctrl_byte = match lc {
+                    'a'..='z' => Some((lc as u8) - b'a' + 1),
+                    '@' | ' ' => Some(0),
+                    '[' => Some(27),
+                    '\\' => Some(28),
+                    ']' => Some(29),
+                    '^' => Some(30),
+                    '_' => Some(31),
+                    _ => None,
+                };
+                if let Some(b) = ctrl_byte {
+                    return if mods.contains(KeyModifiers::ALT) {
+                        vec![0x1b, b]
+                    } else {
+                        vec![b]
+                    };
+                }
+            }
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            if mods.contains(KeyModifiers::ALT) {
+                let mut v = Vec::with_capacity(1 + s.len());
+                v.push(0x1b);
+                v.extend_from_slice(s.as_bytes());
+                v
             } else {
-                format!("\x1b[3;{m}~").into_bytes()
+                s.as_bytes().to_vec()
             }
         }
         _ => Vec::new(),
     }
-}
-
-pub fn draw_ui(f: &mut Frame, app: &mut TuiApp) {
-    app.pty_inner_rect = None;
-    app.agent_copy_hitbox = None;
-    app.agent_finish_hitbox = None;
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(10),
-            Constraint::Length(1),
-        ])
-        .split(f.area());
-
-    draw_top_nav(f, outer[0], app);
-
-    match app.tab {
-        NavTab::Orchestrator => draw_orchestrator_tab(f, outer[1], app),
-        NavTab::Graph => draw_graph_tab(f, outer[1], app),
-        NavTab::Catalog => draw_catalog_tab(f, outer[1], app),
-        NavTab::Metrics => draw_metrics_tab(f, outer[1], app),
-        NavTab::Memory => draw_memory_tab(f, outer[1], app),
-        NavTab::Settings => draw_settings_tab(f, outer[1], app),
-    }
-
-    draw_footer(f, outer[2], app);
-
-    if app.modal != ModalMode::None {
-        draw_modal(f, app);
-    }
-}
-
-fn draw_top_nav(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let t = app.theme;
-    app.nav_hitboxes.clear();
-    app.inbox_hitbox = None;
-    app.top_copy_hitbox = None;
-    app.detach_hitbox = None;
-
-    let mut x = area.x;
-    let mut spans = Vec::new();
-
-    let brand = " LATTICE ";
-    spans.push(Span::styled(
-        brand,
-        Style::default()
-            .bg(t.brand_bg)
-            .fg(t.brand_fg)
-            .add_modifier(Modifier::BOLD),
-    ));
-    x = x.saturating_add(brand.chars().count() as u16);
-
-    let sep = if app.nav_focused { " ▶ " } else { " │ " };
-    spans.push(Span::styled(
-        sep,
-        Style::default().fg(if app.nav_focused { t.warning } else { t.border_dim }),
-    ));
-    x = x.saturating_add(sep.chars().count() as u16);
-
-    let labels: [(NavTab, String); 6] = [
-        (NavTab::Orchestrator, "Orchestrator".to_string()),
-        (NavTab::Graph, format!("Graph ({})", app.runs.len())),
-        (NavTab::Catalog, format!("Catalog ({})", app.bundles.len())),
-        (NavTab::Metrics, "Metrics".to_string()),
-        (
-            NavTab::Memory,
-            if app.memories.is_empty() {
-                "Memory".to_string()
-            } else {
-                format!("Memory ({})", app.memories.len())
-            },
-        ),
-        (NavTab::Settings, "Settings".to_string()),
-    ];
-
-    for (tab, raw_label) in labels {
-        let active = app.tab == tab;
-        let text = if active && app.nav_focused {
-            format!("◀ {raw_label} ▶")
-        } else {
-            format!(" {raw_label} ")
-        };
-        let w = text.chars().count() as u16;
-        app.nav_hitboxes
-            .push((Rect::new(x, area.y, w, 1), tab));
-        let style = if active && app.nav_focused {
-            Style::default()
-                .bg(t.warning)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
-        } else if active {
-            Style::default()
-                .bg(t.tab_active_bg)
-                .fg(t.tab_active_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.muted)
-        };
-        spans.push(Span::styled(text, style));
-        x = x.saturating_add(w);
-        spans.push(Span::raw(" "));
-        x = x.saturating_add(1);
-    }
-
-    // Right status badges (Orchestrator harness + clickable [Inbox !N], [Copy], [Detach])
-    let orch_h = app.orchestrator["harness"].as_str().unwrap_or("codex");
-    let orch_alive = app.orchestrator["pty_alive"].as_bool().unwrap_or(false);
-    let badge = format!("│ {} {} ", if orch_alive { "●" } else { "○" }, orch_h);
-    let pending_inbox = app.escalations.len() + app.approvals.len();
-    let inbox_lbl = if pending_inbox > 0 {
-        format!(" [Inbox !{pending_inbox}] ")
-    } else {
-        " [Inbox] ".to_string()
-    };
-    let copy_lbl = " [Copy] ";
-    let detach_lbl = " [Detach] ";
-    spans.push(Span::styled(
-        badge.clone(),
-        Style::default().fg(if orch_alive { t.success } else { t.warning }),
-    ));
-    x = x.saturating_add(badge.chars().count() as u16);
-
-    let iw = inbox_lbl.chars().count() as u16;
-    if x + iw <= area.x + area.width {
-        app.inbox_hitbox = Some(Rect::new(x, area.y, iw, 1));
-        let inbox_style = if pending_inbox > 0 {
-            Style::default()
-                .bg(t.warning)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.muted)
-        };
-        spans.push(Span::styled(inbox_lbl, inbox_style));
-        x = x.saturating_add(iw);
-    }
-
-    let cw = copy_lbl.chars().count() as u16;
-    if x + cw <= area.x + area.width {
-        app.top_copy_hitbox = Some(Rect::new(x, area.y, cw, 1));
-        spans.push(Span::styled(copy_lbl, Style::default().fg(t.accent)));
-        x = x.saturating_add(cw);
-    }
-
-    let dw = detach_lbl.chars().count() as u16;
-    if x + dw <= area.x + area.width {
-        app.detach_hitbox = Some(Rect::new(x, area.y, dw, 1));
-        spans.push(Span::styled(detach_lbl, Style::default().fg(t.muted)));
-    }
-
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-/// Tab 1: Herdr-style Left Active Bundles Sidebar + REAL Native Orchestrator TUI inside POSIX PTY!
-fn draw_orchestrator_tab(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let t = app.theme;
-    app.orch_sidebar_hitboxes.clear();
-
-    let pty_area = if app.orch_sidebar_open && area.width >= 76 {
-        let sidebar_w = if area.width >= 110 { 30 } else { 25 };
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(sidebar_w), Constraint::Min(40)])
-            .split(area);
-        draw_orchestrator_bundles_sidebar(f, cols[0], app);
-        cols[1]
-    } else {
-        area
-    };
-
-    let harness = app.orchestrator["harness"].as_str().unwrap_or("codex");
-    let alive = app.pty_alive || app.orchestrator["pty_alive"].as_bool().unwrap_or(false);
-    let border_color = if app.nav_focused || app.orch_sidebar_focused {
-        t.border_dim
-    } else if alive {
-        t.accent
-    } else {
-        t.warning
-    };
-    let vt_tag = app
-        .pty_vt_engine
-        .as_deref()
-        .unwrap_or("libghostty-vt");
-    let title = format!(
-        " Orchestrator Seat — Live {harness} TUI ({}) • [Drag/^b y] Copy • [^b s] Sidebar ",
-        if alive {
-            format!("LIVE • {vt_tag}")
-        } else {
-            "STOPPED — [Enter] Restart".to_string()
-        }
-    );
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color));
-    let inner = block.inner(pty_area);
-    app.last_pty_inner_size = (inner.width.max(20), inner.height.max(8));
-    app.pty_inner_rect = Some(inner);
-    let sel = match (app.pty_select_anchor, app.pty_select_end) {
-        (Some(a), Some(b)) if a != b => Some((a, b)),
-        _ => None,
-    };
-
-    render_pty_screen(
-        f,
-        pty_area,
-        block,
-        app.pty_snapshot.as_ref(),
-        !app.nav_focused && !app.orch_sidebar_focused && alive,
-        sel,
-        t,
-    );
-}
-
-/// Herdr-style Left Sidebar on the Orchestrator pane showing active/recent Bundles and their status
-/// (`Awaiting Input`, `Running`, `Complete`, `Failed/Cancelled`). Clicking any row jumps to its Graph!
-fn draw_orchestrator_bundles_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let t = app.theme;
-    let sidebar_focused = app.orch_sidebar_focused && !app.nav_focused;
-    let block = Block::default()
-        .title(format!(" Bundles ({}) ", app.runs.len()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if sidebar_focused {
-            t.accent
-        } else {
-            t.border_dim
-        }));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.height < 3 || inner.width < 10 {
-        return;
-    }
-
-    // Collect run IDs that have pending Coordinator escalations (awaiting input!)
-    let mut awaiting_runs: HashSet<String> = HashSet::new();
-    for esc in &app.escalations {
-        if let Some(rid) = esc["run_id"].as_str() {
-            awaiting_runs.insert(rid.to_string());
-        }
-    }
-
-    let mut running_n = 0usize;
-    let mut awaiting_n = 0usize;
-    let mut complete_n = 0usize;
-    for r in &app.runs {
-        let rid = r["run_id"].as_str().unwrap_or("");
-        let st = r["status"].as_str().unwrap_or("queued");
-        if st == "waiting" || awaiting_runs.contains(rid) {
-            awaiting_n += 1;
-        } else if matches!(st, "running" | "queued") {
-            running_n += 1;
-        } else if st == "completed" {
-            complete_n += 1;
-        }
-    }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)])
-        .split(inner);
-
-    // Compact live status counter header
-    let summary_line = Line::from(vec![
-        Span::styled(format!(" ● {running_n} "), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            format!("◔ {awaiting_n} "),
-            Style::default().fg(if awaiting_n > 0 { t.warning } else { t.muted }).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("✓ {complete_n}"), Style::default().fg(t.success)),
-    ]);
-    let divider = Line::from(Span::styled(
-        "─".repeat(chunks[0].width as usize),
-        Style::default().fg(t.border_dim),
-    ));
-    f.render_widget(Paragraph::new(vec![summary_line, divider]), chunks[0]);
-
-    let list_area = chunks[1];
-    if app.runs.is_empty() {
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(" No active bundles.", Style::default().fg(t.muted))),
-                Line::from(Span::styled(" Delegate via chat or", Style::default().fg(t.border_dim))),
-                Line::from(Span::styled(" Catalog [Ctrl-b 3].", Style::default().fg(t.border_dim))),
-            ]),
-            list_area,
-        );
-    } else {
-        let max_w = list_area.width as usize;
-        let mut lines: Vec<Line> = Vec::new();
-        let mut y_off: u16 = 0;
-
-        for (run_idx, r) in app.runs.iter().enumerate() {
-            if y_off + 2 > list_area.height {
-                break;
-            }
-            let rid = r["run_id"].as_str().unwrap_or("").to_string();
-            let bname = r["bundle_name"]
-                .as_str()
-                .or_else(|| r["bundle_id"].as_str())
-                .unwrap_or("bundle");
-            let st = r["status"].as_str().unwrap_or("queued");
-            let is_interactive = r["interactive"].as_bool() == Some(true);
-            let is_awaiting = st == "waiting" || awaiting_runs.contains(&rid);
-            let tasks = r["tasks"].as_array().cloned().unwrap_or_default();
-            let step_tasks: Vec<&Value> = tasks
-                .iter()
-                .filter(|tk| {
-                    tk["kind"].as_str() != Some("coordinator")
-                        && tk["step_id"].as_str() != Some("coordinator")
-                })
-                .collect();
-            let done_n = step_tasks
-                .iter()
-                .filter(|tk| matches!(tk["status"].as_str(), Some("passed" | "completed")))
-                .count();
-            let total_n = step_tasks.len();
-
-            let (icon, badge, col) = if is_interactive {
-                ("◔", "INTERACTIVE", t.warning)
-            } else if is_awaiting {
-                ("◔", "AWAITING INPUT", t.warning)
-            } else {
-                match st {
-                    "running" | "queued" => ("●", "running", t.accent),
-                    "completed" => ("✓", "complete", t.success),
-                    "failed" => ("✗", "failed", t.danger),
-                    "cancelled" => ("⊘", "cancelled", t.muted),
-                    _ => ("○", st, t.muted),
-                }
-            };
-
-            let progress = format!("{done_n}/{total_n}");
-            let name_budget = max_w.saturating_sub(3 + progress.len() + 1);
-            let short_name: String = bname.chars().take(name_budget).collect();
-            let pad = max_w.saturating_sub(3 + short_name.chars().count() + progress.len());
-
-            let is_sel = sidebar_focused && run_idx == app.orch_sidebar_idx;
-            if is_sel {
-                lines.push(Line::from(Span::styled(
-                    format!("▶{icon} {short_name}{}{progress}", " ".repeat(pad)),
-                    Style::default()
-                        .bg(t.select_bg)
-                        .fg(t.select_fg)
-                        .add_modifier(Modifier::BOLD),
-                )));
-            } else {
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {icon} "), Style::default().fg(col).add_modifier(Modifier::BOLD)),
-                    Span::styled(
-                        short_name,
-                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" ".repeat(pad)),
-                    Span::styled(progress, Style::default().fg(t.muted)),
-                ]));
-            }
-            let task_desc = r["task_summary"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let mut sub_spans = vec![
-                Span::raw("   "),
-                Span::styled(
-                    badge,
-                    Style::default().fg(col).add_modifier(if is_awaiting {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-                ),
-            ];
-            if let Some(td) = task_desc {
-                let avail = max_w.saturating_sub(3 + badge.chars().count() + 3);
-                if avail >= 3 {
-                    let short_td: String = td.chars().take(avail).collect();
-                    sub_spans.push(Span::styled(" · ", Style::default().fg(t.border_dim)));
-                    sub_spans.push(Span::styled(short_td, Style::default().fg(t.muted)));
-                }
-            }
-            lines.push(Line::from(sub_spans));
-
-            let row_rect = Rect::new(list_area.x, list_area.y + y_off, list_area.width, 2);
-            app.orch_sidebar_hitboxes.push((row_rect, run_idx, rid));
-            y_off = y_off.saturating_add(2);
-        }
-
-        f.render_widget(Paragraph::new(lines), list_area);
-    }
-
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "Click -> Coord • ^b s Hide",
-            Style::default().fg(t.border_dim),
-        ))),
-        chunks[2],
-    );
-}
-
-/// Tab 2: SEPARATE Execution Graph Tab — Herdr-style Left Sidebar (Bundles & Tasks tree)
-/// + Right 2D Visual Execution Graph / Live Agent Session Pane!
-fn draw_graph_tab(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let sidebar_w = if area.width >= 100 {
-        32
-    } else if area.width >= 72 {
-        26
-    } else {
-        22
-    };
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(sidebar_w), Constraint::Min(30)])
-        .split(area);
-
-    // 1. Left Sidebar (Herdr-style Bundles -> Tasks tree + clickable Cancel/Delete controls)
-    draw_graph_sidebar(f, cols[0], app);
-
-    // 2. Right Main Area: Either Live Agent Session Pane OR Actual 2D Execution Graph!
-    if app.graph_focus == GraphFocus::LiveAgentPane
-        && let Some(seat_id) = app.open_agent_seat_id.clone()
-    {
-        draw_live_agent_session_pane(f, cols[1], app, &seat_id);
-        return;
-    }
-
-    let t = app.theme;
-    let anim_mode = app.settings["animation_mode"]
-        .as_str()
-        .unwrap_or("smooth")
-        .to_string();
-    app.graph_hitboxes = render_visual_graph(
-        f,
-        cols[1],
-        app.graph.as_ref(),
-        app.selected_node_idx,
-        app.tick,
-        &anim_mode,
-        !app.nav_focused && app.graph_focus == GraphFocus::Canvas,
-        !app.run_stack.is_empty(),
-        t,
-    );
-}
-
-fn draw_graph_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let t = app.theme;
-    app.sidebar_hitboxes.clear();
-    app.sidebar_cancel_hitbox = None;
-    app.sidebar_delete_hitbox = None;
-
-    let sidebar_focused = !app.nav_focused && app.graph_focus == GraphFocus::Sidebar;
-    let border_col = if sidebar_focused {
-        t.accent
-    } else {
-        t.border_dim
-    };
-    let block = Block::default()
-        .title(format!(" Bundles ({}) ", app.runs.len()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_col));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if inner.width < 6 || inner.height < 3 {
-        return;
-    }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(2)])
-        .split(inner);
-    let list_area = chunks[0];
-    let footer_area = chunks[1];
-
-    let entries = app.build_sidebar_entries();
-    if entries.is_empty() {
-        let empty = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(" No bundle runs yet.", Style::default().fg(t.muted))),
-            Line::from(Span::styled(" Press [n] or open", Style::default().fg(t.muted))),
-            Line::from(Span::styled(" Catalog to launch.", Style::default().fg(t.muted))),
-        ]);
-        f.render_widget(empty, list_area);
-    } else {
-        if app.sidebar_selected_idx >= entries.len() {
-            app.sidebar_selected_idx = entries.len() - 1;
-        }
-        let view_h = list_area.height as usize;
-        if app.sidebar_selected_idx < app.sidebar_scroll {
-            app.sidebar_scroll = app.sidebar_selected_idx;
-        } else if app.sidebar_selected_idx >= app.sidebar_scroll + view_h {
-            app.sidebar_scroll = app.sidebar_selected_idx + 1 - view_h;
-        }
-
-        let max_w = list_area.width as usize;
-        let mut lines = Vec::with_capacity(view_h);
-        for (vis_row, (idx, entry)) in entries
-            .iter()
-            .enumerate()
-            .skip(app.sidebar_scroll)
-            .take(view_h)
-            .enumerate()
-        {
-            let row_rect = Rect::new(list_area.x, list_area.y + vis_row as u16, list_area.width, 1);
-            app.sidebar_hitboxes.push((row_rect, entry.clone()));
-
-            let is_cursor = sidebar_focused && idx == app.sidebar_selected_idx;
-            match entry {
-                SidebarEntry::Run {
-                    run_id,
-                    label,
-                    status,
-                    done_count,
-                    total_count,
-                    collapsed,
-                    ..
-                } => {
-                    let is_active_run = app.selected_run_id.as_deref() == Some(run_id.as_str());
-                    let fold = if *collapsed { "▶" } else { "▼" };
-                    let (sym, st_col) = match status.as_str() {
-                        "running" => ("●", t.accent),
-                        "waiting" => ("◔", t.warning),
-                        "completed" => ("✓", t.success),
-                        "failed" => ("✗", t.danger),
-                        "cancelled" => ("⊘", t.muted),
-                        _ => ("○", t.muted),
-                    };
-                    let progress = if *total_count > 0 {
-                        format!(" {done_count}/{total_count}")
-                    } else {
-                        String::new()
-                    };
-                    let prefix = format!("{fold} {sym} ");
-                    let budget = max_w
-                        .saturating_sub(prefix.chars().count() + progress.chars().count());
-                    let truncated: String = label.chars().take(budget).collect();
-                    let pad = max_w.saturating_sub(
-                        prefix.chars().count()
-                            + truncated.chars().count()
-                            + progress.chars().count(),
-                    );
-
-                    if is_cursor {
-                        lines.push(Line::from(Span::styled(
-                            format!("{prefix}{truncated}{}{progress}", " ".repeat(pad)),
-                            Style::default()
-                                .bg(t.select_bg)
-                                .fg(t.select_fg)
-                                .add_modifier(Modifier::BOLD),
-                        )));
-                    } else {
-                        let name_style = if is_active_run {
-                            Style::default().fg(t.text).add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(t.text)
-                        };
-                        lines.push(Line::from(vec![
-                            Span::styled(format!("{fold} "), Style::default().fg(t.muted)),
-                            Span::styled(format!("{sym} "), Style::default().fg(st_col)),
-                            Span::styled(truncated, name_style),
-                            Span::raw(" ".repeat(pad)),
-                            Span::styled(progress, Style::default().fg(t.muted)),
-                        ]));
-                    }
-                }
-                SidebarEntry::Task {
-                    label,
-                    status,
-                    tool_icon,
-                    seat_id,
-                    is_last,
-                    ..
-                } => {
-                    let is_open_seat = seat_id.is_some() && app.open_agent_seat_id == *seat_id;
-                    let branch = if *is_last { " └─ " } else { " ├─ " };
-                    let (sym, st_col) = match status.as_str() {
-                        "running" => (tool_icon.as_deref().unwrap_or("●"), t.accent),
-                        "waiting" => ("◔", t.warning),
-                        "passed" | "completed" => ("✓", t.success),
-                        "rejected" => ("↺", t.cycle),
-                        "failed" => ("✗", t.danger),
-                        "cancelled" => ("⊘", t.muted),
-                        _ => ("○", t.muted),
-                    };
-                    let prefix = format!("{branch}{sym} ");
-                    let budget = max_w.saturating_sub(prefix.chars().count());
-                    let truncated: String = label.chars().take(budget).collect();
-                    let pad = max_w.saturating_sub(prefix.chars().count() + truncated.chars().count());
-
-                    if is_cursor {
-                        lines.push(Line::from(Span::styled(
-                            format!("{prefix}{truncated}{}", " ".repeat(pad)),
-                            Style::default()
-                                .bg(t.select_bg)
-                                .fg(t.select_fg)
-                                .add_modifier(Modifier::BOLD),
-                        )));
-                    } else if is_open_seat {
-                        lines.push(Line::from(vec![
-                            Span::styled(branch, Style::default().fg(t.border_dim)),
-                            Span::styled(format!("{sym} "), Style::default().fg(st_col)),
-                            Span::styled(
-                                truncated,
-                                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                            ),
-                        ]));
-                    } else {
-                        lines.push(Line::from(vec![
-                            Span::styled(branch, Style::default().fg(t.border_dim)),
-                            Span::styled(format!("{sym} "), Style::default().fg(st_col)),
-                            Span::styled(truncated, Style::default().fg(t.muted)),
-                        ]));
-                    }
-                }
-            }
-        }
-        f.render_widget(Paragraph::new(lines), list_area);
-    }
-
-    // Sidebar 2-line footer with clickable [x] Cancel and [d] Delete buttons
-    let cancel_txt = "[x] Cancel";
-    let sep_txt = "  ";
-    let delete_txt = "[d] Delete";
-    let cw = cancel_txt.chars().count() as u16;
-    let sw = sep_txt.chars().count() as u16;
-    let dw = delete_txt.chars().count() as u16;
-    if footer_area.width >= cw + sw + dw {
-        app.sidebar_cancel_hitbox = Some(Rect::new(footer_area.x, footer_area.y, cw, 1));
-        app.sidebar_delete_hitbox =
-            Some(Rect::new(footer_area.x + cw + sw, footer_area.y, dw, 1));
-    }
-    let footer_lines = vec![
-        Line::from(vec![
-            Span::styled(cancel_txt, Style::default().fg(t.warning)),
-            Span::raw(sep_txt),
-            Span::styled(delete_txt, Style::default().fg(t.danger)),
-        ]),
-        Line::from(Span::styled(
-            "[Enter] Fold/Open  [→] Graph",
-            Style::default().fg(t.muted),
-        )),
-    ];
-    f.render_widget(Paragraph::new(footer_lines), footer_area);
-}
-
-fn draw_live_agent_session_pane(f: &mut Frame, area: Rect, app: &mut TuiApp, seat_id: &str) {
-    let t = app.theme;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(6)])
-        .split(area);
-
-    // Clickable action strip on top of the Live Agent Pane!
-    let mut x = rows[0].x;
-    let mut spans = Vec::new();
-    let back_txt = " ◀ Graph [Esc] ";
-    let bw = back_txt.chars().count() as u16;
-    app.agent_back_hitbox = Some(Rect::new(x, rows[0].y, bw, 1));
-    spans.push(Span::styled(
-        back_txt,
-        Style::default()
-            .bg(t.select_bg)
-            .fg(t.select_fg)
-            .add_modifier(Modifier::BOLD),
-    ));
-    x = x.saturating_add(bw);
-
-    let interactive_step = active_interactive_step_for_seat(app, seat_id);
-
-    let seat_short = seat_id.rsplit(':').next().unwrap_or(seat_id);
-    let label = format!(" Seat: {seat_short} │ ");
-    spans.push(Span::styled(
-        label.clone(),
-        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-    ));
-    x = x.saturating_add(label.chars().count() as u16);
-
-    if interactive_step.is_some() {
-        let fin_txt = " ✓ Finish [^f] ";
-        let fw = fin_txt.chars().count() as u16;
-        app.agent_finish_hitbox = Some(Rect::new(x, rows[0].y, fw, 1));
-        spans.push(Span::styled(
-            fin_txt,
-            Style::default()
-                .bg(t.success)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        ));
-        x = x.saturating_add(fw + 1);
-        spans.push(Span::raw(" "));
-    }
-
-    let toggle_txt = match app.agent_pane_view {
-        AgentPaneView::LivePty => "[PTY ^t]",
-        AgentPaneView::Transcript => "[Log ^t]",
-        AgentPaneView::Traces => "[Traces ^t]",
-    };
-    let tw = toggle_txt.chars().count() as u16;
-    app.agent_toggle_hitbox = Some(Rect::new(x, rows[0].y, tw, 1));
-    spans.push(Span::styled(toggle_txt, Style::default().fg(t.text)));
-    x = x.saturating_add(tw + 1);
-    spans.push(Span::raw(" "));
-
-    let takeover_txt = "[Restart ^o]";
-    let ow = takeover_txt.chars().count() as u16;
-    app.agent_takeover_hitbox = Some(Rect::new(x, rows[0].y, ow, 1));
-    spans.push(Span::styled(
-        takeover_txt,
-        Style::default().fg(t.success).add_modifier(Modifier::BOLD),
-    ));
-    x = x.saturating_add(ow + 1);
-    spans.push(Span::raw(" "));
-
-    let swap_txt = "[Swap ^s]";
-    let sw = swap_txt.chars().count() as u16;
-    app.agent_swap_hitbox = Some(Rect::new(x, rows[0].y, sw, 1));
-    spans.push(Span::styled(swap_txt, Style::default().fg(t.cycle)));
-    x = x.saturating_add(sw + 1);
-    spans.push(Span::raw(" "));
-
-    let copy_txt = "[Copy ^b y]";
-    let cyw = copy_txt.chars().count() as u16;
-    app.agent_copy_hitbox = Some(Rect::new(x, rows[0].y, cyw, 1));
-    spans.push(Span::styled(
-        copy_txt,
-        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-    ));
-
-    f.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
-
-    let pane_title = if let Some((_, ref step_id)) = interactive_step {
-        format!(
-            " Interactive Step '{step_id}': {seat_id} • Chat live, click [Finish Step ^f] when done "
-        )
-    } else {
-        format!(" Live Agent Session: {seat_id} • [Drag/^b y] Copy ")
-    };
-    let block = Block::default()
-        .title(pane_title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if app.nav_focused {
-            t.border_dim
-        } else if interactive_step.is_some() {
-            t.warning
-        } else {
-            t.accent
-        }));
-    let inner = block.inner(rows[1]);
-    app.last_pty_inner_size = (inner.width.max(20), inner.height.max(8));
-
-    match app.agent_pane_view {
-        AgentPaneView::LivePty => {
-            app.pty_inner_rect = Some(inner);
-            let sel = match (app.pty_select_anchor, app.pty_select_end) {
-                (Some(a), Some(b)) if a != b => Some((a, b)),
-                _ => None,
-            };
-            render_pty_screen(
-                f,
-                rows[1],
-                block,
-                app.pty_snapshot.as_ref(),
-                !app.nav_focused && app.pty_alive,
-                sel,
-                t,
-            );
-        }
-        AgentPaneView::Transcript => {
-            let mut lines = Vec::new();
-            for entry in &app.agent_transcripts {
-                let seq = entry["seq"].as_i64().unwrap_or(0);
-                let role = entry["role"].as_str().unwrap_or("assistant");
-                let ts = entry["timestamp"].as_str().unwrap_or("");
-                let col = match role {
-                    "assistant" => t.success,
-                    "user" => t.accent,
-                    "event" => t.cycle,
-                    _ => t.warning,
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("#{seq} [{role}] "),
-                        Style::default().fg(col).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(ts, Style::default().fg(t.muted)),
-                ]));
-                for l in entry["content_text"].as_str().unwrap_or("").lines() {
-                    lines.push(Line::from(format!("  {l}")));
-                }
-                lines.push(Line::from(""));
-            }
-            if lines.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  No persisted transcript entries for this Seat yet.",
-                    Style::default().fg(t.muted),
-                )));
-            }
-            f.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .scroll((app.agent_scroll, 0))
-                    .block(block),
-                rows[1],
-            );
-        }
-        AgentPaneView::Traces => {
-            let mut lines: Vec<Line> = Vec::new();
-            let seat_spans: Vec<&Value> = app
-                .traces
-                .iter()
-                .filter(|tr| tr["seat_id"].as_str() == Some(seat_id))
-                .collect();
-            if seat_spans.is_empty() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    format!("  No local OTel spans recorded yet for seat '{seat_id}'."),
-                    Style::default().fg(t.muted),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "  (Completed agent turns appear here with tokens, tools, model, and latency.)",
-                    Style::default().fg(t.border_dim),
-                )));
-            } else {
-                let total_in: u64 = seat_spans
-                    .iter()
-                    .filter_map(|s| s["input_tokens"].as_u64())
-                    .sum();
-                let total_out: u64 = seat_spans
-                    .iter()
-                    .filter_map(|s| s["output_tokens"].as_u64())
-                    .sum();
-                let total_lat: u64 = seat_spans
-                    .iter()
-                    .filter_map(|s| s["latency_ms"].as_u64())
-                    .sum();
-                let total_tools: u64 = seat_spans
-                    .iter()
-                    .filter_map(|s| s["attributes"]["tool_calls"].as_u64())
-                    .sum();
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("  Seat Summary: {} span(s)  │  ", seat_spans.len()),
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(
-                            "Tokens: {} in / {} out  │  Tools: {}  │  Latency: {}",
-                            format_compact_tokens(total_in),
-                            format_compact_tokens(total_out),
-                            if total_tools > 0 {
-                                total_tools.to_string()
-                            } else {
-                                "—".to_string()
-                            },
-                            format_duration_ms(total_lat)
-                        ),
-                        Style::default().fg(t.text),
-                    ),
-                ]));
-                lines.push(Line::from(""));
-                for tr in seat_spans {
-                    let st = tr["status"].as_str().unwrap_or("ok");
-                    let st_col = if st == "ok" { t.success } else { t.danger };
-                    let name = tr["name"].as_str().unwrap_or("span");
-                    let agent = tr["agent"].as_str().unwrap_or("-");
-                    let lat = tr["latency_ms"].as_u64().unwrap_or(0);
-                    let tin = tr["input_tokens"].as_u64().unwrap_or(0);
-                    let tout = tr["output_tokens"].as_u64().unwrap_or(0);
-                    let tools = tr["attributes"]["tool_calls"].as_u64().unwrap_or(0);
-                    let model = tr["attributes"]["model"].as_str().unwrap_or("-");
-                    let ts = tr["started_at"].as_str().unwrap_or("");
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("  [{st}] "),
-                            Style::default().fg(st_col).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("{name} "),
-                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(
-                                "({agent} / {model})  {}in/{}out  {}t  {}  ",
-                                format_compact_tokens(tin),
-                                format_compact_tokens(tout),
-                                tools,
-                                format_duration_ms(lat)
-                            ),
-                            Style::default().fg(t.accent),
-                        ),
-                        Span::styled(ts, Style::default().fg(t.muted)),
-                    ]));
-                    if let Some(tb) = tr["attributes"]["tool_breakdown"].as_object()
-                        && !tb.is_empty()
-                    {
-                        let summary: Vec<String> = tb
-                            .iter()
-                            .map(|(k, v)| {
-                                format!(
-                                    "{} {k}:{}",
-                                    tool_category_icon(k),
-                                    v.as_u64().unwrap_or(0)
-                                )
-                            })
-                            .collect();
-                        lines.push(Line::from(Span::styled(
-                            format!("       Tools: {}", summary.join("  ")),
-                            Style::default().fg(t.cycle),
-                        )));
-                    }
-                }
-            }
-            f.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .scroll((app.agent_scroll, 0))
-                    .block(block),
-                rows[1],
-            );
-        }
-    }
-}
-
-/// Tab 3: Bundle Catalog (Blueprint summary + `[v]` full Spec YAML viewer + `[r]` Rename!).
-fn draw_catalog_tab(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let t = app.theme;
-    app.catalog_blueprint_hitbox = None;
-    app.catalog_spec_hitbox = None;
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
-        .split(area);
-
-    let items: Vec<ListItem> = if app.bundles.is_empty() {
-        vec![
-            ListItem::new("  Catalog is empty."),
-            ListItem::new("  Import a bundle: lattice bundle import <file-or-url>"),
-            ListItem::new("  Or press [L] to load starter examples."),
-        ]
-    } else {
-        app.bundles
-            .iter()
-            .map(|b| {
-                let bid = b["bundle_id"].as_str().unwrap_or("");
-                let ver = b["version"].as_str().unwrap_or("");
-                let name = b["name"].as_str().unwrap_or("");
-                let is_def = b["is_default"].as_bool().unwrap_or(false)
-                    || app.settings["default_bundle"].as_str() == Some(bid);
-                let mut title_spans = vec![Span::styled(
-                    format!(" {name}"),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )];
-                if is_def {
-                    title_spans.push(Span::styled(
-                        "  ★ DEFAULT",
-                        Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-                    ));
-                }
-                ListItem::new(vec![
-                    Line::from(title_spans),
-                    Line::from(Span::styled(
-                        format!("   {bid}@{ver}"),
-                        Style::default().fg(t.muted),
-                    )),
-                ])
-            })
-            .collect()
-    };
-
-    let mut state = ListState::default();
-    if !app.bundles.is_empty() {
-        state.select(Some(app.selected_bundle_idx.min(app.bundles.len() - 1)));
-    }
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .title(" Catalog ([Enter] Run [r] Rename [s] Default [d] Delete) ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(if app.nav_focused {
-                    t.border_dim
-                } else {
-                    t.accent
-                })),
-        )
-        .highlight_style(Style::default().bg(t.select_bg).fg(t.select_fg));
-    f.render_stateful_widget(list, cols[0], &mut state);
-
-    let right_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(6)])
-        .split(cols[1]);
-
-    // Clickable sub-tab strip: [ Blueprint ]  [ Graph (g) ]  [ Spec YAML (v) ]
-    app.catalog_blueprint_hitbox = None;
-    app.catalog_graph_hitbox = None;
-    app.catalog_spec_hitbox = None;
-    let mut sx = right_rows[0].x.saturating_add(1);
-    let bp_lbl = " Blueprint ";
-    let gr_lbl = " Graph (g) ";
-    let sp_lbl = " Spec YAML (v) ";
-    let bp_w = bp_lbl.chars().count() as u16;
-    let gr_w = gr_lbl.chars().count() as u16;
-    let sp_w = sp_lbl.chars().count() as u16;
-    app.catalog_blueprint_hitbox = Some(Rect::new(sx, right_rows[0].y, bp_w, 1));
-    sx = sx.saturating_add(bp_w + 2);
-    app.catalog_graph_hitbox = Some(Rect::new(sx, right_rows[0].y, gr_w, 1));
-    sx = sx.saturating_add(gr_w + 2);
-    app.catalog_spec_hitbox = Some(Rect::new(sx, right_rows[0].y, sp_w, 1));
-
-    let pill_style = |active: bool| {
-        if active {
-            Style::default()
-                .bg(t.accent)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.muted)
-        }
-    };
-    let bp_style = pill_style(app.catalog_view == CatalogView::Blueprint);
-    let gr_style = pill_style(app.catalog_view == CatalogView::GraphPreview);
-    let sp_style = pill_style(app.catalog_view == CatalogView::SpecYaml);
-    let scroll_hint = match app.catalog_view {
-        CatalogView::SpecYaml => "  │  [PgUp/PgDn / Wheel] Scroll Spec",
-        CatalogView::GraphPreview => "  │  2D Preview • [Enter] Launch • [g/v/Tab] View",
-        CatalogView::Blueprint => "  │  [g] Graph Preview • [v] Spec YAML",
-    };
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(bp_lbl, bp_style),
-            Span::raw("  "),
-            Span::styled(gr_lbl, gr_style),
-            Span::raw("  "),
-            Span::styled(sp_lbl, sp_style),
-            Span::styled(scroll_hint, Style::default().fg(t.border_dim)),
-        ])),
-        right_rows[0],
-    );
-
-    if app.catalog_view == CatalogView::GraphPreview {
-        let preview_graph = app
-            .selected_bundle_detail
-            .as_ref()
-            .and_then(synthesize_preview_graph);
-        let _ = render_visual_graph(
-            f,
-            right_rows[1],
-            preview_graph.as_ref(),
-            usize::MAX,
-            0,
-            "off",
-            false,
-            false,
-            t,
-        );
-        return;
-    }
-
-    if app.catalog_view == CatalogView::SpecYaml {
-        let mut yaml_lines: Vec<Line> = Vec::new();
-        if let Some(yaml_src) = app
-            .selected_bundle_detail
-            .as_ref()
-            .and_then(|d| d["source_yaml"].as_str())
-        {
-            for (idx, raw_line) in yaml_src.lines().enumerate() {
-                let lno = format!("{:>3} │ ", idx + 1);
-                let trimmed = raw_line.trim_start();
-                let line_style = if trimmed.starts_with('#') {
-                    Style::default().fg(t.muted)
-                } else if !raw_line.starts_with(' ') && raw_line.contains(':') {
-                    Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
-                } else if trimmed.starts_with("instructions:")
-                    || trimmed.starts_with("completion_criteria:")
-                    || trimmed.starts_with("harness:")
-                    || trimmed.starts_with("model:")
-                    || trimmed.starts_with("reasoning_effort:")
-                    || trimmed.starts_with("delegates:")
-                {
-                    Style::default().fg(t.success).add_modifier(Modifier::BOLD)
-                } else if let Some((k, v)) = raw_line.split_once(':')
-                    && !trimmed.starts_with("- ")
-                {
-                    yaml_lines.push(Line::from(vec![
-                        Span::styled(lno, Style::default().fg(t.border_dim)),
-                        Span::styled(format!("{k}:"), Style::default().fg(t.accent)),
-                        Span::styled(v.to_string(), Style::default().fg(t.text)),
-                    ]));
-                    continue;
-                } else {
-                    Style::default().fg(t.text)
-                };
-                yaml_lines.push(Line::from(vec![
-                    Span::styled(lno, Style::default().fg(t.border_dim)),
-                    Span::styled(raw_line.to_string(), line_style),
-                ]));
-            }
-        } else if let Some(def) = app
-            .selected_bundle_detail
-            .as_ref()
-            .and_then(|d| d.get("definition"))
-        {
-            let pretty = serde_json::to_string_pretty(def).unwrap_or_default();
-            for (idx, raw_line) in pretty.lines().enumerate() {
-                yaml_lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{:>3} │ ", idx + 1),
-                        Style::default().fg(t.border_dim),
-                    ),
-                    Span::styled(raw_line.to_string(), Style::default().fg(t.text)),
-                ]));
-            }
-        } else {
-            yaml_lines.push(Line::from(Span::styled(
-                "  Select a bundle to inspect its full specification YAML.",
-                Style::default().fg(t.muted),
-            )));
-        }
-
-        let title = if let Some(b) = app.bundles.get(app.selected_bundle_idx) {
-            format!(
-                " Bundle Spec YAML: {}@{} (line +{}) ",
-                b["bundle_id"].as_str().unwrap_or(""),
-                b["version"].as_str().unwrap_or(""),
-                app.catalog_spec_scroll + 1
-            )
-        } else {
-            " Bundle Spec YAML ".to_string()
-        };
-        f.render_widget(
-            Paragraph::new(yaml_lines)
-                .scroll((app.catalog_spec_scroll, 0))
-                .block(
-                    Block::default()
-                        .title(title)
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent)),
-                ),
-            right_rows[1],
-        );
-        return;
-    }
-
-    let mut lines: Vec<Line> = Vec::new();
-    if let Some(b) = app.bundles.get(app.selected_bundle_idx) {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{}  ({}@{})",
-                b["name"].as_str().unwrap_or(""),
-                b["bundle_id"].as_str().unwrap_or(""),
-                b["version"].as_str().unwrap_or(""),
-            ),
-            Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(format!(
-            "Description: {}",
-            b["description"].as_str().unwrap_or("")
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Invocation Criteria:",
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(format!(
-            "  {}",
-            b["invocation_criteria"].as_str().unwrap_or("").trim()
-        )));
-
-        if let Some(tags) = b["tags"].as_array() {
-            let tstr: Vec<&str> = tags.iter().filter_map(|tg| tg.as_str()).collect();
-            lines.push(Line::from(""));
-            lines.push(Line::from(format!("Tags: {}", tstr.join(", "))));
-        }
-
-        if let Some(def) = app
-            .selected_bundle_detail
-            .as_ref()
-            .and_then(|d| d.get("definition"))
-        {
-            if let Some(roles) = def["roles"].as_object() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "Roles (Harness / Model / Effort):",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )));
-                for (rname, rdef) in roles {
-                    let h = rdef["harness"].as_str().unwrap_or("codex");
-                    let m = rdef["model"].as_str().unwrap_or("default");
-                    let effort = rdef["reasoning_effort"]
-                        .as_str()
-                        .map(|e| format!(" ({e})"))
-                        .unwrap_or_default();
-                    let fs_perm = rdef["permissions"]["filesystem"]
-                        .as_str()
-                        .unwrap_or("read_only");
-                    let del_summary = rdef
-                        .get("delegates")
-                        .and_then(|v| v.as_object())
-                        .filter(|d| !d.is_empty())
-                        .map(|d| {
-                            let parts: Vec<String> = d
-                                .iter()
-                                .map(|(dr, cfg)| {
-                                    let mp = cfg
-                                        .get("max_parallel")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(4);
-                                    format!("{dr}×{mp}")
-                                })
-                                .collect();
-                            format!("  delegates=[{}]", parts.join(", "))
-                        })
-                        .unwrap_or_default();
-                    lines.push(Line::from(format!(
-                        "  • {rname:<11} {h} · {m}{effort}  [{fs_perm}]{del_summary}"
-                    )));
-                }
-            }
-            if let Some(steps) = def["graph"]["steps"].as_object() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "Graph Steps (entry={}):",
-                        def["graph"]["entry"].as_str().unwrap_or("")
-                    ),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )));
-                for (sid, sdef) in steps {
-                    let kind = sdef["kind"].as_str().unwrap_or("agent");
-                    lines.push(Line::from(format!("  • {sid:<18} <{kind}>")));
-                }
-            }
-        }
-
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "[Enter] Launch • [g] Graph • [v] Spec YAML • [s] Default • [r] Rename • [d] Delete",
-            Style::default().fg(t.success),
-        )));
-    }
-
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .title(" Bundle Blueprint ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.border_dim)),
-            ),
-        right_rows[1],
-    );
-}
-
-/// Builds a static preview `BundleGraphSnapshot` JSON directly from a registered bundle's
-/// canonical `definition` so Catalog `[g]` renders the exact 2D execution topology before launch.
-fn synthesize_preview_graph(detail: &Value) -> Option<Value> {
-    let def = detail.get("definition")?;
-    let graph = def.get("graph")?;
-    let entry = graph["entry"].as_str().unwrap_or("").to_string();
-    let steps = graph["steps"].as_object()?;
-    let bundle_id = def["metadata"]["id"]
-        .as_str()
-        .or_else(|| detail["bundle_id"].as_str())
-        .unwrap_or("bundle");
-    let bundle_ver = def["metadata"]["version"]
-        .as_str()
-        .or_else(|| detail["version"].as_str())
-        .unwrap_or("1.0.0");
-
-    let mut nodes: Vec<Value> = Vec::new();
-    let mut edges: Vec<Value> = Vec::new();
-    let mut cycle_guards: Vec<Value> = Vec::new();
-
-    for (sid, sdef) in steps {
-        let kind = sdef["kind"].as_str().unwrap_or("agent");
-        let seat = sdef["seat"].as_str().map(String::from);
-        // Always push the top-level step node (required by render_visual_graph for parallel fork/join!)
-        nodes.push(json!({
-            "step_id": sid,
-            "branch_id": "",
-            "kind": kind,
-            "status": "pending",
-            "seat_id": seat,
-            "child_run_id": Value::Null,
-            "attempt_count": 0,
-        }));
-        if kind == "parallel"
-            && let Some(branches) = sdef.get("branches").and_then(|v| v.as_object())
-        {
-            for (bid, bdef) in branches {
-                let bkind = bdef["kind"].as_str().unwrap_or("agent");
-                let bseat = bdef["seat"].as_str().map(String::from);
-                nodes.push(json!({
-                    "step_id": sid,
-                    "branch_id": bid,
-                    "kind": bkind,
-                    "status": "pending",
-                    "seat_id": bseat,
-                    "child_run_id": Value::Null,
-                    "attempt_count": 0,
-                }));
-            }
-        }
-
-        if let Some(trans) = sdef.get("transitions").and_then(|v| v.as_object()) {
-            for (trigger, target_val) in trans {
-                let (to_step, max_iter, on_exh) = match target_val {
-                    Value::String(s) => (s.clone(), None, None),
-                    Value::Object(m) => {
-                        let t = m
-                            .get("target")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let mi = m.get("max_iterations").and_then(|v| v.as_i64());
-                        let oe = m.get("on_exhausted").and_then(|v| v.as_str()).map(String::from);
-                        (t, mi, oe)
-                    }
-                    _ => continue,
-                };
-                if to_step.is_empty() || to_step.starts_with('$') {
-                    continue;
-                }
-                let is_cycle = max_iter.is_some();
-                edges.push(json!({
-                    "from_step_id": sid,
-                    "trigger": trigger,
-                    "to_step_id": to_step,
-                    "is_cycle": is_cycle,
-                }));
-                if let Some(mi) = max_iter {
-                    cycle_guards.push(json!({
-                        "source_step_id": sid,
-                        "trigger": trigger,
-                        "target_step_id": to_step,
-                        "iterations": 0,
-                        "max_iterations": mi,
-                        "on_exhausted": on_exh.unwrap_or_else(|| "$escalate".to_string()),
-                    }));
-                }
-            }
-        }
-    }
-
-    Some(json!({
-        "run_id": "preview",
-        "bundle_id": bundle_id,
-        "bundle_version": bundle_ver,
-        "run_status": "preview",
-        "entry_step_id": entry,
-        "nodes": nodes,
-        "edges": edges,
-        "cycle_guards": cycle_guards,
-    }))
-}
-
-struct BundleMetricRow {
-    bundle_id: String,
-    bundle_name: String,
-    run_ids: HashSet<String>,
-    active_runs: usize,
-    failed_runs: usize,
-    agent_turns: usize,
-    ok_turns: usize,
-    input_tokens: u64,
-    output_tokens: u64,
-    cached_input_tokens: u64,
-    tool_calls: u64,
-    total_latency_ms: u64,
-    max_latency_ms: u64,
-    wall_latency_sum_ms: u64,
-    wall_latency_count: usize,
-    cost_usd: Option<f64>,
-}
-
-impl BundleMetricRow {
-    fn total_tokens(&self) -> u64 {
-        self.input_tokens.saturating_add(self.output_tokens)
-    }
-
-    fn avg_latency_ms(&self) -> u64 {
-        if self.wall_latency_count > 0 {
-            self.wall_latency_sum_ms / self.wall_latency_count as u64
-        } else if self.agent_turns > 0 {
-            self.total_latency_ms / self.agent_turns as u64
-        } else {
-            0
-        }
-    }
-}
-
-struct RunMetricRow {
-    run_id: String,
-    bundle_name: String,
-    task_summary: String,
-    created_at: String,
-    date_key: String,
-    time_hhmm: String,
-    status: String,
-    agent_turns: usize,
-    input_tokens: u64,
-    output_tokens: u64,
-    tool_calls: u64,
-    total_latency_ms: u64,
-    wall_latency_ms: Option<u64>,
-}
-
-impl RunMetricRow {
-    fn total_tokens(&self) -> u64 {
-        self.input_tokens.saturating_add(self.output_tokens)
-    }
-
-    fn display_latency_ms(&self) -> u64 {
-        if let Some(w) = self.wall_latency_ms {
-            w
-        } else if self.agent_turns > 0 {
-            self.total_latency_ms / self.agent_turns as u64
-        } else {
-            0
-        }
-    }
-
-    fn label_with_task(&self) -> String {
-        if self.task_summary.is_empty() {
-            self.bundle_name.clone()
-        } else {
-            format!("{} · {}", self.bundle_name, self.task_summary)
-        }
-    }
-}
-
-fn split_rfc3339_date_time(ts: &str) -> (String, String) {
-    // Expects e.g. "2026-12-11T17:18:43Z" -> ("2026-12-11", "17:18")
-    if let Some((d, rest)) = ts.split_once('T') {
-        let hhmm: String = rest.chars().take(5).collect();
-        (d.to_string(), hhmm)
-    } else if ts.len() >= 10 {
-        (ts[..10].to_string(), "--:--".to_string())
-    } else {
-        ("Unknown".to_string(), "--:--".to_string())
-    }
-}
-
-struct AgentSpanRow {
-    run_id: String,
-    run_time_hhmm: String,
-    bundle_name: String,
-    task_summary: String,
-    step_label: String,
-    agent: String,
-    model: Option<String>,
-    status: String,
-    input_tokens: u64,
-    output_tokens: u64,
-    tool_calls: u64,
-    latency_ms: u64,
-    started_at: String,
-}
-
-impl AgentSpanRow {
-    fn total_tokens(&self) -> u64 {
-        self.input_tokens.saturating_add(self.output_tokens)
-    }
-}
-
-struct MetricsDashboardData {
-    runs: Vec<RunMetricRow>,
-    bundles: Vec<BundleMetricRow>,
-    scope_label: String,
-    selected_run_id: Option<String>,
-    total_in: u64,
-    total_out: u64,
-    total_cached: u64,
-    total_tools: u64,
-    tool_breakdown: Vec<(String, u64)>,
-    harness_tokens: Vec<(String, u64, usize)>,
-    avg_latency_ms: u64,
-    max_latency_ms: u64,
-    p95_latency_ms: u64,
-    run_count: usize,
-    active_runs: usize,
-    agent_turns: usize,
-    ok_turns: usize,
-    cost_usd: Option<f64>,
-    live_tasks: Vec<(String, String, String)>,
-    ledger: Vec<AgentSpanRow>,
-}
-
-fn format_compact_tokens(n: u64) -> String {
-    if n >= 1_000_000_000 {
-        format!("{:.2}B", n as f64 / 1_000_000_000.0)
-    } else if n >= 1_000_000 {
-        format!("{:.2}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}K", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
-fn format_duration_ms(ms: u64) -> String {
-    if ms >= 3_600_000 {
-        let h = ms / 3_600_000;
-        let m = (ms % 3_600_000) / 60_000;
-        format!("{h}h {m:02}m")
-    } else if ms >= 60_000 {
-        let m = ms / 60_000;
-        let s = (ms % 60_000) / 1_000;
-        format!("{m}m {s:02}s")
-    } else if ms >= 1_000 {
-        format!("{:.1}s", ms as f64 / 1_000.0)
-    } else {
-        format!("{ms}ms")
-    }
-}
-
-fn tool_category_icon(kind: &str) -> &'static str {
-    match kind {
-        "bash" | "shell" => "⚙",
-        "search" | "grep" | "glob" => "◎",
-        "read" | "view" => "≡",
-        "edit" | "write" => "✎",
-        "mcp" => "✦",
-        "lattice" => "◈",
-        _ => "•",
-    }
-}
-
-fn compact_model_label(model: &str) -> String {
-    let base = model.rsplit('/').next().unwrap_or(model);
-    let base = base.rsplit('.').next().unwrap_or(base);
-    base.strip_prefix("gemini-4-")
-        .or_else(|| base.strip_prefix("claude-"))
-        .unwrap_or(base)
-        .to_string()
-}
-
-fn unicode_bar(val: u64, max: u64, width: usize) -> (String, String) {
-    if width == 0 {
-        return (String::new(), String::new());
-    }
-    let filled = if max == 0 || val == 0 {
-        0
-    } else {
-        (((val as f64 / max as f64) * width as f64).round() as usize).clamp(1, width)
-    };
-    ("█".repeat(filled), "░".repeat(width - filled))
-}
-
-fn resolve_bundle_display_name(app: &TuiApp, bundle_id: &str) -> String {
-    if let Some(b) = app
-        .bundles
-        .iter()
-        .find(|b| b["bundle_id"].as_str() == Some(bundle_id))
-        && let Some(nm) = b["name"].as_str().filter(|s| !s.is_empty())
-    {
-        return nm.to_string();
-    }
-    if let Some(r) = app
-        .runs
-        .iter()
-        .find(|r| r["bundle_id"].as_str() == Some(bundle_id))
-        && let Some(nm) = r["bundle_name"].as_str().filter(|s| !s.is_empty())
-    {
-        return nm.to_string();
-    }
-    bundle_id
-        .strip_prefix("user.")
-        .or_else(|| bundle_id.strip_prefix("lattice."))
-        .unwrap_or(bundle_id)
-        .to_string()
-}
-
-fn compute_metrics_dashboard(app: &TuiApp) -> MetricsDashboardData {
-    let mut bundle_map: BTreeMap<String, BundleMetricRow> = BTreeMap::new();
-    let mut run_map: HashMap<String, RunMetricRow> = HashMap::new();
-
-    // Seed from known runs (captures created_at timestamp + 1-2 word task_summary + live status)
-    for r in &app.runs {
-        let bid = r["bundle_id"].as_str().unwrap_or("unknown").to_string();
-        let rid = r["run_id"].as_str().unwrap_or("").to_string();
-        let st = r["status"].as_str().unwrap_or("completed").to_string();
-        let bname = resolve_bundle_display_name(app, &bid);
-        let task_summary = r["task_summary"]
-            .as_str()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let created_at = r["created_at"].as_str().unwrap_or("").to_string();
-        let (date_key, time_hhmm) = split_rfc3339_date_time(&created_at);
-
-        if !rid.is_empty() {
-            run_map.insert(
-                rid.clone(),
-                RunMetricRow {
-                    run_id: rid.clone(),
-                    bundle_name: bname.clone(),
-                    task_summary,
-                    created_at,
-                    date_key,
-                    time_hhmm,
-                    status: st.clone(),
-                    agent_turns: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    tool_calls: 0,
-                    total_latency_ms: 0,
-                    wall_latency_ms: None,
-                },
-            );
-        }
-
-        let row = bundle_map.entry(bid.clone()).or_insert_with(|| BundleMetricRow {
-            bundle_name: bname,
-            bundle_id: bid,
-            run_ids: HashSet::new(),
-            active_runs: 0,
-            failed_runs: 0,
-            agent_turns: 0,
-            ok_turns: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            cached_input_tokens: 0,
-            tool_calls: 0,
-            total_latency_ms: 0,
-            max_latency_ms: 0,
-            wall_latency_sum_ms: 0,
-            wall_latency_count: 0,
-            cost_usd: None,
-        });
-        if !rid.is_empty() {
-            row.run_ids.insert(rid);
-        }
-        if matches!(st.as_str(), "running" | "queued" | "waiting") {
-            row.active_runs += 1;
-        } else if st == "failed" {
-            row.failed_runs += 1;
-        }
-    }
-
-    // Fold all persisted traces into per-bundle AND per-run aggregates
-    for tr in &app.traces {
-        let bid = tr["bundle_id"].as_str().unwrap_or("unknown").to_string();
-        let rid = tr["run_id"].as_str().unwrap_or("").to_string();
-        let kind = tr["kind"].as_str().unwrap_or("");
-        let bname = resolve_bundle_display_name(app, &bid);
-        let started_at = tr["started_at"].as_str().unwrap_or("").to_string();
-        let lat = tr["latency_ms"].as_u64().unwrap_or(0);
-
-        if !rid.is_empty() {
-            let rrow = run_map.entry(rid.clone()).or_insert_with(|| {
-                let (date_key, time_hhmm) = split_rfc3339_date_time(&started_at);
-                RunMetricRow {
-                    run_id: rid.clone(),
-                    bundle_name: bname.clone(),
-                    task_summary: String::new(),
-                    created_at: started_at.clone(),
-                    date_key,
-                    time_hhmm,
-                    status: "completed".to_string(),
-                    agent_turns: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    tool_calls: 0,
-                    total_latency_ms: 0,
-                    wall_latency_ms: None,
-                }
-            });
-            if rrow.created_at.is_empty() && !started_at.is_empty() {
-                let (dk, hh) = split_rfc3339_date_time(&started_at);
-                rrow.created_at = started_at.clone();
-                rrow.date_key = dk;
-                rrow.time_hhmm = hh;
-            }
-            if kind == "bundle" {
-                rrow.wall_latency_ms = Some(lat);
-            } else if kind == "agent" {
-                rrow.agent_turns += 1;
-                rrow.input_tokens = rrow
-                    .input_tokens
-                    .saturating_add(tr["input_tokens"].as_u64().unwrap_or(0));
-                rrow.output_tokens = rrow
-                    .output_tokens
-                    .saturating_add(tr["output_tokens"].as_u64().unwrap_or(0));
-                rrow.tool_calls = rrow
-                    .tool_calls
-                    .saturating_add(tr["attributes"]["tool_calls"].as_u64().unwrap_or(0));
-                rrow.total_latency_ms = rrow.total_latency_ms.saturating_add(lat);
-            }
-        }
-
-        let row = bundle_map.entry(bid.clone()).or_insert_with(|| BundleMetricRow {
-            bundle_name: bname,
-            bundle_id: bid,
-            run_ids: HashSet::new(),
-            active_runs: 0,
-            failed_runs: 0,
-            agent_turns: 0,
-            ok_turns: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            cached_input_tokens: 0,
-            tool_calls: 0,
-            total_latency_ms: 0,
-            max_latency_ms: 0,
-            wall_latency_sum_ms: 0,
-            wall_latency_count: 0,
-            cost_usd: None,
-        });
-        if !rid.is_empty() {
-            row.run_ids.insert(rid);
-        }
-        if kind == "bundle" {
-            row.wall_latency_sum_ms = row.wall_latency_sum_ms.saturating_add(lat);
-            row.wall_latency_count += 1;
-            continue;
-        }
-        if kind != "agent" {
-            continue;
-        }
-        row.agent_turns += 1;
-        if tr["status"].as_str() == Some("ok") {
-            row.ok_turns += 1;
-        }
-        row.input_tokens = row
-            .input_tokens
-            .saturating_add(tr["input_tokens"].as_u64().unwrap_or(0));
-        row.output_tokens = row
-            .output_tokens
-            .saturating_add(tr["output_tokens"].as_u64().unwrap_or(0));
-        row.cached_input_tokens = row
-            .cached_input_tokens
-            .saturating_add(tr["attributes"]["cached_input_tokens"].as_u64().unwrap_or(0));
-        row.tool_calls = row
-            .tool_calls
-            .saturating_add(tr["attributes"]["tool_calls"].as_u64().unwrap_or(0));
-        row.total_latency_ms = row.total_latency_ms.saturating_add(lat);
-        row.max_latency_ms = row.max_latency_ms.max(lat);
-        if let Some(c) = tr["cost_usd"].as_f64() {
-            row.cost_usd = Some(row.cost_usd.unwrap_or(0.0) + c);
-        }
-    }
-
-    // Always order timestamp-grouped runs newest-first (created_at DESC)
-    let mut runs: Vec<RunMetricRow> = run_map.into_values().collect();
-    runs.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| b.run_id.cmp(&a.run_id))
-    });
-
-    // Quick lookup for run metadata when building ledger rows
-    let run_meta: HashMap<String, (String, String)> = runs
-        .iter()
-        .map(|r| (r.run_id.clone(), (r.time_hhmm.clone(), r.task_summary.clone())))
-        .collect();
-
-    let mut bundles: Vec<BundleMetricRow> = bundle_map.into_values().collect();
-    match app.metrics_sort {
-        MetricsSort::Tokens => {
-            bundles.sort_by(|a, b| b.total_tokens().cmp(&a.total_tokens()));
-        }
-        MetricsSort::Latency => {
-            bundles.sort_by(|a, b| b.max_latency_ms.cmp(&a.max_latency_ms));
-        }
-        MetricsSort::ToolCalls => {
-            bundles.sort_by(|a, b| b.tool_calls.cmp(&a.tool_calls));
-        }
-        MetricsSort::Recent => {
-            bundles.sort_by(|a, b| {
-                b.active_runs
-                    .cmp(&a.active_runs)
-                    .then(b.total_tokens().cmp(&a.total_tokens()))
-            });
-        }
-    }
-
-    let (selected_run_id, selected_bundle_id, scope_label) = match app.metrics_group_by {
-        MetricsGroupBy::ByRun => {
-            if app.metrics_bundle_idx > 0
-                && let Some(r) = runs.get(app.metrics_bundle_idx - 1)
-            {
-                let lbl = format!("{} · {}", r.time_hhmm, r.label_with_task());
-                (Some(r.run_id.clone()), None, lbl)
-            } else {
-                (None, None, "All Runs".to_string())
-            }
-        }
-        MetricsGroupBy::ByBundle => {
-            if app.metrics_bundle_idx > 0
-                && let Some(b) = bundles.get(app.metrics_bundle_idx - 1)
-            {
-                (None, Some(b.bundle_id.clone()), b.bundle_name.clone())
-            } else {
-                (None, None, "All Bundles".to_string())
-            }
-        }
-    };
-
-    let mut total_in = 0u64;
-    let mut total_out = 0u64;
-    let mut total_cached = 0u64;
-    let mut total_tools = 0u64;
-    let mut tool_map: HashMap<String, u64> = HashMap::new();
-    let mut harness_map: HashMap<String, (u64, usize)> = HashMap::new();
-    let mut latencies: Vec<u64> = Vec::new();
-    let mut scoped_runs: HashSet<String> = HashSet::new();
-    let mut active_runs = 0usize;
-    let mut agent_turns = 0usize;
-    let mut ok_turns = 0usize;
-    let mut cost_sum = 0.0f64;
-    let mut any_cost = false;
-    let mut ledger: Vec<AgentSpanRow> = Vec::new();
-    let mut live_tasks: Vec<(String, String, String)> = Vec::new();
-
-    for r in &app.runs {
-        let bid = r["bundle_id"].as_str().unwrap_or("unknown");
-        let rid = r["run_id"].as_str().unwrap_or("");
-        if let Some(ref f_rid) = selected_run_id
-            && rid != f_rid
-        {
-            continue;
-        }
-        if let Some(ref f_bid) = selected_bundle_id
-            && bid != f_bid
-        {
-            continue;
-        }
-        if !rid.is_empty() {
-            scoped_runs.insert(rid.to_string());
-        }
-        let st = r["status"].as_str().unwrap_or("");
-        if matches!(st, "running" | "queued" | "waiting") {
-            active_runs += 1;
-            let bname = resolve_bundle_display_name(app, bid);
-            let ts = r["task_summary"].as_str().map(str::trim).unwrap_or("");
-            let full_bname = if ts.is_empty() {
-                bname
-            } else {
-                format!("{bname} · {ts}")
-            };
-            if let Some(tasks) = r["tasks"].as_array() {
-                for tk in tasks {
-                    if tk["status"].as_str() == Some("running")
-                        && tk["kind"].as_str() != Some("coordinator")
-                    {
-                        let step_lbl = tk["label"]
-                            .as_str()
-                            .or_else(|| tk["step_id"].as_str())
-                            .unwrap_or("step")
-                            .to_string();
-                        let t_icon = tk["active_tool_icon"].as_str().unwrap_or("●");
-                        let t_name = tk["active_tool"].as_str().unwrap_or("running");
-                        live_tasks.push((full_bname.clone(), step_lbl, format!("{t_icon} {t_name}")));
-                    }
-                }
-            }
-        }
-    }
-
-    for tr in &app.traces {
-        if tr["kind"].as_str() != Some("agent") {
-            continue;
-        }
-        let bid = tr["bundle_id"].as_str().unwrap_or("unknown").to_string();
-        let rid = tr["run_id"].as_str().unwrap_or("").to_string();
-        if let Some(ref f_rid) = selected_run_id
-            && &rid != f_rid
-        {
-            continue;
-        }
-        if let Some(ref f_bid) = selected_bundle_id
-            && &bid != f_bid
-        {
-            continue;
-        }
-        if !rid.is_empty() {
-            scoped_runs.insert(rid.clone());
-        }
-        let tin = tr["input_tokens"].as_u64().unwrap_or(0);
-        let tout = tr["output_tokens"].as_u64().unwrap_or(0);
-        let lat = tr["latency_ms"].as_u64().unwrap_or(0);
-        let attrs = &tr["attributes"];
-        let cached = attrs["cached_input_tokens"].as_u64().unwrap_or(0);
-        let tools = attrs["tool_calls"].as_u64().unwrap_or(0);
-        let status = tr["status"].as_str().unwrap_or("ok").to_string();
-        let agent = tr["agent"].as_str().unwrap_or("-").to_string();
-        let model = attrs["model"].as_str().map(String::from);
-
-        agent_turns += 1;
-        if status == "ok" {
-            ok_turns += 1;
-        }
-        total_in = total_in.saturating_add(tin);
-        total_out = total_out.saturating_add(tout);
-        total_cached = total_cached.saturating_add(cached);
-        total_tools = total_tools.saturating_add(tools);
-        latencies.push(lat);
-        if let Some(c) = tr["cost_usd"].as_f64() {
-            cost_sum += c;
-            any_cost = true;
-        }
-        if let Some(tb) = attrs["tool_breakdown"].as_object() {
-            for (k, v) in tb {
-                *tool_map.entry(k.clone()).or_insert(0) += v.as_u64().unwrap_or(0);
-            }
-        }
-        let hkey = match &model {
-            Some(m) if !m.is_empty() => format!("{agent}/{}", compact_model_label(m)),
-            _ => agent.clone(),
-        };
-        let he = harness_map.entry(hkey).or_insert((0, 0));
-        he.0 = he.0.saturating_add(tin.saturating_add(tout));
-        he.1 += 1;
-
-        let step_id = attrs["step_id"].as_str().unwrap_or("step");
-        let branch_id = attrs["branch_id"].as_str().unwrap_or("");
-        let role = attrs["role"].as_str().unwrap_or("");
-        let step_label = if !branch_id.is_empty() {
-            format!("{step_id}.{branch_id}")
-        } else if !role.is_empty() && role != step_id {
-            format!("{step_id} · {role}")
-        } else {
-            step_id.to_string()
-        };
-        let started_at = tr["started_at"].as_str().unwrap_or("").to_string();
-        let (run_time_hhmm, task_summary) = run_meta
-            .get(&rid)
-            .cloned()
-            .unwrap_or_else(|| (split_rfc3339_date_time(&started_at).1, String::new()));
-
-        ledger.push(AgentSpanRow {
-            run_id: rid,
-            run_time_hhmm,
-            bundle_name: resolve_bundle_display_name(app, &bid),
-            task_summary,
-            step_label,
-            agent,
-            model,
-            status,
-            input_tokens: tin,
-            output_tokens: tout,
-            tool_calls: tools,
-            latency_ms: lat,
-            started_at,
-        });
-    }
-
-    match app.metrics_sort {
-        MetricsSort::Tokens => ledger.sort_by(|a, b| b.total_tokens().cmp(&a.total_tokens())),
-        MetricsSort::Latency => ledger.sort_by(|a, b| b.latency_ms.cmp(&a.latency_ms)),
-        MetricsSort::ToolCalls => ledger.sort_by(|a, b| b.tool_calls.cmp(&a.tool_calls)),
-        MetricsSort::Recent => ledger.sort_by(|a, b| b.started_at.cmp(&a.started_at)),
-    }
-
-    let avg_latency_ms = if !latencies.is_empty() {
-        latencies.iter().sum::<u64>() / latencies.len() as u64
-    } else {
-        0
-    };
-    latencies.sort_unstable();
-    let max_latency_ms = latencies.last().copied().unwrap_or(0);
-    let p95_latency_ms = if latencies.is_empty() {
-        0
-    } else {
-        let idx = ((latencies.len() as f64 * 0.95).ceil() as usize)
-            .saturating_sub(1)
-            .min(latencies.len() - 1);
-        latencies[idx]
-    };
-
-    let mut tool_breakdown: Vec<(String, u64)> = tool_map.into_iter().collect();
-    tool_breakdown.sort_by(|a, b| b.1.cmp(&a.1));
-
-    let mut harness_tokens: Vec<(String, u64, usize)> = harness_map
-        .into_iter()
-        .map(|(k, (tok, n))| (k, tok, n))
-        .collect();
-    harness_tokens.sort_by(|a, b| b.1.cmp(&a.1));
-
-    MetricsDashboardData {
-        runs,
-        bundles,
-        scope_label,
-        selected_run_id,
-        total_in,
-        total_out,
-        total_cached,
-        total_tools,
-        tool_breakdown,
-        harness_tokens,
-        avg_latency_ms,
-        max_latency_ms,
-        p95_latency_ms,
-        run_count: scoped_runs.len(),
-        active_runs,
-        agent_turns,
-        ok_turns,
-        cost_usd: if any_cost { Some(cost_sum) } else { None },
-        live_tasks,
-        ledger,
-    }
-}
-
-fn format_metrics_markdown_report(app: &TuiApp) -> String {
-    let d = compute_metrics_dashboard(app);
-    let mut out = String::new();
-    out.push_str(&format!("# Lattice Metrics Report — {}\n\n", d.scope_label));
-    out.push_str(&format!(
-        "- **Total Tokens:** {} (In: {}, Out: {})\n",
-        format_compact_tokens(d.total_in + d.total_out),
-        format_compact_tokens(d.total_in),
-        format_compact_tokens(d.total_out),
-    ));
-    out.push_str(&format!("- **Tool Calls:** {}\n", d.tool_calls_label()));
-    out.push_str(&format!(
-        "- **Latency:** Avg {} · P95 {} · Max {}\n",
-        format_duration_ms(d.avg_latency_ms),
-        format_duration_ms(d.p95_latency_ms),
-        format_duration_ms(d.max_latency_ms),
-    ));
-    out.push_str(&format!(
-        "- **Runs / Turns:** {} runs ({} active) · {}/{} turns ok\n\n",
-        d.run_count, d.active_runs, d.ok_turns, d.agent_turns
-    ));
-    out.push_str("## Runs by Timestamp\n| Date / Time | Bundle · Task | Status | Turns | Input | Output | Tools | Latency |\n|---|---|---|---:|---:|---:|---:|---:|\n");
-    for r in &d.runs {
-        out.push_str(&format!(
-            "| {} {} | {} | {} | {} | {} | {} | {} | {} |\n",
-            r.date_key,
-            r.time_hhmm,
-            r.label_with_task(),
-            r.status,
-            r.agent_turns,
-            format_compact_tokens(r.input_tokens),
-            format_compact_tokens(r.output_tokens),
-            r.tool_calls,
-            format_duration_ms(r.display_latency_ms()),
-        ));
-    }
-    out.push_str("\n## Agent Spans\n| Status | Time | Bundle · Task | Step / Role | Harness | In / Out | Tools | Latency |\n|---|---|---|---|---|---:|---:|---:|\n");
-    for row in d.ledger.iter().take(40) {
-        let bt = if row.task_summary.is_empty() {
-            row.bundle_name.clone()
-        } else {
-            format!("{} · {}", row.bundle_name, row.task_summary)
-        };
-        out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} / {} | {} | {} |\n",
-            row.status,
-            row.run_time_hhmm,
-            bt,
-            row.step_label,
-            row.agent,
-            format_compact_tokens(row.input_tokens),
-            format_compact_tokens(row.output_tokens),
-            row.tool_calls,
-            format_duration_ms(row.latency_ms),
-        ));
-    }
-    out
-}
-
-impl MetricsDashboardData {
-    fn tool_calls_label(&self) -> String {
-        if self.total_tools > 0 {
-            self.total_tools.to_string()
-        } else {
-            "—".to_string()
-        }
-    }
-}
-
-/// Tab 4: Executive Metrics Dashboard — Tokens, Tool Calls, Latency & Run Health across all Bundles.
-fn draw_metrics_tab(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let t = app.theme;
-    app.metrics_bundle_hitboxes.clear();
-    app.metrics_group_hitboxes.clear();
-    app.metrics_sort_hitboxes.clear();
-    app.metrics_ledger_hitboxes.clear();
-    app.metrics_ledger_rect = None;
-
-    let data = compute_metrics_dashboard(app);
-    let left_len = match app.metrics_group_by {
-        MetricsGroupBy::ByRun => data.runs.len(),
-        MetricsGroupBy::ByBundle => data.bundles.len(),
-    };
-    if app.metrics_bundle_idx > left_len {
-        app.metrics_bundle_idx = 0;
-    }
-    if !data.ledger.is_empty() && app.metrics_ledger_idx >= data.ledger.len() {
-        app.metrics_ledger_idx = data.ledger.len() - 1;
-    }
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(4), // Top 4 KPI summary cards
-            Constraint::Length(1), // Scope + Sort pill bar
-            Constraint::Min(10),   // Main 2-column dashboard
-        ])
-        .split(area);
-
-    // ── 1. Top 4 KPI Summary Cards ──────────────────────────────────────────
-    let kpis = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-        ])
-        .split(rows[0]);
-
-    let total_tok = data.total_in.saturating_add(data.total_out);
-    let cache_note = if data.total_cached > 0 && data.total_in > 0 {
-        let pct = ((data.total_cached as f64 / data.total_in as f64) * 100.0).round() as u64;
-        format!(" · {pct}% cached")
-    } else {
-        String::new()
-    };
-    let kpi_cards: [(&str, String, String, Color); 4] = [
-        (
-            " TOTAL TOKENS ",
-            format_compact_tokens(total_tok),
-            format!(
-                "In {} · Out {}{cache_note}",
-                format_compact_tokens(data.total_in),
-                format_compact_tokens(data.total_out)
-            ),
-            t.accent,
-        ),
-        (
-            " TOOL CALLS ",
-            data.tool_calls_label(),
-            if data.tool_breakdown.is_empty() {
-                if data.agent_turns > 0 {
-                    "tracked on new runs".to_string()
-                } else {
-                    "no spans yet".to_string()
-                }
-            } else {
-                data.tool_breakdown
-                    .iter()
-                    .take(3)
-                    .map(|(k, v)| format!("{} {k}:{v}", tool_category_icon(k)))
-                    .collect::<Vec<_>>()
-                    .join("  ")
-            },
-            t.cycle,
-        ),
-        (
-            " TURN LATENCY ",
-            if data.agent_turns > 0 {
-                format!("Avg {}", format_duration_ms(data.avg_latency_ms))
-            } else {
-                "—".to_string()
-            },
-            format!(
-                "P95 {} · Max {}",
-                format_duration_ms(data.p95_latency_ms),
-                format_duration_ms(data.max_latency_ms)
-            ),
-            t.warning,
-        ),
-        (
-            " RUN HEALTH ",
-            if data.agent_turns > 0 {
-                let pct = ((data.ok_turns as f64 / data.agent_turns as f64) * 100.0).round() as u64;
-                format!("{pct}% ok")
-            } else {
-                format!("{} runs", data.run_count)
-            },
-            format!(
-                "{} run{} ({} active) · {}",
-                data.run_count,
-                if data.run_count == 1 { "" } else { "s" },
-                data.active_runs,
-                data.cost_usd
-                    .map(|c| format!("${c:.3}"))
-                    .unwrap_or_else(|| "cost —".to_string())
-            ),
-            t.success,
-        ),
-    ];
-
-    for (idx, (title, big, sub, col)) in kpi_cards.into_iter().enumerate() {
-        let card = Paragraph::new(vec![
-            Line::from(Span::styled(
-                format!(" {big}"),
-                Style::default().fg(col).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(format!(" {sub}"), Style::default().fg(t.muted))),
-        ])
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(t.border_dim)),
-        );
-        f.render_widget(card, kpis[idx]);
-    }
-
-    // ── 2. Group, Scope & Sort Control Strip ────────────────────────────────
-    let mut cx = rows[1].x;
-    let mut bar_spans = Vec::new();
-    let grp_hdr = " View: ";
-    bar_spans.push(Span::styled(grp_hdr, Style::default().fg(t.muted)));
-    cx = cx.saturating_add(grp_hdr.chars().count() as u16);
-
-    for grp in [MetricsGroupBy::ByRun, MetricsGroupBy::ByBundle] {
-        let active = app.metrics_group_by == grp;
-        let lbl = format!(" {} ", grp.label());
-        let w = lbl.chars().count() as u16;
-        app.metrics_group_hitboxes
-            .push((Rect::new(cx, rows[1].y, w, 1), grp));
-        let st = if active {
-            Style::default()
-                .bg(t.tab_active_bg)
-                .fg(t.tab_active_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.muted)
-        };
-        bar_spans.push(Span::styled(lbl, st));
-        bar_spans.push(Span::raw(" "));
-        cx = cx.saturating_add(w + 1);
-    }
-
-    let sort_hdr = "│ Sort: ";
-    bar_spans.push(Span::styled(sort_hdr, Style::default().fg(t.muted)));
-    cx = cx.saturating_add(sort_hdr.chars().count() as u16);
-
-    for sort_opt in MetricsSort::ALL {
-        let active = app.metrics_sort == sort_opt;
-        let lbl = format!(" {} ", sort_opt.label());
-        let w = lbl.chars().count() as u16;
-        app.metrics_sort_hitboxes
-            .push((Rect::new(cx, rows[1].y, w, 1), sort_opt));
-        let st = if active {
-            Style::default()
-                .bg(t.select_bg)
-                .fg(t.select_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.muted)
-        };
-        bar_spans.push(Span::styled(lbl, st));
-        bar_spans.push(Span::raw(" "));
-        cx = cx.saturating_add(w + 1);
-    }
-    bar_spans.push(Span::styled(
-        "│ [g] Group  [s] Sort  [Tab] Pane  [Enter] Graph  [^b y] Copy",
-        Style::default().fg(t.border_dim),
-    ));
-    f.render_widget(Paragraph::new(Line::from(bar_spans)), rows[1]);
-
-    // ── 3. Main 2-Column Dashboard ──────────────────────────────────────────
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
-        .split(rows[2]);
-
-    let left_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(cols[0]);
-
-    // 3a. Top Left: Timestamp-Grouped Runs OR Per-Bundle Breakdown
-    let left_focused = !app.nav_focused && !app.metrics_focus_ledger;
-    let left_title = match app.metrics_group_by {
-        MetricsGroupBy::ByRun => format!(" Runs by Timestamp ({}) ", data.runs.len()),
-        MetricsGroupBy::ByBundle => format!(" Bundles Breakdown ({}) ", data.bundles.len()),
-    };
-    let b_block = Block::default()
-        .title(left_title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if left_focused {
-            t.accent
-        } else {
-            t.border_dim
-        }));
-    let b_inner = b_block.inner(left_rows[0]);
-    f.render_widget(b_block, left_rows[0]);
-
-    let mut b_lines: Vec<Line> = Vec::new();
-    let inner_w = b_inner.width as usize;
-
-    // Row 0: All Runs / All Bundles summary selector
-    let all_sel = app.metrics_bundle_idx == 0;
-    if b_inner.height >= 1 {
-        app.metrics_bundle_hitboxes
-            .push((Rect::new(b_inner.x, b_inner.y, b_inner.width, 1), 0));
-    }
-    let all_tok_sum: u64 = data.runs.iter().map(|r| r.total_tokens()).sum();
-    let all_hdr_lbl = match app.metrics_group_by {
-        MetricsGroupBy::ByRun => format!("All Runs ({})", data.runs.len()),
-        MetricsGroupBy::ByBundle => format!("All Bundles ({}r)", data.runs.len()),
-    };
-    let all_txt = format!(
-        "{}★ {all_hdr_lbl}  {}",
-        if all_sel { "▶ " } else { "  " },
-        format_compact_tokens(all_tok_sum)
-    );
-    b_lines.push(Line::from(Span::styled(
-        format!("{:<width$}", all_txt, width = inner_w),
-        if all_sel {
-            Style::default()
-                .bg(t.select_bg)
-                .fg(t.select_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.text).add_modifier(Modifier::BOLD)
-        },
-    )));
-
-    let mut cur_y = b_inner.y.saturating_add(1);
-    let max_y = b_inner.y.saturating_add(b_inner.height);
-
-    match app.metrics_group_by {
-        MetricsGroupBy::ByRun => {
-            let max_run_tok = data
-                .runs
-                .iter()
-                .map(|r| r.total_tokens())
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            let mut last_date: Option<&str> = None;
-            for (idx, r) in data.runs.iter().enumerate() {
-                let row_idx = idx + 1;
-                // Date group header whenever the calendar day changes
-                if last_date != Some(r.date_key.as_str()) {
-                    if cur_y + 1 > max_y {
-                        break;
-                    }
-                    last_date = Some(r.date_key.as_str());
-                    let hdr = format!("  ── {} ", r.date_key);
-                    let rule_len = inner_w.saturating_sub(hdr.chars().count());
-                    b_lines.push(Line::from(Span::styled(
-                        format!("{hdr}{}", "─".repeat(rule_len)),
-                        Style::default().fg(t.border_dim),
-                    )));
-                    cur_y = cur_y.saturating_add(1);
-                }
-                if cur_y + 2 > max_y {
-                    break;
-                }
-                let is_sel = app.metrics_bundle_idx == row_idx;
-                app.metrics_bundle_hitboxes
-                    .push((Rect::new(b_inner.x, cur_y, b_inner.width, 2), row_idx));
-
-                let (glyph, gcol) = match r.status.as_str() {
-                    "running" | "queued" | "waiting" => ("●", t.accent),
-                    "failed" => ("✗", t.danger),
-                    "cancelled" => ("⊘", t.muted),
-                    _ => ("✓", t.success),
-                };
-                let tok_stat = format_compact_tokens(r.total_tokens());
-                let prefix_len = 4 + r.time_hhmm.chars().count() + 1; // "  ● HH:MM "
-                let name_budget = inner_w.saturating_sub(prefix_len + tok_stat.chars().count() + 1);
-                let full_label = r.label_with_task();
-                let short_lbl: String = full_label.chars().take(name_budget).collect();
-                let pad = inner_w
-                    .saturating_sub(prefix_len + short_lbl.chars().count() + tok_stat.chars().count());
-
-                if is_sel {
-                    b_lines.push(Line::from(Span::styled(
-                        format!(
-                            "▶ {glyph} {} {short_lbl}{}{tok_stat}",
-                            r.time_hhmm,
-                            " ".repeat(pad)
-                        ),
-                        Style::default()
-                            .bg(t.select_bg)
-                            .fg(t.select_fg)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                } else {
-                    b_lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("  {glyph} "),
-                            Style::default().fg(gcol).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("{} ", r.time_hhmm), Style::default().fg(t.muted)),
-                        Span::styled(
-                            short_lbl,
-                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(" ".repeat(pad)),
-                        Span::styled(tok_stat, Style::default().fg(t.accent)),
-                    ]));
-                }
-
-                let meta = format!(
-                    "  {}t · {} · {}",
-                    r.agent_turns,
-                    if r.tool_calls > 0 {
-                        format!("{}⚙", r.tool_calls)
-                    } else {
-                        "—⚙".to_string()
-                    },
-                    format_duration_ms(r.display_latency_ms())
-                );
-                let bar_w = inner_w.saturating_sub(4 + meta.chars().count()).clamp(6, 24);
-                let (filled, empty) = unicode_bar(r.total_tokens(), max_run_tok, bar_w);
-                b_lines.push(Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(
-                        filled,
-                        Style::default().fg(if r.status == "running" {
-                            t.accent
-                        } else {
-                            t.success
-                        }),
-                    ),
-                    Span::styled(empty, Style::default().fg(t.border_dim)),
-                    Span::styled(meta, Style::default().fg(t.muted)),
-                ]));
-                cur_y = cur_y.saturating_add(2);
-            }
-            if data.runs.is_empty() {
-                b_lines.push(Line::from(""));
-                b_lines.push(Line::from(Span::styled(
-                    "  No bundle runs recorded yet.",
-                    Style::default().fg(t.muted),
-                )));
-            }
-        }
-        MetricsGroupBy::ByBundle => {
-            let max_bundle_tok = data
-                .bundles
-                .iter()
-                .map(|b| b.total_tokens())
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            for (idx, b) in data.bundles.iter().enumerate() {
-                let row_idx = idx + 1;
-                if cur_y + 2 > max_y {
-                    break;
-                }
-                let is_sel = app.metrics_bundle_idx == row_idx;
-                app.metrics_bundle_hitboxes
-                    .push((Rect::new(b_inner.x, cur_y, b_inner.width, 2), row_idx));
-
-                let (glyph, gcol) = if b.active_runs > 0 {
-                    ("●", t.accent)
-                } else if b.failed_runs > 0 {
-                    ("✗", t.danger)
-                } else {
-                    ("✓", t.success)
-                };
-                let stats = format!(
-                    "{}r · {} · {}",
-                    b.run_ids.len(),
-                    format_compact_tokens(b.total_tokens()),
-                    format_duration_ms(b.avg_latency_ms())
-                );
-                let name_budget = inner_w.saturating_sub(4 + stats.chars().count() + 1);
-                let short_name: String = b.bundle_name.chars().take(name_budget).collect();
-                let pad =
-                    inner_w.saturating_sub(4 + short_name.chars().count() + stats.chars().count());
-
-                if is_sel {
-                    b_lines.push(Line::from(Span::styled(
-                        format!("▶ {glyph} {short_name}{}{stats}", " ".repeat(pad)),
-                        Style::default()
-                            .bg(t.select_bg)
-                            .fg(t.select_fg)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                } else {
-                    b_lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("  {glyph} "),
-                            Style::default().fg(gcol).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            short_name,
-                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(" ".repeat(pad)),
-                        Span::styled(stats, Style::default().fg(t.muted)),
-                    ]));
-                }
-
-                let bar_w = inner_w.saturating_sub(18).clamp(8, 28);
-                let (filled, empty) = unicode_bar(b.total_tokens(), max_bundle_tok, bar_w);
-                let tools_s = if b.tool_calls > 0 {
-                    format!("{}⚙", b.tool_calls)
-                } else {
-                    "—⚙".to_string()
-                };
-                b_lines.push(Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(
-                        filled,
-                        Style::default().fg(if b.active_runs > 0 {
-                            t.accent
-                        } else {
-                            t.success
-                        }),
-                    ),
-                    Span::styled(empty, Style::default().fg(t.border_dim)),
-                    Span::styled(
-                        format!("  {} turns · {tools_s}", b.agent_turns),
-                        Style::default().fg(t.muted),
-                    ),
-                ]));
-                cur_y = cur_y.saturating_add(2);
-            }
-            if data.bundles.is_empty() {
-                b_lines.push(Line::from(""));
-                b_lines.push(Line::from(Span::styled(
-                    "  No bundle runs recorded yet.",
-                    Style::default().fg(t.muted),
-                )));
-            }
-        }
-    }
-    f.render_widget(Paragraph::new(b_lines), b_inner);
-
-    // 3b. Bottom Left: Tool Calls & Harness Token Mix
-    let mix_block = Block::default()
-        .title(" Tool Calls & Harness Mix ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.border_dim));
-    let mix_inner = mix_block.inner(left_rows[1]);
-    f.render_widget(mix_block, left_rows[1]);
-
-    let mut mix_lines: Vec<Line> = Vec::new();
-    let mw = mix_inner.width as usize;
-    let bar_w = mw.saturating_sub(24).clamp(6, 20);
-
-    mix_lines.push(Line::from(Span::styled(
-        " Tool Calls by Category",
-        Style::default().fg(t.cycle).add_modifier(Modifier::BOLD),
-    )));
-    if data.tool_breakdown.is_empty() {
-        mix_lines.push(Line::from(Span::styled(
-            "  No tool-call telemetry in selected spans yet.",
-            Style::default().fg(t.muted),
-        )));
-    } else {
-        let max_t = data.tool_breakdown.first().map(|(_, v)| *v).unwrap_or(1).max(1);
-        for (kind, cnt) in data.tool_breakdown.iter().take(4) {
-            let (fl, em) = unicode_bar(*cnt, max_t, bar_w);
-            mix_lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {} {:<8} ", tool_category_icon(kind), kind),
-                    Style::default().fg(t.text),
-                ),
-                Span::styled(fl, Style::default().fg(t.cycle)),
-                Span::styled(em, Style::default().fg(t.border_dim)),
-                Span::styled(format!("  {cnt}"), Style::default().fg(t.muted)),
-            ]));
-        }
-    }
-
-    mix_lines.push(Line::from(""));
-    mix_lines.push(Line::from(Span::styled(
-        " Tokens by Harness / Model",
-        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-    )));
-    if data.harness_tokens.is_empty() {
-        mix_lines.push(Line::from(Span::styled(
-            "  No agent spans yet.",
-            Style::default().fg(t.muted),
-        )));
-    } else {
-        let max_h = data.harness_tokens.first().map(|(_, v, _)| *v).unwrap_or(1).max(1);
-        let h_lbl_w = 16usize;
-        let h_bar_w = mw.saturating_sub(h_lbl_w + 17).clamp(6, 18);
-        for (hname, toks, turns) in data.harness_tokens.iter().take(4) {
-            let short_h: String = hname.chars().take(h_lbl_w).collect();
-            let (fl, em) = unicode_bar(*toks, max_h, h_bar_w);
-            mix_lines.push(Line::from(vec![
-                Span::styled(format!("  {:<w$} ", short_h, w = h_lbl_w), Style::default().fg(t.text)),
-                Span::styled(fl, Style::default().fg(t.accent)),
-                Span::styled(em, Style::default().fg(t.border_dim)),
-                Span::styled(
-                    format!(" {} ({turns}t)", format_compact_tokens(*toks)),
-                    Style::default().fg(t.muted),
-                ),
-            ]));
-        }
-    }
-    f.render_widget(Paragraph::new(mix_lines), mix_inner);
-
-    // 3c. Right Column: Scrollable Agent & Step Trace Ledger
-    let ledger_focused = !app.nav_focused && app.metrics_focus_ledger;
-    let l_block = Block::default()
-        .title(format!(
-            " Agent & Step Trace Ledger ({} turns • {}) ",
-            data.ledger.len(),
-            data.scope_label
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if ledger_focused {
-            t.accent
-        } else {
-            t.border_dim
-        }));
-    let l_inner = l_block.inner(cols[1]);
-    app.metrics_ledger_rect = Some(l_inner);
-    f.render_widget(l_block, cols[1]);
-
-    if l_inner.height < 3 || l_inner.width < 20 {
-        return;
-    }
-
-    let mut l_lines: Vec<Line> = Vec::new();
-    let lw = l_inner.width as usize;
-    let show_run_prefix = data.selected_run_id.is_none();
-
-    // Live in-flight indicator strip if any steps are currently running!
-    let mut header_rows_used: u16 = 0;
-    for (bname, step_lbl, tool_lbl) in data.live_tasks.iter().take(2) {
-        l_lines.push(Line::from(vec![
-            Span::styled(
-                " ● LIVE ",
-                Style::default()
-                    .bg(t.accent)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" {bname} · {step_lbl} "),
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("({tool_lbl})"), Style::default().fg(t.warning)),
-        ]));
-        header_rows_used += 1;
-    }
-
-    // Crisp aligned column header + thin rule
-    let step_col_w = lw.saturating_sub(42).clamp(16, 36);
-    l_lines.push(Line::from(Span::styled(
-        format!(
-            " St {:<sw$} {:<8} {:>13} {:>5} {:>8}",
-            "Step / Role",
-            "Harness",
-            "In / Out",
-            "Tools",
-            "Latency",
-            sw = step_col_w,
-        ),
-        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-    )));
-    l_lines.push(Line::from(Span::styled(
-        "─".repeat(lw),
-        Style::default().fg(t.border_dim),
-    )));
-    header_rows_used += 2;
-
-    let visible_rows = l_inner.height.saturating_sub(header_rows_used) as usize;
-    if data.ledger.is_empty() {
-        l_lines.push(Line::from(Span::styled(
-            "  No completed agent spans yet. Launch a bundle to populate live metrics.",
-            Style::default().fg(t.muted),
-        )));
-    } else {
-        // When viewing All Runs or By Bundle, group ledger rows by timestamped Run header
-        // (newest run first, preserving user's chosen sort within each run!)
-        let mut ordered_indices: Vec<usize> = Vec::with_capacity(data.ledger.len());
-        if show_run_prefix {
-            let mut seen_runs: HashSet<String> = HashSet::new();
-            for r in &data.runs {
-                let mut group: Vec<usize> = data
-                    .ledger
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, row)| row.run_id == r.run_id)
-                    .map(|(i, _)| i)
-                    .collect();
-                if !group.is_empty() {
-                    seen_runs.insert(r.run_id.clone());
-                    ordered_indices.append(&mut group);
-                }
-            }
-            for (i, row) in data.ledger.iter().enumerate() {
-                if !seen_runs.contains(&row.run_id) {
-                    ordered_indices.push(i);
-                }
-            }
-        } else {
-            ordered_indices.extend(0..data.ledger.len());
-        }
-
-        // Flatten into visual items: optional RunGroupHeader + selectable SpanRow
-        enum LedgerVis {
-            RunHeader(String, String), // (time_hhmm, label)
-            SpanRow(usize, usize),     // (visual_select_idx, ledger_idx)
-        }
-        let mut vis_items: Vec<LedgerVis> = Vec::new();
-        let mut last_rid: Option<&str> = None;
-        for (sel_i, &li) in ordered_indices.iter().enumerate() {
-            let row = &data.ledger[li];
-            if show_run_prefix && last_rid != Some(row.run_id.as_str()) {
-                last_rid = Some(row.run_id.as_str());
-                let lbl = if row.task_summary.is_empty() {
-                    row.bundle_name.clone()
-                } else {
-                    format!("{} · {}", row.bundle_name, row.task_summary)
-                };
-                vis_items.push(LedgerVis::RunHeader(row.run_time_hhmm.clone(), lbl));
-            }
-            vis_items.push(LedgerVis::SpanRow(sel_i, li));
-        }
-
-        if app.metrics_ledger_idx >= ordered_indices.len() && !ordered_indices.is_empty() {
-            app.metrics_ledger_idx = ordered_indices.len() - 1;
-        }
-        let max_scroll = vis_items.len().saturating_sub(visible_rows.max(1));
-        if app.metrics_ledger_scroll > max_scroll {
-            app.metrics_ledger_scroll = max_scroll;
-        }
-
-        for (offset, item) in vis_items
-            .iter()
-            .skip(app.metrics_ledger_scroll)
-            .take(visible_rows)
-            .enumerate()
-        {
-            let y = l_inner.y + header_rows_used + offset as u16;
-            match item {
-                LedgerVis::RunHeader(hhmm, lbl) => {
-                    let hdr = format!(" ▾ {hhmm}  {lbl} ");
-                    let rule_w = lw.saturating_sub(hdr.chars().count());
-                    l_lines.push(Line::from(vec![
-                        Span::styled(
-                            format!(" ▾ {hhmm} "),
-                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(" {lbl} "),
-                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled("─".repeat(rule_w), Style::default().fg(t.border_dim)),
-                    ]));
-                }
-                LedgerVis::SpanRow(sel_i, li) => {
-                    let row = &data.ledger[*li];
-                    app.metrics_ledger_hitboxes.push((
-                        Rect::new(l_inner.x, y, l_inner.width, 1),
-                        *sel_i,
-                        row.run_id.clone(),
-                    ));
-                    let is_sel = ledger_focused && *sel_i == app.metrics_ledger_idx;
-
-                    let (st_glyph, st_col) = if row.status == "ok" {
-                        ("✓", t.success)
-                    } else {
-                        ("✗", t.danger)
-                    };
-                    let step_cell: String = row.step_label.chars().take(step_col_w).collect();
-                    let harness_raw = match &row.model {
-                        Some(m) if !m.is_empty() => compact_model_label(m),
-                        _ => row.agent.clone(),
-                    };
-                    let harness_cell: String = harness_raw.chars().take(8).collect();
-                    let tok_cell = format!(
-                        "{}/{}",
-                        format_compact_tokens(row.input_tokens),
-                        format_compact_tokens(row.output_tokens)
-                    );
-                    let tools_cell = if row.tool_calls > 0 {
-                        row.tool_calls.to_string()
-                    } else {
-                        "—".to_string()
-                    };
-                    let lat_cell = format_duration_ms(row.latency_ms);
-
-                    if is_sel {
-                        let full_line = format!(
-                            "▶{st_glyph} {:<sw$} {:<8} {:>13} {:>5} {:>8}",
-                            step_cell,
-                            harness_cell,
-                            tok_cell,
-                            tools_cell,
-                            lat_cell,
-                            sw = step_col_w
-                        );
-                        l_lines.push(Line::from(Span::styled(
-                            format!("{:<lw$}", full_line, lw = lw),
-                            Style::default()
-                                .bg(t.select_bg)
-                                .fg(t.select_fg)
-                                .add_modifier(Modifier::BOLD),
-                        )));
-                    } else {
-                        l_lines.push(Line::from(vec![
-                            Span::styled(
-                                format!(" {st_glyph} "),
-                                Style::default().fg(st_col).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!("{:<sw$} ", step_cell, sw = step_col_w),
-                                Style::default().fg(t.text),
-                            ),
-                            Span::styled(
-                                format!("{:<8} ", harness_cell),
-                                Style::default().fg(t.accent),
-                            ),
-                            Span::styled(format!("{:>13} ", tok_cell), Style::default().fg(t.text)),
-                            Span::styled(format!("{:>5} ", tools_cell), Style::default().fg(t.cycle)),
-                            Span::styled(format!("{:>8}", lat_cell), Style::default().fg(t.warning)),
-                        ]));
-                    }
-                }
-            }
-        }
-    }
-
-    f.render_widget(Paragraph::new(l_lines), l_inner);
-}
-
-/// Tab 5: Opt-in Long-Term Semantic Memory Explorer (CON-10 / AT-08).
-fn draw_memory_tab(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let t = app.theme;
-    app.memory_scope_hitboxes.clear();
-    app.memory_kind_hitboxes.clear();
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(8)])
-        .split(area);
-
-    let enabled = app.settings["semantic_memory_enabled"]
-        .as_bool()
-        .unwrap_or(false);
-
-    // Row 0: Status + Scope filter pills + shortcuts
-    let mut cx = rows[0].x.saturating_add(1);
-    let mut bar_spans: Vec<Span> = vec![Span::raw(" ")];
-    let status_lbl = if enabled { " ● Memory ON " } else { " ○ Memory OFF [e] " };
-    let sw = status_lbl.chars().count() as u16;
-    bar_spans.push(Span::styled(
-        status_lbl,
-        if enabled {
-            Style::default()
-                .bg(t.success)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .bg(t.warning)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
-        },
-    ));
-    cx = cx.saturating_add(sw + 2);
-    bar_spans.push(Span::raw("  "));
-
-    let scopes: [(Option<&str>, &str); 4] = [
-        (None, "All"),
-        (Some("global"), "Global"),
-        (Some("bundle"), "Bundles"),
-        (Some("repo"), "Repos"),
-    ];
-    for (sc, lbl) in scopes {
-        let active = app.memory_scope_filter.as_deref() == sc;
-        let txt = format!(" {lbl} ");
-        let w = txt.chars().count() as u16;
-        app.memory_scope_hitboxes
-            .push((Rect::new(cx, rows[0].y, w, 1), sc.map(String::from)));
-        let st = if active {
-            Style::default()
-                .bg(t.select_bg)
-                .fg(t.select_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.muted)
-        };
-        bar_spans.push(Span::styled(txt, st));
-        bar_spans.push(Span::raw(" "));
-        cx = cx.saturating_add(w + 1);
-    }
-
-    let search_txt = if app.memory_searching {
-        format!(" │ Search: {}█", app.memory_search)
-    } else if !app.memory_search.is_empty() {
-        format!(" │ Filter: '{}' [/]", app.memory_search)
-    } else {
-        " │ [m] Kind  [/] Search  [a] Add  [p] Pin  [d] Del  [x] Prune  [e] Toggle".to_string()
-    };
-    bar_spans.push(Span::styled(
-        search_txt,
-        Style::default().fg(if app.memory_searching { t.warning } else { t.border_dim }),
-    ));
-
-    // Row 1: Canonical 3-Form Memory Kind pills (All | Episodic | Semantic | Procedural)
-    let mut kx = rows[0].x.saturating_add(1);
-    let mut kind_spans: Vec<Span> = vec![Span::styled(" Form: ", Style::default().fg(t.muted))];
-    kx = kx.saturating_add(6);
-    let kinds: [(Option<&str>, &str, Color); 4] = [
-        (None, "All Forms", t.text),
-        (Some("episodic"), "Episodic", t.warning),
-        (Some("semantic"), "Semantic", t.accent),
-        (Some("procedural"), "Procedural", t.success),
-    ];
-    for (kd, lbl, col) in kinds {
-        let active = app.memory_kind_filter.as_deref() == kd;
-        let txt = format!(" {lbl} ");
-        let w = txt.chars().count() as u16;
-        app.memory_kind_hitboxes
-            .push((Rect::new(kx, rows[0].y + 1, w, 1), kd.map(String::from)));
-        let st = if active {
-            Style::default()
-                .bg(col)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(col)
-        };
-        kind_spans.push(Span::styled(txt, st));
-        kind_spans.push(Span::raw(" "));
-        kx = kx.saturating_add(w + 1);
-    }
-    kind_spans.push(Span::styled(
-        " │ Episodic=events (14d) · Semantic=facts (90d) · Procedural=rules (180d)",
-        Style::default().fg(t.border_dim),
-    ));
-
-    f.render_widget(
-        Paragraph::new(vec![Line::from(bar_spans), Line::from(kind_spans)]),
-        rows[0],
-    );
-
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
-        .split(rows[1]);
-
-    let list_len = filtered_memories(app).len();
-    if list_len > 0 && app.memory_idx >= list_len {
-        app.memory_idx = list_len - 1;
-    }
-    let list = filtered_memories(app);
-
-    let items: Vec<ListItem> = list
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let sel = !app.nav_focused && i == app.memory_idx;
-            let pin = if m["pinned"].as_bool().unwrap_or(false) { "★" } else { " " };
-            let sc = m["scope"].as_str().unwrap_or("global");
-            let cat = m["category"].as_str().unwrap_or("episodic");
-            let title = m["title"].as_str().unwrap_or("(untitled)");
-            let imp = m["importance"].as_i64().unwrap_or(3);
-            let cat_col = match cat {
-                "episodic" => t.warning,
-                "semantic" => t.accent,
-                "procedural" => t.success,
-                _ => t.muted,
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{}{pin} ", if sel { "▶" } else { " " }),
-                    Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("[{sc:<6}] "), Style::default().fg(t.muted)),
-                Span::styled(format!("{cat:<10} "), Style::default().fg(cat_col)),
-                Span::styled(
-                    title.to_string(),
-                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("  (★{imp})"), Style::default().fg(t.border_dim)),
-            ]))
-        })
-        .collect();
-
-    let mut lstate = ListState::default();
-    if !app.nav_focused && !list.is_empty() {
-        lstate.select(Some(app.memory_idx));
-    }
-    let list_block = Block::default()
-        .title(format!(" Semantic Memories ({}) ", list.len()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if app.nav_focused {
-            t.border_dim
-        } else {
-            t.accent
-        }));
-    if items.is_empty() {
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  No semantic memories stored yet.",
-                    Style::default().fg(t.muted),
-                )),
-                Line::from(Span::styled(
-                    "  Press [e] to enable auto-recall/capture, or [a] to add a memory manually.",
-                    Style::default().fg(t.border_dim),
-                )),
-                Line::from(Span::styled(
-                    "  Hotwash / Post-Mortem runs also distill lessons here automatically.",
-                    Style::default().fg(t.border_dim),
-                )),
-            ])
-            .block(list_block),
-            cols[0],
-        );
-    } else {
-        f.render_stateful_widget(
-            List::new(items)
-                .block(list_block)
-                .highlight_style(Style::default().bg(t.select_bg).fg(t.select_fg)),
-            cols[0],
-            &mut lstate,
-        );
-    }
-
-    // Right column: Memory Inspector
-    let detail_lines = if let Some(m) = list.get(app.memory_idx) {
-        let title = m["title"].as_str().unwrap_or("");
-        let scope = m["scope"].as_str().unwrap_or("global");
-        let sk = m["scope_key"].as_str().unwrap_or("");
-        let cat = m["category"].as_str().unwrap_or("lesson");
-        let imp = m["importance"].as_i64().unwrap_or(3);
-        let pinned = m["pinned"].as_bool().unwrap_or(false);
-        let access = m["access_count"].as_i64().unwrap_or(0);
-        let updated = m["updated_at"].as_str().unwrap_or("");
-        let expires = m["expires_at"].as_str().unwrap_or("never");
-        let src_run = m["source_run_id"].as_str().unwrap_or("-");
-        let tags: Vec<&str> = m["tags"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
-        let mut out = vec![
-            Line::from(Span::styled(
-                format!("{}{}", if pinned { "★ " } else { "" }, title),
-                Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(format!(
-                "  Scope:      {}{}",
-                scope,
-                if sk.is_empty() { String::new() } else { format!(" ({sk})") }
-            )),
-            Line::from(format!("  Category:   {cat}   │   Importance: {imp}/5")),
-            Line::from(format!("  Recalls:    {access}   │   Pinned: {}", if pinned { "yes" } else { "no" })),
-            Line::from(format!("  Source Run: {src_run}")),
-            Line::from(format!("  Updated:    {updated}   │   Expires: {expires}")),
-        ];
-        if !tags.is_empty() {
-            out.push(Line::from(format!("  Tags:       {}", tags.join(", "))));
-        }
-        out.push(Line::from(""));
-        out.push(Line::from(Span::styled(
-            "Content:",
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        )));
-        for line in m["content"].as_str().unwrap_or("").lines() {
-            out.push(Line::from(format!("  {line}")));
-        }
-        out.push(Line::from(""));
-        out.push(Line::from(Span::styled(
-            "[p] Pin/Unpin  •  [d] Delete  •  [a] Add  •  [x] Prune  •  [^b y] Copy",
-            Style::default().fg(t.success),
-        )));
-        out
-    } else {
-        vec![
-            Line::from(Span::styled(
-                "Derived Long-Term Memory (Stage 7 • CON-10)",
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from("  • Global: standing preferences & operational lessons"),
-            Line::from("  • Bundle: failure/rejection/retry lessons per bundle"),
-            Line::from("  • Repo:   codebase conventions & gotchas per repo path"),
-            Line::from(""),
-            Line::from("  Hybrid local SQLite FTS5 + recency/importance scoring"),
-            Line::from("  (plus cosine similarity when embeddings are stored)."),
-            Line::from("  Strictly opt-in: disabling never breaks execution (AT-08)."),
-        ]
-    };
-    f.render_widget(
-        Paragraph::new(detail_lines)
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .title(" Memory Details ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.border_dim)),
-            ),
-        cols[1],
-    );
-}
-
-/// Tab 5: Settings (General | Inference Endpoints | Named Harness Profiles).
-fn draw_settings_tab(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let t = app.theme;
-    app.settings_tab_hitboxes.clear();
-
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(6)])
-        .split(area);
-
-    let ep_count = app.settings["endpoints"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0);
-    let hp_count = app.settings["harness_profiles"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0);
-
-    // Clickable Settings sub-tab bar (General | Endpoints | Harnesses | Schedules | Traces)
-    let sub_tabs = [
-        (SettingsSection::General, "General".to_string()),
-        (SettingsSection::Endpoints, format!("Endpoints ({ep_count})")),
-        (SettingsSection::Harnesses, format!("Harnesses ({hp_count})")),
-        (
-            SettingsSection::Schedules,
-            format!("Schedules ({})", app.schedules.len()),
-        ),
-        (SettingsSection::Traces, "Traces".to_string()),
-    ];
-    let mut x = outer[0].x.saturating_add(1);
-    let mut tab_spans: Vec<Span> = vec![Span::raw(" ")];
-    for (sec, lbl) in sub_tabs {
-        let active = app.settings_section == sec;
-        let text = format!(" {lbl} ");
-        let w = text.chars().count() as u16;
-        app.settings_tab_hitboxes
-            .push((Rect::new(x, outer[0].y, w, 1), sec));
-        let st = if active {
-            Style::default()
-                .bg(t.accent)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.muted)
-        };
-        tab_spans.push(Span::styled(text, st));
-        x = x.saturating_add(w);
-        tab_spans.push(Span::raw("  "));
-        x = x.saturating_add(2);
-    }
-    tab_spans.push(Span::styled(
-        "│  [Tab] Switch Section  •  [↑] at top -> Top Nav Bar",
-        Style::default().fg(t.border_dim),
-    ));
-    f.render_widget(Paragraph::new(Line::from(tab_spans)), outer[0]);
-
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(outer[1]);
-
-    match app.settings_section {
-        SettingsSection::General => {
-            let cur_theme = app.theme.label;
-            let cur_orch = app.settings["orchestrator_harness"]
-                .as_str()
-                .unwrap_or("codex");
-            let cur_orch_model = app.settings["orchestrator_model"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default");
-            let cur_orch_effort = app.settings["orchestrator_reasoning_effort"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default");
-            let cur_def_bundle = app.settings["default_bundle"]
-                .as_str()
-                .unwrap_or("none");
-            let cur_worker = app.settings["worker_harness_override"]
-                .as_str()
-                .unwrap_or("default");
-            let cur_anim = app.settings["animation_mode"]
-                .as_str()
-                .unwrap_or("smooth");
-
-            let avail_models = app.orchestrator_model_choices();
-            let avail_efforts = app.orchestrator_effort_choices();
-            let effort_display = if avail_efforts.len() <= 1 {
-                "< n/a >".to_string()
-            } else {
-                format!("< {cur_orch_effort} >")
-            };
-            let model_display = if avail_models.len() <= 1 {
-                format!("< {cur_orch_model} >  [Enter]")
-            } else {
-                format!(
-                    "< {cur_orch_model} >  ({} avail)",
-                    avail_models.len().saturating_sub(1)
-                )
-            };
-
-            let sem_mem_on = app.settings["semantic_memory_enabled"]
-                .as_bool()
-                .unwrap_or(false);
-            let mem_ret = app.settings["memory_retention_days"]
-                .as_u64()
-                .unwrap_or(90);
-            let ret_disp = if mem_ret == 0 {
-                "< forever >".to_string()
-            } else {
-                format!("< {mem_ret} days >")
-            };
-            let cron_on = app.settings["cron_scheduler_enabled"]
-                .as_bool()
-                .unwrap_or(false);
-
-            let rows_data = [
-                ("Theme", format!("< {cur_theme} >")),
-                ("Orchestrator Harness", format!("< {cur_orch} >")),
-                ("Orchestrator Model", model_display),
-                ("Orchestrator Effort", effort_display),
-                ("Default Bundle", format!("< {cur_def_bundle} >")),
-                ("Default Worker Harness", format!("< {cur_worker} >")),
-                ("Graph Animation", format!("< {cur_anim} >")),
-                (
-                    "Semantic Memory",
-                    format!("< {} >", if sem_mem_on { "ON" } else { "OFF" }),
-                ),
-                ("Memory Retention", ret_disp),
-                (
-                    "Cron Scheduler (Opt.)",
-                    format!("< {} >", if cron_on { "ON" } else { "OFF" }),
-                ),
-                ("Orchestrator PTY", "[ Enter: Restart Live PTY ]".to_string()),
-            ];
-
-            let items: Vec<ListItem> = rows_data
-                .iter()
-                .enumerate()
-                .map(|(i, (label, val))| {
-                    let sel = !app.nav_focused && i == app.settings_idx;
-                    let lead = if sel { "▶ " } else { "  " };
-                    ListItem::new(Line::from(vec![
-                        Span::styled(
-                            format!("{lead}{label:<26}"),
-                            Style::default()
-                                .fg(if sel { t.text } else { t.muted })
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            val.clone(),
-                            Style::default()
-                                .fg(if sel { t.warning } else { t.accent })
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]))
-                })
-                .collect();
-
-            let mut state = ListState::default();
-            if !app.nav_focused {
-                state.select(Some(app.settings_idx));
-            }
-            let list = List::new(items)
-                .block(
-                    Block::default()
-                        .title(" General Settings ([↑/↓] Select • [←/→] Change • Persisted) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(if app.nav_focused {
-                            t.border_dim
-                        } else {
-                            t.accent
-                        })),
-                )
-                .highlight_style(Style::default().bg(t.select_bg).fg(t.select_fg));
-            f.render_stateful_widget(list, cols[0], &mut state);
-
-            let preview_lines = vec![
-                Line::from(Span::styled(
-                    format!("Active Theme: {}", app.theme.label),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(vec![
-                    Span::raw("  Swatches: "),
-                    Span::styled(" Accent ", Style::default().bg(t.accent).fg(Color::Black)),
-                    Span::raw(" "),
-                    Span::styled(" Success ", Style::default().bg(t.success).fg(Color::Black)),
-                    Span::raw(" "),
-                    Span::styled(" Warn ", Style::default().bg(t.warning).fg(Color::Black)),
-                    Span::raw(" "),
-                    Span::styled(" Cycle ", Style::default().bg(t.cycle).fg(Color::Black)),
-                ]),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Daemon & Routing Info:",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(format!(
-                    "  PID:             {}",
-                    app.daemon_info["pid"].as_i64().unwrap_or(0)
-                )),
-                Line::from(format!(
-                    "  Protocol:        {}",
-                    app.daemon_info["protocol_version"].as_str().unwrap_or("-")
-                )),
-                Line::from(format!(
-                    "  Orch Profile:    {} (pid={:?})",
-                    cur_orch,
-                    app.orchestrator["pty_pid"].as_u64()
-                )),
-                Line::from(format!(
-                    "  Orch Model:      {cur_orch_model} (effort={cur_orch_effort})"
-                )),
-                Line::from(format!(
-                    "  Profile Efforts: {}",
-                    if avail_efforts.len() <= 1 {
-                        "none".to_string()
-                    } else {
-                        avail_efforts[1..].join(", ")
-                    }
-                )),
-                Line::from(format!(
-                    "  Endpoints:       {ep_count} registered"
-                )),
-                Line::from(format!(
-                    "  Harnesses:       {hp_count} named profiles"
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Tip: Press [Tab] to manage Endpoints & Named Harness Profiles.",
-                    Style::default().fg(t.muted),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(preview_lines)
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::default()
-                            .title(" Live Preview & System ")
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(t.border_dim)),
-                    ),
-                cols[1],
-            );
-        }
-        SettingsSection::Endpoints => {
-            let eps = app.settings["endpoints"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            if app.endpoint_idx >= eps.len() && !eps.is_empty() {
-                app.endpoint_idx = eps.len() - 1;
-            }
-            let items: Vec<ListItem> = if eps.is_empty() {
-                vec![ListItem::new(Line::from(Span::styled(
-                    "  No custom inference endpoints yet. Press [a] to add one.",
-                    Style::default().fg(t.muted),
-                )))]
-            } else {
-                eps.iter()
-                    .enumerate()
-                    .map(|(i, ep)| {
-                        let sel = !app.nav_focused && i == app.endpoint_idx;
-                        let lead = if sel { "▶ " } else { "  " };
-                        let eid = ep["id"].as_str().unwrap_or("?");
-                        let wire = ep["wire_api"].as_str().unwrap_or("responses");
-                        let url = ep["base_url"].as_str().unwrap_or("");
-                        ListItem::new(Line::from(vec![
-                            Span::styled(
-                                format!("{lead}{eid:<18}"),
-                                Style::default()
-                                    .fg(if sel { t.text } else { t.accent })
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!("[{wire}] "),
-                                Style::default().fg(t.warning),
-                            ),
-                            Span::styled(url.to_string(), Style::default().fg(t.muted)),
-                        ]))
-                    })
-                    .collect()
-            };
-
-            let mut state = ListState::default();
-            if !app.nav_focused && !eps.is_empty() {
-                state.select(Some(app.endpoint_idx));
-            }
-            let list = List::new(items)
-                .block(
-                    Block::default()
-                        .title(" Inference Endpoints ([a] Add • [d] Delete • SEC-04 env-var only) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(if app.nav_focused {
-                            t.border_dim
-                        } else {
-                            t.accent
-                        })),
-                )
-                .highlight_style(Style::default().bg(t.select_bg).fg(t.select_fg));
-            f.render_stateful_widget(list, cols[0], &mut state);
-
-            let detail_lines = if let Some(ep) = eps.get(app.endpoint_idx) {
-                let eid = ep["id"].as_str().unwrap_or("-");
-                let url = ep["base_url"].as_str().unwrap_or("-");
-                let wire = ep["wire_api"].as_str().unwrap_or("responses");
-                let env_key = ep["api_key_env"].as_str().unwrap_or("<none>");
-                let prov = ep["provider_name"].as_str().unwrap_or(eid);
-                let env_set = ep["api_key_env"]
-                    .as_str()
-                    .map(|k| std::env::var(k).is_ok())
-                    .unwrap_or(false);
-                let env_badge = if ep["api_key_env"].is_null() {
-                    "not required"
-                } else if env_set {
-                    "✓ present in shell env"
-                } else {
-                    "⚠ not set in current env"
-                };
-                vec![
-                    Line::from(Span::styled(
-                        format!("Endpoint: {eid}"),
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(""),
-                    Line::from(format!("  Base URL:       {url}")),
-                    Line::from(format!("  Wire API:       {wire}")),
-                    Line::from(format!("  API Key Env:    {env_key} ({env_badge})")),
-                    Line::from(format!("  Provider Prefix:{prov}")),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "Security (SEC-04): Only the env var name is stored in settings.json.",
-                        Style::default().fg(t.muted),
-                    )),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "CLI Equivalent:",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(Span::styled(
-                        format!("  lattice endpoint add {eid} --base-url {url} --wire-api {wire}"),
-                        Style::default().fg(t.muted),
-                    )),
-                ]
-            } else {
-                vec![
-                    Line::from(Span::styled(
-                        "Register Inference Endpoints",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(""),
-                    Line::from("Register custom OpenAI/Responses, Chat, Anthropic, or OpenCode"),
-                    Line::from("endpoints (e.g. Ravix, local vLLM, enterprise gateway)."),
-                    Line::from(""),
-                    Line::from("Then press [Tab] -> Harnesses to bind a provider + endpoint into"),
-                    Line::from("a named profile like 'codex-ravix' or 'opencode-ravix'."),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "Press [a] to add an endpoint now.",
-                        Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-                    )),
-                ]
-            };
-            f.render_widget(
-                Paragraph::new(detail_lines)
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::default()
-                            .title(" Endpoint Details ")
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(t.border_dim)),
-                    ),
-                cols[1],
-            );
-        }
-        SettingsSection::Harnesses => {
-            let profiles = app.settings["harness_profiles"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            if app.harness_profile_idx >= profiles.len() && !profiles.is_empty() {
-                app.harness_profile_idx = profiles.len() - 1;
-            }
-            let items: Vec<ListItem> = profiles
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let sel = !app.nav_focused && i == app.harness_profile_idx;
-                    let lead = if sel { "▶ " } else { "  " };
-                    let pname = p["name"].as_str().unwrap_or("?");
-                    let prov = p["provider"].as_str().unwrap_or("?");
-                    let auth = p["auth_mode"].as_str().unwrap_or("subscription");
-                    let target = if auth == "endpoint" {
-                        let ep = p["endpoint_id"].as_str().unwrap_or("native-profile");
-                        format!("endpoint -> {ep}")
-                    } else {
-                        "subscription".to_string()
-                    };
-                    ListItem::new(Line::from(vec![
-                        Span::styled(
-                            format!("{lead}{pname:<20}"),
-                            Style::default()
-                                .fg(if sel { t.text } else { t.accent })
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("{prov:<9} "),
-                            Style::default().fg(t.success),
-                        ),
-                        Span::styled(
-                            format!("[{target}]"),
-                            Style::default().fg(if auth == "endpoint" {
-                                t.warning
-                            } else {
-                                t.muted
-                            }),
-                        ),
-                    ]))
-                })
-                .collect();
-
-            let mut state = ListState::default();
-            if !app.nav_focused && !profiles.is_empty() {
-                state.select(Some(app.harness_profile_idx));
-            }
-            let list = List::new(items)
-                .block(
-                    Block::default()
-                        .title(" Named Harness Profiles ([a] Add • [d] Delete • Usable Everywhere) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(if app.nav_focused {
-                            t.border_dim
-                        } else {
-                            t.accent
-                        })),
-                )
-                .highlight_style(Style::default().bg(t.select_bg).fg(t.select_fg));
-            f.render_stateful_widget(list, cols[0], &mut state);
-
-            let detail_lines = if let Some(p) = profiles.get(app.harness_profile_idx) {
-                let pname = p["name"].as_str().unwrap_or("-");
-                let prov = p["provider"].as_str().unwrap_or("-");
-                let auth = p["auth_mode"].as_str().unwrap_or("subscription");
-                let ep_id = p["endpoint_id"].as_str().unwrap_or("<none>");
-                let model = p["model"].as_str().unwrap_or("<provider default>");
-                let native = p["native_profile"].as_str().unwrap_or("<none>");
-                let is_builtin = matches!(pname, "codex" | "opencode" | "mock");
-                let mode_desc = if auth == "subscription" {
-                    "Uses native provider subscription login (scrubs custom BASE_URL overrides)."
-                } else {
-                    "Routes inference to registered endpoint and/or native CLI profile."
-                };
-                vec![
-                    Line::from(Span::styled(
-                        format!(
-                            "Profile: {pname}{}",
-                            if is_builtin { " (built-in)" } else { "" }
-                        ),
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(""),
-                    Line::from(format!("  Provider:       {prov}")),
-                    Line::from(format!("  Auth Mode:      {auth}")),
-                    Line::from(format!("  Endpoint ID:    {ep_id}")),
-                    Line::from(format!("  Model:          {model}")),
-                    Line::from(format!("  Native Profile: {native}")),
-                    Line::from(""),
-                    Line::from(Span::styled(mode_desc, Style::default().fg(t.muted))),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "Use this name in:",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(format!("  • Settings -> Orchestrator / Default Worker")),
-                    Line::from(format!("  • Bundle YAML -> roles.<role>.harness: {pname}")),
-                    Line::from(format!("  • CLI -> lattice run start --harness {pname}")),
-                ]
-            } else {
-                vec![Line::from("No harness profiles configured.")]
-            };
-            f.render_widget(
-                Paragraph::new(detail_lines)
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::default()
-                            .title(" Harness Profile Details ")
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(t.border_dim)),
-                    ),
-                cols[1],
-            );
-        }
-        SettingsSection::Schedules => {
-            let cron_on = app.settings["cron_scheduler_enabled"]
-                .as_bool()
-                .unwrap_or(false);
-            if !app.schedules.is_empty() && app.schedule_idx >= app.schedules.len() {
-                app.schedule_idx = app.schedules.len() - 1;
-            }
-            let items: Vec<ListItem> = app
-                .schedules
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let sel = !app.nav_focused && i == app.schedule_idx;
-                    let en = s["enabled"].as_bool().unwrap_or(false);
-                    let nm = s["name"].as_str().unwrap_or("schedule");
-                    let ce = s["cron_expr"].as_str().unwrap_or("");
-                    let bid = s["bundle_id"].as_str().unwrap_or("");
-                    ListItem::new(Line::from(vec![
-                        Span::styled(
-                            format!("{} {} ", if sel { "▶" } else { " " }, if en { "●" } else { "○" }),
-                            Style::default().fg(if en { t.success } else { t.muted }),
-                        ),
-                        Span::styled(
-                            format!("{nm:<22} "),
-                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("{ce:<13} "), Style::default().fg(t.accent)),
-                        Span::styled(bid.to_string(), Style::default().fg(t.muted)),
-                    ]))
-                })
-                .collect();
-
-            let mut state = ListState::default();
-            if !app.nav_focused && !items.is_empty() {
-                state.select(Some(app.schedule_idx));
-            }
-            let title = format!(
-                " Optional Cron Schedules (Daemon Cron: {} [c]) • [a] Add • [Space] Toggle • [r] Run Now • [d] Del ",
-                if cron_on { "ON" } else { "OFF" }
-            );
-            let block = Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(if app.nav_focused {
-                    t.border_dim
-                } else {
-                    t.accent
-                }));
-            if items.is_empty() {
-                f.render_widget(
-                    Paragraph::new(vec![
-                        Line::from(""),
-                        Line::from(Span::styled(
-                            "  No cron schedules configured (optional).",
-                            Style::default().fg(t.muted),
-                        )),
-                        Line::from(Span::styled(
-                            "  Press [a] to add a Nightly Hotwash / Post-Mortem schedule.",
-                            Style::default().fg(t.success),
-                        )),
-                        Line::from(Span::styled(
-                            "  Press [c] to enable/disable background cron execution.",
-                            Style::default().fg(t.border_dim),
-                        )),
-                    ])
-                    .block(block),
-                    cols[0],
-                );
-            } else {
-                f.render_stateful_widget(
-                    List::new(items)
-                        .block(block)
-                        .highlight_style(Style::default().bg(t.select_bg).fg(t.select_fg)),
-                    cols[0],
-                    &mut state,
-                );
-            }
-
-            let detail_lines = if let Some(s) = app.schedules.get(app.schedule_idx) {
-                vec![
-                    Line::from(Span::styled(
-                        s["name"].as_str().unwrap_or("Schedule").to_string(),
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(""),
-                    Line::from(format!("  Schedule ID:  {}", s["schedule_id"].as_str().unwrap_or("-"))),
-                    Line::from(format!("  Bundle:       {}", s["bundle_id"].as_str().unwrap_or("-"))),
-                    Line::from(format!("  Cron (UTC):   {}", s["cron_expr"].as_str().unwrap_or("-"))),
-                    Line::from(format!(
-                        "  Enabled:      {}",
-                        if s["enabled"].as_bool().unwrap_or(false) { "yes" } else { "no" }
-                    )),
-                    Line::from(format!(
-                        "  Next Run:     {}",
-                        s["next_run_at"].as_str().unwrap_or("-")
-                    )),
-                    Line::from(format!(
-                        "  Last Run:     {} ({})",
-                        s["last_run_at"].as_str().unwrap_or("never"),
-                        s["last_run_id"].as_str().unwrap_or("-")
-                    )),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        if cron_on {
-                            "Daemon Cron Scheduler is ON (checks due schedules every 30s)."
-                        } else {
-                            "Daemon Cron Scheduler is OFF — press [c] to enable automatic runs, or [r] to run on demand."
-                        },
-                        Style::default().fg(if cron_on { t.success } else { t.warning }),
-                    )),
-                ]
-            } else {
-                vec![
-                    Line::from(Span::styled(
-                        "Optional Automated Hotwash / Post-Mortem",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(""),
-                    Line::from("  Cron scheduling is completely optional and OFF by default."),
-                    Line::from("  When enabled, scheduled runs (like `lattice.hotwash`) audit"),
-                    Line::from("  recent runs/traces, distill lessons into Semantic Memory,"),
-                    Line::from("  write a Markdown post-mortem report, and queue bundle"),
-                    Line::from("  improvement proposals into [Inbox] for your approval."),
-                ]
-            };
-            f.render_widget(
-                Paragraph::new(detail_lines)
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::default()
-                            .title(" Schedule Details ")
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(t.border_dim)),
-                    ),
-                cols[1],
-            );
-        }
-        SettingsSection::Traces => {
-            let mut trace_lines = Vec::new();
-            if app.traces.is_empty() {
-                trace_lines.push(Line::from(Span::styled(
-                    "  No local OTel traces recorded yet.",
-                    Style::default().fg(t.muted),
-                )));
-            } else {
-                for tr in app.traces.iter().take(120) {
-                    let st = tr["status"].as_str().unwrap_or("");
-                    let st_col = if st == "ok" { t.success } else { t.danger };
-                    let cost = tr["cost_usd"]
-                        .as_f64()
-                        .map(|c| format!("${c:.4}"))
-                        .unwrap_or_else(|| "unknown".to_string());
-                    let tok = match (tr["input_tokens"].as_u64(), tr["output_tokens"].as_u64()) {
-                        (Some(i), Some(o)) => {
-                            format!("{}/{}", format_compact_tokens(i), format_compact_tokens(o))
-                        }
-                        _ => "—".to_string(),
-                    };
-                    let tools = tr["attributes"]["tool_calls"].as_u64().unwrap_or(0);
-                    trace_lines.push(Line::from(vec![
-                        Span::styled(
-                            format!(" [{st:<5}] "),
-                            Style::default().fg(st_col).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("{:<22} ", tr["name"].as_str().unwrap_or("")),
-                            Style::default().fg(t.text),
-                        ),
-                        Span::styled(
-                            format!("{:<10} ", tr["agent"].as_str().unwrap_or("-")),
-                            Style::default().fg(t.accent),
-                        ),
-                        Span::styled(
-                            format!("{:>8}  ", format_duration_ms(tr["latency_ms"].as_u64().unwrap_or(0))),
-                            Style::default().fg(t.warning),
-                        ),
-                        Span::styled(format!("tok={tok:<13} "), Style::default().fg(t.text)),
-                        Span::styled(format!("tools={tools:<3} "), Style::default().fg(t.cycle)),
-                        Span::styled(
-                            format!(
-                                "cost={cost:<8} {}",
-                                tr["started_at"].as_str().unwrap_or("")
-                            ),
-                            Style::default().fg(t.muted),
-                        ),
-                    ]));
-                }
-            }
-            f.render_widget(
-                Paragraph::new(trace_lines)
-                    .scroll((app.trace_scroll, 0))
-                    .block(
-                        Block::default()
-                            .title(format!(
-                                " Diagnostic Local OTel Traces ({}) • [↑/↓] Scroll • [/] FTS5 Search • [^b y] Copy ",
-                                app.traces.len()
-                            ))
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(if app.nav_focused {
-                                t.border_dim
-                            } else {
-                                t.accent
-                            })),
-                    ),
-                outer[1],
-            );
-        }
-    }
-}
-
-/// Zero-allocation direct Buffer PTY renderer (no Vec<Line>/Span/String clones per frame!).
-fn render_pty_screen(
-    f: &mut Frame,
-    area: Rect,
-    block: Block<'_>,
-    snapshot: Option<&ScreenSnapshot>,
-    show_cursor: bool,
-    selection: Option<((u16, u16), (u16, u16))>,
-    theme: ThemePalette,
-) {
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let Some(snap) = snapshot else {
-        let placeholder = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  Connecting to live PTY stream over pty.sock...",
-                Style::default().fg(theme.muted),
-            )),
-            Line::from(Span::styled(
-                "  (Press [Shift+↑] to reach Nav Bar, [Enter] to restart if stopped, or [Ctrl+t] for Transcript)",
-                Style::default().fg(theme.border_dim),
-            )),
-        ]);
-        f.render_widget(placeholder, inner);
-        return;
-    };
-
-    let norm_sel = selection.map(|(a, b)| normalize_selection(a, b));
-    let buf = f.buffer_mut();
-    let max_rows = (inner.height as usize).min(snap.grid.len());
-    let max_cols = inner.width as usize;
-
-    for (ry, row) in snap.grid.iter().take(max_rows).enumerate() {
-        let y = inner.y + ry as u16;
-        let row_cols = max_cols.min(row.len());
-        for (cx, cell) in row.iter().take(row_cols).enumerate() {
-            let x = inner.x + cx as u16;
-            let in_sel = norm_sel
-                .map(|(s, e)| cell_in_selection(cx as u16, ry as u16, s, e))
-                .unwrap_or(false);
-            let mut st = if in_sel {
-                Style::default().bg(theme.select_bg).fg(theme.select_fg)
-            } else {
-                Style::default()
-                    .fg(map_term_color(cell.fg))
-                    .bg(map_term_color(cell.bg))
-            };
-            if cell.bold {
-                st = st.add_modifier(Modifier::BOLD);
-            }
-            if cell.italic {
-                st = st.add_modifier(Modifier::ITALIC);
-            }
-            if cell.underline {
-                st = st.add_modifier(Modifier::UNDERLINED);
-            }
-            if cell.inverse && !in_sel {
-                st = st.add_modifier(Modifier::REVERSED);
-            }
-            let target = &mut buf[(x, y)];
-            if cell.text.is_empty() {
-                target.set_symbol(" ");
-            } else {
-                target.set_symbol(&cell.text);
-            }
-            target.set_style(st);
-        }
-    }
-
-    if show_cursor {
-        let cx = inner.x.saturating_add(snap.cursor_x.min(inner.width.saturating_sub(1)));
-        let cy = inner.y.saturating_add(snap.cursor_y.min(inner.height.saturating_sub(1)));
-        f.set_cursor_position((cx, cy));
-    }
-}
-
-fn normalize_selection(a: (u16, u16), b: (u16, u16)) -> ((u16, u16), (u16, u16)) {
-    if (a.1, a.0) <= (b.1, b.0) {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
-fn cell_in_selection(col: u16, row: u16, start: (u16, u16), end: (u16, u16)) -> bool {
-    if row < start.1 || row > end.1 {
-        return false;
-    }
-    if start.1 == end.1 {
-        col >= start.0 && col <= end.0
-    } else if row == start.1 {
-        col >= start.0
-    } else if row == end.1 {
-        col <= end.0
-    } else {
-        true
-    }
-}
-
-fn extract_pty_selection(snap: &ScreenSnapshot, anchor: (u16, u16), end: (u16, u16)) -> String {
-    let (start, finish) = normalize_selection(anchor, end);
-    let mut lines = Vec::new();
-    let max_row = (finish.1 as usize).min(snap.grid.len().saturating_sub(1));
-    for ry in (start.1 as usize)..=max_row {
-        let Some(row) = snap.grid.get(ry) else {
-            continue;
-        };
-        let col_start = if ry == start.1 as usize {
-            start.0 as usize
-        } else {
-            0
-        };
-        let col_end = if ry == finish.1 as usize {
-            (finish.0 as usize).min(row.len().saturating_sub(1))
-        } else {
-            row.len().saturating_sub(1)
-        };
-        if col_start > col_end || col_start >= row.len() {
-            lines.push(String::new());
-            continue;
-        }
-        let mut buf = String::new();
-        for cell in &row[col_start..=col_end] {
-            if cell.text.is_empty() {
-                buf.push(' ');
-            } else {
-                buf.push_str(&cell.text);
-            }
-        }
-        lines.push(buf.trim_end().to_string());
-    }
-    lines.join("\n").trim_end().to_string()
-}
-
-fn extract_pty_all_text(snap: &ScreenSnapshot) -> String {
-    let mut lines: Vec<String> = snap
-        .grid
-        .iter()
-        .map(|row| {
-            let mut s = String::new();
-            for cell in row {
-                if cell.text.is_empty() {
-                    s.push(' ');
-                } else {
-                    s.push_str(&cell.text);
-                }
-            }
-            s.trim_end().to_string()
-        })
-        .collect();
-    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
-        lines.pop();
-    }
-    while lines.first().map(|l| l.is_empty()).unwrap_or(false) {
-        lines.remove(0);
-    }
-    lines.join("\n")
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-/// Copies text to the user's clipboard via OSC 52 (reaches macOS/remote terminals over SSH/code-server!)
-/// plus a non-blocking local clipboard fallback (`pbcopy`/`wl-copy`/`xclip`/`xsel`).
-fn copy_to_clipboard(text: &str) {
-    let encoded = base64_encode(text.as_bytes());
-    let mut out = io::stdout();
-    // Standard OSC 52 (`c` = system clipboard)
-    let _ = write!(out, "\x1b]52;c;{encoded}\x07");
-    if std::env::var_os("TMUX").is_some() {
-        let _ = write!(out, "\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\");
-    }
-    let _ = out.flush();
-
-    // Non-blocking best-effort local clipboard fallback
-    let owned = text.to_string();
-    std::thread::spawn(move || {
-        let candidates: &[(&str, &[&str])] = &[
-            ("pbcopy", &[]),
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ];
-        for (bin, args) in candidates {
-            if let Ok(mut child) = Command::new(bin)
-                .args(*args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(owned.as_bytes());
-                }
-                if let Ok(st) = child.wait()
-                    && st.success()
-                {
-                    break;
-                }
-            }
-        }
-    });
-}
-
-/// Universal full-view copy (`Ctrl-b y` or `[Copy]` button) across Orchestrator, Coordinator,
-/// Bundle Worker Agents (Live PTY or Transcript), and Catalog Spec YAML.
-fn copy_active_view(app: &mut TuiApp) {
-    let (label, content) = match app.tab {
-        NavTab::Orchestrator => {
-            let txt = app
-                .pty_snapshot
-                .as_ref()
-                .map(extract_pty_all_text)
-                .unwrap_or_default();
-            ("Orchestrator PTY", txt)
-        }
-        NavTab::Graph if app.graph_focus == GraphFocus::LiveAgentPane => {
-            let seat_label = app
-                .open_agent_seat_id
-                .as_deref()
-                .and_then(|s| s.rsplit(':').next())
-                .unwrap_or("agent");
-            match app.agent_pane_view {
-                AgentPaneView::LivePty => {
-                    let txt = app
-                        .pty_snapshot
-                        .as_ref()
-                        .map(extract_pty_all_text)
-                        .unwrap_or_default();
-                    (
-                        if seat_label == "coordinator" {
-                            "Coordinator PTY"
-                        } else {
-                            "Agent PTY"
-                        },
-                        txt,
-                    )
-                }
-                AgentPaneView::Transcript => {
-                    let mut buf = String::new();
-                    for entry in &app.agent_transcripts {
-                        let seq = entry["seq"].as_i64().unwrap_or(0);
-                        let role = entry["role"].as_str().unwrap_or("assistant");
-                        let text = entry["content_text"].as_str().unwrap_or("");
-                        buf.push_str(&format!("#{seq} [{role}]\n{text}\n\n"));
-                    }
-                    ("Agent Transcript", buf.trim_end().to_string())
-                }
-                AgentPaneView::Traces => {
-                    let sid = app.open_agent_seat_id.as_deref().unwrap_or("");
-                    let mut buf = format!("# Seat Traces: {sid}\n");
-                    for tr in app.traces.iter().filter(|t| t["seat_id"].as_str() == Some(sid)) {
-                        buf.push_str(&format!(
-                            "- [{}] {} ({}) {}ms in={} out={} tools={}\n",
-                            tr["status"].as_str().unwrap_or(""),
-                            tr["name"].as_str().unwrap_or(""),
-                            tr["agent"].as_str().unwrap_or("-"),
-                            tr["latency_ms"].as_u64().unwrap_or(0),
-                            tr["input_tokens"].as_u64().unwrap_or(0),
-                            tr["output_tokens"].as_u64().unwrap_or(0),
-                            tr["attributes"]["tool_calls"].as_u64().unwrap_or(0),
-                        ));
-                    }
-                    ("Agent Traces", buf)
-                }
-            }
-        }
-        NavTab::Metrics => ("Metrics Report", format_metrics_markdown_report(app)),
-        NavTab::Memory => {
-            let txt = filtered_memories(app)
-                .get(app.memory_idx)
-                .map(|m| {
-                    format!(
-                        "# {} [{} | {}]\n\n{}",
-                        m["title"].as_str().unwrap_or(""),
-                        m["scope"].as_str().unwrap_or(""),
-                        m["category"].as_str().unwrap_or(""),
-                        m["content"].as_str().unwrap_or(""),
-                    )
-                })
-                .unwrap_or_default();
-            ("Memory", txt)
-        }
-        NavTab::Settings if app.settings_section == SettingsSection::Traces => {
-            let mut buf = String::from("# Local OTel Traces\n");
-            for tr in app.traces.iter().take(100) {
-                buf.push_str(&format!(
-                    "- [{}] {} agent={} {}ms in={} out={}\n",
-                    tr["status"].as_str().unwrap_or(""),
-                    tr["name"].as_str().unwrap_or(""),
-                    tr["agent"].as_str().unwrap_or("-"),
-                    tr["latency_ms"].as_u64().unwrap_or(0),
-                    tr["input_tokens"].as_u64().unwrap_or(0),
-                    tr["output_tokens"].as_u64().unwrap_or(0),
-                ));
-            }
-            ("Diagnostic Traces", buf)
-        }
-        NavTab::Catalog => {
-            let txt = app
-                .selected_bundle_detail
-                .as_ref()
-                .and_then(|d| {
-                    d["source_yaml"]
-                        .as_str()
-                        .map(String::from)
-                        .or_else(|| {
-                            d.get("definition")
-                                .and_then(|def| serde_json::to_string_pretty(def).ok())
-                        })
-                })
-                .unwrap_or_default();
-            ("Bundle Spec", txt)
-        }
-        _ => ("Active View", String::new()),
-    };
-
-    if content.is_empty() {
-        app.status_banner = format!("Nothing to copy in {label} right now.");
-        return;
-    }
-    copy_to_clipboard(&content);
-    let line_n = content.lines().count().max(1);
-    app.status_banner = format!(
-        "Copied {label} ({} chars, {line_n} line{}) to clipboard (OSC 52)",
-        content.chars().count(),
-        if line_n == 1 { "" } else { "s" }
-    );
-}
-
-fn draw_footer(f: &mut Frame, area: Rect, app: &TuiApp) {
-    let t = app.theme;
-    let txt = if app.nav_focused {
-        " NAV BAR FOCUSED: [←/→] Switch Tab   [↓ / Enter] Enter Tab   [q] Detach"
-    } else {
-        app.status_banner.as_str()
-    };
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!(" {txt}"),
-            Style::default().fg(if app.nav_focused { t.warning } else { t.muted }),
-        ))),
-        area,
-    );
-}
-
-fn draw_modal(f: &mut Frame, app: &TuiApp) {
-    let t = app.theme;
-    let area = centered_rect(68, 56, f.area());
-    f.render_widget(Clear, area);
-
-    match &app.modal {
-        ModalMode::Help => {
-            let lines = vec![
-                Line::from(Span::styled(
-                    "Lattice Navigation & Controls",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from("  Shift+↑ / Option+↑    Focus Top Nav Bar from anywhere (Mac-safe; ↑ at top in non-PTY tabs)"),
-                Line::from("  ← / → (on Nav Bar)    Switch Tabs (Orchestrator / Graph / Catalog / Metrics / Memory / Settings)"),
-                Line::from("  Ctrl-b 1..6 / ^b i    Switch Tab (1–6) or open Inbox modal (^b i) for Escalations & Approvals"),
-                Line::from("  Mouse Click           Click any Nav Tab, [Inbox], Sidebar Bundle/Task, or Graph Node Box"),
-                Line::from("  Graph: [x] / [d]      Cancel running bundle ([x]) or Delete bundle run ([d] / Delete)"),
-                Line::from("  Graph: Click / Enter  Open live agent session pane (Ctrl+t cycles PTY / Log / Per-Agent Traces)"),
-                Line::from("  Catalog: [r]          Rename selected Agent Bundle in place"),
-                Line::from("  Memory                Opt-in Semantic Memory ([e] Toggle, [/] Search, [a] Add, [p] Pin, [x] Prune)"),
-                Line::from("  Settings              General, Endpoints, Harnesses, Optional Cron Schedules & Diagnostic Traces"),
-                Line::from("  Scroll / Shift+PgUp   Scroll inside any live agent PTY (Orchestrator / Coord / Worker) or Transcript"),
-                Line::from("  Drag inside PTY       Drag-select text in any agent PTY (Orchestrator / Coord / Worker) to auto-copy"),
-                Line::from("  Ctrl-b y / [Copy]     Copy entire active agent PTY, Transcript, or Bundle Spec YAML (OSC 52)"),
-                Line::from("  Ctrl-b m              Toggle mouse capture for native terminal selection (Cmd+C)"),
-                Line::from("  Ctrl-b d              Detach cleanly without stopping daemon or live PTYs (AT-02)"),
-                Line::from(""),
-                Line::from("Press Esc or Enter to close."),
-            ];
-            f.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .title(" Help ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent)),
-                ),
-                area,
-            );
-        }
-        ModalMode::RenameBundle {
-            bundle_id,
-            version,
-            new_name,
-        } => {
-            let ver = version.as_deref().unwrap_or("latest");
-            let lines = vec![
-                Line::from(format!("Bundle: {bundle_id}@{ver}")),
-                Line::from(""),
-                Line::from(Span::styled(
-                    format!("New Display Name: {new_name}█"),
-                    Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[Enter] Save Name   [Esc] Cancel",
-                    Style::default().fg(t.muted),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .title(" Rename Agent Bundle ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.warning)),
-                ),
-                area,
-            );
-        }
-        ModalMode::LaunchBundle {
-            bundle_id,
-            version,
-            harness_idx,
-            input_field,
-            prompt_text,
-            repo_path,
-        } => {
-            let ver = version.as_deref().unwrap_or("latest");
-            let choices = app.worker_harness_choices();
-            let chosen = choices
-                .get(*harness_idx)
-                .map(|s| s.as_str())
-                .unwrap_or("default");
-            let f0 = if *input_field == 0 { "▶ Task/Prompt: " } else { "  Task/Prompt: " };
-            let f1 = if *input_field == 1 { "▶ Repo Path:   " } else { "  Repo Path:   " };
-            let lines = vec![
-                Line::from(Span::styled(
-                    format!("Bundle: {bundle_id}@{ver}"),
-                    Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(vec![
-                    Span::raw("Harness (←/→): "),
-                    Span::styled(
-                        format!("< {chosen} >"),
-                        Style::default().fg(t.success).add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                Line::from(""),
-                Line::from(format!("{f0}{prompt_text}█")),
-                Line::from(format!("{f1}{repo_path}")),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[Tab] Switch Field  [Enter] Launch & Open Graph Tab  [Esc] Cancel",
-                    Style::default().fg(t.muted),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::default()
-                            .title(" Launch Agent Bundle ")
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(t.success)),
-                    ),
-                area,
-            );
-        }
-        ModalMode::EscalationReply {
-            record_id,
-            question,
-            answer,
-        } => {
-            let lines = vec![
-                Line::from(format!("Escalation ID: {record_id}")),
-                Line::from(""),
-                Line::from(Span::styled(
-                    format!("Question: {question}"),
-                    Style::default().fg(t.warning),
-                )),
-                Line::from(""),
-                Line::from(format!("Your Answer: {answer}█")),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[Enter] Send durable mailbox response & resume Seat  [Esc] Cancel",
-                    Style::default().fg(t.muted),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::default()
-                            .title(" Coordinator Escalation (AT-06) ")
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(t.warning)),
-                    ),
-                area,
-            );
-        }
-        ModalMode::SwapHarness {
-            seat_id,
-            harness_idx,
-        } => {
-            let choices = app.harness_profile_names();
-            let mut lines = vec![
-                Line::from(format!("Swap harness on persistent Seat: {seat_id}")),
-                Line::from(""),
-            ];
-            for (i, h) in choices.iter().enumerate() {
-                let marker = if i == *harness_idx { "▶ " } else { "  " };
-                lines.push(Line::from(format!("{marker}{h}")));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "[↑/↓] Select target harness  [Enter] Execute SwapHandoffPacket  [Esc] Cancel",
-                Style::default().fg(t.muted),
-            )));
-            f.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .title(" Cross-Harness Seat Swap (AT-04) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.cycle)),
-                ),
-                area,
-            );
-        }
-        ModalMode::Search { query, results } => {
-            let mut lines = vec![
-                Line::from(format!("FTS5 Query: {query}█   ([Enter] Search, [Esc] Close)")),
-                Line::from(""),
-            ];
-            if results.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  (Type a keyword and press Enter)",
-                    Style::default().fg(t.muted),
-                )));
-            } else {
-                for hit in results.iter().take(12) {
-                    let txt: String = hit["content_text"]
-                        .as_str()
-                        .unwrap_or("")
-                        .chars()
-                        .take(86)
-                        .collect();
-                    lines.push(Line::from(format!(
-                        "  [{}] {}",
-                        hit["seat_id"].as_str().unwrap_or(""),
-                        txt
-                    )));
-                }
-            }
-            f.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::default()
-                            .title(" Always-On SQLite FTS5 Search (CON-10) ")
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(t.accent)),
-                    ),
-                area,
-            );
-        }
-        ModalMode::ConfirmDeleteRun {
-            run_id,
-            label,
-            status,
-        } => {
-            let warn = if matches!(status.as_str(), "running" | "waiting" | "queued") {
-                "This run is still active — deleting will stop its agents and cancel it first."
-            } else {
-                "This permanently removes the run, seats, transcripts, and artifacts."
-            };
-            let lines = vec![
-                Line::from(Span::styled(
-                    format!("Delete bundle run '{label}'?"),
-                    Style::default().fg(t.danger).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    format!("Run ID: {run_id}  (status: {status})"),
-                    Style::default().fg(t.muted),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(warn, Style::default().fg(t.warning))),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[y / Enter] Delete Permanently   [n / Esc] Cancel",
-                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .title(" Confirm Delete Bundle Run ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.danger)),
-                ),
-                area,
-            );
-        }
-        ModalMode::ConfirmDeleteBundle {
-            bundle_id,
-            version,
-            name,
-        } => {
-            let ver = version.as_deref().unwrap_or("all versions");
-            let lines = vec![
-                Line::from(Span::styled(
-                    format!("Remove bundle '{name}' from Catalog?"),
-                    Style::default().fg(t.danger).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    format!("Bundle: {bundle_id}@{ver}"),
-                    Style::default().fg(t.muted),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Removes this bundle from the local registry (and any runs referencing it).",
-                    Style::default().fg(t.warning),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[y / Enter] Remove Bundle   [n / Esc] Cancel",
-                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .title(" Confirm Remove Bundle ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.danger)),
-                ),
-                area,
-            );
-        }
-        ModalMode::AddEndpoint {
-            field,
-            id,
-            base_url,
-            wire_api_idx,
-            api_key_env,
-            provider_name,
-        } => {
-            let wire = WIRE_API_CHOICES
-                .get(*wire_api_idx)
-                .copied()
-                .unwrap_or("responses");
-            let mk = |idx: usize, label: &str, val: String, is_text: bool| {
-                let active = *field == idx;
-                let lead = if active { "▶ " } else { "  " };
-                let cursor = if active && is_text { "█" } else { "" };
-                Line::from(vec![
-                    Span::styled(
-                        format!("{lead}{label:<18}"),
-                        Style::default()
-                            .fg(if active { t.text } else { t.muted })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{val}{cursor}"),
-                        Style::default().fg(if active { t.warning } else { t.accent }),
-                    ),
-                ])
-            };
-            let lines = vec![
-                Line::from(Span::styled(
-                    "Register Inference Endpoint (SEC-04: stores env var name only, never secrets)",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                mk(0, "Endpoint ID:", id.clone(), true),
-                mk(1, "Base URL:", base_url.clone(), true),
-                mk(2, "Wire API (←/→):", format!("< {wire} >"), false),
-                mk(3, "API Key Env Var:", api_key_env.clone(), true),
-                mk(4, "Provider Prefix:", provider_name.clone(), true),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[Tab / ↑↓] Field  [←/→] Cycle Wire API  [Enter] Save  [Esc] Cancel",
-                    Style::default().fg(t.muted),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .title(" Add Inference Endpoint ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent)),
-                ),
-                area,
-            );
-        }
-        ModalMode::AddHarnessProfile {
-            field,
-            name,
-            provider_idx,
-            auth_mode_idx,
-            endpoint_idx,
-            model,
-            native_profile,
-        } => {
-            let prov = PROVIDER_CHOICES
-                .get(*provider_idx)
-                .copied()
-                .unwrap_or("codex");
-            let auth = AUTH_MODE_CHOICES
-                .get(*auth_mode_idx)
-                .copied()
-                .unwrap_or("subscription");
-            let ep_ids = app.endpoint_ids();
-            let ep_display = if auth == "subscription" {
-                "< n/a (subscription) >".to_string()
-            } else if *endpoint_idx == 0 {
-                "< none (use native profile) >".to_string()
-            } else {
-                let eid = ep_ids
-                    .get(*endpoint_idx - 1)
-                    .map(|s| s.as_str())
-                    .unwrap_or("?");
-                format!("< {eid} >")
-            };
-            let mk = |idx: usize, label: &str, val: String, is_text: bool| {
-                let active = *field == idx;
-                let lead = if active { "▶ " } else { "  " };
-                let cursor = if active && is_text { "█" } else { "" };
-                Line::from(vec![
-                    Span::styled(
-                        format!("{lead}{label:<20}"),
-                        Style::default()
-                            .fg(if active { t.text } else { t.muted })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{val}{cursor}"),
-                        Style::default().fg(if active { t.warning } else { t.accent }),
-                    ),
-                ])
-            };
-            let lines = vec![
-                Line::from(Span::styled(
-                    "Create Named Harness Profile (e.g. codex-ravix, opencode-ravix)",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                mk(0, "Profile Name:", name.clone(), true),
-                mk(1, "Provider (←/→):", format!("< {prov} >"), false),
-                mk(2, "Auth Mode (←/→):", format!("< {auth} >"), false),
-                mk(3, "Endpoint (←/→):", ep_display, false),
-                mk(4, "Model (optional):", model.clone(), true),
-                mk(5, "CLI Profile (-p):", native_profile.clone(), true),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[Tab / ↑↓] Field  [←/→] Cycle Choice  [Enter] Save  [Esc] Cancel",
-                    Style::default().fg(t.muted),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .title(" Add Named Harness Profile ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.success)),
-                ),
-                area,
-            );
-        }
-        ModalMode::EditOrchestratorModel { model } => {
-            let lines = vec![
-                Line::from(Span::styled(
-                    "Set Orchestrator Model Override",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    "Leave blank for 'default' (inherits selected Harness Profile / CLI config).",
-                    Style::default().fg(t.muted),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    format!("Model ID: {model}█"),
-                    Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[Enter] Save & Restart Orchestrator PTY   [Esc] Cancel",
-                    Style::default().fg(t.muted),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .title(" Orchestrator Model ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent)),
-                ),
-                area,
-            );
-        }
-        ModalMode::Inbox { selected_idx } => {
-            let mut lines: Vec<Line> = Vec::new();
-            let esc_n = app.escalations.len();
-            let app_n = app.approvals.len();
-            if esc_n == 0 && app_n == 0 {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "  Inbox is clear — no pending Coordinator escalations or Hotwash proposals.",
-                    Style::default().fg(t.success),
-                )));
-            } else {
-                if esc_n > 0 {
-                    lines.push(Line::from(Span::styled(
-                        format!(" Coordinator Escalations ({esc_n}) — [Enter / r] Reply:"),
-                        Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
-                    )));
-                    for (i, e) in app.escalations.iter().enumerate() {
-                        let sel = *selected_idx == i;
-                        let q = e["prompt"]["question"]
-                            .as_str()
-                            .unwrap_or("Clarification requested");
-                        lines.push(Line::from(Span::styled(
-                            format!(
-                                "{} [{}] {}",
-                                if sel { "▶" } else { " " },
-                                e["record_id"].as_str().unwrap_or(""),
-                                q
-                            ),
-                            if sel {
-                                Style::default()
-                                    .bg(t.select_bg)
-                                    .fg(t.select_fg)
-                                    .add_modifier(Modifier::BOLD)
-                            } else {
-                                Style::default().fg(t.text)
-                            },
-                        )));
-                    }
-                    lines.push(Line::from(""));
-                }
-                if app_n > 0 {
-                    lines.push(Line::from(Span::styled(
-                        format!(" Pending Proposals & Approvals ({app_n}) — [a / Enter] Approve  [x] Reject:"),
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    )));
-                    for (j, a) in app.approvals.iter().enumerate() {
-                        let idx = esc_n + j;
-                        let sel = *selected_idx == idx;
-                        let title = a["prompt"]["title"]
-                            .as_str()
-                            .unwrap_or("Bundle Proposal");
-                        let bid = a["prompt"]["bundle_id"].as_str().unwrap_or("-");
-                        let rat = a["prompt"]["rationale"].as_str().unwrap_or("");
-                        lines.push(Line::from(Span::styled(
-                            format!(
-                                "{} [{}] {title} ({bid})",
-                                if sel { "▶" } else { " " },
-                                a["record_id"].as_str().unwrap_or("")
-                            ),
-                            if sel {
-                                Style::default()
-                                    .bg(t.select_bg)
-                                    .fg(t.select_fg)
-                                    .add_modifier(Modifier::BOLD)
-                            } else {
-                                Style::default().fg(t.text)
-                            },
-                        )));
-                        if !rat.is_empty() {
-                            lines.push(Line::from(Span::styled(
-                                format!("     {rat}"),
-                                Style::default().fg(t.muted),
-                            )));
-                        }
-                    }
-                }
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "[↑/↓] Select   [Enter/a] Respond or Approve   [x] Reject   [Esc] Close",
-                Style::default().fg(t.muted),
-            )));
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .title(format!(
-                            " Inbox: Escalations ({esc_n}) & Approvals ({app_n}) "
-                        ))
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(if esc_n + app_n > 0 {
-                            t.warning
-                        } else {
-                            t.accent
-                        })),
-                ),
-                area,
-            );
-        }
-        ModalMode::AddMemory {
-            field,
-            scope_idx,
-            category_idx,
-            scope_key,
-            title,
-            content,
-        } => {
-            let sc = MEMORY_SCOPE_CHOICES[*scope_idx];
-            let cat = MEMORY_CATEGORY_CHOICES[*category_idx];
-            let f_style = |i: usize| {
-                if *field == i {
-                    Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(t.text)
-                }
-            };
-            let lines = vec![
-                Line::from(Span::styled(
-                    format!("  Scope [←/→]:     < {sc} >"),
-                    f_style(0),
-                )),
-                Line::from(Span::styled(
-                    format!("  Kind [←/→]:      < {cat} >"),
-                    f_style(1),
-                )),
-                Line::from(Span::styled(
-                    format!(
-                        "  Scope Key:       {}{}",
-                        scope_key,
-                        if *field == 2 { "█" } else { "" }
-                    ),
-                    f_style(2),
-                )),
-                Line::from(Span::styled(
-                    format!(
-                        "  Title:           {}{}",
-                        title,
-                        if *field == 3 { "█" } else { "" }
-                    ),
-                    f_style(3),
-                )),
-                Line::from(Span::styled(
-                    format!(
-                        "  Content:         {}{}",
-                        content,
-                        if *field == 4 { "█" } else { "" }
-                    ),
-                    f_style(4),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[Tab/↑/↓] Next Field   [←/→] Cycle   [Enter] Save Memory   [Esc] Cancel",
-                    Style::default().fg(t.muted),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .title(" Add Semantic Memory ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent)),
-                ),
-                area,
-            );
-        }
-        ModalMode::AddSchedule {
-            field,
-            name,
-            bundle_id,
-            cron_expr,
-            enabled,
-        } => {
-            let f_style = |i: usize| {
-                if *field == i {
-                    Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(t.text)
-                }
-            };
-            let lines = vec![
-                Line::from(Span::styled(
-                    format!("  Name:        {}{}", name, if *field == 0 { "█" } else { "" }),
-                    f_style(0),
-                )),
-                Line::from(Span::styled(
-                    format!(
-                        "  Bundle ID:   {}{}",
-                        bundle_id,
-                        if *field == 1 { "█" } else { "" }
-                    ),
-                    f_style(1),
-                )),
-                Line::from(Span::styled(
-                    format!(
-                        "  Cron (UTC):  {}{}",
-                        cron_expr,
-                        if *field == 2 { "█" } else { "" }
-                    ),
-                    f_style(2),
-                )),
-                Line::from(Span::styled(
-                    format!(
-                        "  Enabled:     < {} >  (Space/←/→)",
-                        if *enabled { "YES" } else { "NO" }
-                    ),
-                    f_style(3),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  Examples: \"0 2 * * *\" (02:00 UTC daily), \"0 */6 * * *\", \"@daily\"",
-                    Style::default().fg(t.border_dim),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[Tab/↑/↓] Next Field   [Enter] Save Schedule   [Esc] Cancel",
-                    Style::default().fg(t.muted),
-                )),
-            ];
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .title(" Add Optional Cron Schedule ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent)),
-                ),
-                area,
-            );
-        }
-        ModalMode::None => {}
-    }
-}
-
-fn map_term_color(c: TerminalColor) -> Color {
-    match c {
-        TerminalColor::Default => Color::Reset,
-        TerminalColor::Indexed(i) => Color::Indexed(i),
-        TerminalColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
-    }
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
-}
-
-pub fn default_tui_runtime(custom: Option<PathBuf>) -> PathBuf {
-    custom.unwrap_or_else(lattice_ipc::default_runtime_dir)
 }
 
 #[cfg(test)]
@@ -10301,14 +8738,152 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
 
-    fn render_to_string(app: &mut TuiApp) -> String {
-        let backend = TestBackend::new(130, 36);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw_ui(f, app)).unwrap();
-        let buf = terminal.backend().buffer();
+    fn sample_multi_machine_app() -> TuiApp {
+        let mut app = TuiApp::default();
+        app.config = TuiConfig::default();
+        app.theme = theme_by_id("monochrome");
+        app.machines = vec![
+            MachineInfo {
+                id: "local".into(),
+                code: "m7k2".into(),
+                index: 1,
+                slug: "ai-server".into(),
+                label: "This computer".into(),
+                mode: "local".into(),
+                status: "connected".into(),
+                latency_ms: Some(1),
+                is_local: true,
+            },
+            MachineInfo {
+                id: "tc1".into(),
+                code: "m3x9".into(),
+                index: 2,
+                slug: "laptop".into(),
+                label: "Laptop".into(),
+                mode: "tailcat".into(),
+                status: "connected".into(),
+                latency_ms: Some(43),
+                is_local: false,
+            },
+        ];
+
+        app.apply_machine_session(
+            "local",
+            SessionView {
+                active_workspace: 0,
+                workspaces: vec![
+                    WorkspaceView {
+                        id: "w1".into(),
+                        name: "test".into(),
+                        cwd: "/home/dev/test".into(),
+                        active_tab: 0,
+                        tabs: vec![
+                            TabView {
+                                id: "t1".into(),
+                                name: "shell".into(),
+                                focused: 0,
+                                panes: vec![
+                                    PaneView {
+                                        id: "p1".into(),
+                                        seat_id: "pane-1".into(),
+                                        name: String::new(),
+                                        cwd: "/home/dev/test".into(),
+                                        program: "codex".into(),
+                                    },
+                                    PaneView {
+                                        id: "p2".into(),
+                                        seat_id: "pane-2".into(),
+                                        name: "reviewer".into(),
+                                        cwd: "/home/dev/test".into(),
+                                        program: "opencode".into(),
+                                    },
+                                ],
+                            },
+                            TabView {
+                                id: "t2".into(),
+                                name: "api".into(),
+                                focused: 0,
+                                panes: vec![PaneView {
+                                    id: "p3".into(),
+                                    seat_id: "pane-3".into(),
+                                    name: String::new(),
+                                    cwd: "/home/dev/test".into(),
+                                    program: "bash".into(),
+                                }],
+                            },
+                        ],
+                    },
+                    WorkspaceView {
+                        id: "w2".into(),
+                        name: "personal".into(),
+                        cwd: "/home/dev/personal".into(),
+                        active_tab: 0,
+                        tabs: vec![TabView {
+                            id: "t3".into(),
+                            name: "1".into(),
+                            focused: 0,
+                            panes: vec![PaneView {
+                                id: "p4".into(),
+                                seat_id: "pane-4".into(),
+                                name: String::new(),
+                                cwd: "/home/dev/personal".into(),
+                                program: "bash".into(),
+                            }],
+                        }],
+                    },
+                ],
+            },
+        );
+
+        app.apply_machine_session(
+            "tc1",
+            SessionView {
+                active_workspace: 0,
+                workspaces: vec![WorkspaceView {
+                    id: "w1".into(),
+                    name: "machine".into(),
+                    cwd: "/home/laptop".into(),
+                    active_tab: 0,
+                    tabs: vec![TabView {
+                        id: "t1".into(),
+                        name: "bench".into(),
+                        focused: 0,
+                        panes: vec![PaneView {
+                            id: "p1".into(),
+                            seat_id: "pane-1".into(),
+                            name: String::new(),
+                            cwd: "/home/laptop".into(),
+                            program: "claude".into(),
+                        }],
+                    }],
+                }],
+            },
+        );
+
+        app.agents_by_seat.insert(
+            pane_key("local", "pane-1"),
+            ("codex".into(), AgentState::Working, String::new()),
+        );
+        app.agents_by_seat.insert(
+            pane_key("local", "pane-2"),
+            ("opencode".into(), AgentState::Blocked, "reviewer".into()),
+        );
+        app.agents_by_seat.insert(
+            pane_key("tc1", "pane-1"),
+            ("claude".into(), AgentState::Idle, String::new()),
+        );
+        app.select_workspace("local", 0);
+        app
+    }
+
+    fn render_str(app: &mut TuiApp, w: u16, h: u16) -> String {
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_tui(f, app)).unwrap();
+        let buf = term.backend().buffer();
         let mut out = String::new();
-        for y in 0..36 {
-            for x in 0..130 {
+        for y in 0..h {
+            for x in 0..w {
                 out.push_str(buf[(x, y)].symbol());
             }
             out.push('\n');
@@ -10317,136 +8892,343 @@ mod tests {
     }
 
     #[test]
-    fn at10_multitab_orchestrator_pty_tabbed_graph_catalog_rename_and_settings() {
-        let mut app = TuiApp::default();
+    fn monochrome_multi_machine_tree_splits_and_modes_render_cleanly() {
+        let mut app = sample_multi_machine_app();
 
-        // 1. Default tab is live native Orchestrator PTY (NO custom chat box, NO tool activity box)
-        let r1 = render_to_string(&mut app);
-        assert!(r1.contains("Orchestrator Seat — Live codex TUI"));
-        assert!(!r1.contains("Chat Input"));
-        assert!(!r1.contains("Live Tool Activity"));
+        // 1. Maximum-viewport monochrome layout: NO top bar, `+ new` & `«` top-right, `menu`/`themes`/`msg` bottom-left,
+        //    clean workspaces->tabs->pane tree, `agents` list, shared 1-cell split borders, and thin bottom host-latency bar!
+        let s1 = render_str(&mut app, 148, 40);
+        assert!(s1.contains("lattice"));
+        assert!(s1.contains("+ new"));
+        assert!(s1.contains("«"));
+        assert!(s1.contains("menu"));
+        assert!(s1.contains("themes"));
+        assert!(s1.contains("msg"));
+        assert!(s1.contains("ai-server"));
+        assert!(s1.contains("laptop"));
+        assert!(s1.contains("43ms"));
+        assert!(s1.contains("1ms") || s1.contains("<1ms"));
+        assert!(s1.contains("m7k2:w1:t1:p1"));
+        assert!(s1.contains("agents"));
+        assert!(s1.contains("codex"));
+        assert!(s1.contains("claude"));
+        assert!(s1.contains("reviewer"));
+        assert_eq!(app.pane_hitboxes.len(), 2);
+        // Maximum viewport: panes start at y = 0 and span height - 1 = 39 rows!
+        assert_eq!(app.pane_viewport.y, 0);
+        assert_eq!(app.pane_viewport.height, 39);
+        // Shared 1-cell border between pane 0 and pane 1 (NO double borders!)
+        assert_eq!(
+            app.pane_hitboxes[0].outer.x + app.pane_hitboxes[0].outer.width + 1,
+            app.pane_hitboxes[1].outer.x
+        );
+        // Top-right button placement: `+ new` right next to `«` at row 0
+        let nr = app.sidebar_new_rect.expect("+ new rect");
+        let cr = app.sidebar_collapse_rect.expect("« rect");
+        assert_eq!(nr.y, 0);
+        assert_eq!(cr.y, 0);
+        assert!(nr.x < cr.x);
+        // Bottom-left menu buttons at last row
+        let mr = app.sidebar_menu_rect.expect("menu rect");
+        let tr = app.footer_themes_rect.expect("themes rect");
+        let msgr = app.sidebar_msg_rect.expect("msg rect");
+        assert_eq!(mr.y, 39);
+        assert_eq!(tr.y, 39);
+        assert_eq!(msgr.y, 39);
 
-        // 2. Separate Graph tab with Herdr-style Left Sidebar (Bundles & Tasks) + 2D visual graph
-        app.tab = NavTab::Graph;
-        app.runs = vec![
-            json!({
-                "run_id": "run_1",
-                "bundle_id": "lattice.coding-pcr",
-                "bundle_name": "coding-pcr",
-                "status": "running",
-                "parent_run_id": null,
-                "tasks": [
-                    { "step_id": "plan", "label": "plan", "kind": "agent", "status": "passed", "seat_id": "run_1:planner" },
-                    { "step_id": "implement", "label": "implement", "kind": "agent", "status": "running", "seat_id": "run_1:coder", "active_tool_icon": "⚙" },
-                    { "step_id": "review", "label": "review", "kind": "agent", "status": "pending", "seat_id": "run_1:reviewer" }
-                ]
-            }),
-            json!({
-                "run_id": "run_2",
-                "bundle_id": "lattice.single-agent-investigate",
-                "bundle_name": "single-agent-investigate",
-                "status": "completed",
-                "parent_run_id": null,
-                "tasks": [
-                    { "step_id": "investigate", "label": "investigate", "kind": "agent", "status": "passed", "seat_id": "run_2:investigator" }
-                ]
-            }),
-        ];
-        app.graph = Some(json!({
-            "run_id": "run_1",
-            "bundle_id": "lattice.coding-pcr",
-            "bundle_version": "1.0.0",
-            "run_status": "running",
-            "entry_step_id": "plan",
-            "nodes": [
-                { "step_id": "plan", "branch_id": "", "kind": "agent", "status": "passed", "seat_id": "run_1:planner", "child_run_id": null, "attempt_count": 1 },
-                {
-                    "step_id": "implement",
-                    "branch_id": "",
-                    "kind": "agent",
-                    "status": "running",
-                    "seat_id": "run_1:coder",
-                    "child_run_id": null,
-                    "attempt_count": 2,
-                    "live_activity": {
-                        "seat_id": "run_1:coder",
-                        "phase": "tool",
-                        "tool_kind": "bash",
-                        "tool_detail": "cargo test",
-                        "tool_seq": 3,
-                        "updated_at": "2026-12-10T00:00:00Z"
-                    }
-                },
-                { "step_id": "review", "branch_id": "", "kind": "agent", "status": "pending", "seat_id": "run_1:reviewer", "child_run_id": null, "attempt_count": 1 }
+        // 2. Pin remote `tc1` pane side-by-side in the same split view!
+        let pin = app.first_unpinned_peer_pane().expect("peer pane available");
+        assert!(app.pin_pane_into_current_split(pin, SplitAxis::Vertical));
+        let _s_pin = render_str(&mut app, 148, 40);
+        assert_eq!(app.pane_hitboxes.len(), 3);
+        assert!(app.unpin_pane_from_current_split(&pane_key("tc1", "pane-1")));
+        assert_eq!(app.current_tab_pane_keys().len(), 2);
+
+        // 3. Modes (PREFIX / NAVIGATE / RESIZE)
+        app.mode = TuiMode::Prefix;
+        let s_pre = render_str(&mut app, 148, 40);
+        assert!(s_pre.contains("PREFIX"));
+        app.mode = TuiMode::Navigate;
+        let s_nav = render_str(&mut app, 148, 40);
+        assert!(s_nav.contains("NAVIGATE"));
+        app.mode = TuiMode::Resize;
+        let s_res = render_str(&mut app, 148, 40);
+        assert!(s_res.contains("RESIZE"));
+        app.mode = TuiMode::Normal;
+
+        // 4. Zoom & collapsed rail
+        app.toggle_zoom();
+        let s_zoom = render_str(&mut app, 148, 40);
+        assert!(s_zoom.contains("[Z]"));
+        assert_eq!(app.pane_hitboxes.len(), 1);
+        app.toggle_zoom();
+
+        app.config.sidebar_collapsed = true;
+        let s_col = render_str(&mut app, 148, 40);
+        assert!(s_col.lines().next().unwrap_or("").contains("»"));
+        let col_rect = app.sidebar_collapse_rect.expect("collapsed » rect");
+        assert_eq!(col_rect.y, 0);
+        assert_eq!(col_rect.width, 3);
+        assert!(app.tree_hitboxes.is_empty());
+        assert!(app.agent_hitboxes.is_empty());
+        app.config.sidebar_collapsed = false;
+    }
+
+    #[test]
+    fn monochrome_modals_create_new_quick_message_and_mobile_render() {
+        let mut app = sample_multi_machine_app();
+
+        // 1. Clean single-column CREATE NEW popover with top Host selector pills + grouped CREATE / SPLIT PANE actions
+        open_create_new_popover(&mut app);
+        let s_create = render_str(&mut app, 148, 40);
+        assert!(s_create.contains("new"));
+        assert!(s_create.contains("host"));
+        assert!(s_create.contains("CREATE"));
+        assert!(s_create.contains("SPLIT"));
+        assert!(s_create.contains("+ workspace"));
+        assert!(s_create.contains("ai-server"));
+        assert!(s_create.contains("laptop"));
+
+        // 2. Quick Message modal across machines
+        open_quick_message_modal(&mut app, None);
+        let s_msg = render_str(&mut app, 148, 40);
+        assert!(s_msg.contains("message pane / machine"));
+        assert!(s_msg.contains("m3x9:w1:t1:p1"));
+
+        // 3. Go to across ALL machines
+        app.modal = ModalState::Goto {
+            query: String::new(),
+            searching: false,
+            filter: GotoFilter::All,
+            selected: 0,
+        };
+        let s_goto = render_str(&mut app, 148, 40);
+        assert!(s_goto.contains("Go to"));
+        assert!(s_goto.contains("m7k2:w1:t1:p1"));
+        assert!(s_goto.contains("m3x9:w1:t1:p1"));
+
+        // 4. Launch Agent with host switcher
+        app.modal = ModalState::LaunchAgent {
+            selected: 0,
+            placement: LaunchPlacement::SplitVertical,
+            machine_id: "tc1".into(),
+            label: "coder".into(),
+            editing_label: false,
+        };
+        let s_launch = render_str(&mut app, 148, 40);
+        assert!(s_launch.contains("launch agent"));
+        assert!(s_launch.contains("m3x9:laptop"));
+        assert!(s_launch.contains("coder"));
+
+        // 5. Settings (monochrome default selected + WebUI built-in themes)
+        app.modal = ModalState::Settings {
+            tab: SettingsTab::Theme,
+            selected: 0,
+        };
+        let s_set = render_str(&mut app, 148, 40);
+        assert!(s_set.contains("monochrome ✓"));
+        assert!(s_set.contains("codex"));
+        assert!(s_set.contains("charcoal"));
+        assert!(s_set.contains("pure-black"));
+        assert!(s_set.contains("amber"));
+        assert!(s_set.contains("catppuccin"));
+
+        // 5b. Categorized sidebar menu includes Memory, DAGs, Bundles, Watches, Cron, Approvals, Metrics, Models, Evals, Themes
+        app.modal = ModalState::SidebarMenu { selected: 0 };
+        let s_menu = render_str(&mut app, 148, 40);
+        assert!(s_menu.contains("ORCHESTRATION"));
+        assert!(s_menu.contains("OBSERVABILITY"));
+        assert!(s_menu.contains("TUI & HOST"));
+        assert!(s_menu.contains("memory"));
+        assert!(s_menu.contains("dags & runs"));
+        assert!(s_menu.contains("bundles"));
+        assert!(s_menu.contains("watches / loops"));
+        assert!(s_menu.contains("cron schedules"));
+        assert!(s_menu.contains("approvals"));
+        assert!(s_menu.contains("traces & metrics"));
+        assert!(s_menu.contains("models & harnesses"));
+        assert!(s_menu.contains("evals & system"));
+        assert!(s_menu.contains("themes"));
+
+        // 5b2. PlatformHub renders cleanly across all 9 tabs
+        for &tab in PLATFORM_TABS {
+            app.modal = ModalState::PlatformHub {
+                tab,
+                selected: 0,
+                filter: String::new(),
+                filtering: false,
+            };
+            let s_hub = render_str(&mut app, 148, 40);
+            assert!(s_hub.contains("lattice · platform"));
+            assert!(s_hub.contains(tab.label()));
+        }
+
+        // 5b3. Active border NEVER extends past focused pane corners (T-junction trimmed `├` -> `└` / `┌` / `│`)
+        app.modal = ModalState::None;
+        let tkey0 = app.ensure_current_tree().unwrap();
+        let pk2 = pane_key("local", "pane-2");
+        let pk3 = pane_key("local", "pane-3");
+        // Add a 3rd pane under pane-2 (Left | Top-Right / Bottom-Right)
+        app.sessions_by_machine
+            .get_mut("local")
+            .unwrap()
+            .workspaces[0]
+            .tabs[0]
+            .panes
+            .push(PaneView {
+                id: "p3".into(),
+                seat_id: "pane-3".into(),
+                name: String::new(),
+                cwd: "/home/ai-server/proj".into(),
+                program: "sh".into(),
+            });
+        app.split_trees
+            .get_mut(&tkey0)
+            .unwrap()
+            .split_leaf_dir(&pk2, pk3.clone(), SplitDirection::Down);
+        // Focus Top-Right (`pane-2`) -> exact corner junction must be `└` (NOT `├`!)
+        app.focus_pane_key_in_current_tab(&pk2);
+        let backend_tr = TestBackend::new(148, 40);
+        let mut term_tr = Terminal::new(backend_tr).unwrap();
+        term_tr.draw(|f| draw_tui(f, &mut app)).unwrap();
+        let r_tr = app
+            .pane_hitboxes
+            .iter()
+            .find(|p| p.pane_key == pk2)
+            .unwrap()
+            .outer;
+        let jx = r_tr.x - 1;
+        let jy = r_tr.y + r_tr.height;
+        assert_eq!(term_tr.backend().buffer()[(jx, jy)].symbol(), "└");
+        // Focus Bottom-Right (`pane-3`) -> exact corner junction must be `┌` (NOT `├`!)
+        app.focus_pane_key_in_current_tab(&pk3);
+        let backend_br = TestBackend::new(148, 40);
+        let mut term_br = Terminal::new(backend_br).unwrap();
+        term_br.draw(|f| draw_tui(f, &mut app)).unwrap();
+        assert_eq!(term_br.backend().buffer()[(jx, jy)].symbol(), "┌");
+        // Focus Left (`pane-1`) -> exact seam cell must be pure `│` (zero rightward stub!)
+        let pk1 = pane_key("local", "pane-1");
+        app.focus_pane_key_in_current_tab(&pk1);
+        let backend_l = TestBackend::new(148, 40);
+        let mut term_l = Terminal::new(backend_l).unwrap();
+        term_l.draw(|f| draw_tui(f, &mut app)).unwrap();
+        assert_eq!(term_l.backend().buffer()[(jx, jy)].symbol(), "│");
+        // Clean up extra pane-3 so subsequent test steps match original 2-pane state
+        app.sessions_by_machine
+            .get_mut("local")
+            .unwrap()
+            .workspaces[0]
+            .tabs[0]
+            .panes
+            .pop();
+        app.split_trees.get_mut(&tkey0).unwrap().remove_leaf(&pk3);
+        app.focus_pane_key_in_current_tab(&pk1);
+
+        // 5c. Native `│` sidebar & split-pane drag-resize geometry
+        app.modal = ModalState::None;
+        let _ = render_str(&mut app, 148, 40);
+        assert_eq!(app.sidebar_divider_x, Some(35));
+        assert!(!app.split_dividers.is_empty());
+        let (path, axis, _, _) = app.split_dividers[0].clone();
+        assert_eq!(axis, SplitAxis::Vertical);
+        let tkey = app.ensure_current_tree().unwrap();
+        assert!(app.split_trees.get_mut(&tkey).unwrap().set_ratio_at_path(&path, 70));
+        let rects = app.current_tab_pane_rects(Rect::new(36, 4, 112, 35));
+        assert!(rects[0].1.width > rects[1].1.width + 20);
+
+        // 6. Machines modal
+        app.modal = ModalState::Machines { selected: 1 };
+        let s_m = render_str(&mut app, 148, 40);
+        assert!(s_m.contains("machines"));
+        assert!(s_m.contains("m3x9:laptop"));
+        assert!(s_m.contains("43ms"));
+
+        // 7. Mobile layout
+        app.modal = ModalState::None;
+        let s_mob = render_str(&mut app, 60, 24);
+        assert!(s_mob.contains("switch"));
+    }
+
+    #[test]
+    fn shell_to_harness_auto_flip_and_working_done_idle_lifecycle() {
+        use crate::tui_mesh::lines_to_snapshot;
+
+        let mut app = sample_multi_machine_app();
+        // `local::pane-3` is a plain `bash` shell pane
+        let pk = pane_key("local", "pane-3");
+        assert!(app.agents_by_seat.get(&pk).is_none());
+
+        // 1. User launches OpenCode inside the shell -> instant auto-flip to `opencode` (Idle)
+        let snap_idle = lines_to_snapshot(
+            &[
+                "OpenCode 2.1 · Build · Free".into(),
+                "Ask anything...".into(),
+                "ctrl+p commands  shift+tab agents".into(),
             ],
-            "edges": [
-                { "from_step_id": "plan", "trigger": "on_pass", "to_step_id": "implement", "is_cycle": false },
-                { "from_step_id": "implement", "trigger": "on_pass", "to_step_id": "review", "is_cycle": false },
-                { "from_step_id": "review", "trigger": "on_reject", "to_step_id": "implement", "is_cycle": true }
+            80,
+            10,
+        );
+        apply_pty_inbound(
+            &mut app,
+            PtyInbound::Snapshot {
+                seat_id: pk.clone(),
+                snap: snap_idle.clone(),
+            },
+        );
+        let ag = app.agents_by_seat.get(&pk).expect("flipped to opencode");
+        assert_eq!(ag.0, "opencode");
+        assert_eq!(ag.1, AgentState::Idle);
+
+        // 2. OpenCode starts working -> immediately flips to Working
+        let snap_work = lines_to_snapshot(
+            &[
+                "OpenCode 2.1 · Build".into(),
+                "⠋ Running command cargo test".into(),
+                "esc interrupt  ctrl+p commands".into(),
             ],
-            "cycle_guards": [
-                { "source_step_id": "review", "trigger": "on_reject", "target_step_id": "implement", "iterations": 1, "max_iterations": 3, "on_exhausted": "$escalate" }
-            ]
-        }));
-        let r2 = render_to_string(&mut app);
-        assert!(r2.contains("Bundles (2)"));
-        assert!(r2.contains("● coding-pcr"));
-        assert!(r2.contains("implement"));
-        assert!(r2.contains("[x] Cancel"));
-        assert!(r2.contains("[d] Delete"));
-        assert!(r2.contains("⚙ bash #3"));
-        assert!(r2.contains("↺1/3"));
-        assert_eq!(app.graph_hitboxes.len(), 3);
-        assert!(app.sidebar_hitboxes.len() >= 6);
+            80,
+            10,
+        );
+        apply_pty_inbound(
+            &mut app,
+            PtyInbound::Snapshot {
+                seat_id: pk.clone(),
+                snap: snap_work,
+            },
+        );
+        assert_eq!(app.agents_by_seat.get(&pk).unwrap().1, AgentState::Working);
 
-        // 3. Catalog tab includes Rename action
-        app.tab = NavTab::Catalog;
-        app.bundles = vec![json!({
-            "bundle_id": "lattice.coding-pcr",
-            "version": "1.0.0",
-            "name": "My Coding Flow",
-            "description": "Isolated coding bundle",
-            "invocation_criteria": "Use for code changes",
-            "tags": ["coding"]
-        })];
-        let r3 = render_to_string(&mut app);
-        assert!(r3.contains("[r] Rename"));
-        assert!(r3.contains("My Coding Flow"));
+        // 3. OpenCode finishes -> transitions Working -> Done after hysteresis
+        apply_pty_inbound(
+            &mut app,
+            PtyInbound::Snapshot {
+                seat_id: pk.clone(),
+                snap: snap_idle.clone(),
+            },
+        );
+        apply_pty_inbound(
+            &mut app,
+            PtyInbound::Snapshot {
+                seat_id: pk.clone(),
+                snap: snap_idle,
+            },
+        );
+        assert_eq!(app.agents_by_seat.get(&pk).unwrap().1, AgentState::Done);
 
-        // 4. Settings tab includes live Theme control + Endpoints & Harnesses sub-tabs
-        app.tab = NavTab::Settings;
-        app.theme = theme_by_id("nord");
-        app.settings["theme"] = json!("nord");
-        let r4 = render_to_string(&mut app);
-        assert!(r4.contains("Nord Frost"));
-        assert!(r4.contains("Orchestrator Harness"));
-        assert!(r4.contains("Endpoints (0)"));
-        assert!(r4.contains("Harnesses (3)"));
+        // 4. User focuses / views pane -> clears Done -> Idle
+        app.mark_pane_seen(&pk);
+        assert_eq!(app.agents_by_seat.get(&pk).unwrap().1, AgentState::Idle);
 
-        app.settings["endpoints"] = json!([{
-            "id": "ravix",
-            "label": "Ravix",
-            "base_url": "https://ravix.example/v1",
-            "wire_api": "responses",
-            "api_key_env": "RAVIX_API_KEY",
-            "provider_name": "ravix"
-        }]);
-        app.settings["harness_profiles"] = json!([
-            { "name": "codex", "provider": "codex", "auth_mode": "subscription" },
-            { "name": "codex-ravix", "provider": "codex", "auth_mode": "endpoint", "endpoint_id": "ravix", "model": "gpt-5.4" },
-            { "name": "opencode", "provider": "opencode", "auth_mode": "subscription" },
-            { "name": "mock", "provider": "mock", "auth_mode": "subscription" }
-        ]);
-        app.settings_section = SettingsSection::Endpoints;
-        let r5 = render_to_string(&mut app);
-        assert!(r5.contains("Endpoints (1)"));
-        assert!(r5.contains("RAVIX_API_KEY"));
-
-        app.settings_section = SettingsSection::Harnesses;
-        let r6 = render_to_string(&mut app);
-        assert!(r6.contains("Harnesses (4)"));
-        assert!(r6.contains("codex-ravix"));
-        assert!(r6.contains("endpoint -> ravix"));
+        // 5. User exits OpenCode back to bash `$ ` prompt -> reverts cleanly to shell!
+        let snap_sh = lines_to_snapshot(&["user@host:~/proj$ ".into()], 80, 10);
+        apply_pty_inbound(
+            &mut app,
+            PtyInbound::Snapshot {
+                seat_id: pk.clone(),
+                snap: snap_sh,
+            },
+        );
+        assert!(app.agents_by_seat.get(&pk).is_none());
     }
 
     #[test]
@@ -10496,17 +9278,12 @@ mod tests {
                 mk_row("third row"),
             ],
         };
-
-        // Single-line forward & reverse drag
         assert_eq!(extract_pty_selection(&snap, (6, 0), (9, 0)), "beta");
         assert_eq!(extract_pty_selection(&snap, (9, 0), (6, 0)), "beta");
-
-        // Multi-line selection trims trailing spaces cleanly
         assert_eq!(
             extract_pty_selection(&snap, (6, 0), (4, 2)),
             "beta gamma\nsecond line here\nthird"
         );
-        // Full viewport text extraction
         assert_eq!(
             extract_pty_all_text(&snap),
             "alpha beta gamma\nsecond line here\nthird row"
@@ -10514,162 +9291,175 @@ mod tests {
     }
 
     #[test]
-    fn test_metrics_dashboard_renders_kpis_bundles_tools_and_ledger() {
-        let mut app = TuiApp::default();
-        app.tab = NavTab::Metrics;
-        app.bundles = vec![json!({
-            "bundle_id": "user.cheap-research",
-            "version": "1.0.0",
-            "name": "Cheap Research"
-        })];
-        app.runs = vec![json!({
-            "run_id": "run_metrics_1",
-            "bundle_id": "user.cheap-research",
-            "bundle_name": "Cheap Research",
-            "task_summary": "Auth Flow",
-            "created_at": "2026-12-11T17:00:00Z",
-            "status": "completed",
-            "tasks": []
-        })];
-        app.traces = vec![
-            json!({
-                "kind": "agent",
-                "bundle_id": "user.cheap-research",
-                "run_id": "run_metrics_1",
-                "agent": "CPE",
-                "status": "ok",
-                "latency_ms": 125000,
-                "input_tokens": 1200000,
-                "output_tokens": 8500,
-                "cost_usd": null,
-                "started_at": "2026-12-11T17:00:00Z",
-                "attributes": {
-                    "step_id": "research",
-                    "branch_id": "codebase",
-                    "role": "researcher",
-                    "model": "gcp.gemini-4-hydrogen",
-                    "tool_calls": 14,
-                    "tool_breakdown": { "search": 9, "read": 5 }
-                }
-            }),
-            json!({
-                "kind": "agent",
-                "bundle_id": "user.cheap-research",
-                "run_id": "run_metrics_1",
-                "agent": "CPE",
-                "status": "ok",
-                "latency_ms": 65000,
-                "input_tokens": 500000,
-                "output_tokens": 4200,
-                "cost_usd": null,
-                "started_at": "2026-12-11T17:02:00Z",
-                "attributes": {
-                    "step_id": "summarize",
-                    "role": "summarizer",
-                    "model": "gcp.gemini-4-neon",
-                    "tool_calls": 3,
-                    "tool_breakdown": { "read": 3 }
-                }
-            }),
-        ];
+    #[ignore]
+    fn bench_tui_perf() {
+        use lattice_core::terminal::{DirtyRow, TerminalCell, TerminalColor};
+        use std::io::Write;
 
-        let rendered = render_to_string(&mut app);
-        assert!(rendered.contains("TOTAL TOKENS"), "missing TOTAL TOKENS card:\n{rendered}");
-        assert!(rendered.contains("1.71M"), "missing formatted total tokens:\n{rendered}");
-        assert!(rendered.contains("TOOL CALLS"), "missing TOOL CALLS card:\n{rendered}");
-        assert!(rendered.contains("17"), "missing tool call total:\n{rendered}");
-        assert!(rendered.contains("2026-12-11"), "missing date group header:\n{rendered}");
-        assert!(rendered.contains("17:00"), "missing run HH:MM timestamp:\n{rendered}");
-        assert!(rendered.contains("Cheap Research · Auth Flow"), "missing bundle + 1-2 word task summary:\n{rendered}");
-        assert!(rendered.contains("research.codebase"), "missing branch step row:\n{rendered}");
-        assert!(rendered.contains("search"), "missing tool category breakdown:\n{rendered}");
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let report = format_metrics_markdown_report(&app);
-        assert!(report.contains("# Lattice Metrics Report"));
-        assert!(report.contains("Cheap Research"));
-    }
-
-    #[test]
-    fn test_stage7_memory_inbox_schedules_and_traces_views() {
-        let mut app = TuiApp::default();
-
-        // 1. Memory tab renders scope pills, memory item, and details
-        app.tab = NavTab::Memory;
-        app.settings["semantic_memory_enabled"] = json!(true);
-        app.memories = vec![json!({
-            "memory_id": "mem_1",
-            "scope": "repo",
-            "scope_key": "/home/coder/ravixai/ravix-dev",
-            "category": "convention",
-            "title": "Use pnpm workspace",
-            "content": "Always run pnpm test in Ravix.",
-            "tags": ["build"],
-            "importance": 4,
-            "pinned": true,
-            "access_count": 2,
-            "updated_at": "2026-12-11T18:00:00Z"
-        })];
-        let rm = render_to_string(&mut app);
-        assert!(rm.contains("Memory ON"));
-        assert!(rm.contains("Use pnpm workspace"));
-        assert!(rm.contains("[Inbox]"));
-        assert!(!rm.contains("Escalations"));
-
-        // 2. Pending Inbox badge + Inbox modal
-        app.approvals = vec![json!({
-            "record_id": "appr_1",
-            "prompt": {
-                "title": "Refine researcher prompt",
-                "bundle_id": "user.cheap-research",
-                "rationale": "Avoid redundant grep calls"
+        struct CountingSink {
+            writes: Arc<AtomicUsize>,
+            bytes: Arc<AtomicUsize>,
+        }
+        impl Write for CountingSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                self.bytes.fetch_add(buf.len(), Ordering::Relaxed);
+                Ok(buf.len())
             }
-        })];
-        app.modal = ModalMode::Inbox { selected_idx: 0 };
-        let ri = render_to_string(&mut app);
-        assert!(ri.contains("[Inbox !1]"));
-        assert!(ri.contains("Refine researcher prompt"));
-        app.modal = ModalMode::None;
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
 
-        // 3. Settings -> Schedules & Traces sub-tabs
-        app.tab = NavTab::Settings;
-        app.settings_section = SettingsSection::Schedules;
-        app.schedules = vec![json!({
-            "schedule_id": "sch_1",
-            "name": "Nightly Hotwash",
-            "bundle_id": "lattice.hotwash",
-            "cron_expr": "0 2 * * *",
-            "enabled": false,
-            "next_run_at": "2026-12-12T02:00:00Z"
-        })];
-        let rs = render_to_string(&mut app);
-        assert!(rs.contains("Schedules (1)"));
-        assert!(rs.contains("Nightly Hotwash"));
-        assert!(rs.contains("Daemon Cron: OFF"));
+        let mut app = sample_multi_machine_app();
+        // Populate dense 4-pane split on local machine with realistic 62x21 ANSI grids
+        app.apply_session_json(
+            "local",
+            &json!({
+                "workspaces": [{
+                    "id": "w4",
+                    "name": "bomb-work",
+                    "cwd": "/home/jacksonjray/services/projects/personal/github/lattice",
+                    "active_tab": 0,
+                    "tabs": [{
+                        "id": "t4",
+                        "name": "dev",
+                        "focused": 0,
+                        "panes": [
+                            {"id": "p1", "seat_id": "pane-1", "program": "codex", "cwd": "/tmp"},
+                            {"id": "p2", "seat_id": "pane-2", "program": "opencode", "cwd": "/tmp"},
+                            {"id": "p3", "seat_id": "pane-3", "program": "bash", "cwd": "/tmp"},
+                            {"id": "p4", "seat_id": "pane-4", "program": "sh", "cwd": "/tmp"}
+                        ]
+                    }]
+                }]
+            }),
+        );
+        let mk_dense_snap = |cols: u16, rows: u16, tag: &str| -> ScreenSnapshot {
+            let mut grid = Vec::with_capacity(rows as usize);
+            for r in 0..rows as usize {
+                let mut row = Vec::with_capacity(cols as usize);
+                let line = format!(
+                    "{tag}[{r:02}] compiling lattice::tui_render::fast_path -> ok (0.42ms)"
+                );
+                let chars: Vec<char> = line.chars().collect();
+                for c in 0..cols as usize {
+                    let ch = chars.get(c).copied().unwrap_or(' ');
+                    row.push(TerminalCell {
+                        text: ch.to_string(),
+                        fg: if c < 10 {
+                            TerminalColor::Indexed(2)
+                        } else if c < 20 {
+                            TerminalColor::Rgb(180, 190, 200)
+                        } else {
+                            TerminalColor::Default
+                        },
+                        bg: TerminalColor::Default,
+                        bold: c < 6,
+                        italic: false,
+                        underline: false,
+                        inverse: false,
+                    });
+                }
+                grid.push(row);
+            }
+            ScreenSnapshot {
+                cols,
+                rows,
+                cursor_x: 12,
+                cursor_y: rows.saturating_sub(1),
+                grid,
+            }
+        };
+        for seat in ["pane-1", "pane-2", "pane-3", "pane-4"] {
+            let pk = pane_key("local", seat);
+            app.pty_snapshots.insert(pk, mk_dense_snap(62, 21, seat));
+        }
 
-        app.settings_section = SettingsSection::Traces;
-        app.traces = vec![json!({
-            "seat_id": "run_1:coder",
-            "status": "ok",
-            "name": "lattice.agent.invoke",
-            "agent": "CPE",
-            "latency_ms": 4200,
-            "input_tokens": 12000,
-            "output_tokens": 450,
-            "attributes": { "tool_calls": 5, "model": "gcp.gemini-4-neon" },
-            "started_at": "2026-12-11T18:10:00Z"
-        })];
-        let rt = render_to_string(&mut app);
-        assert!(rt.contains("Diagnostic Local OTel Traces"));
-        assert!(rt.contains("lattice.agent.invoke"));
+        // Warmup
+        let mut terminal = Terminal::new(TestBackend::new(160, 44)).unwrap();
+        for _ in 0..50 {
+            terminal.draw(|f| draw_tui(f, &mut app)).unwrap();
+        }
 
-        // 4. Per-Agent Traces view inside Live Agent Session pane
-        app.tab = NavTab::Graph;
-        app.graph_focus = GraphFocus::LiveAgentPane;
-        app.open_agent_seat_id = Some("run_1:coder".to_string());
-        app.agent_pane_view = AgentPaneView::Traces;
-        let ra = render_to_string(&mut app);
-        assert!(ra.contains("[Traces ^t]"));
-        assert!(ra.contains("Seat Summary: 1 span(s)"));
-        assert!(ra.contains("12.0K in / 450 out"));
+        // 1. Benchmark 1,000 full draw_tui frames
+        let iters = 1000usize;
+        let mut frame_us = Vec::with_capacity(iters);
+        let t0 = Instant::now();
+        for i in 0..iters {
+            app.spinner_tick = (i & 0xff) as u8;
+            let fs = Instant::now();
+            terminal.draw(|f| draw_tui(f, &mut app)).unwrap();
+            frame_us.push(fs.elapsed().as_nanos() as f64 / 1000.0);
+        }
+        let total_draw_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        frame_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let avg_draw_us = (total_draw_ms * 1000.0) / iters as f64;
+        let p50_draw_us = frame_us[iters / 2];
+        let p95_draw_us = frame_us[(iters * 95) / 100];
+
+        // 2. Benchmark 2,000 apply_pty_inbound ScreenDiffs (with agent-detection heuristic)
+        let pk1 = pane_key("local", "pane-1");
+        let sample_row = app.pty_snapshots.get(&pk1).unwrap().grid[0].clone();
+        let diff_iters = 2000usize;
+        let td0 = Instant::now();
+        for i in 0..diff_iters {
+            apply_pty_inbound(
+                &mut app,
+                PtyInbound::Diff {
+                    seat_id: pk1.clone(),
+                    diff: ScreenDiffPacket {
+                        cols: 62,
+                        rows: 21,
+                        cursor_x: (i % 60) as u16,
+                        cursor_y: (i % 20) as u16,
+                        dirty_rows: vec![DirtyRow {
+                            row: (i % 20) as u16,
+                            cells: sample_row.clone(),
+                        }],
+                    },
+                },
+            );
+        }
+        let total_diff_ms = td0.elapsed().as_secs_f64() * 1000.0;
+        let avg_diff_us = (total_diff_ms * 1000.0) / diff_iters as f64;
+
+        // 3. Benchmark CrosstermBackend stdout write syscalls per full-content frame (64 KiB BufWriter!)
+        let w_cnt = Arc::new(AtomicUsize::new(0));
+        let b_cnt = Arc::new(AtomicUsize::new(0));
+        let sink = io::BufWriter::with_capacity(
+            64 * 1024,
+            CountingSink {
+                writes: w_cnt.clone(),
+                bytes: b_cnt.clone(),
+            },
+        );
+        let mut ct_term = Terminal::new(CrosstermBackend::new(sink)).unwrap();
+        let ts0 = Instant::now();
+        let _ = ct_term.backend_mut().write_all(b"\x1b[?2026h");
+        ct_term.draw(|f| draw_tui(f, &mut app)).unwrap();
+        let _ = ct_term.backend_mut().write_all(b"\x1b[?2026l");
+        let _ = ct_term.backend_mut().flush();
+        let ct_draw_us = ts0.elapsed().as_secs_f64() * 1_000_000.0;
+        let writes_buf = w_cnt.load(Ordering::Relaxed);
+        let bytes_buf = b_cnt.load(Ordering::Relaxed);
+
+        println!(
+            "BENCH_JSON={}",
+            json!({
+                "draw_avg_us": (avg_draw_us * 10.0).round() / 10.0,
+                "draw_p50_us": (p50_draw_us * 10.0).round() / 10.0,
+                "draw_p95_us": (p95_draw_us * 10.0).round() / 10.0,
+                "draw_fps_ceiling": (1_000_000.0 / avg_draw_us).round(),
+                "diff_avg_us": (avg_diff_us * 10.0).round() / 10.0,
+                "diff_2000_ms": (total_diff_ms * 10.0).round() / 10.0,
+                "ct_first_frame_us": (ct_draw_us * 10.0).round() / 10.0,
+                "ct_writes_per_frame": writes_buf,
+                "ct_bytes_per_frame": bytes_buf,
+            })
+        );
     }
 }

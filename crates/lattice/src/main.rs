@@ -2,6 +2,12 @@ mod graph_widget;
 mod host;
 mod theme;
 mod tui;
+mod tui_clipboard;
+mod tui_config;
+mod tui_layout;
+mod tui_mesh;
+mod tui_render;
+mod upload;
 
 use std::fs;
 use std::io::Read;
@@ -235,6 +241,42 @@ enum Commands {
     Machines {
         #[command(subcommand)]
         action: MachinesAction,
+    },
+    /// Upload files (images, PDFs, video, audio, archives, Office docs, code, binaries up to 512 MiB) to local or remote machines
+    #[command(alias = "put")]
+    Upload {
+        /// Local file paths to upload
+        files: Vec<String>,
+        /// Target filesystem directory on the local or remote machine (uploads via /api/fs/upload)
+        #[arg(long, short = 'd')]
+        dir: Option<String>,
+        /// Target pane (m<id>:w<id>:t<id>:p<id>, label@machine, or w:t:p) to upload into its .lattice/attachments/
+        #[arg(long, short = 't')]
+        target: Option<String>,
+        /// Also inject uploaded attachment paths into --target pane (optionally with --message)
+        #[arg(long)]
+        attach: bool,
+        /// Optional message to send alongside attached files when --attach is set
+        #[arg(long, short = 'm')]
+        message: Option<String>,
+        /// Conflict handling for --dir uploads: rename | overwrite | fail
+        #[arg(long, default_value = "rename")]
+        conflict: String,
+        /// Automatically extract uploaded .zip archives into a subfolder
+        #[arg(long)]
+        extract_zip: bool,
+        /// List all 60+ WebUI-supported file extensions & MIME types and exit
+        #[arg(long)]
+        list_types: bool,
+    },
+    /// Download any file from local or remote machine via /api/fs/download
+    #[command(alias = "get")]
+    Download {
+        /// Remote file path (or machine:path via --machine)
+        remote_path: String,
+        /// Local output file path (defaults to basename in current directory)
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
     },
     /// Expose or join Lattice hosts over Tailcat (starts the daemon + host API)
     #[command(alias = "tc", after_help = "On the computer you want to reach:\n  lattice tailcat serve        Daemon + host API on 127.0.0.1:3478 + Tailcat; prints a tc... address\n                               Paste it into the Web UI (Add computer > Tailcat).\n  --port / --web-port          Host API port (default 3478).")]
@@ -709,10 +751,16 @@ enum TabAction {
         #[arg(long)]
         to_workspace: Option<String>,
     },
-    /// Set tab pane layout (`single`, `split-h`, `split-v`) and persistent panel ratios
+    /// Set tab pane layout (`single`, `split-h`, `split-v`), split node ratio, and persistent panel ratios
     Layout {
         target: String,
         layout: Option<String>,
+        /// Target a specific split tree divider ID (e.g. `s`, `s0`, `s1`)
+        #[arg(long)]
+        split_id: Option<String>,
+        /// Split ratio for `--split-id` (0.1..0.9 or 10..90)
+        #[arg(long)]
+        ratio: Option<f64>,
         /// Comma-separated panel ratios or percentages (e.g. `70,30` or `0.65,0.35`)
         #[arg(long)]
         ratios: Option<String>,
@@ -775,6 +823,12 @@ enum PaneAction {
         workspace: String,
         #[arg(long, default_value = "")]
         tab: String,
+        /// Split direction relative to target pane (`right`, `down`, `left`, `up`)
+        #[arg(long, default_value = "right")]
+        direction: String,
+        /// Optional initial split ratio (0.1..0.9, default 0.5)
+        #[arg(long)]
+        ratio: Option<f64>,
         #[arg(long, default_value = "sh")]
         program: String,
         #[arg(long, default_value = "")]
@@ -784,11 +838,14 @@ enum PaneAction {
         #[arg(long)]
         session: Option<String>,
     },
-    /// Split an existing pane right or down with a new shell or harness
+    /// Split an existing pane (`right`, `down`, `left`, `up`) with infinite binary nesting
     Split {
         target: String,
         #[arg(long, default_value = "right")]
         direction: String,
+        /// Optional initial split ratio (0.1..0.9, default 0.5)
+        #[arg(long)]
+        ratio: Option<f64>,
         #[arg(long, default_value = "sh")]
         program: String,
         #[arg(long, default_value = "")]
@@ -905,9 +962,18 @@ enum PaneAction {
     },
     /// Run a command in a pane target (sends text + newline)
     Run { target: String, command: String },
-    /// Resize a pane's panel ratio, grid width/height, PTY cols/rows, or chat/terminal lens (persisted & synced to Web UI)
+    /// Resize a pane's split border (`--direction left|right|up|down --amount 0.1`), ratio, width/height, or PTY cols/rows
     Resize {
         target: String,
+        /// Herdr-style directional border move (`left`, `right`, `up`, `down`)
+        #[arg(long)]
+        direction: Option<String>,
+        /// Border movement amount for `--direction` (0.01..0.5, default 0.05)
+        #[arg(long)]
+        amount: Option<String>,
+        /// Target a specific split divider ID (`s`, `s0`, `s1`, ...)
+        #[arg(long)]
+        split_id: Option<String>,
         /// Target panel ratio or percentage (e.g. `0.7` or `70%`)
         #[arg(long)]
         ratio: Option<String>,
@@ -920,7 +986,7 @@ enum PaneAction {
         /// Relative panel adjustment (e.g. `+10%`, `-0.1`)
         #[arg(long, allow_hyphen_values = true)]
         delta: Option<String>,
-        /// Axis for `--delta` on 2x2 grids (`col` or `row`)
+        /// Axis for `--delta` (`col`/`h` or `row`/`v`)
         #[arg(long)]
         axis: Option<String>,
         /// Optional explicit PTY column count
@@ -951,8 +1017,13 @@ enum PaneAction {
         #[arg(long)]
         index: Option<usize>,
     },
-    /// Swap two panes by target
-    Swap { target_a: String, target_b: String },
+    /// Swap two panes by target, or swap with a directional neighbor (`--direction left|right|up|down`)
+    Swap {
+        target_a: String,
+        target_b: Option<String>,
+        #[arg(long)]
+        direction: Option<String>,
+    },
     /// Focus a pane in a specific WebUI session (or --all-viewers)
     Focus {
         target: String,
@@ -2592,6 +2663,75 @@ fn print_agent_result(resp: &Value, json_mode: bool, kind: &str) -> Result<(), B
     Ok(())
 }
 
+/// Stream one or more local files into `<target pane cwd>/.lattice/attachments/` via
+/// the WebUI's chunked binary upload API (supports all 60+ WebUI file types up to 512 MiB
+/// across both local AND remote machines), then inject formatted attachment paths into the pane.
+/// Falls back cleanly to direct `bus.sock` `session.pane.attach` if the web socket is unavailable.
+fn attach_files_chunked_or_bus(
+    bind: &BindContext,
+    target: &str,
+    files: &[String],
+    message: Option<&str>,
+    mode: &str,
+    submit: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let (target_machine, bare_target) = upload::split_target_machine(target);
+    let eff_machine = bind.machine.as_deref().or(target_machine.as_deref());
+
+    let api_prefix_res =
+        upload::resolve_machine_api_prefix(&bind.runtime_dir, bind.web_port, eff_machine);
+    if let Ok(api_prefix) = api_prefix_res {
+        let mut uploaded = Vec::with_capacity(files.len());
+        let mut all_ok = true;
+        for fp in files {
+            match upload::upload_attachment_chunked(
+                &bind.runtime_dir,
+                bind.web_port,
+                &api_prefix,
+                Some(bare_target.as_str()),
+                None,
+                Path::new(fp),
+                false,
+            ) {
+                Ok(saved) => uploaded.push(saved),
+                Err(err) => {
+                    if eff_machine.is_some() {
+                        return Err(format!("remote upload failed for '{fp}': {err}").into());
+                    }
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok && !uploaded.is_empty() {
+            let mut params = json!({
+                "target": bare_target,
+                "saved_paths": uploaded,
+                "message": message.unwrap_or(""),
+                "mode": mode,
+                "submit": submit,
+            });
+            if let Some(m) = eff_machine {
+                params["_machine"] = Value::String(m.to_string());
+            }
+            return call_session_rpc_sync(bind, "session.pane.attach", params);
+        }
+    }
+
+    // Fallback: direct local bus.sock attach
+    let mut params = json!({
+        "target": target,
+        "file_paths": files,
+        "message": message.unwrap_or(""),
+        "mode": mode,
+        "submit": submit,
+    });
+    if let Some(m) = eff_machine {
+        params["_machine"] = Value::String(m.to_string());
+    }
+    call_session_rpc_sync(bind, "session.pane.attach", params)
+}
+
 fn try_run_fast_bus_command(
     bind: &BindContext,
     command: &Commands,
@@ -2630,13 +2770,7 @@ fn try_run_fast_bus_command(
         Commands::Tell { target, message, attach, from, raw, no_header, no_enter } => {
             let t = resolve_target_arg(target.clone());
             let resp = if !attach.is_empty() {
-                call_session_rpc_sync(bind, "session.pane.attach", json!({
-                    "target": t,
-                    "file_paths": attach,
-                    "message": message,
-                    "mode": "chat",
-                    "submit": !no_enter
-                }))?
+                attach_files_chunked_or_bus(bind, &t, attach, Some(message.as_str()), "chat", !no_enter)?
             } else {
                 call_session_rpc_sync(bind, "agent.tell", json!({
                     "target": t,
@@ -2656,13 +2790,7 @@ fn try_run_fast_bus_command(
             };
             let t = resolve_target_arg(target_or_request.clone());
             let resp = if !attach.is_empty() {
-                let _ = call_session_rpc_sync(bind, "session.pane.attach", json!({
-                    "target": t,
-                    "file_paths": attach,
-                    "message": msg,
-                    "mode": "chat",
-                    "submit": true
-                }))?;
+                let _ = attach_files_chunked_or_bus(bind, &t, attach, Some(msg.as_str()), "chat", true)?;
                 call_session_rpc_sync(bind, "agent.wait", json!({
                     "target": t,
                     "match": r#match,
@@ -2683,6 +2811,185 @@ fn try_run_fast_bus_command(
                 }))?
             };
             print_agent_result(&resp, json_mode, "ask")?;
+            return Ok(true);
+        }
+        Commands::Upload {
+            files,
+            dir,
+            target,
+            attach,
+            message,
+            conflict,
+            extract_zip,
+            list_types,
+        } => {
+            if *list_types {
+                if json_mode {
+                    let entries: Vec<Value> = upload::SUPPORTED_TYPES
+                        .iter()
+                        .map(|(ext, mime)| json!({ "ext": ext, "mime": mime }))
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&json!({
+                        "max_bytes": upload::MAX_ATTACHMENT_BYTES,
+                        "passthrough_unknown_binary": true,
+                        "count": entries.len(),
+                        "types": entries,
+                    }))?);
+                } else {
+                    println!(
+                        "Supported WebUI/CLI file types ({} explicit MIME mappings + lossless binary passthrough up to {} MiB):",
+                        upload::SUPPORTED_TYPES.len(),
+                        upload::MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                    );
+                    for (ext, mime) in upload::SUPPORTED_TYPES {
+                        println!("  .{ext:<10} {mime}");
+                    }
+                }
+                return Ok(true);
+            }
+            if files.is_empty() {
+                return Err("provide at least one file path (or pass --list-types)".into());
+            }
+            let (target_machine, bare_target) = target
+                .as_deref()
+                .map(|t| upload::split_target_machine(&resolve_target_arg(t.to_string())))
+                .unwrap_or((None, String::new()));
+            let eff_machine = bind.machine.as_deref().or(target_machine.as_deref());
+            let api_prefix =
+                upload::resolve_machine_api_prefix(&bind.runtime_dir, bind.web_port, eff_machine)?;
+            let mut uploaded = Vec::new();
+            let t0 = std::time::Instant::now();
+            let mut total_bytes: u64 = 0;
+
+            for fp in files {
+                let p = Path::new(fp);
+                let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                let res = if let Some(d) = dir {
+                    upload::upload_fs_chunked(
+                        &bind.runtime_dir,
+                        bind.web_port,
+                        &api_prefix,
+                        d,
+                        p,
+                        conflict,
+                        *extract_zip,
+                    )?
+                } else {
+                    let t_opt = if bare_target.is_empty() {
+                        None
+                    } else {
+                        Some(bare_target.as_str())
+                    };
+                    let cwd_fallback = if t_opt.is_none() {
+                        std::env::current_dir()
+                            .ok()
+                            .map(|c| c.to_string_lossy().to_string())
+                    } else {
+                        None
+                    };
+                    upload::upload_attachment_chunked(
+                        &bind.runtime_dir,
+                        bind.web_port,
+                        &api_prefix,
+                        t_opt,
+                        cwd_fallback.as_deref(),
+                        p,
+                        *extract_zip,
+                    )?
+                };
+                total_bytes += res["bytes"].as_u64().unwrap_or(sz);
+                uploaded.push(res);
+            }
+
+            let elapsed_ms = t0.elapsed().as_millis().max(1);
+            let mb_per_sec = (total_bytes as f64 / (1024.0 * 1024.0)) / (elapsed_ms as f64 / 1000.0);
+
+            let mut attach_resp = Value::Null;
+            if *attach {
+                let Some(raw_target) = target else {
+                    return Err("--attach requires --target <m:w:t:p>".into());
+                };
+                let saved_paths: Vec<Value> = uploaded.clone();
+                let mut rpc_params = json!({
+                    "target": resolve_target_arg(raw_target.clone()),
+                    "saved_paths": saved_paths,
+                    "message": message.clone().unwrap_or_default(),
+                    "mode": if message.as_ref().is_some_and(|m| !m.trim().is_empty()) { "chat" } else { "terminal" },
+                    "submit": message.as_ref().is_some_and(|m| !m.trim().is_empty()),
+                });
+                if let Some(m) = eff_machine {
+                    rpc_params["_machine"] = Value::String(m.to_string());
+                }
+                attach_resp = call_session_rpc_sync(bind, "session.pane.attach", rpc_params)?;
+            }
+
+            let out = json!({
+                "ok": true,
+                "machine": eff_machine.unwrap_or("local"),
+                "count": uploaded.len(),
+                "total_bytes": total_bytes,
+                "elapsed_ms": elapsed_ms,
+                "mb_per_sec": (mb_per_sec * 100.0).round() / 100.0,
+                "files": uploaded,
+                "attached": attach_resp,
+            });
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Uploaded {} file(s) ({} bytes in {}ms, {:.2} MB/s) -> {}",
+                    out["count"],
+                    total_bytes,
+                    elapsed_ms,
+                    mb_per_sec,
+                    eff_machine.unwrap_or("local")
+                );
+                if let Some(arr) = out["files"].as_array() {
+                    for f in arr {
+                        println!(
+                            "  {} ({} bytes, {})",
+                            f["path"].as_str().unwrap_or("?"),
+                            f["bytes"].as_u64().unwrap_or(0),
+                            f["content_type"].as_str().unwrap_or("application/octet-stream")
+                        );
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        Commands::Download { remote_path, output } => {
+            let api_prefix = upload::resolve_machine_api_prefix(
+                &bind.runtime_dir,
+                bind.web_port,
+                bind.machine.as_deref(),
+            )?;
+            let dest = output.clone().unwrap_or_else(|| {
+                Path::new(remote_path)
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("downloaded.bin"))
+            });
+            let t0 = std::time::Instant::now();
+            let mut res = upload::download_fs_file(
+                &bind.runtime_dir,
+                bind.web_port,
+                &api_prefix,
+                remote_path,
+                &dest,
+            )?;
+            let elapsed_ms = t0.elapsed().as_millis().max(1);
+            res["elapsed_ms"] = json!(elapsed_ms);
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Downloaded {} -> {} ({} bytes in {}ms)",
+                    remote_path,
+                    dest.display(),
+                    res["bytes"].as_u64().unwrap_or(0),
+                    elapsed_ms
+                );
+            }
             return Ok(true);
         }
         Commands::Reply { message, to, no_header } => {
@@ -2751,7 +3058,7 @@ fn try_run_fast_bus_command(
                 AgentAction::Tell { target, message, attach, from, raw, no_header, no_enter } => {
                     let t = resolve_target_arg(target.clone());
                     let r = if !attach.is_empty() {
-                        call_session_rpc_sync(bind, "session.pane.attach", json!({ "target": t, "file_paths": attach, "message": message, "mode": "chat", "submit": !no_enter }))?
+                        attach_files_chunked_or_bus(bind, &t, attach, Some(message.as_str()), "chat", !no_enter)?
                     } else {
                         call_session_rpc_sync(bind, "agent.tell", json!({ "target": t, "message": message, "from": from, "raw": raw, "no_header": no_header, "submit": !no_enter }))?
                     };
@@ -2760,7 +3067,7 @@ fn try_run_fast_bus_command(
                 AgentAction::Ask { target, message, attach, r#match, regex, until, raw, timeout } => {
                     let t = resolve_target_arg(target.clone());
                     let r = if !attach.is_empty() {
-                        let _ = call_session_rpc_sync(bind, "session.pane.attach", json!({ "target": t, "file_paths": attach, "message": message, "mode": "chat", "submit": true }))?;
+                        let _ = attach_files_chunked_or_bus(bind, &t, attach, Some(message.as_str()), "chat", true)?;
                         call_session_rpc_sync(bind, "agent.wait", json!({ "target": t, "match": r#match, "regex": regex, "until": until, "idle": r#match.is_none() && regex.is_none() && until.is_none(), "timeout_ms": timeout }))?
                     } else {
                         call_session_rpc_sync(bind, "agent.ask", json!({ "target": t, "message": message, "match": r#match, "regex": regex, "until": until, "raw": raw, "timeout_ms": timeout }))?
@@ -3728,12 +4035,14 @@ fn try_run_fast_bus_command(
                     "session.tab.move",
                     json!({ "workspace_id": workspace, "tab_id": tab, "direction": direction, "target_workspace_id": to_workspace }),
                 )?,
-                TabAction::Layout { target, layout, ratios, col, col_bottom, row } => call_session_rpc_sync(
+                TabAction::Layout { target, layout, split_id, ratio, ratios, col, col_bottom, row } => call_session_rpc_sync(
                     bind,
                     "session.tab.layout",
                     json!({
                         "target": target,
                         "layout": layout,
+                        "split_id": split_id,
+                        "ratio": ratio,
                         "ratios": ratios,
                         "col": col,
                         "col_bottom": col_bottom,
@@ -3761,15 +4070,15 @@ fn try_run_fast_bus_command(
                     "session.pane.find",
                     json!({ "harness": harness, "state": state, "workspace": workspace, "cwd": cwd, "name": name, "query": query }),
                 )?,
-                PaneAction::Open { target, workspace, tab, program, cwd, focus, session } => call_session_rpc_sync(
+                PaneAction::Open { target, workspace, tab, direction, ratio, program, cwd, focus, session } => call_session_rpc_sync(
                     bind,
                     "session.pane.open",
-                    json!({ "target": target.clone().map(resolve_target_arg), "workspace_id": workspace, "tab_id": tab, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
+                    json!({ "target": target.clone().map(resolve_target_arg), "workspace_id": workspace, "tab_id": tab, "direction": direction, "ratio": ratio, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
                 )?,
-                PaneAction::Split { target, direction, program, cwd, focus, session } => call_session_rpc_sync(
+                PaneAction::Split { target, direction, ratio, program, cwd, focus, session } => call_session_rpc_sync(
                     bind,
                     "session.pane.split",
-                    json!({ "target": resolve_target_arg(target.clone()), "direction": direction, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
+                    json!({ "target": resolve_target_arg(target.clone()), "direction": direction, "ratio": ratio, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
                 )?,
                 PaneAction::Read { target, lines } => call_session_rpc_sync(bind, "session.pane.read", json!({ "target": resolve_target_arg(target.clone()), "lines": lines }))?,
                 PaneAction::Tell { target, message, attach, from, raw, no_enter, expect, if_state } => {
@@ -3807,23 +4116,31 @@ fn try_run_fast_bus_command(
                 PaneAction::Inbox { target, clear } => call_session_rpc_sync(bind, "session.pane.inbox", json!({ "target": target.clone().map(resolve_target_arg), "clear": clear }))?,
                 PaneAction::Attach { target, files, message, mode, submit } => {
                     let has_msg = message.as_ref().is_some_and(|m| !m.trim().is_empty());
-                    call_session_rpc_sync(bind, "session.pane.attach", json!({
-                        "target": resolve_target_arg(target.clone()),
-                        "file_paths": files,
-                        "message": message.clone().unwrap_or_default(),
-                        "mode": mode.clone().unwrap_or_else(|| if has_msg { "chat".into() } else { "terminal".into() }),
-                        "submit": *submit || has_msg,
-                    }))?
+                    let t = resolve_target_arg(target.clone());
+                    let effective_mode = mode
+                        .as_deref()
+                        .unwrap_or(if has_msg { "chat" } else { "terminal" });
+                    attach_files_chunked_or_bus(
+                        bind,
+                        &t,
+                        files,
+                        message.as_deref(),
+                        effective_mode,
+                        *submit || has_msg,
+                    )?
                 }
                 PaneAction::Scroll { target, direction, steps } => call_session_rpc_sync(bind, "session.pane.scroll", json!({ "target": resolve_target_arg(target.clone()), "direction": direction, "steps": steps }))?,
                 PaneAction::SendText { target, text, bracketed, enter } => call_session_rpc_sync(bind, "session.pane.send_text", json!({ "target": resolve_target_arg(target.clone()), "text": text, "bracketed": bracketed, "enter": enter }))?,
                 PaneAction::SendKeys { target, keys } => call_session_rpc_sync(bind, "session.pane.send_keys", json!({ "target": resolve_target_arg(target.clone()), "keys": keys }))?,
                 PaneAction::Run { target, command } => call_session_rpc_sync(bind, "session.pane.run", json!({ "target": resolve_target_arg(target.clone()), "command": command }))?,
-                PaneAction::Resize { target, ratio, width, height, delta, axis, cols, rows, lens } => call_session_rpc_sync(
+                PaneAction::Resize { target, direction, amount, split_id, ratio, width, height, delta, axis, cols, rows, lens } => call_session_rpc_sync(
                     bind,
                     "session.pane.resize",
                     json!({
                         "target": resolve_target_arg(target.clone()),
+                        "direction": direction,
+                        "amount": amount,
+                        "split_id": split_id,
                         "ratio": ratio,
                         "width": width,
                         "height": height,
@@ -3844,7 +4161,15 @@ fn try_run_fast_bus_command(
                     }),
                 )?,
                 PaneAction::Move { target, direction, to_workspace, index } => call_session_rpc_sync(bind, "session.pane.move", json!({ "target": resolve_target_arg(target.clone()), "direction": direction, "target_workspace_id": to_workspace, "index": index }))?,
-                PaneAction::Swap { target_a, target_b } => call_session_rpc_sync(bind, "session.pane.swap", json!({ "target": resolve_target_arg(target_a.clone()), "other": resolve_target_arg(target_b.clone()) }))?,
+                PaneAction::Swap { target_a, target_b, direction } => call_session_rpc_sync(
+                    bind,
+                    "session.pane.swap",
+                    json!({
+                        "target": resolve_target_arg(target_a.clone()),
+                        "other": target_b.clone().map(resolve_target_arg),
+                        "direction": direction
+                    }),
+                )?,
                 PaneAction::Focus { target, session, all_viewers } => call_session_rpc_sync(bind, "session.pane.focus", json!({ "target": resolve_target_arg(target.clone()), "session_id": session, "all_viewers": all_viewers }))?,
                 PaneAction::Zoom { target, mode } => call_session_rpc_sync(bind, "session.pane.zoom", json!({ "target": resolve_target_arg(target.clone()), "mode": mode }))?,
                 PaneAction::Clear { target } => call_session_rpc_sync(bind, "session.pane.clear", json!({ "target": resolve_target_arg(target.clone()) }))?,
@@ -4031,6 +4356,8 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Tab { .. }
         | Commands::Pane { .. }
         | Commands::Machines { .. }
+        | Commands::Upload { .. }
+        | Commands::Download { .. }
         | Commands::Tailcat { .. }
         | Commands::Presence
         | Commands::Devices { .. }
