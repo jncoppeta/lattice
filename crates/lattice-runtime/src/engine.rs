@@ -321,18 +321,30 @@ impl ExecutionEngine {
                 ("LATTICE_ENV".to_string(), "1".to_string()),
                 ("LATTICE_ROLE".to_string(), "coordinator".to_string()),
                 ("LATTICE_RUNTIME_DIR".to_string(), rt_dir.display().to_string()),
-                ("SHELL".to_string(), "/usr/bin/bash".to_string()),
+                ("SHELL".to_string(), lattice_core::default_bash_path().to_string()),
             ]);
+            let mut path_parts = Vec::new();
             if let Ok(exe) = std::env::current_exe()
                 && let Some(dir) = exe.parent()
             {
-                let cur_path = std::env::var("PATH").unwrap_or_default();
-                let new_path = if cur_path.is_empty() {
-                    dir.display().to_string()
-                } else {
-                    format!("{}:{cur_path}", dir.display())
-                };
-                env_map.insert("PATH".to_string(), new_path);
+                path_parts.push(dir.display().to_string());
+            }
+            if let Ok(cur_path) = std::env::var("PATH")
+                && !cur_path.is_empty()
+            {
+                path_parts.push(cur_path);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let joined = path_parts.join(":");
+                for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                    if !joined.split(':').any(|p| p == extra) {
+                        path_parts.push(extra.to_string());
+                    }
+                }
+            }
+            if !path_parts.is_empty() {
+                env_map.insert("PATH".to_string(), path_parts.join(":"));
             }
             for (k, v) in pty_cmd.env_set {
                 env_map.insert(k, v);

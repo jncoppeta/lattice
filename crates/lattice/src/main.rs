@@ -77,7 +77,7 @@ AGENTS, DAGS, WATCHES & FILES (add --json for structured agent output):
   lattice flow apply | list | get | delete          One-shot declarative YAML/JSON automation flow compiler
   lattice msg send | inbox | ack | reply | list     Durable queued agent-to-agent messaging (local & multi-machine)
   lattice tls init | issue | enable | rotate        Zero-CVE pure-Rust TLS 1.3 mTLS PKI & zero-downtime cert rotation
-  lattice policy list | set <feat> on|off | reset   Local-only Mesh RBAC boolean exposure toggles (12 features)
+  lattice policy list | set <feat> on|off | reset   Local-only Mesh RBAC boolean exposure toggles (14 features)
   lattice orchestrator harnesses | switch <h>       Inspect or switch Orchestrator Seat harness
   lattice doctor [--json]                           Full health check (daemon, mTLS, webhooks, Tailcat, harnesses)
 
@@ -4058,12 +4058,12 @@ enum PolicyAction {
     },
     /// Toggle a Mesh RBAC feature ON or OFF locally (local CLI-only; never mutates remote peers)
     Set {
-        /// Feature key (panes_view, panes_spawn, panes_input, files_read, files_write, dags_templates, queues_expose, messaging_expose, loops_expose, adapters_expose, traces_evals_expose, memory_expose, or 'all')
+        /// Feature key (panes_view, panes_spawn, panes_input, files_read, files_write, files_upload, files_download, dags_templates, queues_expose, messaging_expose, loops_expose, adapters_expose, traces_evals_expose, memory_expose, or 'all')
         feature: String,
         /// Toggle value: on | off | true | false | 1 | 0
         value: String,
     },
-    /// Reset all 12 local Mesh RBAC policy toggles back to ON (local CLI-only)
+    /// Reset all 14 local Mesh RBAC policy toggles back to ON (local CLI-only)
     Reset,
 }
 
@@ -4080,7 +4080,7 @@ fn parse_policy_bool(raw: &str) -> Result<bool, String> {
 fn print_policy_table(payload: &Value) {
     let mid = payload["machine_id"].as_str().unwrap_or("local");
     let entries = payload["entries"].as_array();
-    let total = entries.map(|e| e.len()).unwrap_or(12);
+    let total = entries.map(|e| e.len()).unwrap_or(14);
     let enabled = payload["enabled_count"].as_u64().unwrap_or_else(|| {
         entries
             .map(|arr| {
@@ -4181,7 +4181,12 @@ fn resolve_bind_context(cli: &Cli) -> Result<BindContext, Box<dyn std::error::Er
                 PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
                     .join(".local/state")
             });
-        state_base.join("lattice/sessions").join(sess).join("run")
+        let candidate = state_base.join("lattice/sessions").join(sess).join("run");
+        if cfg!(target_os = "macos") {
+            compact_session_runtime_dir_for_sun_path(&candidate, &default_runtime_dir(), sess, 103)
+        } else {
+            candidate
+        }
     } else if let Ok(test_sess) = std::env::var("LATTICE_TEST_SESSION") {
         let ts = test_sess.trim();
         if !ts.is_empty() && std::env::var("LATTICE_ALLOW_LIVE").as_deref() != Ok("1") {
@@ -5087,10 +5092,41 @@ fn print_agent_result(resp: &Value, json_mode: bool, kind: &str) -> Result<(), B
     Ok(())
 }
 
+fn compact_session_runtime_dir_for_sun_path(
+    candidate: &Path,
+    runtime_root: &Path,
+    sess: &str,
+    max_sun_path_bytes: usize,
+) -> PathBuf {
+    // Longest Unix socket name bound inside runtime_dir is "control.sock".
+    if candidate.join("control.sock").as_os_str().len() <= max_sun_path_bytes {
+        return candidate.to_path_buf();
+    }
+    let hash = lattice_core::sha256_hex(sess.as_bytes());
+    let short_hash = &hash[..16];
+    let under_rt = runtime_root.join("s").join(short_hash);
+    if under_rt.join("control.sock").as_os_str().len() <= max_sun_path_bytes {
+        return under_rt;
+    }
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/lattice-{uid}/s/{short_hash}"))
+}
+
+fn is_policy_denial_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 403")
+        || lower.contains("files_upload")
+        || lower.contains("files_download")
+        || lower.contains("policy_key")
+        || lower.contains("blocked by")
+        || lower.contains("mesh rbac")
+}
+
 /// Stream one or more local files into `<target pane cwd>/.lattice/attachments/` via
 /// the WebUI's chunked binary upload API (supports all 60+ WebUI file types up to 512 MiB
 /// across both local AND remote machines), then inject formatted attachment paths into the pane.
-/// Falls back cleanly to direct `bus.sock` `session.pane.attach` if the web socket is unavailable.
+/// Falls back cleanly to direct `bus.sock` `session.pane.attach` if the web socket is unavailable
+/// (NEVER falls back when blocked by HTTP 403 / Mesh RBAC `files_upload` policy).
 fn attach_files_chunked_or_bus(
     bind: &BindContext,
     target: &str,
@@ -5119,6 +5155,9 @@ fn attach_files_chunked_or_bus(
             ) {
                 Ok(saved) => uploaded.push(saved),
                 Err(err) => {
+                    if is_policy_denial_error(&err) {
+                        return Err(err.into());
+                    }
                     if eff_machine.is_some() {
                         return Err(format!("remote upload failed for '{fp}': {err}").into());
                     }
@@ -9274,9 +9313,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .filter(|s| !s.trim().is_empty())
                 })
                 .unwrap_or_else(|| {
-                    let host = std::env::var("HOSTNAME")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
+                    let host = lattice_core::system_hostname()
                         .unwrap_or_else(|| "local".to_string());
                     format!("cli-{host}")
                 });
@@ -9836,7 +9873,9 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
 
                                 let outcome: Result<Value, String> = async {
                                     if let Some(ref cmd) = exec_c {
-                                        let mut child = tokio::process::Command::new("/usr/bin/bash")
+                                        let mut child = tokio::process::Command::new(
+                                            lattice_core::default_bash_path(),
+                                        )
                                             .args(["-lc", cmd])
                                             .env_remove("LATTICE_VAULT_MASTER_KEY")
                                             .env_remove("LATTICE_CONTROL_TOKEN")
@@ -13842,9 +13881,7 @@ fn run_tls_init(
 ) -> Result<Value, String> {
     let key_alg = parse_key_alg(alg)?;
     let ca_days = days.saturating_mul(10).max(3650);
-    let machine_id = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let machine_id = lattice_core::system_hostname()
         .unwrap_or_else(|| "local".to_string());
     let mut init_res =
         lattice_ipc::x509::init_pki_dir(tls_dir, &machine_id, ca_days, days, key_alg, force)?;
@@ -15919,5 +15956,41 @@ mod cli_completions_tests {
         });
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_session_runtime_dir_keeps_macos_sun_path_within_103_bytes() {
+        let long_state = Path::new("/Users/very-long-macos-username/Library/Application Support");
+        let rt_root = Path::new("/tmp/lattice-501");
+        let sess = "my-very-long-session-name-that-would-overflow-macos-sun-path-104";
+        let candidate = long_state.join("lattice/sessions").join(sess).join("run");
+        assert!(candidate.join("control.sock").as_os_str().len() > 103);
+
+        let compacted = compact_session_runtime_dir_for_sun_path(&candidate, rt_root, sess, 103);
+        assert!(
+            compacted.join("control.sock").as_os_str().len() <= 103,
+            "compacted socket path exceeded 103 bytes: {}",
+            compacted.display()
+        );
+        assert!(compacted.starts_with(rt_root.join("s")));
+
+        let short_candidate = Path::new("/tmp/short/run");
+        assert_eq!(
+            compact_session_runtime_dir_for_sun_path(short_candidate, rt_root, "s1", 103),
+            short_candidate
+        );
+    }
+
+    #[test]
+    fn is_policy_denial_error_detects_403_and_file_policy_keys() {
+        assert!(is_policy_denial_error(
+            "HTTP 403: Blocked by local Mesh RBAC policy (files_upload=off)"
+        ));
+        assert!(is_policy_denial_error(
+            "download failed (HTTP 403): forbidden (policy_key=files_download)"
+        ));
+        assert!(!is_policy_denial_error(
+            "cannot connect to Lattice Web API: Connection refused"
+        ));
     }
 }

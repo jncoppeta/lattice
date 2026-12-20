@@ -715,6 +715,72 @@ impl ControlClient {
     }
 }
 
+/// Maximum byte length (including trailing NUL) of `sockaddr_un.sun_path`.
+/// Darwin/macOS limits `sun_path` to 104 bytes; Linux allows 108 bytes.
+#[cfg(target_os = "macos")]
+pub const MAX_UNIX_SOCKET_PATH_LEN: usize = 104;
+#[cfg(not(target_os = "macos"))]
+pub const MAX_UNIX_SOCKET_PATH_LEN: usize = 108;
+
+/// Validates that `path` fits strictly within the OS `sockaddr_un.sun_path` limit
+/// (`< 104` bytes on macOS, `< 108` bytes on Linux, leaving space for the NUL terminator).
+pub fn validate_unix_socket_path(path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let len = path.as_os_str().as_bytes().len();
+    if len >= MAX_UNIX_SOCKET_PATH_LEN {
+        return Err(format!(
+            "Unix socket path '{}' is {} bytes, which exceeds the OS sun_path limit (< {} bytes); set LATTICE_RUNTIME_DIR to a shorter directory (e.g. /tmp/lattice-<uid>)",
+            path.display(),
+            len,
+            MAX_UNIX_SOCKET_PATH_LEN
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies that `dir` (if it already exists) is a real directory (not a symlink),
+/// owned by `uid`, and has `0o700` permissions (tightening mode to `0o700` if needed).
+#[cfg(any(target_os = "macos", test))]
+fn verify_runtime_dir_safety(dir: &Path, uid: u32, must_exist: bool) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                return false;
+            }
+            if (meta.permissions().mode() & 0o777) != 0o700 {
+                if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+                    return false;
+                }
+                match std::fs::symlink_metadata(dir) {
+                    Ok(m2)
+                        if !m2.file_type().is_symlink()
+                            && m2.is_dir()
+                            && m2.uid() == uid
+                            && (m2.permissions().mode() & 0o777) == 0o700 => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+        Err(e) if !must_exist && e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn dir_has_live_daemon_pid(dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dir.join("daemon.pid")) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<i32>() else {
+        return false;
+    };
+    if pid <= 1 {
+        return false;
+    }
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
 pub fn default_runtime_dir() -> PathBuf {
     if let Ok(v) = env::var("LATTICE_RUNTIME_DIR")
         && !v.is_empty()
@@ -724,46 +790,90 @@ pub fn default_runtime_dir() -> PathBuf {
     if let Some(dir) = live_runtime_dir() {
         return dir;
     }
-    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("lattice");
-    }
     let uid = unsafe { libc::geteuid() };
-    env::temp_dir().join(format!("lattice-{uid}"))
+    #[cfg(target_os = "macos")]
+    {
+        // Short, deterministic across Terminal, SSH, and launchd, safely under macOS's 104-byte sun_path limit.
+        let candidate = PathBuf::from(format!("/tmp/lattice-{uid}"));
+        if verify_runtime_dir_safety(&candidate, uid, false) {
+            return candidate;
+        }
+        return env::temp_dir().join(format!("lattice-{uid}"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg).join("lattice");
+        }
+        env::temp_dir().join(format!("lattice-{uid}"))
+    }
 }
 
-/// A runtime directory that already has a control socket, so a bare `lattice`
-/// attaches to the daemon the web UI is using instead of spawning another one.
+/// A runtime directory that already has a live daemon, so a bare `lattice`
+/// attaches to the daemon the web UI / service is using instead of spawning another one.
+/// Prefers a directory whose `control.sock` (or mTLS port) actually connects over bare `.exists()`,
+/// falling back to a directory with a live `daemon.pid`.
 fn live_runtime_dir() -> Option<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
     let mut candidates = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
     if let Ok(state) = env::var("XDG_STATE_HOME")
         && !state.is_empty()
     {
-        candidates.push(PathBuf::from(state).join("lattice/run"));
+        push_unique(PathBuf::from(state).join("lattice/run"));
     }
     if let Ok(home) = env::var("HOME")
         && !home.is_empty()
     {
-        candidates.push(PathBuf::from(home).join(".local/state/lattice/run"));
+        push_unique(PathBuf::from(home).join(".local/state/lattice/run"));
     }
     if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
         && !xdg.is_empty()
     {
-        candidates.push(PathBuf::from(xdg).join("lattice"));
+        push_unique(PathBuf::from(xdg).join("lattice"));
     }
-    candidates.into_iter().find(|dir| {
-        if dir.join("control.sock").exists() {
-            return true;
+    push_unique(PathBuf::from(format!("/tmp/lattice-{uid}")));
+    push_unique(env::temp_dir().join(format!("lattice-{uid}")));
+
+    // Only inspect existing, non-symlink directories owned by the current user.
+    let safe_candidates: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|dir| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir() && m.uid() == uid)
+                .unwrap_or(false)
+        })
+        .collect();
+
+    // Pass 1: prefer a directory whose control.sock or mTLS control port actually connects.
+    for dir in &safe_candidates {
+        let sock = dir.join("control.sock");
+        if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            return Some(dir.clone());
         }
         if let Some(disc) = tls::load_mtls_discovery(dir)
             && disc.enabled
             && disc.control_tls_port > 0
         {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, disc.control_tls_port));
-            return std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok();
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+                return Some(dir.clone());
+            }
         }
-        false
+    }
+
+    // Pass 2: fall back to a directory with a socket/discovery file and a live daemon PID.
+    safe_candidates.into_iter().find(|dir| {
+        let has_endpoint = dir.join("control.sock").exists()
+            || tls::load_mtls_discovery(dir).is_some_and(|d| d.enabled && d.control_tls_port > 0);
+        has_endpoint && dir_has_live_daemon_pid(dir)
     })
 }
 
@@ -1254,5 +1364,44 @@ mod tests {
             write_mtls_discovery(tmp.path(), &disc).is_err(),
             "write_mtls_discovery must reject symlinks"
         );
+    }
+
+    #[test]
+    fn validate_unix_socket_path_enforces_os_sun_path_limit() {
+        let short = PathBuf::from("/tmp/lattice-1000/control.sock");
+        assert!(validate_unix_socket_path(&short).is_ok());
+
+        let exact_limit = PathBuf::from(format!("/{}", "a".repeat(MAX_UNIX_SOCKET_PATH_LEN - 1)));
+        assert_eq!(exact_limit.as_os_str().len(), MAX_UNIX_SOCKET_PATH_LEN);
+        let err = validate_unix_socket_path(&exact_limit).unwrap_err();
+        assert!(err.contains("sun_path limit"), "unexpected error: {err}");
+
+        let under_limit = PathBuf::from(format!("/{}", "a".repeat(MAX_UNIX_SOCKET_PATH_LEN - 2)));
+        assert_eq!(under_limit.as_os_str().len(), MAX_UNIX_SOCKET_PATH_LEN - 1);
+        assert!(validate_unix_socket_path(&under_limit).is_ok());
+    }
+
+    #[test]
+    fn verify_runtime_dir_safety_rejects_symlink_and_enforces_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = unsafe { libc::geteuid() };
+
+        // Real directory with overly permissive mode gets tightened to 0o700
+        let real_dir = tmp.path().join("run-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_runtime_dir_safety(&real_dir, uid, true));
+        let mode = std::fs::symlink_metadata(&real_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // Symlinked directory must be rejected
+        let link_dir = tmp.path().join("run-link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(!verify_runtime_dir_safety(&link_dir, uid, false));
     }
 }

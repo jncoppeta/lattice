@@ -2775,6 +2775,8 @@ async fn handle_key(
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
             || (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
                 && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+            || (key.modifiers == KeyModifiers::SUPER
+                && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
             || (key.modifiers == KeyModifiers::SHIFT && key.code == KeyCode::Insert);
         if is_modal_paste
             && matches!(
@@ -2818,8 +2820,9 @@ async fn handle_key(
         TuiMode::Normal => {}
     }
 
-    // 3. Ctrl+Shift+C copies active selection (or focused viewport) without sending ^C
-    if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+    // 3. Ctrl+Shift+C / Cmd+C copies active selection (or focused viewport) without sending ^C
+    if (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        || key.modifiers == KeyModifiers::SUPER)
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
     {
         if let Some(sel) = app.selection.as_ref()
@@ -2874,9 +2877,11 @@ async fn handle_key(
         }
     }
 
-    // 3c. Explicit clipboard paste shortcuts: Ctrl+Shift+V, Shift+Insert, Alt+V
+    // 3c. Explicit clipboard paste shortcuts: Ctrl+Shift+V, Cmd+V, Shift+Insert, Alt+V
     let is_explicit_paste = (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
         && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
+        || (key.modifiers == KeyModifiers::SUPER
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')))
         || (key.modifiers == KeyModifiers::SHIFT && key.code == KeyCode::Insert)
         || (key.modifiers == KeyModifiers::ALT
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')));
@@ -3436,7 +3441,7 @@ async fn handle_prefix_key(
         }
         // Herdr-compatible `prefix+e` exports focused pane viewport scrollback cleanly
         KeyCode::Char('e') => {
-            export_focused_pane_scrollback(app);
+            export_focused_pane_scrollback(app, runtime_dir);
         }
         KeyCode::Char('X') => {
             let mid = app.active_machine_id.clone();
@@ -7327,11 +7332,12 @@ async fn paste_from_clipboard_into_focused(
         }
         ClipboardReadOutcome::Denied => {
             if show_failure_toast {
-                app.show_toast(
-                    "clipboard denied · set 'clipboard-read = allow' in ~/.config/ghostty/config (or kitty.conf)",
-                    false,
-                    true,
-                );
+                let hint = if cfg!(target_os = "macos") {
+                    "clipboard denied · set 'clipboard-read = allow' in ~/Library/Application Support/com.mitchellh.ghostty/config (or ~/.config/ghostty/config)"
+                } else {
+                    "clipboard denied · set 'clipboard-read = allow' in ~/.config/ghostty/config (or kitty.conf)"
+                };
+                app.show_toast(hint, false, true);
             }
             false
         }
@@ -7371,7 +7377,7 @@ async fn deliver_image_to_focused_pane(
     let b64 = base64_encode(bytes);
 
     // Primary path: `session.pane.attach` stages cleanly on BOTH local and remote peer hosts!
-    if machine_rpc(
+    match machine_rpc(
         client,
         runtime_dir,
         &meta.machine_id,
@@ -7388,10 +7394,23 @@ async fn deliver_image_to_focused_pane(
         }),
     )
     .await
-    .is_ok()
     {
-        app.show_toast("pasted image", false, false);
-        return true;
+        Ok(_) => {
+            app.show_toast("pasted image", false, false);
+            return true;
+        }
+        Err(err) => {
+            let err_s = err.to_string();
+            let lower = err_s.to_ascii_lowercase();
+            if lower.contains("files_upload")
+                || lower.contains("403")
+                || lower.contains("blocked by")
+                || lower.contains("policy")
+            {
+                app.show_toast(&format!("upload blocked: {err_s}"), false, true);
+                return false;
+            }
+        }
     }
 
     // Fallback for local pane if `bus.sock` isn't running: stage directly on disk & paste path
@@ -8369,22 +8388,55 @@ fn detect_agents_from_pane_pids(panes: &[Value]) -> HashMap<String, (String, Age
     out
 }
 
-fn find_agent_in_process_tree(root_pid: u32) -> Option<String> {
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_tree_for_agent(ps_output: &str, root_pid: u32) -> Option<String> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut procs: HashMap<u32, (&str, &str)> = HashMap::new();
+    for line in ps_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(pid_s) = parts.next() else {
+            continue;
+        };
+        let Some(ppid_s) = parts.next() else {
+            continue;
+        };
+        let Some(comm) = parts.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_s.parse::<u32>() else {
+            continue;
+        };
+        let Ok(ppid) = ppid_s.parse::<u32>() else {
+            continue;
+        };
+        // Locate remainder after `comm` as raw args slice
+        let args = trimmed
+            .find(comm)
+            .map(|i| trimmed[i + comm.len()..].trim())
+            .unwrap_or("");
+        children.entry(ppid).or_default().push(pid);
+        procs.insert(pid, (comm, args));
+    }
+
     let mut queue = std::collections::VecDeque::new();
     let mut visited = HashSet::new();
     queue.push_back(root_pid);
     visited.insert(root_pid);
     while let Some(pid) = queue.pop_front() {
-        if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
-            let c = comm.trim();
-            if is_known_agent_program(c) {
-                return Some(canonical_agent_kind(c).to_string());
+        if let Some(&(comm, args)) = procs.get(&pid) {
+            let comm_base = Path::new(comm)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(comm);
+            if is_known_agent_program(comm_base) {
+                return Some(canonical_agent_kind(comm_base).to_string());
             }
-        }
-        if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
-            for part in cmdline.split(|&b| b == 0).take(4) {
-                let s = String::from_utf8_lossy(part);
-                let base = Path::new(s.as_ref())
+            for tok in args.split_whitespace().take(4) {
+                let base = Path::new(tok)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
@@ -8393,22 +8445,75 @@ fn find_agent_in_process_tree(root_pid: u32) -> Option<String> {
                 }
             }
         }
-        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
-            for entry in tasks.flatten() {
-                let children_path = entry.path().join("children");
-                if let Ok(children) = fs::read_to_string(children_path) {
-                    for tok in children.split_whitespace() {
-                        if let Ok(cpid) = tok.parse::<u32>()
-                            && visited.insert(cpid)
-                        {
-                            queue.push_back(cpid);
-                        }
-                    }
+        if let Some(kids) = children.get(&pid) {
+            for &cpid in kids {
+                if visited.insert(cpid) {
+                    queue.push_back(cpid);
                 }
             }
         }
     }
     None
+}
+
+fn find_agent_in_process_tree(root_pid: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-eo", "pid=,ppid=,comm=,args="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_ps_tree_for_agent(&text, root_pid);
+        }
+        return None;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = HashSet::new();
+        queue.push_back(root_pid);
+        visited.insert(root_pid);
+        while let Some(pid) = queue.pop_front() {
+            if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
+                let c = comm.trim();
+                if is_known_agent_program(c) {
+                    return Some(canonical_agent_kind(c).to_string());
+                }
+            }
+            if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
+                for part in cmdline.split(|&b| b == 0).take(4) {
+                    let s = String::from_utf8_lossy(part);
+                    let base = Path::new(s.as_ref())
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if is_known_agent_program(base) {
+                        return Some(canonical_agent_kind(base).to_string());
+                    }
+                }
+            }
+            if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+                for entry in tasks.flatten() {
+                    let children_path = entry.path().join("children");
+                    if let Ok(children) = fs::read_to_string(children_path) {
+                        for tok in children.split_whitespace() {
+                            if let Ok(cpid) = tok.parse::<u32>()
+                                && visited.insert(cpid)
+                            {
+                                queue.push_back(cpid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Resolve extensible `~/.config/lattice/tui.json` `keybinds` overrides into the canonical prefix key.
@@ -8451,7 +8556,7 @@ fn resolve_configured_prefix_key(cfg: &TuiConfig, pressed: KeyCode) -> KeyCode {
 }
 
 /// Herdr-compatible `prefix+e`: export focused pane scrollback to a private `0600` file inside `runtime_dir/scrollback`.
-fn export_focused_pane_scrollback(app: &mut TuiApp) {
+fn export_focused_pane_scrollback(app: &mut TuiApp, runtime_dir: &Path) {
     let Some(meta) = app.focused_pane_meta() else {
         return;
     };
@@ -8483,7 +8588,7 @@ fn export_focused_pane_scrollback(app: &mut TuiApp) {
         })
         .take(64)
         .collect();
-    let export_dir = lattice_ipc::default_runtime_dir().join("scrollback");
+    let export_dir = runtime_dir.join("scrollback");
     let _ = fs::create_dir_all(&export_dir);
     #[cfg(unix)]
     {
@@ -8856,12 +8961,7 @@ fn default_shell_name() -> String {
 }
 
 fn detect_hostname() -> String {
-    fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "lattice".into())
+    lattice_core::system_hostname().unwrap_or_else(|| "lattice".into())
 }
 
 fn update_window_title(app: &mut TuiApp) {
@@ -9824,5 +9924,19 @@ mod tests {
                 "ct_bytes_per_frame": bytes_buf,
             })
         );
+    }
+
+    #[test]
+    fn parse_ps_tree_detects_descendant_agent_on_macos() {
+        let sample = "\
+  100     1 /bin/zsh         -zsh\n\
+  101   100 node             /opt/homebrew/bin/node /opt/homebrew/bin/claude --dangerously-skip-permissions\n\
+  200     1 /bin/zsh         -zsh\n\
+  201   200 /usr/bin/vim     vim README.md\n";
+        assert_eq!(
+            parse_ps_tree_for_agent(sample, 100),
+            Some("claude".to_string())
+        );
+        assert_eq!(parse_ps_tree_for_agent(sample, 200), None);
     }
 }

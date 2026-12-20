@@ -299,7 +299,7 @@ pub struct DetectedHarness {
 }
 
 /// Locate an executable binary on `PATH` plus common user install locations (`~/.local/bin`,
-/// `/usr/local/bin`, `~/.grok/bin`, `/usr/bin`).
+/// `~/.cargo/bin`, `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`, `~/.grok/bin`, `/usr/bin`).
 pub fn find_harness_binary(bin: &str) -> Option<PathBuf> {
     let trimmed = bin.trim();
     if trimmed.is_empty() {
@@ -321,9 +321,12 @@ pub fn find_harness_binary(bin: &str) -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
         search_dirs.push(h.join(".local/bin"));
+        search_dirs.push(h.join(".cargo/bin"));
         search_dirs.push(h.join(".grok/bin"));
         search_dirs.push(h.join(".bun/bin"));
     }
+    search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    search_dirs.push(PathBuf::from("/opt/homebrew/sbin"));
     search_dirs.push(PathBuf::from("/usr/local/bin"));
     search_dirs.push(PathBuf::from("/usr/bin"));
 
@@ -346,6 +349,14 @@ pub fn find_harness_binary(bin: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn resolve_harness_program_path(bin: &str) -> PathBuf {
+    find_harness_binary(bin).unwrap_or_else(|| PathBuf::from(bin))
+}
+
+fn resolve_harness_program_str(bin: &str) -> String {
+    resolve_harness_program_path(bin).display().to_string()
 }
 
 static DISCOVERED_HARNESSES_CACHE: OnceLock<Mutex<Option<(Instant, Vec<DetectedHarness>)>>> =
@@ -953,6 +964,34 @@ fn discover_recent_grok_models() -> Vec<String> {
     found
 }
 
+#[cfg(target_os = "macos")]
+fn has_macos_keychain_generic_password(service: &str) -> bool {
+    let Ok(mut child) = std::process::Command::new("security")
+        .args(["find-generic-password", "-s", service])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Checks whether a coding harness is authenticated locally (never reads or prints secret values).
 pub fn check_harness_auth(provider: &str) -> (bool, String) {
     let home = std::env::var("HOME").map(PathBuf::from).ok();
@@ -992,6 +1031,12 @@ pub fn check_harness_auth(provider: &str) -> (bool, String) {
             {
                 (true, "~/.claude.json".to_string())
             } else {
+                #[cfg(target_os = "macos")]
+                {
+                    if has_macos_keychain_generic_password("Claude Code-credentials") {
+                        return (true, "macos-keychain".to_string());
+                    }
+                }
                 (false, "unauthenticated".to_string())
             }
         }
@@ -1504,7 +1549,7 @@ pub fn build_interactive_pty_command(
                 }
             }
             Ok(InteractivePtyCommand {
-                program: "codex".to_string(),
+                program: resolve_harness_program_str("codex"),
                 args,
                 env_set,
                 env_remove,
@@ -1539,7 +1584,7 @@ pub fn build_interactive_pty_command(
             args.extend(safe_extra_args.iter().cloned());
             args.push(cwd_str);
             Ok(InteractivePtyCommand {
-                program: "opencode".to_string(),
+                program: resolve_harness_program_str("opencode"),
                 args,
                 env_set,
                 env_remove,
@@ -1570,7 +1615,7 @@ pub fn build_interactive_pty_command(
                 args.push(prompt.to_string());
             }
             Ok(InteractivePtyCommand {
-                program: "claude".to_string(),
+                program: resolve_harness_program_str("claude"),
                 args,
                 env_set,
                 env_remove,
@@ -1601,7 +1646,7 @@ pub fn build_interactive_pty_command(
                 args.push(prompt.to_string());
             }
             Ok(InteractivePtyCommand {
-                program: "agy".to_string(),
+                program: resolve_harness_program_str("agy"),
                 args,
                 env_set,
                 env_remove,
@@ -1634,7 +1679,7 @@ pub fn build_interactive_pty_command(
                 args.push(prompt.to_string());
             }
             Ok(InteractivePtyCommand {
-                program: resolved.provider.clone(),
+                program: resolve_harness_program_str(&resolved.provider),
                 args,
                 env_set,
                 env_remove,
@@ -1657,7 +1702,7 @@ pub fn build_interactive_pty_command(
                 }
             }
             Ok(InteractivePtyCommand {
-                program: resolved.provider.clone(),
+                program: resolve_harness_program_str(&resolved.provider),
                 args,
                 env_set,
                 env_remove,
@@ -1667,21 +1712,34 @@ pub fn build_interactive_pty_command(
             let rt = runtime_dir_hint
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| cwd_str.clone());
+            let bash_bin = lattice_core::default_bash_path();
+            let is_bash = bash_bin.ends_with("bash");
+            let exec_tail = if is_bash {
+                format!("exec {bash_bin} --norc")
+            } else {
+                format!("exec {bash_bin}")
+            };
             // Pass profile_name and runtime_dir as positional argv ("$1", "$2") — NEVER interpolate into bash -c!
-            let banner_script = "printf '\\033[1;36mLattice PTY (%s)\\033[0m\\nLATTICE_ENV=1 | runtime=%s\\nRun `lattice bundle list` or switch harness profile in Settings.\\n\\n' \"$1\" \"$2\"; exec /usr/bin/bash --norc".to_string();
+            let banner_script = format!(
+                "printf '\\033[1;36mLattice PTY (%s)\\033[0m\\nLATTICE_ENV=1 | runtime=%s\\nRun `lattice bundle list` or switch harness profile in Settings.\\n\\n' \"$1\" \"$2\"; {exec_tail}"
+            );
             for s in SENSITIVE_DAEMON_ENV_VARS {
                 env_remove.push((*s).to_string());
             }
+            let mut mock_args = Vec::with_capacity(6);
+            if is_bash {
+                mock_args.push("--norc".to_string());
+            }
+            mock_args.extend([
+                "-c".to_string(),
+                banner_script,
+                "--".to_string(),
+                resolved.profile_name.clone(),
+                rt,
+            ]);
             Ok(InteractivePtyCommand {
-                program: "/usr/bin/bash".to_string(),
-                args: vec![
-                    "--norc".to_string(),
-                    "-c".to_string(),
-                    banner_script,
-                    "--".to_string(),
-                    resolved.profile_name.clone(),
-                    rt,
-                ],
+                program: bash_bin.to_string(),
+                args: mock_args,
                 env_set,
                 env_remove,
             })
@@ -1702,7 +1760,7 @@ pub fn build_interactive_pty_command(
                     args.push(prompt.to_string());
                 }
                 Ok(InteractivePtyCommand {
-                    program: other.to_string(),
+                    program: resolve_harness_program_str(other),
                     args,
                     env_set,
                     env_remove,
@@ -2051,7 +2109,10 @@ async fn run_codex(
         for s in SENSITIVE_DAEMON_ENV_VARS {
             env_remove.push((*s).to_string());
         }
-        env_set.insert("SHELL".to_string(), "/usr/bin/bash".to_string());
+        env_set.insert(
+            "SHELL".to_string(),
+            lattice_core::default_bash_path().to_string(),
+        );
         for (k, v) in &inv.extra_env {
             env_set.insert(k.clone(), v.clone());
         }
@@ -2111,7 +2172,7 @@ async fn run_codex(
         let pty_clone = pty.clone();
         let spec = PtySpawnSpec {
             seat_id: inv.seat_id.clone(),
-            program: "codex".to_string(),
+            program: resolve_harness_program_str("codex"),
             args,
             cwd: inv.cwd.clone(),
             cols: 110,
@@ -2286,14 +2347,15 @@ async fn run_opencode(
     pty: &PtyManager,
 ) -> Result<AdapterTurnResult, AdapterError> {
     let t0 = Instant::now();
-    let mut cmd = Command::new("opencode");
+    let opencode_bin = resolve_harness_program_path("opencode");
+    let mut cmd = Command::new(&opencode_bin);
     for s in SENSITIVE_DAEMON_ENV_VARS {
         cmd.env_remove(s);
     }
     if !inv.is_orchestrator {
         cmd.env_remove("LATTICE_CONTROL_TOKEN");
     }
-    cmd.env("SHELL", "/usr/bin/bash");
+    cmd.env("SHELL", lattice_core::default_bash_path());
     for (k, v) in &inv.extra_env {
         cmd.env(k, v);
     }
@@ -2452,7 +2514,7 @@ async fn run_opencode(
     if !saw_step_finish
         && let Some(sid) = session_id.as_deref().filter(|s| is_safe_cli_value(s))
     {
-        let mut exp_cmd = Command::new("opencode");
+        let mut exp_cmd = Command::new(&opencode_bin);
         for s in SENSITIVE_DAEMON_ENV_VARS {
             exp_cmd.env_remove(s);
         }
@@ -2503,14 +2565,15 @@ async fn run_generic_cli_harness(
 ) -> Result<AdapterTurnResult, AdapterError> {
     let t0 = Instant::now();
     let bin = resolved.provider.as_str();
-    let mut cmd = Command::new(bin);
+    let bin_path = resolve_harness_program_path(bin);
+    let mut cmd = Command::new(&bin_path);
     for s in SENSITIVE_DAEMON_ENV_VARS {
         cmd.env_remove(s);
     }
     if !inv.is_orchestrator {
         cmd.env_remove("LATTICE_CONTROL_TOKEN");
     }
-    cmd.env("SHELL", "/usr/bin/bash");
+    cmd.env("SHELL", lattice_core::default_bash_path());
     for (k, v) in &inv.extra_env {
         cmd.env(k, v);
     }

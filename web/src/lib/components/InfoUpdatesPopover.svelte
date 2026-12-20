@@ -135,33 +135,44 @@
 		</header>
 
 		<!-- Reload ready banner after automatic Web UI restart -->
-		{#if updatesStore.readyToReload}
+		{#if updatesStore.readyToReload || updatesStore.reloading}
 			<section class="border-t border-border-subtle bg-panel/80 px-3 py-2.5" data-updates-reload-banner>
 				<div class="flex items-center justify-between gap-2">
 					<div class="flex min-w-0 items-center gap-1.5 text-ink">
-						<CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-status-ok" />
-						<span class="truncate font-medium">Lattice Web UI restarted with the update</span>
+						{#if updatesStore.reloading}
+							<Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-status-ok" />
+							<span class="truncate font-medium">Update ready — reloading…</span>
+						{:else}
+							<CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-status-ok" />
+							<span class="truncate font-medium">Update ready</span>
+						{/if}
 					</div>
-					<button
-						type="button"
-						onclick={() => window.location.reload()}
-						class="inline-flex shrink-0 items-center gap-1 rounded border border-border-strong bg-elevated px-2 py-1 text-[10px] font-medium text-ink hover:bg-hover"
-					>
-						<RotateCw class="h-3 w-3" />
-						<span>Reload</span>
-					</button>
+					{#if !updatesStore.reloading}
+						<button
+							type="button"
+							onclick={() => void updatesStore.reloadNow()}
+							class="inline-flex shrink-0 items-center gap-1 rounded border border-border-strong bg-elevated px-2 py-1 text-[10px] font-medium text-ink hover:bg-hover"
+						>
+							<RotateCw class="h-3 w-3" />
+							<span>Reload</span>
+						</button>
+					{/if}
 				</div>
 			</section>
 		{/if}
 
 		<!-- Active install progress banner -->
-		{#if installActive && install}
+		{#if installActive && !updatesStore.reloading}
 			<section class="border-t border-border-subtle bg-panel/60 px-3 py-2.5" data-updates-progress>
 				<div class="flex items-center gap-2 text-ink">
 					<Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-ink-muted" />
 					<div class="min-w-0">
-						<div class="font-medium capitalize">{install.phase}…</div>
-						{#if install.message}
+						<div class="font-medium">
+							{install?.phase === 'restarting'
+								? 'Restarting — will reload automatically…'
+								: 'Updating…'}
+						</div>
+						{#if install?.message}
 							<div class="text-[11px] text-ink-dim">{install.message}</div>
 						{/if}
 					</div>
@@ -262,13 +273,16 @@
 						<button
 							type="button"
 							onclick={() => void updatesStore.install('web')}
-							disabled={!web.canAutoUpdate || installActive}
+							disabled={!web.canAutoUpdate || installActive || updatesStore.reloading}
 							data-updates-install-web
 							class="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors {web.canAutoUpdate
 								? 'border-border-strong bg-ink text-canvas hover:opacity-90'
 								: 'border-border-subtle bg-panel text-ink hover:border-border-strong hover:bg-hover'} disabled:cursor-not-allowed disabled:opacity-45"
 						>
-							{#if updatesStore.installingTarget === 'web'}
+							{#if updatesStore.reloading}
+								<Loader2 class="h-3 w-3 animate-spin" />
+								<span>Reloading…</span>
+							{:else if updatesStore.installingTarget === 'web'}
 								<Loader2 class="h-3 w-3 animate-spin" />
 								<span>Updating…</span>
 							{:else}

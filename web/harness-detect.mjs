@@ -7,9 +7,110 @@
  * `shell` to that harness — and closing the harness reverts it cleanly back to `shell`.
  */
 
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+
+const IS_DARWIN = process.platform === 'darwin'
+const DARWIN_PS_TTL_MS = 250
+
+let darwinProcCache = { ts: 0, byPid: new Map(), childrenByPpid: new Map(), list: [] }
+let darwinTtyIds = new Map()
+let nextDarwinTtyId = 1
+
+function ttyNameToNr(ttyRaw) {
+	const t = String(ttyRaw || '').trim()
+	if (!t || t === '?' || t === '??' || t === '-') return 0
+	let id = darwinTtyIds.get(t)
+	if (!id) {
+		id = nextDarwinTtyId++
+		darwinTtyIds.set(t, id)
+	}
+	return id
+}
+
+/**
+ * Pure parser for macOS `ps -axo pid=,ppid=,pgid=,tpgid=,uid=,stat=,tty=,comm=,args=` output.
+ * Produces Linux-compatible proc stat entries (`pid, ppid, pgrp, tpgid, uid, state, ttyNr, comm, cmdline`).
+ */
+export function parseDarwinPsOutput(stdout) {
+	const byPid = new Map()
+	const childrenByPpid = new Map()
+	const list = []
+	const lines = String(stdout || '').split(/\r?\n/)
+	for (const rawLine of lines) {
+		const line = rawLine.trim()
+		if (!line) continue
+		const m = line.match(/^(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/)
+		if (!m) continue
+		const pid = Number(m[1])
+		const ppid = Number(m[2])
+		const pgrp = Number(m[3])
+		const tpgid = Number(m[4])
+		const uid = Number(m[5])
+		const statStr = m[6] || ''
+		const ttyStr = m[7] || ''
+		const rawComm = m[8] || ''
+		const argsStr = (m[9] || rawComm).trim()
+		const comm = path.basename(rawComm.replace(/^-/, ''))
+		const entry = {
+			pid,
+			comm,
+			cmdline: argsStr,
+			state: statStr[0] || '',
+			ppid,
+			pgrp,
+			session: 0,
+			ttyNr: ttyNameToNr(ttyStr),
+			tpgid: tpgid > 0 ? tpgid : 0,
+			uid,
+			numThreads: 1
+		}
+		byPid.set(pid, entry)
+		list.push(entry)
+		let kids = childrenByPpid.get(ppid)
+		if (!kids) {
+			kids = []
+			childrenByPpid.set(ppid, kids)
+		}
+		kids.push(pid)
+	}
+	return { byPid, childrenByPpid, list }
+}
+
+/**
+ * Pure parser for macOS `lsof -a -p <pid> -d cwd -Fn` output.
+ * Returns the directory path after the `n` field prefix, or empty string.
+ */
+export function parseDarwinLsofCwdOutput(stdout) {
+	const lines = String(stdout || '').split(/\r?\n/)
+	for (const line of lines) {
+		if (line.startsWith('n') && line.length > 1) {
+			return line.slice(1).trim()
+		}
+	}
+	return ''
+}
+
+function getDarwinProcTable(force = false) {
+	const now = Date.now()
+	if (!force && now - darwinProcCache.ts < DARWIN_PS_TTL_MS && darwinProcCache.list.length > 0) {
+		return darwinProcCache
+	}
+	try {
+		const raw = execFileSync(
+			'/bin/ps',
+			['-axo', 'pid=,ppid=,pgid=,tpgid=,uid=,stat=,tty=,comm=,args='],
+			{ encoding: 'utf8', timeout: 1500, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
+		)
+		const parsed = parseDarwinPsOutput(raw)
+		darwinProcCache = { ts: now, ...parsed }
+	} catch {
+		darwinProcCache = { ts: now, byPid: new Map(), childrenByPpid: new Map(), list: [] }
+	}
+	return darwinProcCache
+}
 
 const KNOWN_HARNESS_MATCHERS = [
 	{ program: 'codex', re: /(?:^|\/|\s)(?:@openai\/)?codex(?:\.js|\.mjs|\.cjs|\.exe)?(?:\s|$)/i },
@@ -37,6 +138,9 @@ export function classifyProcessCommand(comm, cmdline = '') {
 }
 
 function parseProcStat(pid) {
+	if (IS_DARWIN) {
+		return getDarwinProcTable().byPid.get(Number(pid)) || null
+	}
 	try {
 		const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
 		const rparen = raw.lastIndexOf(')')
@@ -62,6 +166,9 @@ function parseProcStat(pid) {
 }
 
 function readProcCmdline(pid) {
+	if (IS_DARWIN) {
+		return getDarwinProcTable().byPid.get(Number(pid))?.cmdline || ''
+	}
 	try {
 		return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+/g, ' ').trim()
 	} catch {
@@ -70,6 +177,18 @@ function readProcCmdline(pid) {
 }
 
 function readProcCwd(pid) {
+	if (IS_DARWIN) {
+		try {
+			const raw = execFileSync('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
+				encoding: 'utf8',
+				timeout: 1000,
+				stdio: ['ignore', 'pipe', 'ignore']
+			})
+			return parseDarwinLsofCwdOutput(raw)
+		} catch {
+			return ''
+		}
+	}
 	try {
 		return fs.readlinkSync(`/proc/${pid}/cwd`)
 	} catch {
@@ -78,6 +197,9 @@ function readProcCwd(pid) {
 }
 
 function scanAllProcs() {
+	if (IS_DARWIN) {
+		return getDarwinProcTable(true).list
+	}
 	const procs = []
 	let entries = []
 	try {
@@ -104,7 +226,12 @@ function candidateDaemonPidFiles() {
 		out.push(path.join(process.env.XDG_RUNTIME_DIR, 'lattice', 'daemon.pid'))
 	}
 	const uid = typeof process.getuid === 'function' ? process.getuid() : 1000
+	const sysTmp = os.tmpdir()
+	if (sysTmp) {
+		out.push(path.join(sysTmp, `lattice-${uid}`, 'daemon.pid'))
+	}
 	out.push(path.join('/tmp', `lattice-${uid}`, 'daemon.pid'))
+	out.push(path.join('/tmp', `lt-${uid}`, 'daemon.pid'))
 	return [...new Set(out)]
 }
 
@@ -141,6 +268,10 @@ function findDaemonPid(procs) {
 	if (candidates.length === 0) return null
 	if (myUid == null || candidates.length === 1) return candidates[0].pid
 	for (const c of candidates) {
+		if (typeof c.uid === 'number') {
+			if (c.uid === myUid) return c.pid
+			continue
+		}
 		try {
 			const st = fs.statSync(`/proc/${c.pid}`)
 			if (st.uid === myUid) return c.pid
@@ -268,11 +399,8 @@ function readExistingDir(rawPath) {
 
 function readExistingProcCwd(pid) {
 	if (!Number.isInteger(pid) || pid <= 0) return null
-	try {
-		return readExistingDir(fs.readlinkSync(`/proc/${pid}/cwd`))
-	} catch {
-		return null
-	}
+	const raw = readProcCwd(pid)
+	return raw ? readExistingDir(raw) : null
 }
 
 /**
@@ -416,6 +544,9 @@ export function findSeatIdForCallerPid(callerPid, sessionDoc = null) {
 let cachedDaemonPid = null
 
 function readDirectChildPids(pid, numThreads = 0) {
+	if (IS_DARWIN) {
+		return [...(getDarwinProcTable().childrenByPpid.get(Number(pid)) || [])]
+	}
 	const out = []
 	// Fast-path for single-threaded processes (99% of sh/bash/zsh shells): skip readdirSync(/proc/<pid>/task)!
 	if (numThreads === 1) {

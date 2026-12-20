@@ -31,8 +31,10 @@ import {
 } from './attachments.mjs'
 import {
 	defaultRuntimeDir,
+	ensureSafeUnixRuntimeDir,
 	handleRawPtyWs,
 	handleScreenStateWs,
+	isUnixSocketPathTooLong,
 	readSeatScreenLines,
 	resolvePaneTarget
 } from './pty-raw.mjs'
@@ -66,7 +68,8 @@ import {
 	isValidTailcatTarget,
 	onHostTailcatChange,
 	onHostTailcatWake,
-	resolveLatticeCliBinary
+	resolveLatticeCliBinary,
+	withMacOsPathEnv
 } from './tailcat-host.mjs'
 import { createMachineSupervisor } from './machine-supervisor.mjs'
 import { createWakeDetector } from './wake-detector.mjs'
@@ -150,10 +153,22 @@ if (!noListen && process.env.LATTICE_SKIP_HARNESS_SYNC !== '1') {
 
 const bindHost = String(process.env.LATTICE_HOST || process.env.HOST || '127.0.0.1').trim() || '127.0.0.1'
 const port = resolveListenPort()
-const webSocketPath =
+export function resolveSafeWebSocketPath(
+	rawPath,
+	{ platform = process.platform, uid = typeof process.getuid === 'function' ? process.getuid() : 'user' } = {}
+) {
+	if (!rawPath) return ''
+	if (!isUnixSocketPathTooLong(rawPath, platform)) return rawPath
+	const sockName = path.basename(rawPath) || 'web.sock'
+	const safeDir = ensureSafeUnixRuntimeDir(path.dirname(rawPath), { sockName, platform, uid })
+	return path.join(safeDir, sockName)
+}
+
+const rawWebSocketPath =
 	process.env.LATTICE_WEB_SOCKET === '0' || process.env.LATTICE_WEB_SOCKET === 'off'
 		? ''
 		: process.env.LATTICE_WEB_SOCKET || path.join(defaultRuntimeDir(), 'web.sock')
+const webSocketPath = resolveSafeWebSocketPath(rawWebSocketPath)
 
 function classifyBindScope(host) {
 	if (host === '127.0.0.1' || host === '::1' || host === 'localhost') return 'loopback'
@@ -317,7 +332,8 @@ export function resolveSshPqcKexAlgorithms({ probeFn = null, resetCache = false,
 			: execFileSync('ssh', ['-Q', 'kex'], {
 					timeout: 2000,
 					encoding: 'utf8',
-					stdio: ['ignore', 'pipe', 'ignore']
+					stdio: ['ignore', 'pipe', 'ignore'],
+					env: withMacOsPathEnv(process.env)
 				})
 	} catch {
 		if (!probeFn) {
@@ -379,6 +395,10 @@ export function spawnWithSshPqc(
 	options,
 	{ pqcRequired = Boolean(mtlsPolicy?.pqcRequired), probeFn = null, spawnImpl = spawn } = {}
 ) {
+	const enrichedOptions =
+		options && typeof options === 'object'
+			? { ...options, env: withMacOsPathEnv(options.env || process.env) }
+			: { env: withMacOsPathEnv(process.env) }
 	if (command === 'ssh' && Array.isArray(args)) {
 		const kex = resolveSshPqcKexAlgorithms({ pqcRequired, probeFn })
 		if (pqcRequired && !kex) {
@@ -386,9 +406,9 @@ export function spawnWithSshPqc(
 				'PQC is required (pqcRequired=true), but local ssh does not support post-quantum KEX; refusing to spawn classical-only ssh'
 			)
 		}
-		return spawnImpl(command, injectSshPqcKexArgs(args, kex), options)
+		return spawnImpl(command, injectSshPqcKexArgs(args, kex), enrichedOptions)
 	}
-	return spawnImpl(command, args, options)
+	return spawnImpl(command, args, enrichedOptions)
 }
 
 // ── Safe mTLS Primary-Transport Fallback Tracker ────────────────────────────
@@ -702,7 +722,8 @@ function ensureLocalPkiInitialized() {
 			execFileSync(resolveLatticeCliBinary(), ['tls', 'init', '--dir', mtlsPolicy.tlsDir], {
 				timeout: 15_000,
 				encoding: 'utf8',
-				stdio: ['ignore', 'pipe', 'pipe']
+				stdio: ['ignore', 'pipe', 'pipe'],
+				env: withMacOsPathEnv(process.env)
 			})
 		} catch (initErr) {
 			const detail = String(initErr?.stderr || initErr?.message || '').trim()
@@ -1873,51 +1894,69 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 	},
 	{
 		key: 'files_read',
-		label: 'Read & Download Files',
-		category: 'Files & Workflows',
-		group: 'Files & Workflows',
-		description: 'Allow remote mesh peers to browse directories and download files'
+		label: 'Browse File Explorer',
+		category: 'File Explorer',
+		group: 'File Explorer',
+		description:
+			'Allow browsing directories and inspecting file metadata in File Explorer (does not permit downloading file contents)'
 	},
 	{
 		key: 'files_write',
-		label: 'Upload & Modify Files',
-		category: 'Files & Workflows',
-		group: 'Files & Workflows',
-		description: 'Allow remote mesh peers to upload, modify, or delete files'
+		label: 'Modify / Delete File Explorer',
+		category: 'File Explorer',
+		group: 'File Explorer',
+		description:
+			'Allow creating folders, renaming, and deleting files or directories in File Explorer (does not permit uploading new files)'
+	},
+	{
+		key: 'files_upload',
+		label: 'Upload / Send Files to Machine',
+		category: 'File Transfer',
+		group: 'File Transfer',
+		description:
+			'Allow uploading or sending files, folders, and terminal attachments to this machine (enforced on both machine-to-machine and UI-to-machine transfers)'
+	},
+	{
+		key: 'files_download',
+		label: 'Download / Pull Files from Machine',
+		category: 'File Transfer',
+		group: 'File Transfer',
+		description:
+			'Allow downloading or pulling files, previews, tickets, ZIP archives, and attachments from this machine (enforced on both machine-to-machine and UI-to-machine transfers)'
 	},
 	{
 		key: 'dags_templates',
 		label: 'DAGs & Templates',
-		category: 'Files & Workflows',
-		group: 'Files & Workflows',
+		category: 'Workflows & Automation',
+		group: 'Workflows & Automation',
 		description: 'Expose DAG library, saved DAG templates, and pane DAGs to remote mesh peers'
 	},
 	{
 		key: 'queues_expose',
 		label: 'Work Queues',
-		category: 'Automation & Mesh',
-		group: 'Automation & Mesh',
+		category: 'Workflows & Automation',
+		group: 'Workflows & Automation',
 		description: 'Expose work queues (push, pull, ack, nack, stats) to remote mesh peers'
 	},
 	{
 		key: 'messaging_expose',
 		label: 'Agent Messaging',
-		category: 'Automation & Mesh',
-		group: 'Automation & Mesh',
+		category: 'Workflows & Automation',
+		group: 'Workflows & Automation',
 		description: 'Expose durable agent messaging (send, inbox, reply, ack) to remote mesh peers'
 	},
 	{
 		key: 'loops_expose',
 		label: 'Loops & Flows',
-		category: 'Automation & Mesh',
-		group: 'Automation & Mesh',
+		category: 'Workflows & Automation',
+		group: 'Workflows & Automation',
 		description: 'Expose automation loops, watches, schedules, and declarative flows to remote mesh peers'
 	},
 	{
 		key: 'adapters_expose',
 		label: 'Adapters & Webhooks',
-		category: 'Automation & Mesh',
-		group: 'Automation & Mesh',
+		category: 'Workflows & Automation',
+		group: 'Workflows & Automation',
 		description: 'Expose API adapters and inbound webhook status/metadata to remote mesh peers'
 	},
 	{
@@ -1937,6 +1976,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 ])
 
 export const MESH_RBAC_POLICY_KEYS = Object.freeze(MESH_RBAC_POLICY_DESCRIPTORS.map((d) => d.key))
+export const ALWAYS_ENFORCED_TRANSFER_POLICIES = new Set(['files_upload', 'files_download'])
 
 export const READ_ONLY_BATCH_RPC_METHODS = new Set([
 	'session.get',
@@ -2197,7 +2237,9 @@ const RPC_WATCH_PANES_VIEW_METHODS = new Set([
 	'watch.list_all'
 ])
 
-const RPC_FILES_READ_RE = /^(?:artifact|files?)\.(?:read|list|stat|download|get|search|tree)$/
+const RPC_FILES_DOWNLOAD_RE = /^(?:artifact|files?)\.(?:read|get|download)$/
+const RPC_FILES_READ_RE = /^(?:artifact\.(?:list|stat)|files?\.(?:list|stat|tree|search|cwd))$/
+const RPC_FILES_UPLOAD_RE = /^(?:artifact\.(?:write|upload)|files?\.upload)$/
 const RPC_PANES_SPAWN_RE =
 	/^(?:session\.(?:workspace|tab|pane)\.(?:new|create|open|split|close|delete|rename|kill|remove|move|swap|restart|respawn)|(?:workspace|tab)\.[a-z0-9_.-]+)$/
 const RPC_PANES_INPUT_RE =
@@ -2208,8 +2250,15 @@ const HTTP_PANES_SPAWN_RE =
 	/^\/api\/session\/(?:workspace|tab|pane)\/(?:new|create|open|split|close|delete|rename|kill|remove|move|swap|restart|respawn)(?:\/|$)/
 const HTTP_PANES_INPUT_RE = /^\/api\/pane\/(?:input|paste|message|tell|send|keys|launch)(?:\/|$)/
 const HTTP_PANES_VIEW_RE = /^\/api\/pane\/(?:capture|screen|snapshot)(?:\/|$)/
-const HTTP_FS_READ_RE = /^\/api\/fs\/(?:list|tree|read|download|download-zip|download-ticket|stat|search|cwd)(?:\/|$)/
-const HTTP_FS_WRITE_RE = /^\/api\/fs\/(?:upload|write|mkdir|rename|delete|rm|attachments)(?:\/|$)/
+const HTTP_FS_READ_RE = /^\/api\/fs\/(?:list|cwd|stat|tree|search)(?:\/|$)/
+const HTTP_FS_WRITE_RE = /^\/api\/fs\/(?:mkdir|rename|delete|rm|write|move)(?:\/|$)/
+const HTTP_FS_UPLOAD_RE = /^\/api\/fs\/(?:upload|attachments)(?:\/|$)/
+const HTTP_FS_DOWNLOAD_RE = /^\/api\/fs\/(?:download|download-ticket|download-zip|read)(?:\/|$)/
+const HTTP_UPLOAD_ABORT_RE = /^\/api\/(?:fs|attachments)\/upload\/[a-f0-9]{24}$/
+
+function isUploadAbortDelete(httpMethod, lowerPath) {
+	return httpMethod === 'DELETE' && HTTP_UPLOAD_ABORT_RE.test(lowerPath)
+}
 
 const RPC_SPAWN_WITH_EXEC_PARAMS = new Set([
 	'session.workspace.open',
@@ -2340,7 +2389,7 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 		const hasFiles = Array.isArray(params?.files) && params.files.length > 0
 		const hasFilePaths = Array.isArray(params?.file_paths) && params.file_paths.length > 0
 		if (hasFilePaths) keys.push('files_read')
-		if (hasFiles || hasFilePaths) keys.push('files_write')
+		if (hasFiles || hasFilePaths) keys.push('files_upload')
 		return keys
 	}
 
@@ -2372,9 +2421,12 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 		return ['dags_templates']
 	}
 
-	// Files & artifacts
+	// Files & artifacts (4 separated buckets: files_download, files_read, files_upload, files_write)
 	if (rpc.startsWith('artifact.') || rpc.startsWith('file.') || rpc.startsWith('files.')) {
-		return [RPC_FILES_READ_RE.test(rpc) ? 'files_read' : 'files_write']
+		if (RPC_FILES_DOWNLOAD_RE.test(rpc)) return ['files_download']
+		if (RPC_FILES_READ_RE.test(rpc)) return ['files_read']
+		if (RPC_FILES_UPLOAD_RE.test(rpc)) return ['files_upload']
+		return ['files_write']
 	}
 
 	// Work queues
@@ -2404,7 +2456,7 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 
 /**
  * Map an HTTP route, WebSocket upgrade path, or RPC method name to its controlling
- * Mesh RBAC policy key (one of the 12 boolean feature toggles, or `'unknown_rpc'` for
+ * Mesh RBAC policy key (one of the 14 boolean feature toggles, or `'unknown_rpc'` for
  * fail-closed unmapped RPCs), or `null` for explicitly exempt read-only status/identity probes.
  */
 export function requiredMeshPolicyForRequest(method, pathname, rpcMethod = null) {
@@ -2455,17 +2507,31 @@ export function requiredMeshPolicyForRequest(method, pathname, rpcMethod = null)
 		return 'panes_view'
 	}
 
-	// Filesystem & attachments
+	// Keep chunked upload abort cleanup (`DELETE /api/fs/upload/:id` and `DELETE /api/attachments/upload/:id`) allowed
+	if (isUploadAbortDelete(httpMethod, lowerPath)) {
+		return null
+	}
+
+	// Filesystem & attachments (4 separated non-overlapping buckets: files_upload, files_download, files_write, files_read)
+	if (
+		(httpMethod === 'POST' || httpMethod === 'PUT') &&
+		(HTTP_FS_UPLOAD_RE.test(lowerPath) || lowerPath === '/api/attachments' || lowerPath.startsWith('/api/attachments/'))
+	) {
+		return 'files_upload'
+	}
+	if (
+		((httpMethod === 'GET' || httpMethod === 'HEAD' || httpMethod === 'POST') && HTTP_FS_DOWNLOAD_RE.test(lowerPath)) ||
+		((httpMethod === 'GET' || httpMethod === 'HEAD') && lowerPath.startsWith('/api/attachments/'))
+	) {
+		return 'files_download'
+	}
 	if (
 		(httpMethod === 'POST' || httpMethod === 'PUT' || httpMethod === 'DELETE') &&
-		(HTTP_FS_WRITE_RE.test(lowerPath) || lowerPath === '/api/attachments' || lowerPath.startsWith('/api/attachments/'))
+		HTTP_FS_WRITE_RE.test(lowerPath)
 	) {
 		return 'files_write'
 	}
-	if (
-		HTTP_FS_READ_RE.test(lowerPath) ||
-		((httpMethod === 'GET' || httpMethod === 'HEAD') && lowerPath.startsWith('/api/attachments/'))
-	) {
+	if (HTTP_FS_READ_RE.test(lowerPath)) {
 		return 'files_read'
 	}
 
@@ -2677,25 +2743,99 @@ export async function getCachedLocalMeshPolicy({ fresh = false } = {}) {
 	return loadPromise
 }
 
+function transferPolicyBlockedPayload(policyKey) {
+	if (policyKey === 'files_upload') {
+		return {
+			ok: false,
+			error:
+				'File uploads to this machine are blocked by policy (files_upload=off). Run `lattice policy set files_upload on` locally to enable.',
+			code: 'MESH_POLICY_DENIED',
+			policy_key: 'files_upload'
+		}
+	}
+	if (policyKey === 'files_download') {
+		return {
+			ok: false,
+			error:
+				'File downloads from this machine are blocked by policy (files_download=off). Run `lattice policy set files_download on` locally to enable.',
+			code: 'MESH_POLICY_DENIED',
+			policy_key: 'files_download'
+		}
+	}
+	return {
+		ok: false,
+		error: `Blocked by node Mesh RBAC policy (${policyKey}=off). Run \`lattice policy set ${policyKey} on\` locally to enable.`,
+		code: 'MESH_POLICY_DENIED',
+		policy_key: policyKey
+	}
+}
+
 function meshPolicyBlockedPayload(requiredKey, detail = null) {
+	if (ALWAYS_ENFORCED_TRANSFER_POLICIES.has(requiredKey) && !detail) {
+		return transferPolicyBlockedPayload(requiredKey)
+	}
 	if (requiredKey === 'unknown_rpc' || requiredKey === 'unknown_route') {
 		return {
 			ok: false,
 			error:
 				detail ||
 				`Blocked by remote node Mesh RBAC policy (${requiredKey}): unmapped endpoint is not allowed from remote mesh peers.`,
+			code: 'MESH_POLICY_DENIED',
 			policy_key: requiredKey
 		}
 	}
 	return {
 		ok: false,
 		error: `Blocked by remote node Mesh RBAC policy (${requiredKey}=off). Run \`lattice policy set ${requiredKey} on\` locally on that node to enable.`,
+		code: 'MESH_POLICY_DENIED',
 		policy_key: requiredKey
 	}
 }
 
 function sendMeshPolicyBlocked(res, requiredKey, detail = null) {
 	sendJson(res, 403, meshPolicyBlockedPayload(requiredKey, detail))
+}
+
+function isLocalTargetedRpcCall(call, remoteMatch = null, isRemoteReq = false) {
+	if (remoteMatch) return false
+	if (isRemoteReq) return true
+	const p = call?.params && typeof call.params === 'object' ? call.params : null
+	const targetRef = String(p?.machine || p?.target_machine || p?._machine || '').trim()
+	if (!targetRef || LOCAL_MACHINE_ALIASES.has(targetRef.toLowerCase())) return true
+	try {
+		const matched = matchMachine(targetRef, meshDirectory())
+		return matched?.kind === 'self'
+	} catch {
+		return true
+	}
+}
+
+function createLocalTransferBeforeOp() {
+	return async (opMethod, interpolatedParams) => {
+		if (isForbiddenPolicyMutationRpc(opMethod, interpolatedParams)) {
+			const err = new Error(POLICY_MUTATION_FORBIDDEN_ERROR)
+			err.status = 403
+			err.code = 'POLICY_LOCAL_CLI_ONLY'
+			throw err
+		}
+		if (!isLocalTargetedRpcCall({ method: opMethod, params: interpolatedParams }, null, false)) {
+			return
+		}
+		const reqKeys = requiredMeshPolicyKeysForRpc(opMethod, interpolatedParams)
+		const transferKeys = reqKeys.filter((k) => ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k))
+		if (transferKeys.length === 0) return
+		const policy = await getCachedLocalMeshPolicy({ fresh: true })
+		for (const reqKey of transferKeys) {
+			if (policy[reqKey] === false) {
+				const payload = transferPolicyBlockedPayload(reqKey)
+				const err = new Error(payload.error)
+				err.status = 403
+				err.policy_key = reqKey
+				err.code = payload.code
+				throw err
+			}
+		}
+	}
 }
 
 function sanitizeRemoteRpcParams(method, params, depth = 0) {
@@ -2733,8 +2873,10 @@ function createRemoteRpcBeforeOp() {
 			{ method: opMethod, params: interpolatedParams },
 			{ isBatchEndpoint: false }
 		)
-		const policy = await getCachedLocalMeshPolicy()
-		for (const reqKey of requiredMeshPolicyKeysForRpc(opMethod, interpolatedParams)) {
+		const reqKeys = requiredMeshPolicyKeysForRpc(opMethod, interpolatedParams)
+		const needsFresh = reqKeys.some((k) => ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k))
+		const policy = await getCachedLocalMeshPolicy({ fresh: needsFresh })
+		for (const reqKey of reqKeys) {
 			if (reqKey === 'unknown_rpc' || policy[reqKey] === false) {
 				const payload = meshPolicyBlockedPayload(
 					reqKey,
@@ -2745,7 +2887,7 @@ function createRemoteRpcBeforeOp() {
 				const err = new Error(payload.error)
 				err.status = 403
 				err.policy_key = reqKey
-				err.code = 'MESH_POLICY_DENIED'
+				err.code = payload.code || 'MESH_POLICY_DENIED'
 				throw err
 			}
 		}
@@ -3390,6 +3532,7 @@ function tunnelTarget(id, suffix, query) {
 	const queryText = query ? `?${query}` : ''
 	const needsWebPort =
 		cleanSuffix.startsWith('api/fs/') ||
+		cleanSuffix === 'api/attachments' ||
 		cleanSuffix.startsWith('api/attachments/') ||
 		cleanSuffix === 'api/policy' ||
 		cleanSuffix === 'api/panes' ||
@@ -3442,7 +3585,7 @@ function pingTailcatPeer(address) {
 		execFile(
 			resolveLatticeCliBinary(),
 			['tailcat', 'ping', '--timeout-ms', '5000', '--', clean],
-			{ timeout: 8000, maxBuffer: 64 * 1024 },
+			{ timeout: 8000, maxBuffer: 64 * 1024, env: withMacOsPathEnv(process.env) },
 			(err, stdout) => {
 				if (err) {
 					resolve({ reachable: false, error: err.message })
@@ -4312,8 +4455,14 @@ async function meshExecuteRelayed(req) {
 	const match = matchMachine(req.to, meshDirectory())
 	if (!match) throw new Error(`${localIdentity().name} cannot route to machine ${req.to}`)
 	if (match.kind === 'self') {
-		const policy = await getCachedLocalMeshPolicy()
-		for (const call of collectRpcCallsFromPayload({ method, params }, { isBatchEndpoint: false })) {
+		const calls = collectRpcCallsFromPayload({ method, params }, { isBatchEndpoint: false })
+		const needsFresh = calls.some((call) =>
+			requiredMeshPolicyKeysForRpc(call.method, call.params).some((k) =>
+				ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)
+			)
+		)
+		const policy = await getCachedLocalMeshPolicy({ fresh: needsFresh })
+		for (const call of calls) {
 			for (const reqKey of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
 				if (reqKey === 'unknown_rpc' || policy[reqKey] === false) {
 					const payload = meshPolicyBlockedPayload(
@@ -4325,6 +4474,7 @@ async function meshExecuteRelayed(req) {
 					const err = new Error(payload.error)
 					err.status = 403
 					err.policy_key = reqKey
+					err.code = payload.code || 'MESH_POLICY_DENIED'
 					throw err
 				}
 			}
@@ -5036,24 +5186,44 @@ async function requestHandler(req, res) {
 			return
 		}
 
-		// Asymmetric Inbound Remote Mesh RBAC enforcement for HTTP API routes (local user/CLI/browser is NEVER blocked!)
+		// Unconditional fresh anti-exfiltration enforcement for `files_upload` and `files_download`:
+		// Applies to BOTH local Web UI and remote mesh peers on every local-targeted HTTP route
+		// (including pre-minted `isTicketedFsDownload` redemptions and all chunked upload stages).
+		// Outbound proxied `/api/machines/:id/*` routes are NOT blocked here so the target peer enforces its own policy.
+		const normPath = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+		const reqMethod = String(req.method || 'GET').trim().toUpperCase()
+		if (!normPath.startsWith('/api/machines/')) {
+			const directPolicyKey = requiredMeshPolicyForRequest(reqMethod, normPath, null)
+			if (directPolicyKey && ALWAYS_ENFORCED_TRANSFER_POLICIES.has(directPolicyKey)) {
+				const freshPolicy = await getCachedLocalMeshPolicy({ fresh: true })
+				if (freshPolicy[directPolicyKey] === false) {
+					sendJson(res, 403, transferPolicyBlockedPayload(directPolicyKey))
+					return
+				}
+			}
+		}
+
+		// Asymmetric Inbound Remote Mesh RBAC enforcement for HTTP API routes (local user/CLI/browser is NEVER blocked for non-transfer toggles!)
 		if (
 			isRemoteMeshRequest(req) &&
 			url.pathname !== '/api/rpc' &&
 			url.pathname !== '/api/batch' &&
 			!(req.method === 'POST' && url.pathname === '/api/pane/message')
 		) {
-			const normPath = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
-			const reqMethod = String(req.method || 'GET').trim().toUpperCase()
 			const routeKey = `${reqMethod} ${normPath}`
 			const requiredKey = requiredMeshPolicyForRequest(reqMethod, normPath, null)
 			if (requiredKey) {
-				const policy = await getCachedLocalMeshPolicy()
+				const needsFresh = ALWAYS_ENFORCED_TRANSFER_POLICIES.has(requiredKey)
+				const policy = await getCachedLocalMeshPolicy({ fresh: needsFresh })
 				if (policy[requiredKey] === false) {
 					sendMeshPolicyBlocked(res, requiredKey)
 					return
 				}
-			} else if (normPath.startsWith('/api/') && !REMOTE_EXEMPT_HTTP_PATHS.has(routeKey)) {
+			} else if (
+				normPath.startsWith('/api/') &&
+				!REMOTE_EXEMPT_HTTP_PATHS.has(routeKey) &&
+				!isUploadAbortDelete(reqMethod, normPath)
+			) {
 				sendMeshPolicyBlocked(
 					res,
 					'unknown_route',
@@ -5212,12 +5382,21 @@ async function requestHandler(req, res) {
 			}
 
 			if (url.pathname === '/api/fs/upload/raw' && req.method === 'POST') {
+				const conflict = url.searchParams.get('conflict') || 'rename'
+				const extractZip = url.searchParams.get('extract_zip') === '1'
+				if (isRemoteMeshRequest(req) && (conflict === 'overwrite' || extractZip)) {
+					const policy = await getCachedLocalMeshPolicy({ fresh: true })
+					if (policy.files_write === false) {
+						sendMeshPolicyBlocked(res, 'files_write')
+						return
+					}
+				}
 				const result = await saveFsUploadRaw(req, {
 					dir: url.searchParams.get('dir') || '',
 					name: url.searchParams.get('name') || url.searchParams.get('filename') || 'file',
 					relPath: url.searchParams.get('rel_path') || '',
-					conflict: url.searchParams.get('conflict') || 'rename',
-					extractZip: url.searchParams.get('extract_zip') === '1'
+					conflict,
+					extractZip
 				})
 				sendJson(res, 201, result, req)
 				return
@@ -5226,14 +5405,23 @@ async function requestHandler(req, res) {
 			if (url.pathname === '/api/fs/upload/start' && req.method === 'POST') {
 				const raw = await readBody(req)
 				const payload = JSON.parse(raw.toString('utf8') || '{}')
+				const conflict = payload.conflict || 'rename'
+				const extractZip = Boolean(payload.extract_zip)
+				if (isRemoteMeshRequest(req) && (conflict === 'overwrite' || extractZip)) {
+					const policy = await getCachedLocalMeshPolicy({ fresh: true })
+					if (policy.files_write === false) {
+						sendMeshPolicyBlocked(res, 'files_write')
+						return
+					}
+				}
 				const directUploadChunk = reqAuth?.via === 'local' ? 2 * 1024 * 1024 : 768 * 1024
 				const result = await startFsChunkedUpload({
 					dir: payload.dir || '',
 					name: payload.name || 'file',
 					relPath: payload.rel_path || '',
 					size: payload.size || 0,
-					conflict: payload.conflict || 'rename',
-					extractZip: Boolean(payload.extract_zip),
+					conflict,
+					extractZip,
 					chunkBytes: directUploadChunk
 				})
 				sendJson(res, 201, result, req)
@@ -5896,7 +6084,7 @@ async function requestHandler(req, res) {
 			return
 		}
 		const attachMatch = url.pathname.match(/^\/api\/attachments\/([a-f0-9]{12})$/)
-		if (attachMatch && req.method === 'GET') {
+		if (attachMatch && (req.method === 'GET' || req.method === 'HEAD')) {
 			const item = getRegisteredAttachment(attachMatch[1])
 			if (!item || !fs.existsSync(item.path)) {
 				sendJson(res, 404, { error: 'attachment not found' })
@@ -5917,6 +6105,16 @@ async function requestHandler(req, res) {
 				'x-content-type-options': 'nosniff',
 				'cache-control': 'private, no-store',
 				...(isActiveMime ? { 'content-disposition': `attachment; filename="${safeFilename}"` } : {})
+			}
+			if (req.method === 'HEAD') {
+				res.writeHead(200, {
+					'content-type': item.mime,
+					'content-length': total,
+					'accept-ranges': 'bytes',
+					...attachmentSecurityHeaders
+				})
+				res.end()
+				return
 			}
 			const rangeHeader = String(req.headers.range || '')
 			if (rangeHeader.startsWith('bytes=')) {
@@ -6243,6 +6441,7 @@ async function requestHandler(req, res) {
 				return
 			}
 			const isRemoteBatch = isRemoteMeshRequest(req)
+			const batchCalls = collectRpcCallsFromPayload(parsed, { isBatchEndpoint: true })
 			if (isRemoteBatch) {
 				try {
 					assertAllowedRemoteRpcPayload(parsed, { isBatchEndpoint: true })
@@ -6254,8 +6453,13 @@ async function requestHandler(req, res) {
 					})
 					return
 				}
-				const policy = await getCachedLocalMeshPolicy()
-				for (const call of collectRpcCallsFromPayload(parsed, { isBatchEndpoint: true })) {
+				const needsFresh = batchCalls.some((call) =>
+					requiredMeshPolicyKeysForRpc(call.method, call.params).some((k) =>
+						ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)
+					)
+				)
+				const policy = await getCachedLocalMeshPolicy({ fresh: needsFresh })
+				for (const call of batchCalls) {
 					for (const requiredKey of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
 						if (requiredKey === 'unknown_rpc' || policy[requiredKey] === false) {
 							sendMeshPolicyBlocked(
@@ -6265,6 +6469,23 @@ async function requestHandler(req, res) {
 									? `Blocked by remote node Mesh RBAC policy (unknown_rpc): method '${call.method}' is not permitted for remote mesh peers.`
 									: null
 							)
+							return
+						}
+					}
+				}
+			} else {
+				const localTransferKeys = []
+				for (const call of batchCalls) {
+					if (!isLocalTargetedRpcCall(call, null, false)) continue
+					for (const k of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
+						if (ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)) localTransferKeys.push(k)
+					}
+				}
+				if (localTransferKeys.length > 0) {
+					const freshPolicy = await getCachedLocalMeshPolicy({ fresh: true })
+					for (const reqKey of localTransferKeys) {
+						if (freshPolicy[reqKey] === false) {
+							sendJson(res, 403, transferPolicyBlockedPayload(reqKey))
 							return
 						}
 					}
@@ -6294,7 +6515,7 @@ async function requestHandler(req, res) {
 					},
 					isRemoteBatch
 						? { meshRemote: true, beforeOp: createRemoteRpcBeforeOp() }
-						: {}
+						: { beforeOp: createLocalTransferBeforeOp() }
 				)
 				const result = sanitizeRpcResultForAuth('session.batch', { ops: dispatchOps }, rawBatch, canManageHost)
 				sendJson(res, 200, result, req)
@@ -6664,7 +6885,9 @@ async function requestHandler(req, res) {
 				}
 			}
 			// Asymmetric Inbound Remote Mesh RBAC enforcement when targeting this node from a remote peer
+			// plus unconditional fresh enforcement of `files_upload` / `files_download` on local-targeted RPCs!
 			const isInboundRemoteSelfRpc = !remoteMatch && isRemoteMeshRequest(req)
+			const rpcCalls = !remoteMatch ? collectRpcCallsFromPayload(parsed, { isBatchEndpoint: false }) : []
 			if (isInboundRemoteSelfRpc) {
 				try {
 					assertAllowedRemoteRpcPayload(parsed, { isBatchEndpoint: false })
@@ -6676,8 +6899,13 @@ async function requestHandler(req, res) {
 					})
 					return
 				}
-				const policy = await getCachedLocalMeshPolicy()
-				for (const call of collectRpcCallsFromPayload(parsed, { isBatchEndpoint: false })) {
+				const needsFresh = rpcCalls.some((call) =>
+					requiredMeshPolicyKeysForRpc(call.method, call.params).some((k) =>
+						ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)
+					)
+				)
+				const policy = await getCachedLocalMeshPolicy({ fresh: needsFresh })
+				for (const call of rpcCalls) {
 					for (const requiredKey of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
 						if (requiredKey === 'unknown_rpc' || policy[requiredKey] === false) {
 							sendMeshPolicyBlocked(
@@ -6691,10 +6919,29 @@ async function requestHandler(req, res) {
 						}
 					}
 				}
+			} else if (!remoteMatch) {
+				const localTransferKeys = []
+				for (const call of rpcCalls) {
+					if (!isLocalTargetedRpcCall(call, null, false)) continue
+					for (const k of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
+						if (ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)) localTransferKeys.push(k)
+					}
+				}
+				if (localTransferKeys.length > 0) {
+					const freshPolicy = await getCachedLocalMeshPolicy({ fresh: true })
+					for (const reqKey of localTransferKeys) {
+						if (freshPolicy[reqKey] === false) {
+							sendJson(res, 403, transferPolicyBlockedPayload(reqKey))
+							return
+						}
+					}
+				}
 			}
 			const remoteDispatchOpts = isInboundRemoteSelfRpc
 				? { meshRemote: true, beforeOp: createRemoteRpcBeforeOp() }
-				: {}
+				: !remoteMatch
+					? { beforeOp: createLocalTransferBeforeOp() }
+					: {}
 			if (Array.isArray(parsed)) {
 				if (parsed.length > 64) {
 					sendJson(res, 400, { error: 'JSON-RPC batch exceeds maximum of 64 operations' })
@@ -7898,7 +8145,7 @@ if (!noListen) {
 	if (mtlsPolicy.required) {
 		// MEDIUM-4: Skip binding plaintext web.sock when mTLS is required and unlink any stale socket
 		const staleWebSocks = new Set(
-			[webSocketPath, path.join(defaultRuntimeDir(), 'web.sock')].filter(Boolean)
+			[rawWebSocketPath, webSocketPath, path.join(defaultRuntimeDir(), 'web.sock')].filter(Boolean)
 		)
 		for (const stalePath of staleWebSocks) {
 			try {
@@ -7907,10 +8154,10 @@ if (!noListen) {
 				/* ignore */
 			}
 		}
-	} else if (webSocketPath) {
+	} else if (effectiveWebSocketPath && !isUnixSocketPathTooLong(effectiveWebSocketPath)) {
 		try {
-			fs.mkdirSync(path.dirname(webSocketPath), { recursive: true, mode: 0o700 })
-			fs.unlinkSync(webSocketPath)
+			fs.mkdirSync(path.dirname(effectiveWebSocketPath), { recursive: true, mode: 0o700 })
+			fs.unlinkSync(effectiveWebSocketPath)
 		} catch {
 			/* ignore */
 		}
@@ -7922,9 +8169,9 @@ if (!noListen) {
 			req._latticeWebSock = true
 			server.emit('upgrade', req, socket, head)
 		})
-		webUdsServer.listen(webSocketPath, () => {
+		webUdsServer.listen(effectiveWebSocketPath, () => {
 			try {
-				fs.chmodSync(webSocketPath, 0o600)
+				fs.chmodSync(effectiveWebSocketPath, 0o600)
 			} catch {
 				/* ignore */
 			}
@@ -7986,25 +8233,83 @@ let prevCpuSample = null
 let cachedMetrics = null
 let cachedMetricsAt = 0
 
-function readCpuTotals() {
-	try {
-		const line = fs.readFileSync('/proc/stat', 'utf8').split('\n')[0] || ''
-		const parts = line.trim().split(/\s+/).slice(1).map(Number)
-		if (parts.length < 4 || parts.some((n) => !Number.isFinite(n))) return null
-		const idle = (parts[3] || 0) + (parts[4] || 0)
-		const total = parts.reduce((a, b) => a + b, 0)
-		return { idle, total }
-	} catch {
-		const cpus = os.cpus()
-		if (!cpus || cpus.length === 0) return null
-		let idle = 0
-		let total = 0
-		for (const c of cpus) {
-			idle += c.times.idle
-			total += c.times.user + c.times.nice + c.times.sys + c.times.idle + c.times.irq
+function readCpuTotals({ platform = process.platform } = {}) {
+	if (platform === 'linux') {
+		try {
+			const line = fs.readFileSync('/proc/stat', 'utf8').split('\n')[0] || ''
+			const parts = line.trim().split(/\s+/).slice(1).map(Number)
+			if (parts.length >= 4 && !parts.some((n) => !Number.isFinite(n))) {
+				const idle = (parts[3] || 0) + (parts[4] || 0)
+				const total = parts.reduce((a, b) => a + b, 0)
+				return { idle, total }
+			}
+		} catch {
+			/* fall through to os.cpus() */
 		}
-		return { idle, total }
 	}
+	const cpus = os.cpus()
+	if (!cpus || cpus.length === 0) return null
+	let idle = 0
+	let total = 0
+	for (const c of cpus) {
+		idle += c.times.idle
+		total += c.times.user + c.times.nice + c.times.sys + c.times.idle + c.times.irq
+	}
+	return { idle, total }
+}
+
+/**
+ * Parse macOS `vm_stat` output into accurate memory usage percentage.
+ * macOS `os.freemem()` excludes inactive/speculative/purgeable file-cache pages
+ * and typically reports 95-99% used; `(free + inactive + speculative + purgeable) * pageSize`
+ * reflects reclaimable available RAM accurately.
+ */
+export function parseDarwinVmStat(text, totalMemBytes = os.totalmem()) {
+	if (!text || typeof text !== 'string' || !Number.isFinite(totalMemBytes) || totalMemBytes <= 0) {
+		return null
+	}
+	const pageSizeMatch = text.match(/page size of\s+(\d+)\s+bytes/i)
+	const pageSize = pageSizeMatch ? Number(pageSizeMatch[1]) : 4096
+	if (!Number.isFinite(pageSize) || pageSize <= 0) return null
+	const readPages = (label) => {
+		const m = text.match(new RegExp(`^${label}:\\s+(\\d+)`, 'mi'))
+		return m ? Number(m[1]) : null
+	}
+	const free = readPages('Pages free')
+	const inactive = readPages('Pages inactive')
+	const speculative = readPages('Pages speculative') ?? 0
+	const purgeable = readPages('Pages purgeable') ?? 0
+	if (free === null && inactive === null) return null
+	const availBytes = ((free ?? 0) + (inactive ?? 0) + speculative + purgeable) * pageSize
+	const usedBytes = Math.max(0, totalMemBytes - availBytes)
+	return Math.max(0, Math.min(100, Math.round((usedBytes / totalMemBytes) * 100)))
+}
+
+/**
+ * Parse POSIX `df -k` output (compatible with both BSD/macOS and GNU/Linux) into disk usage %.
+ */
+export function parseDfKOutput(text) {
+	if (!text || typeof text !== 'string') return null
+	const lines = text
+		.trim()
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean)
+	if (lines.length < 2) return null
+	const parts = lines[lines.length - 1].split(/\s+/)
+	const pctToken = parts.find((p) => /^\d+%$/.test(p))
+	if (pctToken) {
+		const pct = Number(pctToken.slice(0, -1))
+		if (Number.isFinite(pct)) return Math.max(0, Math.min(100, pct))
+	}
+	if (parts.length >= 4) {
+		const used = Number(parts[2])
+		const avail = Number(parts[3])
+		if (Number.isFinite(used) && Number.isFinite(avail) && used + avail > 0) {
+			return Math.max(0, Math.min(100, Math.round((used / (used + avail)) * 100)))
+		}
+	}
+	return null
 }
 
 function sampleHostMetrics() {
@@ -8025,33 +8330,63 @@ function sampleHostMetrics() {
 	}
 	if (curCpu) prevCpuSample = curCpu
 
-	// Memory % via /proc/meminfo MemAvailable (accurate Linux used RAM)
+	// Memory %: Linux `/proc/meminfo` MemAvailable; macOS `vm_stat` (free+inactive+speculative+purgeable); fallback `os.freemem()`
 	let memPct = null
-	try {
-		const meminfo = fs.readFileSync('/proc/meminfo', 'utf8')
-		const totalM = meminfo.match(/^MemTotal:\s+(\d+)/m)
-		const availM = meminfo.match(/^MemAvailable:\s+(\d+)/m)
-		if (totalM && availM) {
-			const tot = Number(totalM[1])
-			const avail = Number(availM[1])
-			if (tot > 0) memPct = Math.max(0, Math.min(100, Math.round(((tot - avail) / tot) * 100)))
+	if (process.platform === 'linux') {
+		try {
+			const meminfo = fs.readFileSync('/proc/meminfo', 'utf8')
+			const totalM = meminfo.match(/^MemTotal:\s+(\d+)/m)
+			const availM = meminfo.match(/^MemAvailable:\s+(\d+)/m)
+			if (totalM && availM) {
+				const tot = Number(totalM[1])
+				const avail = Number(availM[1])
+				if (tot > 0) memPct = Math.max(0, Math.min(100, Math.round(((tot - avail) / tot) * 100)))
+			}
+		} catch {
+			/* fall through to os.freemem() */
 		}
-	} catch {
+	} else if (process.platform === 'darwin') {
+		try {
+			const vmStatOut = execFileSync('vm_stat', [], {
+				timeout: 1500,
+				encoding: 'utf8',
+				stdio: ['ignore', 'pipe', 'ignore']
+			})
+			memPct = parseDarwinVmStat(vmStatOut, os.totalmem())
+		} catch {
+			/* fall through to os.freemem() */
+		}
+	}
+	if (memPct === null) {
 		const tot = os.totalmem()
 		if (tot > 0) memPct = Math.max(0, Math.min(100, Math.round(((tot - os.freemem()) / tot) * 100)))
 	}
 
-	// Disk % via native fs.statfsSync (zero `df` fork)
+	// Disk % via native fs.statfsSync (zero `df` fork), with POSIX `df -k` fallback
 	let diskPct = null
 	try {
-		const st = fs.statfsSync(os.homedir() || '/')
-		if (st && st.blocks > 0) {
-			const used = st.blocks - st.bfree
-			const avail = used + st.bavail
-			if (avail > 0) diskPct = Math.max(0, Math.min(100, Math.round((used / avail) * 100)))
+		if (typeof fs.statfsSync === 'function') {
+			const st = fs.statfsSync(os.homedir() || '/')
+			if (st && st.blocks > 0) {
+				const used = st.blocks - st.bfree
+				const avail = used + st.bavail
+				if (avail > 0) diskPct = Math.max(0, Math.min(100, Math.round((used / avail) * 100)))
+			}
 		}
 	} catch {
-		/* ignore */
+		/* fall through to df -k */
+	}
+	if (diskPct === null) {
+		try {
+			const dfOut = execFileSync('df', ['-k', os.homedir() || '/'], {
+				timeout: 1500,
+				encoding: 'utf8',
+				stdio: ['ignore', 'pipe', 'ignore']
+			})
+			diskPct = parseDfKOutput(dfOut)
+		} catch {
+			/* ignore */
+		}
 	}
 
 	const ident = localIdentity()

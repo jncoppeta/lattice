@@ -1304,12 +1304,32 @@ fn reject_if_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Normalizes well-known macOS system root symlinks (`/tmp` -> `/private/tmp`, `/var` -> `/private/var`)
+/// when inspecting parent directories so atomic writes under `/tmp/...` or `/var/folders/...` succeed
+/// while still strictly rejecting any user-created symlink on the parent or target file itself.
+fn normalize_known_os_system_symlink(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        for (alias, real) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
+            let alias_path = Path::new(alias);
+            if path == alias_path {
+                return PathBuf::from(real);
+            }
+            if let Ok(rest) = path.strip_prefix(alias_path) {
+                return Path::new(real).join(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    reject_if_symlink(dir)?;
-    fs::create_dir_all(dir)
+    let check_dir = normalize_known_os_system_symlink(dir);
+    reject_if_symlink(&check_dir)?;
+    fs::create_dir_all(&check_dir)
         .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
-    reject_if_symlink(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    reject_if_symlink(&check_dir)?;
+    fs::set_permissions(&check_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("failed to chmod 0700 {}: {e}", dir.display()))?;
     Ok(())
 }
@@ -1317,12 +1337,13 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 /// Atomically writes PEM/secret data to `path` with explicit Unix `mode`, rejecting symlinks.
 pub fn write_pem_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     reject_if_symlink(path)?;
-    let parent = path
+    let raw_parent = path
         .parent()
         .ok_or_else(|| format!("path has no parent directory: {}", path.display()))?;
-    reject_if_symlink(parent)?;
+    let parent = normalize_known_os_system_symlink(raw_parent);
+    reject_if_symlink(&parent)?;
     if !parent.exists() {
-        fs::create_dir_all(parent)
+        fs::create_dir_all(&parent)
             .map_err(|e| format!("failed to create parent {}: {e}", parent.display()))?;
     }
     let file_name = path
@@ -1330,6 +1351,7 @@ pub fn write_pem_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Strin
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("invalid file name: {}", path.display()))?;
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let target_path = parent.join(file_name);
 
     let write_res = (|| -> Result<(), String> {
         let mut f = OpenOptions::new()
@@ -1343,9 +1365,15 @@ pub fn write_pem_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Strin
         f.sync_all()
             .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
         drop(f);
+        reject_if_symlink(&target_path)?;
         reject_if_symlink(path)?;
-        fs::rename(&tmp_path, path)
-            .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
+        fs::rename(&tmp_path, &target_path).map_err(|e| {
+            format!(
+                "failed to rename {} -> {}: {e}",
+                tmp_path.display(),
+                target_path.display()
+            )
+        })?;
         Ok(())
     })();
 
@@ -1632,5 +1660,27 @@ mod tests {
             err.contains("signature verification"),
             "expected signature verification error, got: {err}"
         );
+    }
+
+    #[test]
+    fn write_pem_atomic_writes_0600_and_rejects_target_or_parent_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_file = tmp.path().join("secret.pem");
+        write_pem_atomic(&ok_file, b"PEMDATA", 0o600).unwrap();
+        assert_eq!(fs::read(&ok_file).unwrap(), b"PEMDATA");
+        let mode = fs::symlink_metadata(&ok_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Symlinked target file must be rejected
+        let target_link = tmp.path().join("link.pem");
+        std::os::unix::fs::symlink(&ok_file, &target_link).unwrap();
+        assert!(write_pem_atomic(&target_link, b"EVIL", 0o600).is_err());
+
+        // Symlinked parent directory must be rejected
+        let real_sub = tmp.path().join("real_sub");
+        fs::create_dir(&real_sub).unwrap();
+        let link_sub = tmp.path().join("link_sub");
+        std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+        assert!(write_pem_atomic(&link_sub.join("out.pem"), b"EVIL", 0o600).is_err());
     }
 }

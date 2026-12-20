@@ -56,6 +56,8 @@
 		type MobileImeGuardController
 	} from '$lib/terminal/android-ime';
 	import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
+	import { formatPolicyBlockedMessage, isMeshPolicyError } from '$lib/mesh-policy';
+	import { pickPreferredClipboardImageType, shouldCopyTerminalSelection } from '$lib/platform';
 	import { matchAppShortcut } from '$lib/shortcuts';
 
 	export interface TerminalPaneApi {
@@ -626,6 +628,11 @@
 
 		const attachFiles = async (files: File[]) => {
 			if (!files.length || !term) return;
+			const hostLabel = lattice.computerById(computerId)?.label ?? computerId;
+			if (!lattice.isFeatureAllowed(computerId, 'files_upload')) {
+				lattice.showToast(formatPolicyBlockedMessage('files_upload', { hostLabel }));
+				return;
+			}
 			if (isDuplicatePaste(files)) return;
 			try {
 				const res = await uploadAttachmentBatch(files, {
@@ -640,6 +647,13 @@
 				term.focus();
 				lattice.showToast(res.toastSummary || `Attached ${res.fileCount} files`);
 			} catch (err) {
+				if (isMeshPolicyError(err)) {
+					lattice.recordPolicyDenied(computerId, err.policyKey);
+					lattice.showToast(
+						formatPolicyBlockedMessage(err.policyKey, { hostLabel, serverMessage: err.message })
+					);
+					return;
+				}
 				lattice.showToast(err instanceof Error ? err.message : 'Attachment upload failed');
 			}
 		};
@@ -669,7 +683,7 @@
 					const items = await navigator.clipboard.read();
 					const imageFiles: File[] = [];
 					for (const item of items) {
-						const imgType = item.types.find((t) => t.startsWith('image/'));
+						const imgType = pickPreferredClipboardImageType(item.types);
 						if (imgType) {
 							const blob = await item.getType(imgType);
 							const ext = imgType.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
@@ -1213,13 +1227,9 @@
 					return false;
 				}
 
-				// Copy: Ctrl+Shift+C, Cmd+C (with selection), or Ctrl+C when selection is active
-				if (
-					((event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && key === 'c') ||
-						(event.metaKey && !event.ctrlKey && !event.altKey && key === 'c') ||
-						(event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && key === 'c')) &&
-					term?.hasSelection()
-				) {
+				// Copy: Cmd+C (macOS), Ctrl+Shift+C (all OS), or bare Ctrl+C with selection (Linux/Windows only;
+				// on macOS bare Ctrl+C MUST always pass through as SIGINT \x03 even if text is selected).
+				if (shouldCopyTerminalSelection(event, Boolean(term?.hasSelection()))) {
 					if (event.type === 'keydown') {
 						event.preventDefault();
 						void mouseSelection?.copySelection().then(() => term?.clearSelection());
@@ -2027,10 +2037,17 @@
 		{/if}
 
 		{#if draggingFiles}
+			{@const uploadAllowed = lattice.isFeatureAllowed(computerId, 'files_upload')}
 			<div
-				class="pointer-events-none absolute inset-3 z-20 flex items-center justify-center rounded-xl border border-dashed border-ink-muted/60 bg-canvas/85 backdrop-blur-xs"
+				class="pointer-events-none absolute inset-3 z-20 flex items-center justify-center rounded-xl border border-dashed bg-canvas/85 backdrop-blur-xs {uploadAllowed
+					? 'border-ink-muted/60'
+					: 'border-status-warn/60'}"
 			>
-				<span class="font-mono text-xs text-ink">Drop image or file to paste path into terminal</span>
+				<span class="font-mono text-xs {uploadAllowed ? 'text-ink' : 'text-status-warn'}">
+					{uploadAllowed
+						? 'Drop image or file to paste path into terminal'
+						: `Uploads locked on ${lattice.computerById(computerId)?.label ?? computerId} (files_upload=off)`}
+				</span>
 			</div>
 		{/if}
 

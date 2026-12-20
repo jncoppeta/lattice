@@ -31,8 +31,10 @@ import {
 import {
 	closeSeatHub,
 	defaultRuntimeDir,
+	ensureSafeUnixRuntimeDir,
 	getActiveSeatHub,
 	isInvalidPtyError,
+	isUnixSocketPathTooLong,
 	parseOsc7501FromRawChunk,
 	probeSeatPtyAlive,
 	readControlTokenCached,
@@ -5036,7 +5038,10 @@ export function createControlBus({
 	 * so CLI & agent bursts run at ~0.15-0.4ms per operation without HTTP or TCP overhead.
 	 */
 	function startBusSocket() {
-		const sockPath = process.env.LATTICE_BUS_SOCKET || path.join(runtimeDir, 'bus.sock')
+		const rawSockPath = process.env.LATTICE_BUS_SOCKET || path.join(runtimeDir, 'bus.sock')
+		const sockPath = isUnixSocketPathTooLong(rawSockPath)
+			? path.join(ensureSafeUnixRuntimeDir(path.dirname(rawSockPath), { sockName: path.basename(rawSockPath) }), path.basename(rawSockPath))
+			: rawSockPath
 		const mtlsPolicy = resolveMtlsPolicy({
 			runtimeDir,
 			networkSettings: readNetworkSettings()

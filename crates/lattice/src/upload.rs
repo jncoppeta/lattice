@@ -197,7 +197,57 @@ fn verify_same_user_std_unix(stream: &UnixStream) -> Result<(), String> {
             ));
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+        if rc != 0 {
+            return Err("failed to query getpeereid on web.sock".into());
+        }
+        let my_uid = unsafe { libc::geteuid() };
+        if uid != my_uid {
+            return Err(format!(
+                "refusing web.sock owned by uid {} (expected {})",
+                uid, my_uid
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = stream;
     Ok(())
+}
+
+/// Formats an HTTP error response body while preserving the exact server `error`
+/// message and optional `policy_key` (e.g. `files_upload` / `files_download`).
+fn format_http_error(context: Option<&str>, status: u16, body: &[u8]) -> String {
+    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    let msg = parsed
+        .as_ref()
+        .and_then(|v| v["error"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let raw = String::from_utf8_lossy(body).trim().to_string();
+            if raw.is_empty() {
+                "request failed".to_string()
+            } else {
+                raw
+            }
+        });
+    let policy_suffix = parsed
+        .as_ref()
+        .and_then(|v| v["policy_key"].as_str())
+        .map(str::trim)
+        .filter(|pk| !pk.is_empty() && !msg.contains(*pk))
+        .map(|pk| format!(" (policy_key={pk})"))
+        .unwrap_or_default();
+    match context {
+        Some(ctx) => format!("{ctx} (HTTP {status}): {msg}{policy_suffix}"),
+        None => format!("HTTP {status}: {msg}{policy_suffix}"),
+    }
 }
 
 fn connect_web_mtls_with_cfg(
@@ -849,11 +899,7 @@ impl KeepAliveHttpClient {
             json!({ "error": String::from_utf8_lossy(&resp.body).to_string() })
         });
         if resp.status >= 400 || resp.status == 0 {
-            let msg = parsed["error"]
-                .as_str()
-                .unwrap_or("upload request failed")
-                .to_string();
-            return Err(format!("HTTP {}: {msg}", resp.status));
+            return Err(format_http_error(None, resp.status, &resp.body));
         }
         Ok(parsed)
     }
@@ -1097,8 +1143,11 @@ pub fn upload_attachment_chunked(
                 &[],
                 MAX_UPLOAD_HTTP_RESP_BYTES,
             );
-            let msg = String::from_utf8_lossy(&resp.body);
-            return Err(format!("chunk upload failed at offset {offset} (HTTP {}): {msg}", resp.status));
+            return Err(format_http_error(
+                Some(&format!("chunk upload failed at offset {offset}")),
+                resp.status,
+                &resp.body,
+            ));
         }
         offset += n as u64;
     }
@@ -1213,8 +1262,11 @@ pub fn upload_fs_chunked(
                 &[],
                 MAX_UPLOAD_HTTP_RESP_BYTES,
             );
-            let msg = String::from_utf8_lossy(&resp.body);
-            return Err(format!("fs chunk upload failed at offset {offset} (HTTP {}): {msg}", resp.status));
+            return Err(format_http_error(
+                Some(&format!("fs chunk upload failed at offset {offset}")),
+                resp.status,
+                &resp.body,
+            ));
         }
         offset += n as u64;
     }
@@ -1261,8 +1313,11 @@ pub fn download_fs_file(
         MAX_DOWNLOAD_HTTP_RESP_BYTES,
     )?;
     if resp.status >= 400 || resp.status == 0 {
-        let msg = String::from_utf8_lossy(&resp.body);
-        return Err(format!("download failed (HTTP {}): {msg}", resp.status));
+        return Err(format_http_error(
+            Some("download failed"),
+            resp.status,
+            &resp.body,
+        ));
     }
     if let Some(parent) = local_dest.parent()
         && !parent.as_os_str().is_empty()
@@ -1778,5 +1833,19 @@ mod tests {
         primary_thread.join().unwrap();
         bad_tls_thread.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_http_error_preserves_403_policy_message_and_key() {
+        let body = br#"{"error":"Blocked by Mesh RBAC policy: files_upload=off","policy_key":"files_upload"}"#;
+        let msg = format_http_error(None, 403, body);
+        assert!(msg.contains("HTTP 403"));
+        assert!(msg.contains("files_upload=off"));
+
+        let dl_body = br#"{"error":"Download denied by policy","policy_key":"files_download"}"#;
+        let dl_msg = format_http_error(Some("download failed"), 403, dl_body);
+        assert!(dl_msg.contains("HTTP 403"));
+        assert!(dl_msg.contains("Download denied by policy"));
+        assert!(dl_msg.contains("policy_key=files_download"));
     }
 }

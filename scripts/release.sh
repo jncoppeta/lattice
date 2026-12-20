@@ -124,7 +124,19 @@ fi
   --exclude="node_modules" --exclude=".svelte-kit" \
   package.json package-lock.json *.mjs build)
 
-(cd "$DIST_DIR" && sha256sum "$ASSET_NAME" > "${ASSET_NAME}.sha256" && sha256sum "$WEB_ASSET_NAME" > "${WEB_ASSET_NAME}.sha256")
+sha256_file() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target"
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target"
+  else
+    echo "error: neither sha256sum nor shasum found" >&2
+    return 1
+  fi
+}
+
+(cd "$DIST_DIR" && sha256_file "$ASSET_NAME" > "${ASSET_NAME}.sha256" && sha256_file "$WEB_ASSET_NAME" > "${WEB_ASSET_NAME}.sha256")
 echo "==> Packaged:"
 ls -lh "$DIST_DIR/$ASSET_NAME" "$DIST_DIR/${ASSET_NAME}.sha256" "$DIST_DIR/$WEB_ASSET_NAME" "$DIST_DIR/${WEB_ASSET_NAME}.sha256"
 cat "$DIST_DIR/${ASSET_NAME}.sha256" "$DIST_DIR/${WEB_ASSET_NAME}.sha256"

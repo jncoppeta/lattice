@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { withMacOsPathEnv } from './tailcat-host.mjs'
 
 const DEFAULT_CHECK_TTL_MS = 15 * 60 * 1000
 const JUST_UPDATED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
@@ -252,7 +253,7 @@ function defaultExec(cmd, args, opts = {}) {
 				cwd: opts.cwd,
 				timeout: opts.timeoutMs ?? CMD_TIMEOUT_MS,
 				maxBuffer: 4 * 1024 * 1024,
-				env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...(opts.env || {}) }
+				env: withMacOsPathEnv({ ...process.env, GIT_TERMINAL_PROMPT: '0', ...(opts.env || {}) })
 			},
 			(err, stdout, stderr) => {
 				if (err) {

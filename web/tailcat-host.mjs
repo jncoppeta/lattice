@@ -21,6 +21,31 @@ const DEFAULT_PORT = resolveListenPort()
 const DEFAULT_KEY_NAME =
 	process.env.LATTICE_TAILCAT_KEY || (DEFAULT_PORT === DEFAULT_LATTICE_PORT ? 'lattice' : `lattice-${DEFAULT_PORT}`)
 
+export function withMacOsPathEnv(env = process.env, { home = env.HOME || os.homedir(), platform = process.platform } = {}) {
+	if (platform !== 'darwin') return env
+	const extra = [
+		path.join(home, '.local', 'bin'),
+		path.join(home, '.cargo', 'bin'),
+		'/opt/homebrew/bin',
+		'/opt/homebrew/sbin',
+		'/usr/local/bin',
+		'/usr/bin',
+		'/bin'
+	]
+	const existing = String(env.PATH || '')
+		.split(path.delimiter)
+		.filter(Boolean)
+	const seen = new Set(existing)
+	const merged = [...existing]
+	for (const dir of extra) {
+		if (dir && !seen.has(dir)) {
+			seen.add(dir)
+			merged.push(dir)
+		}
+	}
+	return { ...env, PATH: merged.join(path.delimiter) }
+}
+
 let cachedLatticeBin = null
 export function resolveLatticeCliBinary() {
 	const explicit = String(process.env.LATTICE_BIN || '').trim()
@@ -30,8 +55,10 @@ export function resolveLatticeCliBinary() {
 	const repoRoot = path.resolve(import.meta.dirname, '..')
 	const candidates = [
 		path.join(home, '.local', 'bin', 'lattice'),
+		path.join(home, '.cargo', 'bin', 'lattice'),
 		path.join(repoRoot, 'target', 'release', 'lattice'),
 		path.join(repoRoot, 'target', 'debug', 'lattice'),
+		'/opt/homebrew/bin/lattice',
 		'/usr/local/bin/lattice',
 		'/usr/bin/lattice'
 	]
@@ -62,7 +89,7 @@ export function isValidTailcatTarget(raw) {
 
 function execFileAsync(bin, args, timeoutMs = 15_000) {
 	return new Promise((resolve, reject) => {
-		execFile(bin, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+		execFile(bin, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024, env: withMacOsPathEnv(process.env) }, (err, stdout, stderr) => {
 			if (err) {
 				const detail = String(stderr || stdout || err.message || 'lattice tailcat command failed').trim()
 				reject(new Error(detail))
@@ -263,7 +290,7 @@ export async function establishHostTailcat({ targetPort = DEFAULT_PORT, mtlsPort
 			]
 			if (regenerate) args.push('--regenerate')
 
-			const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+			const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: withMacOsPathEnv(process.env) })
 			activeChild = child
 
 			let stderrBuf = ''

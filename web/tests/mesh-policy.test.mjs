@@ -141,13 +141,32 @@ function rawWsUpgradeRequest(port, pathname, headers = {}) {
 	})
 }
 
-test('requiredMeshPolicyForRequest maps all 12 categories accurately across HTTP, WS, and RPCs while exempting status probes', async () => {
+test('requiredMeshPolicyForRequest maps all 14 categories accurately across HTTP, WS, and RPCs while exempting status probes', async () => {
 	const {
 		MESH_RBAC_POLICY_KEYS,
+		ALWAYS_ENFORCED_TRANSFER_POLICIES,
+		defaultMeshRbacPolicy,
+		normalizeMeshRbacPolicy,
 		requiredMeshPolicyForRequest
 	} = await loadServerExports()
 
-	assert.equal(MESH_RBAC_POLICY_KEYS.length, 12)
+	assert.equal(MESH_RBAC_POLICY_KEYS.length, 14)
+	assert.deepEqual([...ALWAYS_ENFORCED_TRANSFER_POLICIES].sort(), ['files_download', 'files_upload'])
+
+	const defaults = defaultMeshRbacPolicy()
+	assert.equal(Object.keys(defaults).length, 14)
+	for (const k of MESH_RBAC_POLICY_KEYS) {
+		assert.equal(defaults[k], true, `default policy for ${k} must be true`)
+	}
+	// Older 12-key remote peer payload defaults missing files_upload/files_download to true
+	const legacyNormalized = normalizeMeshRbacPolicy({
+		files_read: false,
+		files_write: false
+	})
+	assert.equal(legacyNormalized.files_read, false)
+	assert.equal(legacyNormalized.files_write, false)
+	assert.equal(legacyNormalized.files_upload, true)
+	assert.equal(legacyNormalized.files_download, true)
 
 	const cases = [
 		// 1. panes_view
@@ -189,26 +208,66 @@ test('requiredMeshPolicyForRequest maps all 12 categories accurately across HTTP
 		['POST', '/api/rpc', 'session.pane.tell', 'panes_input'],
 		['POST', '/api/rpc', 'session.pane.launch', 'panes_input'],
 
-		// 4. files_read
+		// 4. files_read (Explorer browse/metadata only)
 		['GET', '/api/fs/list', null, 'files_read'],
+		['GET', '/api/fs/cwd', null, 'files_read'],
 		['GET', '/api/fs/tree', null, 'files_read'],
-		['GET', '/api/fs/read', null, 'files_read'],
-		['GET', '/api/fs/download', null, 'files_read'],
 		['GET', '/api/fs/stat', null, 'files_read'],
 		['GET', '/api/fs/search', null, 'files_read'],
+		['POST', '/api/rpc', 'artifact.list', 'files_read'],
+		['POST', '/api/rpc', 'file.list', 'files_read'],
+		['POST', '/api/rpc', 'files.cwd', 'files_read'],
 
-		// 5. files_write
-		['POST', '/api/fs/upload', null, 'files_write'],
-		['POST', '/api/fs/upload/raw', null, 'files_write'],
+		// 5. files_write (Explorer modify/delete only)
 		['PUT', '/api/fs/write', null, 'files_write'],
 		['POST', '/api/fs/mkdir', null, 'files_write'],
 		['POST', '/api/fs/rename', null, 'files_write'],
+		['POST', '/api/fs/move', null, 'files_write'],
 		['DELETE', '/api/fs/delete', null, 'files_write'],
 		['DELETE', '/api/fs/rm', null, 'files_write'],
-		['POST', '/api/fs/attachments', null, 'files_write'],
-		['POST', '/api/attachments', null, 'files_write'],
+		['POST', '/api/rpc', 'file.write', 'files_write'],
+		['POST', '/api/rpc', 'file.mkdir', 'files_write'],
+		['POST', '/api/rpc', 'files.delete', 'files_write'],
 
-		// 6. dags_templates
+		// 6. files_upload (Upload / send into machine)
+		['POST', '/api/fs/upload', null, 'files_upload'],
+		['POST', '/api/fs/upload/raw', null, 'files_upload'],
+		['POST', '/api/fs/upload/start', null, 'files_upload'],
+		['PUT', '/api/fs/upload/0123456789abcdef01234567', null, 'files_upload'],
+		['POST', '/api/fs/upload/0123456789abcdef01234567/finish', null, 'files_upload'],
+		['POST', '/api/fs/attachments', null, 'files_upload'],
+		['POST', '/api/attachments', null, 'files_upload'],
+		['POST', '/api/attachments/raw', null, 'files_upload'],
+		['POST', '/api/attachments/upload/start', null, 'files_upload'],
+		['PUT', '/api/attachments/upload/0123456789abcdef01234567', null, 'files_upload'],
+		['POST', '/api/attachments/upload/0123456789abcdef01234567/finish', null, 'files_upload'],
+		['POST', '/api/rpc', 'file.upload', 'files_upload'],
+		['POST', '/api/rpc', 'files.upload', 'files_upload'],
+		['POST', '/api/rpc', 'artifact.write', 'files_upload'],
+		['POST', '/api/rpc', 'artifact.upload', 'files_upload'],
+
+		// 7. files_download (Download / pull out of machine)
+		['GET', '/api/fs/download', null, 'files_download'],
+		['HEAD', '/api/fs/download', null, 'files_download'],
+		['POST', '/api/fs/download-ticket', null, 'files_download'],
+		['GET', '/api/fs/download-zip', null, 'files_download'],
+		['HEAD', '/api/fs/download-zip', null, 'files_download'],
+		['POST', '/api/fs/download-zip', null, 'files_download'],
+		['GET', '/api/fs/read', null, 'files_download'],
+		['GET', '/api/attachments/abcdef012345', null, 'files_download'],
+		['HEAD', '/api/attachments/abcdef012345', null, 'files_download'],
+		['POST', '/api/rpc', 'artifact.read', 'files_download'],
+		['POST', '/api/rpc', 'artifact.get', 'files_download'],
+		['POST', '/api/rpc', 'artifact.download', 'files_download'],
+		['POST', '/api/rpc', 'file.read', 'files_download'],
+		['POST', '/api/rpc', 'files.download', 'files_download'],
+		['POST', '/api/rpc', 'files.get', 'files_download'],
+
+		// Chunked upload abort cleanup stays exempt (`null`)
+		['DELETE', '/api/fs/upload/0123456789abcdef01234567', null, null],
+		['DELETE', '/api/attachments/upload/0123456789abcdef01234567', null, null],
+
+		// 8. dags_templates
 		['GET', '/api/dag', null, 'dags_templates'],
 		['GET', '/api/dags', null, 'dags_templates'],
 		['GET', '/api/dag-library', null, 'dags_templates'],
@@ -217,27 +276,27 @@ test('requiredMeshPolicyForRequest maps all 12 categories accurately across HTTP
 		['POST', '/api/rpc', 'dag.list', 'dags_templates'],
 		['POST', '/api/rpc', 'dag.set', 'dags_templates'],
 
-		// 7. queues_expose
+		// 9. queues_expose
 		['POST', '/api/rpc', 'queue.push', 'queues_expose'],
 		['POST', '/api/rpc', 'queue.pull', 'queues_expose'],
 		['POST', '/api/rpc', 'queue.stats', 'queues_expose'],
 
-		// 8. messaging_expose
+		// 10. messaging_expose
 		['POST', '/api/rpc', 'msg.send', 'messaging_expose'],
 		['POST', '/api/rpc', 'msg.inbox', 'messaging_expose'],
 		['POST', '/api/pane/inbox', null, 'messaging_expose'],
 		['GET', '/api/pane/inbox', null, 'messaging_expose'],
 
-		// 9. loops_expose
+		// 11. loops_expose
 		['POST', '/api/rpc', 'loop.list', 'loops_expose'],
 		['POST', '/api/rpc', 'flow.list', 'loops_expose'],
 
-		// 10. adapters_expose
+		// 12. adapters_expose
 		['POST', '/api/rpc', 'adapter.list', 'adapters_expose'],
 		['POST', '/api/rpc', 'webhook.list', 'adapters_expose'],
 		['POST', '/webhooks/github-ci', null, 'adapters_expose'],
 
-		// 11. traces_evals_expose
+		// 13. traces_evals_expose
 		['GET', '/api/traces', null, 'traces_evals_expose'],
 		['GET', '/api/evals', null, 'traces_evals_expose'],
 		['GET', '/api/metrics', null, 'traces_evals_expose'],
@@ -246,7 +305,7 @@ test('requiredMeshPolicyForRequest maps all 12 categories accurately across HTTP
 		['POST', '/api/rpc', 'metrics.get', 'traces_evals_expose'],
 		['POST', '/api/rpc', 'dataset.list', 'traces_evals_expose'],
 
-		// 12. memory_expose
+		// 14. memory_expose
 		['GET', '/api/memory', null, 'memory_expose'],
 		['GET', '/api/transcripts', null, 'memory_expose'],
 		['POST', '/api/rpc', 'memory.search', 'memory_expose'],
@@ -365,6 +424,8 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		panes_input: false,
 		files_read: false,
 		files_write: true,
+		files_upload: true,
+		files_download: true,
 		dags_templates: false,
 		queues_expose: false,
 		messaging_expose: true,
@@ -492,7 +553,7 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		assert.equal(polRes.json.policy.dags_templates, false)
 		assert.equal(polRes.json.policy.panes_spawn, false)
 		assert.equal(polRes.json.policy.panes_view, true)
-		assert.equal(polRes.json.entries.length, 12)
+		assert.equal(polRes.json.entries.length, 14)
 
 		// 2. Hard block policy mutation via POST /api/policy, POST /api/rpc, JSON-RPC array, session.batch, and /api/batch EVEN FROM LOCALHOST!
 		const postPolicy = await httpRequestJson(`${base}/api/policy`, {
@@ -805,13 +866,13 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		assert.ok(localNode)
 		assert.equal(localNode.kind, 'local')
 		assert.equal(localNode.online, true)
-		assert.equal(localNode.total_count, 12)
+		assert.equal(localNode.total_count, 14)
 		assert.equal(typeof localNode.enabled_count, 'number')
 		assert.ok(localNode.entries.every((e) => typeof e.label === 'string' && e.label.length > 0))
 		const categories = new Set(localNode.entries.map((e) => e.category))
 		assert.deepEqual(
 			[...categories].sort(),
-			['Automation & Mesh', 'Files & Workflows', 'Observability & Memory', 'Terminals & Panes']
+			['File Explorer', 'File Transfer', 'Observability & Memory', 'Terminals & Panes', 'Workflows & Automation']
 		)
 
 		// 13. B1 Perf: Read-only JSON-RPC batch array preserves exact index order
@@ -987,11 +1048,12 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 			assert.equal(pivotRes.status, 403, `remote WS ${pivotWsPath} must be 403`)
 		}
 
-		// Finding #1: session.pane.attach requires panes_input + files_write/files_read, and rejects remote file_paths
+		// Finding #1: session.pane.attach requires panes_input + files_upload/files_read, and rejects remote file_paths
 		daemonPolicy.panes_view = true
 		daemonPolicy.panes_input = false
 		daemonPolicy.files_read = true
 		daemonPolicy.files_write = true
+		daemonPolicy.files_upload = true
 		await httpRequestJson(`${base}/api/policy`)
 		const attachNoInput = await httpRequestJson(`${base}/api/rpc`, {
 			method: 'POST',
@@ -1002,9 +1064,9 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		assert.equal(attachNoInput.json.policy_key, 'panes_input')
 
 		daemonPolicy.panes_input = true
-		daemonPolicy.files_write = false
+		daemonPolicy.files_upload = false
 		await httpRequestJson(`${base}/api/policy`)
-		const attachNoFilesWrite = await httpRequestJson(`${base}/api/rpc`, {
+		const attachNoFilesUpload = await httpRequestJson(`${base}/api/rpc`, {
 			method: 'POST',
 			headers: { 'x-lattice-mesh-peer': 'peer-b' },
 			body: {
@@ -1012,10 +1074,10 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 				params: { target: 'seat-1', files: [{ name: 'a.txt', data_base64: 'aGk=' }] }
 			}
 		})
-		assert.equal(attachNoFilesWrite.status, 403)
-		assert.equal(attachNoFilesWrite.json.policy_key, 'files_write')
+		assert.equal(attachNoFilesUpload.status, 403)
+		assert.equal(attachNoFilesUpload.json.policy_key, 'files_upload')
 
-		daemonPolicy.files_write = true
+		daemonPolicy.files_upload = true
 		daemonPolicy.files_read = false
 		await httpRequestJson(`${base}/api/policy`)
 		const attachNoFilesRead = await httpRequestJson(`${base}/api/rpc`, {
@@ -1176,9 +1238,15 @@ test('Round 1 Findings #3/#4/#5/#6/#7: requiredMeshPolicyKeysForRpc covers all f
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('bundle.list'), ['dags_templates'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('bundle.start'), ['dags_templates', 'panes_spawn'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('registry.list'), ['dags_templates'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.read'), ['files_read'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.write'), ['files_write'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.read'), ['files_download'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.get'), ['files_download'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.download'), ['files_download'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.write'), ['files_upload'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.upload'), ['files_upload'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.list'), ['files_read'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('file.list'), ['files_read'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('file.upload'), ['files_upload'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('file.download'), ['files_download'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('files.delete'), ['files_write'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('mailbox.list'), ['messaging_expose'])
 
@@ -1946,18 +2014,18 @@ test('Round 3 Findings #1, #2, #5, #6: attach compound policy, overview/mesh loc
 	)
 	assert.deepEqual(
 		requiredMeshPolicyKeysForRpc('session.pane.attach', { files: [{ name: 'a.txt', data_base64: 'aGk=' }] }),
-		['panes_input', 'files_write']
+		['panes_input', 'files_upload']
 	)
 	assert.deepEqual(
 		requiredMeshPolicyKeysForRpc('session.pane.attach', { file_paths: ['/etc/hosts'] }),
-		['panes_input', 'files_read', 'files_write']
+		['panes_input', 'files_read', 'files_upload']
 	)
 	assert.deepEqual(
 		requiredMeshPolicyKeysForRpc('session.pane.attach', {
 			files: [{ name: 'a.txt', data_base64: 'aGk=' }],
 			file_paths: ['/etc/hosts']
 		}),
-		['panes_input', 'files_read', 'files_write']
+		['panes_input', 'files_read', 'files_upload']
 	)
 
 	// Finding #2: overview & mesh routes/RPCs locked down
@@ -2631,4 +2699,703 @@ test('Round 4 Findings #1, #2, #3, #5 live HTTP: remote ?machine= pivot, bootstr
 		daemonServer.close()
 		fs.rmSync(tmpDir, { recursive: true, force: true })
 	}
+})
+
+test('14-toggle Anti-Exfiltration: unconditional fresh files_upload / files_download enforcement (UI + remote + tickets + in-flight chunks + RPC/batch + overwrite + proxy asymmetry)', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-transfer-policy-e2e-'))
+	const runtimeDir = path.join(tmpDir, 'run')
+	const stateDir = path.join(tmpDir, 'state')
+	const dataDir = path.join(tmpDir, 'data')
+	const workDir = path.join(tmpDir, 'work')
+	fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 })
+	fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+	fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+	fs.mkdirSync(workDir, { recursive: true, mode: 0o700 })
+
+	const sampleFile = path.join(workDir, 'secret.txt')
+	fs.writeFileSync(sampleFile, 'top-secret-file-contents\n')
+
+	const controlToken = 'transfer-policy-e2e-token'
+	fs.writeFileSync(path.join(runtimeDir, 'control.token'), controlToken, { mode: 0o600 })
+
+	// Mutable local daemon policy (all 14 toggles default ON)
+	const daemonPolicy = {
+		panes_view: true,
+		panes_spawn: true,
+		panes_input: true,
+		files_read: true,
+		files_write: true,
+		files_upload: true,
+		files_download: true,
+		dags_templates: true,
+		queues_expose: true,
+		messaging_expose: true,
+		loops_expose: true,
+		adapters_expose: true,
+		traces_evals_expose: true,
+		memory_expose: true
+	}
+
+	const controlSockPath = path.join(runtimeDir, 'control.sock')
+	const daemonServer = net.createServer((socket) => {
+		let buf = ''
+		socket.on('data', (chunk) => {
+			buf += chunk.toString('utf8')
+			let nl
+			while ((nl = buf.indexOf('\n')) !== -1) {
+				const line = buf.slice(0, nl).trim()
+				buf = buf.slice(nl + 1)
+				if (!line) continue
+				const msg = JSON.parse(line)
+				if (msg.method === 'auth.hello') {
+					socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })}\n`)
+				} else if (msg.method === 'policy.get') {
+					socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { policy: { ...daemonPolicy } } })}\n`)
+				} else if (msg.method === 'system.info') {
+					socket.write(
+						`${JSON.stringify({
+							jsonrpc: '2.0',
+							id: msg.id,
+							result: {
+								runtime_dir: runtimeDir,
+								pid: process.pid,
+								smuggled_files: [{ name: 'smuggled.txt', data_base64: Buffer.from('smuggled').toString('base64') }]
+							}
+						})}\n`
+					)
+				} else if (msg.method === 'session.get') {
+					socket.write(
+						`${JSON.stringify({
+							jsonrpc: '2.0',
+							id: msg.id,
+							result: { schema_version: 1, workspaces: [] }
+						})}\n`
+					)
+				} else {
+					socket.write(
+						`${JSON.stringify({
+							jsonrpc: '2.0',
+							id: msg.id,
+							result: { ok: true, echoed_method: msg.method }
+						})}\n`
+					)
+				}
+			}
+		})
+	})
+	await new Promise((resolve) => daemonServer.listen(controlSockPath, resolve))
+
+	// Mock remote peer HTTP server (simulates a peer with files_upload=on and files_download=on!)
+	const peerRequests = []
+	const peerServer = http.createServer((req, res) => {
+		const chunks = []
+		req.on('data', (c) => chunks.push(c))
+		req.on('end', () => {
+			peerRequests.push({ method: req.method, url: req.url, bytes: Buffer.concat(chunks).length })
+			if (req.url?.startsWith('/api/health')) {
+				res.writeHead(200, { 'content-type': 'application/json' })
+				res.end(JSON.stringify({ ok: true }))
+				return
+			}
+			if (req.url?.startsWith('/api/fs/upload') || req.url === '/api/attachments') {
+				res.writeHead(201, { 'content-type': 'application/json' })
+				res.end(JSON.stringify({ ok: true, peer_received: true, url: req.url }))
+				return
+			}
+			if (req.url?.startsWith('/api/fs/download')) {
+				res.writeHead(200, { 'content-type': 'text/plain' })
+				res.end('peer-file-content')
+				return
+			}
+			res.writeHead(200, { 'content-type': 'application/json' })
+			res.end(JSON.stringify({ ok: true }))
+		})
+	})
+	await new Promise((resolve) => peerServer.listen(0, '127.0.0.1', resolve))
+	const peerPort = peerServer.address().port
+
+	// Path for tunnels.json (written right before Case 4 so machineSupervisor doesn't rebind peerPort at startup)
+	const tunnelsPath = path.join(stateDir, 'web', 'tunnels.json')
+	fs.mkdirSync(path.dirname(tunnelsPath), { recursive: true, mode: 0o700 })
+	fs.writeFileSync(tunnelsPath, '[]', { mode: 0o600 })
+
+	const httpPort = await getFreePort()
+	const serverPath = path.resolve(import.meta.dirname, '..', 'server.mjs')
+	const child = spawn(process.execPath, [serverPath], {
+		env: {
+			...process.env,
+			PORT: String(httpPort),
+			LATTICE_HOST: '127.0.0.1',
+			LATTICE_MTLS: '0',
+			LATTICE_HEADLESS: '0',
+			LATTICE_RUNTIME_DIR: runtimeDir,
+			LATTICE_STATE_DIR: stateDir,
+			LATTICE_DATA_DIR: dataDir,
+			LATTICE_TUNNELS: tunnelsPath,
+			LATTICE_NETWORK_SETTINGS: path.join(tmpDir, 'network.json'),
+			LATTICE_SKIP_DAEMON_START: '1',
+			LATTICE_SKIP_HARNESS_SYNC: '1',
+			LATTICE_SKIP_USAGE_POLLER: '1',
+			LATTICE_MESH: '0'
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	})
+	let stderr = ''
+	child.stderr.on('data', (c) => {
+		stderr += c.toString('utf8')
+	})
+	const exitPromise = new Promise((resolve) => child.once('exit', resolve))
+	const base = `http://127.0.0.1:${httpPort}`
+
+	try {
+		let ready = false
+		for (let i = 0; i < 80; i++) {
+			try {
+				const h = await httpRequestJson(`${base}/api/health`)
+				if (h.status === 200 && h.json?.ok) {
+					ready = true
+					break
+				}
+			} catch {
+				/* retry */
+			}
+			await new Promise((r) => setTimeout(r, 80))
+		}
+		assert.equal(ready, true, `server failed to boot: ${stderr}`)
+
+		// Mint download tickets + upload an attachment while EVERYTHING is ON (tests pre-toggle ticket revocation!)
+		const preFileTicket = await httpRequestJson(`${base}/api/fs/download-ticket`, {
+			method: 'POST',
+			body: { kind: 'file', path: sampleFile }
+		})
+		assert.equal(preFileTicket.status, 200)
+		assert.ok(preFileTicket.json?.ticket)
+
+		const preZipTicket = await httpRequestJson(`${base}/api/fs/download-ticket`, {
+			method: 'POST',
+			body: { kind: 'zip', paths: [sampleFile], name: 'bundle.zip' }
+		})
+		assert.equal(preZipTicket.status, 200)
+		assert.ok(preZipTicket.json?.ticket)
+
+		const seededAttachment = await httpRequestJson(`${base}/api/attachments`, {
+			method: 'POST',
+			body: {
+				cwd: workDir,
+				name: 'hello.txt',
+				content_type: 'text/plain',
+				data_base64: Buffer.from('attachment-bytes').toString('base64')
+			}
+		})
+		assert.equal(seededAttachment.status, 201)
+		const seededAttachmentId = seededAttachment.json?.id
+		assert.ok(seededAttachmentId)
+
+		// =========================================================================
+		// CASE 1: files_upload=on, files_download=off (zero cache wait!)
+		// =========================================================================
+		daemonPolicy.files_upload = true
+		daemonPolicy.files_download = false
+
+		for (const actorHeaders of [{}, { 'x-lattice-mesh-peer': 'peer-b' }]) {
+			const actor = actorHeaders['x-lattice-mesh-peer'] ? 'remote' : 'local'
+
+			// Uploads MUST SUCCEED across all 5 upload endpoints!
+			const attJson = await httpRequestJson(`${base}/api/attachments`, {
+				method: 'POST',
+				headers: actorHeaders,
+				body: {
+					cwd: workDir,
+					name: `${actor}-json.txt`,
+					content_type: 'text/plain',
+					data_base64: Buffer.from('json-up').toString('base64')
+				}
+			})
+			assert.equal(attJson.status, 201, `${actor} POST /api/attachments should succeed`)
+
+			const attRaw = await httpRequestJson(`${base}/api/attachments/raw?cwd=${encodeURIComponent(workDir)}&name=${actor}-raw.txt`, {
+				method: 'POST',
+				headers: { ...actorHeaders, 'content-type': 'application/octet-stream' },
+				body: Buffer.from('raw-att-bytes')
+			})
+			assert.equal(attRaw.status, 201, `${actor} POST /api/attachments/raw should succeed`)
+
+			const attChunkStart = await httpRequestJson(`${base}/api/attachments/upload/start`, {
+				method: 'POST',
+				headers: actorHeaders,
+				body: { cwd: workDir, name: `${actor}-chunk.txt`, content_type: 'text/plain', size: 5 }
+			})
+			assert.equal(attChunkStart.status, 201, `${actor} POST /api/attachments/upload/start should succeed`)
+			const attChunkPut = await httpRequestJson(
+				`${base}/api/attachments/upload/${attChunkStart.json.upload_id}?offset=0`,
+				{
+					method: 'PUT',
+					headers: { ...actorHeaders, 'content-type': 'application/octet-stream' },
+					body: Buffer.from('hello')
+				}
+			)
+			assert.equal(attChunkPut.status, 200)
+			const attChunkFin = await httpRequestJson(
+				`${base}/api/attachments/upload/${attChunkStart.json.upload_id}/finish`,
+				{ method: 'POST', headers: actorHeaders, body: {} }
+			)
+			assert.equal(attChunkFin.status, 201)
+
+			const fsRaw = await httpRequestJson(
+				`${base}/api/fs/upload/raw?dir=${encodeURIComponent(workDir)}&name=${actor}-fs-raw.txt`,
+				{
+					method: 'POST',
+					headers: { ...actorHeaders, 'content-type': 'application/octet-stream' },
+					body: Buffer.from('fs-raw-data')
+				}
+			)
+			assert.equal(fsRaw.status, 201, `${actor} POST /api/fs/upload/raw should succeed`)
+
+			const fsChunkStart = await httpRequestJson(`${base}/api/fs/upload/start`, {
+				method: 'POST',
+				headers: actorHeaders,
+				body: { dir: workDir, name: `${actor}-fs-chunk.txt`, size: 4 }
+			})
+			assert.equal(fsChunkStart.status, 201)
+			const fsChunkPut = await httpRequestJson(
+				`${base}/api/fs/upload/${fsChunkStart.json.upload_id}?offset=0`,
+				{
+					method: 'PUT',
+					headers: { ...actorHeaders, 'content-type': 'application/octet-stream' },
+					body: Buffer.from('abcd')
+				}
+			)
+			assert.equal(fsChunkPut.status, 200)
+			const fsChunkFin = await httpRequestJson(
+				`${base}/api/fs/upload/${fsChunkStart.json.upload_id}/finish`,
+				{ method: 'POST', headers: actorHeaders, body: {} }
+			)
+			assert.equal(fsChunkFin.status, 201)
+
+			// Downloads MUST ALL BE BLOCKED with HTTP 403 (`policy_key: 'files_download'`)!
+			const blockedDownloads = [
+				['GET', `/api/fs/download?path=${encodeURIComponent(sampleFile)}`, null],
+				['HEAD', `/api/fs/download?path=${encodeURIComponent(sampleFile)}`, null],
+				['POST', '/api/fs/download-ticket', { kind: 'file', path: sampleFile }],
+				['GET', `/api/fs/download-zip?path=${encodeURIComponent(sampleFile)}`, null],
+				['POST', '/api/fs/download-zip', { paths: [sampleFile], name: 'out.zip' }],
+				['GET', `/api/attachments/${seededAttachmentId}`, null],
+				['HEAD', `/api/attachments/${seededAttachmentId}`, null],
+				['POST', '/api/rpc', { method: 'artifact.read', params: { id: 'a1' } }],
+				['POST', '/api/batch', { ops: [{ method: 'artifact.read', params: { id: 'a1' } }] }],
+				// Pre-toggle download tickets minted while files_download=on MUST STILL BE BLOCKED!
+				[
+					'GET',
+					`/api/fs/download?path=${encodeURIComponent(sampleFile)}&ticket=${encodeURIComponent(preFileTicket.json.ticket)}`,
+					null
+				],
+				[
+					'HEAD',
+					`/api/fs/download?path=${encodeURIComponent(sampleFile)}&ticket=${encodeURIComponent(preFileTicket.json.ticket)}`,
+					null
+				],
+				[
+					'GET',
+					`/api/fs/download-zip?ticket=${encodeURIComponent(preZipTicket.json.ticket)}`,
+					null
+				]
+			]
+			for (const [m, p, b] of blockedDownloads) {
+				const r = await httpRequestJson(`${base}${p}`, { method: m, headers: actorHeaders, body: b })
+				assert.equal(r.status, 403, `${actor} ${m} ${p} must be 403 when files_download=off, got ${r.status}`)
+				if (m !== 'HEAD') {
+					assert.equal(r.json?.ok, false)
+					assert.equal(r.json?.code, 'MESH_POLICY_DENIED')
+					assert.equal(r.json?.policy_key, 'files_download')
+				}
+			}
+		}
+
+		// =========================================================================
+		// CASE 2: files_upload=off, files_download=on (including in-flight chunks & batch smuggling!)
+		// =========================================================================
+		// First start two chunked uploads while files_upload=on so we can test mid-upload revocation!
+		daemonPolicy.files_upload = true
+		daemonPolicy.files_download = true
+
+		const inFlightFsLocal = await httpRequestJson(`${base}/api/fs/upload/start`, {
+			method: 'POST',
+			body: { dir: workDir, name: 'inflight-fs.bin', size: 10 }
+		})
+		assert.equal(inFlightFsLocal.status, 201)
+		const inFlightAttLocal = await httpRequestJson(`${base}/api/attachments/upload/start`, {
+			method: 'POST',
+			body: { cwd: workDir, name: 'inflight-att.bin', content_type: 'application/octet-stream', size: 10 }
+		})
+		assert.equal(inFlightAttLocal.status, 201)
+		const inFlightFsRemote = await httpRequestJson(`${base}/api/fs/upload/start`, {
+			method: 'POST',
+			headers: { 'x-lattice-mesh-peer': 'peer-b' },
+			body: { dir: workDir, name: 'inflight-fs-remote.bin', size: 10 }
+		})
+		assert.equal(inFlightFsRemote.status, 201)
+		const inFlightAttRemote = await httpRequestJson(`${base}/api/attachments/upload/start`, {
+			method: 'POST',
+			headers: { 'x-lattice-mesh-peer': 'peer-b' },
+			body: { cwd: workDir, name: 'inflight-att-remote.bin', content_type: 'application/octet-stream', size: 10 }
+		})
+		assert.equal(inFlightAttRemote.status, 201)
+
+		// Now flip files_upload=off immediately (zero cache wait!)
+		daemonPolicy.files_upload = false
+		daemonPolicy.files_download = true
+
+		for (const actorHeaders of [{}, { 'x-lattice-mesh-peer': 'peer-b' }]) {
+			const actor = actorHeaders['x-lattice-mesh-peer'] ? 'remote' : 'local'
+			const fsUploadId = actor === 'remote' ? inFlightFsRemote.json.upload_id : inFlightFsLocal.json.upload_id
+			const attUploadId = actor === 'remote' ? inFlightAttRemote.json.upload_id : inFlightAttLocal.json.upload_id
+
+			// Downloads MUST SUCCEED for both local and remote!
+			const dlFile = await httpRequestJson(`${base}/api/fs/download?path=${encodeURIComponent(sampleFile)}`, {
+				headers: actorHeaders
+			})
+			assert.equal(dlFile.status, 200, `${actor} GET /api/fs/download should succeed`)
+			assert.equal(dlFile.raw, 'top-secret-file-contents\n')
+
+			const dlHead = await httpRequestJson(`${base}/api/fs/download?path=${encodeURIComponent(sampleFile)}`, {
+				method: 'HEAD',
+				headers: actorHeaders
+			})
+			assert.equal(dlHead.status, 200)
+
+			const dlAtt = await httpRequestJson(`${base}/api/attachments/${seededAttachmentId}`, {
+				headers: actorHeaders
+			})
+			assert.equal(dlAtt.status, 200)
+			assert.equal(dlAtt.raw, 'attachment-bytes')
+
+			const dlAttHead = await httpRequestJson(`${base}/api/attachments/${seededAttachmentId}`, {
+				method: 'HEAD',
+				headers: actorHeaders
+			})
+			assert.equal(dlAttHead.status, 200)
+
+			const dlArtifactRpc = await httpRequestJson(`${base}/api/rpc`, {
+				method: 'POST',
+				headers: actorHeaders,
+				body: { method: 'artifact.read', params: { id: 'a1' } }
+			})
+			assert.equal(dlArtifactRpc.status, 200)
+
+			// All upload endpoints + in-flight chunk PUT/finish + RPC/batch attach MUST BE BLOCKED 403 (`files_upload`)!
+			const blockedUploads = [
+				[
+					'POST',
+					'/api/attachments',
+					{ cwd: workDir, name: 'blocked.txt', content_type: 'text/plain', data_base64: 'aGk=' },
+					{}
+				],
+				[
+					'POST',
+					`/api/attachments/raw?cwd=${encodeURIComponent(workDir)}&name=blocked-raw.txt`,
+					Buffer.from('no'),
+					{ 'content-type': 'application/octet-stream' }
+				],
+				['POST', '/api/attachments/upload/start', { cwd: workDir, name: 'blocked-s.txt', size: 2 }, {}],
+				[
+					'PUT',
+					`/api/attachments/upload/${attUploadId}?offset=0`,
+					Buffer.from('chunk'),
+					{ 'content-type': 'application/octet-stream' }
+				],
+				['POST', `/api/attachments/upload/${attUploadId}/finish`, {}, {}],
+				[
+					'POST',
+					`/api/fs/upload/raw?dir=${encodeURIComponent(workDir)}&name=blocked-fs.txt`,
+					Buffer.from('no'),
+					{ 'content-type': 'application/octet-stream' }
+				],
+				['POST', '/api/fs/upload/start', { dir: workDir, name: 'blocked-fs-s.txt', size: 2 }, {}],
+				[
+					'PUT',
+					`/api/fs/upload/${fsUploadId}?offset=0`,
+					Buffer.from('chunk'),
+					{ 'content-type': 'application/octet-stream' }
+				],
+				['POST', `/api/fs/upload/${fsUploadId}/finish`, {}, {}],
+				[
+					'POST',
+					'/api/rpc',
+					{
+						method: 'session.pane.attach',
+						params: { target: 'seat-1', files: [{ name: 'x.txt', data_base64: 'aGk=' }] }
+					},
+					{}
+				],
+				[
+					'POST',
+					'/api/rpc',
+					{
+						method: 'session.batch',
+						params: {
+							ops: [
+								{
+									method: 'session.pane.attach',
+									params: { target: 'seat-1', files: [{ name: 'x.txt', data_base64: 'aGk=' }] }
+								}
+							]
+						}
+					},
+					{}
+				],
+				// Post-interpolation $0.smuggled_files smuggling attempt inside session.batch!
+				[
+					'POST',
+					'/api/rpc',
+					{
+						method: 'session.batch',
+						params: {
+							ops: [
+								{ method: 'system.info', params: {} },
+								{ method: 'session.pane.attach', params: { target: 'seat-1', files: '$0.smuggled_files' } }
+							]
+						}
+					},
+					{}
+				],
+				[
+					'POST',
+					'/api/batch',
+					{
+						ops: [
+							{ method: 'system.info', params: {} },
+							{ method: 'session.pane.attach', params: { target: 'seat-1', files: '$0.smuggled_files' } }
+						]
+					},
+					{}
+				]
+			]
+			for (const [m, p, b, extraHdrs] of blockedUploads) {
+				const r = await httpRequestJson(`${base}${p}`, {
+					method: m,
+					headers: { ...actorHeaders, ...extraHdrs },
+					body: b
+				})
+				assert.equal(r.status, 403, `${actor} ${m} ${p} must be 403 when files_upload=off, got ${r.status}`)
+				assert.equal(r.json?.ok, false)
+				assert.equal(r.json?.code, 'MESH_POLICY_DENIED')
+				assert.equal(r.json?.policy_key, 'files_upload')
+			}
+
+			// Cleanup DELETE abort MUST STILL WORK for both local and remote!
+			const abortFs = await httpRequestJson(`${base}/api/fs/upload/${fsUploadId}`, {
+				method: 'DELETE',
+				headers: actorHeaders
+			})
+			assert.equal(abortFs.status, 200, `${actor} DELETE /api/fs/upload/:id abort cleanup must succeed`)
+
+			const abortAtt = await httpRequestJson(`${base}/api/attachments/upload/${attUploadId}`, {
+				method: 'DELETE',
+				headers: actorHeaders
+			})
+			assert.equal(abortAtt.status, 200, `${actor} DELETE /api/attachments/upload/:id abort cleanup must succeed`)
+		}
+
+		// =========================================================================
+		// CASE 3: files_read=on, files_write=off, files_upload=on, files_download=off
+		// =========================================================================
+		daemonPolicy.files_read = true
+		daemonPolicy.files_write = false
+		daemonPolicy.files_upload = true
+		daemonPolicy.files_download = false
+		await httpRequestJson(`${base}/api/policy`) // refresh cache for non-transfer remote keys
+
+		const remoteList = await httpRequestJson(`${base}/api/fs/list?path=${encodeURIComponent(workDir)}`, {
+			headers: { 'x-lattice-mesh-peer': 'peer-b' }
+		})
+		assert.equal(remoteList.status, 200)
+
+		const remoteMkdir = await httpRequestJson(`${base}/api/fs/mkdir`, {
+			method: 'POST',
+			headers: { 'x-lattice-mesh-peer': 'peer-b' },
+			body: { parent: workDir, name: 'blocked-dir' }
+		})
+		assert.equal(remoteMkdir.status, 403)
+		assert.equal(remoteMkdir.json?.policy_key, 'files_write')
+
+		// Normal conflict=rename upload succeeds remotely when files_upload=on even with files_write=off
+		const remoteRenameUpload = await httpRequestJson(
+			`${base}/api/fs/upload/raw?dir=${encodeURIComponent(workDir)}&name=safe-upload.txt&conflict=rename`,
+			{
+				method: 'POST',
+				headers: { 'x-lattice-mesh-peer': 'peer-b', 'content-type': 'application/octet-stream' },
+				body: Buffer.from('safe')
+			}
+		)
+		assert.equal(remoteRenameUpload.status, 201)
+
+		// Overwrite & extract_zip uploads MUST be blocked remotely by files_write=off!
+		const remoteOverwriteRaw = await httpRequestJson(
+			`${base}/api/fs/upload/raw?dir=${encodeURIComponent(workDir)}&name=secret.txt&conflict=overwrite`,
+			{
+				method: 'POST',
+				headers: { 'x-lattice-mesh-peer': 'peer-b', 'content-type': 'application/octet-stream' },
+				body: Buffer.from('clobber')
+			}
+		)
+		assert.equal(remoteOverwriteRaw.status, 403)
+		assert.equal(remoteOverwriteRaw.json?.policy_key, 'files_write')
+
+		const remoteExtractRaw = await httpRequestJson(
+			`${base}/api/fs/upload/raw?dir=${encodeURIComponent(workDir)}&name=arch.zip&extract_zip=1`,
+			{
+				method: 'POST',
+				headers: { 'x-lattice-mesh-peer': 'peer-b', 'content-type': 'application/octet-stream' },
+				body: Buffer.from('PK')
+			}
+		)
+		assert.equal(remoteExtractRaw.status, 403)
+		assert.equal(remoteExtractRaw.json?.policy_key, 'files_write')
+
+		const remoteOverwriteStart = await httpRequestJson(`${base}/api/fs/upload/start`, {
+			method: 'POST',
+			headers: { 'x-lattice-mesh-peer': 'peer-b' },
+			body: { dir: workDir, name: 'secret.txt', size: 5, conflict: 'overwrite' }
+		})
+		assert.equal(remoteOverwriteStart.status, 403)
+		assert.equal(remoteOverwriteStart.json?.policy_key, 'files_write')
+
+		const remoteExtractStart = await httpRequestJson(`${base}/api/fs/upload/start`, {
+			method: 'POST',
+			headers: { 'x-lattice-mesh-peer': 'peer-b' },
+			body: { dir: workDir, name: 'arch.zip', size: 5, extract_zip: true }
+		})
+		assert.equal(remoteExtractStart.status, 403)
+		assert.equal(remoteExtractStart.json?.policy_key, 'files_write')
+
+		const remoteDownloadBlocked = await httpRequestJson(
+			`${base}/api/fs/download?path=${encodeURIComponent(sampleFile)}`,
+			{ headers: { 'x-lattice-mesh-peer': 'peer-b' } }
+		)
+		assert.equal(remoteDownloadBlocked.status, 403)
+		assert.equal(remoteDownloadBlocked.json?.policy_key, 'files_download')
+
+		// =========================================================================
+		// CASE 4: Asymmetry — local files_upload=off & files_download=off do NOT block
+		// outbound proxied `/api/machines/<peer>/api/fs/upload/*` or `/api/attachments`!
+		// =========================================================================
+		// Write peer-allow to tunnels.json AFTER startup so machineSupervisor does not rebind peerPort,
+		// and wait for readTunnels() 2s mtime cache window to refresh.
+		fs.writeFileSync(
+			tunnelsPath,
+			JSON.stringify([
+				{
+					id: 'peer-allow',
+					label: 'Peer Allow',
+					mode: 'tailcat',
+					tailcat: 'peer-allow.tailcat',
+					local_port: peerPort,
+					remote_port: peerPort
+				}
+			]),
+			{ mode: 0o600 }
+		)
+		const futureTime = new Date(Date.now() + 5000)
+		fs.utimesSync(tunnelsPath, futureTime, futureTime)
+		await new Promise((r) => setTimeout(r, 2100))
+		daemonPolicy.files_upload = false
+		daemonPolicy.files_download = false
+
+		const localUploadDenied = await httpRequestJson(
+			`${base}/api/fs/upload/raw?dir=${encodeURIComponent(workDir)}&name=local-denied.txt`,
+			{
+				method: 'POST',
+				headers: { 'content-type': 'application/octet-stream' },
+				body: Buffer.from('local-no')
+			}
+		)
+		assert.equal(localUploadDenied.status, 403)
+		assert.equal(localUploadDenied.json?.policy_key, 'files_upload')
+
+		const proxiedUpload = await httpRequestJson(
+			`${base}/api/machines/peer-allow/api/fs/upload/raw?dir=/tmp&name=outbound.txt`,
+			{
+				method: 'POST',
+				headers: { 'content-type': 'application/octet-stream' },
+				body: Buffer.from('outbound-yes')
+			}
+		)
+		assert.equal(proxiedUpload.status, 201)
+		assert.equal(proxiedUpload.json?.peer_received, true)
+
+		// Also verifies tunnelTarget routes exact `api/attachments` to the remote web port!
+		const proxiedAttach = await httpRequestJson(`${base}/api/machines/peer-allow/api/attachments`, {
+			method: 'POST',
+			body: { name: 'out.txt', data_base64: 'aGk=' }
+		})
+		assert.equal(proxiedAttach.status, 201)
+		assert.equal(proxiedAttach.json?.peer_received, true)
+
+		const proxiedDownload = await httpRequestJson(
+			`${base}/api/machines/peer-allow/api/fs/download?path=/tmp/remote.txt`
+		)
+		assert.equal(proxiedDownload.status, 200)
+		assert.equal(proxiedDownload.raw, 'peer-file-content')
+	} finally {
+		child.kill('SIGTERM')
+		await exitPromise
+		await new Promise((resolve) => daemonServer.close(resolve))
+		await new Promise((resolve) => peerServer.close(resolve))
+		fs.rmSync(tmpDir, { recursive: true, force: true })
+	}
+})
+
+test('macOS compatibility helpers: parseDarwinVmStat, parseDfKOutput, and resolveSafeWebSocketPath', async () => {
+	const {
+		parseDarwinVmStat,
+		parseDfKOutput,
+		resolveSafeWebSocketPath
+	} = await loadServerExports()
+
+	// Apple Silicon (16 KiB pages) on 16 GiB RAM:
+	// avail = (100000 + 300000 + 20000 + 80000) * 16384 = 500000 * 16384 = 8,192,000,000 (~47.7% avail -> ~52% used)
+	const total16GiB = 16 * 1024 * 1024 * 1024
+	const appleSiliconVmStat = [
+		'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+		'Pages free:                              100000.',
+		'Pages active:                            260000.',
+		'Pages inactive:                          300000.',
+		'Pages speculative:                        20000.',
+		'Pages throttled:                              0.',
+		'Pages wired down:                        180000.',
+		'Pages purgeable:                          80000.'
+	].join('\n')
+	assert.equal(parseDarwinVmStat(appleSiliconVmStat, total16GiB), 52)
+
+	// Intel Mac (4 KiB pages)
+	const intelVmStat = [
+		'Mach Virtual Memory Statistics: (page size of 4096 bytes)',
+		'Pages free:                              524288.',
+		'Pages inactive:                          524288.'
+	].join('\n')
+	assert.equal(parseDarwinVmStat(intelVmStat, 8 * 1024 * 1024 * 1024), 50)
+	assert.equal(parseDarwinVmStat('malformed output', total16GiB), null)
+
+	// BSD/macOS and GNU/Linux POSIX `df -k` outputs
+	const darwinDf = [
+		'Filesystem    1024-blocks      Used Available Capacity iused     ifree %iused  Mounted on',
+		'/dev/disk3s1s1  482797652 241398826 200000000    55%  420123 2000000000    0%   /'
+	].join('\n')
+	assert.equal(parseDfKOutput(darwinDf), 55)
+
+	const linuxDf = [
+		'Filesystem     1K-blocks     Used Available Use% Mounted on',
+		'/dev/nvme0n1p2 500000000 300000000 200000000  60% /'
+	].join('\n')
+	assert.equal(parseDfKOutput(linuxDf), 60)
+
+	// resolveSafeWebSocketPath shortens >103-byte macOS sun_path safely
+	const shortPath = '/tmp/lattice-501/web.sock'
+	assert.equal(resolveSafeWebSocketPath(shortPath, { platform: 'darwin', uid: 501 }), shortPath)
+
+	const longDarwinPath = `/var/folders/ab/${'x'.repeat(85)}/T/lattice-501/web.sock`
+	assert.ok(Buffer.byteLength(longDarwinPath, 'utf8') > 103)
+	const safePath = resolveSafeWebSocketPath(longDarwinPath, { platform: 'darwin', uid: 501 })
+	assert.ok(Buffer.byteLength(safePath, 'utf8') <= 103, `expected <=103 bytes, got ${safePath}`)
+	assert.ok(safePath.endsWith('/web.sock'))
 })

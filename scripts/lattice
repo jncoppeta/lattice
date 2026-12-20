@@ -1,9 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="${LATTICE_REPO_DIR:-/home/coder/lattice}"
+SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_DIR="${LATTICE_REPO_DIR:-$SCRIPT_ROOT}"
 BIN_LATTICE="$REPO_DIR/target/debug/lattice"
 STAMP="$REPO_DIR/target/debug/.lattice-build-stamp"
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$secs" "$@"
+  else
+    "$@" &
+    local cmd_pid=$!
+    (
+      sleep "$secs"
+      kill "$cmd_pid" 2>/dev/null || true
+    ) &
+    local watcher_pid=$!
+    wait "$cmd_pid" 2>/dev/null
+    local rc=$?
+    kill "$watcher_pid" 2>/dev/null || true
+    wait "$watcher_pid" 2>/dev/null || true
+    return "$rc"
+  fi
+}
 
 needs_build=0
 if [ ! -x "$BIN_LATTICE" ] || [ ! -f "$STAMP" ]; then
@@ -15,13 +39,13 @@ elif [ -n "$(find \
     "$REPO_DIR/documentation/reference/schemas" \
     "$REPO_DIR/documentation/reference/examples" \
     \( -name '*.rs' -o -name '*.toml' -o -name '*.json' -o -name '*.sql' -o -name '*.yaml' \) \
-    -newer "$STAMP" -print -quit 2>/dev/null)" ]; then
+    -newer "$STAMP" -print 2>/dev/null | head -n 1)" ]; then
   needs_build=1
 fi
 
 if [ "$needs_build" -eq 1 ]; then
   echo "lattice: source changes detected — building workspace..." >&2
-  (cd "$REPO_DIR" && PATH="/home/coder/.local/bin:$PATH" cargo build -p lattice) >&2
+  (cd "$REPO_DIR" && PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" cargo build -p lattice) >&2
   touch "$STAMP"
 fi
 
@@ -34,7 +58,7 @@ if [ $# -eq 0 ] || [ "${1:-}" = "attach" ]; then
   if [ -f "$PID_FILE" ] && [ "$BIN_LATTICE" -nt "$PID_FILE" ]; then
     OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-      ACTIVE_RUNS=$(timeout 2 "$BIN_LATTICE" --runtime-dir "$RUN_DIR" run list 2>/dev/null \
+      ACTIVE_RUNS=$(run_with_timeout 2 "$BIN_LATTICE" --runtime-dir "$RUN_DIR" run list 2>/dev/null \
         | grep -c '"status": "running"' || true)
       if [ "${ACTIVE_RUNS:-0}" -eq 0 ]; then
         echo "lattice: upgrading stale lattice daemon (pid=$OLD_PID)..." >&2

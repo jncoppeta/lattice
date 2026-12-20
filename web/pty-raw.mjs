@@ -12,6 +12,7 @@
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { connectDaemonPty, socketReadyEvent } from './tls-config.mjs'
 
@@ -71,7 +72,44 @@ export const PtyFrameType = {
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
+/**
+ * macOS `struct sockaddr_un.sun_path` is strictly 104 bytes (103 chars + NUL) vs 108 on Linux.
+ * Exceeding this causes `bind()`/`connect()` to fail with EINVAL / ENAMETOOLONG.
+ */
+export function maxUnixSocketPathBytes(platform = process.platform) {
+	return platform === 'darwin' ? 103 : 107
+}
+
+export function isUnixSocketPathTooLong(sockPath, platform = process.platform) {
+	if (!sockPath) return false
+	return Buffer.byteLength(String(sockPath), 'utf8') > maxUnixSocketPathBytes(platform)
+}
+
+/**
+ * Ensure `path.join(dir, sockName)` fits within the OS Unix domain socket `sun_path` limit.
+ * If it exceeds the macOS 104-byte limit (common with long usernames or `$TMPDIR` `/var/folders/...`),
+ * falls back deterministically to a compact `/tmp/lt-<uid>` or `/tmp/lt-<uid>-<hash8>` directory.
+ */
+export function ensureSafeUnixRuntimeDir(
+	preferredDir,
+	{ sockName = 'control.sock', platform = process.platform, uid = typeof process.getuid === 'function' ? process.getuid() : 'user', sessionName = '' } = {}
+) {
+	const dir = String(preferredDir || '')
+	if (!dir) return path.join('/tmp', `lt-${uid}`)
+	const probePath = path.join(dir, sockName)
+	if (!isUnixSocketPathTooLong(probePath, platform)) {
+		return dir
+	}
+	const tag = sessionName
+		? crypto.createHash('sha256').update(`${dir}:${sessionName}`).digest('hex').slice(0, 8)
+		: crypto.createHash('sha256').update(dir).digest('hex').slice(0, 8)
+	const shortDir = path.join('/tmp', `lt-${uid}-${tag}`)
+	return shortDir
+}
+
 export function defaultRuntimeDir(opts = {}) {
+	const platform = opts.platform || process.platform
+	const uid = opts.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 'user')
 	const explicitSocket = opts.socket || process.env.LATTICE_BUS_SOCKET || process.env.LATTICE_SOCKET
 	if (explicitSocket) {
 		return path.dirname(path.resolve(explicitSocket))
@@ -85,7 +123,11 @@ export function defaultRuntimeDir(opts = {}) {
 			throw new Error(`invalid LATTICE_SESSION name: ${sessionName}`)
 		}
 		const stateBase = process.env.XDG_STATE_HOME || path.join(process.env.HOME || '/tmp', '.local', 'state')
-		return path.join(stateBase, 'lattice', 'sessions', sessionName, 'run')
+		return ensureSafeUnixRuntimeDir(path.join(stateBase, 'lattice', 'sessions', sessionName, 'run'), {
+			platform,
+			uid,
+			sessionName
+		})
 	}
 
 	const candidates = []
@@ -98,12 +140,28 @@ export function defaultRuntimeDir(opts = {}) {
 	if (process.env.XDG_RUNTIME_DIR) {
 		candidates.push(path.join(process.env.XDG_RUNTIME_DIR, 'lattice'))
 	}
+	// On macOS, Rust `default_runtime_dir()` falls back to `env::temp_dir().join("lattice-<uid>")`
+	// and our short sun_path fallback uses `/tmp/lattice-<uid>` or `/tmp/lt-<uid>-<hash>`.
+	const sysTmp = os.tmpdir()
+	if (sysTmp) {
+		candidates.push(path.join(sysTmp, `lattice-${uid}`))
+	}
+	candidates.push(path.join('/tmp', `lattice-${uid}`))
+	if (candidates.length > 0) {
+		const primarySafe = ensureSafeUnixRuntimeDir(candidates[0], { platform, uid })
+		if (!candidates.includes(primarySafe)) candidates.push(primarySafe)
+	}
+
 	const testGuard = Boolean(process.env.LATTICE_TEST_SESSION && process.env.LATTICE_ALLOW_LIVE !== '1')
 	if (testGuard) {
-		const uid = typeof process.getuid === 'function' ? process.getuid() : 'user'
-		return path.join('/tmp', `lattice-test-${uid}-${process.env.LATTICE_TEST_SESSION}`)
+		return ensureSafeUnixRuntimeDir(path.join('/tmp', `lattice-test-${uid}-${process.env.LATTICE_TEST_SESSION}`), {
+			platform,
+			uid,
+			sessionName: process.env.LATTICE_TEST_SESSION
+		})
 	}
-	for (const dir of candidates) {
+	const deduped = [...new Set(candidates)]
+	for (const dir of deduped) {
 		try {
 			if (
 				fs.existsSync(path.join(dir, 'control.sock')) ||
@@ -116,8 +174,9 @@ export function defaultRuntimeDir(opts = {}) {
 			/* ignore */
 		}
 	}
-	if (candidates.length > 0) return candidates[0]
-	const uid = typeof process.getuid === 'function' ? process.getuid() : 'user'
+	if (deduped.length > 0) {
+		return ensureSafeUnixRuntimeDir(deduped[0], { platform, uid })
+	}
 	return path.join('/tmp', `lattice-${uid}`)
 }
 

@@ -17,7 +17,7 @@ import { spawn } from 'node:child_process'
 import net from 'node:net'
 import { DEFAULT_LATTICE_PORT } from './lattice-ports.mjs'
 import { isBlockedByTailcat, machineMode } from './machines-policy.mjs'
-import { resolveLatticeCliBinary } from './tailcat-host.mjs'
+import { resolveLatticeCliBinary, withMacOsPathEnv } from './tailcat-host.mjs'
 
 const OFFLINE_AFTER_MS = 15_000
 const RETRY_RATE_FLOOR_MS = 1_000
@@ -455,7 +455,7 @@ export function createMachineSupervisor({
 		}
 		sshArgs.push('--', String(machine.ssh).trim())
 
-		const child = spawnFn('ssh', sshArgs, { stdio: ['ignore', 'ignore', 'pipe'] })
+		const child = spawnFn('ssh', sshArgs, { stdio: ['ignore', 'ignore', 'pipe'], env: withMacOsPathEnv(process.env) })
 		rt.tunnelChild = child
 		rt.starting = false
 
@@ -554,7 +554,7 @@ export function createMachineSupervisor({
 			tailcatArgs.push(`${webLocalPort}:${DEFAULT_LATTICE_PORT}`)
 		}
 
-		const child = spawnFn(bin, tailcatArgs, { stdio: ['ignore', 'pipe', 'pipe'] })
+		const child = spawnFn(bin, tailcatArgs, { stdio: ['ignore', 'pipe', 'pipe'], env: withMacOsPathEnv(process.env) })
 		rt.tunnelChild = child
 		rt.starting = false
 

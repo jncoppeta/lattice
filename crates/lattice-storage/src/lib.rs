@@ -3588,6 +3588,23 @@ impl Storage {
         {
             return mid.trim().to_string();
         }
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
+            }
+            let mut buf = [0u8; 256];
+            let rc = unsafe { gethostname(buf.as_mut_ptr().cast::<std::ffi::c_char>(), buf.len()) };
+            if rc == 0 {
+                let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                if let Ok(s) = std::str::from_utf8(&buf[..nul_pos]) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
         if let Ok(h) = std::fs::read_to_string("/etc/hostname")
             && !h.trim().is_empty()
         {

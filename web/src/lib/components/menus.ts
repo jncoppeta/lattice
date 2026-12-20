@@ -214,6 +214,7 @@ export function openPaneMenu(
 	paneIdx: number,
 	extras?: {
 		onAttachImage?: () => void;
+		canUpload?: boolean;
 		onPaste?: () => void;
 		onToggleExplorer?: () => void;
 		explorerOpen?: boolean;
@@ -315,7 +316,9 @@ export function openPaneMenu(
 		if (extras.onAttachImage) {
 			items.push({
 				id: 'pane-attach-image',
-				label: 'Attach file or image…',
+				label: extras.canUpload === false ? 'Attach file or image (locked)' : 'Attach file or image…',
+				shortcut: extras.canUpload === false ? 'files_upload=off' : undefined,
+				disabled: extras.canUpload === false,
 				dividerBefore: needsDivider,
 				onSelect: extras.onAttachImage
 			});
@@ -573,34 +576,96 @@ export function openFsEntryMenu(
 		onRename: () => void;
 		onDelete: () => void;
 		onNewFolder: () => void;
+		canUpload?: boolean;
+		canDownload?: boolean;
+		canModify?: boolean;
 	}
 ) {
 	e.preventDefault();
 	e.stopPropagation();
 	const dirLike = isDirEntry(entry);
+	const canUpload = actions.canUpload !== false;
+	const canDownload = actions.canDownload !== false;
+	const canModify = actions.canModify !== false;
 	const items: ContextMenuItem[] = dirLike
 		? [
 				{ id: 'fs-open', label: 'Open folder', onSelect: actions.onOpen },
-				{ id: 'fs-dl-zip', label: 'Download as ZIP', onSelect: actions.onDownloadZip },
+				{
+					id: 'fs-dl-zip',
+					label: canDownload ? 'Download as ZIP' : 'Download as ZIP (locked)',
+					shortcut: canDownload ? undefined : 'files_download=off',
+					disabled: !canDownload,
+					onSelect: actions.onDownloadZip
+				},
 				{
 					id: 'fs-upload-into',
-					label: 'Upload files into folder…',
+					label: canUpload ? 'Upload files into folder…' : 'Upload into folder (locked)',
+					shortcut: canUpload ? undefined : 'files_upload=off',
+					disabled: !canUpload,
 					dividerBefore: true,
 					onSelect: actions.onUploadInto
 				},
 				{ id: 'fs-insert', label: 'Insert path into terminal', onSelect: actions.onInsertPath },
 				{ id: 'fs-copy', label: 'Copy path', onSelect: actions.onCopyPath },
-				{ id: 'fs-rename', label: 'Rename…', dividerBefore: true, onSelect: actions.onRename },
-				{ id: 'fs-delete', label: 'Delete folder…', danger: true, onSelect: actions.onDelete },
-				{ id: 'fs-mkdir', label: 'New folder here…', dividerBefore: true, onSelect: actions.onNewFolder }
+				{
+					id: 'fs-rename',
+					label: canModify ? 'Rename…' : 'Rename (locked)',
+					shortcut: canModify ? undefined : 'files_write=off',
+					disabled: !canModify,
+					dividerBefore: true,
+					onSelect: actions.onRename
+				},
+				{
+					id: 'fs-delete',
+					label: canModify ? 'Delete folder…' : 'Delete folder (locked)',
+					shortcut: canModify ? undefined : 'files_write=off',
+					disabled: !canModify,
+					danger: true,
+					onSelect: actions.onDelete
+				},
+				{
+					id: 'fs-mkdir',
+					label: canModify ? 'New folder here…' : 'New folder (locked)',
+					shortcut: canModify ? undefined : 'files_write=off',
+					disabled: !canModify,
+					dividerBefore: true,
+					onSelect: actions.onNewFolder
+				}
 			]
 		: [
-				{ id: 'fs-dl', label: 'Download', onSelect: actions.onDownload },
+				{
+					id: 'fs-dl',
+					label: canDownload ? 'Download' : 'Download (locked)',
+					shortcut: canDownload ? undefined : 'files_download=off',
+					disabled: !canDownload,
+					onSelect: actions.onDownload
+				},
 				{ id: 'fs-insert', label: 'Insert path into terminal', onSelect: actions.onInsertPath },
 				{ id: 'fs-copy', label: 'Copy path', onSelect: actions.onCopyPath },
-				{ id: 'fs-rename', label: 'Rename…', dividerBefore: true, onSelect: actions.onRename },
-				{ id: 'fs-delete', label: 'Delete…', danger: true, onSelect: actions.onDelete },
-				{ id: 'fs-mkdir', label: 'New folder here…', dividerBefore: true, onSelect: actions.onNewFolder }
+				{
+					id: 'fs-rename',
+					label: canModify ? 'Rename…' : 'Rename (locked)',
+					shortcut: canModify ? undefined : 'files_write=off',
+					disabled: !canModify,
+					dividerBefore: true,
+					onSelect: actions.onRename
+				},
+				{
+					id: 'fs-delete',
+					label: canModify ? 'Delete…' : 'Delete (locked)',
+					shortcut: canModify ? undefined : 'files_write=off',
+					disabled: !canModify,
+					danger: true,
+					onSelect: actions.onDelete
+				},
+				{
+					id: 'fs-mkdir',
+					label: canModify ? 'New folder here…' : 'New folder (locked)',
+					shortcut: canModify ? undefined : 'files_write=off',
+					disabled: !canModify,
+					dividerBefore: true,
+					onSelect: actions.onNewFolder
+				}
 			];
 
 	lattice.openContextMenu({
@@ -624,14 +689,36 @@ export function openFsBackgroundMenu(
 		onToggleHidden: () => void;
 		onCopyPath: () => void;
 		onCdHere: () => void;
+		canUpload?: boolean;
+		canModify?: boolean;
 	}
 ) {
 	e.preventDefault();
 	e.stopPropagation();
+	const canUpload = actions.canUpload !== false;
+	const canModify = actions.canModify !== false;
 	const items: ContextMenuItem[] = [
-		{ id: 'fs-bg-mkdir', label: 'New folder…', onSelect: actions.onNewFolder },
-		{ id: 'fs-bg-up-files', label: 'Upload files…', onSelect: actions.onUploadFiles },
-		{ id: 'fs-bg-up-folder', label: 'Upload folder…', onSelect: actions.onUploadFolder },
+		{
+			id: 'fs-bg-mkdir',
+			label: canModify ? 'New folder…' : 'New folder (locked)',
+			shortcut: canModify ? undefined : 'files_write=off',
+			disabled: !canModify,
+			onSelect: actions.onNewFolder
+		},
+		{
+			id: 'fs-bg-up-files',
+			label: canUpload ? 'Upload files…' : 'Upload files (locked)',
+			shortcut: canUpload ? undefined : 'files_upload=off',
+			disabled: !canUpload,
+			onSelect: actions.onUploadFiles
+		},
+		{
+			id: 'fs-bg-up-folder',
+			label: canUpload ? 'Upload folder…' : 'Upload folder (locked)',
+			shortcut: canUpload ? undefined : 'files_upload=off',
+			disabled: !canUpload,
+			onSelect: actions.onUploadFolder
+		},
 		{ id: 'fs-bg-refresh', label: 'Refresh', dividerBefore: true, onSelect: actions.onRefresh },
 		{
 			id: 'fs-bg-hidden',

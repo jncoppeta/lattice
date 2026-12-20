@@ -26,7 +26,11 @@ done
 for tool in cargo go; do
   command -v "$tool" >/dev/null || { echo "install: '$tool' is required to build lattice" >&2; exit 1; }
 done
-if ! command -v bun >/dev/null && [ ! -x "${HOME}/.bun/bin/bun" ] && [ -z "${LATTICE_HOST_BIN:-}" ]; then
+if ! command -v bun >/dev/null \
+  && [ ! -x "${HOME}/.bun/bin/bun" ] \
+  && [ ! -x "/opt/homebrew/bin/bun" ] \
+  && [ ! -x "/usr/local/bin/bun" ] \
+  && [ -z "${LATTICE_HOST_BIN:-}" ]; then
   echo "install: 'bun' is required to embed the host API (https://bun.sh)." >&2
   echo "         Without it, remote Web UIs cannot connect to this computer." >&2
   exit 1
@@ -44,7 +48,11 @@ install -m 0755 "target/${PROFILE}/lattice" "${PREFIX}/lattice.new"
 mv -f "${PREFIX}/lattice.new" "${PREFIX}/lattice"
 
 echo "Installed ${PREFIX}/lattice."
-echo "This machine's systemd units: sudo scripts/install-host.sh"
+if [ "$(uname -s)" = "Darwin" ]; then
+  echo "macOS background host: run 'lattice host start' (or configure a launchd LaunchAgent)."
+else
+  echo "This machine's systemd units: sudo scripts/install-host.sh"
+fi
 case ":${PATH}:" in
   *":${PREFIX}:"*) ;;
   *) echo "Add ${PREFIX} to your PATH." ;;

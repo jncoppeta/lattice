@@ -211,14 +211,35 @@ const dirCache = new Map()
 const DIR_CACHE_MAX = 32
 const DIR_CACHE_TTL_MS = 3000
 
+export function macAliasPaths(dirPath) {
+	const norm = path.resolve(dirPath)
+	const out = new Set([norm])
+	if (norm === '/tmp' || norm.startsWith('/tmp/')) {
+		out.add(`/private${norm}`)
+	} else if (norm === '/private/tmp' || norm.startsWith('/private/tmp/')) {
+		out.add(norm.slice('/private'.length))
+	} else if (norm === '/var' || norm.startsWith('/var/')) {
+		out.add(`/private${norm}`)
+	} else if (norm === '/private/var' || norm.startsWith('/private/var/')) {
+		out.add(norm.slice('/private'.length))
+	}
+	try {
+		const real = fs.realpathSync(norm)
+		if (real) out.add(real)
+	} catch {
+		/* directory may not exist yet or was just deleted */
+	}
+	return [...out]
+}
+
 export function invalidateDirCache(dirPath) {
 	if (!dirPath) {
 		dirCache.clear()
 		return
 	}
-	const norm = path.resolve(dirPath)
+	const variants = macAliasPaths(dirPath)
 	for (const key of dirCache.keys()) {
-		if (key.startsWith(`${norm}|`)) dirCache.delete(key)
+		if (variants.some((v) => key.startsWith(`${v}|`))) dirCache.delete(key)
 	}
 }
 

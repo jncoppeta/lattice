@@ -26,6 +26,8 @@
 	import PaneDagView from '$lib/components/PaneDagView.svelte';
 	import TerminalPane, { type TerminalPaneApi } from '$lib/components/TerminalPane.svelte';
 	import { prefetchFsDir } from '$lib/explorer/fs-client';
+	import { formatPolicyBlockedMessage } from '$lib/mesh-policy';
+	import { formatPlatformShortcut } from '$lib/platform';
 	import { explorerStore } from '$lib/state/explorer.svelte';
 	import { latticeSettings } from '$lib/state/settings.svelte';
 	import { formatTerminalAttachmentPaths } from '$lib/terminal/clipboard';
@@ -75,6 +77,8 @@
 	let ownerWs = $derived(ws ?? lattice.activeWorkspace);
 	let ownerTab = $derived(tab ?? lattice.activeTab);
 	let ownerHost = $derived(lattice.computerById(ownerWs.computerId));
+	let canUploadToHost = $derived(lattice.isFeatureAllowed(ownerWs.computerId, 'files_upload'));
+	const pasteShortcutLabel = formatPlatformShortcut('Mod+Shift+V');
 	let otherPaneViewers = $derived(lattice.otherViewersOnPane(ownerWs.id, ownerTab.id, pane.id));
 	let isZoomedHere = $derived(ownerTab.zoomedPane === pane.id && ownerTab.panes.length > 1);
 	let paneWatches = $derived(lattice.watchesForSeat(pane.id));
@@ -227,6 +231,7 @@
 	function handlePaneHeaderMenu(e: MouseEvent) {
 		openPaneMenu(e, ownerWs, ownerTab, pane, paneIdx >= 0 ? paneIdx : 0, {
 			onAttachImage: () => fileInputEl?.click(),
+			canUpload: canUploadToHost,
 			onPaste: () => void terminalApi?.pasteFromClipboard(),
 			onToggleExplorer: toggleExplorerOverlay,
 			explorerOpen,
@@ -564,16 +569,34 @@
 
 				<button
 					type="button"
+					disabled={!canUploadToHost}
 					onclick={(e) => {
 						e.stopPropagation();
+						if (!canUploadToHost) {
+							lattice.showToast(
+								formatPolicyBlockedMessage('files_upload', {
+									hostLabel: ownerHost?.label ?? ownerWs.computerId
+								})
+							);
+							return;
+						}
 						fileInputEl?.click();
 					}}
 					data-terminal-attach-btn
-					class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
-					title="Attach image or file (or paste / drag-drop into terminal)"
-					aria-label="Attach image or file to terminal"
+					data-policy-locked={!canUploadToHost ? 'files_upload' : undefined}
+					class="flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+					title={canUploadToHost
+						? 'Attach image or file (or paste / drag-drop into terminal)'
+						: `Uploads locked on ${ownerHost?.label ?? ownerWs.computerId} (files_upload=off)`}
+					aria-label={canUploadToHost
+						? 'Attach image or file to terminal'
+						: 'Attach file locked by Mesh Policy'}
 				>
-					<Paperclip class="h-4 w-4 shrink-0" />
+					{#if canUploadToHost}
+						<Paperclip class="h-4 w-4 shrink-0" />
+					{:else}
+						<Lock class="h-3.5 w-3.5 shrink-0" />
+					{/if}
 				</button>
 				<button
 					type="button"
@@ -582,7 +605,7 @@
 						void terminalApi?.pasteFromClipboard();
 					}}
 					class="hidden h-7 w-7 shrink-0 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink sm:flex"
-					title="Paste clipboard text or image (Ctrl+Shift+V)"
+					title="Paste clipboard text or image ({pasteShortcutLabel})"
 					aria-label="Paste into terminal"
 				>
 					<ClipboardPaste class="h-4 w-4 shrink-0" />
@@ -655,6 +678,7 @@
 						paneIdx >= 0 ? paneIdx : 0,
 						{
 							onAttachImage: () => fileInputEl?.click(),
+							canUpload: canUploadToHost,
 							onPaste: () => void terminalApi?.pasteFromClipboard(),
 							onToggleExplorer: toggleExplorerOverlay,
 							explorerOpen,

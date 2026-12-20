@@ -985,6 +985,26 @@ pub fn stop_host(opts: &HostOptions) -> HostResult<Value> {
             }));
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let cmd_str = String::from_utf8_lossy(&out.stdout);
+        if !cmd_str.trim().is_empty()
+            && !cmd_str.contains("lattice-host")
+            && !cmd_str.contains("server.mjs")
+        {
+            let _ = fs::remove_file(pid_path(&opts.runtime_dir));
+            return Ok(json!({
+                "stopped": false,
+                "reason": format!("pid {pid} is no longer a lattice-host process (stale host.pid cleaned)")
+            }));
+        }
+    }
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }

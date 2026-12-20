@@ -281,6 +281,25 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            #[cfg(target_os = "macos")]
+            if let Ok(out) = std::process::Command::new("ps")
+                .args(["-o", "comm=", "-p", &pid.to_string()])
+                .output()
+                && out.status.success()
+            {
+                let comm = String::from_utf8_lossy(&out.stdout);
+                let trimmed = comm.trim();
+                let base = std::path::Path::new(trimmed)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(trimmed);
+                if !base.is_empty() && !base.starts_with("lattice") {
+                    return Err(format!(
+                        "refusing to signal pid={pid} (process '{trimmed}' is not lattice)"
+                    )
+                    .into());
+                }
+            }
             let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
             if rc == 0 {
                 println!("sent SIGTERM to the Lattice daemon (pid={pid})");

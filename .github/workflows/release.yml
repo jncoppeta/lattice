@@ -24,44 +24,77 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: lattice-linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            native: true
+          - os: macos-14
+            asset: lattice-darwin-aarch64
+            target: aarch64-apple-darwin
+            native: true
+          - os: macos-14
+            asset: lattice-darwin-x86_64
+            target: x86_64-apple-darwin
+            native: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Install Go (for native Tailcat bridge)
         uses: actions/setup-go@v5
         with:
           go-version: '1.24'
 
+      - name: Install Node.js (for Web UI production build)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Install Bun (for embedded host runtime)
         uses: oven-sh/setup-bun@v2
 
       - name: Vulnerability & CVE scan (Rust + Web UI)
         run: |
-          curl -sSfL https://get.anchore.io/grype | sh -s -- -b /usr/local/bin
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL https://get.anchore.io/grype | sh -s -- -b "$RUNNER_TEMP/bin"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
           grype file:Cargo.lock --fail-on medium
           if [ -f web/package-lock.json ]; then
             grype file:web/package-lock.json --fail-on medium
           fi
 
       - name: Run workspace tests
+        if: ${{ matrix.native }}
         run: |
           cargo test --workspace --exclude lattice-pty
           cargo test -p lattice-pty --no-default-features
 
+      - name: Build Web UI & host bundle
+        run: |
+          cd web
+          npm ci
+          npm run build
+          npm run build:host
+
       - name: Build release binary
-        run: cargo build --release -p lattice
+        run: cargo build --release -p lattice --target ${{ matrix.target }}
 
       - name: Package binary and SHA-256 checksum
         run: |
           mkdir -p dist
-          cp target/release/lattice "dist/${{ matrix.asset }}"
+          cp "target/${{ matrix.target }}/release/lattice" "dist/${{ matrix.asset }}"
           chmod 755 "dist/${{ matrix.asset }}"
-          "dist/${{ matrix.asset }}" --version
-          (cd dist && sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
+          if [ "${{ matrix.native }}" = "true" ]; then
+            "dist/${{ matrix.asset }}" --version
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
+          else
+            (cd dist && shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
+          fi
 
       - name: Publish assets to private GitHub Release
         env:

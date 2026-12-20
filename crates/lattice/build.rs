@@ -23,6 +23,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LATTICE_HOST_BIN");
     println!("cargo:rerun-if-env-changed=LATTICE_EMBED_HOST");
     println!("cargo:rerun-if-env-changed=BUN");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rerun-if-changed=build.rs");
     if let Ok(entries) = fs::read_dir(&web_dir) {
         for entry in entries.flatten() {
@@ -76,7 +78,21 @@ fn find_bun() -> Option<PathBuf> {
     if let Some(home) = env::var_os("HOME") {
         candidates.push(PathBuf::from(home).join(".bun/bin/bun"));
     }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/bun"));
+    candidates.push(PathBuf::from("/usr/local/bin/bun"));
     candidates.into_iter().find(|p| p.is_file())
+}
+
+fn bun_compile_target() -> Option<&'static str> {
+    let os = env::var("CARGO_CFG_TARGET_OS").ok()?;
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").ok()?;
+    match (os.as_str(), arch.as_str()) {
+        ("macos", "aarch64") => Some("bun-darwin-arm64"),
+        ("macos", "x86_64") => Some("bun-darwin-x64"),
+        ("linux", "x86_64") => Some("bun-linux-x64"),
+        ("linux", "aarch64") => Some("bun-linux-arm64"),
+        _ => None,
+    }
 }
 
 fn check_bun_version(bun: &Path) -> Result<(), String> {
@@ -104,9 +120,14 @@ fn compile_with_bun(web_dir: &Path, out_bin: &Path) -> Result<Vec<u8>, String> {
     let bun = find_bun().ok_or_else(|| "bun not found".to_string())?;
     check_bun_version(&bun)?;
     let tmp = out_bin.with_extension("tmp");
-    let output = Command::new(&bun)
-        .current_dir(web_dir)
-        .args(["build", "--compile", "--minify", "server.mjs", "--outfile"])
+    let mut cmd = Command::new(&bun);
+    cmd.current_dir(web_dir)
+        .args(["build", "--compile", "--minify"]);
+    if let Some(target) = bun_compile_target() {
+        cmd.args(["--target", target]);
+    }
+    let output = cmd
+        .args(["server.mjs", "--outfile"])
         .arg(&tmp)
         .output()
         .map_err(|e| format!("failed to run {}: {e}", bun.display()))?;

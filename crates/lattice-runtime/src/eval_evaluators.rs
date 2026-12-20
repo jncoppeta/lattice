@@ -749,11 +749,20 @@ pub async fn run_sandbox_verifier(
 
     // Use non-login, non-rc bash (`--noprofile --norc -c`) with isolated HOME so user
     // shell init scripts (~/.profile, ~/.bashrc) cannot re-introduce API keys or secrets.
-    let mut cmd = tokio::process::Command::new("/usr/bin/bash");
-    cmd.args(["--noprofile", "--norc", "-c", cmd_str])
-        .current_dir(cwd)
+    let bash_bin = lattice_core::default_bash_path();
+    #[cfg(target_os = "macos")]
+    const SANDBOX_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+    #[cfg(not(target_os = "macos"))]
+    const SANDBOX_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+    let mut cmd = tokio::process::Command::new(bash_bin);
+    if bash_bin.ends_with("bash") {
+        cmd.args(["--noprofile", "--norc", "-c", cmd_str]);
+    } else {
+        cmd.args(["-c", cmd_str]);
+    }
+    cmd.current_dir(cwd)
         .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("PATH", SANDBOX_PATH)
         .env("HOME", "/nonexistent")
         .env("LANG", "C.UTF-8")
         .env("LATTICE_TRACE_SKIP", "1")

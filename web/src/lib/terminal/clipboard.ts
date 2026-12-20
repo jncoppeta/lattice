@@ -393,6 +393,7 @@ export function copyExecCommand(text: string): boolean {
 	return ok;
 }
 
+import { createPolicyAwareHttpError } from '../mesh-policy.ts';
 import { packFilesToZip } from './zip-bundle.ts';
 
 export interface UploadedAttachment {
@@ -459,7 +460,11 @@ export async function uploadAttachmentFile(
 		});
 		const body = await res.json().catch(() => ({}));
 		if (!res.ok) {
-			throw new Error(body.error || res.statusText || 'Attachment upload failed');
+			throw createPolicyAwareHttpError(
+				res.status,
+				body,
+				res.statusText || 'Attachment upload failed'
+			);
 		}
 		opts.onProgress?.(100);
 		return body as UploadedAttachment;
@@ -484,9 +489,14 @@ export async function uploadAttachmentFile(
 		upload_id?: string;
 		chunk_bytes?: number;
 		error?: string;
+		policy_key?: string;
 	};
 	if (!startRes.ok || !startBody.upload_id) {
-		throw new Error(startBody.error || startRes.statusText || 'Failed to start upload');
+		throw createPolicyAwareHttpError(
+			startRes.status,
+			startBody,
+			startRes.statusText || 'Failed to start upload'
+		);
 	}
 	const uploadId = startBody.upload_id;
 	const chunkBytes = Math.min(DIRECT_RAW_LIMIT_BYTES, Math.max(64 * 1024, startBody.chunk_bytes || DIRECT_RAW_LIMIT_BYTES));
@@ -514,19 +524,23 @@ export async function uploadAttachmentFile(
 							body: slice
 						}
 					);
-					const putBody = (await putRes.json().catch(() => ({}))) as { error?: string };
+					const putBody = (await putRes.json().catch(() => ({}))) as { error?: string; policy_key?: string };
 					if (putRes.ok) {
 						uploadedBytes += end - offset;
 						opts.onProgress?.(Math.min(99, Math.round((uploadedBytes / file.size) * 100)));
 						return;
 					}
-					lastErr = new Error(putBody.error || putRes.statusText || 'Chunk upload failed');
+					lastErr = createPolicyAwareHttpError(
+						putRes.status,
+						putBody,
+						putRes.statusText || 'Chunk upload failed'
+					);
 					if (putRes.status >= 400 && putRes.status < 500 && putRes.status !== 408 && putRes.status !== 429) {
 						throw lastErr;
 					}
 				} catch (err) {
 					lastErr = err instanceof Error ? err : new Error('Chunk upload failed');
-					if (attempt === 1) throw lastErr;
+					if ((err as { status?: number })?.status === 403 || attempt === 1) throw lastErr;
 				}
 			}
 			if (lastErr) throw lastErr;
@@ -547,7 +561,11 @@ export async function uploadAttachmentFile(
 		);
 		const finishBody = await finishRes.json().catch(() => ({}));
 		if (!finishRes.ok) {
-			throw new Error(finishBody.error || finishRes.statusText || 'Failed to finalize upload');
+			throw createPolicyAwareHttpError(
+				finishRes.status,
+				finishBody,
+				finishRes.statusText || 'Failed to finalize upload'
+			);
 		}
 		opts.onProgress?.(100);
 		return finishBody as UploadedAttachment;

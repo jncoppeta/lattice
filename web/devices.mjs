@@ -146,8 +146,9 @@ export function isLoopbackAuthority(hostHeader) {
 }
 
 export function isDirectLoopbackRequest(req) {
+	const isLocalWebSock = req?._latticeWebSock === true
 	const remote = req?.socket?.remoteAddress || ''
-	if (!isLoopbackAddress(remote)) return false
+	if (!isLocalWebSock && !isLoopbackAddress(remote)) return false
 	const h = req?.headers || {}
 	if (
 		h['x-forwarded-for'] ||

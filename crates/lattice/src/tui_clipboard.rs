@@ -208,13 +208,16 @@ fn mirror_to_native_os_clipboard(text: &str) {
     };
 
     for (cmd, args) in candidates {
-        if let Ok(mut child) = Command::new(cmd)
+        let mut command = Command::new(cmd);
+        command
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        if cmd == "pbcopy" {
+            command.env("LC_CTYPE", "UTF-8");
+        }
+        if let Ok(mut child) = command.spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
             }
@@ -231,15 +234,24 @@ fn mirror_to_native_os_clipboard(text: &str) {
     }
 }
 
-/// Run a command with a strict wall-clock timeout and bounded stdout capture.
-fn run_cmd_bounded(cmd: &str, args: &[&str], timeout: Duration, max_bytes: usize) -> Option<Vec<u8>> {
-    let mut child = Command::new(cmd)
+/// Run a command with a strict wall-clock timeout, optional env overrides, and bounded stdout capture.
+fn run_cmd_bounded_env(
+    cmd: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut command = Command::new(cmd);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    for (k, v) in envs {
+        command.env(k, v);
+    }
+    let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -275,12 +287,143 @@ fn run_cmd_bounded(cmd: &str, args: &[&str], timeout: Duration, max_bytes: usize
     }
 }
 
+/// Run a command with a strict wall-clock timeout and bounded stdout capture.
+fn run_cmd_bounded(cmd: &str, args: &[&str], timeout: Duration, max_bytes: usize) -> Option<Vec<u8>> {
+    run_cmd_bounded_env(cmd, args, &[], timeout, max_bytes)
+}
+
+fn find_macos_pngpaste() -> Option<String> {
+    for candidate in ["/opt/homebrew/bin/pngpaste", "/usr/local/bin/pngpaste"] {
+        if Path::new(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let p = dir.join("pngpaste");
+            if p.is_file() {
+                return Some(p.display().to_string());
+            }
+        }
+    }
+    None
+}
+
 fn read_local_gui_clipboard() -> ClipboardContent {
     if !has_local_gui_display() {
         return ClipboardContent::Empty;
     }
 
-    // 1. Wayland (wl-paste)
+    // 1. macOS FIRST (before X11 DISPLAY, so XQuartz never hijacks macOS native clipboard!)
+    if cfg!(target_os = "macos") {
+        // Fast native path if pngpaste is installed (Homebrew Apple Silicon, Intel, or PATH):
+        // handles PNG/TIFF/JPEG -> PNG in ~5ms; if it fails, skip osascript completely.
+        if let Some(pngpaste_bin) = find_macos_pngpaste() {
+            if let Some(bytes) = run_cmd_bounded(
+                &pngpaste_bin,
+                &["-"],
+                Duration::from_millis(1000),
+                MAX_CLIPBOARD_IMAGE_BYTES,
+            ) && !bytes.is_empty()
+            {
+                return ClipboardContent::Image {
+                    mime: "image/png".to_string(),
+                    bytes,
+                };
+            }
+            if let Some(bytes) = run_cmd_bounded_env(
+                "pbpaste",
+                &[],
+                &[("LC_CTYPE", "UTF-8")],
+                Duration::from_millis(250),
+                MAX_OSC52_BYTES * 4,
+            ) && let Ok(text) = String::from_utf8(bytes)
+                && !text.is_empty()
+            {
+                return ClipboardContent::Text(text);
+            }
+            return ClipboardContent::Empty;
+        }
+
+        // Without pngpaste: check pbpaste first (~4ms) so plain-text clipboards NEVER pay
+        // a ~300ms osascript startup penalty (macOS screenshots / copied images have empty text).
+        if let Some(bytes) = run_cmd_bounded_env(
+            "pbpaste",
+            &[],
+            &[("LC_CTYPE", "UTF-8")],
+            Duration::from_millis(250),
+            MAX_OSC52_BYTES * 4,
+        ) && let Ok(text) = String::from_utf8(bytes)
+            && !text.is_empty()
+        {
+            return ClipboardContent::Text(text);
+        }
+
+        // JXA AppKit NSPasteboard fallback: fast-checks PNG/TIFF/JPEG pasteboard types and
+        // converts TIFF/JPEG to PNG bytes written directly into a pre-created 0600 file.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_png = std::env::temp_dir().join(format!(
+            "lattice-clip-{}-{nonce}.png",
+            std::process::id()
+        ));
+        let created = {
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            opts.open(&tmp_png).is_ok()
+        };
+        let jxa_script = concat!(
+            "ObjC.import('AppKit'); ObjC.import('Foundation'); ",
+            "function run(argv) { ",
+            "var outPath = argv[0]; ",
+            "var pb = $.NSPasteboard.generalPasteboard; ",
+            "var png = pb.dataForType($('public.png')); ",
+            "if (png && !png.isNil()) { return png.writeToFileAtomically($(outPath), false) ? 'OK' : ''; } ",
+            "var raw = pb.dataForType($('public.tiff')); ",
+            "if (!raw || raw.isNil()) raw = pb.dataForType($('public.jpeg')); ",
+            "if (!raw || raw.isNil()) return ''; ",
+            "var rep = $.NSBitmapImageRep.imageRepWithData(raw); ",
+            "if (!rep || rep.isNil()) return ''; ",
+            "var pngType = (typeof $.NSBitmapImageFileTypePNG !== 'undefined') ? $.NSBitmapImageFileTypePNG : 4; ",
+            "var converted = rep.representationUsingTypeProperties(pngType, $.NSDictionary.dictionary); ",
+            "if (!converted || converted.isNil()) return ''; ",
+            "return converted.writeToFileAtomically($(outPath), false) ? 'OK' : ''; ",
+            "}"
+        );
+        let tmp_str = tmp_png.to_string_lossy().into_owned();
+        if created
+            && let Some(out) = run_cmd_bounded(
+                "osascript",
+                &["-l", "JavaScript", "-e", jxa_script, "--", &tmp_str],
+                Duration::from_millis(1200),
+                64,
+            )
+            && String::from_utf8_lossy(&out).trim() == "OK"
+            && let Ok(f) = fs::File::open(&tmp_png)
+        {
+            let mut bytes = Vec::new();
+            let read_ok = std::io::Read::take(f, (MAX_CLIPBOARD_IMAGE_BYTES as u64) + 1)
+                .read_to_end(&mut bytes)
+                .is_ok();
+            let _ = fs::remove_file(&tmp_png);
+            if read_ok && !bytes.is_empty() && bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+                return ClipboardContent::Image {
+                    mime: "image/png".to_string(),
+                    bytes,
+                };
+            }
+        }
+        let _ = fs::remove_file(&tmp_png);
+        return ClipboardContent::Empty;
+    }
+
+    // 2. Wayland (wl-paste)
     if env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
         if let Some(types_raw) =
             run_cmd_bounded("wl-paste", &["--list-types"], Duration::from_millis(250), 8192)
@@ -316,7 +459,7 @@ fn read_local_gui_clipboard() -> ClipboardContent {
         return ClipboardContent::Empty;
     }
 
-    // 2. X11 (xclip / xsel)
+    // 3. X11 (xclip / xsel)
     if env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
         if let Some(targets_raw) = run_cmd_bounded(
             "xclip",
@@ -353,73 +496,6 @@ fn read_local_gui_clipboard() -> ClipboardContent {
             {
                 return ClipboardContent::Text(text);
             }
-        }
-        return ClipboardContent::Empty;
-    }
-
-    // 3. macOS (pngpaste, with built-in osascript fallback for PNG images without brew)
-    if cfg!(target_os = "macos") {
-        if let Some(bytes) = run_cmd_bounded(
-            "pngpaste",
-            &["-"],
-            Duration::from_millis(1000),
-            MAX_CLIPBOARD_IMAGE_BYTES,
-        ) && !bytes.is_empty()
-        {
-            return ClipboardContent::Image {
-                mime: "image/png".to_string(),
-                bytes,
-            };
-        }
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_png = std::env::temp_dir().join(format!(
-            "lattice-clip-{}-{nonce}.png",
-            std::process::id()
-        ));
-        // Pre-create strictly 0600 (no symlink follow) and pass path via argv (no AppleScript string interpolation!).
-        let created = {
-            #[cfg(unix)]
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            opts.mode(0o600);
-            opts.open(&tmp_png).is_ok()
-        };
-        let script = "on run argv\ntry\nset p to item 1 of argv\nset d to the clipboard as «class PNGf»\nset f to open for access POSIX file p with write permission\nset eof f to 0\nwrite d to f\nclose access f\nreturn \"OK\"\non error\nreturn \"\"\nend try\nend run";
-        let tmp_str = tmp_png.to_string_lossy().into_owned();
-        if created
-            && let Some(out) = run_cmd_bounded(
-                "osascript",
-                &["-e", script, "--", &tmp_str],
-                Duration::from_millis(1200),
-                64,
-            )
-            && String::from_utf8_lossy(&out).trim() == "OK"
-            && let Ok(f) = fs::File::open(&tmp_png)
-        {
-            let mut bytes = Vec::new();
-            let read_ok = std::io::Read::take(f, (MAX_CLIPBOARD_IMAGE_BYTES as u64) + 1)
-                .read_to_end(&mut bytes)
-                .is_ok();
-            let _ = fs::remove_file(&tmp_png);
-            if read_ok && !bytes.is_empty() && bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
-                return ClipboardContent::Image {
-                    mime: "image/png".to_string(),
-                    bytes,
-                };
-            }
-        }
-        let _ = fs::remove_file(&tmp_png);
-        if let Some(bytes) =
-            run_cmd_bounded("pbpaste", &[], Duration::from_millis(250), MAX_OSC52_BYTES * 4)
-            && let Ok(text) = String::from_utf8(bytes)
-            && !text.is_empty()
-        {
-            return ClipboardContent::Text(text);
         }
         return ClipboardContent::Empty;
     }

@@ -955,7 +955,52 @@ fn ancestor_process_is_grok() -> bool {
     false
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_ppid_and_rest(line: &str) -> Option<(u32, &str)> {
+    let s = line.trim_start();
+    let end = s.find(char::is_whitespace)?;
+    let ppid: u32 = s[..end].parse().ok()?;
+    let rest = s[end..].trim();
+    Some((ppid, rest))
+}
+
+#[cfg(target_os = "macos")]
+fn ancestor_process_is_grok() -> bool {
+    // Walk up 3 parent PIDs via `ps` to check if our hook was spawned by a `grok` binary.
+    // Never inspect global shell env like `GROK_UPDATE_CHANNEL` which Claude also inherits!
+    let mut pid = std::os::unix::process::parent_id();
+    for _ in 0..3 {
+        if pid <= 1 {
+            break;
+        }
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "ppid=,comm=,args=", "-p", &pid.to_string()])
+            .output()
+        else {
+            break;
+        };
+        if !out.status.success() {
+            break;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let Some(line) = stdout.lines().find(|l| !l.trim().is_empty()) else {
+            break;
+        };
+        let Some((next_ppid, rest)) = parse_ps_ppid_and_rest(line) else {
+            break;
+        };
+        if rest.to_ascii_lowercase().contains("grok") {
+            return true;
+        }
+        if next_ppid == 0 || next_ppid == pid {
+            break;
+        }
+        pid = next_ppid;
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn ancestor_process_is_grok() -> bool {
     false
 }
@@ -3434,15 +3479,42 @@ fn uninstall_claude_style_hooks(path: &Path) -> Result<bool, String> {
 const CODEX_OTEL_START: &str = "# lattice-trace:start";
 const CODEX_OTEL_END: &str = "# lattice-trace:end";
 
+fn codex_config_dir(home: &Path) -> PathBuf {
+    if let Ok(v) = std::env::var("CODEX_HOME") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    home.join(".codex")
+}
+
+fn opencode_config_dir(home: &Path) -> PathBuf {
+    if let Ok(v) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("opencode");
+        }
+    }
+    home.join(".config/opencode")
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let encoded = raw.replace('%', "%25").replace(' ', "%20");
+    format!("file://{encoded}")
+}
+
 fn install_codex_traces(home: &Path) -> Result<String, String> {
-    let hooks_path = home.join(".codex/hooks.json");
+    let codex_dir = codex_config_dir(home);
+    let hooks_path = codex_dir.join("hooks.json");
     let _ = install_claude_style_hooks(
         &hooks_path,
         "codex",
         &["SessionStart", "PreToolUse", "PostToolUse", "Stop"],
     )?;
 
-    let cfg_path = home.join(".codex/config.toml");
+    let cfg_path = codex_dir.join("config.toml");
     if let Some(parent) = cfg_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -3469,8 +3541,9 @@ fn install_codex_traces(home: &Path) -> Result<String, String> {
 }
 
 fn uninstall_codex_traces(home: &Path) -> Result<bool, String> {
-    let mut changed = uninstall_claude_style_hooks(&home.join(".codex/hooks.json"))?;
-    let cfg_path = home.join(".codex/config.toml");
+    let codex_dir = codex_config_dir(home);
+    let mut changed = uninstall_claude_style_hooks(&codex_dir.join("hooks.json"))?;
+    let cfg_path = codex_dir.join("config.toml");
     if cfg_path.exists() {
         let existing = fs::read_to_string(&cfg_path).unwrap_or_default();
         if existing.contains(CODEX_OTEL_START) {
@@ -3592,7 +3665,8 @@ fn read_jsonc_object(path: &Path) -> Value {
 }
 
 fn install_opencode_plugin(home: &Path) -> Result<String, String> {
-    let plugins_root = home.join(".config/opencode/plugins");
+    let opencode_dir = opencode_config_dir(home);
+    let plugins_root = opencode_dir.join("plugins");
     let plugin_dir = plugins_root.join("lattice-trace");
     fs::create_dir_all(&plugin_dir).map_err(|e| e.to_string())?;
     // Clean up legacy single-file V1 plugin if present
@@ -3745,9 +3819,9 @@ export default {{
     );
     write_bytes_atomic_0600(&index_path, script.as_bytes())?;
 
-    // Register plugin directory URI in `~/.config/opencode/opencode.jsonc`
-    let cfg_path = home.join(".config/opencode/opencode.jsonc");
-    let plugin_uri = format!("file://{}", plugin_dir.display());
+    // Register plugin directory URI in `<opencode_config_dir>/opencode.jsonc`
+    let cfg_path = opencode_dir.join("opencode.jsonc");
+    let plugin_uri = path_to_file_uri(&plugin_dir);
     let mut doc = read_jsonc_object(&cfg_path);
     let arr = doc
         .as_object_mut()
@@ -3768,7 +3842,8 @@ export default {{
 
 fn uninstall_opencode_plugin(home: &Path) -> Result<bool, String> {
     let mut removed = false;
-    let plugins_root = home.join(".config/opencode/plugins");
+    let opencode_dir = opencode_config_dir(home);
+    let plugins_root = opencode_dir.join("plugins");
     let plugin_dir = plugins_root.join("lattice-trace");
     if plugin_dir.exists() {
         fs::remove_dir_all(&plugin_dir).map_err(|e| e.to_string())?;
@@ -3779,7 +3854,7 @@ fn uninstall_opencode_plugin(home: &Path) -> Result<bool, String> {
         fs::remove_file(&legacy_file).map_err(|e| e.to_string())?;
         removed = true;
     }
-    let cfg_path = home.join(".config/opencode/opencode.jsonc");
+    let cfg_path = opencode_dir.join("opencode.jsonc");
     if cfg_path.exists() {
         let mut doc = read_jsonc_object(&cfg_path);
         if let Some(arr) = doc.get_mut("plugin").and_then(|v| v.as_array_mut()) {
@@ -3853,6 +3928,8 @@ pub fn detect_harness_trace_status() -> Vec<Value> {
             .unwrap_or(false)
     };
 
+    let codex_dir = codex_config_dir(&home);
+    let opencode_dir = opencode_config_dir(&home);
     vec![
         json!({
             "harness": "claude",
@@ -3864,21 +3941,21 @@ pub fn detect_harness_trace_status() -> Vec<Value> {
         json!({
             "harness": "codex",
             "installed": is_installed("codex"),
-            "hook_installed": fs::read_to_string(home.join(".codex/config.toml"))
+            "hook_installed": fs::read_to_string(codex_dir.join("config.toml"))
                 .map(|s| s.contains(CODEX_OTEL_START))
                 .unwrap_or(false)
-                || file_has_marker(home.join(".codex/hooks.json")),
-            "config_path": home.join(".codex/config.toml").display().to_string(),
+                || file_has_marker(codex_dir.join("hooks.json")),
+            "config_path": codex_dir.join("config.toml").display().to_string(),
             "supports_otlp": true,
         }),
         json!({
             "harness": "opencode",
             "installed": is_installed("opencode"),
-            "hook_installed": file_has_marker(home.join(".config/opencode/plugins/lattice-trace/index.js"))
-                && fs::read_to_string(home.join(".config/opencode/opencode.jsonc"))
+            "hook_installed": file_has_marker(opencode_dir.join("plugins/lattice-trace/index.js"))
+                && fs::read_to_string(opencode_dir.join("opencode.jsonc"))
                     .map(|s| s.contains("lattice-trace"))
                     .unwrap_or(false),
-            "config_path": home.join(".config/opencode/plugins/lattice-trace").display().to_string(),
+            "config_path": opencode_dir.join("plugins/lattice-trace").display().to_string(),
             "supports_otlp": false,
         }),
         json!({
@@ -4447,5 +4524,22 @@ mod tests {
         assert!(is_blocked_otlp_ip("::169.254.169.254".parse().unwrap()));
         assert!(is_blocked_otlp_ip("::ffff:169.254.169.254".parse().unwrap()));
         assert!(is_blocked_otlp_ip("fd00:ec2::254".parse().unwrap()));
+    }
+
+    #[test]
+    fn macos_helpers_parse_ps_and_encode_plugin_file_uri() {
+        let (ppid, rest) =
+            parse_ps_ppid_and_rest("  4321 /opt/homebrew/bin/grok /opt/homebrew/bin/grok --run")
+                .unwrap();
+        assert_eq!(ppid, 4321);
+        assert!(rest.to_ascii_lowercase().contains("grok"));
+
+        let uri = path_to_file_uri(Path::new(
+            "/Users/Jane Doe/Library/Application Support/opencode/plugins/lattice-trace",
+        ));
+        assert_eq!(
+            uri,
+            "file:///Users/Jane%20Doe/Library/Application%20Support/opencode/plugins/lattice-trace"
+        );
     }
 }

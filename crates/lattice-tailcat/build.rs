@@ -15,19 +15,63 @@ fn main() {
     println!("cargo:rerun-if-changed=go-bridge/go.sum");
     println!("cargo:rerun-if-changed=go-bridge/third_party");
 
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| env::consts::OS.to_string());
+    let target_arch =
+        env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| env::consts::ARCH.to_string());
+    let goos = match target_os.as_str() {
+        "macos" => "darwin",
+        "linux" => "linux",
+        other => other,
+    };
+    let goarch = match target_arch.as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        "x86" => "386",
+        "arm" => "arm",
+        other => other,
+    };
+
     let mut cmd = Command::new("go");
     cmd.current_dir(&bridge_dir)
         .env("CGO_ENABLED", "1")
-        .env("GOPROXY", "https://proxy.golang.org,direct")
-        .args([
-            "build",
-            "-buildmode=c-archive",
-            "-tags",
-            SLIM_BUILD_TAGS,
-            "-o",
-            archive.to_str().expect("valid OUT_DIR path"),
-            ".",
-        ]);
+        .env("GOOS", goos)
+        .env("GOARCH", goarch)
+        .env("GOPROXY", "https://proxy.golang.org,direct");
+
+    if target_os == "macos" {
+        let apple_arch = match target_arch.as_str() {
+            "aarch64" => Some("arm64"),
+            "x86_64" => Some("x86_64"),
+            _ => None,
+        };
+        if let Some(arch) = apple_arch {
+            let append_arch = |var: &str| -> String {
+                let flag = format!("-arch {arch}");
+                match env::var(var) {
+                    Ok(existing) if !existing.trim().is_empty() => {
+                        if existing.contains(&flag) {
+                            existing
+                        } else {
+                            format!("{existing} {flag}")
+                        }
+                    }
+                    _ => flag,
+                }
+            };
+            cmd.env("CGO_CFLAGS", append_arch("CGO_CFLAGS"));
+            cmd.env("CGO_LDFLAGS", append_arch("CGO_LDFLAGS"));
+        }
+    }
+
+    cmd.args([
+        "build",
+        "-buildmode=c-archive",
+        "-tags",
+        SLIM_BUILD_TAGS,
+        "-o",
+        archive.to_str().expect("valid OUT_DIR path"),
+        ".",
+    ]);
 
     let status = cmd
         .status()
@@ -39,18 +83,19 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=lattice_tailcat");
 
-    #[cfg(target_os = "linux")]
-    {
-        println!("cargo:rustc-link-lib=dylib=pthread");
-        println!("cargo:rustc-link-lib=dylib=dl");
-        println!("cargo:rustc-link-lib=dylib=m");
-        println!("cargo:rustc-link-lib=dylib=resolv");
-    }
-    #[cfg(target_os = "macos")]
-    {
-        println!("cargo:rustc-link-lib=framework=CoreFoundation");
-        println!("cargo:rustc-link-lib=framework=Security");
-        println!("cargo:rustc-link-lib=framework=SystemConfiguration");
-        println!("cargo:rustc-link-lib=dylib=resolv");
+    match target_os.as_str() {
+        "linux" => {
+            println!("cargo:rustc-link-lib=dylib=pthread");
+            println!("cargo:rustc-link-lib=dylib=dl");
+            println!("cargo:rustc-link-lib=dylib=m");
+            println!("cargo:rustc-link-lib=dylib=resolv");
+        }
+        "macos" => {
+            println!("cargo:rustc-link-lib=framework=CoreFoundation");
+            println!("cargo:rustc-link-lib=framework=Security");
+            println!("cargo:rustc-link-lib=framework=SystemConfiguration");
+            println!("cargo:rustc-link-lib=dylib=resolv");
+        }
+        _ => {}
     }
 }

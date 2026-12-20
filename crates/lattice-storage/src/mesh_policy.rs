@@ -22,7 +22,7 @@ pub struct MeshPolicyDescriptor {
     pub description: &'static str,
 }
 
-/// All 12 Mesh RBAC feature policy descriptors in canonical display order.
+/// All 14 Mesh RBAC feature policy descriptors in canonical display order.
 pub const MESH_POLICY_DESCRIPTORS: &[MeshPolicyDescriptor] = &[
     MeshPolicyDescriptor {
         key: "panes_view",
@@ -44,44 +44,56 @@ pub const MESH_POLICY_DESCRIPTORS: &[MeshPolicyDescriptor] = &[
     },
     MeshPolicyDescriptor {
         key: "files_read",
-        label: "Read & Download Files",
-        category: "Files & Workflows",
-        description: "Allow remote mesh peers to browse directories and download files",
+        label: "Browse File Explorer",
+        category: "File Explorer",
+        description: "Allow browsing directories and inspecting file metadata in File Explorer (does not permit downloading file contents)",
     },
     MeshPolicyDescriptor {
         key: "files_write",
-        label: "Upload & Modify Files",
-        category: "Files & Workflows",
-        description: "Allow remote mesh peers to upload, modify, or delete files",
+        label: "Modify / Delete File Explorer",
+        category: "File Explorer",
+        description: "Allow creating folders, renaming, and deleting files or directories in File Explorer (does not permit uploading new files)",
+    },
+    MeshPolicyDescriptor {
+        key: "files_upload",
+        label: "Upload / Send Files to Machine",
+        category: "File Transfer",
+        description: "Allow uploading or sending files, folders, and terminal attachments to this machine (enforced on both machine-to-machine and UI-to-machine transfers)",
+    },
+    MeshPolicyDescriptor {
+        key: "files_download",
+        label: "Download / Pull Files from Machine",
+        category: "File Transfer",
+        description: "Allow downloading or pulling files, previews, tickets, ZIP archives, and attachments from this machine (enforced on both machine-to-machine and UI-to-machine transfers)",
     },
     MeshPolicyDescriptor {
         key: "dags_templates",
         label: "DAGs & Templates",
-        category: "Files & Workflows",
+        category: "Workflows & Automation",
         description: "Expose DAG library, saved DAG templates, and pane DAGs to remote mesh peers",
     },
     MeshPolicyDescriptor {
         key: "queues_expose",
         label: "Work Queues",
-        category: "Automation & Mesh",
+        category: "Workflows & Automation",
         description: "Expose work queues (push, pull, ack, nack, stats) to remote mesh peers",
     },
     MeshPolicyDescriptor {
         key: "messaging_expose",
         label: "Agent Messaging",
-        category: "Automation & Mesh",
+        category: "Workflows & Automation",
         description: "Expose durable agent messaging (send, inbox, reply, ack) to remote mesh peers",
     },
     MeshPolicyDescriptor {
         key: "loops_expose",
         label: "Loops & Flows",
-        category: "Automation & Mesh",
+        category: "Workflows & Automation",
         description: "Expose automation loops and declarative flows to remote mesh peers",
     },
     MeshPolicyDescriptor {
         key: "adapters_expose",
         label: "Adapters & Webhooks",
-        category: "Automation & Mesh",
+        category: "Workflows & Automation",
         description: "Expose API adapters and inbound webhook status/metadata to remote mesh peers",
     },
     MeshPolicyDescriptor {
@@ -116,12 +128,18 @@ pub struct MeshRbacPolicy {
     /// Allow remote mesh peers to send keystrokes, pastes, agent launches, and pane prompts
     #[serde(default = "default_true")]
     pub panes_input: bool,
-    /// Allow remote mesh peers to browse directories and download files
+    /// Allow remote mesh peers to browse directories and inspect file metadata in File Explorer
     #[serde(default = "default_true")]
     pub files_read: bool,
-    /// Allow remote mesh peers to upload, modify, or delete files
+    /// Allow remote mesh peers to create folders, rename, edit, or delete files in File Explorer
     #[serde(default = "default_true")]
     pub files_write: bool,
+    /// Allow uploading or sending files into this machine (from Web UI or remote machines)
+    #[serde(default = "default_true")]
+    pub files_upload: bool,
+    /// Allow downloading or pulling files out of this machine (to Web UI or remote machines)
+    #[serde(default = "default_true")]
+    pub files_download: bool,
     /// Expose DAG library, saved DAG templates, and pane DAGs to remote mesh peers
     #[serde(default = "default_true")]
     pub dags_templates: bool,
@@ -152,7 +170,7 @@ impl Default for MeshRbacPolicy {
 }
 
 impl MeshRbacPolicy {
-    /// Returns a policy with all 12 feature toggles enabled (`true`).
+    /// Returns a policy with all 14 feature toggles enabled (`true`).
     pub const fn all_enabled() -> Self {
         Self {
             panes_view: true,
@@ -160,6 +178,8 @@ impl MeshRbacPolicy {
             panes_input: true,
             files_read: true,
             files_write: true,
+            files_upload: true,
+            files_download: true,
             dags_templates: true,
             queues_expose: true,
             messaging_expose: true,
@@ -191,6 +211,8 @@ impl MeshRbacPolicy {
             "panes_input" => Some(self.panes_input),
             "files_read" => Some(self.files_read),
             "files_write" => Some(self.files_write),
+            "files_upload" => Some(self.files_upload),
+            "files_download" => Some(self.files_download),
             "dags_templates" => Some(self.dags_templates),
             "queues_expose" => Some(self.queues_expose),
             "messaging_expose" => Some(self.messaging_expose),
@@ -202,7 +224,7 @@ impl MeshRbacPolicy {
         }
     }
 
-    /// Set a single feature key (or `"all"` to set all 12 toggles at once).
+    /// Set a single feature key (or `"all"` to set all 14 toggles at once).
     pub fn set_feature(&mut self, key: &str, enabled: bool) -> Result<(), String> {
         match key.trim() {
             "all" | "ALL" => {
@@ -211,6 +233,8 @@ impl MeshRbacPolicy {
                 self.panes_input = enabled;
                 self.files_read = enabled;
                 self.files_write = enabled;
+                self.files_upload = enabled;
+                self.files_download = enabled;
                 self.dags_templates = enabled;
                 self.queues_expose = enabled;
                 self.messaging_expose = enabled;
@@ -238,6 +262,14 @@ impl MeshRbacPolicy {
             }
             "files_write" => {
                 self.files_write = enabled;
+                Ok(())
+            }
+            "files_upload" => {
+                self.files_upload = enabled;
+                Ok(())
+            }
+            "files_download" => {
+                self.files_download = enabled;
                 Ok(())
             }
             "dags_templates" => {
@@ -547,36 +579,61 @@ impl MeshRbacPolicy {
             return Some("dags_templates");
         }
 
-        // Files: read / browse / download / artifacts
-        if m.starts_with("artifact.")
-            || matches!(
-                m,
-                "file.read"
-                    | "file.list"
-                    | "file.stat"
-                    | "file.download"
-                    | "files.read"
-                    | "files.list"
-                    | "files.stat"
-                    | "files.download"
-            )
-        {
+        // Files: download / pull / content read (anti-exfiltration)
+        if matches!(
+            m,
+            "artifact.read"
+                | "artifact.get"
+                | "artifact.download"
+                | "file.read"
+                | "files.read"
+                | "file.download"
+                | "files.download"
+                | "file.get"
+                | "files.get"
+        ) {
+            return Some("files_download");
+        }
+
+        // Files: browse / directory metadata read (Explorer)
+        if matches!(
+            m,
+            "artifact.list"
+                | "file.list"
+                | "file.stat"
+                | "file.tree"
+                | "file.search"
+                | "file.cwd"
+                | "files.list"
+                | "files.stat"
+                | "files.tree"
+                | "files.search"
+                | "files.cwd"
+        ) {
             return Some("files_read");
         }
 
-        // Files: write / upload / modify / delete
+        // Files: upload / send into machine
+        if matches!(
+            m,
+            "file.upload" | "files.upload" | "artifact.write" | "artifact.upload"
+        ) {
+            return Some("files_upload");
+        }
+
+        // Files: modify / delete / rename / move (Explorer)
         if matches!(
             m,
             "file.write"
                 | "file.delete"
-                | "file.upload"
                 | "file.mkdir"
                 | "file.rename"
+                | "file.move"
                 | "files.write"
                 | "files.delete"
-                | "files.upload"
                 | "files.mkdir"
                 | "files.rename"
+                | "files.move"
         ) {
             return Some("files_write");
         }
@@ -654,6 +711,8 @@ impl MeshRbacPolicy {
             Some("panes_input") => &["panes_input"],
             Some("files_read") => &["files_read"],
             Some("files_write") => &["files_write"],
+            Some("files_upload") => &["files_upload"],
+            Some("files_download") => &["files_download"],
             Some("dags_templates") => &["dags_templates"],
             Some("queues_expose") => &["queues_expose"],
             Some("messaging_expose") => &["messaging_expose"],
@@ -720,8 +779,8 @@ impl MeshRbacPolicy {
 
     /// Parameter-aware Mesh RBAC policy requirements for remote mesh RPCs.
     ///
-    /// - `session.pane.attach` ALWAYS requires `"panes_input"`, plus `"files_write"` when
-    ///   `params.files` is a non-empty array, plus `"files_read"` and `"files_write"` when
+    /// - `session.pane.attach` ALWAYS requires `"panes_input"`, plus `"files_upload"` when
+    ///   `params.files` is a non-empty array, plus `"files_read"` and `"files_upload"` when
     ///   `params.file_paths` is a non-empty array.
     /// - Spawn/create/open/apply RPCs that carry non-empty `args`, `command`, `prompt`, `message`,
     ///   or a non-default `program` (not empty / `"sh"` / `"/bin/sh"`) require BOTH
@@ -750,7 +809,7 @@ impl MeshRbacPolicy {
                 policies.push("files_read");
             }
             if has_files || has_file_paths {
-                policies.push("files_write");
+                policies.push("files_upload");
             }
             return policies;
         }
@@ -834,12 +893,12 @@ mod tests {
     use crate::Storage;
 
     #[test]
-    fn default_policy_enables_all_twelve_features() {
+    fn default_policy_enables_all_fourteen_features() {
         let p = MeshRbacPolicy::default();
         assert_eq!(p, MeshRbacPolicy::all_enabled());
-        assert_eq!(MeshRbacPolicy::total_count(), 12);
-        assert_eq!(p.enabled_count(), 12);
-        assert_eq!(MESH_POLICY_DESCRIPTORS.len(), 12);
+        assert_eq!(MeshRbacPolicy::total_count(), 14);
+        assert_eq!(p.enabled_count(), 14);
+        assert_eq!(MESH_POLICY_DESCRIPTORS.len(), 14);
         for d in MESH_POLICY_DESCRIPTORS {
             assert_eq!(p.get_feature(d.key), Some(true), "default ON for {}", d.key);
         }
@@ -858,13 +917,15 @@ mod tests {
         assert!(p.panes_spawn);
         assert!(p.panes_input);
         assert!(p.files_read);
+        assert!(p.files_upload);
+        assert!(p.files_download);
         assert!(p.dags_templates);
         assert!(p.messaging_expose);
         assert!(p.loops_expose);
         assert!(p.adapters_expose);
         assert!(p.traces_evals_expose);
         assert!(p.memory_expose);
-        assert_eq!(p.enabled_count(), 10);
+        assert_eq!(p.enabled_count(), 12);
     }
 
     #[test]
@@ -877,27 +938,35 @@ mod tests {
         }
 
         p.set_feature("queues_expose", true).unwrap();
+        p.set_feature("files_upload", true).unwrap();
+        p.set_feature("files_download", true).unwrap();
         assert_eq!(p.get_feature("queues_expose"), Some(true));
-        assert_eq!(p.enabled_count(), 1);
+        assert_eq!(p.get_feature("files_upload"), Some(true));
+        assert_eq!(p.get_feature("files_download"), Some(true));
+        assert_eq!(p.enabled_count(), 3);
 
         let err = p.set_feature("nonexistent_flag", true).unwrap_err();
         assert!(err.contains("unknown mesh policy feature"));
 
         let entries = p.to_entries();
-        assert_eq!(entries.len(), 12);
+        assert_eq!(entries.len(), 14);
         let q = entries.iter().find(|e| e["key"] == "queues_expose").unwrap();
         assert_eq!(q["enabled"], true);
         assert!(q["label"].as_str().unwrap().len() > 2);
         assert!(q["description"].as_str().unwrap().len() > 10);
+        let dl = entries.iter().find(|e| e["key"] == "files_download").unwrap();
+        assert_eq!(dl["category"], "File Transfer");
+        assert_eq!(dl["enabled"], true);
     }
 
     #[test]
     fn rpc_method_policy_mapping_covers_all_feature_families() {
-        // Unified categories across all 12 descriptors
+        // Unified categories across all 14 descriptors
         let allowed_categories = [
             "Terminals & Panes",
-            "Files & Workflows",
-            "Automation & Mesh",
+            "File Explorer",
+            "File Transfer",
+            "Workflows & Automation",
             "Observability & Memory",
         ];
         for d in MESH_POLICY_DESCRIPTORS {
@@ -1074,12 +1143,41 @@ mod tests {
             ("bundle.start", "dags_templates"),
             ("registry.list", "dags_templates"),
             ("registry.get", "dags_templates"),
-            // files_read / files_write
+            // files_read / files_write / files_upload / files_download
             ("artifact.list", "files_read"),
-            ("file.download", "files_read"),
-            ("files.read", "files_read"),
-            ("file.upload", "files_write"),
+            ("file.list", "files_read"),
+            ("file.stat", "files_read"),
+            ("file.tree", "files_read"),
+            ("file.search", "files_read"),
+            ("file.cwd", "files_read"),
+            ("files.list", "files_read"),
+            ("files.stat", "files_read"),
+            ("files.tree", "files_read"),
+            ("files.search", "files_read"),
+            ("files.cwd", "files_read"),
+            ("artifact.read", "files_download"),
+            ("artifact.get", "files_download"),
+            ("artifact.download", "files_download"),
+            ("file.read", "files_download"),
+            ("files.read", "files_download"),
+            ("file.download", "files_download"),
+            ("files.download", "files_download"),
+            ("file.get", "files_download"),
+            ("files.get", "files_download"),
+            ("file.upload", "files_upload"),
+            ("files.upload", "files_upload"),
+            ("artifact.write", "files_upload"),
+            ("artifact.upload", "files_upload"),
+            ("file.write", "files_write"),
+            ("file.delete", "files_write"),
+            ("file.mkdir", "files_write"),
+            ("file.rename", "files_write"),
+            ("file.move", "files_write"),
+            ("files.write", "files_write"),
             ("files.delete", "files_write"),
+            ("files.mkdir", "files_write"),
+            ("files.rename", "files_write"),
+            ("files.move", "files_write"),
             // queues_expose
             ("queue.push", "queues_expose"),
             // messaging_expose
@@ -1255,8 +1353,8 @@ mod tests {
             vec!["dags_templates", "panes_spawn"]
         );
 
-        // session.pane.attach: always panes_input; +files_write for non-empty files;
-        // +files_read +files_write for non-empty file_paths
+        // session.pane.attach: always panes_input; +files_upload for non-empty files;
+        // +files_read +files_upload for non-empty file_paths
         assert_eq!(
             MeshRbacPolicy::required_policies_for_rpc_with_params(
                 "session.pane.attach",
@@ -1276,14 +1374,14 @@ mod tests {
                 "session.pane.attach",
                 &json!({ "files": [{ "name": "a.txt", "data_b64": "aGk=" }] })
             ),
-            vec!["panes_input", "files_write"]
+            vec!["panes_input", "files_upload"]
         );
         assert_eq!(
             MeshRbacPolicy::required_policies_for_rpc_with_params(
                 "session.pane.attach",
                 &json!({ "file_paths": ["/tmp/a.txt"] })
             ),
-            vec!["panes_input", "files_read", "files_write"]
+            vec!["panes_input", "files_read", "files_upload"]
         );
         assert_eq!(
             MeshRbacPolicy::required_policies_for_rpc_with_params(
@@ -1293,7 +1391,7 @@ mod tests {
                     "file_paths": ["/tmp/b.txt"]
                 })
             ),
-            vec!["panes_input", "files_read", "files_write"]
+            vec!["panes_input", "files_read", "files_upload"]
         );
 
         // watch.panes / watch.list_all require BOTH loops_expose AND panes_view

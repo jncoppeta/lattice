@@ -54,6 +54,7 @@
 		latticeSettings,
 		type SettingsPageId
 	} from '$lib/state/settings.svelte';
+	import { MESH_POLICY_CATALOG, MESH_POLICY_CATEGORIES } from '$lib/mesh-policy';
 	import { formatRecordedChord } from '$lib/shortcuts';
 
 	interface MeshPolicyEntry {
@@ -87,93 +88,6 @@
 		nodes?: MeshPolicyNodeOverview[];
 		error?: string;
 	}
-
-	const MESH_POLICY_CATALOG: Array<{
-		key: string;
-		label: string;
-		category: string;
-		description: string;
-	}> = [
-		{
-			key: 'panes_view',
-			label: 'View Panes & Terminals',
-			category: 'Terminals & Panes',
-			description: 'Allow remote mesh peers to view workspaces, tabs, panes, and attach terminal streams'
-		},
-		{
-			key: 'panes_spawn',
-			label: 'Spawn & Manage Panes',
-			category: 'Terminals & Panes',
-			description: 'Allow remote mesh peers to create, split, rename, and close workspaces, tabs, and panes'
-		},
-		{
-			key: 'panes_input',
-			label: 'Send Pane Input & Prompts',
-			category: 'Terminals & Panes',
-			description: 'Allow remote mesh peers to send keystrokes, pastes, agent launches, and pane prompts'
-		},
-		{
-			key: 'files_read',
-			label: 'Read & Download Files',
-			category: 'Files & Workflows',
-			description: 'Allow remote mesh peers to browse directories and download files'
-		},
-		{
-			key: 'files_write',
-			label: 'Upload & Modify Files',
-			category: 'Files & Workflows',
-			description: 'Allow remote mesh peers to upload, modify, or delete files'
-		},
-		{
-			key: 'dags_templates',
-			label: 'DAGs & Templates',
-			category: 'Files & Workflows',
-			description: 'Expose DAG library, saved DAG templates, and pane DAGs to remote mesh peers'
-		},
-		{
-			key: 'queues_expose',
-			label: 'Work Queues',
-			category: 'Automation & Mesh',
-			description: 'Expose work queues (push, pull, ack, nack, stats) to remote mesh peers'
-		},
-		{
-			key: 'messaging_expose',
-			label: 'Agent Messaging',
-			category: 'Automation & Mesh',
-			description: 'Expose durable agent messaging (send, inbox, reply, ack) to remote mesh peers'
-		},
-		{
-			key: 'loops_expose',
-			label: 'Loops & Flows',
-			category: 'Automation & Mesh',
-			description: 'Expose automation loops, watches, schedules, and declarative flows to remote mesh peers'
-		},
-		{
-			key: 'adapters_expose',
-			label: 'Adapters & Webhooks',
-			category: 'Automation & Mesh',
-			description: 'Expose API adapters and inbound webhook status/metadata to remote mesh peers'
-		},
-		{
-			key: 'traces_evals_expose',
-			label: 'Traces, Metrics & Evals',
-			category: 'Observability & Memory',
-			description: 'Expose traces, metrics, usage, datasets, and eval execution to remote mesh peers'
-		},
-		{
-			key: 'memory_expose',
-			label: 'Memory & Transcripts',
-			category: 'Observability & Memory',
-			description: 'Expose semantic memory recall and transcripts to remote mesh peers'
-		}
-	];
-
-	const MESH_POLICY_CATEGORIES = [
-		'Terminals & Panes',
-		'Files & Workflows',
-		'Automation & Mesh',
-		'Observability & Memory'
-	] as const;
 
 	let {
 		open = false,
@@ -665,6 +579,7 @@
 			policyOverviewNodes = body.nodes;
 			policyCacheByNode = nextCache;
 			policyLastRefreshedAt = Date.now();
+			lattice.applyPolicyOverview(body.nodes);
 		} catch (err) {
 			if (seq !== policyRequestSeq) return;
 			policyOverviewError =
@@ -3420,9 +3335,23 @@
 								</div>
 							{:else if selectedPolicyData}
 								{#each groupedPolicyEntries as section (section.category)}
-									<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-										<div class="border-b border-border-subtle px-4 py-2 text-[11.5px] font-medium tracking-wide text-ink-dim uppercase">
-											{section.category}
+									<div
+										class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70"
+										data-mesh-policy-category={section.category}
+									>
+										<div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-2">
+											<span class="text-[11.5px] font-medium tracking-wide text-ink-dim uppercase">
+												{section.category}
+											</span>
+											{#if section.category === 'File Transfer'}
+												<span class="font-mono text-[10px] text-ink-dim">
+													Anti-exfiltration · enforced on both machine-to-machine &amp; UI transfers
+												</span>
+											{:else if section.category === 'File Explorer'}
+												<span class="font-mono text-[10px] text-ink-dim">
+													Directory browsing &amp; metadata only (separate from upload/download)
+												</span>
+											{/if}
 										</div>
 										<div class="divide-y divide-border-subtle">
 											{#each section.entries as entry (entry.key)}

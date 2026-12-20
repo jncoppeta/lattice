@@ -445,12 +445,7 @@ fn local_mesh_peer_id() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(lattice_core::system_hostname)
         .unwrap_or_else(|| "local".to_string());
     let sanitized: String = raw
         .chars()

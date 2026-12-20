@@ -100,7 +100,27 @@ impl UpdaterRuntime {
     }
 }
 
+fn is_dir_writable(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+}
+
 pub fn default_install_bin_path() -> PathBuf {
+    // Prefer the running `lattice` binary when installed in a writable user-managed bin dir
+    // (e.g. `/opt/homebrew/bin/lattice`, `/usr/local/bin/lattice`, `~/.cargo/bin/lattice`),
+    // skipping dev/test builds under `target/`.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+        && exe.file_name().and_then(|n| n.to_str()) == Some("lattice")
+        && !exe.components().any(|c| c.as_os_str() == "target")
+        && is_dir_writable(parent)
+    {
+        return exe;
+    }
     if let Ok(home) = std::env::var("HOME") {
         let preferred = PathBuf::from(home).join(".local/bin/lattice");
         if preferred.exists() || preferred.parent().is_some_and(|p| p.exists()) {
@@ -340,6 +360,19 @@ fn curl_with_stdin_config(
     Ok(out.stdout)
 }
 
+fn asset_matches_platform(
+    asset_name: &str,
+    os_kw: &str,
+    os_alt: &str,
+    arch_kw: &str,
+    arch_alt: &str,
+) -> bool {
+    let name = asset_name.to_ascii_lowercase();
+    name.contains("lattice")
+        && (name.contains(os_kw) || name.contains(os_alt))
+        && (name.contains(arch_kw) || name.contains(arch_alt))
+}
+
 fn fetch_github_latest_release() -> Option<GitHubReleaseInfo> {
     let url = format!("https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/latest");
     let token = resolve_github_token();
@@ -351,16 +384,16 @@ fn fetch_github_latest_release() -> Option<GitHubReleaseInfo> {
     let release_url = doc["html_url"].as_str().map(String::from);
 
     let (os_kw, arch_kw) = platform_asset_keywords();
+    let os_alt = if os_kw == "darwin" { "macos" } else { os_kw };
     let arch_alt = if arch_kw == "aarch64" { "arm64" } else { "amd64" };
     let assets = doc["assets"].as_array();
     let asset_url = assets.and_then(|arr| {
         arr.iter().find_map(|a| {
-            let name = a["name"].as_str()?.to_ascii_lowercase();
-            if name.contains("lattice")
-                && !name.ends_with(".sha256")
-                && !name.ends_with(".sig")
-                && name.contains(os_kw)
-                && (name.contains(arch_kw) || name.contains(arch_alt))
+            let name = a["name"].as_str()?;
+            let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(".sha256")
+                && !lower.ends_with(".sig")
+                && asset_matches_platform(&lower, os_kw, os_alt, arch_kw, arch_alt)
             {
                 // Prefer API `url` when authenticated (required for private repos), fallback to browser_download_url
                 if token.is_some() {
@@ -378,11 +411,10 @@ fn fetch_github_latest_release() -> Option<GitHubReleaseInfo> {
     });
     let checksum_url = assets.and_then(|arr| {
         arr.iter().find_map(|a| {
-            let name = a["name"].as_str()?.to_ascii_lowercase();
-            if name.contains("lattice")
-                && name.ends_with(".sha256")
-                && name.contains(os_kw)
-                && (name.contains(arch_kw) || name.contains(arch_alt))
+            let name = a["name"].as_str()?;
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".sha256")
+                && asset_matches_platform(&lower, os_kw, os_alt, arch_kw, arch_alt)
             {
                 if token.is_some() {
                     a["url"]
@@ -687,7 +719,27 @@ fn build_from_source(repo_dir: &Path, allow_dirty: bool, dest: &Path) -> Result<
     Ok(())
 }
 
-fn systemd_service_active() -> bool {
+#[cfg(target_os = "macos")]
+fn launchd_service_target() -> String {
+    let uid = unsafe { libc::geteuid() };
+    format!("gui/{uid}/com.lattice.daemon")
+}
+
+#[cfg(target_os = "macos")]
+fn service_active() -> bool {
+    let target = launchd_service_target();
+    Command::new("launchctl")
+        .args(["print", &target])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn service_active() -> bool {
     Command::new("systemctl")
         .args(["is-active", "--quiet", "lattice.service"])
         .status()
@@ -695,6 +747,23 @@ fn systemd_service_active() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
+fn restart_lattice_service_cmd() -> Result<(), String> {
+    let target = launchd_service_target();
+    let out = Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .output();
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "could not restart launchd service '{target}' via launchctl kickstart -k"
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn restart_lattice_service_cmd() -> Result<(), String> {
     let out = Command::new("sudo")
         .args(["-n", "systemctl", "restart", "lattice.service"])
@@ -765,7 +834,7 @@ pub fn rollback_binary(
     fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     verify_candidate_binary(&staged)?;
     fs::rename(&staged, &target).map_err(|e| format!("atomic rollback rename failed: {e}"))?;
-    if restart_service && systemd_service_active() {
+    if restart_service && service_active() {
         let _ = restart_lattice_service_cmd();
     }
     Ok(format!("rolled back {} from {}", target.display(), bak.display()))
@@ -927,7 +996,7 @@ pub fn perform_upgrade(
     state.rollback_available = bak.exists();
 
     // 4. Restart service + health check + automatic rollback on failure
-    let service_running = opts.restart_service && systemd_service_active();
+    let service_running = opts.restart_service && service_active();
     if service_running {
         state.phase = "restarting".to_string();
         if let Some(rt) = runtime {
@@ -935,35 +1004,66 @@ pub fn perform_upgrade(
         }
 
         if detached_restart {
-            // Spawn a detached watchdog shell using positional argv ("$1", "$2", "$3") — zero string interpolation!
-            let script = "sleep 0.3; \
-                 (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service) && \
-                 ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do \
-                   if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
-                   sleep 0.5; \
-                 done; \
-                 if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
-                   mv -f \"$2\" \"$1\"; \
-                   (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service); \
-                 fi";
             let rt_arg = opts
                 .runtime_dir
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            let _ = Command::new("sh")
-                .args([
-                    "-c",
-                    script,
-                    "--",
-                    &target.display().to_string(),
-                    &bak.display().to_string(),
-                    &rt_arg,
-                ])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            // Spawn a detached watchdog shell using positional argv — zero string interpolation!
+            #[cfg(target_os = "macos")]
+            {
+                let launchd_target = launchd_service_target();
+                let script = "sleep 0.3; \
+                     launchctl kickstart -k \"$4\" && \
+                     ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do \
+                       if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
+                       sleep 0.5; \
+                     done; \
+                     if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
+                       mv -f \"$2\" \"$1\"; \
+                       launchctl kickstart -k \"$4\"; \
+                     fi";
+                let _ = Command::new("sh")
+                    .args([
+                        "-c",
+                        script,
+                        "--",
+                        &target.display().to_string(),
+                        &bak.display().to_string(),
+                        &rt_arg,
+                        &launchd_target,
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let script = "sleep 0.3; \
+                     (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service) && \
+                     ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do \
+                       if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
+                       sleep 0.5; \
+                     done; \
+                     if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
+                       mv -f \"$2\" \"$1\"; \
+                       (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service); \
+                     fi";
+                let _ = Command::new("sh")
+                    .args([
+                        "-c",
+                        script,
+                        "--",
+                        &target.display().to_string(),
+                        &bak.display().to_string(),
+                        &rt_arg,
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
             return state;
         }
 
@@ -993,4 +1093,41 @@ pub fn perform_upgrade(
         rt.update_from_check(state.clone());
     }
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_matches_platform_supports_both_darwin_and_macos_with_sha256() {
+        assert!(asset_matches_platform(
+            "lattice-darwin-arm64",
+            "darwin",
+            "macos",
+            "aarch64",
+            "arm64"
+        ));
+        assert!(asset_matches_platform(
+            "lattice-macos-aarch64.sha256",
+            "darwin",
+            "macos",
+            "aarch64",
+            "arm64"
+        ));
+        assert!(asset_matches_platform(
+            "lattice-macos-x86_64",
+            "darwin",
+            "macos",
+            "x86_64",
+            "amd64"
+        ));
+        assert!(!asset_matches_platform(
+            "lattice-linux-x86_64",
+            "darwin",
+            "macos",
+            "x86_64",
+            "amd64"
+        ));
+    }
 }

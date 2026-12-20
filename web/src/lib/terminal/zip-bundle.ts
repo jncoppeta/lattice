@@ -224,6 +224,10 @@ export async function collectDroppedFiles(dt: DataTransfer): Promise<File[]> {
 	const walk = async (entry: any, prefix: string): Promise<void> => {
 		if (!entry) return;
 		if (entry.isFile) {
+			// Skip macOS Finder metadata files when dragging a folder into Lattice
+			if (prefix && (entry.name === '.DS_Store' || entry.name.startsWith('._'))) {
+				return;
+			}
 			await new Promise<void>((resolve) => {
 				entry.file(
 					(file: File) => {

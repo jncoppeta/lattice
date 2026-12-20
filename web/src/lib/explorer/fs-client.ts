@@ -1,3 +1,4 @@
+import { createPolicyAwareHttpError } from '$lib/mesh-policy';
 import { packFilesToZip } from '$lib/terminal/zip-bundle';
 
 export type FsEntryKind =
@@ -270,17 +271,15 @@ export async function listFsDir(
 		}
 		const body = await res.json().catch(() => ({}));
 		if (!res.ok) {
-			const err = new Error(body?.error || `Failed to list directory (HTTP ${res.status})`) as Error & {
-				code?: string;
-				status?: number;
-				parent?: string | null;
-				path?: string;
-			};
-			err.code = body?.code;
-			err.status = res.status;
-			err.parent = body?.parent ?? null;
-			err.path = body?.path;
-			throw err;
+			throw createPolicyAwareHttpError(
+				res.status,
+				body,
+				`Failed to list directory (HTTP ${res.status})`,
+				{
+					parent: body?.parent ?? null,
+					path: body?.path
+				}
+			);
 		}
 		const decoded = decodeListingBody(body);
 		storeCachedDir(prefix, hidden, decoded, !opts.path ? opts.seatId : undefined);
@@ -350,17 +349,40 @@ export function triggerBrowserDownload(url: string, filename?: string): void {
 	setTimeout(() => a.remove(), 250);
 }
 
+/**
+ * Policy-aware single-file download: requests a short-lived download ticket first so any
+ * HTTP 403 (`files_download=off`) is caught cleanly in JS and surfaced as a crisp toast
+ * instead of navigating the browser to a raw JSON error response.
+ */
+export async function downloadFsFile(
+	prefix: string,
+	filePath: string,
+	filename?: string
+): Promise<void> {
+	const res = await fetch(`${prefix}api/fs/download-ticket`, {
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({ kind: 'file', path: filePath })
+	});
+	if (res.status === 404 || res.status === 405) {
+		// Legacy peer without `/api/fs/download-ticket`: fall back to direct URL
+		triggerBrowserDownload(buildDownloadUrl(prefix, filePath), filename);
+		return;
+	}
+	const body = await res.json().catch(() => ({}));
+	if (!res.ok) {
+		throw createPolicyAwareHttpError(res.status, body, `Download failed (HTTP ${res.status})`);
+	}
+	const url = buildDownloadUrl(prefix, filePath, typeof body?.ticket === 'string' ? body.ticket : undefined);
+	triggerBrowserDownload(url, filename);
+}
+
 export async function triggerZipDownload(
 	prefix: string,
 	paths: string[],
 	archiveName?: string
 ): Promise<void> {
 	if (paths.length === 0) return;
-	if (paths.length <= 8) {
-		const url = buildZipDownloadUrl(prefix, paths, archiveName);
-		triggerBrowserDownload(url, archiveName);
-		return;
-	}
 	const res = await fetch(`${prefix}api/fs/download-zip`, {
 		method: 'POST',
 		headers: { 'content-type': 'application/json' },
@@ -368,7 +390,12 @@ export async function triggerZipDownload(
 	});
 	const body = await res.json().catch(() => ({}));
 	if (!res.ok || !body?.ticket) {
-		throw new Error(body?.error || `ZIP download failed (HTTP ${res.status})`);
+		if (res.status === 404 || res.status === 405) {
+			const url = buildZipDownloadUrl(prefix, paths, archiveName);
+			triggerBrowserDownload(url, archiveName);
+			return;
+		}
+		throw createPolicyAwareHttpError(res.status, body, `ZIP download failed (HTTP ${res.status})`);
 	}
 	const url = buildZipDownloadUrl(prefix, [], archiveName, body.ticket);
 	triggerBrowserDownload(url, archiveName);
@@ -400,7 +427,9 @@ async function uploadSingleFileToDir(
 			signal: opts.signal
 		});
 		const body = await res.json().catch(() => ({}));
-		if (!res.ok) throw new Error(body?.error || `Upload failed (HTTP ${res.status})`);
+		if (!res.ok) {
+			throw createPolicyAwareHttpError(res.status, body, `Upload failed (HTTP ${res.status})`);
+		}
 		opts.onBytes?.(total, total);
 		return body;
 	}
@@ -420,7 +449,11 @@ async function uploadSingleFileToDir(
 	});
 	const startBody = await startRes.json().catch(() => ({}));
 	if (!startRes.ok || !startBody?.upload_id) {
-		throw new Error(startBody?.error || `Failed to start upload (HTTP ${startRes.status})`);
+		throw createPolicyAwareHttpError(
+			startRes.status,
+			startBody,
+			`Failed to start upload (HTTP ${startRes.status})`
+		);
 	}
 	const uploadId: string = startBody.upload_id;
 	const serverChunk = Number(startBody.chunk_bytes) || FS_CHUNK_SIZE;
@@ -453,13 +486,20 @@ async function uploadSingleFileToDir(
 						});
 						const putBody = await putRes.json().catch(() => ({}));
 						if (!putRes.ok) {
-							throw new Error(putBody?.error || `Chunk upload failed (HTTP ${putRes.status})`);
+							const chunkErr = createPolicyAwareHttpError(
+								putRes.status,
+								putBody,
+								`Chunk upload failed (HTTP ${putRes.status})`
+							);
+							if (putRes.status === 403) throw chunkErr;
+							throw chunkErr;
 						}
 						lastErr = null;
 						break;
 					} catch (e) {
 						if (opts.signal?.aborted) throw e;
 						lastErr = e instanceof Error ? e : new Error(String(e));
+						if ((e as { status?: number })?.status === 403) throw lastErr;
 						if (attempt < 2) await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
 					}
 				}
@@ -475,7 +515,13 @@ async function uploadSingleFileToDir(
 			signal: opts.signal
 		});
 		const finBody = await finRes.json().catch(() => ({}));
-		if (!finRes.ok) throw new Error(finBody?.error || `Finalize upload failed (HTTP ${finRes.status})`);
+		if (!finRes.ok) {
+			throw createPolicyAwareHttpError(
+				finRes.status,
+				finBody,
+				`Finalize upload failed (HTTP ${finRes.status})`
+			);
+		}
 		return finBody;
 	} catch (err) {
 		void fetch(`${prefix}api/fs/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
@@ -586,7 +632,7 @@ export async function mkdirFs(prefix: string, dir: string, name: string): Promis
 		body: JSON.stringify({ dir, name })
 	});
 	const body = await res.json().catch(() => ({}));
-	if (!res.ok) throw new Error(body?.error || `Create folder failed (HTTP ${res.status})`);
+	if (!res.ok) throw createPolicyAwareHttpError(res.status, body, `Create folder failed (HTTP ${res.status})`);
 	invalidateFsDirCache(prefix, dir);
 	return body.entry as FsEntry;
 }
@@ -598,7 +644,7 @@ export async function renameFs(prefix: string, srcPath: string, newName: string)
 		body: JSON.stringify({ path: srcPath, new_name: newName })
 	});
 	const body = await res.json().catch(() => ({}));
-	if (!res.ok) throw new Error(body?.error || `Rename failed (HTTP ${res.status})`);
+	if (!res.ok) throw createPolicyAwareHttpError(res.status, body, `Rename failed (HTTP ${res.status})`);
 	const parentDir = srcPath.slice(0, srcPath.lastIndexOf('/')) || '/';
 	invalidateFsDirCache(prefix, parentDir);
 	return body.entry as FsEntry;
@@ -615,7 +661,7 @@ export async function deleteFs(
 		body: JSON.stringify({ paths, recursive })
 	});
 	const body = await res.json().catch(() => ({}));
-	if (!res.ok) throw new Error(body?.error || `Delete failed (HTTP ${res.status})`);
+	if (!res.ok) throw createPolicyAwareHttpError(res.status, body, `Delete failed (HTTP ${res.status})`);
 	for (const p of paths) {
 		const parentDir = p.slice(0, p.lastIndexOf('/')) || '/';
 		invalidateFsDirCache(prefix, parentDir);

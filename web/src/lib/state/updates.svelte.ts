@@ -1,3 +1,5 @@
+import { hardReloadApp } from '$lib/reload';
+
 export interface WebUpdateInfo {
 	currentVersion: string;
 	revision: string | null;
@@ -70,6 +72,7 @@ class UpdatesStore {
 	installingTarget = $state<'web' | 'cli' | null>(null);
 	actionError = $state<string | null>(null);
 	readyToReload = $state(false);
+	reloading = $state(false);
 
 	private loadedOnce = false;
 	private deferredTimer: ReturnType<typeof setTimeout> | null = null;
@@ -84,7 +87,24 @@ class UpdatesStore {
 	}
 
 	get hasAttention(): boolean {
-		return this.readyToReload || this.unreadCount > 0 || this.hasUpdate;
+		return this.readyToReload || this.reloading || this.unreadCount > 0 || this.hasUpdate;
+	}
+
+	async reloadNow(): Promise<void> {
+		this.reloading = true;
+		await hardReloadApp({ force: true, waitForHealth: true });
+	}
+
+	private triggerAutoReload(): void {
+		this.readyToReload = true;
+		this.reloading = true;
+		this.installingTarget = null;
+		this.stopInstallPoll();
+		void hardReloadApp({ delayMs: 450, waitForHealth: true }).then((started) => {
+			if (!started) {
+				this.reloading = false;
+			}
+		});
 	}
 
 	ensureLoaded(delayMs = 2500) {
@@ -123,7 +143,11 @@ class UpdatesStore {
 			this.snapshot = data;
 			if (data.install?.active) {
 				this.installingTarget = data.install.target;
-				this.startInstallPoll(data.web?.revision || null);
+				this.startInstallPoll(
+					data.web?.revision || null,
+					data.web?.currentVersion || null,
+					data.install.target || 'web'
+				);
 			} else if (this.installingTarget && !data.install?.active) {
 				this.installingTarget = null;
 				this.stopInstallPoll();
@@ -177,8 +201,26 @@ class UpdatesStore {
 	async install(target: 'web' | 'cli'): Promise<boolean> {
 		if (typeof window === 'undefined') return false;
 		this.actionError = null;
+		this.readyToReload = false;
+		this.reloading = false;
 		this.installingTarget = target;
 		const prevWebRev = this.snapshot?.web?.revision || null;
+		const prevWebVersion = this.snapshot?.web?.currentVersion || null;
+		if (this.snapshot) {
+			this.snapshot = {
+				...this.snapshot,
+				install: {
+					active: true,
+					target,
+					phase: target === 'web' ? 'pulling' : 'installing',
+					message:
+						target === 'web' ? 'Updating Lattice Web UI…' : 'Updating Lattice CLI…',
+					error: null,
+					startedAt: new Date().toISOString(),
+					finishedAt: null
+				}
+			};
+		}
 		try {
 			const res = await fetch('/api/updates/install', {
 				method: 'POST',
@@ -191,6 +233,12 @@ class UpdatesStore {
 			const body = await res.json().catch(() => ({}));
 			if (!res.ok || body?.ok === false) {
 				this.installingTarget = null;
+				if (this.snapshot) {
+					this.snapshot = {
+						...this.snapshot,
+						install: { ...this.snapshot.install, active: false, phase: 'failed' }
+					};
+				}
 				this.actionError = body?.error || body?.blocked_reason || `Update failed (${res.status})`;
 				return false;
 			}
@@ -198,7 +246,7 @@ class UpdatesStore {
 				this.snapshot = { ...this.snapshot, install: body.install };
 			}
 			if (res.status === 202 || body?.install?.active) {
-				this.startInstallPoll(prevWebRev);
+				this.startInstallPoll(prevWebRev, prevWebVersion, target);
 			} else {
 				this.installingTarget = null;
 				await this.checkNow();
@@ -211,13 +259,18 @@ class UpdatesStore {
 		}
 	}
 
-	private startInstallPoll(prevWebRev: string | null) {
+	private startInstallPoll(
+		prevWebRev: string | null,
+		prevWebVersion: string | null = null,
+		target: 'web' | 'cli' = 'web'
+	) {
 		this.stopInstallPoll();
 		let sawDisconnect = false;
+		let sawRestarting = false;
 		let attempts = 0;
 		this.pollTimer = setInterval(async () => {
 			attempts += 1;
-			if (attempts > 120) {
+			if (attempts > 180) {
 				this.stopInstallPoll();
 				this.installingTarget = null;
 				return;
@@ -231,21 +284,24 @@ class UpdatesStore {
 				const data = (await res.json()) as UpdatesSnapshot;
 				this.snapshot = data;
 				const phase = data.install?.phase;
-				if (sawDisconnect && !data.install?.active) {
-					this.stopInstallPoll();
-					this.installingTarget = null;
-					this.readyToReload = true;
-					return;
+				if (phase === 'restarting') {
+					sawRestarting = true;
 				}
-				if (
-					prevWebRev &&
-					data.web?.revision &&
-					data.web.revision !== prevWebRev &&
-					!data.install?.active
-				) {
-					this.stopInstallPoll();
-					this.installingTarget = null;
-					this.readyToReload = true;
+				const webUpdated = Boolean(
+					!data.install?.active &&
+						((prevWebRev && data.web?.revision && data.web.revision !== prevWebRev) ||
+							(prevWebVersion &&
+								data.web?.currentVersion &&
+								data.web.currentVersion !== prevWebVersion))
+				);
+				if ((sawDisconnect || sawRestarting) && !data.install?.active) {
+					if (target === 'web' || webUpdated) {
+						this.triggerAutoReload();
+						return;
+					}
+				}
+				if (webUpdated) {
+					this.triggerAutoReload();
 					return;
 				}
 				if (!data.install?.active && (phase === 'failed' || phase === 'up_to_date' || phase === 'idle')) {
@@ -253,13 +309,15 @@ class UpdatesStore {
 					this.installingTarget = null;
 					if (phase === 'failed' && data.install?.error) {
 						this.actionError = data.install.error;
+					} else if (target === 'web' && phase === 'up_to_date') {
+						this.triggerAutoReload();
 					}
 				}
 			} catch {
 				// Server is mid-restart — keep polling until it comes back up
 				sawDisconnect = true;
 			}
-		}, 1500);
+		}, 1200);
 	}
 
 	private stopInstallPoll() {

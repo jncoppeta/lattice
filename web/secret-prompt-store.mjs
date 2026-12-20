@@ -14,8 +14,10 @@
  *   dismisses the modal across all connected browsers.
  */
 
+import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import path from 'node:path'
 
 export const MAX_PENDING_PROMPTS = 16
 export const MAX_SECRET_BYTES = 4096
@@ -38,16 +40,38 @@ function cleanSingleLine(raw, maxLen) {
 	return cleanText(raw, maxLen).replace(/\n+/g, ' ').trim().slice(0, maxLen)
 }
 
+export function parseDarwinPsComm(stdout) {
+	const raw = cleanSingleLine(String(stdout || ''), 256)
+	if (!raw) return null
+	const base = path.basename(raw.replace(/^-/, ''))
+	return cleanSingleLine(base, 64) || null
+}
+
 function readProcessComm(pid) {
 	const num = Number(pid)
 	if (!Number.isInteger(num) || num <= 1) return null
-	try {
-		const raw = fs.readFileSync(`/proc/${num}/comm`, 'utf8')
-		const trimmed = cleanSingleLine(raw, 64)
-		return trimmed || null
-	} catch {
-		return null
+	if (process.platform === 'linux') {
+		try {
+			const raw = fs.readFileSync(`/proc/${num}/comm`, 'utf8')
+			const trimmed = cleanSingleLine(raw, 64)
+			return trimmed || null
+		} catch {
+			return null
+		}
 	}
+	if (process.platform === 'darwin') {
+		try {
+			const raw = execFileSync('/bin/ps', ['-p', String(num), '-o', 'comm='], {
+				encoding: 'utf8',
+				timeout: 1000,
+				stdio: ['ignore', 'pipe', 'ignore']
+			})
+			return parseDarwinPsComm(raw)
+		} catch {
+			return null
+		}
+	}
+	return null
 }
 
 function normalizeKind(raw) {

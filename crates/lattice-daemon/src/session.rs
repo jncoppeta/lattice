@@ -262,7 +262,29 @@ pub fn ensure_default(data_dir: &Path, cwd: &Path) -> SessionDoc {
     doc
 }
 
-pub fn restore(data_dir: &Path, pty: &PtyManager, cwd: &Path) {
+fn pane_spawn_env(runtime_dir: &Path, pane: &Pane) -> HashMap<String, String> {
+    let bus_sock = runtime_dir.join("bus.sock");
+    let ctrl_sock = runtime_dir.join("control.sock");
+    let mut env = HashMap::new();
+    env.insert("LATTICE_ENV".to_string(), "1".to_string());
+    env.insert("LATTICE_SEAT_ID".to_string(), pane.seat_id.clone());
+    env.insert("LATTICE_PANE_ID".to_string(), pane.id.clone());
+    env.insert(
+        "LATTICE_RUNTIME_DIR".to_string(),
+        runtime_dir.display().to_string(),
+    );
+    env.insert(
+        "LATTICE_BUS_SOCKET".to_string(),
+        bus_sock.display().to_string(),
+    );
+    env.insert(
+        "LATTICE_SOCKET_PATH".to_string(),
+        ctrl_sock.display().to_string(),
+    );
+    env
+}
+
+pub fn restore(data_dir: &Path, runtime_dir: &Path, pty: &PtyManager, cwd: &Path) {
     let doc = ensure_default(data_dir, cwd);
     for workspace in &doc.workspaces {
         for tab in &workspace.tabs {
@@ -279,7 +301,7 @@ pub fn restore(data_dir: &Path, pty: &PtyManager, cwd: &Path) {
                     cwd: PathBuf::from(&cwd),
                     cols: 100,
                     rows: 30,
-                    env: Default::default(),
+                    env: pane_spawn_env(runtime_dir, pane),
                     env_remove: Vec::new(),
                 };
                 if pty.spawn(spec).is_ok() && !pane.screen.is_empty() {
@@ -290,7 +312,13 @@ pub fn restore(data_dir: &Path, pty: &PtyManager, cwd: &Path) {
     }
 }
 
-pub fn open_workspace(data_dir: &Path, pty: &PtyManager, name: &str, cwd: &str) -> Value {
+pub fn open_workspace(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    pty: &PtyManager,
+    name: &str,
+    cwd: &str,
+) -> Value {
     let mut doc = load(data_dir);
     let ids: Vec<String> = doc.workspaces.iter().map(|w| w.id.clone()).collect();
     let id = next_unique_id("w", &ids, &doc.retired_ids);
@@ -311,7 +339,7 @@ pub fn open_workspace(data_dir: &Path, pty: &PtyManager, name: &str, cwd: &str) 
     let first_pane = workspace.tabs.first().and_then(|t| t.panes.first());
     let pane_id = first_pane.map(|p| p.id.clone());
     let seat_id = first_pane.map(|p| p.seat_id.clone());
-    let pid = spawn_new_panes(pty, &workspace.tabs);
+    let pid = spawn_new_panes(pty, runtime_dir, &workspace.tabs);
     doc.workspaces.push(workspace);
     save(data_dir, &doc);
     json!({
@@ -325,6 +353,7 @@ pub fn open_workspace(data_dir: &Path, pty: &PtyManager, name: &str, cwd: &str) 
 
 pub fn open_tab(
     data_dir: &Path,
+    runtime_dir: &Path,
     pty: &PtyManager,
     workspace_id: &str,
     name: &str,
@@ -361,7 +390,7 @@ pub fn open_tab(
     let seat_id = panes.first().map(|p| p.seat_id.clone());
     workspace.tabs.push(tab);
     workspace.active_tab = workspace.tabs.len() - 1;
-    let pid = spawn_panes(pty, &panes);
+    let pid = spawn_panes(pty, runtime_dir, &panes);
     save(data_dir, &doc);
     Ok(json!({
         "tab_id": tab_id,
@@ -373,6 +402,7 @@ pub fn open_tab(
 
 pub fn open_pane(
     data_dir: &Path,
+    runtime_dir: &Path,
     pty: &PtyManager,
     workspace_id: &str,
     tab_id: &str,
@@ -403,7 +433,7 @@ pub fn open_pane(
     );
     let seat_id = pane.seat_id.clone();
     let pane_id = pane.id.clone();
-    let pid = spawn_panes(pty, &[pane.clone()]);
+    let pid = spawn_panes(pty, runtime_dir, &[pane.clone()]);
     tab.panes.push(pane);
     tab.focused = tab.panes.len() - 1;
     save(data_dir, &doc);
@@ -411,7 +441,12 @@ pub fn open_pane(
 }
 
 /// Respawns a dead/exited pane's PTY in-place while preserving its immutable `pane_id` and `seat_id`.
-pub fn respawn_pane(data_dir: &Path, pty: &PtyManager, target: &str) -> Result<Value, String> {
+pub fn respawn_pane(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    pty: &PtyManager,
+    target: &str,
+) -> Result<Value, String> {
     let doc = load(data_dir);
     let resolved = resolve_target(&doc, target)
         .ok_or_else(|| format!("pane target '{target}' not found"))?;
@@ -436,7 +471,7 @@ pub fn respawn_pane(data_dir: &Path, pty: &PtyManager, target: &str) -> Result<V
         cwd: PathBuf::from(&cwd),
         cols: 100,
         rows: 30,
-        env: Default::default(),
+        env: pane_spawn_env(runtime_dir, &pane),
         env_remove: Vec::new(),
     };
     let pid = pty.spawn(spec).map_err(|e| e.to_string())?;
@@ -613,10 +648,10 @@ fn all_seat_ids(doc: &SessionDoc) -> Vec<String> {
         .collect()
 }
 
-fn spawn_new_panes(pty: &PtyManager, tabs: &[Tab]) -> Option<u32> {
+fn spawn_new_panes(pty: &PtyManager, runtime_dir: &Path, tabs: &[Tab]) -> Option<u32> {
     let mut first_pid = None;
     for tab in tabs {
-        let pid = spawn_panes(pty, &tab.panes);
+        let pid = spawn_panes(pty, runtime_dir, &tab.panes);
         if first_pid.is_none() {
             first_pid = pid;
         }
@@ -624,19 +659,10 @@ fn spawn_new_panes(pty: &PtyManager, tabs: &[Tab]) -> Option<u32> {
     first_pid
 }
 
-fn spawn_panes(pty: &PtyManager, panes: &[Pane]) -> Option<u32> {
-    let runtime_dir = lattice_ipc::default_runtime_dir();
-    let bus_sock = runtime_dir.join("bus.sock");
-    let ctrl_sock = runtime_dir.join("control.sock");
+fn spawn_panes(pty: &PtyManager, runtime_dir: &Path, panes: &[Pane]) -> Option<u32> {
     let mut first_pid = None;
     for pane in panes {
-        let mut env = std::collections::HashMap::new();
-        env.insert("LATTICE_ENV".to_string(), "1".to_string());
-        env.insert("LATTICE_SEAT_ID".to_string(), pane.seat_id.clone());
-        env.insert("LATTICE_PANE_ID".to_string(), pane.id.clone());
-        env.insert("LATTICE_RUNTIME_DIR".to_string(), runtime_dir.display().to_string());
-        env.insert("LATTICE_BUS_SOCKET".to_string(), bus_sock.display().to_string());
-        env.insert("LATTICE_SOCKET_PATH".to_string(), ctrl_sock.display().to_string());
+        let env = pane_spawn_env(runtime_dir, pane);
         let spec = PtySpawnSpec {
             seat_id: pane.seat_id.clone(),
             program: pane.program.clone(),
@@ -1101,7 +1127,12 @@ pub fn move_workspace(data_dir: &Path, workspace_id: &str, direction: &str) -> R
     Ok(json!({ "ok": true, "workspace_id": workspace_id, "index": next }))
 }
 
-pub fn close_workspace(data_dir: &Path, pty: &PtyManager, workspace_id: &str) -> Result<Value, String> {
+pub fn close_workspace(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    pty: &PtyManager,
+    workspace_id: &str,
+) -> Result<Value, String> {
     let mut doc = load(data_dir);
     let idx = doc
         .workspaces
@@ -1141,7 +1172,7 @@ pub fn close_workspace(data_dir: &Path, pty: &PtyManager, workspace_id: &str) ->
             active_tab: 0,
             tabs: vec![tab],
         };
-        spawn_new_panes(pty, &ws.tabs);
+        spawn_new_panes(pty, runtime_dir, &ws.tabs);
         doc.workspaces.push(ws);
         save(data_dir, &doc);
         return Ok(json!({
@@ -1245,6 +1276,7 @@ pub fn move_tab(
 
 pub fn close_tab(
     data_dir: &Path,
+    runtime_dir: &Path,
     pty: &PtyManager,
     workspace_id: &str,
     tab_id: &str,
@@ -1283,7 +1315,7 @@ pub fn close_tab(
         let fresh = new_tab(&doc, &ws_cwd);
         let fresh_tab_id = fresh.id.clone();
         let fresh_seat_id = fresh.panes.first().map(|p| p.seat_id.clone());
-        spawn_panes(pty, &fresh.panes);
+        spawn_panes(pty, runtime_dir, &fresh.panes);
         doc.workspaces[ws_idx].tabs.push(fresh);
         doc.workspaces[ws_idx].active_tab = 0;
         save(data_dir, &doc);
@@ -1367,7 +1399,12 @@ pub fn focus_pane(
     Ok(json!({ "ok": true, "workspace_id": workspace_id }))
 }
 
-pub fn close_pane(data_dir: &Path, pty: &PtyManager, target: &str) -> Result<Value, String> {
+pub fn close_pane(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    pty: &PtyManager,
+    target: &str,
+) -> Result<Value, String> {
     let mut doc = load(data_dir);
     let resolved = resolve_target(&doc, target)
         .ok_or_else(|| format!("pane target '{target}' not found"))?;
@@ -1400,7 +1437,7 @@ pub fn close_pane(data_dir: &Path, pty: &PtyManager, target: &str) -> Result<Val
             let fresh = pane_from(&pane_ids, &seat_ids, &doc.retired_ids, &cwd, "");
             let fresh_pane_id = fresh.id.clone();
             let fresh_seat_id = fresh.seat_id.clone();
-            spawn_panes(pty, &[fresh.clone()]);
+            spawn_panes(pty, runtime_dir, &[fresh.clone()]);
             doc.workspaces[ws_idx].tabs[tab_idx].panes.push(fresh);
             doc.workspaces[ws_idx].tabs[tab_idx].focused = 0;
             save(data_dir, &doc);
@@ -1415,7 +1452,7 @@ pub fn close_pane(data_dir: &Path, pty: &PtyManager, target: &str) -> Result<Val
                 "respawned_seat_id": fresh_seat_id,
             }));
         }
-        return close_tab(data_dir, pty, &resolved.workspace_id, &resolved.tab_id);
+        return close_tab(data_dir, runtime_dir, pty, &resolved.workspace_id, &resolved.tab_id);
     }
     let panes = &mut doc.workspaces[ws_idx].tabs[tab_idx].panes;
     let p_idx = panes
@@ -1593,20 +1630,20 @@ mod tests {
         let seat0 = doc0.workspaces[0].tabs[0].panes[0].seat_id.clone();
 
         // 1) Closing the ONLY pane keeps same workspace & tab, creates fresh blank pane!
-        let r_pane = close_pane(&tmp, &pty, &format!("{ws0}:{tab0}:{pane0}")).unwrap();
+        let r_pane = close_pane(&tmp, &tmp, &pty, &format!("{ws0}:{tab0}:{pane0}")).unwrap();
         assert_eq!(r_pane["respawned"], json!(true));
         assert_eq!(r_pane["respawned_workspace_id"], json!(ws0));
         assert_eq!(r_pane["respawned_tab_id"], json!(tab0));
         assert_ne!(r_pane["respawned_seat_id"].as_str().unwrap(), seat0);
 
         // 2) Closing the ONLY tab keeps same workspace, creates fresh blank tab!
-        let r_tab = close_tab(&tmp, &pty, &ws0, &tab0).unwrap();
+        let r_tab = close_tab(&tmp, &tmp, &pty, &ws0, &tab0).unwrap();
         assert_eq!(r_tab["respawned"], json!(true));
         assert_eq!(r_tab["respawned_workspace_id"], json!(ws0));
         assert_ne!(r_tab["respawned_tab_id"].as_str().unwrap(), tab0);
 
         // 3) Closing the ONLY workspace creates a fresh blank workspace!
-        let r_ws = close_workspace(&tmp, &pty, &ws0).unwrap();
+        let r_ws = close_workspace(&tmp, &tmp, &pty, &ws0).unwrap();
         assert_eq!(r_ws["respawned"], json!(true));
         let new_ws = r_ws["respawned_workspace_id"].as_str().unwrap();
         assert_ne!(new_ws, ws0);
@@ -1629,15 +1666,16 @@ mod tests {
         let pty = PtyManager::new();
 
         // 1) open_workspace, open_tab, open_pane all return integer pid (> 1)
-        let ws_res = open_workspace(&tmp, &pty, "perf-ws", &tmp.display().to_string());
+        let ws_res = open_workspace(&tmp, &tmp, &pty, "perf-ws", &tmp.display().to_string());
         let ws_id = ws_res["workspace_id"].as_str().unwrap().to_string();
         assert!(ws_res["pid"].as_u64().is_some_and(|pid| pid > 1));
 
-        let tab_res = open_tab(&tmp, &pty, &ws_id, "perf-tab", "sh").unwrap();
+        let tab_res = open_tab(&tmp, &tmp, &pty, &ws_id, "perf-tab", "sh").unwrap();
         let tab_id = tab_res["tab_id"].as_str().unwrap().to_string();
         assert!(tab_res["pid"].as_u64().is_some_and(|pid| pid > 1));
 
-        let pane_res = open_pane(&tmp, &pty, &ws_id, &tab_id, &tmp.display().to_string(), "sh").unwrap();
+        let pane_res =
+            open_pane(&tmp, &tmp, &pty, &ws_id, &tab_id, &tmp.display().to_string(), "sh").unwrap();
         let seat_id = pane_res["seat_id"].as_str().unwrap().to_string();
         assert!(pane_res["pid"].as_u64().is_some_and(|pid| pid > 1));
 

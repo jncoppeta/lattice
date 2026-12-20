@@ -918,8 +918,108 @@ export class LatticeStore {
 		return `${prefix}-${Date.now()}-${this.seq}`;
 	}
 
+	nodePolicies = $state<Record<string, Record<string, boolean>>>({});
+	private nodePoliciesFetchedAt = 0;
+	private nodePoliciesInFlight: Promise<void> | null = null;
+
 	computerById(computerId: string): Computer | undefined {
 		return this.computers.find((c) => c.id === computerId);
+	}
+
+	getNodePolicy(computerId?: string): Record<string, boolean> | null {
+		const cid = computerId || 'local';
+		if (this.nodePolicies[cid]) return this.nodePolicies[cid];
+		const comp = this.computerById(cid);
+		if (comp?.machineId && this.nodePolicies[comp.machineId]) {
+			return this.nodePolicies[comp.machineId];
+		}
+		return null;
+	}
+
+	isFeatureAllowed(computerId: string | undefined, key: string): boolean {
+		const pol = this.getNodePolicy(computerId);
+		if (!pol || typeof pol[key] !== 'boolean') return true;
+		return pol[key];
+	}
+
+	recordPolicyDenied(computerId: string | undefined, policyKey: string): void {
+		if (!policyKey) return;
+		const cid = computerId || 'local';
+		const prev = this.nodePolicies[cid] || {};
+		const next: Record<string, Record<string, boolean>> = {
+			...this.nodePolicies,
+			[cid]: { ...prev, [policyKey]: false }
+		};
+		const comp = this.computerById(cid);
+		if (comp?.machineId) {
+			next[comp.machineId] = { ...(this.nodePolicies[comp.machineId] || {}), [policyKey]: false };
+		}
+		this.nodePolicies = next;
+	}
+
+	applyPolicyOverview(
+		nodes: Array<{
+			id?: string;
+			machine_id?: string | null;
+			online?: boolean;
+			policy?: Record<string, boolean> | null;
+			entries?: Array<{ key?: string; enabled?: boolean }>;
+		}>
+	): void {
+		if (!Array.isArray(nodes)) return;
+		const next: Record<string, Record<string, boolean>> = { ...this.nodePolicies };
+		for (const node of nodes) {
+			if (!node || !node.id || node.online === false) continue;
+			const map: Record<string, boolean> = {};
+			if (node.policy && typeof node.policy === 'object') {
+				for (const [k, v] of Object.entries(node.policy)) {
+					if (typeof v === 'boolean') map[k] = v;
+				}
+			}
+			if (Array.isArray(node.entries)) {
+				for (const e of node.entries) {
+					if (e && typeof e.key === 'string' && typeof e.enabled === 'boolean' && !(e.key in map)) {
+						map[e.key] = e.enabled;
+					}
+				}
+			}
+			if (Object.keys(map).length > 0) {
+				next[node.id] = map;
+				if (node.machine_id) next[node.machine_id] = map;
+			}
+		}
+		this.nodePolicies = next;
+		this.nodePoliciesFetchedAt = Date.now();
+	}
+
+	async refreshNodePolicies(force = false): Promise<void> {
+		if (!force && this.nodePoliciesFetchedAt > 0 && Date.now() - this.nodePoliciesFetchedAt < 15_000) {
+			return;
+		}
+		if (this.nodePoliciesInFlight) return this.nodePoliciesInFlight;
+		this.nodePoliciesInFlight = (async () => {
+			try {
+				const res = await fetch('/api/policy/overview', { cache: 'no-store' });
+				if (!res.ok) return;
+				const body = (await res.json().catch(() => ({}))) as {
+					nodes?: Array<{
+						id?: string;
+						machine_id?: string | null;
+						online?: boolean;
+						policy?: Record<string, boolean> | null;
+						entries?: Array<{ key?: string; enabled?: boolean }>;
+					}>;
+				};
+				if (Array.isArray(body.nodes)) {
+					this.applyPolicyOverview(body.nodes);
+				}
+			} catch {
+				/* non-fatal background policy refresh */
+			} finally {
+				this.nodePoliciesInFlight = null;
+			}
+		})();
+		return this.nodePoliciesInFlight;
 	}
 
 	scopeWorkspaceId(computerId: string, rawWorkspaceId: string): string {

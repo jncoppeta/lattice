@@ -22,6 +22,7 @@
 		Link2,
 		List,
 		Loader2,
+		Lock,
 		RefreshCw,
 		Search,
 		Terminal,
@@ -36,6 +37,7 @@
 		buildDownloadUrl,
 		buildZipDownloadUrl,
 		deleteFs,
+		downloadFsFile,
 		formatBytes,
 		formatRelativeTime,
 		getCachedFsDir,
@@ -45,12 +47,17 @@
 		mkdirFs,
 		prefetchFsDir,
 		renameFs,
-		triggerBrowserDownload,
 		triggerZipDownload,
 		uploadFilesToDir,
 		type FsEntry,
 		type FsUploadProgress
 	} from '$lib/explorer/fs-client';
+	import {
+		formatPolicyBlockedMessage,
+		isMeshPolicyError,
+		resolveFilePolicySummary
+	} from '$lib/mesh-policy';
+	import { formatPlatformShortcut } from '$lib/platform';
 	import {
 		explorerStore,
 		type ExplorerSortField,
@@ -89,6 +96,23 @@
 	let state: PaneExplorerState = $derived(explorerStore.ensure(pane.id));
 	let prefix = $derived(lattice.apiPrefixFor(ws.computerId));
 	let remoteSeatId = $derived(pane.seat || pane.id);
+	let hostLabel = $derived(lattice.computerById(ws.computerId)?.label ?? lattice.activeComputer.label);
+	let filePolicy = $derived(resolveFilePolicySummary(lattice.getNodePolicy(ws.computerId)));
+	let canBrowse = $derived(filePolicy.canBrowse);
+	let canModify = $derived(filePolicy.canModify);
+	let canUpload = $derived(filePolicy.canUpload);
+	let canDownload = $derived(filePolicy.canDownload);
+	const shortcutEditPath = formatPlatformShortcut('Mod+L');
+	const shortcutToggleHidden = formatPlatformShortcut('Mod+.');
+
+	function handlePolicyOrError(err: unknown, fallback: string) {
+		if (isMeshPolicyError(err)) {
+			lattice.recordPolicyDenied(ws.computerId, err.policyKey);
+			lattice.showToast(formatPolicyBlockedMessage(err.policyKey, { hostLabel, serverMessage: err.message }));
+			return;
+		}
+		lattice.showToast(err instanceof Error ? err.message : fallback);
+	}
 
 	let loading = $state(false);
 	let errorMsg = $state<string | null>(null);
@@ -329,12 +353,24 @@
 		} catch (err) {
 			if (ctrl.signal.aborted || seq !== fetchSeq || !activeVisible) return;
 			const e = err as Error & { parent?: string | null };
+			if (isMeshPolicyError(err)) {
+				lattice.recordPolicyDenied(ws.computerId, err.policyKey);
+				errorMsg = formatPolicyBlockedMessage(err.policyKey, { hostLabel, serverMessage: err.message });
+				errorParent = null;
+				return;
+			}
 			errorMsg = e?.message || 'Failed to read directory';
 			errorParent = e?.parent ?? (targetPath ? targetPath.split('/').slice(0, -1).join('/') || '/' : null);
 		} finally {
 			if (seq === fetchSeq) loading = false;
 		}
 	}
+
+	// Refresh per-node Mesh RBAC file transfer policies whenever explorer opens
+	$effect(() => {
+		if (!activeVisible) return;
+		void lattice.refreshNodePolicies();
+	});
 
 	// Reactively load ONLY when visible & path/hidden/reload changes (0 infinite loops, 0 stale clobber!)
 	$effect(() => {
@@ -474,38 +510,55 @@
 
 	function handleEntryDragStart(entry: FsEntry, e: DragEvent) {
 		if (!e.dataTransfer) return;
-		const safeName = entry.name.replace(/:/g, '_');
-		if (isDirEntry(entry)) {
-			const zipUrl = buildZipDownloadUrl(prefix, [entry.path], `${safeName}.zip`);
-			e.dataTransfer.setData('DownloadURL', `application/zip:${safeName}.zip:${zipUrl}`);
-		} else {
-			const dlUrl = buildDownloadUrl(prefix, entry.path);
-			e.dataTransfer.setData('DownloadURL', `application/octet-stream:${safeName}:${dlUrl}`);
+		if (canDownload) {
+			const safeName = entry.name.replace(/:/g, '_');
+			if (isDirEntry(entry)) {
+				const zipUrl = buildZipDownloadUrl(prefix, [entry.path], `${safeName}.zip`);
+				e.dataTransfer.setData('DownloadURL', `application/zip:${safeName}.zip:${zipUrl}`);
+			} else {
+				const dlUrl = buildDownloadUrl(prefix, entry.path);
+				e.dataTransfer.setData('DownloadURL', `application/octet-stream:${safeName}:${dlUrl}`);
+			}
 		}
 		e.dataTransfer.setData('application/x-lattice-fs-path', entry.path);
 		e.dataTransfer.setData('text/plain', formatTerminalAttachmentPaths([entry.path]).trim());
 		e.dataTransfer.effectAllowed = 'copy';
 	}
 
-	function handleDownloadFile(entry: FsEntry) {
-		const url = buildDownloadUrl(prefix, entry.path);
-		triggerBrowserDownload(url, entry.name);
-		lattice.showToast(`Downloading ${entry.name}`);
+	async function handleDownloadFile(entry: FsEntry) {
+		if (!canDownload) {
+			lattice.showToast(formatPolicyBlockedMessage('files_download', { hostLabel }));
+			return;
+		}
+		try {
+			await downloadFsFile(prefix, entry.path, entry.name);
+			lattice.showToast(`Downloading ${entry.name}`);
+		} catch (err) {
+			handlePolicyOrError(err, 'Download failed');
+		}
 	}
 
 	async function handleDownloadZip(paths: string[], archiveName?: string) {
 		if (paths.length === 0) return;
+		if (!canDownload) {
+			lattice.showToast(formatPolicyBlockedMessage('files_download', { hostLabel }));
+			return;
+		}
 		try {
 			lattice.showToast(`Preparing ZIP (${paths.length} item${paths.length === 1 ? '' : 's'})…`);
 			await triggerZipDownload(prefix, paths, archiveName);
 		} catch (err) {
-			lattice.showToast(err instanceof Error ? err.message : 'ZIP download failed');
+			handlePolicyOrError(err, 'ZIP download failed');
 		}
 	}
 
 	async function runUpload(files: File[], targetDir?: string) {
 		const dest = targetDir || currentPath;
 		if (!dest || files.length === 0) return;
+		if (!canUpload) {
+			lattice.showToast(formatPolicyBlockedMessage('files_upload', { hostLabel }));
+			return;
+		}
 		uploadAbort?.abort();
 		const ctrl = new AbortController();
 		uploadAbort = ctrl;
@@ -523,7 +576,7 @@
 			await loadDirectory(currentPath, { silent: true, skipEtag: true });
 		} catch (err) {
 			if (!ctrl.signal.aborted) {
-				lattice.showToast(err instanceof Error ? err.message : 'Upload failed');
+				handlePolicyOrError(err, 'Upload failed');
 			}
 		} finally {
 			if (uploadAbort === ctrl) {
@@ -537,6 +590,10 @@
 
 	function promptNewFolder() {
 		if (!currentPath) return;
+		if (!canModify) {
+			lattice.showToast(formatPolicyBlockedMessage('files_write', { hostLabel }));
+			return;
+		}
 		lattice.openPromptDialog({
 			title: 'New folder',
 			label: 'Folder name',
@@ -549,13 +606,17 @@
 					lattice.showToast(`Created folder ${name}`);
 					await loadDirectory(currentPath, { silent: true, skipEtag: true });
 				} catch (err) {
-					lattice.showToast(err instanceof Error ? err.message : 'Failed to create folder');
+					handlePolicyOrError(err, 'Failed to create folder');
 				}
 			}
 		});
 	}
 
 	function promptRenameEntry(entry: FsEntry) {
+		if (!canModify) {
+			lattice.showToast(formatPolicyBlockedMessage('files_write', { hostLabel }));
+			return;
+		}
 		lattice.openPromptDialog({
 			title: isDirEntry(entry) ? 'Rename folder' : 'Rename file',
 			label: 'New name',
@@ -567,7 +628,7 @@
 					lattice.showToast(`Renamed to ${next}`);
 					await loadDirectory(currentPath, { silent: true, skipEtag: true });
 				} catch (err) {
-					lattice.showToast(err instanceof Error ? err.message : 'Rename failed');
+					handlePolicyOrError(err, 'Rename failed');
 				}
 			}
 		});
@@ -575,13 +636,17 @@
 
 	function promptDeletePaths(paths: string[], label: string) {
 		if (paths.length === 0) return;
+		if (!canModify) {
+			lattice.showToast(formatPolicyBlockedMessage('files_write', { hostLabel }));
+			return;
+		}
 		lattice.openPromptDialog({
 			mode: 'confirm',
 			danger: true,
 			title: paths.length === 1 ? `Delete ${label}?` : `Delete ${paths.length} items?`,
 			label: `Delete ${label}`,
 			value: 'confirm',
-			description: `This permanently deletes ${paths.length === 1 ? label : `${paths.length} selected items`} on ${lattice.computerById(ws.computerId)?.label ?? lattice.activeComputer.label}.`,
+			description: `This permanently deletes ${paths.length === 1 ? label : `${paths.length} selected items`} on ${hostLabel}.`,
 			confirmLabel: 'Delete',
 			onConfirm: async () => {
 				try {
@@ -591,7 +656,7 @@
 					else lattice.showToast(`Deleted ${res.deleted.length} item${res.deleted.length === 1 ? '' : 's'}`);
 					await loadDirectory(currentPath, { silent: true, skipEtag: true });
 				} catch (err) {
-					lattice.showToast(err instanceof Error ? err.message : 'Delete failed');
+					handlePolicyOrError(err, 'Delete failed');
 				}
 			}
 		});
@@ -608,8 +673,11 @@
 
 	function handleEntryMenu(entry: FsEntry, e: MouseEvent) {
 		openFsEntryMenu(e, entry, {
+			canUpload,
+			canDownload,
+			canModify,
 			onOpen: () => navigateTo(entry.path),
-			onDownload: () => handleDownloadFile(entry),
+			onDownload: () => void handleDownloadFile(entry),
 			onDownloadZip: () => void handleDownloadZip([entry.path], `${entry.name}.zip`),
 			onInsertPath: () => onInsertPath([entry.path]),
 			onCopyPath: () => copyPathText(entry.path),
@@ -626,6 +694,8 @@
 	function handleBackgroundMenu(e: MouseEvent) {
 		openFsBackgroundMenu(e, currentPath || '/', {
 			showHidden: state.showHidden,
+			canUpload,
+			canModify,
 			onNewFolder: promptNewFolder,
 			onUploadFiles: () => {
 				uploadDestOverride = null;
@@ -696,7 +766,8 @@
 				},
 				{
 					id: 'mob-upload-folder',
-					label: 'Upload folder…',
+					label: canUpload ? 'Upload folder…' : 'Upload folder (locked)',
+					disabled: !canUpload,
 					dividerBefore: true,
 					onSelect: () => {
 						uploadDestOverride = null;
@@ -936,7 +1007,7 @@
 					if (e.target === e.currentTarget) startPathEdit();
 				}}
 				data-explorer-breadcrumbs
-				title="Click empty space or press Ctrl+L to edit path"
+				title="Click empty space or press {shortcutEditPath} to edit path"
 				class="flex h-7 min-w-0 flex-1 cursor-text items-center gap-0.5 overflow-x-auto rounded border border-border-subtle bg-canvas/70 px-1.5 font-mono text-[11px] whitespace-nowrap sm:h-6"
 			>
 				{#each breadcrumbs as seg, i (seg.path)}
@@ -1037,7 +1108,7 @@
 				type="button"
 				onclick={toggleHidden}
 				data-explorer-hidden-toggle
-				title={state.showHidden ? 'Hide dotfiles (Ctrl+.)' : 'Show hidden files (Ctrl+.)'}
+				title={state.showHidden ? `Hide dotfiles (${shortcutToggleHidden})` : `Show hidden files (${shortcutToggleHidden})`}
 				aria-label="Toggle hidden files"
 				aria-pressed={state.showHidden}
 				class="hidden h-6 items-center gap-1 rounded px-1.5 text-[11px] transition-colors sm:flex {state.showHidden
@@ -1071,44 +1142,111 @@
 
 			<button
 				type="button"
+				disabled={!canUpload}
 				onclick={() => {
+					if (!canUpload) {
+						lattice.showToast(formatPolicyBlockedMessage('files_upload', { hostLabel }));
+						return;
+					}
 					uploadDestOverride = null;
 					uploadFilesInput?.click();
 				}}
 				data-explorer-upload-btn
-				title="Upload files to current folder"
-				class="flex h-7 items-center gap-1 rounded border border-border-strong bg-elevated px-2 text-[11px] font-medium text-ink transition-colors hover:bg-hover sm:h-6"
+				data-policy-locked={!canUpload ? 'files_upload' : undefined}
+				title={canUpload
+					? 'Upload files to current folder'
+					: `Uploads locked on ${hostLabel} (files_upload=off)`}
+				class="flex h-7 items-center gap-1 rounded border border-border-strong bg-elevated px-2 text-[11px] font-medium text-ink transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-45 sm:h-6"
 			>
-				<Upload class="h-3 w-3" />
+				{#if canUpload}
+					<Upload class="h-3 w-3" />
+				{:else}
+					<Lock class="h-3 w-3" />
+				{/if}
 				<span>Upload</span>
 			</button>
 
 			<button
 				type="button"
+				disabled={!canUpload}
 				onclick={() => {
+					if (!canUpload) {
+						lattice.showToast(formatPolicyBlockedMessage('files_upload', { hostLabel }));
+						return;
+					}
 					uploadDestOverride = null;
 					uploadFolderInput?.click();
 				}}
 				data-explorer-upload-folder-btn
-				title="Upload entire folder"
+				data-policy-locked={!canUpload ? 'files_upload' : undefined}
+				title={canUpload
+					? 'Upload entire folder'
+					: `Folder uploads locked on ${hostLabel} (files_upload=off)`}
 				aria-label="Upload folder"
-				class="hidden h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink sm:flex"
+				class="hidden h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 sm:flex"
 			>
 				<FolderUp class="h-3.5 w-3.5" />
 			</button>
 
 			<button
 				type="button"
+				disabled={!canModify}
 				onclick={promptNewFolder}
 				data-explorer-mkdir-btn
-				title="New folder"
+				data-policy-locked={!canModify ? 'files_write' : undefined}
+				title={canModify
+					? 'New folder'
+					: `File modifications locked on ${hostLabel} (files_write=off)`}
 				aria-label="New folder"
-				class="flex h-7 w-7 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink sm:h-6 sm:w-6"
+				class="flex h-7 w-7 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 sm:h-6 sm:w-6"
 			>
 				<FolderPlus class="h-3.5 w-3.5" />
 			</button>
 		</div>
 	</div>
+
+	<!-- Directional File Transfer / Explorer Policy Lock Strip -->
+	{#if filePolicy.lockedKeys.length > 0}
+		<div
+			data-explorer-policy-banner
+			class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-status-warn/35 bg-status-warn/10 px-2.5 py-1 text-[10.5px] text-status-warn"
+		>
+			<Lock class="h-3 w-3 shrink-0" />
+			<span class="font-medium">Policy lock on {hostLabel}:</span>
+			{#if !canUpload}
+				<span
+					data-policy-lock-pill="files_upload"
+					class="rounded border border-status-warn/45 bg-canvas/80 px-1.5 py-0.2 font-mono text-[10px]"
+				>
+					Uploads OFF (files_upload)
+				</span>
+			{/if}
+			{#if !canDownload}
+				<span
+					data-policy-lock-pill="files_download"
+					class="rounded border border-status-warn/45 bg-canvas/80 px-1.5 py-0.2 font-mono text-[10px]"
+				>
+					Downloads OFF (files_download)
+				</span>
+			{/if}
+			{#if !canModify}
+				<span
+					data-policy-lock-pill="files_write"
+					class="rounded border border-status-warn/45 bg-canvas/80 px-1.5 py-0.2 font-mono text-[10px]"
+				>
+					Read-only (files_write)
+				</span>
+			{/if}
+			{#if !canBrowse}
+				<span
+					data-policy-lock-pill="files_read"
+					class="rounded border border-status-warn/45 bg-canvas/80 px-1.5 py-0.2 font-mono text-[10px]"
+				>
+					Browse OFF (files_read)
+				</span>
+			{/if}
+		</div>
+	{/if}
 
 	<!-- Selection Action Bar -->
 	{#if selectionActive}
@@ -1125,11 +1263,17 @@
 			<div class="flex shrink-0 items-center gap-1">
 				<button
 					type="button"
+					disabled={!canDownload}
 					onclick={() => void handleDownloadZip(state.selectedPaths, 'lattice-selection.zip')}
 					data-explorer-download-selected
-					class="flex h-6 items-center gap-1 rounded border border-border-strong bg-panel px-2 text-[11px] font-medium text-ink hover:bg-hover"
+					title={canDownload ? 'Download selected as ZIP' : `Downloads locked on ${hostLabel} (files_download=off)`}
+					class="flex h-6 items-center gap-1 rounded border border-border-strong bg-panel px-2 text-[11px] font-medium text-ink hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
 				>
-					<Archive class="h-3 w-3" />
+					{#if canDownload}
+						<Archive class="h-3 w-3" />
+					{:else}
+						<Lock class="h-3 w-3" />
+					{/if}
 					<span>ZIP</span>
 				</button>
 				<button
@@ -1145,8 +1289,10 @@
 				</button>
 				<button
 					type="button"
+					disabled={!canModify}
 					onclick={() => promptDeletePaths(state.selectedPaths, `${state.selectedPaths.length} items`)}
-					class="flex h-6 items-center gap-1 rounded border border-border-subtle bg-panel px-2 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
+					title={canModify ? 'Delete selected items' : `Modifications locked on ${hostLabel} (files_write=off)`}
+					class="flex h-6 items-center gap-1 rounded border border-border-subtle bg-panel px-2 text-[11px] text-ink-muted hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
 				>
 					<Trash2 class="h-3 w-3" />
 					<span class="hidden sm:inline">Delete</span>
@@ -1478,28 +1624,34 @@
 										{#if dirLike}
 											<button
 												type="button"
+												disabled={!canDownload}
 												onclick={(e) => {
 													e.stopPropagation();
 													void handleDownloadZip([entry.path], `${entry.name}.zip`);
 												}}
-												title="Download folder as ZIP"
+												title={canDownload ? 'Download folder as ZIP' : `Downloads locked on ${hostLabel} (files_download=off)`}
 												aria-label="Download {entry.name} as ZIP"
-												class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-elevated hover:text-ink"
+												class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
 											>
 												<Archive class="h-3.5 w-3.5" />
 											</button>
 										{:else}
 											<button
 												type="button"
+												disabled={!canDownload}
 												onclick={(e) => {
 													e.stopPropagation();
-													handleDownloadFile(entry);
+													void handleDownloadFile(entry);
 												}}
-												title="Download file"
+												title={canDownload ? 'Download file' : `Downloads locked on ${hostLabel} (files_download=off)`}
 												aria-label="Download {entry.name}"
-												class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-elevated hover:text-ink"
+												class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
 											>
-												<Download class="h-3.5 w-3.5" />
+												{#if canDownload}
+													<Download class="h-3.5 w-3.5" />
+												{:else}
+													<Lock class="h-3 w-3" />
+												{/if}
 											</button>
 										{/if}
 										<button
@@ -1674,13 +1826,22 @@
 		{#if surfaceDragDepth > 0 && !folderDropTarget}
 			<div
 				data-explorer-drop-overlay
-				class="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-border-strong bg-canvas/90 backdrop-blur-xs"
+				class="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed bg-canvas/90 backdrop-blur-xs {canUpload
+					? 'border-border-strong'
+					: 'border-status-warn/60'}"
 			>
-				<Upload class="h-7 w-7 text-ink" />
-				<p class="text-xs font-medium text-ink">
-					Drop files or folders to upload into
-					<span class="font-mono">{currentPath.split('/').filter(Boolean).pop() || '/'}/</span>
-				</p>
+				{#if canUpload}
+					<Upload class="h-7 w-7 text-ink" />
+					<p class="text-xs font-medium text-ink">
+						Drop files or folders to upload into
+						<span class="font-mono">{currentPath.split('/').filter(Boolean).pop() || '/'}/</span>
+					</p>
+				{:else}
+					<Lock class="h-7 w-7 text-status-warn" />
+					<p class="text-xs font-medium text-status-warn">
+						Uploads locked on {hostLabel} (<span class="font-mono">files_upload=off</span>)
+					</p>
+				{/if}
 			</div>
 		{/if}
 	</div>
@@ -1701,7 +1862,15 @@
 			{/if}
 		</span>
 		<span class="hidden shrink-0 sm:inline">
-			Click file to download · Drag out to save · Drop to upload
+			{#if !canDownload && !canUpload}
+				Transfers locked (files_upload / files_download)
+			{:else if !canDownload}
+				Downloads locked · Drop to upload
+			{:else if !canUpload}
+				Click file to download · Uploads locked
+			{:else}
+				Click file to download · Drag out to save · Drop to upload
+			{/if}
 		</span>
 	</div>
 </div>

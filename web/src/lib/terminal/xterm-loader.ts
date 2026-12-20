@@ -35,7 +35,9 @@ if (typeof window !== 'undefined') {
 	void loadXtermBundle();
 }
 
-const MAX_WARM_WEBGL_CONTEXTS = 8;
+import { isSafariBrowser } from '$lib/platform';
+
+const MAX_WARM_WEBGL_CONTEXTS = isSafariBrowser() ? 4 : 8;
 
 interface WebglPoolEntry {
 	id: string;

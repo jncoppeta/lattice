@@ -329,14 +329,18 @@ export function locateBinary(binary, { env = process.env, home = homedir(), extr
 	const fallbackDirs = [
 		...extraDirs.map((d) => expandHomeDir(d, home)),
 		join(home, '.local', 'bin'),
+		join(home, '.cargo', 'bin'),
 		join(home, '.opencode', 'bin'),
 		join(home, '.grok', 'bin'),
 		join(home, '.kimi-code', 'bin'),
 		join(home, '.bun', 'bin'),
 		join(home, '.npm-global', 'bin'),
+		'/opt/homebrew/bin',
+		'/opt/homebrew/sbin',
 		'/usr/local/bin',
 		'/usr/bin',
-		'/opt/homebrew/bin'
+		'/Applications/Cursor.app/Contents/Resources/app/bin',
+		'/Applications/Antigravity.app/Contents/Resources/app/bin'
 	]
 	const seen = new Set()
 	for (const dir of [...pathParts, ...fallbackDirs]) {
@@ -454,7 +458,17 @@ const claudeProvider = {
 		const out = []
 		for (const h of homes) {
 			const account = claudeAccount(h.config)
-			const file = claudeSignIn(readTextCapped(join(h.dir, '.credentials.json')))
+			let file = claudeSignIn(readTextCapped(join(h.dir, '.credentials.json')))
+			// On macOS, Claude Code stores OAuth credentials in Keychain (`Claude Code-credentials`)
+			if (!file && ctx.platform === 'darwin' && h.source === 'default' && typeof ctx.run === 'function') {
+				const keychainJson = await ctx.run(
+					['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
+					3000
+				)
+				if (keychainJson) {
+					file = claudeSignIn(keychainJson)
+				}
+			}
 			if (file) {
 				out.push({ ...file, account: file.account ?? account, source: h.source })
 			} else {
@@ -1512,8 +1526,11 @@ export function createSystemUsageContext({ home = homedir(), env = process.env, 
 						PATH: [
 							env.PATH || '',
 							join(home, '.local', 'bin'),
+							join(home, '.cargo', 'bin'),
 							join(home, '.opencode', 'bin'),
 							join(home, '.grok', 'bin'),
+							'/opt/homebrew/bin',
+							'/opt/homebrew/sbin',
 							'/usr/local/bin',
 							'/usr/bin'
 						]

@@ -423,7 +423,17 @@ pub fn is_seat_idle(pty: &PtyManager, seat_id: &str, idle_grace_ms: u64) -> bool
 
 // ── 4. Pure-Rust Polling File Watcher & Strict Canonical Path Jail ────────────
 
-const FORBIDDEN_WATCH_ROOTS: &[&str] = &["/proc", "/sys", "/dev", "/etc", "/root"];
+const FORBIDDEN_WATCH_ROOTS: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/root",
+    "/private/etc",
+    "/private/var/root",
+    "/System",
+    "/Library/Keychains",
+];
 const FORBIDDEN_WATCH_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,7 +484,7 @@ fn canonicalize_data_dir(data_dir: &Path) -> PathBuf {
 }
 
 fn forbidden_lattice_dirs(data_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::with_capacity(5);
+    let mut dirs = Vec::with_capacity(6);
     dirs.push(canonicalize_data_dir(data_dir));
     dirs.push(canonicalize_data_dir(&lattice_ipc::tls::default_tls_dir()));
     dirs.push(canonicalize_data_dir(&lattice_ipc::default_runtime_dir()));
@@ -488,11 +498,14 @@ fn forbidden_lattice_dirs(data_dir: &Path) -> Vec<PathBuf> {
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
+        let h = PathBuf::from(home.trim());
         dirs.push(canonicalize_data_dir(
-            &PathBuf::from(home.trim())
-                .join(".config")
-                .join("lattice")
-                .join("tailcat"),
+            &h.join(".config").join("lattice").join("tailcat"),
+        ));
+        dirs.push(canonicalize_data_dir(
+            &h.join("Library")
+                .join("Application Support")
+                .join("Lattice"),
         ));
     }
     dirs
@@ -532,8 +545,13 @@ pub fn validate_watch_path(raw_path: &str, data_dir: &Path) -> Result<PathBuf, S
         return Err("watch_path '/' rejected by path jail".into());
     }
     for root in FORBIDDEN_WATCH_ROOTS {
-        let forbidden = Path::new(root);
-        if canonical == forbidden || canonical.starts_with(forbidden) {
+        let literal = Path::new(root);
+        let resolved = fs::canonicalize(literal).unwrap_or_else(|_| literal.to_path_buf());
+        if canonical == literal
+            || canonical.starts_with(literal)
+            || canonical == resolved
+            || canonical.starts_with(&resolved)
+        {
             return Err(format!(
                 "watch_path '{}' rejected by path jail (forbidden system root '{root}')",
                 canonical.display()

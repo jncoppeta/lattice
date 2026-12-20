@@ -152,13 +152,42 @@ pub fn inspect_change_ref(worktree_path: &Path, base_sha: &str, artifacts_dir: &
 }
 
 fn sanitize_segment(s: &str) -> String {
-    s.chars()
+    let has_upper = s.chars().any(|c| c.is_ascii_uppercase());
+    let lowered: String = s
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
+                c.to_ascii_lowercase()
             } else {
                 '-'
             }
         })
-        .collect()
+        .collect();
+    if has_upper {
+        let hash = lattice_core::sha256_hex(s.as_bytes());
+        format!("{lowered}-{}", &hash[..8])
+    } else {
+        lowered
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_segment_prevents_apfs_case_collisions() {
+        assert_eq!(sanitize_segment("coder-1"), "coder-1");
+        let a = sanitize_segment("AgentA");
+        let b = sanitize_segment("agenta");
+        let c = sanitize_segment("AGENTA");
+        assert_eq!(b, "agenta");
+        assert_eq!(a, a.to_ascii_lowercase());
+        assert_eq!(c, c.to_ascii_lowercase());
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        // Deterministic across calls
+        assert_eq!(a, sanitize_segment("AgentA"));
+    }
 }

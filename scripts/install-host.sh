@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # Install the two Lattice systemd units (lattice.service + lattice-ui.service) and nginx vhost.
-# Run as root after scripts/install.sh.
+# Run as root after scripts/install.sh (Linux only; on macOS use `lattice host start` / launchd).
 set -euo pipefail
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  echo "install-host: macOS does not use systemd." >&2
+  echo "  Start the background host directly with: lattice host start" >&2
+  echo "  Or expose via Tailcat:                   lattice tailcat serve" >&2
+  echo "  For automatic login startup on macOS, install a launchd LaunchAgent (~Library/LaunchAgents)." >&2
+  exit 0
+fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${HOME}/.local/bin/lattice"

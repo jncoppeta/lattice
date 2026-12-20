@@ -8,7 +8,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { defaultRuntimeDir } from './pty-raw.mjs'
-import { resolveLatticeCliBinary } from './tailcat-host.mjs'
+import { resolveLatticeCliBinary, withMacOsPathEnv } from './tailcat-host.mjs'
 import { connectDaemonControl, readMtlsDiscovery, socketReadyEvent } from './tls-config.mjs'
 
 export function controlSockPath(runtimeDir = defaultRuntimeDir()) {
@@ -128,7 +128,7 @@ export async function ensureLocalDaemon(opts = {}) {
 	const child = spawn(bin, args, {
 		detached: true,
 		stdio: ['ignore', logFd, logFd],
-		env: process.env
+		env: withMacOsPathEnv(process.env)
 	})
 	child.unref()
 	fs.closeSync(logFd)

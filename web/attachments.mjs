@@ -131,6 +131,13 @@ export function detectDocumentMime(buf) {
 	if (buf[0] === 0x42 && buf[1] === 0x4d && buf.length >= 26) {
 		return 'image/bmp'
 	}
+	// TIFF little-endian (`II*\0`) and big-endian (`MM\0*`) — common on macOS Preview/clipboard
+	if (
+		(buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
+		(buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a)
+	) {
+		return 'image/tiff'
+	}
 	// ISO BMFF video/image containers (`....ftyp`)
 	if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
 		const brand = buf.subarray(8, 12).toString('ascii').toLowerCase()
@@ -283,6 +290,9 @@ function classifyAndNameAttachment(headBuf, { name, contentType }) {
 			'application/pdf': 'pdf',
 			'image/svg+xml': 'svg',
 			'image/bmp': 'bmp',
+			'image/tiff': 'tiff',
+			'image/heic': 'heic',
+			'image/avif': 'avif',
 			'video/mp4': 'mp4',
 			'video/quicktime': 'mov',
 			'video/webm': 'webm',
@@ -757,8 +767,18 @@ export function extractZipArchiveSafe(
 		const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
 		pos += 46 + nameLen + extraLen + commentLen
 
-		// Skip directories, macOS AppleDouble junk, and symlinks (Unix mode 0o120000)
-		if (rawName.endsWith('/') || rawName.startsWith('__MACOSX/')) continue
+		// Skip directories, macOS Finder / AppleDouble metadata junk, and symlinks (Unix mode 0o120000)
+		const normRawZip = rawName.replace(/\\/g, '/')
+		const baseZipName = normRawZip.split('/').pop() || ''
+		if (
+			normRawZip.endsWith('/') ||
+			normRawZip.startsWith('__MACOSX/') ||
+			normRawZip.includes('/__MACOSX/') ||
+			baseZipName === '.DS_Store' ||
+			baseZipName.startsWith('._')
+		) {
+			continue
+		}
 		const unixMode = (extAttrs >>> 16) & 0o170000
 		if (unixMode === 0o120000) continue
 
@@ -940,7 +960,17 @@ export async function extractZipArchiveSafeAsync(
 		const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
 		pos += 46 + nameLen + extraLen + commentLen
 
-		if (rawName.endsWith('/') || rawName.startsWith('__MACOSX/')) continue
+		const normRawZipAsync = rawName.replace(/\\/g, '/')
+		const baseZipNameAsync = normRawZipAsync.split('/').pop() || ''
+		if (
+			normRawZipAsync.endsWith('/') ||
+			normRawZipAsync.startsWith('__MACOSX/') ||
+			normRawZipAsync.includes('/__MACOSX/') ||
+			baseZipNameAsync === '.DS_Store' ||
+			baseZipNameAsync.startsWith('._')
+		) {
+			continue
+		}
 		const unixMode = (extAttrs >>> 16) & 0o170000
 		if (unixMode === 0o120000) continue
 

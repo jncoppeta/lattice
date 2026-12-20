@@ -109,10 +109,10 @@ Add strict **TLS 1.3 mTLS** (local private CA, zero system roots, fail-closed ve
 - `lattice daemon start --mtls [--mtls-required]` (or env `LATTICE_MTLS=1`, `LATTICE_MTLS_REQUIRED=1`, `LATTICE_MTLS_STRICT_WEB=1`)
 
 ## Local-Only Mesh RBAC Policy (`lattice policy`)
-Control which of the 12 Lattice features this node exposes to remote mesh peers (all `ON` by default; asymmetric per node). Policies are **read-only** in the Web UI and across remote peers, and can **only** be mutated locally via the CLI:
-- `lattice policy list [--machine <peer> | --all-machines] [--json]` (aliases: `status`, `show`) — inspect all 12 boolean exposure toggles (`panes_view`, `panes_spawn`, `panes_input`, `files_read`, `files_write`, `dags_templates`, `queues_expose`, `messaging_expose`, `loops_expose`, `adapters_expose`, `traces_evals_expose`, `memory_expose`)
+Control which of the 14 Lattice features this node exposes (all `ON` by default; asymmetric per node). Policies are **read-only** in the Web UI and across remote peers, and can **only** be mutated locally via the CLI. `files_upload` and `files_download` enforce on **both** UI-to-machine and machine-to-machine transfers:
+- `lattice policy list [--machine <peer> | --all-machines] [--json]` (aliases: `status`, `show`) — inspect all 14 boolean exposure toggles (`panes_view`, `panes_spawn`, `panes_input`, `files_read`, `files_write`, `files_upload`, `files_download`, `dags_templates`, `queues_expose`, `messaging_expose`, `loops_expose`, `adapters_expose`, `traces_evals_expose`, `memory_expose`)
 - `lattice policy set <feature|all> <on|off>` — toggle one feature (or `all`) ON/OFF locally (accepts `on|off|true|false|1|0`; rejects `--machine`)
-- `lattice policy reset [--json]` — reset all 12 local toggles back to `ON`
+- `lattice policy reset [--json]` — reset all 14 local toggles back to `ON`
 
 ## Tiered Hot/Cold Memory & Opt-In Hotwash (Pure-Rust Fjall LSM)
 Lattice stores state & memory in an embedded pure-Rust **Fjall** LSM-tree (`fjall-lsm-pure-rust`, zero C/SQLite dependencies, native concurrent multi-writer + MVCC snapshots) with physically separate `memories_hot` and `memories_cold` partitions:

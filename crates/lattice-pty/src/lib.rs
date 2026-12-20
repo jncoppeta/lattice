@@ -875,10 +875,14 @@ impl PtyManager {
         thread::spawn(move || {
             let mut buf = [0u8; 32768];
             let mut scanner = OutputProtocolScanner::default();
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    // Retry on EINTR (e.g. Go runtime SIGURG preemption signals from embedded tailcat)
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
                 let chunk = buf[..n].to_vec();
                 reader_inner
                     .last_output_epoch_ms
@@ -1117,12 +1121,8 @@ impl PtyManager {
     }
 
     pub fn kill(&self, seat_id: &str) {
-        if let Some(pid) = self.pid(seat_id)
-            && pid > 1
-        {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
+        if let Some(pid) = self.pid(seat_id) {
+            terminate_pty_process(pid);
         }
     }
 
@@ -1136,9 +1136,7 @@ impl PtyManager {
             .filter(|&pid| pid > 1)
             .collect();
         for pid in pids {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
+            terminate_pty_process(pid);
         }
     }
 
@@ -1171,6 +1169,24 @@ fn default_mode() -> String {
     "screen_state".to_string()
 }
 
+fn terminate_pty_process(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return;
+    };
+    unsafe {
+        // Signal the PTY process group first so child processes holding the slave PTY fd
+        // (especially on macOS/BSD) also terminate and release the master fd for EOF.
+        if libc::kill(-raw_pid, libc::SIGTERM) != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            libc::kill(raw_pid, libc::SIGTERM);
+        }
+    }
+}
+
 pub fn spawn_pty_socket_server(
     runtime_dir: &Path,
     control_token: String,
@@ -1178,6 +1194,8 @@ pub fn spawn_pty_socket_server(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, std::io::Error> {
     let sock_path = runtime_dir.join("pty.sock");
+    lattice_ipc::validate_unix_socket_path(&sock_path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)?;
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;

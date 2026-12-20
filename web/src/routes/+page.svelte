@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Monitor, PanelLeft, ZoomIn, ZoomOut } from 'lucide-svelte';
+	import { Loader2, Monitor, PanelLeft, ZoomIn, ZoomOut } from 'lucide-svelte';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import SplitTreeView from '$lib/components/SplitTreeView.svelte';
 	import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
@@ -12,6 +12,8 @@
 	import { attachViewportTracker } from '$lib/terminal/viewport';
 	import { lattice } from '$lib/state/lattice.svelte';
 	import { latticeSettings } from '$lib/state/settings.svelte';
+	import { updatesStore } from '$lib/state/updates.svelte';
+	import { cleanReloadParamFromUrl, hardReloadApp, isStaleChunkError } from '$lib/reload';
 	import { matchAppShortcut } from '$lib/shortcuts';
 
 	let activeDragHandle = $state<string | null>(null);
@@ -90,6 +92,7 @@
 	);
 
 	function attachShell(_el: HTMLDivElement) {
+		cleanReloadParamFromUrl();
 		const stopViewport = attachViewportTracker();
 		const syncWidth = () => lattice.syncViewportWidth(window.innerWidth);
 		syncWidth();
@@ -257,31 +260,24 @@
 	 * with a stable entry list so warm workspace/tab switches touch ONLY the two affected layers
 	 * with zero array rebuild, zero xterm teardown, and zero WebSocket reconnect.
 	 */
+	let chunkReloadState = $state<'idle' | 'reloading' | 'manual'>('idle');
+
 	/**
 	 * Resilient lazy modal loader: if the server was rebuilt while this tab was open and a
-	 * hashed JS chunk no longer exists, catch the rejection cleanly and reload once instead
-	 * of crashing Svelte into a 500 Internal Error screen!
+	 * hashed JS chunk no longer exists, wait for `/api/health` and perform a cache-busted
+	 * reload once instead of looping on cached HTML or crashing Svelte!
 	 */
 	async function safeLazyImport<T>(loader: () => Promise<T>): Promise<T> {
 		try {
 			return await loader();
 		} catch (err) {
-			const msg = err instanceof Error ? err.message : String(err);
-			if (
-				typeof window !== 'undefined' &&
-				/dynamically imported module|ChunkLoadError|Importing a module script failed|Failed to fetch/i.test(
-					msg
-				)
-			) {
-				try {
-					const last = Number(window.sessionStorage.getItem('lattice:chunk-reload-at') || '0');
-					if (Date.now() - last > 15_000) {
-						window.sessionStorage.setItem('lattice:chunk-reload-at', String(Date.now()));
-						window.location.reload();
+			if (typeof window !== 'undefined' && isStaleChunkError(err)) {
+				chunkReloadState = 'reloading';
+				void hardReloadApp({ waitForHealth: true, delayMs: 250 }).then((started) => {
+					if (!started) {
+						chunkReloadState = 'manual';
 					}
-				} catch {
-					window.location.reload();
-				}
+				});
 			}
 			throw err;
 		}
@@ -563,11 +559,28 @@
 			/>
 		{:catch}
 			<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-				<div class="rounded-xl border border-border-strong bg-panel p-5 text-sm text-ink shadow-xl">
-					<p class="font-medium">Lattice updated — reloading settings…</p>
+				<div class="w-full max-w-xs rounded-xl border border-border-strong bg-panel p-5 text-sm text-ink shadow-xl">
+					<div class="flex items-center gap-2.5">
+						{#if chunkReloadState === 'reloading'}
+							<Loader2 class="h-4 w-4 shrink-0 animate-spin text-ink-muted" />
+							<p class="font-medium">Updating Lattice — reloading…</p>
+						{:else}
+							<p class="font-medium">Lattice updated — reload to continue</p>
+						{/if}
+					</div>
 					<div class="mt-3 flex justify-end gap-2">
 						<button type="button" onclick={() => lattice.closeSettings()} class="rounded-lg border border-border-subtle px-3 py-1.5 text-xs text-ink-muted hover:text-ink">Close</button>
-						<button type="button" onclick={() => window.location.reload()} class="rounded-lg border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink">Reload</button>
+						<button
+							type="button"
+							disabled={chunkReloadState === 'reloading'}
+							onclick={() => {
+								chunkReloadState = 'reloading';
+								void hardReloadApp({ force: true, waitForHealth: true });
+							}}
+							class="rounded-lg border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink disabled:opacity-50"
+						>
+							{chunkReloadState === 'reloading' ? 'Reloading…' : 'Reload'}
+						</button>
 					</div>
 				</div>
 			</div>
@@ -620,4 +633,22 @@
 	<ContextMenu />
 	<AgentNotifications />
 	<Toast />
+
+	{#if updatesStore.installingTarget === 'web' || updatesStore.reloading}
+		<div
+			role="status"
+			aria-live="polite"
+			data-global-update-banner
+			class="fixed bottom-12 right-4 z-50 flex items-center gap-2 rounded-lg border border-border-strong bg-elevated px-3.5 py-2 text-xs font-medium text-ink shadow-2xl"
+		>
+			<Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-ink-muted" />
+			<span>
+				{updatesStore.reloading
+					? 'Update ready — reloading…'
+					: updatesStore.snapshot?.install?.phase === 'restarting'
+						? 'Restarting — will reload automatically…'
+						: 'Updating Lattice…'}
+			</span>
+		</div>
+	{/if}
 </div>

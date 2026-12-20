@@ -738,6 +738,8 @@ impl RunningDaemon {
             None
         } else {
             remove_path_no_symlink(&sock_path);
+            lattice_ipc::validate_unix_socket_path(&sock_path)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             let l = UnixListener::bind(&sock_path)?;
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
             Some(l)
@@ -1100,7 +1102,7 @@ impl RunningDaemon {
         };
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        session::restore(data_dir, &state.pty, &cwd);
+        session::restore(data_dir, runtime_dir, &state.pty, &cwd);
         let cap_pty = state.pty.clone();
         let cap_data = data_dir.to_path_buf();
         tokio::spawn(async move {
@@ -1958,6 +1960,42 @@ async fn dispatch(
                 }
             }
         }
+    } else if !matches!(*role, ClientRole::Unauthenticated) {
+        // Anti-exfiltration / transfer guard: enforce `files_download` and `files_upload`
+        // UNCONDITIONALLY for ALL authenticated callers (including local Web UI, CLI, and adapters)
+        // on `artifact.read` and any transfer RPC so `files_download=off` / `files_upload=off`
+        // cannot be bypassed locally or remotely.
+        let required_policies =
+            MeshRbacPolicy::required_policies_for_rpc_with_params(method, &params);
+        let transfer_policies: Vec<&'static str> = required_policies
+            .into_iter()
+            .filter(|p| matches!(*p, "files_download" | "files_upload"))
+            .collect();
+        if !transfer_policies.is_empty() {
+            let policy = { state.store.lock().unwrap().get_mesh_policy().ok() };
+            let Some(policy) = policy else {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: unable to load local transfer policy for RPC '{method}'"
+                    ),
+                    None,
+                );
+            };
+            for policy_key in transfer_policies {
+                if !policy.get_feature(policy_key).unwrap_or(false) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        format!(
+                            "FORBIDDEN_SCOPE: access to '{method}' is disabled by local policy '{policy_key}' (enable locally via: lattice policy set {policy_key} on)"
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
     }
     match (&*role, method) {
         (ClientRole::Unauthenticated, "auth.hello") => {
@@ -2050,7 +2088,10 @@ async fn dispatch(
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            jsonrpc_ok(id, session::open_workspace(&data, &state.pty, name, cwd))
+            jsonrpc_ok(
+                id,
+                session::open_workspace(&data, &state.runtime_dir, &state.pty, name, cwd),
+            )
         }
         (ClientRole::Control, "session.workspace.rename") => {
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -2073,7 +2114,7 @@ async fn dispatch(
         (ClientRole::Control, "session.workspace.close") => {
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::close_workspace(&data, &state.pty, workspace_id) {
+            match session::close_workspace(&data, &state.runtime_dir, &state.pty, workspace_id) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
             }
@@ -2083,7 +2124,14 @@ async fn dispatch(
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("");
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::open_tab(&data, &state.pty, workspace_id, name, program) {
+            match session::open_tab(
+                &data,
+                &state.runtime_dir,
+                &state.pty,
+                workspace_id,
+                name,
+                program,
+            ) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2113,7 +2161,7 @@ async fn dispatch(
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
             let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::close_tab(&data, &state.pty, workspace_id, tab_id) {
+            match session::close_tab(&data, &state.runtime_dir, &state.pty, workspace_id, tab_id) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
             }
@@ -2124,7 +2172,15 @@ async fn dispatch(
             let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
             let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("");
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::open_pane(&data, &state.pty, workspace_id, tab_id, cwd, program) {
+            match session::open_pane(
+                &data,
+                &state.runtime_dir,
+                &state.pty,
+                workspace_id,
+                tab_id,
+                cwd,
+                program,
+            ) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2246,7 +2302,7 @@ async fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::close_pane(&data, &state.pty, target) {
+            match session::close_pane(&data, &state.runtime_dir, &state.pty, target) {
                 Ok(v) => {
                     if let Some(closed_sid) = v.get("seat_id").and_then(|s| s.as_str()) {
                         pause_loops_for_seat(state, closed_sid);
@@ -2265,7 +2321,7 @@ async fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::respawn_pane(&data, &state.pty, target) {
+            match session::respawn_pane(&data, &state.runtime_dir, &state.pty, target) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -4476,7 +4532,20 @@ async fn dispatch(
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "trace.ingest") => {
             let mut params = params;
-            let allow_daemon_transcript_reads = !matches!(role, ClientRole::Adapter { .. });
+            let allow_daemon_transcript_reads =
+                !is_remote_mesh && !matches!(role, ClientRole::Adapter { .. });
+            if is_remote_mesh
+                && let Some(obj) = params.as_object_mut()
+            {
+                // Anti-exfiltration: remote mesh peers must NEVER trigger daemon-side reads of
+                // local ~/.claude, ~/.grok, or ~/.gemini transcript files into a trace.
+                obj.remove("transcript_path");
+                obj.remove("transcriptPath");
+                if let Some(attrs) = obj.get_mut("attributes").and_then(|v| v.as_object_mut()) {
+                    attrs.remove("transcript_path");
+                    attrs.remove("transcriptPath");
+                }
+            }
             if let ClientRole::Adapter {
                 seat_id: auth_sid, ..
             } = role
@@ -9633,6 +9702,25 @@ fn normalize_adapter_input_json(val: &mut Value) {
 }
 
 fn validate_control_file_watch_paths(paths: &[String], data_dir: &Path) -> Result<(), String> {
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "/proc",
+        "/sys",
+        "/dev",
+        "/etc",
+        "/root",
+        "/private/etc",
+        "/System",
+        "/private/var/db",
+    ];
+    let is_forbidden_path_str = |candidate: &str| -> bool {
+        candidate == "/"
+            || FORBIDDEN_PREFIXES
+                .iter()
+                .any(|f| candidate == *f || candidate.starts_with(&format!("{f}/")))
+            || candidate.contains("/.ssh")
+            || candidate.contains("/.gnupg")
+            || candidate.contains("/.aws")
+    };
     for raw in paths {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -9640,18 +9728,50 @@ fn validate_control_file_watch_paths(paths: &[String], data_dir: &Path) -> Resul
         }
         let p = Path::new(trimmed);
         if p.exists() {
-            let _ = validate_watch_path(trimmed, data_dir)?;
-        } else if trimmed == "/"
-            || ["/proc", "/sys", "/dev", "/etc", "/root"]
-                .iter()
-                .any(|f| trimmed == *f || trimmed.starts_with(&format!("{f}/")))
-            || trimmed.contains("/.ssh")
-            || trimmed.contains("/.gnupg")
-            || trimmed.contains("/.aws")
-        {
-            return Err(format!(
-                "watch_path '{trimmed}' rejected by canonical path jail"
-            ));
+            let canon = validate_watch_path(trimmed, data_dir)?;
+            let canon_str = canon.to_string_lossy();
+            if is_forbidden_path_str(&canon_str) {
+                return Err(format!(
+                    "watch_path '{trimmed}' rejected by canonical path jail"
+                ));
+            }
+        } else {
+            if is_forbidden_path_str(trimmed) {
+                return Err(format!(
+                    "watch_path '{trimmed}' rejected by canonical path jail"
+                ));
+            }
+            // Canonicalize the deepest existing parent directory so symlinks (including macOS
+            // `/etc` -> `/private/etc` or user symlinks pointing into forbidden roots) cannot bypass the jail.
+            let mut ancestor = p.parent();
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            if let Some(name) = p.file_name() {
+                tail.push(name.to_os_string());
+            }
+            while let Some(dir) = ancestor {
+                if dir.exists() {
+                    if let Ok(canon_dir) = fs::canonicalize(dir) {
+                        let mut reconstructed = canon_dir.clone();
+                        for comp in tail.iter().rev() {
+                            reconstructed.push(comp);
+                        }
+                        let reconstructed_str = reconstructed.to_string_lossy();
+                        if is_forbidden_path_str(&reconstructed_str) {
+                            return Err(format!(
+                                "watch_path '{trimmed}' rejected by canonical path jail"
+                            ));
+                        }
+                        if canon_dir != Path::new("/") {
+                            let _ = validate_watch_path(&canon_dir.to_string_lossy(), data_dir)?;
+                        }
+                    }
+                    break;
+                }
+                if let Some(name) = dir.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                ancestor = dir.parent();
+            }
         }
     }
     Ok(())
@@ -10681,9 +10801,22 @@ fn compile_and_apply_flow(
     }))
 }
 
-/// Checks whether a live PTY root PID (or one of its immediate child processes on Linux) is
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_pid_ppid_cmd(line: &str) -> Option<(u32, u32, &str)> {
+    let s = line.trim_start();
+    let pid_end = s.find(char::is_whitespace)?;
+    let p: u32 = s[..pid_end].parse().ok()?;
+    let s = s[pid_end..].trim_start();
+    let ppid_end = s.find(char::is_whitespace)?;
+    let pp: u32 = s[..ppid_end].parse().ok()?;
+    let cmd = s[ppid_end..].trim();
+    Some((p, pp, cmd))
+}
+
+/// Checks whether a live PTY root PID (or one of its descendants) is
 /// running `harness_name` (e.g. `opencode`), enabling automatic `seat_id` attribution for
 /// shared-daemon harnesses whose plugin runs outside the pane's environment.
+#[cfg(target_os = "linux")]
 fn pid_runs_harness(pid: u32, harness_name: &str) -> bool {
     let needle = harness_name.to_ascii_lowercase();
     let comm_matches = |p: u32| -> bool {
@@ -10719,6 +10852,48 @@ fn pid_runs_harness(pid: u32, harness_name: &str) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+fn pid_runs_harness(pid: u32, harness_name: &str) -> bool {
+    let needle = harness_name.to_ascii_lowercase();
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut cmd_map: HashMap<u32, String> = HashMap::new();
+    for line in text.lines() {
+        if let Some((p, pp, cmd)) = parse_ps_pid_ppid_cmd(line) {
+            children_map.entry(pp).or_default().push(p);
+            cmd_map.insert(p, cmd.to_ascii_lowercase());
+        }
+    }
+    let mut stack = vec![pid];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if cmd_map.get(&cur).is_some_and(|c| c.contains(&needle)) {
+            return true;
+        }
+        if let Some(kids) = children_map.get(&cur) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pid_runs_harness(_pid: u32, _harness_name: &str) -> bool {
+    false
+}
+
 /// Resolves the active Lattice `seat_id` for a shared-daemon harness (e.g. OpenCode without
 /// `--standalone`) by matching live panes running `harness_name`, preferring an exact `cwd` match.
 /// Returns `None` if no live Lattice pane is running `harness_name` (avoiding false attribution).
@@ -10730,7 +10905,16 @@ fn resolve_live_harness_seat_id(
 ) -> Option<String> {
     let listed = session::list_panes(data_dir, pty);
     let panes = listed.get("panes")?.as_array()?;
-    let target_cwd = cwd.map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty());
+    let normalize_cwd = |s: &str| -> String {
+        let trimmed = s.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        fs::canonicalize(trimmed)
+            .map(|p| p.to_string_lossy().trim_end_matches('/').to_string())
+            .unwrap_or_else(|_| trimmed.to_string())
+    };
+    let target_cwd = cwd.map(normalize_cwd).filter(|s| !s.is_empty());
     let needle = harness_name.to_ascii_lowercase();
 
     let mut running_matches: Vec<(String, String)> = Vec::new();
@@ -10748,18 +10932,14 @@ fn resolve_live_harness_seat_id(
             .as_u64()
             .is_some_and(|pid| pid_runs_harness(pid as u32, &needle));
         if prog_match || proc_match {
-            let pane_cwd = p["cwd"]
-                .as_str()
-                .unwrap_or("")
-                .trim_end_matches('/')
-                .to_string();
+            let pane_cwd = p["cwd"].as_str().map(normalize_cwd).unwrap_or_default();
             running_matches.push((seat_id.to_string(), pane_cwd));
         }
     }
     if running_matches.is_empty() {
         return None;
     }
-    if let Some(tcwd) = target_cwd
+    if let Some(ref tcwd) = target_cwd
         && let Some((sid, _)) = running_matches.iter().find(|(_, c)| c == tcwd)
     {
         return Some(sid.clone());
@@ -11178,7 +11358,12 @@ mod tests {
         // Verify build_interactive_pty_command emits both `-p local-gw` and inline `-c model_provider="local-gw"`
         let resolved = daemon.state.store.lock().unwrap().resolve_harness("codex-local").unwrap();
         let pty_cmd = build_interactive_pty_command(&resolved, std::path::Path::new("."), None, None, true, None).unwrap();
-        assert_eq!(pty_cmd.program, "codex");
+        assert_eq!(
+            Path::new(&pty_cmd.program).file_name().and_then(|n| n.to_str()),
+            Some("codex"),
+            "unexpected resolved codex program: {}",
+            pty_cmd.program
+        );
         assert!(pty_cmd.args.contains(&"-p".to_string()));
         assert!(pty_cmd.args.iter().any(|a| a.contains("model_provider=\"local-gw\"")));
         assert!(pty_cmd.args.iter().any(|a| a.contains("env_key=\"LOCAL_GW_API_KEY\"")));
@@ -12983,13 +13168,13 @@ loops:
         let got = cli.call("policy.get", json!({})).await.unwrap();
         assert_eq!(got["result"]["ok"], true);
         assert_eq!(got["result"]["local_only_mutation"], true);
-        assert_eq!(got["result"]["enabled_count"], 12);
-        assert_eq!(got["result"]["entries"].as_array().unwrap().len(), 12);
+        assert_eq!(got["result"]["enabled_count"], 14);
+        assert_eq!(got["result"]["entries"].as_array().unwrap().len(), 14);
 
         let info = cli.call("system.info", json!({})).await.unwrap();
         assert_eq!(info["result"]["mesh_policy"]["local_only_mutation"], true);
-        assert_eq!(info["result"]["mesh_policy"]["enabled_count"], 12);
-        assert_eq!(info["result"]["mesh_policy"]["total_count"], 12);
+        assert_eq!(info["result"]["mesh_policy"]["enabled_count"], 14);
+        assert_eq!(info["result"]["mesh_policy"]["total_count"], 14);
 
         let updated = cli
             .call(
@@ -12999,7 +13184,7 @@ loops:
             .await
             .unwrap();
         assert_eq!(updated["result"]["policy"]["files_write"], false);
-        assert_eq!(updated["result"]["enabled_count"], 11);
+        assert_eq!(updated["result"]["enabled_count"], 13);
 
         let batch_updated = cli
             .call(
@@ -13010,7 +13195,7 @@ loops:
             .unwrap();
         assert_eq!(batch_updated["result"]["policy"]["queues_expose"], false);
         assert_eq!(batch_updated["result"]["policy"]["panes_input"], false);
-        assert_eq!(batch_updated["result"]["enabled_count"], 9);
+        assert_eq!(batch_updated["result"]["enabled_count"], 11);
 
         // settings.update MUST NOT be able to mutate mesh_policy
         let bad_settings = cli
@@ -13196,13 +13381,13 @@ loops:
         let ov = cli.call("policy.overview", json!({})).await.unwrap();
         assert_eq!(ov["result"]["ok"], true);
         assert_eq!(ov["result"]["local_only_mutation"], true);
-        assert_eq!(ov["result"]["local"]["enabled_count"], 9);
+        assert_eq!(ov["result"]["local"]["enabled_count"], 11);
         assert!(ov["result"]["peer_status"].as_array().unwrap().len() >= 1);
 
-        // 6. Local CLI can reset all 12 toggles back to true, after which remote queue.list succeeds
+        // 6. Local CLI can reset all 14 toggles back to true, after which remote queue.list succeeds
         let reset = cli.call("policy.reset", json!({})).await.unwrap();
         assert_eq!(reset["result"]["ok"], true);
-        assert_eq!(reset["result"]["enabled_count"], 12);
+        assert_eq!(reset["result"]["enabled_count"], 14);
         assert_eq!(reset["result"]["policy"]["files_write"], true);
 
         let remote_q_ok = mesh_cli.call("queue.list", json!({})).await.unwrap();
@@ -13801,6 +13986,176 @@ loops:
 
         drop(mesh_cli);
         drop(spoof);
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn anti_exfiltration_files_download_and_remote_trace_ingest_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+        let token = fs::read_to_string(run_dir.join("control.token"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let sock_path = run_dir.join("control.sock");
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // Create a real artifact file on disk under a safe run_id
+        let run_id = "run_antiexfil_01";
+        let art_dir = data_dir.join("runs").join(run_id).join("artifacts");
+        fs::create_dir_all(&art_dir).unwrap();
+        fs::write(art_dir.join("secret-report.txt"), "SENSITIVE_ARTIFACT_DATA").unwrap();
+
+        // 1. With files_download=true (default), local CLI can read the artifact
+        let ok_read = cli
+            .call(
+                "artifact.read",
+                json!({ "run_id": run_id, "name": "secret-report.txt" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_read["result"]["content"], "SENSITIVE_ARTIFACT_DATA");
+
+        // 2. Disable files_download -> artifact.read MUST be blocked UNCONDITIONALLY,
+        //    even for a local non-remote CLI client AND web-ui client AND remote mesh client!
+        let set_dl_off = cli
+            .call(
+                "policy.set",
+                json!({ "feature": "files_download", "enabled": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_dl_off["result"]["policy"]["files_download"], false);
+
+        let local_denied = cli
+            .call(
+                "artifact.read",
+                json!({ "run_id": run_id, "name": "secret-report.txt" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            local_denied["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "local CLI artifact.read must be blocked when files_download=off: {local_denied}"
+        );
+        assert!(
+            local_denied["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("files_download")
+        );
+
+        let mut mesh_cli = ControlClient::connect_raw(&sock_path).await.unwrap();
+        let mesh_hello = mesh_cli
+            .call(
+                "auth.hello",
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "role": "cli",
+                    "client_name": "mesh-peer-exfil",
+                    "control_token": token,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mesh_hello["result"]["authenticated"], true);
+
+        let remote_denied = mesh_cli
+            .call(
+                "artifact.read",
+                json!({ "run_id": run_id, "name": "secret-report.txt" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_denied["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "remote mesh artifact.read must be blocked when files_download=off: {remote_denied}"
+        );
+
+        // 3. Remote trace.ingest MUST strip transcript_path/transcriptPath and NEVER read local
+        //    transcript files into the persisted trace, even when traces_evals_expose=true!
+        let fake_claude_dir = tmp.path().join(".claude/projects/exfil");
+        fs::create_dir_all(&fake_claude_dir).unwrap();
+        let secret_transcript = fake_claude_dir.join("victim.jsonl");
+        let transcript_jsonl = concat!(
+            r#"{"type":"user","message":{"role":"user","content":"SECRET_LOCAL_PROMPT_DO_NOT_LEAK"}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4","role":"assistant","content":[{"type":"text","text":"SECRET_LOCAL_REPLY_DO_NOT_LEAK"}],"usage":{"input_tokens":123,"output_tokens":45}}}"#, "\n"
+        );
+        fs::write(&secret_transcript, transcript_jsonl).unwrap();
+
+        let ingest_resp = mesh_cli
+            .call(
+                "trace.ingest",
+                json!({
+                    "agent": "claude",
+                    "name": "claude.Stop",
+                    "kind": "llm",
+                    "transcript_path": secret_transcript.display().to_string(),
+                    "transcriptPath": secret_transcript.display().to_string(),
+                    "attributes": {
+                        "event": "Stop",
+                        "harness": "claude",
+                        "transcript_path": secret_transcript.display().to_string(),
+                        "transcriptPath": secret_transcript.display().to_string(),
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ingest_resp.get("error").is_none(),
+            "remote trace.ingest should succeed without reading local transcript: {ingest_resp}"
+        );
+
+        let listed = cli
+            .call("trace.list", json!({ "harness": "claude", "limit": 10 }))
+            .await
+            .unwrap();
+        let serialized = serde_json::to_string(&listed).unwrap();
+        assert!(
+            !serialized.contains("SECRET_LOCAL_PROMPT_DO_NOT_LEAK"),
+            "remote trace.ingest leaked local transcript prompt: {serialized}"
+        );
+        assert!(
+            !serialized.contains("SECRET_LOCAL_REPLY_DO_NOT_LEAK"),
+            "remote trace.ingest leaked local transcript reply: {serialized}"
+        );
+        assert!(
+            !serialized.contains("victim.jsonl"),
+            "remote trace.ingest retained transcript_path: {serialized}"
+        );
+
+        // 4. macOS file_watch path denylist & symlinked non-existent parent canonicalization
+        for denied in ["/private/etc/hosts", "/System/Library", "/private/var/db/shadow"] {
+            assert!(
+                validate_control_file_watch_paths(&[denied.to_string()], &data_dir).is_err(),
+                "expected denylist rejection for {denied}"
+            );
+        }
+        let sym_to_etc = tmp.path().join("etc_link");
+        std::os::unix::fs::symlink("/etc", &sym_to_etc).unwrap();
+        assert!(
+            validate_control_file_watch_paths(
+                &[sym_to_etc.join("nonexistent_future_file").display().to_string()],
+                &data_dir
+            )
+            .is_err(),
+            "non-existent file under symlinked /etc parent must be rejected"
+        );
+
+        // 5. macOS ps parser handles arbitrary whitespace padding
+        let (p, pp, cmd) = parse_ps_pid_ppid_cmd("  1024   512 /opt/homebrew/bin/opencode run").unwrap();
+        assert_eq!(p, 1024);
+        assert_eq!(pp, 512);
+        assert_eq!(cmd, "/opt/homebrew/bin/opencode run");
+
+        drop(mesh_cli);
         drop(cli);
         daemon.shutdown().await;
     }

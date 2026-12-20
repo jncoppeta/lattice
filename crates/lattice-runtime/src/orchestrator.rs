@@ -390,7 +390,7 @@ impl OrchestratorSeat {
             "LATTICE_RUNTIME_DIR".into(),
             self.runtime_dir.display().to_string(),
         );
-        env_map.insert("SHELL".into(), "/usr/bin/bash".into());
+        env_map.insert("SHELL".into(), lattice_core::default_bash_path().into());
 
         let mut path_parts = Vec::new();
         if let Ok(exe) = env::current_exe()
@@ -402,6 +402,15 @@ impl OrchestratorSeat {
             && !cur_path.is_empty()
         {
             path_parts.push(cur_path);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let joined = path_parts.join(":");
+            for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                if !joined.split(':').any(|p| p == extra) {
+                    path_parts.push(extra.to_string());
+                }
+            }
         }
         if !path_parts.is_empty() {
             env_map.insert("PATH".into(), path_parts.join(":"));
