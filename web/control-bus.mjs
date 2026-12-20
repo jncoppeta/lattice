@@ -321,7 +321,13 @@ export class PersistentControlRpc {
 						this.pending.delete(msg.id)
 						clearTimeout(entry.timer)
 						if (msg.error) {
-							entry.reject(new Error(msg.error.message || 'rpc error'))
+							const rpcErr = new Error(msg.error.message || 'rpc error')
+							if (msg.error.code !== undefined) rpcErr.code = msg.error.code
+							if (msg.error.code === -32003) rpcErr.status = 403
+							const pk = msg.error.data?.policy_key || msg.error.policy_key
+							if (typeof pk === 'string' && pk) rpcErr.policy_key = pk
+							if (pk === 'policy_read') rpcErr.read_disabled = true
+							entry.reject(rpcErr)
 						} else {
 							entry.resolve(msg.result)
 						}
@@ -451,6 +457,8 @@ export function createControlBus({
 	onInboxMessage = null,
 	getInbox = null,
 	clearInbox = null,
+	/** Optional pre-dispatch hook enforced on local bus.sock requests (e.g. files_upload policy gate) */
+	beforeBusOp = null,
 	/** Test seam: replaces the daemon `control.sock` client */
 	rpcClient: injectedRpcClient = null
 } = {}) {
@@ -2298,8 +2306,9 @@ export function createControlBus({
 		const dispatchOpts = opts && typeof opts === 'object' ? opts : {}
 		const meshRemote = Boolean(dispatchOpts.meshRemote)
 		const beforeOp = typeof dispatchOpts.beforeOp === 'function' ? dispatchOpts.beforeOp : null
+		const allowPolicyMutation = Boolean(dispatchOpts.allowPolicyMutation)
 
-		if (containsForbiddenPolicyMutation(method, p)) {
+		if (!allowPolicyMutation && containsForbiddenPolicyMutation(method, p)) {
 			const err = new Error(POLICY_LOCAL_CLI_ONLY_MSG)
 			err.code = 'POLICY_LOCAL_CLI_ONLY'
 			err.status = 403
@@ -5294,13 +5303,36 @@ export function createControlBus({
 				}
 				try {
 					const subParams = interpolateBatchValue(item?.params || {}, priorResults)
-					const result = await dispatch(item?.method, subParams)
+					if (typeof beforeBusOp === 'function') {
+						await beforeBusOp(item?.method, subParams)
+					}
+					const result = await dispatch(
+						item?.method,
+						subParams,
+						typeof beforeBusOp === 'function' ? { beforeOp: beforeBusOp } : {}
+					)
 					priorResults.push(result)
 					out.push({ jsonrpc: '2.0', id, result })
 				} catch (err) {
 					const msg = err instanceof Error ? err.message : String(err)
 					priorResults.push({ error: msg })
-					out.push({ jsonrpc: '2.0', id, error: { code: -32000, message: msg } })
+					const isForbidden = err?.status === 403 || Boolean(err?.policy_key)
+					out.push({
+						jsonrpc: '2.0',
+						id,
+						error: {
+							code: isForbidden ? -32003 : -32000,
+							...(err?.code || err?.policy_key
+								? {
+										data: {
+											...(err?.code ? { code: err.code } : {}),
+											...(err?.policy_key ? { policy_key: err.policy_key } : {})
+										}
+									}
+								: {}),
+							message: msg
+						}
+					})
 				}
 			}
 			if (!socket.destroyed) socket.write(`${JSON.stringify(out)}\n`)
@@ -5386,17 +5418,37 @@ export function createControlBus({
 		}
 
 		try {
-			const result = await dispatch(req?.method, req?.params || {})
+			const reqParams = req?.params || {}
+			if (typeof beforeBusOp === 'function') {
+				await beforeBusOp(req?.method, reqParams)
+			}
+			const result = await dispatch(
+				req?.method,
+				reqParams,
+				typeof beforeBusOp === 'function' ? { beforeOp: beforeBusOp } : {}
+			)
 			if (!socket.destroyed) {
 				socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`)
 			}
 		} catch (err) {
 			if (!socket.destroyed) {
+				const isForbidden = err?.status === 403 || Boolean(err?.policy_key)
 				socket.write(
 					`${JSON.stringify({
 						jsonrpc: '2.0',
 						id,
-						error: { code: -32000, message: err instanceof Error ? err.message : String(err) }
+						error: {
+							code: isForbidden ? -32003 : -32000,
+							...(err?.code || err?.policy_key
+								? {
+										data: {
+											...(err?.code ? { code: err.code } : {}),
+											...(err?.policy_key ? { policy_key: err.policy_key } : {})
+										}
+									}
+								: {}),
+							message: err instanceof Error ? err.message : String(err)
+						}
 					})}\n`
 				)
 			}

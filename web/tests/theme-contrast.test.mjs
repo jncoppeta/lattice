@@ -65,6 +65,7 @@ test('all 21 built-in dark and light themes meet strict WCAG contrast floors for
 		const inkOnCanvas = contrastRatio(t.ink, t.canvas);
 		const inkOnPanel = contrastRatio(t.ink, t.panel);
 		const mutedOnPanel = contrastRatio(t.inkMuted, t.panel);
+		const dimOnCanvas = contrastRatio(t.inkDim, t.canvas);
 		const dimOnPanel = contrastRatio(t.inkDim, t.panel);
 		const dimOnElevated = contrastRatio(t.inkDim, t.elevated);
 		const borderOnPanel = contrastRatio(t.border, t.panel);
@@ -72,8 +73,9 @@ test('all 21 built-in dark and light themes meet strict WCAG contrast floors for
 		assert.ok(inkOnCanvas >= 7.0, `${t.id}: ink on canvas contrast ${inkOnCanvas.toFixed(2)} < 7.0`);
 		assert.ok(inkOnPanel >= 7.0, `${t.id}: ink on panel contrast ${inkOnPanel.toFixed(2)} < 7.0`);
 		assert.ok(mutedOnPanel >= 5.0, `${t.id}: inkMuted on panel contrast ${mutedOnPanel.toFixed(2)} < 5.0`);
-		assert.ok(dimOnPanel >= 3.7, `${t.id}: inkDim on panel contrast ${dimOnPanel.toFixed(2)} < 3.7`);
-		assert.ok(dimOnElevated >= 3.4, `${t.id}: inkDim on elevated contrast ${dimOnElevated.toFixed(2)} < 3.4`);
+		assert.ok(dimOnCanvas >= 4.5, `${t.id}: inkDim on canvas contrast ${dimOnCanvas.toFixed(2)} < 4.5 (WCAG AA)`);
+		assert.ok(dimOnPanel >= 4.5, `${t.id}: inkDim on panel contrast ${dimOnPanel.toFixed(2)} < 4.5 (WCAG AA)`);
+		assert.ok(dimOnElevated >= 4.5, `${t.id}: inkDim on elevated contrast ${dimOnElevated.toFixed(2)} < 4.5 (WCAG AA)`);
 		assert.ok(borderOnPanel >= 1.35, `${t.id}: border on panel contrast ${borderOnPanel.toFixed(2)} < 1.35`);
 
 		// Verify all 4 semantic status tokens pass WCAG AA (>= 4.5:1) on canvas, panel, AND elevated!

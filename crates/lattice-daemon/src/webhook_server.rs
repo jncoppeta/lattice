@@ -895,6 +895,19 @@ fn is_remote_or_proxied_webhook(
     {
         return true;
     }
+    for proxy_hdr in [
+        "x-forwarded-for",
+        "forwarded",
+        "cf-connecting-ip",
+        "x-real-ip",
+    ] {
+        if norm_headers
+            .get(proxy_hdr)
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return true;
+        }
+    }
     false
 }
 

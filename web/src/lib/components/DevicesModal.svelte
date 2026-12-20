@@ -16,6 +16,7 @@
 	} from 'lucide-svelte';
 	import { copyToClipboard } from '$lib/terminal/clipboard';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import InfoPopover from '$lib/components/InfoPopover.svelte';
 
 	let pairInput = $state('');
 	let deviceLabelInput = $state('');
@@ -323,12 +324,16 @@
 
 				<!-- PAIR / ENROLL NEW DEVICE -->
 				<section class="flex flex-col gap-2 rounded-lg border border-border-subtle bg-canvas p-3">
-					<div class="flex items-center justify-between gap-2">
-						<div>
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<div class="flex items-center gap-1.5">
 							<h3 class="text-xs font-medium text-ink">Pair a new device</h3>
-							<p class="text-[11px] text-ink-dim">
-								Each registered browser gets a unique color, independent session, and its own DB-backed settings.
-							</p>
+							<InfoPopover
+								title="Device pairing"
+								items={[
+									'Generates a single-use 6-digit code valid for 10 minutes.',
+									'Each paired browser gets its own color, session, and DB-backed settings.'
+								]}
+							/>
 						</div>
 						{#if !lattice.pairingCode?.active}
 							<button
@@ -438,7 +443,7 @@
 
 					{#if lattice.enrolledDevices.length === 0}
 						<p class="rounded-lg border border-border-subtle bg-canvas px-3 py-2.5 text-xs text-ink-dim">
-							No remote devices enrolled yet. Generate a 6-digit code above to enroll a phone or another browser.
+							No remote devices enrolled yet.
 						</p>
 					{:else}
 						<div class="flex flex-col gap-1.5">

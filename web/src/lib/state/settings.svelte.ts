@@ -78,7 +78,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#1f1f25',
 		ink: '#f4f4f5',
 		inkMuted: '#a6a6b0',
-		inkDim: '#82828c',
+		inkDim: '#84848e',
 		accent: '#e4e4e7',
 		termBg: '#09090b',
 		termFg: '#f4f4f5'
@@ -96,7 +96,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#262626',
 		ink: '#ececec',
 		inkMuted: '#a8a8a8',
-		inkDim: '#848484',
+		inkDim: '#8c8c8c',
 		accent: '#d4d4d4',
 		termBg: '#121212',
 		termFg: '#ececec'
@@ -114,7 +114,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#1c1c1c',
 		ink: '#fafafa',
 		inkMuted: '#a8a8b2',
-		inkDim: '#7e7e88',
+		inkDim: '#7f7f89',
 		accent: '#ffffff',
 		termBg: '#000000',
 		termFg: '#fafafa'
@@ -132,7 +132,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#28221b',
 		ink: '#f3eadc',
 		inkMuted: '#b8aa96',
-		inkDim: '#847866',
+		inkDim: '#948877',
 		accent: '#e5a95c',
 		termBg: '#12100d',
 		termFg: '#f3eadc'
@@ -150,7 +150,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#313244',
 		ink: '#cdd6f4',
 		inkMuted: '#a6adc8',
-		inkDim: '#7f849c',
+		inkDim: '#8b90a9',
 		accent: '#89b4fa',
 		termBg: '#1e1e2e',
 		termFg: '#cdd6f4'
@@ -168,7 +168,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#292e42',
 		ink: '#c0caf5',
 		inkMuted: '#9aa5ce',
-		inkDim: '#7b86b4',
+		inkDim: '#8792bf',
 		accent: '#7aa2f7',
 		termBg: '#1a1b26',
 		termFg: '#c0caf5'
@@ -186,7 +186,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#3c3836',
 		ink: '#ebdbb2',
 		inkMuted: '#bdae93',
-		inkDim: '#9a8c7c',
+		inkDim: '#a99a86',
 		accent: '#fabd2f',
 		termBg: '#1d2021',
 		termFg: '#ebdbb2'
@@ -204,7 +204,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#2c313c',
 		ink: '#c8cfd9',
 		inkMuted: '#9aa2b0',
-		inkDim: '#7d8594',
+		inkDim: '#8f97a5',
 		accent: '#61afef',
 		termBg: '#21252b',
 		termFg: '#c8cfd9'
@@ -222,7 +222,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#0d4452',
 		ink: '#cfdada',
 		inkMuted: '#9fb4b6',
-		inkDim: '#849ca0',
+		inkDim: '#99adb0',
 		accent: '#268bd2',
 		termBg: '#002b36',
 		termFg: '#cfdada'
@@ -240,7 +240,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#2a2a37',
 		ink: '#dcd7ba',
 		inkMuted: '#c8c093',
-		inkDim: '#8f8d84',
+		inkDim: '#98968a',
 		accent: '#7e9cd8',
 		termBg: '#1f1f28',
 		termFg: '#dcd7ba'
@@ -258,7 +258,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#2a2740',
 		ink: '#e0def4',
 		inkMuted: '#a7a3bf',
-		inkDim: '#8985a4',
+		inkDim: '#918dab',
 		accent: '#ebbcba',
 		termBg: '#191724',
 		termFg: '#e0def4'
@@ -276,7 +276,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#343746',
 		ink: '#f8f8f2',
 		inkMuted: '#c5c7d4',
-		inkDim: '#8c97c2',
+		inkDim: '#96a0c6',
 		accent: '#bd93f9',
 		termBg: '#282a36',
 		termFg: '#f8f8f2'
@@ -294,7 +294,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#3b4252',
 		ink: '#eceff4',
 		inkMuted: '#d8dee9',
-		inkDim: '#96a1b5',
+		inkDim: '#aab3c3',
 		accent: '#88c0d0',
 		termBg: '#2e3440',
 		termFg: '#eceff4'
@@ -312,7 +312,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#222222',
 		ink: '#ffffff',
 		inkMuted: '#a8a8a8',
-		inkDim: '#7f7f7f',
+		inkDim: '#888888',
 		accent: '#ffc799',
 		termBg: '#101010',
 		termFg: '#ffffff'
@@ -367,7 +367,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#c4c6d0',
 		ink: '#1e356d',
 		inkMuted: '#384b7a',
-		inkDim: '#4d5b82',
+		inkDim: '#4b5981',
 		accent: '#2e7de9',
 		termBg: '#e1e2e7',
 		termFg: '#1e356d'
@@ -403,7 +403,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#ded6c0',
 		ink: '#293c42',
 		inkMuted: '#455960',
-		inkDim: '#5b6f76',
+		inkDim: '#55686f',
 		accent: '#268bd2',
 		termBg: '#fdf6e3',
 		termFg: '#293c42'
@@ -421,7 +421,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#d6ce9c',
 		ink: '#2e2e3a',
 		inkMuted: '#494957',
-		inkDim: '#5d5c66',
+		inkDim: '#5c5b65',
 		accent: '#4d699b',
 		termBg: '#f2ecbc',
 		termFg: '#2e2e3a'
@@ -439,7 +439,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#e2d7cf',
 		ink: '#3a3654',
 		inkMuted: '#575273',
-		inkDim: '#6d6887',
+		inkDim: '#676381',
 		accent: '#d7827e',
 		termBg: '#faf4ed',
 		termFg: '#3a3654'

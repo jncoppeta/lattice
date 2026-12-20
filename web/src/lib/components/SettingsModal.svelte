@@ -9,6 +9,7 @@
 		ChevronRight,
 		Copy,
 		Cpu,
+		EyeOff,
 		FlaskConical,
 		Gauge,
 		Info,
@@ -27,12 +28,14 @@
 		ShieldCheck,
 		Terminal,
 		Trash2,
+		Unlock,
 		Upload,
 		Volume2,
 		X
 	} from 'lucide-svelte';
 	import { untrack } from 'svelte';
 	import HarnessIcon from '$lib/components/HarnessIcon.svelte';
+	import InfoPopover from '$lib/components/InfoPopover.svelte';
 	import MtlsConnectionSection from '$lib/components/MtlsConnectionSection.svelte';
 	import { lattice } from '$lib/state/lattice.svelte';
 	import {
@@ -80,7 +83,12 @@
 		kind: 'local' | 'tunnel' | 'relay';
 		via?: string | null;
 		online: boolean;
+		read_disabled?: boolean;
+		can_remote_update?: boolean;
+		policy_key?: string | null;
 		enabled_count: number | null;
+		feature_enabled_count?: number | null;
+		feature_total_count?: number;
 		total_count: number;
 		policy: Record<string, boolean> | null;
 		entries: Array<Partial<MeshPolicyEntry> & { key: string; enabled?: boolean }>;
@@ -386,17 +394,21 @@
 	// Mesh directory
 	let meshInfo = $state<{ self?: { name?: string; machine_id?: string }; machines?: Array<Record<string, unknown>> } | null>(null);
 
-	// Read-only Multi-Node Mesh RBAC Policies inspector (local + direct tunnels + relay peers)
+	// Multi-Node Mesh RBAC Policies inspector & CLI-gated remote editor (local + direct tunnels + relay peers)
 	let policySelectedNodeId = $state<string>('local');
 	let policyLoading = $state(false);
 	let policyOverviewError = $state<string | null>(null);
+	let policyMutationError = $state<string | null>(null);
+	let policyMutatingKeys = $state<Record<string, boolean>>({});
 	let policyLastRefreshedAt = $state<number | null>(null);
 	let policyOverviewNodes = $state.raw<MeshPolicyNodeOverview[]>([]);
 	let policyCacheByNode = $state.raw<Record<string, MeshPolicyNodeOverview>>({});
 	let policyRequestSeq = 0;
 
+	const DEFAULT_ON_POLICY_TOTAL = MESH_POLICY_CATALOG.filter((i) => i.defaultEnabled).length;
+
 	function getDisabledFeatureLabels(nodeData: MeshPolicyNodeOverview | null | undefined): string[] {
-		if (!nodeData || !nodeData.online || nodeData.error) return [];
+		if (!nodeData || !nodeData.online || nodeData.read_disabled || nodeData.error) return [];
 		const labels: string[] = [];
 		const seen = new Set<string>();
 		const rawPolicy = nodeData.policy;
@@ -409,13 +421,15 @@
 		}
 		for (const item of MESH_POLICY_CATALOG) {
 			seen.add(item.key);
+			// `policy_remote_update` defaults to OFF by design — don't flag it as a restricted feature warning!
+			if (!item.defaultEnabled) continue;
 			const fromEntry = entriesByKey[item.key];
 			const enabled =
 				rawPolicy && typeof rawPolicy[item.key] === 'boolean'
 					? rawPolicy[item.key]
 					: typeof fromEntry?.enabled === 'boolean'
 						? fromEntry.enabled
-						: true;
+						: item.defaultEnabled;
 			if (!enabled) labels.push(fromEntry?.label || item.label);
 		}
 		if (Array.isArray(nodeData.entries)) {
@@ -429,6 +443,29 @@
 			}
 		}
 		return labels;
+	}
+
+	function computeFeatureCounts(nodeData: MeshPolicyNodeOverview | null | undefined): {
+		enabled: number | null;
+		total: number;
+	} {
+		if (!nodeData || !nodeData.online || nodeData.read_disabled || nodeData.error) {
+			return { enabled: null, total: DEFAULT_ON_POLICY_TOTAL };
+		}
+		if (typeof nodeData.feature_enabled_count === 'number') {
+			return {
+				enabled: nodeData.feature_enabled_count,
+				total:
+					typeof nodeData.feature_total_count === 'number'
+						? nodeData.feature_total_count
+						: DEFAULT_ON_POLICY_TOTAL
+			};
+		}
+		const disabled = getDisabledFeatureLabels(nodeData);
+		return {
+			enabled: Math.max(0, DEFAULT_ON_POLICY_TOTAL - disabled.length),
+			total: DEFAULT_ON_POLICY_TOTAL
+		};
 	}
 
 	let policyLastRefreshedLabel = $derived(
@@ -459,6 +496,8 @@
 			isLocal: boolean;
 			kind: 'local' | 'tunnel' | 'relay';
 			online: boolean;
+			readDisabled: boolean;
+			canRemoteUpdate: boolean;
 			enabledCount: number | null;
 			totalCount: number;
 			offCount: number;
@@ -475,22 +514,24 @@
 			localComp?.label && localComp.label !== 'This computer'
 				? localComp.label
 				: localOverview?.label || 'This Machine';
-		const localTotal = localOverview?.total_count ?? MESH_POLICY_CATALOG.length;
-		const localEnabled = localOverview?.enabled_count ?? null;
+		const localReadDisabled = Boolean(localOverview?.read_disabled);
+		const localCounts = computeFeatureCounts(localOverview);
 		const localDisabled = getDisabledFeatureLabels(localOverview);
 		list.push({
 			id: 'local',
-			machineId: localComp?.machineId || localOverview?.machine_id,
+			machineId: localComp?.machineId || localOverview?.machine_id || undefined,
 			label: `${localRawLabel} (local)`,
 			rawLabel: localRawLabel,
 			isLocal: true,
 			kind: 'local',
 			online: localOverview ? localOverview.online : true,
-			enabledCount: localEnabled,
-			totalCount: localTotal,
+			readDisabled: localReadDisabled,
+			canRemoteUpdate: Boolean(localOverview?.can_remote_update && !localReadDisabled),
+			enabledCount: localCounts.enabled,
+			totalCount: localCounts.total,
 			offCount:
-				localOverview && localOverview.online && localEnabled != null
-					? Math.max(0, localTotal - localEnabled)
+				localOverview && localOverview.online && !localReadDisabled && localCounts.enabled != null
+					? Math.max(0, localCounts.total - localCounts.enabled)
 					: localDisabled.length,
 			disabledLabels: localDisabled,
 			status: localComp?.status || (localOverview?.online === false ? 'offline' : 'connected'),
@@ -506,22 +547,24 @@
 			if (overview) usedOverviewIds.add(overview.id);
 			const compLabel = comp.label || overview?.label || comp.name || comp.id;
 			const compOnline = overview ? overview.online && comp.status !== 'offline' : comp.status === 'connected';
-			const totalCount = overview?.total_count ?? MESH_POLICY_CATALOG.length;
-			const enabledCount = compOnline && overview ? overview.enabled_count : null;
-			const disabledLabels = compOnline ? getDisabledFeatureLabels(overview) : [];
+			const readDisabled = Boolean(compOnline && overview?.read_disabled);
+			const counts = compOnline ? computeFeatureCounts(overview) : { enabled: null, total: DEFAULT_ON_POLICY_TOTAL };
+			const disabledLabels = compOnline && !readDisabled ? getDisabledFeatureLabels(overview) : [];
 			list.push({
 				id: comp.id,
-				machineId: comp.machineId || overview?.machine_id,
+				machineId: comp.machineId || overview?.machine_id || undefined,
 				label: compLabel,
 				rawLabel: compLabel,
 				isLocal: false,
 				kind: overview?.kind || 'tunnel',
 				online: compOnline,
-				enabledCount,
-				totalCount,
+				readDisabled,
+				canRemoteUpdate: Boolean(compOnline && !readDisabled && overview?.can_remote_update),
+				enabledCount: counts.enabled,
+				totalCount: counts.total,
 				offCount:
-					compOnline && enabledCount != null
-						? Math.max(0, totalCount - enabledCount)
+					compOnline && !readDisabled && counts.enabled != null
+						? Math.max(0, counts.total - counts.enabled)
 						: disabledLabels.length,
 				disabledLabels,
 				status: comp.status || (compOnline ? 'connected' : 'offline'),
@@ -532,21 +575,24 @@
 		// Append any multi-hop relay peers returned by `/api/policy/overview`
 		for (const n of policyOverviewNodes) {
 			if (!n || usedOverviewIds.has(n.id) || n.kind !== 'relay') continue;
+			const readDisabled = Boolean(n.online && n.read_disabled);
 			const disabledLabels = getDisabledFeatureLabels(n);
-			const totalCount = n.total_count ?? MESH_POLICY_CATALOG.length;
+			const counts = computeFeatureCounts(n);
 			list.push({
 				id: n.id,
-				machineId: n.machine_id,
+				machineId: n.machine_id || undefined,
 				label: n.label || n.name || n.id,
 				rawLabel: n.label || n.name || n.id,
 				isLocal: false,
 				kind: 'relay',
 				online: n.online,
-				enabledCount: n.enabled_count,
-				totalCount,
+				readDisabled,
+				canRemoteUpdate: Boolean(n.online && !readDisabled && n.can_remote_update),
+				enabledCount: counts.enabled,
+				totalCount: counts.total,
 				offCount:
-					n.online && n.enabled_count != null
-						? Math.max(0, totalCount - n.enabled_count)
+					n.online && !readDisabled && counts.enabled != null
+						? Math.max(0, counts.total - counts.enabled)
 						: disabledLabels.length,
 				disabledLabels,
 				status: n.online ? 'connected' : 'offline',
@@ -558,7 +604,7 @@
 	});
 
 	let restrictedMachineCount = $derived(
-		policyNodes.filter((n) => n.online && n.offCount > 0).length
+		policyNodes.filter((n) => n.online && !n.readDisabled && n.offCount > 0).length
 	);
 
 	let selectedPolicyNode = $derived(
@@ -572,7 +618,23 @@
 			null
 	);
 
+	let selectedPolicyReadDisabled = $derived(
+		Boolean(selectedPolicyNode?.online && selectedPolicyData?.online && selectedPolicyData?.read_disabled)
+	);
+
+	let selectedCanRemoteUpdate = $derived(
+		Boolean(
+			selectedPolicyNode?.online &&
+				selectedPolicyData?.online &&
+				!selectedPolicyData?.read_disabled &&
+				!selectedPolicyData?.error &&
+				(selectedPolicyData?.can_remote_update === true ||
+					selectedPolicyData?.policy?.policy_remote_update === true)
+		)
+	);
+
 	let selectedPolicyError = $derived.by(() => {
+		if (selectedPolicyReadDisabled) return null;
 		if (selectedPolicyNode && !selectedPolicyNode.online) {
 			return selectedPolicyData?.error || 'Node is offline or unreachable';
 		}
@@ -590,6 +652,7 @@
 			!selectedPolicyNode?.online ||
 			!selectedPolicyData ||
 			!selectedPolicyData.online ||
+			selectedPolicyData.read_disabled ||
 			selectedPolicyData.error
 		) {
 			return [];
@@ -610,13 +673,13 @@
 					? rawPolicy[item.key]
 					: typeof fromEntry?.enabled === 'boolean'
 						? fromEntry.enabled
-						: true;
+						: item.defaultEnabled;
 			return {
 				key: item.key,
 				label: fromEntry?.label || item.label,
 				category: item.category,
 				group: item.category,
-				description: fromEntry?.description || item.description,
+				description: item.description || fromEntry?.description || '',
 				enabled,
 				cli_toggle: `lattice policy set ${item.key} ${enabled ? 'off' : 'on'}`
 			};
@@ -658,7 +721,132 @@
 			.filter((section) => section.entries.length > 0);
 	});
 
-	let enabledPolicyCount = $derived(resolvedPolicyEntries.filter((e) => e.enabled).length);
+	let enabledFeaturePolicyCount = $derived(
+		resolvedPolicyEntries.filter((e) => e.key !== 'policy_remote_update' && e.enabled).length
+	);
+	let totalFeaturePolicyCount = $derived(
+		resolvedPolicyEntries.filter((e) => e.key !== 'policy_remote_update').length
+	);
+
+	function applySinglePolicyNodeUpdate(updatedNode: MeshPolicyNodeOverview) {
+		if (!updatedNode || typeof updatedNode.id !== 'string') return;
+		const nextCache = { ...policyCacheByNode, [updatedNode.id]: updatedNode };
+		if (updatedNode.machine_id) nextCache[updatedNode.machine_id] = updatedNode;
+		policyCacheByNode = nextCache;
+
+		const idx = policyOverviewNodes.findIndex(
+			(n) => n.id === updatedNode.id || (updatedNode.machine_id && n.machine_id === updatedNode.machine_id)
+		);
+		if (idx >= 0) {
+			const nextNodes = [...policyOverviewNodes];
+			nextNodes[idx] = updatedNode;
+			policyOverviewNodes = nextNodes;
+		} else {
+			policyOverviewNodes = [...policyOverviewNodes, updatedNode];
+		}
+		policyLastRefreshedAt = Date.now();
+		lattice.applyPolicyOverview([updatedNode]);
+	}
+
+	async function togglePolicyFeature(nodeId: string, featureKey: string, nextEnabled: boolean) {
+		if (featureKey === 'policy_remote_update' && nextEnabled === true) {
+			lattice.showToast(
+				'Turning on remote policy updates is CLI-only: run `lattice policy set policy_remote_update on` on that machine.'
+			);
+			return;
+		}
+		const mutKey = `${nodeId}:${featureKey}`;
+		if (policyMutatingKeys[mutKey]) return;
+		policyMutatingKeys = { ...policyMutatingKeys, [mutKey]: true };
+		policyMutationError = null;
+		try {
+			const res = await fetch('/api/policy/set', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ node: nodeId, feature: featureKey, enabled: nextEnabled })
+			});
+			const body = (await res.json().catch(() => ({}))) as {
+				ok?: boolean;
+				node?: MeshPolicyNodeOverview | null;
+				error?: string;
+				policy_key?: string;
+			};
+			if (!res.ok || !body.ok) {
+				const errMsg = body.error || `Failed to update ${featureKey} (HTTP ${res.status})`;
+				policyMutationError = errMsg;
+				lattice.showToast(errMsg);
+				if (res.status === 403) {
+					void fetchMeshPolicyOverview({ preserveCache: true, force: true });
+				}
+				return;
+			}
+			if (body.node) {
+				applySinglePolicyNodeUpdate(body.node);
+			} else {
+				void fetchMeshPolicyOverview({ preserveCache: true, force: true });
+			}
+			const label = selectedPolicyNode?.rawLabel || nodeId;
+			if (featureKey === 'policy_remote_update' && !nextEnabled) {
+				lattice.showToast(`Locked Web UI policy updates on ${label}. Re-enable via CLI when needed.`);
+			} else if (featureKey === 'policy_read' && !nextEnabled) {
+				lattice.showToast(`Policy reading disabled on ${label} (policy_read=off).`);
+			} else {
+				lattice.showToast(`${featureKey} set to ${nextEnabled ? 'ON' : 'OFF'} on ${label}`);
+			}
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'Failed to update policy';
+			policyMutationError = msg;
+			lattice.showToast(msg);
+		} finally {
+			const next = { ...policyMutatingKeys };
+			delete next[mutKey];
+			policyMutatingKeys = next;
+		}
+	}
+
+	async function resetNodePolicies(nodeId: string) {
+		const mutKey = `${nodeId}:__reset__`;
+		if (policyMutatingKeys[mutKey]) return;
+		policyMutatingKeys = { ...policyMutatingKeys, [mutKey]: true };
+		policyMutationError = null;
+		try {
+			const res = await fetch('/api/policy/set', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ node: nodeId, action: 'reset' })
+			});
+			const body = (await res.json().catch(() => ({}))) as {
+				ok?: boolean;
+				node?: MeshPolicyNodeOverview | null;
+				error?: string;
+			};
+			if (!res.ok || !body.ok) {
+				const errMsg = body.error || `Failed to reset policies (HTTP ${res.status})`;
+				policyMutationError = errMsg;
+				lattice.showToast(errMsg);
+				if (res.status === 403) {
+					void fetchMeshPolicyOverview({ preserveCache: true, force: true });
+				}
+				return;
+			}
+			if (body.node) {
+				applySinglePolicyNodeUpdate(body.node);
+			} else {
+				void fetchMeshPolicyOverview({ preserveCache: true, force: true });
+			}
+			lattice.showToast(
+				`Policies reset to defaults on ${selectedPolicyNode?.rawLabel || nodeId} (15 ON · remote updates OFF).`
+			);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : 'Failed to reset policies';
+			policyMutationError = msg;
+			lattice.showToast(msg);
+		} finally {
+			const next = { ...policyMutatingKeys };
+			delete next[mutKey];
+			policyMutatingKeys = next;
+		}
+	}
 
 	async function fetchMeshPolicyOverview({ preserveCache = false, force = false } = {}) {
 		if (
@@ -707,12 +895,13 @@
 
 	function selectPolicyNode(nodeId: string) {
 		policySelectedNodeId = nodeId;
+		policyMutationError = null;
 		const matched = policyNodes.find((n) => n.id === nodeId);
-		const hasCached =
-			Boolean(policyCacheByNode[nodeId]) ||
-			Boolean(matched?.machineId && policyCacheByNode[matched.machineId]);
-		if (!hasCached) {
-			void fetchMeshPolicyOverview({ preserveCache: true });
+		const cached =
+			policyCacheByNode[nodeId] ??
+			(matched?.machineId ? policyCacheByNode[matched.machineId] : undefined);
+		if (!cached || !cached.online || (cached.error && !cached.read_disabled)) {
+			void fetchMeshPolicyOverview({ preserveCache: true, force: true });
 		}
 	}
 
@@ -2023,9 +2212,15 @@
 									</select>
 								</div>
 								<div class="flex flex-col gap-2 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
-									<div>
-										<div class="font-medium text-ink">Terminal input mode</div>
-										<div class="text-[11.5px] text-ink-dim">Direct typing into PTY, or a composable input line with history</div>
+									<div class="flex items-center gap-1.5">
+										<span class="font-medium text-ink">Terminal input mode</span>
+										<InfoPopover
+											title="Terminal input mode"
+											items={[
+												'Direct typing sends keystrokes straight to the PTY.',
+												'Input line gives you a multi-line composer with history.'
+											]}
+										/>
 									</div>
 									<select
 										value={latticeSettings.data.terminalInputMode}
@@ -2059,9 +2254,15 @@
 									</select>
 								</div>
 								<label class="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-[13px]">
-									<div class="min-w-0 flex-1">
-										<div class="font-medium text-ink">Attach long pastes</div>
-										<div class="text-[11.5px] text-ink-dim">Convert pastes over 1,500 chars or 25 lines to file attachments</div>
+									<div class="flex min-w-0 flex-1 items-center gap-1.5">
+										<span class="font-medium text-ink">Attach long pastes</span>
+										<InfoPopover
+											title="Attach long pastes"
+											items={[
+												'Pastes over 1,500 chars or 25 lines become file attachments.',
+												'Prevents terminal flooding and keeps prompts readable.'
+											]}
+										/>
 									</div>
 									<input type="checkbox" checked={latticeSettings.data.composerAttachLongPaste} onchange={(e) => latticeSettings.update('composerAttachLongPaste', e.currentTarget.checked)} data-setting-toggle="composerAttachLongPaste" class="h-4 w-4 shrink-0 accent-ink" />
 								</label>
@@ -2077,12 +2278,18 @@
 
 							<!-- Quick Replies Bar -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<div>
-										<div class="font-medium text-ink">Show quick replies bar</div>
-										<div class="text-[11.5px] text-ink-dim">One-click command &amp; reply chips at the bottom of the active terminal</div>
+								<label class="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-[13px]">
+									<div class="flex min-w-0 flex-1 items-center gap-1.5">
+										<span class="font-medium text-ink">Quick replies bar</span>
+										<InfoPopover
+											title="Quick replies bar"
+											items={[
+												'Shows one-click command chips below the active terminal.',
+												'Useful on mobile or for repeated agent prompts.'
+											]}
+										/>
 									</div>
-									<input type="checkbox" checked={latticeSettings.data.showQuickReplies} onchange={(e) => latticeSettings.update('showQuickReplies', e.currentTarget.checked)} data-setting-toggle="showQuickReplies" class="h-4 w-4 accent-ink" />
+									<input type="checkbox" checked={latticeSettings.data.showQuickReplies} onchange={(e) => latticeSettings.update('showQuickReplies', e.currentTarget.checked)} data-setting-toggle="showQuickReplies" class="h-4 w-4 shrink-0 accent-ink" />
 								</label>
 								{#if latticeSettings.data.showQuickReplies}
 									<div class="border-t border-border-subtle px-4 py-3">
@@ -2311,14 +2518,14 @@
 						</div>
 					{:else if activePage === 'shortcuts'}
 						<div class="flex flex-col gap-3" data-recording-shortcut={recordingShortcutId ? 'true' : undefined}>
-							<div class="flex items-center justify-between">
-								<span class="text-[12.5px] text-ink-muted">Click Record and press any key chord (Escape cancels).</span>
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<span class="text-[12.5px] text-ink-muted">Press Record, then a key chord.</span>
 								<button
 									type="button"
 									onclick={() => latticeSettings.update('shortcutOverrides', {})}
-									class="rounded-lg border border-border-strong bg-panel px-2.5 py-1 text-[12px] text-ink-muted hover:bg-hover hover:text-ink"
+									class="shrink-0 rounded-lg border border-border-strong bg-panel px-2.5 py-1 text-[12px] text-ink-muted hover:bg-hover hover:text-ink"
 								>
-									Reset shortcuts
+									Reset
 								</button>
 							</div>
 							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
@@ -2489,8 +2696,17 @@
 						</div>
 					{:else if activePage === 'permissions'}
 						<div class="flex flex-col gap-3">
-							<div class="flex items-center justify-between gap-2">
-								<span class="text-[12.5px] text-ink-muted">Default approval policy when launching new agent panes across connected hosts.</span>
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<div class="flex items-center gap-1.5">
+									<span class="text-[12.5px] text-ink-muted">Default approval policy</span>
+									<InfoPopover
+										title="Agent permissions"
+										items={[
+											'Applied when launching new agent panes on any connected host.',
+											'Does not alter already-running agent sessions.'
+										]}
+									/>
+								</div>
 								{#if confirmSkipAll}
 									<div class="flex items-center gap-1.5">
 										<button
@@ -2516,9 +2732,9 @@
 									<button
 										type="button"
 										onclick={() => (confirmSkipAll = true)}
-										class="rounded-lg border border-border-strong bg-panel px-2.5 py-1 text-[12px] text-ink-muted hover:bg-hover hover:text-ink"
+										class="shrink-0 rounded-lg border border-border-strong bg-panel px-2.5 py-1 text-[12px] text-ink-muted hover:bg-hover hover:text-ink"
 									>
-										Skip confirmations for every agent…
+										Skip all…
 									</button>
 								{/if}
 							</div>
@@ -2959,15 +3175,20 @@
 								</div>
 								<div class="border-t border-border-subtle px-4 py-3">
 									<div class="flex items-center justify-between gap-3">
-										<div class="min-w-0">
-											<div class="text-[12.5px] font-medium text-ink">Auto-remove offline computers</div>
-											<div class="text-[11px] text-ink-dim">
-												Automatically remove disconnected computers after a timeout (default 96h). Pinned computers are never removed.
-											</div>
+										<div class="flex min-w-0 items-center gap-1.5">
+											<span class="text-[12.5px] font-medium text-ink">Auto-remove offline computers</span>
+											<InfoPopover
+												title="Auto-remove offline computers"
+												items={[
+													'Untracks disconnected machines after the timeout (default 96h).',
+													'Pin laptops or intermittent hosts in Details to keep them permanently.'
+												]}
+											/>
 										</div>
 										<button
 											type="button"
 											role="switch"
+											aria-label="Auto-remove offline computers"
 											aria-checked={netAutoRemoveEnabled}
 											data-settings-auto-remove-toggle
 											onclick={() => (netAutoRemoveEnabled = !netAutoRemoveEnabled)}
@@ -2983,23 +3204,25 @@
 										</button>
 									</div>
 									{#if netAutoRemoveEnabled}
-										<div class="mt-2.5 flex flex-wrap items-center gap-2">
-											<span class="text-[11.5px] text-ink-muted">Remove after</span>
-											<input
-												type="number"
-												min="1"
-												max="8760"
-												bind:value={netAutoRemoveHours}
-												data-settings-auto-remove-hours
-												class="h-7 w-20 rounded-md border border-border-strong bg-canvas px-2 font-mono text-xs text-ink"
-											/>
-											<span class="text-[11.5px] text-ink-dim">hours offline</span>
-											<div class="ml-auto flex items-center gap-1">
+										<div class="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+											<div class="flex items-center gap-2">
+												<span class="text-[11.5px] text-ink-muted">After</span>
+												<input
+													type="number"
+													min="1"
+													max="8760"
+													bind:value={netAutoRemoveHours}
+													data-settings-auto-remove-hours
+													class="h-8 w-20 rounded-md border border-border-strong bg-canvas px-2 font-mono text-xs text-ink sm:h-7"
+												/>
+												<span class="text-[11.5px] text-ink-dim">hours</span>
+											</div>
+											<div class="flex items-center gap-1">
 												{#each [{ label: '24h', h: 24 }, { label: '96h', h: 96 }, { label: '7d', h: 168 }, { label: '30d', h: 720 }] as preset (preset.h)}
 													<button
 														type="button"
 														onclick={() => (netAutoRemoveHours = preset.h)}
-														class="rounded border px-1.5 py-0.5 font-mono text-[10.5px] transition-colors {Number(netAutoRemoveHours) === preset.h
+														class="rounded border px-2 py-1 font-mono text-[10.5px] transition-colors sm:px-1.5 sm:py-0.5 {Number(netAutoRemoveHours) === preset.h
 															? 'border-ink bg-ink text-canvas'
 															: 'border-border-subtle bg-canvas text-ink-muted hover:text-ink'}"
 													>
@@ -3010,25 +3233,34 @@
 										</div>
 									{/if}
 								</div>
-								<div class="flex items-center justify-between border-t border-border-subtle px-4 py-2.5">
-									<span class="text-[11.5px] text-ink-dim">{netNotice || 'Default port is 3478 · auto-cleanup default is 96h.'}</span>
+								<div class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle px-4 py-2.5">
+									<span class="text-[11.5px] text-ink-dim">{netNotice || 'Port 3478 · 96h default'}</span>
 									<button
 										type="submit"
 										disabled={netSaving}
-										class="rounded-lg border border-border-strong bg-elevated px-3 py-1 text-[12px] font-medium text-ink hover:bg-hover disabled:opacity-50"
+										class="shrink-0 rounded-lg border border-border-strong bg-elevated px-3 py-1 text-[12px] font-medium text-ink hover:bg-hover disabled:opacity-50"
 									>
-										{netSaving ? 'Saving…' : 'Save settings'}
+										{netSaving ? 'Saving…' : 'Save'}
 									</button>
 								</div>
 							</form>
 
 							<!-- Tailcat Host Sharing -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between px-4 py-3">
-									<div>
-										<div class="text-[13px] font-medium text-ink">Share this computer via Tailcat</div>
+								<div class="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3">
+									<div class="min-w-0 flex-1">
+										<div class="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+											<span>Tailcat sharing</span>
+											<InfoPopover
+												title="Tailcat sharing"
+												items={[
+													'Publishes an encrypted tc… peer address for this host.',
+													'Lets remote Lattice Web UIs connect without opening firewall ports.'
+												]}
+											/>
+										</div>
 										<div class="text-[11.5px] text-ink-dim">
-											{hostTailcat?.connected ? 'Connected and reachable from remote Web UIs' : 'Expose this computer with an end-to-end encrypted tc… address'}
+											{hostTailcat?.connected ? 'Connected' : 'Off'}
 										</div>
 									</div>
 									<div class="flex items-center gap-1.5">
@@ -3072,12 +3304,16 @@
 						<div class="flex flex-col gap-4">
 							<!-- Computers & Mesh Management (with Add Computer moved right here!) -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between gap-3 border-b border-border-subtle px-4 py-3">
-									<div class="min-w-0">
-										<div class="text-[13px] font-medium text-ink">Computers</div>
-										<div class="text-[11.5px] text-ink-dim">
-											Connected computers share a mesh (<code class="font-mono text-ink-muted">m:w:t:p</code>) and relay agent messages automatically.
-										</div>
+								<div class="flex flex-wrap items-center justify-between gap-2.5 border-b border-border-subtle px-4 py-3">
+									<div class="flex min-w-0 items-center gap-1.5">
+										<span class="text-[13px] font-medium text-ink">Computers</span>
+										<InfoPopover
+											title="Connected computers"
+											items={[
+												'Connected hosts form a mesh (m:w:t:p) automatically.',
+												'Agents can message and transfer files across peers.'
+											]}
+										/>
 									</div>
 									<button
 										type="button"
@@ -3175,11 +3411,13 @@
 										{@const cachedPolicy =
 											policyCacheByNode[policyNodeId] ??
 											(comp.machineId ? policyCacheByNode[comp.machineId] : undefined)}
+										{@const compCounts = computeFeatureCounts(cachedPolicy)}
+										{@const compReadDisabled = Boolean(cachedPolicy?.online && cachedPolicy?.read_disabled)}
 										{@const compOffCount =
-											cachedPolicy && cachedPolicy.online && cachedPolicy.enabled_count != null
-												? Math.max(0, cachedPolicy.total_count - cachedPolicy.enabled_count)
+											cachedPolicy && cachedPolicy.online && !compReadDisabled && compCounts.enabled != null
+												? Math.max(0, compCounts.total - compCounts.enabled)
 												: 0}
-										<div class="flex items-center justify-between gap-3 px-4 py-3">
+										<div class="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
 											<div class="flex min-w-0 items-center gap-2.5">
 												<!-- Monochrome Ovis-style status indicator -->
 												{#if st === 'connected'}
@@ -3194,8 +3432,8 @@
 												{:else}
 													<Server class="h-4 w-4 shrink-0 text-ink-muted" />
 												{/if}
-												<div class="min-w-0">
-													<div class="flex items-center gap-1.5 text-[13px] font-medium text-ink {st === 'offline' ? 'opacity-60' : ''}">
+												<div class="min-w-0 flex-1">
+													<div class="flex flex-wrap items-center gap-1.5 text-[13px] font-medium {st === 'offline' ? 'text-ink-muted' : 'text-ink'}">
 														<span class="truncate">{comp.label}</span>
 														{#if comp.name}
 															<span class="rounded border border-border-subtle bg-canvas px-1.5 py-0.2 font-mono text-[10px] text-ink-dim">
@@ -3209,8 +3447,8 @@
 															<span
 																data-computer-mtls-fallback-badge={comp.id}
 																title={comp.mtlsFallbackReason
-																	? `mTLS handshake failed (${comp.mtlsFallbackReason}); safely using primary ${comp.mode === 'ssh' ? 'SSH' : 'Tailcat'} transport`
-																	: `mTLS handshake failed; safely using primary ${comp.mode === 'ssh' ? 'SSH' : 'Tailcat'} transport`}
+																	? `mTLS fallback (${comp.mtlsFallbackReason})`
+																	: 'mTLS fallback — using primary transport'}
 																class="inline-flex items-center gap-0.5 rounded border border-status-warn/50 bg-status-warn/15 px-1.5 py-0.2 font-mono text-[9.5px] font-medium text-status-warn"
 															>
 																<Lock class="h-2.5 w-2.5" />
@@ -3228,14 +3466,14 @@
 													</div>
 													<div class="truncate font-mono text-[11px] text-ink-dim">
 														{#if st === 'connected'}
-															{comp.latencyMs != null ? `${comp.latencyMs}ms` : 'connected'}{comp.direct === true ? ' · direct UDP' : comp.direct === false ? ` · DERP ${comp.derpRegion || ''}` : ''}
+															{comp.latencyMs != null ? `${comp.latencyMs}ms` : 'connected'}{comp.direct === true ? ' · direct' : comp.direct === false ? ` · DERP ${comp.derpRegion || ''}` : ''}
 														{:else}
 															{st}{comp.lastError ? ` · ${comp.lastError}` : ''}
 														{/if}
 													</div>
 												</div>
 											</div>
-											<div class="flex shrink-0 items-center gap-1.5">
+											<div class="flex flex-wrap items-center gap-1.5 sm:shrink-0">
 												{#if !comp.isLocal}
 													<button
 														type="button"
@@ -3254,8 +3492,8 @@
 															}
 														}}
 														title={comp.neverAutoRemove
-															? 'Pinned: never auto-removed when offline (click to allow auto-cleanup)'
-															: `Auto-removes after ${netAutoRemoveHours}h offline (click to pin permanently)`}
+															? 'Pinned: never auto-removed when offline'
+															: `Auto-removes after ${netAutoRemoveHours}h offline`}
 														class="rounded-md border px-2 py-1 text-[11px] transition-colors {comp.neverAutoRemove
 															? 'border-ink bg-ink text-canvas font-medium'
 															: 'border-border-subtle text-ink-muted hover:bg-hover hover:text-ink'}"
@@ -3280,7 +3518,14 @@
 													class="inline-flex items-center gap-1.5 rounded-md border border-border-subtle px-2 py-1 text-[11.5px] text-ink-muted hover:bg-hover hover:text-ink"
 												>
 													<span>Policies</span>
-													{#if st !== 'offline' && cachedPolicy && cachedPolicy.online && cachedPolicy.enabled_count != null}
+													{#if st !== 'offline' && compReadDisabled}
+														<span
+															data-settings-computer-policy-badge={comp.id}
+															class="rounded border border-status-warn/50 bg-status-warn/15 px-1 py-0.2 font-mono text-[10px] font-medium text-status-warn"
+														>
+															Hidden
+														</span>
+													{:else if st !== 'offline' && cachedPolicy && cachedPolicy.online && compCounts.enabled != null}
 														<span
 															data-settings-computer-policy-badge={comp.id}
 															class="rounded border px-1 py-0.2 font-mono text-[10px] font-medium {compOffCount > 0
@@ -3289,7 +3534,7 @@
 														>
 															{compOffCount > 0
 																? `${compOffCount} OFF`
-																: `${cachedPolicy.enabled_count}/${cachedPolicy.total_count} ON`}
+																: `${compCounts.enabled}/${compCounts.total} ON`}
 														</span>
 													{/if}
 												</button>
@@ -3321,16 +3566,20 @@
 
 							<!-- Paired Devices & Viewers -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between px-4 py-3">
-									<div>
-										<div class="text-[13px] font-medium text-ink">Paired devices &amp; per-browser settings</div>
+								<div class="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3">
+									<div class="min-w-0 flex-1">
+										<div class="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+											<span>Paired devices</span>
+											<InfoPopover
+												title="Per-browser settings"
+												items={[
+													'Each paired browser gets its own theme, layout, and shortcuts.',
+													'Settings are stored in the host database, not browser storage.'
+												]}
+											/>
+										</div>
 										<div class="text-[11.5px] text-ink-dim">
-											{lattice.viewers.length} active viewer{lattice.viewers.length === 1 ? '' : 's'} ·
-											{#if lattice.authState?.via === 'device' && lattice.authState?.device}
-												Registered as <span class="font-medium text-ink">{lattice.authState.device.label}</span> (settings stored in DB)
-											{:else}
-												Register each browser so users keep independent DB-backed settings
-											{/if}
+											{lattice.viewers.length} active{lattice.authState?.via === 'device' && lattice.authState?.device ? ` · ${lattice.authState.device.label}` : ''}
 										</div>
 									</div>
 									<button
@@ -3339,9 +3588,9 @@
 											onClose();
 											void lattice.openDevicesModal();
 										}}
-										class="rounded-lg border border-border-strong bg-canvas px-3 py-1 text-[12px] text-ink hover:bg-hover"
+										class="shrink-0 rounded-lg border border-border-strong bg-canvas px-3 py-1 text-[12px] text-ink hover:bg-hover"
 									>
-										Manage devices
+										Manage
 									</button>
 								</div>
 							</div>
@@ -3354,16 +3603,22 @@
 								</button>
 								{#if devicesMoreOpen}
 									<div class="divide-y divide-border-subtle border-t border-border-subtle">
-										<label class="flex cursor-pointer items-center justify-between px-4 py-2.5 text-[12.5px]">
-											<div>
-												<div class="text-ink">Show Computers list in left sidebar</div>
-												<div class="text-[11px] text-ink-dim">Off by default to keep the left sidebar clean and show more agents</div>
+										<label class="flex cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-[12.5px]">
+											<div class="flex items-center gap-1.5">
+												<span class="text-ink">Show Computers in sidebar</span>
+												<InfoPopover
+													title="Sidebar computers list"
+													items={[
+														'Off by default to keep the sidebar compact.',
+														'Turn on for quick computer switching in the sidebar.'
+													]}
+												/>
 											</div>
 											<input
 												type="checkbox"
 												checked={latticeSettings.data.showComputersInSidebar}
 												onchange={(e) => latticeSettings.update('showComputersInSidebar', e.currentTarget.checked)}
-												class="h-4 w-4 accent-ink"
+												class="h-4 w-4 shrink-0 accent-ink"
 											/>
 										</label>
 										<label class="flex cursor-pointer items-center justify-between px-4 py-2.5 text-[12.5px]">
@@ -3402,26 +3657,133 @@
 							</div>
 						</div>
 					{:else if activePage === 'mesh-policies'}
-						<div class="flex flex-col gap-4" data-mesh-policies-panel>
-							<!-- Read-only local CLI-only lock banner -->
-							<div
-								class="flex items-start gap-2.5 rounded-xl border border-border-strong bg-panel/80 px-4 py-3"
-								data-mesh-policies-readonly-banner
-							>
-								<Lock class="mt-0.5 h-4 w-4 shrink-0 text-ink-muted" />
-								<div class="min-w-0 text-[12px] leading-relaxed text-ink-muted">
-									<div>
-										<span class="font-medium text-ink">Read-only in Web UI</span> — Policies can only be
-										changed locally on each host via
-										<code class="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink">
-											lattice policy set &lt;feature&gt; on|off
-										</code>.
+						<div class="flex flex-col gap-3.5" data-mesh-policies-panel>
+							<!-- Compact Status Bar (details live inside InfoPopover!) -->
+							{#if selectedPolicyReadDisabled}
+								<div
+									class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-warn/45 bg-status-warn/10 px-3.5 py-2.5"
+									data-mesh-policies-read-disabled-banner
+								>
+									<div class="flex min-w-0 items-center gap-2 text-[12.5px]">
+										<EyeOff class="h-4 w-4 shrink-0 text-status-warn" />
+										<span class="font-medium text-ink">Reading disabled</span>
+										<InfoPopover
+											title="Policy reading disabled"
+											items={[
+												`policy_read is OFF on ${selectedPolicyNode?.rawLabel ?? 'this machine'}.`,
+												'Run the command below on that host to re-enable reading.'
+											]}
+											command="lattice policy set policy_read on"
+											commandLabel="Run on {selectedPolicyNode?.rawLabel ?? 'host'}"
+										/>
 									</div>
-									<div class="mt-1 text-[11.5px] text-ink-dim">
-										Controls what remote peers can access <span class="font-medium text-ink">on {selectedPolicyNode?.rawLabel ?? 'each machine'}</span> — outbound access to other machines is unaffected.
+									<button
+										type="button"
+										onclick={() =>
+											copyText(
+												'lattice policy set policy_read on',
+												selectedPolicyNode?.isLocal
+													? 'Copied: lattice policy set policy_read on'
+													: `Copied (run on ${selectedPolicyNode?.rawLabel}): lattice policy set policy_read on`
+											)}
+										class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border-strong bg-canvas px-2.5 py-1 text-[11.5px] text-ink hover:bg-hover"
+									>
+										<Copy class="h-3 w-3" />
+										<span>Copy CLI</span>
+									</button>
+								</div>
+							{:else if selectedCanRemoteUpdate}
+								<div
+									class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-strong bg-panel/90 px-3.5 py-2.5"
+									data-mesh-policies-unlocked-banner
+								>
+									<div class="flex min-w-0 items-center gap-2 text-[12.5px]">
+										<Unlock class="h-4 w-4 shrink-0 text-status-ok" />
+										<span class="font-medium text-ink">Editing enabled</span>
+										<InfoPopover
+											title="Web UI policy editing"
+											items={[
+												'Toggles apply immediately on this host.',
+												'Lock returns to read-only (re-enabling requires the host CLI).'
+											]}
+										/>
+									</div>
+									<div class="flex shrink-0 items-center gap-1.5">
+										<button
+											type="button"
+											onclick={() => void togglePolicyFeature(selectedPolicyNode.id, 'policy_remote_update', false)}
+											disabled={Boolean(policyMutatingKeys[`${selectedPolicyNode.id}:policy_remote_update`])}
+											data-mesh-policy-lock-btn
+											class="inline-flex items-center gap-1 rounded-lg border border-border-strong bg-canvas px-2.5 py-1 text-[11.5px] font-medium text-ink hover:bg-hover disabled:opacity-50"
+										>
+											<Lock class="h-3 w-3" />
+											<span>Lock</span>
+										</button>
+										<button
+											type="button"
+											onclick={() => void resetNodePolicies(selectedPolicyNode.id)}
+											disabled={Boolean(policyMutatingKeys[`${selectedPolicyNode.id}:__reset__`])}
+											data-mesh-policy-reset-btn
+											class="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-canvas px-2.5 py-1 text-[11.5px] text-ink-muted hover:border-border-strong hover:bg-hover hover:text-ink disabled:opacity-50"
+										>
+											<RotateCcw class="h-3 w-3" />
+											<span>Reset</span>
+										</button>
 									</div>
 								</div>
-							</div>
+							{:else}
+								<div
+									class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-strong bg-panel/80 px-3.5 py-2.5"
+									data-mesh-policies-readonly-banner
+								>
+									<div class="flex min-w-0 items-center gap-2 text-[12.5px]">
+										<Lock class="h-4 w-4 shrink-0 text-ink-muted" />
+										<span class="font-medium text-ink">Read-only</span>
+										<span class="text-[12px] text-ink-dim">· Unlock via CLI</span>
+										<InfoPopover
+											title="How to edit policies"
+											items={[
+												'Policies are readable by default.',
+												'Web UI editing stays off until enabled on the host CLI.',
+												'Only the host CLI can turn remote updates ON.'
+											]}
+											command="lattice policy set policy_remote_update on"
+											commandLabel="Run on {selectedPolicyNode?.rawLabel ?? 'host'}"
+										/>
+									</div>
+									<button
+										type="button"
+										onclick={() =>
+											copyText(
+												'lattice policy set policy_remote_update on',
+												selectedPolicyNode?.isLocal
+													? 'Copied: lattice policy set policy_remote_update on'
+													: `Copied (run on ${selectedPolicyNode?.rawLabel}): lattice policy set policy_remote_update on`
+											)}
+										class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border-subtle bg-canvas px-2.5 py-1 text-[11.5px] text-ink-muted hover:border-border-strong hover:bg-hover hover:text-ink"
+									>
+										<Copy class="h-3 w-3" />
+										<span>Copy CLI</span>
+									</button>
+								</div>
+							{/if}
+
+							{#if policyMutationError}
+								<div
+									class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-warn/45 bg-status-warn/12 px-4 py-2.5 text-[12px] text-status-warn"
+									role="alert"
+									data-mesh-policies-mutation-error
+								>
+									<div class="min-w-0 flex-1">{policyMutationError}</div>
+									<button
+										type="button"
+										onclick={() => (policyMutationError = null)}
+										class="shrink-0 rounded-md border border-status-warn/45 bg-canvas px-2 py-0.5 text-[11px] text-ink hover:bg-hover"
+									>
+										Dismiss
+									</button>
+								</div>
+							{/if}
 
 							<!-- Inline refresh warning banner (visible even when displaying cached node data!) -->
 							{#if policyOverviewError && selectedPolicyData}
@@ -3496,7 +3858,7 @@
 											data-mesh-policy-node={node.id}
 											class="flex flex-col gap-1.5 rounded-lg border px-3 py-2 text-left transition-colors {active
 												? 'border-ink bg-ink text-canvas'
-												: node.offCount > 0
+												: node.readDisabled || node.offCount > 0
 													? 'border-status-warn/40 bg-canvas text-ink hover:border-status-warn/70'
 													: 'border-border-subtle bg-canvas text-ink-muted hover:border-border-strong hover:text-ink'}"
 										>
@@ -3530,7 +3892,26 @@
 													{/if}
 												</div>
 												<div class="flex shrink-0 items-center gap-1">
-													{#if node.online && node.enabledCount != null}
+													{#if node.online && node.readDisabled}
+														<span
+															data-mesh-policy-read-disabled-badge={node.id}
+															class="rounded border px-1.5 py-0.2 font-mono text-[10px] font-medium {active
+																? 'border-canvas/50 bg-canvas/20 text-canvas'
+																: 'border-status-warn/50 bg-status-warn/15 text-status-warn'}"
+														>
+															Read disabled
+														</span>
+													{:else if node.online && node.enabledCount != null}
+														{#if node.canRemoteUpdate}
+															<span
+																data-mesh-policy-editable-badge={node.id}
+																class="rounded border px-1.5 py-0.2 font-mono text-[9.5px] font-medium {active
+																	? 'border-canvas/50 bg-canvas/20 text-canvas'
+																	: 'border-status-ok/50 bg-status-ok/15 text-status-ok'}"
+															>
+																UI edit
+															</span>
+														{/if}
 														{#if node.offCount > 0}
 															<span
 																data-mesh-policy-off-badge={node.id}
@@ -3552,26 +3933,30 @@
 															</span>
 														{/if}
 													{:else if (cached && !cached.online) || !node.online}
-														<span class="font-mono text-[10px] opacity-75">offline</span>
+														<span class="font-mono text-[10px] {active ? 'text-canvas/90' : 'text-ink-dim'}">offline</span>
 													{:else}
-														<span class="font-mono text-[10px] opacity-60">…</span>
+														<span class="font-mono text-[10px] {active ? 'text-canvas/90' : 'text-ink-dim'}">…</span>
 													{/if}
 												</div>
 											</div>
-											{#if node.online && node.disabledLabels.length > 0}
+											{#if node.online && node.readDisabled}
+												<div class="truncate text-[10.5px] {active ? 'text-canvas/90' : 'text-status-warn'}">
+													Reading disabled
+												</div>
+											{:else if node.online && node.disabledLabels.length > 0}
 												<div
-													class="truncate text-[10.5px] {active ? 'text-canvas/85' : 'text-status-warn'}"
+													class="truncate text-[10.5px] {active ? 'text-canvas/90' : 'text-status-warn'}"
 													title="Disabled on {node.rawLabel}: {node.disabledLabels.join(', ')}"
 												>
 													OFF: {node.disabledLabels.join(', ')}
 												</div>
 											{:else if node.online && node.enabledCount != null}
-												<div class="text-[10.5px] {active ? 'text-canvas/75' : 'text-ink-dim'}">
-													All {node.totalCount} remote features enabled
+												<div class="text-[10.5px] {active ? 'text-canvas/90' : 'text-ink-dim'}">
+													{node.canRemoteUpdate ? 'Web UI editing ON' : 'Read-only'}
 												</div>
 											{:else if !node.online}
-												<div class="text-[10.5px] {active ? 'text-canvas/75' : 'text-ink-dim'}">
-													Unreachable — policies unavailable while offline
+												<div class="text-[10.5px] {active ? 'text-canvas/90' : 'text-ink-dim'}">
+													Offline
 												</div>
 											{/if}
 										</button>
@@ -3580,23 +3965,69 @@
 							</div>
 
 							<!-- Selected Node Header -->
-							{#if selectedPolicyData && selectedPolicyData.online && !selectedPolicyError}
-								<div class="flex items-center justify-between gap-2 px-1">
+							{#if selectedPolicyData && selectedPolicyData.online && !selectedPolicyReadDisabled && !selectedPolicyError}
+								<div class="flex flex-wrap items-center justify-between gap-2 px-1">
 									<div class="flex items-center gap-2 text-[12px] text-ink-muted">
-										<span>Inspecting</span>
+										<span>{selectedCanRemoteUpdate ? 'Managing' : 'Inspecting'}</span>
 										<span class="font-medium text-ink">{selectedPolicyNode.label}</span>
 									</div>
-									<span class="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink-muted">
-										{enabledPolicyCount}/{resolvedPolicyEntries.length} ON
-									</span>
+									<div class="flex items-center gap-1.5">
+										<span class="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink-muted">
+											{enabledFeaturePolicyCount}/{totalFeaturePolicyCount} ON
+										</span>
+										<span
+											class="rounded border px-1.5 py-0.5 font-mono text-[10.5px] {selectedCanRemoteUpdate
+												? 'border-status-ok/50 bg-status-ok/15 text-status-ok'
+												: 'border-border-subtle bg-canvas text-ink-dim'}"
+										>
+											{selectedCanRemoteUpdate ? 'UI updates ON' : 'CLI-locked'}
+										</span>
+									</div>
 								</div>
 							{/if}
 
-							<!-- Policy State: Loading / Offline Error / Grouped Read-Only Policy Cards -->
+							<!-- Policy State: Loading / Read Disabled / Offline Error / Grouped Policy Cards -->
 							{#if !selectedPolicyData && policyLoading}
 								<div class="flex items-center justify-center gap-2 rounded-xl border border-border-subtle bg-panel/50 px-4 py-10 text-[12.5px] text-ink-muted">
 									<RefreshCw class="h-4 w-4 animate-spin text-ink-dim" />
 									<span>Loading Mesh RBAC policies for {selectedPolicyNode.label}…</span>
+								</div>
+							{:else if selectedPolicyReadDisabled}
+								<div
+									class="flex flex-col gap-3 rounded-xl border border-status-warn/45 bg-panel/70 px-4 py-4"
+									data-mesh-policies-read-disabled
+								>
+									<div class="flex items-center gap-2 text-[13px] font-medium text-ink">
+										<EyeOff class="h-4 w-4 shrink-0 text-status-warn" />
+										<span>Reading machine policies is disabled for {selectedPolicyNode.rawLabel}</span>
+									</div>
+									<div class="flex flex-wrap items-center gap-2">
+										<code class="rounded border border-border-subtle bg-canvas px-2.5 py-1 font-mono text-[11px] text-ink">
+											lattice policy set policy_read on
+										</code>
+										<button
+											type="button"
+											onclick={() =>
+												copyText(
+													'lattice policy set policy_read on',
+													selectedPolicyNode.isLocal
+														? 'Copied: lattice policy set policy_read on'
+														: `Copied (run on ${selectedPolicyNode.rawLabel}): lattice policy set policy_read on`
+												)}
+											class="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-canvas px-2.5 py-1 text-[11.5px] text-ink-muted hover:border-border-strong hover:bg-hover hover:text-ink"
+										>
+											<Copy class="h-3 w-3" />
+											<span>Copy</span>
+										</button>
+										<button
+											type="button"
+											onclick={() => void fetchMeshPolicyOverview({ preserveCache: true, force: true })}
+											disabled={policyLoading}
+											class="rounded-lg border border-border-strong bg-canvas px-3 py-1 text-[11.5px] text-ink hover:bg-hover disabled:opacity-50"
+										>
+											Re-check
+										</button>
+									</div>
 								</div>
 							{:else if selectedPolicyError}
 								<div
@@ -3623,63 +4054,90 @@
 										class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70"
 										data-mesh-policy-category={section.category}
 									>
-										<div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-2">
+										<div class="flex items-center gap-1.5 border-b border-border-subtle px-4 py-2">
 											<span class="text-[11.5px] font-medium tracking-wide text-ink-dim uppercase">
 												{section.category}
 											</span>
-											{#if section.category === 'File Transfer'}
-												<span class="font-mono text-[10px] text-ink-dim">
-													Anti-exfiltration · enforced on both machine-to-machine &amp; UI transfers
-												</span>
+											{#if section.category === 'Policy Access'}
+												<InfoPopover
+													title="Policy Access"
+													items={[
+														'Read Machine Policies is ON by default.',
+														'Allow Remote Policy Updates is OFF by default and can only be enabled on the host CLI.'
+													]}
+												/>
+											{:else if section.category === 'File Transfer'}
+												<InfoPopover
+													title="File Transfer (Anti-exfiltration)"
+													items={[
+														'Controls upload and download independently of File Explorer.',
+														'Enforced on both Web UI transfers and peer-to-peer mesh transfers.'
+													]}
+												/>
 											{:else if section.category === 'File Explorer'}
-												<span class="font-mono text-[10px] text-ink-dim">
-													Directory browsing &amp; metadata only (separate from upload/download)
-												</span>
+												<InfoPopover
+													title="File Explorer"
+													items={[
+														'Controls folder browsing, renaming, and deletion.',
+														'Does not allow uploading or downloading file contents.'
+													]}
+												/>
 											{/if}
 										</div>
 										<div class="divide-y divide-border-subtle">
 											{#each section.entries as entry (entry.key)}
 												{@const cliHint = entry.cli_toggle || `lattice policy set ${entry.key} ${entry.enabled ? 'off' : 'on'}`}
+												{@const isRemoteUpdateKey = entry.key === 'policy_remote_update'}
+												{@const canToggleInUi = selectedCanRemoteUpdate && (!isRemoteUpdateKey || entry.enabled)}
+												{@const isMutating = Boolean(policyMutatingKeys[`${selectedPolicyNode.id}:${entry.key}`])}
 												<div
-													class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+													class="flex items-center justify-between gap-3 px-4 py-2.5"
 													data-mesh-policy-row={entry.key}
 												>
 													<div class="min-w-0 flex-1">
-														<div class="flex flex-wrap items-center gap-2">
+														<div class="flex flex-wrap items-center gap-1.5">
 															<span class="text-[12.5px] font-medium text-ink">
 																{entry.label}
 															</span>
-															<code class="rounded border border-border-subtle bg-canvas px-1.5 py-0.2 font-mono text-[11px] text-ink-muted">
-																{entry.key}
-															</code>
 															<span
 																data-mesh-policy-badge={entry.key}
-																class="inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wider uppercase {entry.enabled
+																class="inline-flex shrink-0 items-center rounded border px-1.5 py-0.2 font-mono text-[10px] font-semibold tracking-wider uppercase {entry.enabled
 																	? 'border-ink bg-ink text-canvas'
 																	: 'border-border-strong bg-canvas text-ink-dim'}"
 															>
 																{entry.enabled ? 'ON' : 'OFF'}
 															</span>
+															{#if isRemoteUpdateKey && !entry.enabled}
+																<span class="rounded border border-border-subtle bg-canvas px-1.5 py-0.2 font-mono text-[9.5px] text-ink-dim">
+																	CLI-only
+																</span>
+															{/if}
 														</div>
-														<div class="mt-0.5 text-[11.5px] text-ink-dim">
+														<div class="mt-0.5 text-[11px] text-ink-dim">
 															{entry.description}
 														</div>
 													</div>
-													<div class="flex shrink-0 flex-wrap items-center gap-1.5">
-														{#if !selectedPolicyNode.isLocal}
-															<span
-																data-mesh-policy-remote-host-badge
-																class="rounded border border-border-strong bg-elevated px-1.5 py-0.5 text-[10.5px] font-medium text-ink"
+													<div class="flex shrink-0 items-center gap-1.5">
+														{#if canToggleInUi}
+															<button
+																type="button"
+																role="switch"
+																aria-checked={entry.enabled}
+																aria-label="Toggle {entry.label} on {selectedPolicyNode.rawLabel}"
+																disabled={isMutating}
+																onclick={() => void togglePolicyFeature(selectedPolicyNode.id, entry.key, !entry.enabled)}
+																data-mesh-policy-toggle={entry.key}
+																class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-ink/40 disabled:cursor-wait disabled:opacity-50 {entry.enabled
+																	? 'border-ink bg-ink'
+																	: 'border-border-strong bg-canvas'}"
 															>
-																Run on {selectedPolicyNode.rawLabel}:
-															</span>
+																<span
+																	class="inline-block h-4 w-4 transform rounded-full transition-transform {entry.enabled
+																		? 'translate-x-5.5 bg-canvas'
+																		: 'translate-x-1 bg-ink-dim'}"
+																></span>
+															</button>
 														{/if}
-														<code
-															class="max-w-[230px] truncate rounded border border-border-subtle bg-canvas px-2 py-1 font-mono text-[10.5px] text-ink-muted"
-															title={cliHint}
-														>
-															{cliHint}
-														</code>
 														<button
 															type="button"
 															onclick={() =>
@@ -3690,12 +4148,15 @@
 																		: `Copied (run on ${selectedPolicyNode.rawLabel}): ${cliHint}`
 																)}
 															title={selectedPolicyNode.isLocal
-																? 'Copy CLI command'
-																: `Copy CLI command to run on ${selectedPolicyNode.rawLabel}`}
+																? `Copy: ${cliHint}`
+																: `Copy for ${selectedPolicyNode.rawLabel}: ${cliHint}`}
 															aria-label="Copy CLI command for {entry.key}"
-															class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-canvas text-ink-dim hover:border-border-strong hover:bg-hover hover:text-ink"
+															class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border-subtle bg-canvas px-2 font-mono text-[10.5px] text-ink-muted hover:border-border-strong hover:bg-hover hover:text-ink"
 														>
 															<Copy class="h-3 w-3" />
+															{#if !canToggleInUi}
+																<span>CLI</span>
+															{/if}
 														</button>
 													</div>
 												</div>
@@ -3708,19 +4169,31 @@
 					{:else if activePage === 'experimental'}
 						<div class="flex flex-col gap-4">
 							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<div>
-										<div class="font-medium text-ink">Lock panes against accidental close</div>
-										<div class="text-[11.5px] text-ink-dim">Adds Lock / Unlock to pane menus and blocks closing locked panes</div>
+								<label class="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-[13px]">
+									<div class="flex min-w-0 flex-1 items-center gap-1.5">
+										<span class="font-medium text-ink">Pane close locks</span>
+										<InfoPopover
+											title="Pane close locks"
+											items={[
+												'Adds Lock / Unlock to pane menus.',
+												'Prevents closing locked panes accidentally.'
+											]}
+										/>
 									</div>
-									<input type="checkbox" checked={latticeSettings.data.agentLocks} onchange={(e) => latticeSettings.update('agentLocks', e.currentTarget.checked)} data-setting-toggle="agentLocks" class="h-4 w-4 accent-ink" />
+									<input type="checkbox" checked={latticeSettings.data.agentLocks} onchange={(e) => latticeSettings.update('agentLocks', e.currentTarget.checked)} data-setting-toggle="agentLocks" class="h-4 w-4 shrink-0 accent-ink" />
 								</label>
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<div>
-										<div class="font-medium text-ink">Codex panes: let Codex select and scroll</div>
-										<div class="text-[11.5px] text-ink-dim">Pass unmodified left-drag straight to Codex; hold Shift+drag for Lattice selection</div>
+								<label class="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-[13px]">
+									<div class="flex min-w-0 flex-1 items-center gap-1.5">
+										<span class="font-medium text-ink">Codex native drag</span>
+										<InfoPopover
+											title="Codex native drag"
+											items={[
+												'Passes left-drag directly to Codex for selection & scroll.',
+												'Hold Shift+drag to use Lattice selection instead.'
+											]}
+										/>
 									</div>
-									<input type="checkbox" checked={latticeSettings.data.codexDrag} onchange={(e) => latticeSettings.update('codexDrag', e.currentTarget.checked)} data-setting-toggle="codexDrag" class="h-4 w-4 accent-ink" />
+									<input type="checkbox" checked={latticeSettings.data.codexDrag} onchange={(e) => latticeSettings.update('codexDrag', e.currentTarget.checked)} data-setting-toggle="codexDrag" class="h-4 w-4 shrink-0 accent-ink" />
 								</label>
 							</div>
 						</div>

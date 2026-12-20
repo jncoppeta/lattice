@@ -1869,13 +1869,19 @@ pub fn is_remote_mesh_request(
 fn policy_get_payload(store: &Storage, policy: &MeshRbacPolicy) -> Value {
     json!({
         "ok": true,
-        "local_only_mutation": true,
+        "local_only_mutation": !policy.policy_remote_update,
+        "can_remote_update": policy.policy_remote_update,
+        "policy_read": policy.policy_read,
         "machine_id": store.local_machine_id(),
         "policy": policy,
         "entries": policy.to_entries(),
         "enabled_count": policy.enabled_count(),
         "total_count": MeshRbacPolicy::total_count(),
-        "updated_hint": "Modify locally via: lattice policy set <feature> on|off",
+        "updated_hint": if policy.policy_remote_update {
+            "Remote & Web UI policy updates enabled (policy_remote_update=on)"
+        } else {
+            "Modify locally via: lattice policy set <feature> on|off (or enable remote updates via: lattice policy set policy_remote_update on)"
+        },
     })
 }
 
@@ -1949,13 +1955,22 @@ async fn dispatch(
             };
             for policy_key in required_policies {
                 if !policy.get_feature(policy_key).unwrap_or(false) {
+                    let msg = match policy_key {
+                        "policy_read" => {
+                            "Reading machine policies is disabled for this machine (policy_read=off).".to_string()
+                        }
+                        "policy_remote_update" => {
+                            "Remote policy updates are disabled for this machine (policy_remote_update=off). Run `lattice policy set policy_remote_update on` locally to allow.".to_string()
+                        }
+                        _ => format!(
+                            "FORBIDDEN_SCOPE: remote mesh access to '{method}' is disabled by local policy '{policy_key}' (enable locally via: lattice policy set {policy_key} on)"
+                        ),
+                    };
                     return jsonrpc_err(
                         id,
                         ERR_FORBIDDEN_SCOPE,
-                        format!(
-                            "FORBIDDEN_SCOPE: remote mesh access to '{method}' is disabled by local policy '{policy_key}' (enable locally via: lattice policy set {policy_key} on)"
-                        ),
-                        None,
+                        msg,
+                        Some(json!({ "policy_key": policy_key })),
                     );
                 }
             }
@@ -2453,8 +2468,85 @@ async fn dispatch(
                 .filter(|h| h.installed)
                 .map(|h| h.provider.clone())
                 .collect();
-            jsonrpc_ok(
-                id,
+            let info_payload = if is_remote_mesh {
+                let mut obj = serde_json::Map::new();
+                obj.insert("daemon_version".into(), json!(env!("CARGO_PKG_VERSION")));
+                obj.insert("git_revision".into(), json!(updater::CURRENT_REVISION));
+                obj.insert("protocol_version".into(), json!(PROTOCOL_VERSION));
+                obj.insert("storage_schema_version".into(), json!(STORAGE_SCHEMA_VERSION));
+                obj.insert("storage_engine".into(), json!(lattice_storage::STORAGE_ENGINE_ID));
+                obj.insert("started_at".into(), json!(state.started_at));
+                if mesh_policy.adapters_expose {
+                    obj.insert("webhooks".into(), webhooks_status);
+                }
+                if mesh_policy.loops_expose {
+                    obj.insert("loops".into(), loops_status);
+                }
+                if mesh_policy.messaging_expose {
+                    obj.insert("unacked_outbox_messages".into(), json!(unacked));
+                }
+                if mesh_policy.panes_view {
+                    obj.insert(
+                        "v1_adapters".into(),
+                        json!(lattice_core::domain::SUPPORTED_HARNESS_PROVIDERS),
+                    );
+                    obj.insert("installed_harnesses".into(), json!(installed_names));
+                    obj.insert("orchestrator_harness".into(), json!(state.orchestrator.harness()));
+                }
+                if mesh_policy.memory_expose {
+                    obj.insert(
+                        "memory_tiers".into(),
+                        json!({
+                            "hot": hot_count,
+                            "cold": cold_count,
+                            "hot_to_cold_days": hot_days,
+                            "cold_rolloff_days": cold_days,
+                        }),
+                    );
+                    obj.insert(
+                        "hotwash".into(),
+                        json!({
+                            "enabled": hw_en,
+                            "active": hw_active,
+                            "harness": hw_harness,
+                            "model": hw_model,
+                        }),
+                    );
+                }
+                if mesh_policy.traces_evals_expose {
+                    obj.insert(
+                        "traces".into(),
+                        json!({
+                            "span_count": trace_count,
+                            "disk_bytes": trace_bytes,
+                            "retention_days": trace_days,
+                            "max_retention_days": lattice_storage::MAX_TRACE_RETENTION_DAYS,
+                            "otlp_export": otlp_export_snap,
+                        }),
+                    );
+                }
+                obj.insert(
+                    "mesh_policy".into(),
+                    if !mesh_policy.policy_read {
+                        json!({
+                            "policy_read": false,
+                            "redacted": true,
+                            "policy_key": "policy_read",
+                            "message": "Reading machine policies is disabled for this machine (policy_read=off).",
+                        })
+                    } else {
+                        json!({
+                            "local_only_mutation": !mesh_policy.policy_remote_update,
+                            "can_remote_update": mesh_policy.policy_remote_update,
+                            "policy_read": mesh_policy.policy_read,
+                            "enabled_count": mesh_policy.enabled_count(),
+                            "total_count": MeshRbacPolicy::total_count(),
+                            "policy": mesh_policy,
+                        })
+                    },
+                );
+                Value::Object(obj)
+            } else {
                 json!({
                     "daemon_version": env!("CARGO_PKG_VERSION"),
                     "git_revision": updater::CURRENT_REVISION,
@@ -2501,13 +2593,16 @@ async fn dispatch(
                         "otlp_export": otlp_export_active
                     },
                     "mesh_policy": {
-                        "local_only_mutation": true,
+                        "local_only_mutation": !mesh_policy.policy_remote_update,
+                        "can_remote_update": mesh_policy.policy_remote_update,
+                        "policy_read": mesh_policy.policy_read,
                         "enabled_count": mesh_policy.enabled_count(),
                         "total_count": MeshRbacPolicy::total_count(),
                         "policy": mesh_policy,
                     }
-                }),
-            )
+                })
+            };
+            jsonrpc_ok(id, info_payload)
         }
         (ClientRole::Control, "tls.status") => {
             let status = state.mtls_state.read().await.to_status_json();
@@ -7552,6 +7647,45 @@ async fn dispatch(
                     );
                 }
             }
+            if is_remote_mesh {
+                if params
+                    .get("target_queue")
+                    .or_else(|| params.get("queue"))
+                    .and_then(|v| v.as_str())
+                    .is_some()
+                    || params
+                        .get("skip_enqueue")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote mesh peer cannot override adapter target_queue or skip_enqueue",
+                        Some(json!({ "policy_key": "queues_expose" })),
+                    );
+                }
+                let queue_check: Result<bool, StorageError> = {
+                    let st = state.store.lock().unwrap();
+                    let pol = st.get_mesh_policy().unwrap_or_default();
+                    st.get_api_adapter(&name).map(|a| {
+                        let adapter_has_queue = a
+                            .target_queue
+                            .as_deref()
+                            .is_some_and(|q| !q.trim().is_empty())
+                            || !a.routes.is_empty();
+                        !adapter_has_queue || pol.queues_expose
+                    })
+                };
+                if matches!(queue_check, Ok(false)) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote adapter invocation that enqueues jobs is disabled by local policy 'queues_expose' (enable locally via: lattice policy set queues_expose on)",
+                        Some(json!({ "policy_key": "queues_expose" })),
+                    );
+                }
+            }
             let vars = params
                 .get("vars")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -7564,7 +7698,7 @@ async fn dispatch(
                     .get("body_b64")
                     .and_then(|v| v.as_str())
                     .map(String::from),
-                target_queue_override: if is_adapter {
+                target_queue_override: if is_adapter || is_remote_mesh {
                     None
                 } else {
                     params
@@ -7573,7 +7707,7 @@ async fn dispatch(
                         .and_then(|v| v.as_str())
                         .map(String::from)
                 },
-                skip_enqueue: if is_adapter {
+                skip_enqueue: if is_adapter || is_remote_mesh {
                     false
                 } else {
                     params
@@ -7595,34 +7729,43 @@ async fn dispatch(
                 Ok(out) => {
                     let mut forwarded_remote = 0usize;
                     let mut remote_errors: Vec<String> = Vec::new();
-                    for intent in &out.remote_enqueues {
-                        let push_in = WorkQueuePushInput {
-                            queue: intent.queue.clone(),
-                            lane: intent.lane.clone(),
-                            job_type: Some(intent.job_type.clone()),
-                            payload: intent.payload.clone(),
-                            priority: intent.priority,
-                            delay_ms: None,
-                            ttl_ms: None,
-                            max_attempts: None,
-                            idempotency_key: intent.idempotency_key.clone(),
-                            origin_machine_id: None,
-                            metadata: json!({
-                                "rule_name": intent.rule_name,
-                                "agent_target": intent.agent_target,
-                                "bundle_id": intent.bundle_id,
-                            }),
-                        };
-                        match state
-                            .federation
-                            .push_queue_job(Some(&intent.machine), &intent.queue, push_in, true)
-                            .await
-                        {
-                            Ok(_) => forwarded_remote += 1,
-                            Err(e) => remote_errors.push(format!(
-                                "{}:{}: {e}",
-                                intent.machine, intent.queue
-                            )),
+                    if is_remote_mesh {
+                        if !out.remote_enqueues.is_empty() {
+                            remote_errors.push(
+                                "FORBIDDEN_SCOPE: remote mesh peer cannot relay adapter enqueues to other peer machines"
+                                    .to_string(),
+                            );
+                        }
+                    } else {
+                        for intent in &out.remote_enqueues {
+                            let push_in = WorkQueuePushInput {
+                                queue: intent.queue.clone(),
+                                lane: intent.lane.clone(),
+                                job_type: Some(intent.job_type.clone()),
+                                payload: intent.payload.clone(),
+                                priority: intent.priority,
+                                delay_ms: None,
+                                ttl_ms: None,
+                                max_attempts: None,
+                                idempotency_key: intent.idempotency_key.clone(),
+                                origin_machine_id: None,
+                                metadata: json!({
+                                    "rule_name": intent.rule_name,
+                                    "agent_target": intent.agent_target,
+                                    "bundle_id": intent.bundle_id,
+                                }),
+                            };
+                            match state
+                                .federation
+                                .push_queue_job(Some(&intent.machine), &intent.queue, push_in, true)
+                                .await
+                            {
+                                Ok(_) => forwarded_remote += 1,
+                                Err(e) => remote_errors.push(format!(
+                                    "{}:{}: {e}",
+                                    intent.machine, intent.queue
+                                )),
+                            }
                         }
                     }
                     if out.enqueued_count > 0 || forwarded_remote > 0 {
@@ -8718,7 +8861,7 @@ async fn dispatch(
                     .store
                     .lock()
                     .unwrap()
-                    .enqueue_agent_message(&input, enforce_limit)
+                    .enqueue_agent_message_with_origin(&input, enforce_limit, is_remote_mesh)
             };
             match res {
                 Ok((msg, deduplicated)) => {
@@ -8977,12 +9120,37 @@ async fn dispatch(
                 }
             }
 
+            let reply_to_machine = params
+                .get("to_machine")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let reply_is_remote = {
+                let st = state.store.lock().unwrap();
+                !is_local_machine_target(&st, reply_to_machine.as_deref())
+            };
+            if reply_is_remote {
+                if is_remote_mesh {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote mesh peer cannot relay msg.reply to another peer machine",
+                        None,
+                    );
+                }
+                if matches!(role, ClientRole::Adapter { .. }) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapter cannot relay msg.reply to remote machines",
+                        None,
+                    );
+                }
+            }
             let reply_input = AgentMessageEnqueueInput {
                 from_seat,
-                to_machine: params
-                    .get("to_machine")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
+                to_machine: reply_to_machine,
                 to_target: reply_target,
                 correlation_id: Some(correlation_id.clone()),
                 reply_to: Some(orig.msg_id.clone()),
@@ -9024,7 +9192,7 @@ async fn dispatch(
                     .store
                     .lock()
                     .unwrap()
-                    .enqueue_agent_message(&reply_input, enforce_limit)
+                    .enqueue_agent_message_with_origin(&reply_input, enforce_limit, is_remote_mesh)
             };
             match res {
                 Ok((msg, deduplicated)) => {
@@ -9291,45 +9459,65 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
-        // ── Mesh RBAC Policy (Simple Local-Only Boolean Feature Toggles) ──
+        // ── Mesh RBAC Policy (Simple Boolean Feature Toggles + Policy Access) ──
         (ClientRole::Control | ClientRole::Adapter { .. }, "policy.get") => {
             let res = {
                 let st = state.store.lock().unwrap();
-                st.get_mesh_policy().map(|p| policy_get_payload(&st, &p))
+                st.get_mesh_policy().map(|p| {
+                    if is_remote_mesh && !p.policy_read {
+                        Err((
+                            ERR_FORBIDDEN_SCOPE,
+                            "Reading machine policies is disabled for this machine (policy_read=off)."
+                                .to_string(),
+                            Some(json!({ "policy_key": "policy_read" })),
+                        ))
+                    } else {
+                        Ok(policy_get_payload(&st, &p))
+                    }
+                })
             };
             match res {
-                Ok(payload) => jsonrpc_ok(id, payload),
+                Ok(Ok(payload)) => jsonrpc_ok(id, payload),
+                Ok(Err((code, msg, data))) => jsonrpc_err(id, code, msg, data),
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "policy.set") => {
-            if is_remote_mesh
-                || !is_local_cli_control(
+            if matches!(role, ClientRole::Adapter { .. }) {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "Adapter role cannot mutate Mesh RBAC policies.",
+                    Some(json!({ "policy_key": "policy_remote_update" })),
+                );
+            }
+            let is_local_cli = !is_remote_mesh
+                && is_local_cli_control(
                     matches!(role, ClientRole::Control),
                     auth_role,
                     client_name,
                     provenance,
-                )
-            {
-                return jsonrpc_err(
-                    id,
-                    ERR_FORBIDDEN_SCOPE,
-                    "Mesh RBAC policies can only be changed locally via the lattice CLI (lattice policy set <feature> on|off); Web UI and remote mutation are disabled.",
-                    None,
                 );
-            }
-            let res: Result<Value, (i32, String)> = {
+            let res: Result<Value, (i32, String, Option<Value>)> = {
                 let st = state.store.lock().unwrap();
                 let mut policy = match st.get_mesh_policy() {
                     Ok(p) => p,
                     Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
                 };
-                if let Some(updates) = params.get("updates").and_then(|v| v.as_object()) {
+                if !is_local_cli && !policy.policy_remote_update {
+                    Err((
+                        ERR_FORBIDDEN_SCOPE,
+                        "Remote policy updates are disabled for this machine (policy_remote_update=off). Run `lattice policy set policy_remote_update on` locally to allow."
+                            .to_string(),
+                        Some(json!({ "policy_key": "policy_remote_update" })),
+                    ))
+                } else if let Some(updates) = params.get("updates").and_then(|v| v.as_object()) {
                     if updates.is_empty() {
                         Err((
                             ERR_INVALID_PARAMS,
                             "params.updates must be a non-empty object of { feature: bool }"
                                 .to_string(),
+                            None,
                         ))
                     } else {
                         let mut apply_err = None;
@@ -9338,11 +9526,12 @@ async fn dispatch(
                                 apply_err = Some((
                                     ERR_INVALID_PARAMS,
                                     format!("policy value for '{k}' must be a boolean"),
+                                    None,
                                 ));
                                 break;
                             };
                             if let Err(msg) = policy.set_feature(k, flag) {
-                                apply_err = Some((ERR_INVALID_PARAMS, msg));
+                                apply_err = Some((ERR_INVALID_PARAMS, msg, None));
                                 break;
                             }
                         }
@@ -9351,7 +9540,7 @@ async fn dispatch(
                         } else {
                             st.set_mesh_policy(&policy)
                                 .map(|()| policy_get_payload(&st, &policy))
-                                .map_err(|e| (-32603, e.to_string()))
+                                .map_err(|e| (-32603, e.to_string(), None))
                         }
                     }
                 } else {
@@ -9366,44 +9555,60 @@ async fn dispatch(
                             Ok(()) => st
                                 .set_mesh_policy(&policy)
                                 .map(|()| policy_get_payload(&st, &policy))
-                                .map_err(|e| (-32603, e.to_string())),
-                            Err(msg) => Err((ERR_INVALID_PARAMS, msg)),
+                                .map_err(|e| (-32603, e.to_string(), None)),
+                            Err(msg) => Err((ERR_INVALID_PARAMS, msg, None)),
                         },
                         _ => Err((
                             ERR_INVALID_PARAMS,
                             "policy.set requires { feature: string, enabled: bool } or { updates: { <feature>: bool } }".to_string(),
+                            None,
                         )),
                     }
                 }
             };
             match res {
                 Ok(payload) => jsonrpc_ok(id, payload),
-                Err((code, msg)) => jsonrpc_err(id, code, msg, None),
+                Err((code, msg, data)) => jsonrpc_err(id, code, msg, data),
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "policy.reset") => {
-            if is_remote_mesh
-                || !is_local_cli_control(
+            if matches!(role, ClientRole::Adapter { .. }) {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "Adapter role cannot reset Mesh RBAC policies.",
+                    Some(json!({ "policy_key": "policy_remote_update" })),
+                );
+            }
+            let is_local_cli = !is_remote_mesh
+                && is_local_cli_control(
                     matches!(role, ClientRole::Control),
                     auth_role,
                     client_name,
                     provenance,
-                )
-            {
-                return jsonrpc_err(
-                    id,
-                    ERR_FORBIDDEN_SCOPE,
-                    "Mesh RBAC policies can only be changed locally via the lattice CLI (lattice policy set <feature> on|off); Web UI and remote mutation are disabled.",
-                    None,
                 );
-            }
-            let res = {
+            let res: Result<Value, (i32, String, Option<Value>)> = {
                 let st = state.store.lock().unwrap();
-                st.reset_mesh_policy().map(|p| policy_get_payload(&st, &p))
+                let current = match st.get_mesh_policy() {
+                    Ok(p) => p,
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                };
+                if !is_local_cli && !current.policy_remote_update {
+                    Err((
+                        ERR_FORBIDDEN_SCOPE,
+                        "Remote policy updates are disabled for this machine (policy_remote_update=off). Run `lattice policy set policy_remote_update on` locally to allow."
+                            .to_string(),
+                        Some(json!({ "policy_key": "policy_remote_update" })),
+                    ))
+                } else {
+                    st.reset_mesh_policy()
+                        .map(|p| policy_get_payload(&st, &p))
+                        .map_err(|e| (-32603, e.to_string(), None))
+                }
             };
             match res {
                 Ok(payload) => jsonrpc_ok(id, payload),
-                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+                Err((code, msg, data)) => jsonrpc_err(id, code, msg, data),
             }
         }
         (ClientRole::Control, "policy.overview") => {
@@ -9476,32 +9681,60 @@ async fn dispatch(
                                 "clock_offset_ms".to_string(),
                                 json!(clock_offset_ms),
                             );
-                            peer_obj.insert("local_only_mutation".to_string(), json!(true));
+                            let can_remote_update = peer_obj
+                                .get("can_remote_update")
+                                .and_then(|v| v.as_bool())
+                                .or_else(|| {
+                                    peer_obj
+                                        .get("policy")
+                                        .and_then(|p| p.get("policy_remote_update"))
+                                        .and_then(|v| v.as_bool())
+                                })
+                                .unwrap_or(false);
+                            peer_obj
+                                .entry("can_remote_update".to_string())
+                                .or_insert_with(|| json!(can_remote_update));
+                            peer_obj
+                                .entry("policy_read".to_string())
+                                .or_insert_with(|| json!(true));
+                            peer_obj
+                                .entry("local_only_mutation".to_string())
+                                .or_insert_with(|| json!(!can_remote_update));
                             let status = json!({
                                 "machine_id": peer.machine_id,
                                 "machine_name": peer.machine_name,
                                 "status": "ok",
                                 "latency_ms": lat,
                                 "clock_offset_ms": clock_offset_ms,
+                                "can_remote_update": can_remote_update,
+                                "policy_read": true,
                             });
                             (Some(Value::Object(peer_obj)), status)
                         }
                         Err(err) => {
                             let lat = t0.elapsed().as_millis() as i64;
-                            let kind = if err.starts_with("timeout:") {
+                            let policy_read_denied = err.contains("policy_read=off")
+                                || err.contains("Reading machine policies is disabled");
+                            let kind = if policy_read_denied {
+                                "denied"
+                            } else if err.starts_with("timeout:") {
                                 "timeout"
                             } else if err.starts_with("offline:") {
                                 "offline"
                             } else {
                                 "error"
                             };
-                            let status = json!({
+                            let mut status = json!({
                                 "machine_id": peer.machine_id,
                                 "machine_name": peer.machine_name,
                                 "status": kind,
                                 "latency_ms": lat,
                                 "error": err,
                             });
+                            if policy_read_denied {
+                                status["policy_key"] = json!("policy_read");
+                                status["policy_read"] = json!(false);
+                            }
                             (None, status)
                         }
                     }
@@ -9536,11 +9769,15 @@ async fn dispatch(
                     .cmp(b["machine_id"].as_str().unwrap_or(""))
             });
             peer_statuses.extend(remote_statuses);
+            let local_only_mutation = local_payload["local_only_mutation"]
+                .as_bool()
+                .unwrap_or(true);
             jsonrpc_ok(
                 id,
                 json!({
                     "ok": true,
-                    "local_only_mutation": true,
+                    "local_only_mutation": local_only_mutation,
+                    "can_remote_update": !local_only_mutation,
                     "local": local_payload,
                     "peers": peer_results,
                     "peer_status": peer_statuses,
@@ -13168,13 +13405,18 @@ loops:
         let got = cli.call("policy.get", json!({})).await.unwrap();
         assert_eq!(got["result"]["ok"], true);
         assert_eq!(got["result"]["local_only_mutation"], true);
-        assert_eq!(got["result"]["enabled_count"], 14);
-        assert_eq!(got["result"]["entries"].as_array().unwrap().len(), 14);
+        assert_eq!(got["result"]["can_remote_update"], false);
+        assert_eq!(got["result"]["policy_read"], true);
+        assert_eq!(got["result"]["enabled_count"], 15);
+        assert_eq!(got["result"]["total_count"], 16);
+        assert_eq!(got["result"]["entries"].as_array().unwrap().len(), 16);
 
         let info = cli.call("system.info", json!({})).await.unwrap();
         assert_eq!(info["result"]["mesh_policy"]["local_only_mutation"], true);
-        assert_eq!(info["result"]["mesh_policy"]["enabled_count"], 14);
-        assert_eq!(info["result"]["mesh_policy"]["total_count"], 14);
+        assert_eq!(info["result"]["mesh_policy"]["can_remote_update"], false);
+        assert_eq!(info["result"]["mesh_policy"]["policy_read"], true);
+        assert_eq!(info["result"]["mesh_policy"]["enabled_count"], 15);
+        assert_eq!(info["result"]["mesh_policy"]["total_count"], 16);
 
         let updated = cli
             .call(
@@ -13184,7 +13426,7 @@ loops:
             .await
             .unwrap();
         assert_eq!(updated["result"]["policy"]["files_write"], false);
-        assert_eq!(updated["result"]["enabled_count"], 13);
+        assert_eq!(updated["result"]["enabled_count"], 14);
 
         let batch_updated = cli
             .call(
@@ -13195,7 +13437,7 @@ loops:
             .unwrap();
         assert_eq!(batch_updated["result"]["policy"]["queues_expose"], false);
         assert_eq!(batch_updated["result"]["policy"]["panes_input"], false);
-        assert_eq!(batch_updated["result"]["enabled_count"], 11);
+        assert_eq!(batch_updated["result"]["enabled_count"], 12);
 
         // settings.update MUST NOT be able to mutate mesh_policy
         let bad_settings = cli
@@ -13381,14 +13623,75 @@ loops:
         let ov = cli.call("policy.overview", json!({})).await.unwrap();
         assert_eq!(ov["result"]["ok"], true);
         assert_eq!(ov["result"]["local_only_mutation"], true);
-        assert_eq!(ov["result"]["local"]["enabled_count"], 11);
+        assert_eq!(ov["result"]["local"]["enabled_count"], 12);
         assert!(ov["result"]["peer_status"].as_array().unwrap().len() >= 1);
 
-        // 6. Local CLI can reset all 14 toggles back to true, after which remote queue.list succeeds
+        // 6. Local CLI can reset to canonical defaults (15 ON + policy_remote_update=false), after which remote queue.list succeeds
         let reset = cli.call("policy.reset", json!({})).await.unwrap();
         assert_eq!(reset["result"]["ok"], true);
-        assert_eq!(reset["result"]["enabled_count"], 14);
+        assert_eq!(reset["result"]["enabled_count"], 15);
         assert_eq!(reset["result"]["policy"]["files_write"], true);
+        assert_eq!(reset["result"]["policy"]["policy_read"], true);
+        assert_eq!(reset["result"]["policy"]["policy_remote_update"], false);
+        assert_eq!(reset["result"]["can_remote_update"], false);
+
+        // 7. policy_read=false blocks remote policy.get with policy_key='policy_read' while local CLI/control-bus still reads!
+        let pr_off = cli
+            .call("policy.set", json!({ "feature": "policy_read", "enabled": false }))
+            .await
+            .unwrap();
+        assert_eq!(pr_off["result"]["policy_read"], false);
+        let remote_pol_denied = mesh_cli.call("policy.get", json!({})).await.unwrap();
+        assert_eq!(remote_pol_denied["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        assert_eq!(remote_pol_denied["error"]["data"]["policy_key"], "policy_read");
+        assert!(remote_pol_denied["error"]["message"].as_str().unwrap().contains("policy_read=off"));
+        let remote_info_redacted = mesh_cli.call("system.info", json!({})).await.unwrap();
+        assert_eq!(remote_info_redacted["result"]["mesh_policy"]["policy_read"], false);
+        assert_eq!(remote_info_redacted["result"]["mesh_policy"]["redacted"], true);
+        assert!(remote_info_redacted["result"]["mesh_policy"].get("policy").is_none());
+        let local_pol_ok = cli.call("policy.get", json!({})).await.unwrap();
+        assert_eq!(local_pol_ok["result"]["ok"], true);
+        cli.call("policy.set", json!({ "feature": "policy_read", "enabled": true }))
+            .await
+            .unwrap();
+
+        // 8. policy_remote_update=true (enabled locally) permits remote/UI policy.set & turning itself back OFF (never ON once OFF!)
+        cli.call(
+            "policy.set",
+            json!({ "feature": "policy_remote_update", "enabled": true }),
+        )
+        .await
+        .unwrap();
+        let remote_toggle_ok = mesh_cli
+            .call("policy.set", json!({ "feature": "queues_expose", "enabled": false }))
+            .await
+            .unwrap();
+        assert_eq!(remote_toggle_ok["result"]["ok"], true);
+        assert_eq!(remote_toggle_ok["result"]["policy"]["queues_expose"], false);
+        // Remote can turn policy_remote_update back OFF
+        let remote_self_lock = mesh_cli
+            .call(
+                "policy.set",
+                json!({ "feature": "policy_remote_update", "enabled": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_self_lock["result"]["policy"]["policy_remote_update"], false);
+        // Once OFF, remote can NEVER turn policy_remote_update back ON!
+        let remote_reopen_denied = mesh_cli
+            .call(
+                "policy.set",
+                json!({ "feature": "policy_remote_update", "enabled": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_reopen_denied["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        assert_eq!(
+            remote_reopen_denied["error"]["data"]["policy_key"],
+            "policy_remote_update"
+        );
+        // Local CLI resets cleanly back to 15 ON + policy_remote_update=false
+        cli.call("policy.reset", json!({})).await.unwrap();
 
         let remote_q_ok = mesh_cli.call("queue.list", json!({})).await.unwrap();
         assert!(remote_q_ok.get("error").is_none());
@@ -13410,6 +13713,109 @@ loops:
             .await
             .unwrap();
         assert_eq!(marked_q_ov["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // 9. Policy Hardening Gap Fixes (Gaps 1, 3, 4, 9, 11)
+        // Gap 1 & 4: remote msg.send tags remote_origin=true; remote msg.reply blocks cross-peer to_machine relay
+        let remote_msg = mesh_cli
+            .call(
+                "msg.send",
+                json!({ "to_target": "agent-gap-test", "text": "hello from peer" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_msg["result"]["message"]["remote_origin"], true);
+        let msg_id = remote_msg["result"]["msg_id"].as_str().unwrap().to_string();
+        let remote_reply_relay = mesh_cli
+            .call(
+                "msg.reply",
+                json!({
+                    "msg_id": msg_id,
+                    "to_machine": "third-party-peer",
+                    "text": "pivot attempt"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_reply_relay["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // Gap 4: remote adapter.invoke blocks target_queue override AND checks queues_expose for queue-backed adapters
+        cli.call(
+            "queue.create",
+            json!({ "name": "gap_q", "description": "gap test queue" }),
+        )
+        .await
+        .unwrap();
+        cli.call(
+            "adapter.create",
+            json!({
+                "name": "gap_adp",
+                "url": "http://127.0.0.1:9/noop",
+                "target_queue": "gap_q"
+            }),
+        )
+        .await
+        .unwrap();
+        let remote_adp_override = mesh_cli
+            .call(
+                "adapter.invoke",
+                json!({ "name": "gap_adp", "target_queue": "other_q" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_adp_override["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        cli.call(
+            "policy.set",
+            json!({ "feature": "queues_expose", "enabled": false }),
+        )
+        .await
+        .unwrap();
+        let remote_adp_q_off = mesh_cli
+            .call("adapter.invoke", json!({ "name": "gap_adp" }))
+            .await
+            .unwrap();
+        assert_eq!(remote_adp_q_off["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        assert_eq!(remote_adp_q_off["error"]["data"]["policy_key"], "queues_expose");
+        cli.call("policy.reset", json!({})).await.unwrap();
+
+        // Gap 3 & 11: destructive eval/memory/settings RPCs are always-forbidden remotely, and eval.run.start requires panes_input+panes_spawn
+        for forbidden_m in ["settings.get", "memory.delete", "memory.prune", "eval.job.create", "eval.dataset.delete"] {
+            let resp = mesh_cli.call(forbidden_m, json!({})).await.unwrap();
+            assert_eq!(
+                resp["error"]["code"], ERR_FORBIDDEN_SCOPE,
+                "expected remote always-forbidden for {forbidden_m}: {resp}"
+            );
+        }
+        cli.call(
+            "policy.set",
+            json!({ "feature": "panes_input", "enabled": false }),
+        )
+        .await
+        .unwrap();
+        let eval_run_denied = mesh_cli
+            .call("eval.run.start", json!({ "dataset_id": "ds1" }))
+            .await
+            .unwrap();
+        assert_eq!(eval_run_denied["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        assert_eq!(eval_run_denied["error"]["data"]["policy_key"], "panes_input");
+
+        // Gap 9: remote system.info redacts host internals and disabled-subsystem metadata
+        cli.call("policy.set", json!({ "feature": "all", "enabled": false }))
+            .await
+            .unwrap();
+        let remote_info_locked = mesh_cli.call("system.info", json!({})).await.unwrap();
+        let ri = &remote_info_locked["result"];
+        assert!(ri.get("pid").is_none());
+        assert!(ri.get("runtime_dir").is_none());
+        assert!(ri.get("pty_socket").is_none());
+        assert!(ri.get("mtls").is_none());
+        assert!(ri.get("transport").is_none());
+        assert!(ri.get("webhooks").is_none());
+        assert!(ri.get("loops").is_none());
+        assert!(ri.get("traces").is_none());
+        assert!(ri.get("memory_tiers").is_none());
+        assert!(ri.get("installed_harnesses").is_none());
+        assert_eq!(ri["mesh_policy"]["redacted"], true);
+        cli.call("policy.reset", json!({})).await.unwrap();
 
         let remote_import = mesh_cli
             .call(

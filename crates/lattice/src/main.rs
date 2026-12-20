@@ -4056,14 +4056,14 @@ enum PolicyAction {
         #[arg(long)]
         all_machines: bool,
     },
-    /// Toggle a Mesh RBAC feature ON or OFF locally (local CLI-only; never mutates remote peers)
+    /// Toggle a Mesh RBAC feature ON or OFF (local CLI always allowed; --machine <peer> requires policy_remote_update=on on target)
     Set {
-        /// Feature key (panes_view, panes_spawn, panes_input, files_read, files_write, files_upload, files_download, dags_templates, queues_expose, messaging_expose, loops_expose, adapters_expose, traces_evals_expose, memory_expose, or 'all')
+        /// Feature key (policy_read, policy_remote_update, panes_view, panes_spawn, panes_input, files_read, files_write, files_upload, files_download, dags_templates, queues_expose, messaging_expose, loops_expose, adapters_expose, traces_evals_expose, memory_expose, or 'all')
         feature: String,
         /// Toggle value: on | off | true | false | 1 | 0
         value: String,
     },
-    /// Reset all 14 local Mesh RBAC policy toggles back to ON (local CLI-only)
+    /// Reset Mesh RBAC policy toggles to defaults (15 ON + policy_remote_update=OFF; --machine <peer> requires policy_remote_update=on)
     Reset,
 }
 
@@ -4080,7 +4080,7 @@ fn parse_policy_bool(raw: &str) -> Result<bool, String> {
 fn print_policy_table(payload: &Value) {
     let mid = payload["machine_id"].as_str().unwrap_or("local");
     let entries = payload["entries"].as_array();
-    let total = entries.map(|e| e.len()).unwrap_or(14);
+    let total = entries.map(|e| e.len()).unwrap_or(16);
     let enabled = payload["enabled_count"].as_u64().unwrap_or_else(|| {
         entries
             .map(|arr| {
@@ -4090,7 +4090,16 @@ fn print_policy_table(payload: &Value) {
             })
             .unwrap_or(0)
     });
-    println!("Mesh RBAC Policy — {mid} ({enabled}/{total} ON, local CLI-only mutation)");
+    let remote_update_on = payload["can_remote_update"]
+        .as_bool()
+        .or_else(|| payload["policy"]["policy_remote_update"].as_bool())
+        .unwrap_or(false);
+    let mut_label = if remote_update_on {
+        "remote/UI updates enabled"
+    } else {
+        "local CLI-only mutation"
+    };
+    println!("Mesh RBAC Policy — {mid} ({enabled}/{total} ON, {mut_label})");
     println!(
         "{:<5}  {:<20}  {:<22}  {}",
         "STATE", "FEATURE", "CATEGORY", "DESCRIPTION"
@@ -11757,24 +11766,32 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     }
                 }
                 PolicyAction::Set { feature, value } => {
-                    if remote_machine.is_some() {
-                        return Err(
-                            "Mesh RBAC policies can only be changed locally via the lattice CLI; --machine is not allowed for 'lattice policy set'."
-                                .into(),
-                        );
-                    }
                     let enabled = parse_policy_bool(&value)?;
-                    let mut client =
-                        ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
-                    let resp = client
-                        .call(
+                    let resp = if let Some(ref peer) = remote_machine {
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            Some(peer.as_str()),
+                            web_port,
                             "policy.set",
                             json!({
                                 "feature": feature,
                                 "enabled": enabled,
                             }),
                         )
-                        .await?;
+                        .await?
+                    } else {
+                        let mut client =
+                            ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+                        client
+                            .call(
+                                "policy.set",
+                                json!({
+                                    "feature": feature,
+                                    "enabled": enabled,
+                                }),
+                            )
+                            .await?
+                    };
                     if let Some(err) = resp.get("error") {
                         if cli.json {
                             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -11784,22 +11801,28 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             .unwrap_or("policy.set failed")
                             .into());
                     }
+                    let result_val = resp.get("result").unwrap_or(&resp);
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+                        println!("{}", serde_json::to_string_pretty(result_val)?);
                     } else {
-                        print_policy_table(&resp["result"]);
+                        print_policy_table(result_val);
                     }
                 }
                 PolicyAction::Reset => {
-                    if remote_machine.is_some() {
-                        return Err(
-                            "Mesh RBAC policies can only be changed locally via the lattice CLI; --machine is not allowed for 'lattice policy reset'."
-                                .into(),
-                        );
-                    }
-                    let mut client =
-                        ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
-                    let resp = client.call("policy.reset", json!({})).await?;
+                    let resp = if let Some(ref peer) = remote_machine {
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            Some(peer.as_str()),
+                            web_port,
+                            "policy.reset",
+                            json!({}),
+                        )
+                        .await?
+                    } else {
+                        let mut client =
+                            ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+                        client.call("policy.reset", json!({})).await?
+                    };
                     if let Some(err) = resp.get("error") {
                         if cli.json {
                             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -11809,10 +11832,11 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             .unwrap_or("policy.reset failed")
                             .into());
                     }
+                    let result_val = resp.get("result").unwrap_or(&resp);
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+                        println!("{}", serde_json::to_string_pretty(result_val)?);
                     } else {
-                        print_policy_table(&resp["result"]);
+                        print_policy_table(result_val);
                     }
                 }
             }

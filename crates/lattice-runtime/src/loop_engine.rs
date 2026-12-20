@@ -3456,6 +3456,20 @@ async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize 
         if !ctx.pty.is_alive(&msg.to_target) {
             continue;
         }
+        // Mesh RBAC anti-bypass: remotely-originated messages MUST NOT inject keystrokes/Enter
+        // into live local PTYs when `panes_input=off` (leave safely in recipient inbox instead).
+        if msg.remote_origin {
+            let allow_remote_pty_input = ctx
+                .store
+                .lock()
+                .ok()
+                .and_then(|st| st.get_mesh_policy().ok())
+                .map(|p| p.panes_input)
+                .unwrap_or(false);
+            if !allow_remote_pty_input {
+                continue;
+            }
+        }
         if msg.deliver_when_idle {
             let grace_ms = msg
                 .payload

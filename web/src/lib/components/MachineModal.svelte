@@ -16,10 +16,13 @@
 	import { DEFAULT_LATTICE_PORT } from '$lib/ports';
 	import { copyToClipboard } from '$lib/terminal/clipboard';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import InfoPopover from './InfoPopover.svelte';
 	import MtlsConnectionSection from './MtlsConnectionSection.svelte';
 
 	interface MachinePolicySummary {
 		online: boolean;
+		readDisabled: boolean;
+		canRemoteUpdate: boolean;
 		enabledCount: number | null;
 		totalCount: number;
 		disabledLabels: string[];
@@ -31,7 +34,10 @@
 	let policySummaryLoading = $state(false);
 	let policySummarySeq = 0;
 	let policyOffCount = $derived(
-		policySummary && policySummary.online && policySummary.enabledCount != null
+		policySummary &&
+			policySummary.online &&
+			!policySummary.readDisabled &&
+			policySummary.enabledCount != null
 			? Math.max(0, policySummary.totalCount - policySummary.enabledCount)
 			: 0
 	);
@@ -146,7 +152,11 @@
 				nodes?: Array<{
 					id: string;
 					online: boolean;
+					read_disabled?: boolean;
+					can_remote_update?: boolean;
 					enabled_count: number | null;
+					feature_enabled_count?: number | null;
+					feature_total_count?: number;
 					total_count: number;
 					entries?: Array<{ key?: string; label?: string; enabled?: boolean }>;
 				}>;
@@ -159,16 +169,38 @@
 				policySummary = null;
 				return;
 			}
-			const disabledLabels = Array.isArray(node.entries)
-				? node.entries
+			const readDisabled = Boolean(node.read_disabled);
+			const featureEntries = Array.isArray(node.entries)
+				? node.entries.filter((e) => e && e.key !== 'policy_remote_update')
+				: [];
+			const disabledLabels = readDisabled
+				? []
+				: featureEntries
 						.filter((e) => e && e.enabled === false)
 						.map((e) => String(e.label || e.key || ''))
-						.filter(Boolean)
-				: [];
+						.filter(Boolean);
+			const featureEnabled =
+				typeof node.feature_enabled_count === 'number'
+					? node.feature_enabled_count
+					: featureEntries.length > 0
+						? featureEntries.filter((e) => e.enabled !== false).length
+						: typeof node.enabled_count === 'number'
+							? node.enabled_count
+							: null;
+			const featureTotal =
+				typeof node.feature_total_count === 'number'
+					? node.feature_total_count
+					: featureEntries.length > 0
+						? featureEntries.length
+						: typeof node.total_count === 'number'
+							? Math.max(1, node.total_count - 1)
+							: 15;
 			policySummary = {
 				online: Boolean(node.online),
-				enabledCount: typeof node.enabled_count === 'number' ? node.enabled_count : null,
-				totalCount: typeof node.total_count === 'number' ? node.total_count : 12,
+				readDisabled,
+				canRemoteUpdate: Boolean(node.can_remote_update),
+				enabledCount: readDisabled ? null : featureEnabled,
+				totalCount: featureTotal,
 				disabledLabels
 			};
 		} catch {
@@ -602,14 +634,23 @@
 						<div class="h-px bg-border-subtle"></div>
 						<div class="flex items-center justify-between gap-3">
 							<div class="min-w-0">
-								<div class="text-xs font-medium text-ink">Keep permanently (never auto-remove)</div>
+								<div class="flex items-center gap-1.5 text-xs font-medium text-ink">
+									<span>Keep permanently</span>
+									<InfoPopover
+										title="Auto-remove protection"
+										items={[
+											'Pinned hosts stay tracked even if powered off for weeks.',
+											`Unpinned hosts auto-remove after ${lattice.networkSettings?.auto_remove_offline_hours ?? 96}h offline.`
+										]}
+									/>
+								</div>
 								<div class="text-[10.5px] text-ink-dim">
 									{#if comp.neverAutoRemove}
-										Protected — stays tracked even if powered off for weeks.
+										Pinned
 									{:else if lattice.networkSettings?.auto_remove_offline_enabled === false}
-										Global auto-cleanup is currently disabled.
+										Auto-cleanup off
 									{:else}
-										Auto-removes after {lattice.networkSettings?.auto_remove_offline_hours ?? 96}h offline.
+										Auto-removes after {lattice.networkSettings?.auto_remove_offline_hours ?? 96}h
 									{/if}
 								</div>
 							</div>
@@ -722,12 +763,20 @@
 							<span class="text-ink-dim">Mesh policies</span>
 							{#if policySummaryLoading && !policySummary}
 								<span class="font-mono text-[10.5px] text-ink-dim">Checking…</span>
+							{:else if policySummary && policySummary.online && policySummary.readDisabled}
+								<span
+									data-machine-policy-badge
+									title="Reading machine policies is disabled on {comp.label} (policy_read=off)"
+									class="rounded border border-status-warn/50 bg-status-warn/15 px-1.5 py-0.2 font-mono text-[10px] font-medium text-status-warn"
+								>
+									Read disabled
+								</span>
 							{:else if policySummary && policySummary.online && policySummary.enabledCount != null}
 								<span
 									data-machine-policy-badge
 									title={policyOffCount > 0 && policySummary.disabledLabels.length > 0
 										? `Disabled on ${comp.label}: ${policySummary.disabledLabels.join(', ')}`
-										: `All ${policySummary.totalCount} remote mesh features enabled`}
+										: `All ${policySummary.totalCount} default-on mesh features enabled`}
 									class="rounded border px-1.5 py-0.2 font-mono text-[10px] font-medium {policyOffCount > 0
 										? 'border-status-warn/50 bg-status-warn/15 text-status-warn'
 										: 'border-border-subtle bg-panel text-ink-muted'}"

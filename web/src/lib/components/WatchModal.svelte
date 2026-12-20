@@ -13,6 +13,7 @@
 	} from 'lucide-svelte';
 	import { lattice } from '$lib/state/lattice.svelte';
 	import type { WatchEventRecord, WatchRecord } from '$lib/types';
+	import InfoPopover from './InfoPopover.svelte';
 
 	let tab = $state<'list' | 'new'>('list');
 	let targetSeatId = $state(
@@ -255,10 +256,16 @@
 				{#if lattice.watches.length === 0}
 					<div class="flex flex-col items-center justify-center gap-2 py-10 text-center">
 						<Repeat class="h-6 w-6 text-ink-dim" />
-						<p class="text-xs text-ink-muted">No timed watches or goal loops yet.</p>
-						<p class="max-w-sm text-[11px] text-ink-dim">
-							Keep long-running agents on track with idle-gated goal prompts, multi-step sequences, and auto-stop when their DAG reaches 100% or the pane closes.
-						</p>
+						<div class="flex items-center gap-1.5">
+							<p class="text-xs text-ink-muted">No timed loops yet.</p>
+							<InfoPopover
+								title="Timed loops & watches"
+								items={[
+									'Sends idle-gated goal prompts to keep agents moving.',
+									'Supports multi-step sequences and auto-stops at 100% DAG completion.'
+								]}
+							/>
+						</div>
 						<button
 							type="button"
 							onclick={() => (tab = 'new')}

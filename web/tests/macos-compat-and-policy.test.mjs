@@ -181,16 +181,41 @@ test('macOS & Safari frontend platform helpers handle Cmd/Ctrl copy-vs-SIGINT an
 	assert.equal(pickPreferredClipboardImageType(['text/plain']), null)
 })
 
-test('Mesh Policy 14-toggle catalog separates File Explorer from File Transfer and parses HTTP 403 policy_key', () => {
-	assert.equal(MESH_POLICY_CATALOG.length, 14)
+test('Mesh Policy 16-toggle catalog separates Policy Access, File Explorer, and File Transfer and parses HTTP 403 policy_key', () => {
+	assert.equal(MESH_POLICY_CATALOG.length, 16)
+	assert.ok(MESH_POLICY_CATEGORIES.includes('Policy Access'))
 	assert.ok(MESH_POLICY_CATEGORIES.includes('File Explorer'))
 	assert.ok(MESH_POLICY_CATEGORIES.includes('File Transfer'))
 
 	const byKey = Object.fromEntries(MESH_POLICY_CATALOG.map((item) => [item.key, item]))
+	assert.equal(byKey.policy_read.category, 'Policy Access')
+	assert.equal(byKey.policy_read.defaultEnabled, true)
+	assert.equal(byKey.policy_remote_update.category, 'Policy Access')
+	assert.equal(byKey.policy_remote_update.defaultEnabled, false)
 	assert.equal(byKey.files_read.category, 'File Explorer')
 	assert.equal(byKey.files_write.category, 'File Explorer')
 	assert.equal(byKey.files_upload.category, 'File Transfer')
 	assert.equal(byKey.files_download.category, 'File Transfer')
+
+	const readErr = createPolicyAwareHttpError(
+		403,
+		{ ok: false, read_disabled: true, error: 'Blocked by policy', policy_key: 'policy_read' },
+		'Read failed',
+		{ hostLabel: 'laptop-agent' }
+	)
+	assert.equal(isMeshPolicyError(readErr), true)
+	assert.equal(readErr.policyKey, 'policy_read')
+	assert.match(readErr.message, /Reading machine policies is disabled on laptop-agent/)
+
+	const updateErr = createPolicyAwareHttpError(
+		403,
+		{ ok: false, error: 'Locked', policy_key: 'policy_remote_update' },
+		'Update failed',
+		{ hostLabel: 'laptop-agent' }
+	)
+	assert.equal(isMeshPolicyError(updateErr), true)
+	assert.equal(updateErr.policyKey, 'policy_remote_update')
+	assert.match(updateErr.message, /lattice policy set policy_remote_update on/)
 
 	// Independent directional anti-exfiltration locks
 	const noExfil = resolveFilePolicySummary({

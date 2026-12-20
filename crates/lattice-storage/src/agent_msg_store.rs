@@ -89,6 +89,8 @@ pub struct QueuedAgentMessage {
     pub delivered_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acked_at: Option<String>,
+    #[serde(default)]
+    pub remote_origin: bool,
     pub created_at: String,
     pub created_at_ms: i64,
     pub updated_at: String,
@@ -166,6 +168,29 @@ pub fn enqueue_agent_message(
     default_machine_id: &str,
     input: &AgentMessageEnqueueInput,
     enforce_seat_limit: bool,
+) -> Result<(QueuedAgentMessage, bool), StorageError> {
+    enqueue_agent_message_with_origin(
+        db,
+        ks_msgs,
+        ks_inbox,
+        ks_corr,
+        default_machine_id,
+        input,
+        enforce_seat_limit,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_agent_message_with_origin(
+    db: &Database,
+    ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
+    ks_corr: &Keyspace,
+    default_machine_id: &str,
+    input: &AgentMessageEnqueueInput,
+    enforce_seat_limit: bool,
+    remote_origin: bool,
 ) -> Result<(QueuedAgentMessage, bool), StorageError> {
     let from_seat = input.from_seat.trim();
     if from_seat.is_empty() || from_seat.len() > 128 || has_ctl(from_seat) {
@@ -326,6 +351,7 @@ pub fn enqueue_agent_message(
         last_error: None,
         delivered_at: None,
         acked_at: None,
+        remote_origin,
         created_at: now.clone(),
         created_at_ms: now_ms,
         updated_at: now,

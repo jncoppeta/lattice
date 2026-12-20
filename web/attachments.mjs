@@ -591,6 +591,11 @@ export async function appendUploadChunkStream(uploadId, readable, explicitOffset
 	return { ok: true, upload_id: uploadId, received: sess.received, max_end: sess.maxEnd, chunk_bytes: chunkTotal }
 }
 
+export function isChunkedUploadExtractZip(uploadId) {
+	const sess = activeUploads.get(uploadId)
+	return Boolean(sess && !sess.closed && sess.extractZip)
+}
+
 export function finishChunkedUpload(uploadId, { extractZip } = {}) {
 	const sess = activeUploads.get(uploadId)
 	if (!sess || sess.closed) {

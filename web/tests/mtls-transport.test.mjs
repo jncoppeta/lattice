@@ -79,7 +79,8 @@ function generateTestPki(baseDir) {
 		const crtPath = path.join(tlsDir, `${role}.crt`)
 		runOpenSsl(['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', keyPath], baseDir)
 		fs.chmodSync(keyPath, 0o600)
-		runOpenSsl(['req', '-new', '-key', keyPath, '-subj', `/CN=localhost`, '-out', csrPath], baseDir)
+		const subj = role === 'cli' ? '/CN=lattice-cli' : '/CN=localhost'
+		runOpenSsl(['req', '-new', '-key', keyPath, '-subj', subj, '-out', csrPath], baseDir)
 		runOpenSsl(
 			[
 				'x509', '-req', '-in', csrPath,

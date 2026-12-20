@@ -2321,6 +2321,10 @@ async fn handle_otlp_http_inner(
     let mut has_origin = false;
     let mut host_hdr: Option<String> = None;
     let mut content_type: Option<String> = None;
+    let mut is_proxied_or_remote = stream
+        .peer_addr()
+        .map(|a| !a.ip().is_loopback())
+        .unwrap_or(true);
     for line in head.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
@@ -2329,6 +2333,20 @@ async fn handle_otlp_http_inner(
                 "origin" if !val.is_empty() => has_origin = true,
                 "host" => host_hdr = Some(val.to_ascii_lowercase()),
                 "content-type" => content_type = Some(val.to_ascii_lowercase()),
+                "x-forwarded-for"
+                | "forwarded"
+                | "cf-connecting-ip"
+                | "x-real-ip"
+                | "x-lattice-mesh-peer"
+                    if !val.is_empty() =>
+                {
+                    is_proxied_or_remote = true;
+                }
+                "x-lattice-mesh-remote"
+                    if matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on") =>
+                {
+                    is_proxied_or_remote = true;
+                }
                 _ => {}
             }
         }
@@ -2348,6 +2366,26 @@ async fn handle_otlp_http_inner(
     if !matches!(host_only, "127.0.0.1" | "localhost" | "::1") {
         let _ = write_http_json(&mut stream, 403, &json!({ "error": "invalid Host header" })).await;
         return;
+    }
+    if is_proxied_or_remote && path != "/healthz" {
+        let traces_allowed = store
+            .lock()
+            .ok()
+            .and_then(|st| st.get_mesh_policy().ok())
+            .map(|p| p.traces_evals_expose)
+            .unwrap_or(false);
+        if !traces_allowed {
+            let _ = write_http_json(
+                &mut stream,
+                403,
+                &json!({
+                    "error": "OTLP ingest disabled by local policy (traces_evals_expose=off)",
+                    "policy_key": "traces_evals_expose",
+                }),
+            )
+            .await;
+            return;
+        }
     }
 
     let body_end = he

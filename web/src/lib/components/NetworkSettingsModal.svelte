@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Network, X } from 'lucide-svelte';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import InfoPopover from '$lib/components/InfoPopover.svelte';
 	import {
 		DEFAULT_AUTO_REMOVE_OFFLINE_HOURS,
 		DEFAULT_LATTICE_PORT,
@@ -89,9 +90,24 @@
 			{:else}
 				<form onsubmit={handleSubmit} class="flex flex-col gap-4 p-4">
 					<div class="flex flex-col gap-1.5">
-						<label for="net-listen-port" class="text-xs font-medium text-ink-muted">
-							Web UI listening port (this computer)
-						</label>
+						<div class="flex items-center gap-1.5">
+							<label for="net-listen-port" class="text-xs font-medium text-ink-muted">
+								Web UI listening port
+							</label>
+							<InfoPopover
+								title="Listening port"
+								items={[
+									`Active port: ${settings.active_port} (default ${DEFAULT_LATTICE_PORT}).`,
+									settings.env_override
+										? 'Locked by the PORT environment variable.'
+										: 'Requires a Web UI server restart to take effect.'
+								]}
+								command={!settings.env_override && listenPort !== null && listenPort !== DEFAULT_LATTICE_PORT
+									? `LATTICE_WEB_PORT=${listenPort}`
+									: ''}
+								commandLabel="CLI override"
+							/>
+						</div>
 						<input
 							id="net-listen-port"
 							type="number"
@@ -102,24 +118,26 @@
 							data-net-listen-port
 							class="h-8 rounded border border-border-strong bg-canvas px-2.5 font-mono text-xs text-ink focus:border-ink-muted focus:outline-none disabled:opacity-60"
 						/>
-						<p class="text-[11px] leading-relaxed text-ink-dim">
-							Currently listening on <code class="font-mono">{settings.active_port}</code>. Default
-							{DEFAULT_LATTICE_PORT}.
-							{#if settings.env_override}
-								Set by the <code class="font-mono">PORT</code> environment variable, so it can't be changed
-								here.
-							{:else if listenPort !== null && listenPort !== DEFAULT_LATTICE_PORT}
-								The Lattice CLI on this computer then needs
-								<code class="font-mono">--web-port {listenPort}</code>
-								(or <code class="font-mono">LATTICE_WEB_PORT={listenPort}</code>).
-							{/if}
-						</p>
+						{#if settings.env_override}
+							<span class="text-[11px] text-ink-dim">Set via <code class="font-mono">PORT</code> env var.</span>
+						{/if}
 					</div>
 
 					<div class="flex flex-col gap-1.5">
-						<label for="net-remote-port" class="text-xs font-medium text-ink-muted">
-							Default port for remote computers
-						</label>
+						<div class="flex items-center gap-1.5">
+							<label for="net-remote-port" class="text-xs font-medium text-ink-muted">
+								Default remote port
+							</label>
+							<InfoPopover
+								title="Default remote port"
+								items={[
+									`Used when adding new remote machines (default ${DEFAULT_LATTICE_PORT}).`,
+									'Can be overridden per machine when adding a connection.'
+								]}
+								command={remotePort !== null && remotePort !== DEFAULT_LATTICE_PORT ? `lattice tailcat serve --port ${remotePort}` : ''}
+								commandLabel="Remote host command"
+							/>
+						</div>
 						<input
 							id="net-remote-port"
 							type="number"
@@ -129,27 +147,24 @@
 							data-net-remote-port
 							class="h-8 rounded border border-border-strong bg-canvas px-2.5 font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
 						/>
-						<p class="text-[11px] leading-relaxed text-ink-dim">
-							Port new connections reach on the other computer. Default {DEFAULT_LATTICE_PORT}.
-							{#if remotePort !== null && remotePort !== DEFAULT_LATTICE_PORT}
-								Remote computers must then run
-								<code class="font-mono">lattice tailcat serve --port {remotePort}</code>.
-							{/if}
-							Each connection can override it when you add it.
-						</p>
 					</div>
 
 					<div class="flex flex-col gap-2 border-t border-border-subtle pt-3">
 						<div class="flex items-center justify-between gap-3">
-							<div class="min-w-0">
-								<div class="text-xs font-medium text-ink-muted">Auto-remove offline computers</div>
-								<p class="text-[11px] text-ink-dim">
-									Keeps Lattice clean by untrack-removing disconnected machines after a timeout.
-								</p>
+							<div class="flex min-w-0 items-center gap-1.5">
+								<span class="text-xs font-medium text-ink-muted">Auto-remove offline computers</span>
+								<InfoPopover
+									title="Auto-remove offline computers"
+									items={[
+										'Untracks disconnected machines after the timeout (default 96h).',
+										'Pin laptops in Details to keep them permanently.'
+									]}
+								/>
 							</div>
 							<button
 								type="button"
 								role="switch"
+								aria-label="Auto-remove offline computers"
 								aria-checked={autoRemoveEnabled}
 								data-net-auto-remove-toggle
 								onclick={() => (autoRemoveEnabled = !autoRemoveEnabled)}
@@ -165,19 +180,21 @@
 							</button>
 						</div>
 						{#if autoRemoveEnabled}
-							<div class="flex flex-wrap items-center gap-2">
-								<label for="net-offline-hours" class="text-[11px] text-ink-dim">Remove after</label>
-								<input
-									id="net-offline-hours"
-									type="number"
-									min="1"
-									max="8760"
-									bind:value={autoRemoveHoursInput}
-									data-net-auto-remove-hours
-									class="h-7 w-20 rounded border border-border-strong bg-canvas px-2 font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
-								/>
-								<span class="text-[11px] text-ink-dim">hours</span>
-								<div class="ml-auto flex items-center gap-1">
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<div class="flex items-center gap-2">
+									<label for="net-offline-hours" class="text-[11px] text-ink-dim">After</label>
+									<input
+										id="net-offline-hours"
+										type="number"
+										min="1"
+										max="8760"
+										bind:value={autoRemoveHoursInput}
+										data-net-auto-remove-hours
+										class="h-7 w-20 rounded border border-border-strong bg-canvas px-2 font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
+									/>
+									<span class="text-[11px] text-ink-dim">hours</span>
+								</div>
+								<div class="flex items-center gap-1">
 									{#each [{ label: '24h', h: '24' }, { label: '96h', h: '96' }, { label: '7d', h: '168' }, { label: '30d', h: '720' }] as preset (preset.h)}
 										<button
 											type="button"
@@ -191,9 +208,6 @@
 									{/each}
 								</div>
 							</div>
-							<p class="text-[10.5px] text-ink-dim">
-								Default is 96h (4 days). Pin individual computers (e.g. a laptop) as "Never auto-remove" in their Details modal.
-							</p>
 						{/if}
 					</div>
 

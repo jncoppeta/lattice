@@ -141,7 +141,7 @@ function rawWsUpgradeRequest(port, pathname, headers = {}) {
 	})
 }
 
-test('requiredMeshPolicyForRequest maps all 14 categories accurately across HTTP, WS, and RPCs while exempting status probes', async () => {
+test('requiredMeshPolicyForRequest maps all 16 categories accurately across HTTP, WS, and RPCs while exempting status probes', async () => {
 	const {
 		MESH_RBAC_POLICY_KEYS,
 		ALWAYS_ENFORCED_TRANSFER_POLICIES,
@@ -150,25 +150,43 @@ test('requiredMeshPolicyForRequest maps all 14 categories accurately across HTTP
 		requiredMeshPolicyForRequest
 	} = await loadServerExports()
 
-	assert.equal(MESH_RBAC_POLICY_KEYS.length, 14)
+	assert.equal(MESH_RBAC_POLICY_KEYS.length, 16)
 	assert.deepEqual([...ALWAYS_ENFORCED_TRANSFER_POLICIES].sort(), ['files_download', 'files_upload'])
 
 	const defaults = defaultMeshRbacPolicy()
-	assert.equal(Object.keys(defaults).length, 14)
+	assert.equal(Object.keys(defaults).length, 16)
 	for (const k of MESH_RBAC_POLICY_KEYS) {
-		assert.equal(defaults[k], true, `default policy for ${k} must be true`)
+		assert.equal(
+			defaults[k],
+			k !== 'policy_remote_update',
+			`default policy for ${k} must be ${k !== 'policy_remote_update'}`
+		)
 	}
-	// Older 12-key remote peer payload defaults missing files_upload/files_download to true
+	// Older 12-key remote peer payload defaults missing policy_read/files_upload/files_download to true and policy_remote_update to false
 	const legacyNormalized = normalizeMeshRbacPolicy({
 		files_read: false,
 		files_write: false
 	})
+	assert.equal(legacyNormalized.policy_read, true)
+	assert.equal(legacyNormalized.policy_remote_update, false)
 	assert.equal(legacyNormalized.files_read, false)
 	assert.equal(legacyNormalized.files_write, false)
 	assert.equal(legacyNormalized.files_upload, true)
 	assert.equal(legacyNormalized.files_download, true)
 
 	const cases = [
+		// 0a. policy_read
+		['GET', '/api/policy', null, 'policy_read'],
+		['HEAD', '/api/policy', null, 'policy_read'],
+		['GET', '/api/machines/tc1/api/policy', null, 'policy_read'],
+		['POST', '/api/rpc', 'policy.get', 'policy_read'],
+
+		// 0b. policy_remote_update
+		['POST', '/api/policy/set', null, 'policy_remote_update'],
+		['POST', '/api/policy', null, 'policy_remote_update'],
+		['POST', '/api/rpc', 'policy.set', 'policy_remote_update'],
+		['POST', '/api/rpc', 'policy.reset', 'policy_remote_update'],
+
 		// 1. panes_view
 		['GET', '/ws/raw', null, 'panes_view'],
 		['UPGRADE', '/ws/raw', null, 'panes_view'],
@@ -311,15 +329,12 @@ test('requiredMeshPolicyForRequest maps all 14 categories accurately across HTTP
 		['POST', '/api/rpc', 'memory.search', 'memory_expose'],
 		['POST', '/api/rpc', 'transcript.list', 'memory_expose'],
 
-		// Always-readable status, identity & policy inspection probes -> null
+		// Always-readable status & identity probes -> null
 		['GET', '/api/health', null, null],
 		['GET', '/api/bridge', null, null],
-		['GET', '/api/policy', null, null],
 		['GET', '/api/bootstrap', null, null],
 		['GET', '/api/machines/local/status', null, null],
 		['GET', '/api/machines/tc1/status', null, null],
-		['GET', '/api/machines/tc1/api/policy', null, null],
-		['POST', '/api/rpc', 'policy.get', null],
 		['POST', '/api/rpc', 'system.info', null]
 	]
 
@@ -550,19 +565,23 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		assert.equal(polRes.status, 200)
 		assert.equal(polRes.json.ok, true)
 		assert.equal(polRes.json.local_only_mutation, true)
+		assert.equal(polRes.json.can_remote_update, false)
+		assert.equal(polRes.json.policy.policy_read, true)
+		assert.equal(polRes.json.policy.policy_remote_update, false)
 		assert.equal(polRes.json.policy.dags_templates, false)
 		assert.equal(polRes.json.policy.panes_spawn, false)
 		assert.equal(polRes.json.policy.panes_view, true)
-		assert.equal(polRes.json.entries.length, 14)
+		assert.equal(polRes.json.entries.length, 16)
 
-		// 2. Hard block policy mutation via POST /api/policy, POST /api/rpc, JSON-RPC array, session.batch, and /api/batch EVEN FROM LOCALHOST!
+		// 2. Hard block policy mutation via POST /api/policy, POST /api/rpc, JSON-RPC array, session.batch, and /api/batch EVEN FROM LOCALHOST while policy_remote_update=false!
 		const postPolicy = await httpRequestJson(`${base}/api/policy`, {
 			method: 'POST',
 			body: { key: 'dags_templates', enabled: true }
 		})
 		assert.equal(postPolicy.status, 403)
 		assert.equal(postPolicy.json.ok, false)
-		assert.match(postPolicy.json.error, /local CLI-only/i)
+		assert.equal(postPolicy.json.policy_key, 'policy_remote_update')
+		assert.match(postPolicy.json.error, /policy_remote_update=off|Lattice CLI/i)
 
 		for (const badRpc of [
 			{ method: 'policy.set', params: { feature: 'dags_templates', enabled: true } },
@@ -576,7 +595,8 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 			const r = await httpRequestJson(`${base}/api/rpc`, { method: 'POST', body: badRpc })
 			assert.equal(r.status, 403, `expected 403 for ${JSON.stringify(badRpc)}, got ${r.status}`)
 			assert.equal(r.json.ok, false)
-			assert.match(r.json.error, /local CLI-only/i)
+			assert.equal(r.json.policy_key, 'policy_remote_update')
+			assert.match(r.json.error, /policy_remote_update=off|Lattice CLI/i)
 		}
 
 		const badBatch = await httpRequestJson(`${base}/api/batch`, {
@@ -585,7 +605,8 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		})
 		assert.equal(badBatch.status, 403)
 		assert.equal(badBatch.json.ok, false)
-		assert.match(badBatch.json.error, /local CLI-only/i)
+		assert.equal(badBatch.json.policy_key, 'policy_remote_update')
+		assert.match(badBatch.json.error, /policy_remote_update=off|Lattice CLI/i)
 
 		// 3. Asymmetric enforcement: dags_templates=false blocks remote peer (X-Lattice-Mesh-Peer) but allows local host!
 		const remoteDags = await httpRequestJson(`${base}/api/dags`, {
@@ -667,12 +688,23 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		assert.equal(remoteWebhook.json.policy_key, 'adapters_expose')
 
 		// 6. Status/identity/policy probes remain readable even from remote peer when policies are restricted!
-		for (const probePath of ['/api/policy', '/api/bridge', '/api/machines/local/status', '/api/bootstrap']) {
+		// Gap 9: /api/machines/local/status is NO LONGER exempt for remote peers and must return 403!
+		for (const probePath of ['/api/policy', '/api/bridge', '/api/bootstrap']) {
 			const pRes = await httpRequestJson(`${base}${probePath}`, {
 				headers: { 'x-lattice-mesh-peer': 'peer-b' }
 			})
 			assert.equal(pRes.status, 200, `probe ${probePath} must stay readable for remote peers`)
 		}
+		const remoteLocalStatus = await httpRequestJson(`${base}/api/machines/local/status`, {
+			headers: { 'x-lattice-mesh-peer': 'peer-b' }
+		})
+		assert.equal(remoteLocalStatus.status, 403, '/api/machines/local/status must be blocked for remote peers')
+		// Gap 5: remote pivot via /api/machines/:id/api/policy MUST return 403 FORBIDDEN_REMOTE_PIVOT!
+		const remotePivotPolicy = await httpRequestJson(`${base}/api/machines/tc1/api/policy`, {
+			headers: { 'x-lattice-mesh-peer': 'peer-b' }
+		})
+		assert.equal(remotePivotPolicy.status, 403)
+		assert.equal(remotePivotPolicy.json.code, 'FORBIDDEN_REMOTE_PIVOT')
 
 		// 7. When panes_view is flipped to false on daemon, remote WS /ws/raw upgrade is rejected with 403!
 		daemonPolicy.panes_view = false
@@ -866,13 +898,20 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		assert.ok(localNode)
 		assert.equal(localNode.kind, 'local')
 		assert.equal(localNode.online, true)
-		assert.equal(localNode.total_count, 14)
+		assert.equal(localNode.total_count, 16)
 		assert.equal(typeof localNode.enabled_count, 'number')
 		assert.ok(localNode.entries.every((e) => typeof e.label === 'string' && e.label.length > 0))
 		const categories = new Set(localNode.entries.map((e) => e.category))
 		assert.deepEqual(
 			[...categories].sort(),
-			['File Explorer', 'File Transfer', 'Observability & Memory', 'Terminals & Panes', 'Workflows & Automation']
+			[
+				'File Explorer',
+				'File Transfer',
+				'Observability & Memory',
+				'Policy Access',
+				'Terminals & Panes',
+				'Workflows & Automation'
+			]
 		)
 
 		// 13. B1 Perf: Read-only JSON-RPC batch array preserves exact index order
@@ -1192,7 +1231,7 @@ test('Round 1 Findings #3/#4/#5/#6/#7: requiredMeshPolicyKeysForRpc covers all f
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('schedule.list'), ['loops_expose'])
 
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.apply'), ['panes_spawn'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('pane.respawn'), ['panes_spawn'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('pane.respawn'), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.pty.cleanup'), ['panes_spawn'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.pane.resize'), ['panes_spawn'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.tab.layout'), ['panes_spawn'])
@@ -1213,16 +1252,16 @@ test('Round 1 Findings #3/#4/#5/#6/#7: requiredMeshPolicyKeysForRpc covers all f
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('adapter.transcript.list'), ['memory_expose'])
 
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.spawn_shell'), ['panes_spawn'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.open_live_tui'), ['panes_spawn'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.swap_harness'), ['panes_spawn'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.bootstrap'), ['panes_spawn'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.restart_pty'), ['panes_spawn'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.open_live_tui'), ['panes_spawn', 'panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.swap_harness'), ['panes_spawn', 'panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.bootstrap'), ['panes_spawn', 'panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.restart_pty'), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.switch_harness'), ['panes_spawn'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.delegate'), ['panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.delegate'), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.chat'), ['panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('approval.resolve'), ['panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('approval.create'), ['panes_input'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('escalation.respond'), ['panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('escalation.respond'), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.list'), ['panes_view'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.get'), ['panes_view'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.activity'), ['panes_view'])
@@ -1236,7 +1275,7 @@ test('Round 1 Findings #3/#4/#5/#6/#7: requiredMeshPolicyKeysForRpc covers all f
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('endpoint.list'), ['panes_view'])
 
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('bundle.list'), ['dags_templates'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('bundle.start'), ['dags_templates', 'panes_spawn'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('bundle.start'), ['dags_templates', 'panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('registry.list'), ['dags_templates'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.read'), ['files_download'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('artifact.get'), ['files_download'])
@@ -1250,8 +1289,14 @@ test('Round 1 Findings #3/#4/#5/#6/#7: requiredMeshPolicyKeysForRpc covers all f
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('files.delete'), ['files_write'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('mailbox.list'), ['messaging_expose'])
 
+	// Policy RPCs map to policy_read / policy_remote_update
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('policy.get'), ['policy_read'])
+	assert.equal(requiredMeshPolicyForRequest('POST', '/api/rpc', 'policy.get'), 'policy_read')
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('policy.set'), ['policy_remote_update'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('policy.reset'), ['policy_remote_update'])
+
 	// Explicitly exempt read-only RPCs
-	for (const exempt of ['policy.get', 'system.info', 'system.ping', 'health']) {
+	for (const exempt of ['system.info', 'system.ping', 'health']) {
 		assert.deepEqual(requiredMeshPolicyKeysForRpc(exempt), [])
 		assert.equal(requiredMeshPolicyForRequest('POST', '/api/rpc', exempt), null)
 	}
@@ -2006,11 +2051,11 @@ test('Round 3 Findings #1, #2, #5, #6: attach compound policy, overview/mesh loc
 		isRemoteMeshRequest
 	} = await loadServerExports()
 
-	// Finding #1: session.pane.attach compound policy keys
+	// Finding #1 & Gap 6/7: session.pane.attach compound policy keys (including saved_paths)
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.pane.attach', {}), ['panes_input'])
 	assert.deepEqual(
 		requiredMeshPolicyKeysForRpc('session.pane.attach', { saved_paths: ['/tmp/a.png'] }),
-		['panes_input']
+		['panes_input', 'files_read', 'files_upload']
 	)
 	assert.deepEqual(
 		requiredMeshPolicyKeysForRpc('session.pane.attach', { files: [{ name: 'a.txt', data_base64: 'aGk=' }] }),
@@ -2245,11 +2290,12 @@ test('Round 4 Findings #5 & #8: RPC policy mapping & forbidden admin methods', a
 		['panes_spawn', 'panes_input']
 	)
 
-	// Finding #8: agent.open / agent.spawn with template or dag_template requires dags_templates
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', { harness: 'codex' }), ['panes_spawn'])
+	// Finding #8 & Gap 6/7: agent.open / agent.spawn with harness requires panes_input, and template/dag_template requires dags_templates
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', {}), ['panes_spawn'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', { harness: 'codex' }), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(
 		requiredMeshPolicyKeysForRpc('agent.open', { harness: 'codex', dag_template: 'build-pipeline' }),
-		['panes_spawn', 'dags_templates']
+		['panes_spawn', 'panes_input', 'dags_templates']
 	)
 	assert.deepEqual(
 		requiredMeshPolicyKeysForRpc('agent.spawn', {
@@ -3398,4 +3444,600 @@ test('macOS compatibility helpers: parseDarwinVmStat, parseDfKOutput, and resolv
 	const safePath = resolveSafeWebSocketPath(longDarwinPath, { platform: 'darwin', uid: 501 })
 	assert.ok(Buffer.byteLength(safePath, 'utf8') <= 103, `expected <=103 bytes, got ${safePath}`)
 	assert.ok(safePath.endsWith('/web.sock'))
+})
+
+test('16-toggle Policy Access: policy_read=off redacts reads without breaking enforcement; policy_remote_update is CLI-only to enable and unlocks Web UI toggles when ON', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-policy-access-16-'))
+	const runtimeDir = path.join(tmpDir, 'run')
+	const stateDir = path.join(tmpDir, 'state')
+	const dataDir = path.join(tmpDir, 'data')
+	fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 })
+	fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+	fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+	const sampleFile = path.join(tmpDir, 'secret.txt')
+	fs.writeFileSync(sampleFile, 'top-secret')
+
+	const controlSock = path.join(runtimeDir, 'control.sock')
+	const token = 'test-control-token-policy16'
+	fs.writeFileSync(path.join(runtimeDir, 'control.token'), `${token}\n`, { mode: 0o600 })
+
+	// Mutable daemon policy state (starts at canonical defaults: 15 ON, ONLY policy_remote_update OFF)
+	const canonicalDefaults = () => ({
+		policy_read: true,
+		policy_remote_update: false,
+		panes_view: true,
+		panes_spawn: true,
+		panes_input: true,
+		files_read: true,
+		files_write: true,
+		files_upload: true,
+		files_download: true,
+		dags_templates: true,
+		queues_expose: true,
+		messaging_expose: true,
+		loops_expose: true,
+		adapters_expose: true,
+		traces_evals_expose: true,
+		memory_expose: true
+	})
+	let daemonPolicy = canonicalDefaults()
+
+	const daemonServer = net.createServer((sock) => {
+		let buf = ''
+		let authed = false
+		sock.on('data', (chunk) => {
+			buf += chunk.toString('utf8')
+			let nl
+			while ((nl = buf.indexOf('\n')) !== -1) {
+				const line = buf.slice(0, nl).trim()
+				buf = buf.slice(nl + 1)
+				if (!line) continue
+				let msg
+				try {
+					msg = JSON.parse(line)
+				} catch {
+					continue
+				}
+				if (msg.method === 'auth.hello') {
+					authed = (msg.params?.control_token || msg.params?.token) === token
+					sock.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: authed } })}\n`)
+				} else if (authed && msg.method === 'policy.get') {
+					sock.write(
+						`${JSON.stringify({
+							jsonrpc: '2.0',
+							id: msg.id,
+							result: {
+								policy: { ...daemonPolicy },
+								can_remote_update: daemonPolicy.policy_remote_update,
+								policy_read: daemonPolicy.policy_read
+							}
+						})}\n`
+					)
+				} else if (authed && msg.method === 'policy.set') {
+					if (!daemonPolicy.policy_remote_update) {
+						sock.write(
+							`${JSON.stringify({
+								jsonrpc: '2.0',
+								id: msg.id,
+								error: {
+									code: -32003,
+									data: { policy_key: 'policy_remote_update' },
+									message: 'Remote policy updates disabled (policy_remote_update=off)'
+								}
+							})}\n`
+						)
+						continue
+					}
+					const f = msg.params?.feature
+					const en = msg.params?.enabled
+					if (f === 'policy_remote_update' && en === true) {
+						sock.write(
+							`${JSON.stringify({
+								jsonrpc: '2.0',
+								id: msg.id,
+								error: {
+									code: -32003,
+									data: { policy_key: 'policy_remote_update' },
+									message: 'Cannot enable policy_remote_update remotely'
+								}
+							})}\n`
+						)
+						continue
+					}
+					if (typeof f === 'string' && typeof en === 'boolean' && f in daemonPolicy) {
+						daemonPolicy[f] = en
+					}
+					sock.write(
+						`${JSON.stringify({
+							jsonrpc: '2.0',
+							id: msg.id,
+							result: { policy: { ...daemonPolicy } }
+						})}\n`
+					)
+				} else if (authed && msg.method === 'policy.reset') {
+					if (!daemonPolicy.policy_remote_update) {
+						sock.write(
+							`${JSON.stringify({
+								jsonrpc: '2.0',
+								id: msg.id,
+								error: {
+									code: -32003,
+									data: { policy_key: 'policy_remote_update' },
+									message: 'Remote policy updates disabled'
+								}
+							})}\n`
+						)
+						continue
+					}
+					daemonPolicy = canonicalDefaults()
+					sock.write(
+						`${JSON.stringify({
+							jsonrpc: '2.0',
+							id: msg.id,
+							result: { policy: { ...daemonPolicy } }
+						})}\n`
+					)
+				} else if (authed && msg.method === 'session.get') {
+					sock.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { workspaces: [] } })}\n`)
+				} else if (authed) {
+					sock.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })}\n`)
+				}
+			}
+		})
+	})
+
+	await new Promise((resolve) => daemonServer.listen(controlSock, resolve))
+	const port = await getFreePort()
+	const serverScript = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../server.mjs')
+	const child = spawn(process.execPath, [serverScript], {
+		env: {
+			...process.env,
+			PORT: String(port),
+			LATTICE_HOST: '127.0.0.1',
+			LATTICE_HEADLESS: '0',
+			LATTICE_SKIP_HARNESS_SYNC: '1',
+			LATTICE_SKIP_DAEMON_START: '1',
+			LATTICE_SKIP_USAGE_POLLER: '1',
+			LATTICE_MESH: '0',
+			LATTICE_MTLS: '0',
+			LATTICE_RUNTIME_DIR: runtimeDir,
+			LATTICE_STATE_DIR: stateDir,
+			LATTICE_DATA_DIR: dataDir,
+			LATTICE_NETWORK_SETTINGS: path.join(tmpDir, 'network.json')
+		},
+		stdio: ['ignore', 'pipe', 'pipe']
+	})
+	let stderr = ''
+	child.stderr.on('data', (c) => (stderr += c.toString('utf8')))
+
+	const base = `http://127.0.0.1:${port}`
+	try {
+		let ready = false
+		for (let i = 0; i < 60; i++) {
+			try {
+				const h = await httpRequestJson(`${base}/api/health`)
+				if (h.status === 200) {
+					ready = true
+					break
+				}
+			} catch {
+				/* wait */
+			}
+			await new Promise((r) => setTimeout(r, 80))
+		}
+		assert.equal(ready, true, `server did not start: ${stderr}`)
+
+		// 1. Default state: readable (15/15 default-on features ON, policy_remote_update OFF, can_remote_update=false)
+		const ov0 = await httpRequestJson(`${base}/api/policy/overview`)
+		assert.equal(ov0.status, 200)
+		// Also readable from proxied open-gate browser (e.g. Cloudflare Tunnel on mobile before pairing!)
+		const ovOpenProxy = await httpRequestJson(`${base}/api/policy/overview`, {
+			headers: { 'x-forwarded-for': '203.0.113.5', 'x-forwarded-proto': 'https' }
+		})
+		assert.equal(ovOpenProxy.status, 200)
+		// Still blocked for remote mesh peers!
+		const ovMeshBlocked = await httpRequestJson(`${base}/api/policy/overview`, {
+			headers: { 'x-lattice-mesh-peer': 'peer-z' }
+		})
+		assert.equal(ovMeshBlocked.status, 403)
+		const local0 = ov0.json.nodes.find((n) => n.id === 'local')
+		assert.equal(local0.online, true)
+		assert.equal(local0.read_disabled, false)
+		assert.equal(local0.can_remote_update, false)
+		assert.equal(local0.feature_enabled_count, 15)
+		assert.equal(local0.feature_total_count, 15)
+		assert.equal(local0.total_count, 16)
+		assert.equal(local0.policy.policy_read, true)
+		assert.equal(local0.policy.policy_remote_update, false)
+
+		// 2. While policy_remote_update=false: POST /api/policy/set is ALWAYS 403
+		const deniedSet = await httpRequestJson(`${base}/api/policy/set`, {
+			method: 'POST',
+			body: { node: 'local', feature: 'files_write', enabled: false }
+		})
+		assert.equal(deniedSet.status, 403)
+		assert.equal(deniedSet.json.policy_key, 'policy_remote_update')
+
+		// 3. Attempting to turn policy_remote_update ON from Web UI is ALWAYS 403 (CLI-only!)
+		const deniedUnlock = await httpRequestJson(`${base}/api/policy/set`, {
+			method: 'POST',
+			body: { node: 'local', feature: 'policy_remote_update', enabled: true }
+		})
+		assert.equal(deniedUnlock.status, 403)
+		assert.equal(deniedUnlock.json.code, 'POLICY_REMOTE_UPDATE_CLI_ONLY')
+		assert.equal(deniedUnlock.json.policy_key, 'policy_remote_update')
+		assert.equal(daemonPolicy.policy_remote_update, false)
+
+		const deniedUnlockRpc = await httpRequestJson(`${base}/api/rpc`, {
+			method: 'POST',
+			body: { method: 'policy.set', params: { feature: 'policy_remote_update', enabled: true } }
+		})
+		assert.equal(deniedUnlockRpc.status, 403)
+		assert.equal(deniedUnlockRpc.json.code, 'POLICY_REMOTE_UPDATE_CLI_ONLY')
+		assert.equal(daemonPolicy.policy_remote_update, false)
+
+		// 4. Disable policy_read + files_download at daemon (simulating CLI)
+		daemonPolicy.policy_read = false
+		daemonPolicy.files_download = false
+
+		const polReadBlocked = await httpRequestJson(`${base}/api/policy`)
+		assert.equal(polReadBlocked.status, 403)
+		assert.equal(polReadBlocked.json.read_disabled, true)
+		assert.equal(polReadBlocked.json.policy_key, 'policy_read')
+		assert.equal(polReadBlocked.json.policy, undefined, 'MUST NOT leak policy booleans when policy_read=off')
+
+		const rpcReadBlocked = await httpRequestJson(`${base}/api/rpc`, {
+			method: 'POST',
+			body: { method: 'policy.get', params: {} }
+		})
+		assert.equal(rpcReadBlocked.status, 403)
+		assert.equal(rpcReadBlocked.json.policy_key, 'policy_read')
+
+		const ovReadBlocked = await httpRequestJson(`${base}/api/policy/overview`)
+		assert.equal(ovReadBlocked.status, 200)
+		const localBlocked = ovReadBlocked.json.nodes.find((n) => n.id === 'local')
+		assert.equal(localBlocked.online, true, 'node must stay online when policy_read=off')
+		assert.equal(localBlocked.read_disabled, true)
+		assert.equal(localBlocked.policy_key, 'policy_read')
+		assert.equal(localBlocked.policy, null, 'overview must redact policy map when policy_read=off')
+		assert.deepEqual(localBlocked.entries, [])
+		assert.match(localBlocked.error, /Reading machine policies is disabled/i)
+
+		// Internal anti-exfiltration enforcement STILL works while policy_read=off!
+		const dlBlocked = await httpRequestJson(`${base}/api/fs/download?path=${encodeURIComponent(sampleFile)}`)
+		assert.equal(dlBlocked.status, 403)
+		assert.equal(dlBlocked.json.policy_key, 'files_download')
+
+		// 5. Re-enable policy_read & files_download, and unlock policy_remote_update via CLI
+		daemonPolicy.policy_read = true
+		daemonPolicy.files_download = true
+		daemonPolicy.policy_remote_update = true
+
+		const ovUnlocked = await httpRequestJson(`${base}/api/policy/overview`)
+		const localUnlocked = ovUnlocked.json.nodes.find((n) => n.id === 'local')
+		assert.equal(localUnlocked.online, true)
+		assert.equal(localUnlocked.read_disabled, false)
+		assert.equal(localUnlocked.can_remote_update, true)
+
+		// 6. Now Web UI CAN toggle policies via POST /api/policy/set
+		const setOff = await httpRequestJson(`${base}/api/policy/set`, {
+			method: 'POST',
+			body: { node: 'local', feature: 'files_write', enabled: false }
+		})
+		assert.equal(setOff.status, 200)
+		assert.equal(setOff.json.ok, true)
+		assert.equal(daemonPolicy.files_write, false)
+		assert.equal(setOff.json.node.policy.files_write, false)
+		assert.equal(setOff.json.node.feature_enabled_count, 14)
+
+		// Gap 8 live HTTP: attachment upload with extract_zip=1 MUST be blocked with 403 files_write when files_write=false!
+		const zipRawBlocked = await httpRequestJson(`${base}/api/attachments/raw?name=a.zip&extract_zip=1`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/zip' },
+			body: Buffer.from('PK\x03\x04test')
+		})
+		assert.equal(zipRawBlocked.status, 403)
+		assert.equal(zipRawBlocked.json.policy_key, 'files_write')
+
+		const zipChunkStartBlocked = await httpRequestJson(`${base}/api/attachments/upload/start`, {
+			method: 'POST',
+			body: { name: 'a.zip', content_type: 'application/zip', size: 10, extract_zip: true }
+		})
+		assert.equal(zipChunkStartBlocked.status, 403)
+		assert.equal(zipChunkStartBlocked.json.policy_key, 'files_write')
+
+		// Gap 9 live HTTP: /api/events for remote mesh peer MUST strip mtls* fields from local machine!
+		const firstSseEvent = await new Promise((resolve, reject) => {
+			const req = http.request(
+				`${base}/api/events`,
+				{ method: 'GET', headers: { 'x-lattice-mesh-peer': 'peer-sse' } },
+				(res) => {
+					let buf = ''
+					res.on('data', (c) => {
+						buf += c.toString('utf8')
+						const m = buf.match(/data:\s*(\{[^\n]+\})/)
+						if (m) {
+							res.destroy()
+							resolve(JSON.parse(m[1]))
+						}
+					})
+				}
+			)
+			req.on('error', reject)
+			req.end()
+		})
+		assert.equal(firstSseEvent.kind, 'connected')
+		assert.equal(firstSseEvent.machines?.local?.mtls, undefined, 'remote SSE connected event must strip mtls fields')
+		assert.equal(firstSseEvent.machines?.local?.mtls_port, undefined)
+
+		// 7. Batch smuggling of policy.set STILL returns 403 even when policy_remote_update=true!
+		const batchBlocked = await httpRequestJson(`${base}/api/batch`, {
+			method: 'POST',
+			body: { ops: [{ method: 'policy.set', params: { feature: 'files_write', enabled: true } }] }
+		})
+		assert.equal(batchBlocked.status, 403)
+		assert.equal(daemonPolicy.files_write, false)
+
+		// 8. Turning policy_remote_update OFF from Web UI succeeds and IMMEDIATELY re-locks mutations!
+		const selfLock = await httpRequestJson(`${base}/api/policy/set`, {
+			method: 'POST',
+			body: { node: 'local', feature: 'policy_remote_update', enabled: false }
+		})
+		assert.equal(selfLock.status, 200)
+		assert.equal(daemonPolicy.policy_remote_update, false)
+		assert.equal(selfLock.json.node.can_remote_update, false)
+
+		const blockedAfterLock = await httpRequestJson(`${base}/api/policy/set`, {
+			method: 'POST',
+			body: { node: 'local', feature: 'files_write', enabled: true }
+		})
+		assert.equal(blockedAfterLock.status, 403)
+		assert.equal(blockedAfterLock.json.policy_key, 'policy_remote_update')
+		assert.equal(daemonPolicy.files_write, false)
+
+		// 9. Re-unlock via CLI and verify action='reset' restores 15 ON + policy_remote_update=false
+		daemonPolicy.policy_remote_update = true
+		const resetRes = await httpRequestJson(`${base}/api/policy/set`, {
+			method: 'POST',
+			body: { node: 'local', action: 'reset' }
+		})
+		assert.equal(resetRes.status, 200)
+		assert.equal(daemonPolicy.files_write, true)
+		assert.equal(daemonPolicy.policy_remote_update, false)
+		assert.equal(resetRes.json.node.can_remote_update, false)
+		assert.equal(resetRes.json.node.feature_enabled_count, 15)
+	} finally {
+		child.kill('SIGTERM')
+		await new Promise((r) => child.once('exit', r))
+		daemonServer.close()
+		fs.rmSync(tmpDir, { recursive: true, force: true })
+	}
+})
+
+test('Policy Audit Gaps 2, 5, 6/7, 8, 9, 11: fail-closed SSE, compound RPC parity, extract_zip files_write, bus.sock files_upload, mTLS redaction, and presence watch/rename gating', async () => {
+	const {
+		isSseEventAllowedForRemote,
+		requiredMeshPolicyKeysForRpc,
+		isAllowedRemoteRpcMethod,
+		REMOTE_EXEMPT_HTTP_PATHS
+	} = await loadServerExports()
+
+	// Gap 2 (CRITICAL): isSseEventAllowedForRemote is strict fail-closed + handles all session/dag/watch/msg/doc events
+	const noPanes = { panes_view: false, dags_templates: true, loops_expose: true, messaging_expose: true, traces_evals_expose: true }
+	assert.equal(isSseEventAllowedForRemote({ kind: 'workspace_created', doc: { workspaces: [] } }, noPanes), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'tab_created' }, noPanes), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'pane_created' }, noPanes), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'pane_renamed' }, noPanes), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'pane_close' }, noPanes), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'session_change', doc: {} }, noPanes), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'connected', doc: { workspaces: [] } }, noPanes), false, 'any event with ev.doc must be blocked when panes_view=off')
+	assert.equal(isSseEventAllowedForRemote({ kind: 'connected' }, noPanes), true)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'totally_unknown_event' }, { panes_view: true }), false, 'unknown SSE kinds MUST fail closed')
+
+	assert.equal(isSseEventAllowedForRemote({ kind: 'pane_dag_synced' }, { dags_templates: false }), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'pane_dag_created' }, { dags_templates: false }), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'pane_dag_removed' }, { dags_templates: false }), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'pane_dag_synced' }, { dags_templates: true, panes_view: false }), true)
+
+	assert.equal(isSseEventAllowedForRemote({ kind: 'watch_fired' }, { loops_expose: false }), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'kill_scheduled' }, { loops_expose: false }), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'agent_notification', notification: { id: 'watch-123' } }, { loops_expose: false, messaging_expose: true }), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'agent_notification', notification: { id: 'watch-123' } }, { loops_expose: true, messaging_expose: false }), true)
+
+	assert.equal(isSseEventAllowedForRemote({ kind: 'agent_reply' }, { messaging_expose: false }), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'pane_inbox' }, { messaging_expose: false }), false)
+	assert.equal(isSseEventAllowedForRemote({ kind: 'pane_inbox' }, { messaging_expose: true, panes_view: false }), true)
+
+	// Gap 6/7 (HIGH): 14 session.* RPCs, harness exec, saved_paths, compound checks, newly forbidden RPCs, bridge.status
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('bridge.status'), [])
+	for (const m of ['session.state', 'session.workspace.list', 'session.workspace.get', 'session.tab.list', 'session.tab.get', 'session.pane.find', 'session.pane.status']) {
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m), ['panes_view'], m)
+	}
+	for (const m of ['session.pane.broadcast', 'session.pane.clear', 'session.pane.interrupt']) {
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m), ['panes_input'], m)
+	}
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.pane.inbox'), ['messaging_expose'])
+	for (const m of ['session.pane.swap', 'session.pane.kill']) {
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m), ['panes_spawn'], m)
+	}
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', { harness: 'codex' }), ['panes_spawn', 'panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.pane.attach', { saved_paths: ['/tmp/a.txt'] }), ['panes_input', 'files_read', 'files_upload'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('bundle.start'), ['dags_templates', 'panes_spawn', 'panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('bundle.finish_step'), ['dags_templates', 'panes_spawn', 'panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('bundle.cancel'), ['dags_templates', 'panes_spawn'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('bundle.delete'), ['dags_templates', 'panes_spawn'])
+	for (const m of ['seat.open_live_tui', 'seat.swap_harness', 'seat.delegate', 'orchestrator.bootstrap', 'orchestrator.restart_pty', 'escalation.respond']) {
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m), ['panes_spawn', 'panes_input'], m)
+	}
+	for (const m of ['watch.stop', 'watch.pause', 'watch.off', 'watch.remove', 'watch.kill.cancel']) {
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m), ['loops_expose', 'panes_input'], m)
+	}
+	for (const m of ['eval.run', 'eval.run.start', 'eval.run.resume', 'eval.judge.calibrate']) {
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m), ['traces_evals_expose', 'panes_spawn', 'panes_input'], m)
+	}
+	for (const forbidden of [
+		'memory.delete',
+		'memory.prune',
+		'memory.maintain',
+		'settings.get',
+		'eval.job.create',
+		'eval.job.update',
+		'eval.job.delete',
+		'eval.template.create',
+		'eval.dataset.delete',
+		'eval.score.delete',
+		'eval.flag.delete',
+		'eval.score_config.archive',
+		'eval.queue.create'
+	]) {
+		assert.equal(isAllowedRemoteRpcMethod(forbidden), false, `${forbidden} must be in REMOTE_FORBIDDEN_RPC_PREFIXES`)
+	}
+
+	// Gap 9: /api/machines/local/status removed from REMOTE_EXEMPT_HTTP_PATHS
+	assert.equal(REMOTE_EXEMPT_HTTP_PATHS.has('GET /api/machines/local/status'), false)
+
+	// Gap 8: local bus.sock respects beforeBusOp (blocks session.pane.attach when files_upload=off)
+	const { createControlBus } = await import('../control-bus.mjs')
+	const busTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-gap8-bus-'))
+	const busSock = path.join(busTmp, 'bus.sock')
+	const prevBusSock = process.env.LATTICE_BUS_SOCKET
+	const prevBusTcp = process.env.LATTICE_BUS_TCP
+	process.env.LATTICE_BUS_SOCKET = busSock
+	process.env.LATTICE_BUS_TCP = '0'
+	const bus = createControlBus({
+		runtimeDir: busTmp,
+		beforeBusOp: async (method, params) => {
+			const keys = requiredMeshPolicyKeysForRpc(method, params)
+			if (keys.includes('files_upload')) {
+				const err = new Error('File uploads blocked (files_upload=off)')
+				err.status = 403
+				err.code = 'MESH_POLICY_DENIED'
+				err.policy_key = 'files_upload'
+				throw err
+			}
+		},
+		rpcClient: { call: async () => ({ ok: true }), close: () => {} }
+	})
+	const actualBusSock = bus.startBusSocket()
+	try {
+		await new Promise((r) => setTimeout(r, 80))
+		const reply = await new Promise((resolve, reject) => {
+			const s = net.connect(actualBusSock)
+			let buf = ''
+			s.on('connect', () => {
+				s.write(
+					`${JSON.stringify({
+						jsonrpc: '2.0',
+						id: 77,
+						method: 'session.pane.attach',
+						params: { target: 'w1:t1:p1', saved_paths: ['/tmp/exfil.txt'] }
+					})}\n`
+				)
+			})
+			s.on('data', (c) => {
+				buf += c.toString('utf8')
+				if (buf.includes('\n')) {
+					s.destroy()
+					resolve(JSON.parse(buf.trim()))
+				}
+			})
+			s.on('error', reject)
+		})
+		assert.equal(reply.error?.code, -32003)
+		assert.equal(reply.error?.data?.policy_key, 'files_upload')
+	} finally {
+		if (prevBusSock === undefined) delete process.env.LATTICE_BUS_SOCKET
+		else process.env.LATTICE_BUS_SOCKET = prevBusSock
+		if (prevBusTcp === undefined) delete process.env.LATTICE_BUS_TCP
+		else process.env.LATTICE_BUS_TCP = prevBusTcp
+		bus.shutdown()
+		fs.rmSync(busTmp, { recursive: true, force: true })
+	}
+
+	// Gap 9 & 11: presence.mjs strips local mTLS fields on hello, gates watch notifications by loops_expose, and blocks remote rename when panes_view=off
+	const { createPresenceHub } = await import('../presence.mjs')
+	let mockPolicy = { panes_view: false, loops_expose: false, messaging_expose: true, dags_templates: true, traces_evals_expose: true }
+	const hub = createPresenceHub({
+		getRemotePolicy: () => mockPolicy,
+		getMachineStates: () => ({ local: { status: 'connected', mtls: true, mtls_cert_fingerprint: 'deadbeef' } }),
+		getMachinesCatalog: () => ({
+			local: { id: 'local', label: 'host', mtls: true, mtls_ca_fingerprint: 'cafebabe', mtls_port: 3479 },
+			machines: [{ id: 'tc1' }]
+		})
+	})
+	const srv = http.createServer()
+	srv.on('upgrade', (req, socket, head) => hub.handleUpgrade(req, socket, head, null, { isRemote: true }))
+	const pPort = await getFreePort()
+	await new Promise((r) => srv.listen(pPort, '127.0.0.1', r))
+	let wsSock = null
+	try {
+		wsSock = net.connect({ host: '127.0.0.1', port: pPort })
+		const received = []
+		let acc = Buffer.alloc(0)
+		let headersDone = false
+		wsSock.on('connect', () => {
+			wsSock.write(
+				'GET /ws/presence HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+			)
+		})
+		wsSock.on('data', (chunk) => {
+			acc = Buffer.concat([acc, chunk])
+			if (!headersDone) {
+				const idx = acc.indexOf('\r\n\r\n')
+				if (idx === -1) return
+				headersDone = true
+				acc = acc.subarray(idx + 4)
+			}
+			while (acc.length >= 2) {
+				let len = acc[1] & 0x7f
+				let off = 2
+				if (len === 126) {
+					if (acc.length < 4) break
+					len = acc.readUInt16BE(2)
+					off = 4
+				} else if (len === 127) {
+					if (acc.length < 10) break
+					len = Number(acc.readBigUInt64BE(2))
+					off = 10
+				}
+				if (acc.length < off + len) break
+				const payload = acc.subarray(off, off + len).toString('utf8')
+				acc = acc.subarray(off + len)
+				try {
+					received.push(JSON.parse(payload))
+				} catch {
+					/* ignore */
+				}
+			}
+		})
+		await new Promise((r) => setTimeout(r, 150))
+		assert.ok(received.length >= 1 && received[0].type === 'hello')
+		assert.equal(received[0].machinesCatalog?.local?.mtls, undefined, 'remote hello must strip mtls fields from machinesCatalog.local')
+		assert.equal(received[0].machinesCatalog?.local?.mtls_ca_fingerprint, undefined)
+		assert.equal(received[0].machines?.local?.mtls_cert_fingerprint, undefined)
+		const initialName = received[0].self.name
+
+		// Gap 11a: watch notification MUST be blocked when loops_expose=false even if messaging_expose=true!
+		const beforeNotif = received.length
+		hub.broadcastNotification({ id: 'watch-999', headline: 'Loop tick', message: 'secret' })
+		await new Promise((r) => setTimeout(r, 80))
+		assert.equal(received.length, beforeNotif, 'watch notification must be gated by loops_expose, not messaging_expose')
+
+		// Regular agent notification still passes when messaging_expose=true
+		hub.broadcastNotification({ id: 'msg-1', headline: 'Hello', message: 'hi' })
+		await new Promise((r) => setTimeout(r, 80))
+		assert.equal(received.some((m) => m.type === 'agent_notification' && m.notification?.id === 'msg-1'), true)
+
+		// Gap 11b: inbound rename MUST be ignored when remote & panes_view=false
+		const beforeRename = received.length
+		wsSock.write(encodeMaskedClientWsFrame(0x1, JSON.stringify({ type: 'rename', name: 'EvilRemoteName' })))
+		await new Promise((r) => setTimeout(r, 100))
+		assert.equal(received.length, beforeRename, 'remote rename must be blocked when panes_view=false')
+		assert.equal(hub.snapshotViewers().some((v) => v.name === 'EvilRemoteName'), false)
+		assert.ok(initialName)
+	} finally {
+		wsSock?.destroy()
+		srv.closeAllConnections?.()
+		srv.close()
+	}
 })

@@ -25,6 +25,7 @@ import {
 	appendUploadChunkStream,
 	finishChunkedUploadAsync,
 	getRegisteredAttachment,
+	isChunkedUploadExtractZip,
 	saveAttachment,
 	saveAttachmentStream,
 	startChunkedUpload
@@ -1872,10 +1873,29 @@ const REMOTE_PROXY_ALLOWED_PREFIXES = [
 
 export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 	{
+		key: 'policy_read',
+		label: 'Read Machine Policies',
+		category: 'Policy Access',
+		group: 'Policy Access',
+		defaultEnabled: true,
+		description:
+			"Allow the Web UI and remote mesh peers to inspect this machine's policy settings (local CLI reads are always allowed)"
+	},
+	{
+		key: 'policy_remote_update',
+		label: 'Allow Remote Policy Updates',
+		category: 'Policy Access',
+		group: 'Policy Access',
+		defaultEnabled: false,
+		description:
+			'Allow updating policy toggles from the Web UI or remote peers. Can ONLY be turned ON locally via the Lattice CLI (`lattice policy set policy_remote_update on`).'
+	},
+	{
 		key: 'panes_view',
 		label: 'View Panes & Terminals',
 		category: 'Terminals & Panes',
 		group: 'Terminals & Panes',
+		defaultEnabled: true,
 		description: 'Allow remote mesh peers to view workspaces, tabs, panes, and attach terminal streams'
 	},
 	{
@@ -1883,6 +1903,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Spawn & Manage Panes',
 		category: 'Terminals & Panes',
 		group: 'Terminals & Panes',
+		defaultEnabled: true,
 		description: 'Allow remote mesh peers to create, split, rename, and close workspaces, tabs, and panes'
 	},
 	{
@@ -1890,6 +1911,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Send Pane Input & Prompts',
 		category: 'Terminals & Panes',
 		group: 'Terminals & Panes',
+		defaultEnabled: true,
 		description: 'Allow remote mesh peers to send keystrokes, pastes, agent launches, and pane prompts'
 	},
 	{
@@ -1897,6 +1919,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Browse File Explorer',
 		category: 'File Explorer',
 		group: 'File Explorer',
+		defaultEnabled: true,
 		description:
 			'Allow browsing directories and inspecting file metadata in File Explorer (does not permit downloading file contents)'
 	},
@@ -1905,6 +1928,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Modify / Delete File Explorer',
 		category: 'File Explorer',
 		group: 'File Explorer',
+		defaultEnabled: true,
 		description:
 			'Allow creating folders, renaming, and deleting files or directories in File Explorer (does not permit uploading new files)'
 	},
@@ -1913,6 +1937,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Upload / Send Files to Machine',
 		category: 'File Transfer',
 		group: 'File Transfer',
+		defaultEnabled: true,
 		description:
 			'Allow uploading or sending files, folders, and terminal attachments to this machine (enforced on both machine-to-machine and UI-to-machine transfers)'
 	},
@@ -1921,6 +1946,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Download / Pull Files from Machine',
 		category: 'File Transfer',
 		group: 'File Transfer',
+		defaultEnabled: true,
 		description:
 			'Allow downloading or pulling files, previews, tickets, ZIP archives, and attachments from this machine (enforced on both machine-to-machine and UI-to-machine transfers)'
 	},
@@ -1929,6 +1955,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'DAGs & Templates',
 		category: 'Workflows & Automation',
 		group: 'Workflows & Automation',
+		defaultEnabled: true,
 		description: 'Expose DAG library, saved DAG templates, and pane DAGs to remote mesh peers'
 	},
 	{
@@ -1936,6 +1963,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Work Queues',
 		category: 'Workflows & Automation',
 		group: 'Workflows & Automation',
+		defaultEnabled: true,
 		description: 'Expose work queues (push, pull, ack, nack, stats) to remote mesh peers'
 	},
 	{
@@ -1943,6 +1971,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Agent Messaging',
 		category: 'Workflows & Automation',
 		group: 'Workflows & Automation',
+		defaultEnabled: true,
 		description: 'Expose durable agent messaging (send, inbox, reply, ack) to remote mesh peers'
 	},
 	{
@@ -1950,6 +1979,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Loops & Flows',
 		category: 'Workflows & Automation',
 		group: 'Workflows & Automation',
+		defaultEnabled: true,
 		description: 'Expose automation loops, watches, schedules, and declarative flows to remote mesh peers'
 	},
 	{
@@ -1957,6 +1987,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Adapters & Webhooks',
 		category: 'Workflows & Automation',
 		group: 'Workflows & Automation',
+		defaultEnabled: true,
 		description: 'Expose API adapters and inbound webhook status/metadata to remote mesh peers'
 	},
 	{
@@ -1964,6 +1995,7 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Traces, Metrics & Evals',
 		category: 'Observability & Memory',
 		group: 'Observability & Memory',
+		defaultEnabled: true,
 		description: 'Expose traces, metrics, usage, datasets, and eval execution to remote mesh peers'
 	},
 	{
@@ -1971,12 +2003,14 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 		label: 'Memory & Transcripts',
 		category: 'Observability & Memory',
 		group: 'Observability & Memory',
+		defaultEnabled: true,
 		description: 'Expose semantic memory recall and transcripts to remote mesh peers'
 	}
 ])
 
 export const MESH_RBAC_POLICY_KEYS = Object.freeze(MESH_RBAC_POLICY_DESCRIPTORS.map((d) => d.key))
 export const ALWAYS_ENFORCED_TRANSFER_POLICIES = new Set(['files_upload', 'files_download'])
+const ALWAYS_ENFORCED_HTTP_POLICIES = new Set(['files_upload', 'files_download', 'policy_read'])
 
 export const READ_ONLY_BATCH_RPC_METHODS = new Set([
 	'session.get',
@@ -2013,11 +2047,67 @@ async function mapWithConcurrency(items, concurrency, workerFn) {
 }
 
 export const POLICY_MUTATION_FORBIDDEN_ERROR =
-	'Mesh RBAC policies are local CLI-only (run `lattice policy set <feature> on|off` on this host) and cannot be changed from the Web UI or remote peers.'
+	'Remote policy updates are disabled on this host (policy_remote_update=off). Run `lattice policy set policy_remote_update on` locally at the Lattice CLI to enable Web UI policy updates, or run `lattice policy set <feature> on|off` locally.'
+
+export const POLICY_REMOTE_UPDATE_CLI_ONLY_ERROR =
+	'Allow Remote Policy Updates (policy_remote_update) can only be turned ON locally via the Lattice CLI (`lattice policy set policy_remote_update on`).'
+
+export function policyReadDisabledPayload(hostLabel = null) {
+	const target = hostLabel ? `for ${hostLabel}` : 'for this machine'
+	return {
+		ok: false,
+		read_disabled: true,
+		code: 'MESH_POLICY_DENIED',
+		policy_key: 'policy_read',
+		error: `Reading machine policies is disabled ${target} (policy_read=off). Run \`lattice policy set policy_read on\` locally on that machine to enable.`
+	}
+}
+
+export function policyRemoteUpdateBlockedPayload(reason = 'disabled') {
+	if (reason === 'cli_only_enable') {
+		return {
+			ok: false,
+			code: 'POLICY_REMOTE_UPDATE_CLI_ONLY',
+			policy_key: 'policy_remote_update',
+			error: POLICY_REMOTE_UPDATE_CLI_ONLY_ERROR
+		}
+	}
+	return {
+		ok: false,
+		code: 'POLICY_LOCAL_CLI_ONLY',
+		policy_key: 'policy_remote_update',
+		error: POLICY_MUTATION_FORBIDDEN_ERROR
+	}
+}
+
+export function isAttemptingRemoteEnableOfPolicyUpdate(params) {
+	if (!params || typeof params !== 'object') return false
+	const feature = String(params.feature || params.key || '')
+		.trim()
+		.toLowerCase()
+	if (feature === 'policy_remote_update' && params.enabled === true) return true
+	if (params.updates && typeof params.updates === 'object') {
+		for (const [k, v] of Object.entries(params.updates)) {
+			if (String(k || '').trim().toLowerCase() === 'policy_remote_update' && v === true) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+function isPolicyReadDisabledError(err) {
+	if (!err) return false
+	if (err.read_disabled === true || err.policy_key === 'policy_read') return true
+	const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err?.error || err?.message || '')
+	return (err.status === 403 || /forbidden|disabled/i.test(msg)) && /\bpolicy_read\b/i.test(msg)
+}
 
 export function defaultMeshRbacPolicy() {
 	const out = {}
-	for (const key of MESH_RBAC_POLICY_KEYS) out[key] = true
+	for (const desc of MESH_RBAC_POLICY_DESCRIPTORS) {
+		out[desc.key] = desc.defaultEnabled !== false
+	}
 	return out
 }
 
@@ -2155,10 +2245,10 @@ function collectRpcCallsFromPayload(body, { isBatchEndpoint = false } = {}) {
 }
 
 const RPC_EXEMPT_READ_ONLY_METHODS = new Set([
-	'policy.get',
 	'system.info',
 	'system.ping',
 	'health',
+	'bridge.status',
 	'auth.hello',
 	'mesh.identity'
 ])
@@ -2229,7 +2319,30 @@ const RPC_WATCH_INPUT_METHODS = new Set([
 	'watch.on',
 	'watch.enable',
 	'watch.resume',
-	'watch.toggle'
+	'watch.toggle',
+	'watch.stop',
+	'watch.pause',
+	'watch.off',
+	'watch.remove',
+	'watch.kill.cancel'
+])
+
+const RPC_SPAWN_AND_INPUT_COMPOUND_METHODS = new Set([
+	'seat.open_live_tui',
+	'seat.swap_harness',
+	'seat.delegate',
+	'orchestrator.bootstrap',
+	'orchestrator.restart_pty',
+	'escalation.respond',
+	'session.pane.respawn',
+	'pane.respawn'
+])
+
+const RPC_EVAL_EXEC_COMPOUND_METHODS = new Set([
+	'eval.run',
+	'eval.run.start',
+	'eval.run.resume',
+	'eval.judge.calibrate'
 ])
 
 const RPC_WATCH_PANES_VIEW_METHODS = new Set([
@@ -2326,7 +2439,6 @@ export const REMOTE_EXEMPT_HTTP_PATHS = new Set([
 	'GET /api/auth/me',
 	'GET /api/presence',
 	'GET /api/events',
-	'GET /api/machines/local/status',
 	'POST /api/mesh/poll',
 	'POST /api/mesh/result',
 	'POST /api/rpc',
@@ -2344,6 +2456,8 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 	const rpc = String(rpcMethod || '').trim().toLowerCase()
 	if (!rpc) return ['unknown_rpc']
 	if (RPC_EXEMPT_READ_ONLY_METHODS.has(rpc)) return []
+	if (rpc === 'policy.get') return ['policy_read']
+	if (rpc === 'policy.set' || rpc === 'policy.reset') return ['policy_remote_update']
 
 	// Memory & transcripts MUST be checked BEFORE `adapter.*` and `seat.*`!
 	if (
@@ -2355,20 +2469,14 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 		return ['memory_expose']
 	}
 
-	// Agent spawn/open (also requires `panes_input` when params carry an initial prompt/message/command/args,
+	// Agent spawn/open (also requires `panes_input` when params carry an initial prompt/message/command/args/harness/program,
 	// and `dags_templates` when params specify `template` or `dag_template`)
 	if (rpc === 'agent.open' || rpc === 'agent.spawn') {
 		const p = params && typeof params === 'object' ? params : null
 		const keys = ['panes_spawn']
-		const hasPrompt = Boolean(
-			p &&
-				((typeof p.prompt === 'string' && p.prompt.trim().length > 0) ||
-					(typeof p.message === 'string' && p.message.trim().length > 0) ||
-					(typeof p.command === 'string' && p.command.trim().length > 0) ||
-					(Array.isArray(p.args) && p.args.some((a) => String(a ?? '').trim().length > 0)) ||
-					(typeof p.args === 'string' && p.args.trim().length > 0))
-		)
-		if (hasPrompt) keys.push('panes_input')
+		if (p && hasSpawnExecParams(p)) {
+			keys.push('panes_input')
+		}
 		const hasDagTemplate = Boolean(
 			p &&
 				((typeof p.template === 'string' && p.template.trim().length > 0) ||
@@ -2376,6 +2484,9 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 		)
 		if (hasDagTemplate) keys.push('dags_templates')
 		return keys
+	}
+	if (RPC_SPAWN_AND_INPUT_COMPOUND_METHODS.has(rpc)) {
+		return ['panes_spawn', 'panes_input']
 	}
 	if (RPC_SPAWN_WITH_EXEC_PARAMS.has(rpc)) {
 		return hasSpawnExecParams(params) ? ['panes_spawn', 'panes_input'] : ['panes_spawn']
@@ -2388,8 +2499,9 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 		const keys = ['panes_input']
 		const hasFiles = Array.isArray(params?.files) && params.files.length > 0
 		const hasFilePaths = Array.isArray(params?.file_paths) && params.file_paths.length > 0
-		if (hasFilePaths) keys.push('files_read')
-		if (hasFiles || hasFilePaths) keys.push('files_upload')
+		const hasSavedPaths = Array.isArray(params?.saved_paths) && params.saved_paths.length > 0
+		if (hasFilePaths || hasSavedPaths) keys.push('files_read')
+		if (hasFiles || hasFilePaths || hasSavedPaths) keys.push('files_upload')
 		return keys
 	}
 
@@ -2409,8 +2521,13 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 		return ['loops_expose']
 	}
 
-	// DAGs, templates, bundles & registry (`bundle.start` also spawns panes)
-	if (rpc === 'bundle.start') return ['dags_templates', 'panes_spawn']
+	// DAGs, templates, bundles & registry (compound spawn/input checks on mutating bundle ops)
+	if (rpc === 'bundle.start' || rpc === 'bundle.finish_step') {
+		return ['dags_templates', 'panes_spawn', 'panes_input']
+	}
+	if (rpc === 'bundle.cancel' || rpc === 'bundle.delete') {
+		return ['dags_templates', 'panes_spawn']
+	}
 	if (
 		rpc.startsWith('dag.') ||
 		rpc.startsWith('dag_template.') ||
@@ -2437,6 +2554,11 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 
 	// Outbound API adapters & inbound webhooks
 	if (rpc.startsWith('adapter.') || rpc.startsWith('webhook.')) return ['adapters_expose']
+
+	// Eval execution/calibration also spawns & sends prompts to panes
+	if (RPC_EVAL_EXEC_COMPOUND_METHODS.has(rpc)) {
+		return ['traces_evals_expose', 'panes_spawn', 'panes_input']
+	}
 
 	// Traces, evals, metrics, scores, usage & datasets
 	if (
@@ -2472,17 +2594,23 @@ export function requiredMeshPolicyForRequest(method, pathname, rpcMethod = null)
 		return keys.length > 0 ? keys[0] : null
 	}
 
-	// Always-readable status, health, identity & policy inspection probes
+	// Policy read & update routes
+	if (lowerPath === '/api/policy/set') {
+		return 'policy_remote_update'
+	}
+	if (lowerPath === '/api/policy' || /^\/api\/machines\/[^/]+\/api\/policy$/.test(lowerPath)) {
+		return httpMethod === 'GET' || httpMethod === 'HEAD' ? 'policy_read' : 'policy_remote_update'
+	}
+
+	// Always-readable status, health, and identity probes
 	if (
 		lowerPath === '/api/health' ||
 		lowerPath === '/api/bridge' ||
-		lowerPath === '/api/policy' ||
 		lowerPath === '/api/bootstrap' ||
 		lowerPath === '/api/auth/me' ||
 		lowerPath === '/api/presence' ||
 		lowerPath === '/ws/presence' ||
-		/^\/api\/machines\/[^/]+\/status$/.test(lowerPath) ||
-		/^\/api\/machines\/[^/]+\/api\/policy$/.test(lowerPath)
+		/^\/api\/machines\/[^/]+\/status$/.test(lowerPath)
 	) {
 		return null
 	}
@@ -2744,6 +2872,12 @@ export async function getCachedLocalMeshPolicy({ fresh = false } = {}) {
 }
 
 function transferPolicyBlockedPayload(policyKey) {
+	if (policyKey === 'policy_read') {
+		return policyReadDisabledPayload(readLocalMachineLabel())
+	}
+	if (policyKey === 'policy_remote_update') {
+		return policyRemoteUpdateBlockedPayload('disabled')
+	}
 	if (policyKey === 'files_upload') {
 		return {
 			ok: false,
@@ -2771,6 +2905,12 @@ function transferPolicyBlockedPayload(policyKey) {
 }
 
 function meshPolicyBlockedPayload(requiredKey, detail = null) {
+	if (requiredKey === 'policy_read' && !detail) {
+		return policyReadDisabledPayload(readLocalMachineLabel())
+	}
+	if (requiredKey === 'policy_remote_update' && !detail) {
+		return policyRemoteUpdateBlockedPayload('disabled')
+	}
 	if (ALWAYS_ENFORCED_TRANSFER_POLICIES.has(requiredKey) && !detail) {
 		return transferPolicyBlockedPayload(requiredKey)
 	}
@@ -2822,16 +2962,17 @@ function createLocalTransferBeforeOp() {
 			return
 		}
 		const reqKeys = requiredMeshPolicyKeysForRpc(opMethod, interpolatedParams)
-		const transferKeys = reqKeys.filter((k) => ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k))
-		if (transferKeys.length === 0) return
+		const enforcedKeys = reqKeys.filter((k) => ALWAYS_ENFORCED_HTTP_POLICIES.has(k))
+		if (enforcedKeys.length === 0) return
 		const policy = await getCachedLocalMeshPolicy({ fresh: true })
-		for (const reqKey of transferKeys) {
+		for (const reqKey of enforcedKeys) {
 			if (policy[reqKey] === false) {
 				const payload = transferPolicyBlockedPayload(reqKey)
 				const err = new Error(payload.error)
 				err.status = 403
 				err.policy_key = reqKey
 				err.code = payload.code
+				if (reqKey === 'policy_read') err.read_disabled = true
 				throw err
 			}
 		}
@@ -2874,7 +3015,7 @@ function createRemoteRpcBeforeOp() {
 			{ isBatchEndpoint: false }
 		)
 		const reqKeys = requiredMeshPolicyKeysForRpc(opMethod, interpolatedParams)
-		const needsFresh = reqKeys.some((k) => ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k))
+		const needsFresh = reqKeys.some((k) => ALWAYS_ENFORCED_HTTP_POLICIES.has(k) || k === 'policy_remote_update')
 		const policy = await getCachedLocalMeshPolicy({ fresh: needsFresh })
 		for (const reqKey of reqKeys) {
 			if (reqKey === 'unknown_rpc' || policy[reqKey] === false) {
@@ -2894,32 +3035,92 @@ function createRemoteRpcBeforeOp() {
 	}
 }
 
-function isSseEventAllowedForRemote(ev, policy) {
-	if (!ev || typeof ev !== 'object') return true
-	const kind = String(ev.kind || ev.type || '').toLowerCase()
+export function isSseEventAllowedForRemote(ev, policy) {
+	if (!ev || typeof ev !== 'object') return false
+	const kind = String(ev.kind || ev.type || '').trim().toLowerCase()
+	if (!kind) return false
 	if (
 		kind === 'secret_prompts_update' ||
 		kind === 'machines_catalog' ||
 		kind === 'machine_states' ||
-		kind === 'devices_update'
+		kind === 'devices_update' ||
+		kind === 'preferences_updated' ||
+		kind === 'policy_updated' ||
+		kind === 'policy_update'
 	) {
 		return false
 	}
-	if (!policy) return true
+	// Any event carrying a session UI document (`ev.doc`) requires `panes_view`!
+	if (ev.doc !== undefined && policy && policy.panes_view === false) {
+		return false
+	}
+	// Always-safe stream lifecycle & keepalive events
 	if (
-		(kind === 'session_snapshot' ||
-			kind === 'agent_statuses' ||
-			kind === 'session_event' ||
-			kind === 'presence') &&
-		policy.panes_view === false
+		kind === 'connected' ||
+		kind === 'ping' ||
+		kind === 'pong' ||
+		kind === 'heartbeat' ||
+		kind === 'keepalive'
 	) {
-		return false
+		return true
 	}
-	if (kind === 'pane_dag_update' && policy.dags_templates === false) return false
-	if (kind === 'watches_update' && policy.loops_expose === false) return false
-	if (kind === 'usage_update' && policy.traces_evals_expose === false) return false
-	if (kind === 'agent_notification' && policy.messaging_expose === false) return false
-	return true
+	// DAG events (check BEFORE generic `pane_*`!)
+	if (kind === 'pane_dag_update' || kind.startsWith('pane_dag_') || kind.startsWith('dag_')) {
+		return !policy || policy.dags_templates !== false
+	}
+	// Messaging & inbox events (check BEFORE generic `pane_*`!)
+	if (kind === 'pane_inbox' || kind === 'agent_reply' || kind.startsWith('msg_') || kind.startsWith('mailbox_')) {
+		return !policy || policy.messaging_expose !== false
+	}
+	if (kind === 'agent_notification') {
+		const n = ev.notification
+		const isWatchNotif = Boolean(
+			n &&
+				typeof n === 'object' &&
+				(String(n.id || '').toLowerCase().startsWith('watch-') ||
+					String(n.source || '').toLowerCase() === 'watch')
+		)
+		if (isWatchNotif) return !policy || policy.loops_expose !== false
+		return !policy || policy.messaging_expose !== false
+	}
+	// Loops, watches & kill schedules
+	if (
+		kind === 'watches_update' ||
+		kind.startsWith('watch_') ||
+		kind.startsWith('watches_') ||
+		kind.startsWith('kill_') ||
+		kind.startsWith('loop_') ||
+		kind.startsWith('flow_') ||
+		kind.startsWith('schedule_')
+	) {
+		return !policy || policy.loops_expose !== false
+	}
+	// Usage, traces, evals & metrics
+	if (
+		kind === 'usage_update' ||
+		kind.startsWith('usage_') ||
+		kind.startsWith('trace_') ||
+		kind.startsWith('eval_') ||
+		kind.startsWith('metrics_')
+	) {
+		return !policy || policy.traces_evals_expose !== false
+	}
+	// Session, workspace, tab, pane & presence view events
+	if (
+		kind === 'session_snapshot' ||
+		kind === 'session_event' ||
+		kind === 'session_change' ||
+		kind === 'agent_statuses' ||
+		kind === 'presence' ||
+		kind.startsWith('session_') ||
+		kind.startsWith('workspace_') ||
+		kind.startsWith('tab_') ||
+		kind.startsWith('pane_')
+	) {
+		return !policy || policy.panes_view !== false
+	}
+	// Fail closed for any unknown SSE event kind!
+	return false
 }
 
 export const REMOTE_FORBIDDEN_RPC_PREFIXES = [
@@ -2971,8 +3172,12 @@ export const REMOTE_FORBIDDEN_RPC_PREFIXES = [
 	'webhook.delete',
 	'webhook.test',
 	'webhook.overview',
+	'settings.get',
 	'settings.update',
 	'settings.set',
+	'memory.delete',
+	'memory.prune',
+	'memory.maintain',
 	'queue.create',
 	'queue.delete',
 	'queue.purge',
@@ -2986,6 +3191,15 @@ export const REMOTE_FORBIDDEN_RPC_PREFIXES = [
 	'trace.purge',
 	'trace.prune',
 	'eval.judge.set',
+	'eval.job.create',
+	'eval.job.update',
+	'eval.job.delete',
+	'eval.template.create',
+	'eval.dataset.delete',
+	'eval.score.delete',
+	'eval.score_config.archive',
+	'eval.flag.delete',
+	'eval.queue.create',
 	'eval.target.create',
 	'eval.target.upsert',
 	'eval.target.delete',
@@ -3067,7 +3281,12 @@ export function isBlockedRemoteProxyPath(rawPathname) {
 	const normalized = normalizeRemoteProxyPath(rawPathname)
 	if (!normalized) return true
 	const lower = normalized.toLowerCase()
-	if (lower === '/api/policy/overview' || lower.startsWith('/api/policy/overview/')) {
+	if (
+		lower === '/api/policy/overview' ||
+		lower.startsWith('/api/policy/overview/') ||
+		lower === '/api/policy/set' ||
+		lower.startsWith('/api/policy/set/')
+	) {
 		return true
 	}
 	for (const pfx of REMOTE_PROXY_ALLOWED_PREFIXES) {
@@ -3796,6 +4015,17 @@ function emitGlobalSseEvent(ev) {
 	}
 }
 
+function isAuthenticatedWebUserRequest(reqAuth, req = null) {
+	if (req && isRemoteMeshRequest(req)) return false
+	return Boolean(reqAuth?.authenticated)
+}
+
+function requireAuthenticatedWebUser(reqAuth, res, req = null) {
+	if (isAuthenticatedWebUserRequest(reqAuth, req)) return true
+	sendJson(res, 403, { error: 'Authenticated Web UI session required' })
+	return false
+}
+
 function isLocalHostAdminRequest(reqAuth, req = null) {
 	if (req && isRemoteMeshRequest(req)) return false
 	return reqAuth?.via === 'local' || reqAuth?.via === 'device'
@@ -3884,6 +4114,16 @@ function serializeMachineMtlsFields(item) {
 			fallbackReason: fb?.reason ?? null
 		})
 	}
+}
+
+function stripLocalMtlsFields(localObj) {
+	if (!localObj || typeof localObj !== 'object') return localObj
+	const out = {}
+	for (const [k, v] of Object.entries(localObj)) {
+		if (k === 'mtls' || k.startsWith('mtls_') || k === 'encryption') continue
+		out[k] = v
+	}
+	return out
 }
 
 function serializeLocalMtlsFields() {
@@ -4349,10 +4589,19 @@ async function forwardViaTunnel(tunnelId, method, params, timeoutMs) {
 }
 
 /** Deliver `method` to a resolved machine (self / tunnel / relay-through-hub). */
-async function meshForward(match, method, params, { timeoutMs, meshRemote = false, beforeOp = null } = {}) {
+async function meshForward(
+	match,
+	method,
+	params,
+	{ timeoutMs, meshRemote = false, beforeOp = null, allowPolicyMutation = false } = {}
+) {
 	const deadline = timeoutMs || meshTimeoutFor(method, params)
-	if (match.kind === 'self') return controlBus.dispatch(method, params, { meshRemote, beforeOp })
-	assertAllowedRemoteRpcPayload({ method, params }, { isBatchEndpoint: false })
+	if (match.kind === 'self') {
+		return controlBus.dispatch(method, params, { meshRemote, beforeOp, allowPolicyMutation })
+	}
+	if (!allowPolicyMutation) {
+		assertAllowedRemoteRpcPayload({ method, params }, { isBatchEndpoint: false })
+	}
 	if (match.kind === 'tunnel') return forwardViaTunnel(match.id, method, params, deadline)
 	if (match.kind === 'relay') {
 		return relayEndpoint.request(match.via, { to: match.machine_id, method, params }, { timeoutMs: deadline })
@@ -4442,12 +4691,27 @@ function meshAdvertisePeers(remoteId, remoteIdentity) {
 async function meshExecuteRelayed(req) {
 	const method = String(req?.method || '')
 	const params = req?.params && typeof req.params === 'object' ? req.params : {}
-	if (isForbiddenPolicyMutationRpc(method, params)) {
-		const err = new Error(POLICY_MUTATION_FORBIDDEN_ERROR)
-		err.status = 403
-		throw err
+	const mLower = method.trim().toLowerCase()
+	const isSinglePolicyMutation = mLower === 'policy.set' || mLower === 'policy.reset'
+	if (isSinglePolicyMutation) {
+		if (mLower === 'policy.set' && isAttemptingRemoteEnableOfPolicyUpdate(params)) {
+			const payload = policyRemoteUpdateBlockedPayload('cli_only_enable')
+			const err = new Error(payload.error)
+			err.status = 403
+			err.code = payload.code
+			err.policy_key = payload.policy_key
+			throw err
+		}
+	} else {
+		if (isForbiddenPolicyMutationRpc(method, params)) {
+			const err = new Error(POLICY_MUTATION_FORBIDDEN_ERROR)
+			err.status = 403
+			err.code = 'POLICY_LOCAL_CLI_ONLY'
+			err.policy_key = 'policy_remote_update'
+			throw err
+		}
+		assertAllowedRemoteRpcPayload({ method, params }, { isBatchEndpoint: false })
 	}
-	assertAllowedRemoteRpcPayload({ method, params }, { isBatchEndpoint: false })
 	const hops = params._hops === undefined ? 0 : Number(params._hops)
 	if (!Number.isInteger(hops) || hops < 0 || hops > MAX_MESH_HOPS) {
 		throw new Error('mesh hop limit exceeded')
@@ -4457,8 +4721,8 @@ async function meshExecuteRelayed(req) {
 	if (match.kind === 'self') {
 		const calls = collectRpcCallsFromPayload({ method, params }, { isBatchEndpoint: false })
 		const needsFresh = calls.some((call) =>
-			requiredMeshPolicyKeysForRpc(call.method, call.params).some((k) =>
-				ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)
+			requiredMeshPolicyKeysForRpc(call.method, call.params).some(
+				(k) => ALWAYS_ENFORCED_HTTP_POLICIES.has(k) || k === 'policy_remote_update'
 			)
 		)
 		const policy = await getCachedLocalMeshPolicy({ fresh: needsFresh })
@@ -4475,19 +4739,61 @@ async function meshExecuteRelayed(req) {
 					err.status = 403
 					err.policy_key = reqKey
 					err.code = payload.code || 'MESH_POLICY_DENIED'
+					if (reqKey === 'policy_read') err.read_disabled = true
 					throw err
 				}
 			}
 		}
 		const cleanSelfParams = sanitizeRemoteRpcParams(method, params)
-		return meshForward(
+		const res = await meshForward(
 			match,
 			method,
 			{ ...cleanSelfParams, _hops: hops + 1 },
-			{ meshRemote: true, beforeOp: createRemoteRpcBeforeOp() }
+			{
+				meshRemote: true,
+				beforeOp: isSinglePolicyMutation ? null : createRemoteRpcBeforeOp(),
+				allowPolicyMutation: isSinglePolicyMutation
+			}
 		)
+		if (isSinglePolicyMutation) {
+			meshPolicyCache = null
+			meshPolicyCachedAt = 0
+		}
+		return res
 	}
-	return meshForward(match, method, { ...params, _hops: hops + 1 })
+	return meshForward(
+		match,
+		method,
+		{ ...params, _hops: hops + 1 },
+		{ allowPolicyMutation: isSinglePolicyMutation }
+	)
+}
+
+async function fetchTunnelPolicyRaw(tunnelMachine, timeoutMs = 6000) {
+	try {
+		return await forwardViaTunnelOnce(tunnelMachine.id, 'policy.get', {}, timeoutMs)
+	} catch (rpcErr) {
+		if (isPolicyReadDisabledError(rpcErr)) throw rpcErr
+		// Fallback to GET /api/policy on the remote tunnel (resilient to older peers or transient RPC failure)
+		const target = tunnelTarget(tunnelMachine.id, '/api/policy', '')
+		if (!target) throw rpcErr
+		const res = await pooledHttpJson(target, {
+			method: 'GET',
+			headers: { 'x-lattice-mesh-peer': localIdentity().machine_id },
+			timeoutMs,
+			machine: tunnelMachine
+		})
+		const body = res.body || {}
+		if (!res.ok) {
+			const err = new Error(body?.error?.message || body?.error || `remote HTTP ${res.status}`)
+			err.status = res.status
+			if (body?.code) err.code = body.code
+			if (body?.policy_key) err.policy_key = body.policy_key
+			if (body?.read_disabled) err.read_disabled = true
+			throw err
+		}
+		return body
+	}
 }
 
 async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
@@ -4507,8 +4813,16 @@ async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
 				meshPolicyCache = policy
 				meshPolicyRawEntriesCache = Array.isArray(raw?.entries) ? raw.entries : null
 				meshPolicyCachedAt = Date.now()
+				if (policy.policy_read === false) {
+					return { read_disabled: true, policy: null, entries: [], can_remote_update: false }
+				}
 				const entries = buildMeshPolicyEntries(policy, raw?.entries)
-				return { policy, entries }
+				return {
+					read_disabled: false,
+					policy,
+					entries,
+					can_remote_update: Boolean(policy.policy_remote_update)
+				}
 			}
 		}
 	]
@@ -4529,10 +4843,21 @@ async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
 			offline: !isOpen,
 			fetch: async () => {
 				if (!isOpen) throw new Error('Node is offline or unreachable')
-				const raw = await forwardViaTunnelOnce(t.id, 'policy.get', {}, 3500)
+				const raw = await fetchTunnelPolicyRaw(t, 6000)
+				if (raw?.read_disabled === true || raw?.policy_read === false) {
+					return { read_disabled: true, policy: null, entries: [], can_remote_update: false }
+				}
 				const policy = normalizeMeshRbacPolicy(raw)
+				if (policy.policy_read === false) {
+					return { read_disabled: true, policy: null, entries: [], can_remote_update: false }
+				}
 				const entries = buildMeshPolicyEntries(policy, raw?.entries)
-				return { policy, entries }
+				return {
+					read_disabled: false,
+					policy,
+					entries,
+					can_remote_update: Boolean(policy.policy_remote_update)
+				}
 			}
 		})
 	}
@@ -4550,10 +4875,21 @@ async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
 			kind: 'relay',
 			via: p.via || null,
 			fetch: async () => {
-				const raw = await meshForward(p, 'policy.get', {}, { timeoutMs: 3500 })
+				const raw = await meshForward(p, 'policy.get', {}, { timeoutMs: 6000 })
+				if (raw?.read_disabled === true || raw?.policy_read === false) {
+					return { read_disabled: true, policy: null, entries: [], can_remote_update: false }
+				}
 				const policy = normalizeMeshRbacPolicy(raw)
+				if (policy.policy_read === false) {
+					return { read_disabled: true, policy: null, entries: [], can_remote_update: false }
+				}
 				const entries = buildMeshPolicyEntries(policy, raw?.entries)
-				return { policy, entries }
+				return {
+					read_disabled: false,
+					policy,
+					entries,
+					can_remote_update: Boolean(policy.policy_remote_update)
+				}
 			}
 		})
 	}
@@ -4577,7 +4913,12 @@ async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
 				kind: task.kind,
 				via: task.via,
 				online: false,
+				read_disabled: false,
+				can_remote_update: false,
+				policy_key: null,
 				enabled_count: null,
+				feature_enabled_count: null,
+				feature_total_count: MESH_RBAC_POLICY_KEYS.length - 1,
 				total_count: MESH_RBAC_POLICY_KEYS.length,
 				policy: null,
 				entries: [],
@@ -4585,8 +4926,32 @@ async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
 			}
 		}
 		try {
-			const { policy, entries } = await task.fetch()
+			const res = await task.fetch()
+			if (res.read_disabled) {
+				return {
+					id: task.id,
+					label: task.label,
+					name: task.name,
+					machine_id: task.machine_id,
+					kind: task.kind,
+					via: task.via,
+					online: true,
+					read_disabled: true,
+					can_remote_update: false,
+					policy_key: 'policy_read',
+					enabled_count: null,
+					feature_enabled_count: null,
+					feature_total_count: MESH_RBAC_POLICY_KEYS.length - 1,
+					total_count: MESH_RBAC_POLICY_KEYS.length,
+					policy: null,
+					entries: [],
+					error: policyReadDisabledPayload(task.label).error
+				}
+			}
+			const { policy, entries, can_remote_update } = res
 			const enabledCount = entries.filter((e) => e.enabled).length
+			const defaultOnEntries = entries.filter((e) => e.key !== 'policy_remote_update')
+			const featureEnabledCount = defaultOnEntries.filter((e) => e.enabled).length
 			return {
 				id: task.id,
 				label: task.label,
@@ -4595,13 +4960,39 @@ async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
 				kind: task.kind,
 				via: task.via,
 				online: true,
+				read_disabled: false,
+				can_remote_update: Boolean(can_remote_update),
+				policy_key: null,
 				enabled_count: enabledCount,
+				feature_enabled_count: featureEnabledCount,
+				feature_total_count: defaultOnEntries.length,
 				total_count: entries.length,
 				policy,
 				entries,
 				error: null
 			}
 		} catch (err) {
+			if (isPolicyReadDisabledError(err)) {
+				return {
+					id: task.id,
+					label: task.label,
+					name: task.name,
+					machine_id: task.machine_id,
+					kind: task.kind,
+					via: task.via,
+					online: true,
+					read_disabled: true,
+					can_remote_update: false,
+					policy_key: 'policy_read',
+					enabled_count: null,
+					feature_enabled_count: null,
+					feature_total_count: MESH_RBAC_POLICY_KEYS.length - 1,
+					total_count: MESH_RBAC_POLICY_KEYS.length,
+					policy: null,
+					entries: [],
+					error: policyReadDisabledPayload(task.label).error
+				}
+			}
 			return {
 				id: task.id,
 				label: task.label,
@@ -4610,7 +5001,12 @@ async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
 				kind: task.kind,
 				via: task.via,
 				online: false,
+				read_disabled: false,
+				can_remote_update: false,
+				policy_key: null,
 				enabled_count: null,
+				feature_enabled_count: null,
+				feature_total_count: MESH_RBAC_POLICY_KEYS.length - 1,
 				total_count: MESH_RBAC_POLICY_KEYS.length,
 				policy: null,
 				entries: [],
@@ -4619,9 +5015,10 @@ async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
 		}
 	})
 
+	const localNode = nodes.find((n) => n.id === 'local')
 	return {
 		ok: true,
-		local_only_mutation: true,
+		local_only_mutation: localNode ? !localNode.can_remote_update : true,
 		nodes
 	}
 }
@@ -4666,6 +5063,7 @@ const controlBus = createControlBus({
 	devices,
 	presence,
 	agentStatus,
+	beforeBusOp: createLocalTransferBeforeOp(),
 	machines: {
 		list: async () => {
 			const list = readTunnels()
@@ -5127,17 +5525,13 @@ async function requestHandler(req, res) {
 			return
 		}
 
-		// Read-only Multi-Node Mesh RBAC policy overview endpoint (`GET /api/policy/overview`)
+		// Multi-Node Mesh RBAC policy overview endpoint (`GET /api/policy/overview`)
 		if (url.pathname === '/api/policy/overview') {
 			if (req.method !== 'GET' && req.method !== 'HEAD') {
-				sendJson(res, 403, {
-					ok: false,
-					error: POLICY_MUTATION_FORBIDDEN_ERROR,
-					code: 'POLICY_LOCAL_CLI_ONLY'
-				})
+				sendJson(res, 403, policyRemoteUpdateBlockedPayload('disabled'))
 				return
 			}
-			if (!requireHostAdmin(reqAuth, res, req)) return
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
 			const nodeFilter = (url.searchParams.get('node') || '').trim() || null
 			const overview = await buildMeshPolicyOverview({ nodeFilter })
 			res.setHeader('cache-control', 'no-store')
@@ -5145,17 +5539,173 @@ async function requestHandler(req, res) {
 			return
 		}
 
-		// Read-only Mesh RBAC policy inspection endpoint (`GET /api/policy`); mutations are ALWAYS 403!
-		if (url.pathname === '/api/policy') {
-			if (req.method !== 'GET' && req.method !== 'HEAD') {
-				sendJson(res, 403, {
+		// CLI-gated Web UI policy update endpoint (`POST /api/policy/set`).
+		// Strictly enforces:
+		//  1) `policy_remote_update` can NEVER be turned ON from Web UI (CLI-only unlock).
+		//  2) Target node's `policy_remote_update` must currently be ON (enabled locally via CLI).
+		if (url.pathname === '/api/policy/set') {
+			if (req.method !== 'POST') {
+				sendJson(res, 405, { ok: false, error: 'Method not allowed; use POST /api/policy/set' })
+				return
+			}
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
+			const rawBody = await readBody(req)
+			let body
+			try {
+				body = JSON.parse(rawBody.toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { ok: false, error: 'expected json body' })
+				return
+			}
+			const targetNode = String(body?.node || 'local').trim() || 'local'
+			const isReset = String(body?.action || '').trim().toLowerCase() === 'reset'
+			let rpcMethod = isReset ? 'policy.reset' : 'policy.set'
+			let rpcParams = {}
+			if (!isReset) {
+				if (body?.updates && typeof body.updates === 'object' && !Array.isArray(body.updates)) {
+					const cleanUpdates = {}
+					const entries = Object.entries(body.updates)
+					if (entries.length === 0) {
+						sendJson(res, 400, { ok: false, error: 'updates must be a non-empty object' })
+						return
+					}
+					for (const [k, v] of entries) {
+						const key = String(k || '').trim().toLowerCase()
+						if (!MESH_RBAC_POLICY_KEYS.includes(key)) {
+							sendJson(res, 400, { ok: false, error: `unknown policy key: ${key}` })
+							return
+						}
+						if (typeof v !== 'boolean') {
+							sendJson(res, 400, { ok: false, error: `policy value for '${key}' must be boolean` })
+							return
+						}
+						cleanUpdates[key] = v
+					}
+					rpcParams = { updates: cleanUpdates }
+				} else {
+					const feature = String(body?.feature || body?.key || '').trim().toLowerCase()
+					const enabled = body?.enabled
+					if (!feature || !MESH_RBAC_POLICY_KEYS.includes(feature)) {
+						sendJson(res, 400, { ok: false, error: `unknown policy key: ${feature || '(empty)'}` })
+						return
+					}
+					if (typeof enabled !== 'boolean') {
+						sendJson(res, 400, { ok: false, error: 'enabled must be a boolean' })
+						return
+					}
+					rpcParams = { feature, enabled }
+				}
+				if (isAttemptingRemoteEnableOfPolicyUpdate(rpcParams)) {
+					sendJson(res, 403, policyRemoteUpdateBlockedPayload('cli_only_enable'))
+					return
+				}
+			}
+
+			const self = localIdentity()
+			const isLocalTarget =
+				targetNode === 'local' ||
+				targetNode === self.machine_id ||
+				targetNode.toLowerCase() === String(self.name || '').toLowerCase()
+			let resolvedFilter = 'local'
+			try {
+				if (isLocalTarget) {
+					const freshLocal = await getCachedLocalMeshPolicy({ fresh: true })
+					if (freshLocal.policy_remote_update !== true) {
+						sendJson(res, 403, policyRemoteUpdateBlockedPayload('disabled'))
+						return
+					}
+					if (!controlBusRef) {
+						sendJson(res, 503, { ok: false, error: 'Local daemon control bus unavailable' })
+						return
+					}
+					await controlBusRef.dispatch(rpcMethod, rpcParams, {
+						allowPolicyMutation: true,
+						meshRemote: true
+					})
+					meshPolicyCache = null
+					meshPolicyCachedAt = 0
+				} else {
+					const tunnels = readTunnels()
+					const matchedTunnel = tunnels.find((t) => {
+						const ident = meshLinks?.getIdentity(t.id) || t.mesh_identity || null
+						return (
+							t.id === targetNode ||
+							(ident?.machine_id && ident.machine_id === targetNode) ||
+							(ident?.name && ident.name.toLowerCase() === targetNode.toLowerCase())
+						)
+					})
+					if (matchedTunnel) {
+						resolvedFilter = matchedTunnel.id
+						await forwardViaTunnelOnce(matchedTunnel.id, rpcMethod, rpcParams, 6000)
+					} else {
+						const relayPeer = meshListMachines().find(
+							(p) =>
+								p.kind === 'relay' &&
+								(p.machine_id === targetNode ||
+									(p.name && p.name.toLowerCase() === targetNode.toLowerCase()))
+						)
+						if (!relayPeer) {
+							sendJson(res, 404, { ok: false, error: `unknown machine: ${targetNode}` })
+							return
+						}
+						resolvedFilter = relayPeer.machine_id || relayPeer.name
+						await meshForward(relayPeer, rpcMethod, rpcParams, {
+							timeoutMs: 6000,
+							allowPolicyMutation: true
+						})
+					}
+				}
+			} catch (err) {
+				const status =
+					err?.status === 403 ||
+					err?.policy_key === 'policy_remote_update' ||
+					err?.code === 'POLICY_LOCAL_CLI_ONLY' ||
+					err?.code === 'POLICY_REMOTE_UPDATE_CLI_ONLY' ||
+					err?.code === -32003
+						? 403
+						: err?.status && err.status >= 400 && err.status < 600
+							? err.status
+							: 500
+				sendJson(res, status, {
 					ok: false,
-					error: POLICY_MUTATION_FORBIDDEN_ERROR,
-					code: 'POLICY_LOCAL_CLI_ONLY'
+					code:
+						err?.code && typeof err.code === 'string'
+							? err.code
+							: status === 403
+								? 'POLICY_LOCAL_CLI_ONLY'
+								: 'POLICY_UPDATE_FAILED',
+					policy_key: err?.policy_key || (status === 403 ? 'policy_remote_update' : undefined),
+					error: err instanceof Error ? err.message : 'Failed to update policy'
 				})
 				return
 			}
+
+			const refreshed = await buildMeshPolicyOverview({ nodeFilter: resolvedFilter })
+			res.setHeader('cache-control', 'no-store')
+			sendJson(
+				res,
+				200,
+				{
+					ok: true,
+					node: refreshed.nodes[0] || null
+				},
+				req
+			)
+			return
+		}
+
+		// Mesh RBAC policy inspection endpoint (`GET /api/policy`); respects `policy_read`.
+		if (url.pathname === '/api/policy') {
+			if (req.method !== 'GET' && req.method !== 'HEAD') {
+				sendJson(res, 403, policyRemoteUpdateBlockedPayload('disabled'))
+				return
+			}
 			const policy = await getCachedLocalMeshPolicy({ fresh: true })
+			if (policy.policy_read === false) {
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 403, policyReadDisabledPayload(readLocalMachineLabel()), req)
+				return
+			}
 			const entries = buildMeshPolicyEntries(policy, meshPolicyRawEntriesCache)
 			res.setHeader('cache-control', 'no-store')
 			sendJson(
@@ -5163,7 +5713,9 @@ async function requestHandler(req, res) {
 				200,
 				{
 					ok: true,
-					local_only_mutation: true,
+					local_only_mutation: !policy.policy_remote_update,
+					can_remote_update: Boolean(policy.policy_remote_update),
+					read_disabled: false,
 					policy,
 					entries,
 					machine: localIdentity()
@@ -5981,11 +6533,19 @@ async function requestHandler(req, res) {
 			const contentType =
 				url.searchParams.get('content_type') ||
 				String(req.headers['x-file-type'] || req.headers['content-type'] || 'application/octet-stream')
+			const wantExtractZip = url.searchParams.get('extract_zip') === '1'
+			if (wantExtractZip) {
+				const freshPolicy = await getCachedLocalMeshPolicy({ fresh: true })
+				if (freshPolicy.files_write === false) {
+					sendMeshPolicyBlocked(res, 'files_write')
+					return
+				}
+			}
 			const saved = await saveAttachmentStream(req, {
 				cwd,
 				name,
 				contentType,
-				extractZip: url.searchParams.get('extract_zip') === '1'
+				extractZip: wantExtractZip
 			})
 			sendJson(res, 201, saved, req)
 			return
@@ -6000,6 +6560,14 @@ async function requestHandler(req, res) {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
+			const wantExtractZip = Boolean(payload.extract_zip)
+			if (wantExtractZip) {
+				const freshPolicy = await getCachedLocalMeshPolicy({ fresh: true })
+				if (freshPolicy.files_write === false) {
+					sendMeshPolicyBlocked(res, 'files_write')
+					return
+				}
+			}
 			let cwd = payload.cwd || ''
 			if (!cwd && (payload.target || payload.seat_id)) {
 				const doc = await controlBus.getEnrichedSession()
@@ -6012,7 +6580,7 @@ async function requestHandler(req, res) {
 				name: payload.name,
 				contentType: payload.content_type || payload.contentType || '',
 				totalSize: payload.size ?? payload.total_size ?? 0,
-				extractZip: Boolean(payload.extract_zip),
+				extractZip: wantExtractZip,
 				chunkBytes: directUploadChunk
 			})
 			sendJson(res, 201, started)
@@ -6030,10 +6598,20 @@ async function requestHandler(req, res) {
 				return
 			}
 			if (sub === 'finish' && req.method === 'POST') {
+				const explicitExtract = url.searchParams.has('extract_zip')
+					? url.searchParams.get('extract_zip') === '1'
+					: undefined
+				const willExtract =
+					explicitExtract === true || (explicitExtract === undefined && isChunkedUploadExtractZip(uploadId))
+				if (willExtract) {
+					const freshPolicy = await getCachedLocalMeshPolicy({ fresh: true })
+					if (freshPolicy.files_write === false) {
+						sendMeshPolicyBlocked(res, 'files_write')
+						return
+					}
+				}
 				const saved = await finishChunkedUploadAsync(uploadId, {
-					extractZip: url.searchParams.has('extract_zip')
-						? url.searchParams.get('extract_zip') === '1'
-						: undefined
+					extractZip: explicitExtract
 				})
 				sendJson(res, 201, saved, req)
 				return
@@ -6374,7 +6952,7 @@ async function requestHandler(req, res) {
 				boot_id: serverBootId,
 				rev: controlBus.getSessionRev(),
 				machines: isRemoteSse
-					? { local: fullMachinesCatalog.local, machines: [] }
+					? { local: stripLocalMtlsFields(fullMachinesCatalog.local), machines: [] }
 					: fullMachinesCatalog,
 				ts: Date.now()
 			})
@@ -6422,11 +7000,7 @@ async function requestHandler(req, res) {
 				return
 			}
 			if (findForbiddenPolicyMutationRpc(parsed, { isBatchEndpoint: true })) {
-				sendJson(res, 403, {
-					ok: false,
-					error: POLICY_MUTATION_FORBIDDEN_ERROR,
-					code: 'POLICY_LOCAL_CLI_ONLY'
-				})
+				sendJson(res, 403, policyRemoteUpdateBlockedPayload('disabled'))
 				return
 			}
 			const ops = Array.isArray(parsed)
@@ -6455,7 +7029,7 @@ async function requestHandler(req, res) {
 				}
 				const needsFresh = batchCalls.some((call) =>
 					requiredMeshPolicyKeysForRpc(call.method, call.params).some((k) =>
-						ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)
+						ALWAYS_ENFORCED_HTTP_POLICIES.has(k)
 					)
 				)
 				const policy = await getCachedLocalMeshPolicy({ fresh: needsFresh })
@@ -6474,16 +7048,16 @@ async function requestHandler(req, res) {
 					}
 				}
 			} else {
-				const localTransferKeys = []
+				const localEnforcedKeys = []
 				for (const call of batchCalls) {
 					if (!isLocalTargetedRpcCall(call, null, false)) continue
 					for (const k of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
-						if (ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)) localTransferKeys.push(k)
+						if (ALWAYS_ENFORCED_HTTP_POLICIES.has(k)) localEnforcedKeys.push(k)
 					}
 				}
-				if (localTransferKeys.length > 0) {
+				if (localEnforcedKeys.length > 0) {
 					const freshPolicy = await getCachedLocalMeshPolicy({ fresh: true })
-					for (const reqKey of localTransferKeys) {
+					for (const reqKey of localEnforcedKeys) {
 						if (freshPolicy[reqKey] === false) {
 							sendJson(res, 403, transferPolicyBlockedPayload(reqKey))
 							return
@@ -6836,13 +7410,101 @@ async function requestHandler(req, res) {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
-			// Hard unconditional block: policy.set / policy.reset are local CLI-only even from localhost browsers!
-			if (findForbiddenPolicyMutationRpc(parsed, { isBatchEndpoint: false })) {
-				sendJson(res, 403, {
-					ok: false,
-					error: POLICY_MUTATION_FORBIDDEN_ERROR,
-					code: 'POLICY_LOCAL_CLI_ONLY'
-				})
+			const singleMethod =
+				!Array.isArray(parsed) && parsed && typeof parsed.method === 'string'
+					? parsed.method.trim().toLowerCase()
+					: ''
+			const isSinglePolicyMutation =
+				!Array.isArray(parsed) && (singleMethod === 'policy.set' || singleMethod === 'policy.reset')
+			// Batch / nested policy.set or policy.reset is ALWAYS blocked; single-call policy.set/reset is
+			// gated by `policy_remote_update === true` AND NEVER permitted to enable `policy_remote_update`!
+			if (!isSinglePolicyMutation && findForbiddenPolicyMutationRpc(parsed, { isBatchEndpoint: false })) {
+				sendJson(res, 403, policyRemoteUpdateBlockedPayload('disabled'))
+				return
+			}
+			if (isSinglePolicyMutation) {
+				if (singleMethod === 'policy.set' && isAttemptingRemoteEnableOfPolicyUpdate(parsed.params)) {
+					sendJson(res, 403, policyRemoteUpdateBlockedPayload('cli_only_enable'))
+					return
+				}
+				const isRemoteCaller = isRemoteMeshRequest(req)
+				const canManageLocal = isLocalHostAdminRequest(reqAuth, req)
+				if (!isRemoteCaller && !canManageLocal) {
+					sendJson(res, 403, { error: 'Host administrative RPCs require local host or paired device authentication' })
+					return
+				}
+				const targetMachine = (url.searchParams.get('machine') || '').trim()
+				if (
+					isRemoteCaller &&
+					targetMachine &&
+					!LOCAL_MACHINE_ALIASES.has(targetMachine.toLowerCase())
+				) {
+					sendJson(res, 403, {
+						ok: false,
+						error: 'Remote peers cannot pivot via ?machine=',
+						code: 'FORBIDDEN_REMOTE_PIVOT'
+					})
+					return
+				}
+				if (targetMachine && !LOCAL_MACHINE_ALIASES.has(targetMachine.toLowerCase())) {
+					if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(targetMachine)) {
+						sendJson(res, 400, { error: 'invalid machine identifier' })
+						return
+					}
+					const matched = matchMachine(targetMachine, meshDirectory())
+					if (!matched) {
+						sendJson(res, 404, { error: `unknown machine: ${targetMachine}` })
+						return
+					}
+					if (matched.kind !== 'self') {
+						try {
+							const cleanParams = stripCallerHints(parsed.params || {})
+							const result = await meshForward(matched, singleMethod, cleanParams, {
+								timeoutMs: 6000,
+								allowPolicyMutation: true
+							})
+							sendJson(res, 200, { jsonrpc: '2.0', id: parsed.id ?? 1, result }, req)
+						} catch (err) {
+							const st =
+								err?.status === 403 || err?.policy_key === 'policy_remote_update' || err?.code === -32003
+									? 403
+									: 400
+							sendJson(res, st, {
+								ok: false,
+								code: typeof err?.code === 'string' ? err.code : st === 403 ? 'POLICY_LOCAL_CLI_ONLY' : 'RPC_ERROR',
+								policy_key: err?.policy_key || (st === 403 ? 'policy_remote_update' : undefined),
+								error: err instanceof Error ? err.message : 'policy update failed'
+							})
+						}
+						return
+					}
+				}
+				const freshLocal = await getCachedLocalMeshPolicy({ fresh: true })
+				if (freshLocal.policy_remote_update !== true) {
+					sendJson(res, 403, policyRemoteUpdateBlockedPayload('disabled'))
+					return
+				}
+				try {
+					const cleanParams = sanitizeRemoteRpcParams(singleMethod, parsed.params)
+					const result = await controlBus.dispatch(singleMethod, cleanParams, {
+						allowPolicyMutation: true,
+						meshRemote: true
+					})
+					meshPolicyCache = null
+					meshPolicyCachedAt = 0
+					sendJson(res, 200, { jsonrpc: '2.0', id: parsed.id ?? 1, result }, req)
+				} catch (err) {
+					const st =
+						err?.status === 403 || err?.policy_key === 'policy_remote_update' || err?.code === -32003
+							? 403
+							: 400
+					sendJson(res, st, {
+						ok: false,
+						code: typeof err?.code === 'string' ? err.code : st === 403 ? 'POLICY_LOCAL_CLI_ONLY' : 'RPC_ERROR',
+						policy_key: err?.policy_key || (st === 403 ? 'policy_remote_update' : undefined),
+						error: err instanceof Error ? err.message : 'policy update failed'
+					})
+				}
 				return
 			}
 			const canManageDevices = isLocalHostAdminRequest(reqAuth, req)
@@ -6901,7 +7563,7 @@ async function requestHandler(req, res) {
 				}
 				const needsFresh = rpcCalls.some((call) =>
 					requiredMeshPolicyKeysForRpc(call.method, call.params).some((k) =>
-						ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)
+						ALWAYS_ENFORCED_HTTP_POLICIES.has(k)
 					)
 				)
 				const policy = await getCachedLocalMeshPolicy({ fresh: needsFresh })
@@ -6920,16 +7582,16 @@ async function requestHandler(req, res) {
 					}
 				}
 			} else if (!remoteMatch) {
-				const localTransferKeys = []
+				const localEnforcedKeys = []
 				for (const call of rpcCalls) {
 					if (!isLocalTargetedRpcCall(call, null, false)) continue
 					for (const k of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
-						if (ALWAYS_ENFORCED_TRANSFER_POLICIES.has(k)) localTransferKeys.push(k)
+						if (ALWAYS_ENFORCED_HTTP_POLICIES.has(k)) localEnforcedKeys.push(k)
 					}
 				}
-				if (localTransferKeys.length > 0) {
+				if (localEnforcedKeys.length > 0) {
 					const freshPolicy = await getCachedLocalMeshPolicy({ fresh: true })
-					for (const reqKey of localTransferKeys) {
+					for (const reqKey of localEnforcedKeys) {
 						if (freshPolicy[reqKey] === false) {
 							sendJson(res, 403, transferPolicyBlockedPayload(reqKey))
 							return
@@ -7057,6 +7719,15 @@ async function requestHandler(req, res) {
 			return
 		}
 		if (url.pathname === '/api/machines/local/status' && req.method === 'GET') {
+			if (isRemoteMeshRequest(req)) {
+				sendJson(res, 403, {
+					ok: false,
+					error: 'Local machine status is restricted to local host / authenticated Web UI sessions',
+					code: 'FORBIDDEN_REMOTE_HOST_STATUS'
+				})
+				return
+			}
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
 			const [health, hostTailcat] = await Promise.all([
 				probeLocalDaemonHealth(),
 				getHostTailcatStatus()
@@ -7847,6 +8518,14 @@ async function requestHandler(req, res) {
 			return
 		}
 		if (machine) {
+			if (isRemoteMeshRequest(req)) {
+				sendJson(res, 403, {
+					ok: false,
+					error: 'Remote mesh peers cannot proxy or pivot via /api/machines/:id/*',
+					code: 'FORBIDDEN_REMOTE_PIVOT'
+				})
+				return
+			}
 			const subPath = (machine[2] || '').replace(/^\//, '')
 			const normSub = normalizeRemoteProxyPath(subPath)
 			if (!normSub || isBlockedRemoteProxyPath(subPath)) {
@@ -7855,11 +8534,7 @@ async function requestHandler(req, res) {
 			}
 			const normLower = normSub.replace(/\/+$/, '').toLowerCase()
 			if (normLower === '/api/policy' && req.method !== 'GET' && req.method !== 'HEAD') {
-				sendJson(res, 403, {
-					ok: false,
-					error: POLICY_MUTATION_FORBIDDEN_ERROR,
-					code: 'POLICY_LOCAL_CLI_ONLY'
-				})
+				sendJson(res, 403, policyRemoteUpdateBlockedPayload('disabled'))
 				return
 			}
 			// Inspect proxied `/api/rpc` AND `/api/batch` payloads (including nested `session.batch` ops!)
@@ -7873,11 +8548,7 @@ async function requestHandler(req, res) {
 					return
 				}
 				if (findForbiddenPolicyMutationRpc(rpcBody, { isBatchEndpoint: normLower === '/api/batch' })) {
-					sendJson(res, 403, {
-						ok: false,
-						error: POLICY_MUTATION_FORBIDDEN_ERROR,
-						code: 'POLICY_LOCAL_CLI_ONLY'
-					})
+					sendJson(res, 403, policyRemoteUpdateBlockedPayload('disabled'))
 					return
 				}
 				try {

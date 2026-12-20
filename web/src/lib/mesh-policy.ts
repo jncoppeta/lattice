@@ -1,9 +1,11 @@
 /**
- * Shared 14-toggle Mesh RBAC Policy catalog, directional anti-exfiltration helpers,
+ * Shared 16-toggle Mesh RBAC Policy catalog, directional anti-exfiltration helpers,
  * and HTTP 403 `policy_key` error formatting for Lattice Web UI.
  */
 
 export type MeshPolicyKey =
+	| 'policy_read'
+	| 'policy_remote_update'
 	| 'panes_view'
 	| 'panes_spawn'
 	| 'panes_input'
@@ -24,96 +26,130 @@ export interface MeshPolicyCatalogItem {
 	label: string;
 	category: string;
 	description: string;
+	defaultEnabled: boolean;
 }
 
 export const MESH_POLICY_CATALOG: MeshPolicyCatalogItem[] = [
 	{
+		key: 'policy_read',
+		label: 'Read Machine Policies',
+		category: 'Policy Access',
+		description: 'Let Web UI and peers view policies',
+		defaultEnabled: true
+	},
+	{
+		key: 'policy_remote_update',
+		label: 'Allow Remote Policy Updates',
+		category: 'Policy Access',
+		description: 'Allow toggling policies from Web UI (CLI-only to enable)',
+		defaultEnabled: false
+	},
+	{
 		key: 'panes_view',
 		label: 'View Panes & Terminals',
 		category: 'Terminals & Panes',
-		description: 'Allow remote mesh peers to view workspaces, tabs, panes, and attach terminal streams'
+		description: 'View workspaces, tabs, and terminal output',
+		defaultEnabled: true
 	},
 	{
 		key: 'panes_spawn',
 		label: 'Spawn & Manage Panes',
 		category: 'Terminals & Panes',
-		description: 'Allow remote mesh peers to create, split, rename, and close workspaces, tabs, and panes'
+		description: 'Create, split, rename, and close panes',
+		defaultEnabled: true
 	},
 	{
 		key: 'panes_input',
 		label: 'Send Pane Input & Prompts',
 		category: 'Terminals & Panes',
-		description: 'Allow remote mesh peers to send keystrokes, pastes, agent launches, and pane prompts'
+		description: 'Send keystrokes, pastes, and agent prompts',
+		defaultEnabled: true
 	},
 	{
 		key: 'files_read',
 		label: 'Browse File Explorer',
 		category: 'File Explorer',
-		description: 'Allow browsing directories and inspecting file metadata in File Explorer (does not permit downloading file contents)'
+		description: 'List folders and inspect file metadata',
+		defaultEnabled: true
 	},
 	{
 		key: 'files_write',
 		label: 'Modify / Delete File Explorer',
 		category: 'File Explorer',
-		description: 'Allow creating folders, renaming, and deleting files or directories in File Explorer (does not permit uploading new files)'
+		description: 'Create folders, rename, or delete files',
+		defaultEnabled: true
 	},
 	{
 		key: 'files_upload',
 		label: 'Upload / Send Files to Machine',
 		category: 'File Transfer',
-		description: 'Allow uploading or sending files, folders, and terminal attachments to this machine (enforced on both machine-to-machine and UI-to-machine transfers)'
+		description: 'Upload files, folders, and attachments here',
+		defaultEnabled: true
 	},
 	{
 		key: 'files_download',
 		label: 'Download / Pull Files from Machine',
 		category: 'File Transfer',
-		description: 'Allow downloading or pulling files, previews, tickets, ZIP archives, and attachments from this machine (enforced on both machine-to-machine and UI-to-machine transfers)'
+		description: 'Download files, previews, ZIPs, and attachments',
+		defaultEnabled: true
 	},
 	{
 		key: 'dags_templates',
 		label: 'DAGs & Templates',
 		category: 'Workflows & Automation',
-		description: 'Expose DAG library, saved DAG templates, and pane DAGs to remote mesh peers'
+		description: 'Access DAG library, templates, and pane DAGs',
+		defaultEnabled: true
 	},
 	{
 		key: 'queues_expose',
 		label: 'Work Queues',
 		category: 'Workflows & Automation',
-		description: 'Expose work queues (push, pull, ack, nack, stats) to remote mesh peers'
+		description: 'Push, pull, and inspect work queues',
+		defaultEnabled: true
 	},
 	{
 		key: 'messaging_expose',
 		label: 'Agent Messaging',
 		category: 'Workflows & Automation',
-		description: 'Expose durable agent messaging (send, inbox, reply, ack) to remote mesh peers'
+		description: 'Send and read durable agent messages',
+		defaultEnabled: true
 	},
 	{
 		key: 'loops_expose',
 		label: 'Loops & Flows',
 		category: 'Workflows & Automation',
-		description: 'Expose automation loops, watches, schedules, and declarative flows to remote mesh peers'
+		description: 'Access watch loops, schedules, and flows',
+		defaultEnabled: true
 	},
 	{
 		key: 'adapters_expose',
 		label: 'Adapters & Webhooks',
 		category: 'Workflows & Automation',
-		description: 'Expose API adapters and inbound webhook status/metadata to remote mesh peers'
+		description: 'Access API adapters and inbound webhooks',
+		defaultEnabled: true
 	},
 	{
 		key: 'traces_evals_expose',
 		label: 'Traces, Metrics & Evals',
 		category: 'Observability & Memory',
-		description: 'Expose traces, metrics, usage, datasets, and eval execution to remote mesh peers'
+		description: 'View traces, metrics, usage, and evals',
+		defaultEnabled: true
 	},
 	{
 		key: 'memory_expose',
 		label: 'Memory & Transcripts',
 		category: 'Observability & Memory',
-		description: 'Expose semantic memory recall and transcripts to remote mesh peers'
+		description: 'Search semantic memory and transcripts',
+		defaultEnabled: true
 	}
 ];
 
+export const DEFAULT_MESH_POLICY: Record<MeshPolicyKey, boolean> = Object.fromEntries(
+	MESH_POLICY_CATALOG.map((item) => [item.key, item.defaultEnabled])
+) as Record<MeshPolicyKey, boolean>;
+
 export const MESH_POLICY_CATEGORIES = [
+	'Policy Access',
 	'Terminals & Panes',
 	'File Explorer',
 	'File Transfer',
@@ -186,7 +222,7 @@ export function isMeshPolicyError(err: unknown): err is MeshPolicyError {
 }
 
 const KNOWN_POLICY_RE =
-	/\b(panes_view|panes_spawn|panes_input|files_read|files_write|files_upload|files_download|dags_templates|queues_expose|messaging_expose|loops_expose|adapters_expose|traces_evals_expose|memory_expose)\s*=\s*off\b/i;
+	/\b(policy_read|policy_remote_update|panes_view|panes_spawn|panes_input|files_read|files_write|files_upload|files_download|dags_templates|queues_expose|messaging_expose|loops_expose|adapters_expose|traces_evals_expose|memory_expose)\s*=\s*off\b/i;
 
 export function extractPolicyKey(body: unknown): string | null {
 	if (!body || typeof body !== 'object') return null;
@@ -220,6 +256,10 @@ export function formatPolicyBlockedMessage(
 	const target = opts.hostLabel ? ` on ${opts.hostLabel}` : '';
 	const enableCmd = `lattice policy set ${key} on`;
 	switch (key) {
+		case 'policy_read':
+			return `Reading machine policies is disabled${target} (${key}=off). Run \`${enableCmd}\` on that machine to inspect policies.`;
+		case 'policy_remote_update':
+			return `Remote policy updates are locked${target} (${key}=off). Run \`${enableCmd}\` locally at that machine's Lattice CLI to enable Web UI policy updates.`;
 		case 'files_upload':
 			return `Uploads locked${target} (${key}=off). Run \`${enableCmd}\` on that machine to allow sending files.`;
 		case 'files_download':

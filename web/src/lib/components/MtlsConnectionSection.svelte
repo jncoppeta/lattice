@@ -11,6 +11,7 @@
 	} from 'lucide-svelte';
 	import type { MtlsTestResult } from '$lib/types';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import InfoPopover from '$lib/components/InfoPopover.svelte';
 
 	const MAX_PEM_BYTES = 128 * 1024;
 
@@ -222,14 +223,24 @@
 		<div class="flex min-w-0 items-center gap-2">
 			<Lock class="h-3.5 w-3.5 shrink-0 text-ink-muted" />
 			<div class="min-w-0">
-				<div class="text-xs font-medium text-ink">mTLS (TLS 1.3 + PQC)</div>
+				<div class="flex items-center gap-1.5 text-xs font-medium text-ink">
+					<span>mTLS (TLS 1.3 + PQC)</span>
+					<InfoPopover
+						title="Mutual TLS (TLS 1.3 + PQC)"
+						items={[
+							'Requires mutual TLS 1.3 client & server certificates.',
+							'Uses post-quantum hybrid key exchange when supported.',
+							'Falls back safely to host PKI unless custom PEMs are uploaded.'
+						]}
+					/>
+				</div>
 				<div class="text-[10.5px] text-ink-dim">
 					{#if required}
-						Required by host policy — cannot be turned off here.
+						Required by host policy
 					{:else if enabled}
-						Mutual TLS 1.3 with post-quantum hybrid key exchange enabled.
+						Enabled
 					{:else}
-						Turn on to require mutual TLS 1.3 certificates for this connection.
+						Off
 					{/if}
 				</div>
 			</div>
@@ -291,14 +302,22 @@
 					</button>
 				</div>
 			{:else}
-				<p class="text-[10.5px] leading-relaxed text-ink-dim">
-					{#if clearCerts}
-						Custom certificates will be cleared on save (falls back to host PKI).
-					{:else}
-						Optional: upload a custom CA, client cert, and private key — otherwise host PKI
-						(<code class="font-mono text-ink-muted">~/.config/lattice/tls</code>) is used.
-					{/if}
-				</p>
+				<div class="flex items-center gap-1.5 text-[10.5px] text-ink-dim">
+					<span>
+						{#if clearCerts}
+							Custom certs will be cleared on save.
+						{:else}
+							Using host PKI (optional custom PEMs below).
+						{/if}
+					</span>
+					<InfoPopover
+						title="Custom PEM certificates"
+						items={[
+							'Leave empty to use host PKI (~/.config/lattice/tls).',
+							'To override, upload all 3 files: CA, client cert, and private key.'
+						]}
+					/>
+				</div>
 			{/if}
 
 			<!-- 3 PEM File Uploads -->

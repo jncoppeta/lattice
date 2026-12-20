@@ -31,8 +31,8 @@
 	--color-border-strong: #323232;
 
 	--color-ink: #e5e5e5;
-	--color-ink-muted: #8c8c8c;
-	--color-ink-dim: #5c5c5c;
+	--color-ink-muted: #a4a4ae;
+	--color-ink-dim: #868690;
 
 	/* Theme-safe WCAG AA+ semantic status tokens (calibrated for all 14 dark palettes) */
 	--color-status-ok: #6ee7b7;

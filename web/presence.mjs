@@ -254,33 +254,64 @@ export function createPresenceHub({
 		return n
 	}
 
+	function isWatchNotification(notification) {
+		if (!notification || typeof notification !== 'object') return false
+		const id = String(notification.id || '').toLowerCase()
+		const src = String(notification.source || '').toLowerCase()
+		return id.startsWith('watch-') || src === 'watch'
+	}
+
+	function stripLocalMtlsFields(localObj) {
+		if (!localObj || typeof localObj !== 'object') return localObj
+		const out = {}
+		for (const [k, v] of Object.entries(localObj)) {
+			if (k === 'mtls' || k.startsWith('mtls_') || k === 'encryption') continue
+			out[k] = v
+		}
+		return out
+	}
+
 	function isMessageAllowedForClient(client, obj) {
 		if (!client || !client.isRemote) return true
-		const type = obj?.type
+		const type = String(obj?.type || '').trim().toLowerCase()
+		if (!type) return false
 		if (
 			type === 'secret_prompts_update' ||
 			type === 'machines_catalog' ||
 			type === 'machine_states' ||
-			type === 'devices_update'
+			type === 'devices_update' ||
+			type === 'preferences_updated'
 		) {
 			return false
 		}
 		const policy = typeof getRemotePolicy === 'function' ? getRemotePolicy() : null
-		if (!policy) return true
+		if (type === 'hello' || type === 'pong') return true
 		if (
-			(type === 'session_snapshot' ||
-				type === 'agent_statuses' ||
-				type === 'session_event' ||
-				type === 'presence') &&
-			policy.panes_view === false
+			type === 'session_snapshot' ||
+			type === 'agent_statuses' ||
+			type === 'session_event' ||
+			type === 'presence'
 		) {
-			return false
+			return !policy || policy.panes_view !== false
 		}
-		if (type === 'pane_dag_update' && policy.dags_templates === false) return false
-		if (type === 'watches_update' && policy.loops_expose === false) return false
-		if (type === 'usage_update' && policy.traces_evals_expose === false) return false
-		if (type === 'agent_notification' && policy.messaging_expose === false) return false
-		return true
+		if (type === 'pane_dag_update') {
+			return !policy || policy.dags_templates !== false
+		}
+		if (type === 'watches_update') {
+			return !policy || policy.loops_expose !== false
+		}
+		if (type === 'usage_update') {
+			return !policy || policy.traces_evals_expose !== false
+		}
+		if (type === 'agent_notification') {
+			if (!policy) return true
+			if (isWatchNotification(obj?.notification)) {
+				return policy.loops_expose !== false
+			}
+			return policy.messaging_expose !== false
+		}
+		// Fail closed for any unknown remote message type
+		return false
 	}
 
 	function sendTo(client, obj) {
@@ -572,6 +603,11 @@ export function createPresenceHub({
 						if (typeof msg.active === 'boolean') client.active = msg.active
 						broadcastPresence()
 					} else if (msg.type === 'rename' && typeof msg.name === 'string') {
+						const curRemotePolicy =
+							client.isRemote && typeof getRemotePolicy === 'function' ? getRemotePolicy() : null
+						if (client.isRemote && curRemotePolicy?.panes_view === false) {
+							continue
+						}
 						const clean = msg.name.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40)
 						if (clean) {
 							client.name = clean
@@ -607,13 +643,13 @@ export function createPresenceHub({
 		const rawMachineStates = typeof getMachineStates === 'function' ? getMachineStates() : {}
 		const safeMachineStates = client.isRemote
 			? rawMachineStates && rawMachineStates.local
-				? { local: rawMachineStates.local }
+				? { local: stripLocalMtlsFields(rawMachineStates.local) }
 				: {}
 			: rawMachineStates
 		const rawMachinesCatalog = typeof getMachinesCatalog === 'function' ? getMachinesCatalog() : null
 		const safeMachinesCatalog =
 			client.isRemote && rawMachinesCatalog
-				? { local: rawMachinesCatalog.local || null, machines: [] }
+				? { local: stripLocalMtlsFields(rawMachinesCatalog.local || null), machines: [] }
 				: rawMachinesCatalog
 		sendTo(client, {
 			type: 'hello',

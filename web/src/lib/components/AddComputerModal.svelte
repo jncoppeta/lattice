@@ -2,6 +2,7 @@
 	import { Link2, X } from 'lucide-svelte';
 	import { lattice } from '$lib/state/lattice.svelte';
 	import { DEFAULT_LATTICE_PORT } from '$lib/ports';
+	import InfoPopover from './InfoPopover.svelte';
 	import MtlsConnectionSection from './MtlsConnectionSection.svelte';
 
 	let mode = $state<'ssh' | 'tailcat'>('ssh');
@@ -152,11 +153,20 @@
 					>
 						Tailcat
 					</button>
+					<InfoPopover
+						title="Connection method"
+						items={[
+							'One connection method per host (Tailcat or SSH, not both).',
+							mode === 'tailcat'
+								? 'Run lattice tailcat serve on the remote host and paste its tc… address.'
+								: 'Run lattice host start on the remote host, then enter user@host.'
+						]}
+						command={mode === 'tailcat'
+							? `lattice tailcat serve${parsedPort !== DEFAULT_LATTICE_PORT ? ` --port ${parsedPort}` : ''}`
+							: `lattice host start${parsedPort !== DEFAULT_LATTICE_PORT ? ` --port ${parsedPort}` : ''}`}
+						commandLabel="Run on remote host"
+					/>
 				</div>
-
-				<p class="text-[11px] leading-relaxed text-ink-dim">
-					One connection method per host. A host connected via Tailcat cannot also be connected via SSH.
-				</p>
 
 				<div class="flex flex-col gap-1.5">
 					<label for="computer-label" class="text-xs font-medium text-ink-muted">Name</label>
@@ -184,9 +194,18 @@
 				</div>
 
 				<div class="flex flex-col gap-1.5">
-					<label for="computer-remote-port" class="text-xs font-medium text-ink-muted">
-						Remote Lattice port
-					</label>
+					<div class="flex items-center gap-1.5">
+						<label for="computer-remote-port" class="text-xs font-medium text-ink-muted">
+							Remote port
+						</label>
+						<InfoPopover
+							title="Remote Lattice port"
+							items={[
+								`Leave empty for the default port (${defaultRemotePort}).`,
+								'Pass --port if the remote host listens on a custom port.'
+							]}
+						/>
+					</div>
 					<input
 						id="computer-remote-port"
 						type="number"
@@ -197,21 +216,6 @@
 						data-computer-remote-port
 						class="h-8 rounded border border-border-strong bg-canvas px-2.5 font-mono text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
 					/>
-					<p class="text-[11px] leading-relaxed text-ink-dim">
-						{#if mode === 'tailcat'}
-							On the other computer, only the Lattice CLI is needed: run
-							<code class="font-mono">lattice tailcat serve{parsedPort !== DEFAULT_LATTICE_PORT
-									? ` --port ${parsedPort}`
-									: ''}</code>
-							and paste the <code class="font-mono">tc…</code> address it prints.
-						{:else}
-							On the other computer, run
-							<code class="font-mono">lattice host start{parsedPort !== DEFAULT_LATTICE_PORT
-									? ` --port ${parsedPort}`
-									: ''}</code>.
-						{/if}
-						Leave empty for port {defaultRemotePort}.
-					</p>
 				</div>
 
 				<MtlsConnectionSection

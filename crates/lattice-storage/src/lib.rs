@@ -4640,8 +4640,17 @@ impl Storage {
         input: &AgentMessageEnqueueInput,
         enforce_seat_limit: bool,
     ) -> Result<(QueuedAgentMessage, bool), StorageError> {
+        self.enqueue_agent_message_with_origin(input, enforce_seat_limit, false)
+    }
+
+    pub fn enqueue_agent_message_with_origin(
+        &mut self,
+        input: &AgentMessageEnqueueInput,
+        enforce_seat_limit: bool,
+        remote_origin: bool,
+    ) -> Result<(QueuedAgentMessage, bool), StorageError> {
         let mid = self.local_machine_id();
-        agent_msg_store::enqueue_agent_message(
+        agent_msg_store::enqueue_agent_message_with_origin(
             &self.db,
             &self.agent_messages,
             &self.agent_messages_inbox,
@@ -4649,6 +4658,7 @@ impl Storage {
             &mid,
             input,
             enforce_seat_limit,
+            remote_origin,
         )
     }
 

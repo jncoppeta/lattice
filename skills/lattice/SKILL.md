@@ -108,11 +108,11 @@ Add strict **TLS 1.3 mTLS** (local private CA, zero system roots, fail-closed ve
 - `lattice machines test-mtls <local|id> [--port <port>] [--ca <p> --cert <p> --key <p>] [--server-name <san>] [--fingerprint <64hex>] [--json]` — run a live mTLS connection diagnostic via the local Hub (`POST /api/machines/<id>/test-mtls`; exits non-zero on failure)
 - `lattice daemon start --mtls [--mtls-required]` (or env `LATTICE_MTLS=1`, `LATTICE_MTLS_REQUIRED=1`, `LATTICE_MTLS_STRICT_WEB=1`)
 
-## Local-Only Mesh RBAC Policy (`lattice policy`)
-Control which of the 14 Lattice features this node exposes (all `ON` by default; asymmetric per node). Policies are **read-only** in the Web UI and across remote peers, and can **only** be mutated locally via the CLI. `files_upload` and `files_download` enforce on **both** UI-to-machine and machine-to-machine transfers:
-- `lattice policy list [--machine <peer> | --all-machines] [--json]` (aliases: `status`, `show`) — inspect all 14 boolean exposure toggles (`panes_view`, `panes_spawn`, `panes_input`, `files_read`, `files_write`, `files_upload`, `files_download`, `dags_templates`, `queues_expose`, `messaging_expose`, `loops_expose`, `adapters_expose`, `traces_evals_expose`, `memory_expose`)
-- `lattice policy set <feature|all> <on|off>` — toggle one feature (or `all`) ON/OFF locally (accepts `on|off|true|false|1|0`; rejects `--machine`)
-- `lattice policy reset [--json]` — reset all 14 local toggles back to `ON`
+## Mesh RBAC & Policy Access (`lattice policy`)
+Control which of the 16 Lattice features this node exposes (15 regular toggles default `ON`; **only `policy_remote_update` defaults `OFF`**; asymmetric per node). Policies are locally CLI-managed by default — enable `policy_remote_update` locally via CLI if you want to allow Web UI or remote policy toggles (`policy_read` controls whether Web UI and remote peers can inspect policies; `files_upload` and `files_download` enforce on **both** UI-to-machine and machine-to-machine transfers):
+- `lattice policy list [--machine <peer> | --all-machines] [--json]` (aliases: `status`, `show`) — inspect all 16 boolean policy toggles (`policy_read`, `policy_remote_update`, `panes_view`, `panes_spawn`, `panes_input`, `files_read`, `files_write`, `files_upload`, `files_download`, `dags_templates`, `queues_expose`, `messaging_expose`, `loops_expose`, `adapters_expose`, `traces_evals_expose`, `memory_expose`)
+- `lattice policy set <feature|all> <on|off> [--machine <peer>]` — toggle one feature (or `all`) ON/OFF (`all on` leaves `policy_remote_update` OFF unless explicitly enabled; `--machine <peer>` requires `policy_remote_update=on` on target)
+- `lattice policy reset [--machine <peer>] [--json]` — reset policies to canonical defaults (`15 ON + policy_remote_update=OFF`)
 
 ## Tiered Hot/Cold Memory & Opt-In Hotwash (Pure-Rust Fjall LSM)
 Lattice stores state & memory in an embedded pure-Rust **Fjall** LSM-tree (`fjall-lsm-pure-rust`, zero C/SQLite dependencies, native concurrent multi-writer + MVCC snapshots) with physically separate `memories_hot` and `memories_cold` partitions:

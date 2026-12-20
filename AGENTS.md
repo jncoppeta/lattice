@@ -36,15 +36,19 @@ Lattice is **ALWAYS multi-machine** — workspaces, panes, agents, traces, evals
 
 ## Mandatory Simple Mesh RBAC Policy on Every Feature
 
-Every Lattice feature that can be accessed over the mesh **MUST** obey Lattice's simple, local-only Mesh RBAC policy model (`MeshRbacPolicy` in `crates/lattice-storage/src/mesh_policy.rs`):
+Every Lattice feature that can be accessed over the mesh **MUST** obey Lattice's simple, boolean Mesh RBAC policy model (`MeshRbacPolicy` in `crates/lattice-storage/src/mesh_policy.rs` — currently **16 toggles**):
 
-1. **Simple boolean ON/OFF external exposure toggle on every feature (default `true` / ON):**
-   - Every new or existing Lattice feature MUST map to a boolean exposure toggle in `MeshRbacPolicy` (and `MeshRbacPolicy::required_policy_for_rpc`), defaulting to `true` (ON) so existing multi-machine workflows work out of the box.
+1. **Simple boolean ON/OFF exposure toggle on every feature (15 default `true` / ON, ONLY `policy_remote_update` defaults `false` / OFF):**
+   - Every new or existing Lattice feature MUST map to a boolean exposure toggle in `MeshRbacPolicy` (and `MeshRbacPolicy::required_policy_for_rpc` / `required_policies_for_rpc`), defaulting to `true` (ON) so existing multi-machine workflows work out of the box.
    - Keep policies strictly as **simple boolean ON/OFF exposure toggles** — NEVER introduce complex ACL hierarchies, per-user matrices, or nested role policies.
-2. **Strict local CLI-only mutation (never Web UI or remote peers):**
-   - Mesh RBAC policies MUST ONLY be mutated locally via the `lattice` CLI (`lattice policy set <feature|all> on|off` and `lattice policy reset`), enforced at the daemon IPC layer (`is_local_cli_control` -> `ERR_FORBIDDEN_SCOPE` for Web UI, `control-bus`, Hub, remote peers, and `Adapter` clients) and never writable through `settings.update` / `settings.set`.
-   - Policies MUST remain **read-only inspectable** across local and connected nodes via `policy.get` / `policy.overview`, `lattice policy list [--machine <peer> | --all-machines]`, and the Web UI System menu.
-   - **Sole security-transport exception (mTLS):** **mTLS is the sole security-transport exception that CAN be toggled ON/OFF, uploaded with certificates (`ca.crt` / client or server cert / private key), and live-tested directly from the local host Web UI (as well as the `lattice` CLI)** — whereas all 12 Mesh RBAC feature exposure policies remain strictly read-only in the Web UI and local-CLI-only to mutate.
+   - File access MUST stay split into **File Explorer** (`files_read`, `files_write`) vs **File Transfer / Anti-Exfiltration** (`files_upload`, `files_download`), where `files_upload`/`files_download` enforce unconditionally across UI-to-machine and machine-to-machine paths.
+   - **Policy Access** has two dedicated toggles:
+     - `policy_read` (default `true` / ON): allows Web UI & remote mesh peers to inspect this machine's policies (`policy.get`). When OFF, remote/UI policy reads return `policy_key: "policy_read"` while local CLI `lattice policy list` still works.
+     - `policy_remote_update` (default `false` / OFF — the **ONLY** toggle defaulting OFF): controls whether Web UI, `control-bus`, and remote mesh peers may mutate policies via `policy.set`/`policy.reset`.
+2. **Local CLI-first mutation with explicit opt-in remote/UI policy updates (`policy_remote_update`):**
+   - By default (`policy_remote_update=false`), Mesh RBAC policies can ONLY be mutated locally via the `lattice` CLI (`lattice policy set <feature|all> on|off` and `lattice policy reset`), enforced at the daemon IPC layer (`is_local_cli_control` -> `ERR_FORBIDDEN_SCOPE` with `data: { policy_key: "policy_remote_update" }`) and never writable through `settings.update` / `settings.set` or `Adapter` clients.
+   - Only after a local operator explicitly runs `lattice policy set policy_remote_update on` may the Web UI or remote mesh peers call `policy.set`/`policy.reset` (and they may toggle `policy_remote_update` back OFF, after which it can never be re-enabled remotely). `lattice policy set all on` leaves `policy_remote_update` OFF; `lattice policy reset` restores 15 ON + `policy_remote_update=false`.
+   - **mTLS security-transport toggle:** mTLS can always be toggled ON/OFF, uploaded with certificates (`ca.crt` / client or server cert / private key), and live-tested directly from the local host Web UI (as well as the `lattice` CLI).
 3. **Mandatory asymmetric enforcement:**
    - Disabling a feature on Node A MUST block remote mesh peers from invoking that feature on Node A, while Node A MUST still be able to invoke that feature on remote peers where it remains enabled.
 
