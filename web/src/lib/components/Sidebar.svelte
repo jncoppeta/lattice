@@ -1,12 +1,15 @@
 <script lang="ts">
 	import {
+		Activity,
 		BarChart3,
 		ChevronDown,
 		ChevronRight,
 		Circle,
 		CircleDot,
+		Info,
 		Laptop,
 		Loader2,
+		Lock,
 		Moon,
 		MoreHorizontal,
 		Plus,
@@ -20,6 +23,7 @@
 		X
 	} from 'lucide-svelte';
 	import HarnessIcon from '$lib/components/HarnessIcon.svelte';
+	import InfoUpdatesPopover from '$lib/components/InfoUpdatesPopover.svelte';
 	import UsageMetricsPopover from '$lib/components/UsageMetricsPopover.svelte';
 	import {
 		openAgentMenu,
@@ -30,6 +34,7 @@
 	} from '$lib/components/menus';
 	import { HARNESS_PRESETS, lattice } from '$lib/state/lattice.svelte';
 	import { latticeSettings } from '$lib/state/settings.svelte';
+	import { updatesStore } from '$lib/state/updates.svelte';
 
 	let newWorkspaceOpen = $state(false);
 	let newWorkspaceName = $state('');
@@ -96,7 +101,12 @@
 	}
 
 	let metricsOpen = $state(false);
+	let infoOpen = $state(false);
 	let dropWorkspaceId = $state<string | null>(null);
+
+	$effect(() => {
+		updatesStore.ensureLoaded();
+	});
 
 	function viewerInitial(viewer: { name?: string; deviceLabel?: string }): string {
 		const raw = (viewer.name || viewer.deviceLabel || '?').trim();
@@ -109,7 +119,16 @@
 	}
 
 	let filteredWorkspaces = $derived.by(() => {
-		const all = lattice.workspaces.filter((w) => w.id !== 'pending');
+		const hiddenPcs = latticeSettings.data.hiddenMachines || [];
+		const allUnexpired = lattice.workspaces.filter(
+			(w) => w.id !== 'pending' && !lattice.isComputerWorkspacesHidden(w.computerId)
+		);
+		const afterPcFilter =
+			hiddenPcs.length > 0
+				? allUnexpired.filter((w) => !hiddenPcs.includes(w.computerId))
+				: allUnexpired;
+		// Never strand the user with 0 workspaces if all remaining PCs were toggled hidden
+		const all = afterPcFilter.length > 0 ? afterPcFilter : allUnexpired;
 		const q = sidebarFilterQuery.trim().toLowerCase();
 		if (!q) return all;
 		return all.filter((ws) => {
@@ -128,6 +147,50 @@
 			);
 		});
 	});
+
+	let orderedAgents = $derived.by(() => {
+		const hiddenPcs = latticeSettings.data.hiddenMachines || [];
+		const base = lattice.agents.filter(
+			(a) => !lattice.isComputerWorkspacesHidden(a.computerId) && !hiddenPcs.includes(a.computerId)
+		);
+		const list = [...(base.length > 0 ? base : lattice.agents)];
+		const mode = latticeSettings.data.agentOrder;
+		if (mode === 'workspace') return list;
+		const stateRank: Record<string, number> = {
+			blocked: 0,
+			error: 1,
+			working: 2,
+			active: 3,
+			done: 4,
+			idle: 5
+		};
+		if (mode === 'waiting') {
+			return list.sort((a, b) => {
+				const ra = a.state === 'blocked' || a.state === 'error' ? 0 : a.state === 'working' ? 1 : 2;
+				const rb = b.state === 'blocked' || b.state === 'error' ? 0 : b.state === 'working' ? 1 : 2;
+				return ra - rb;
+			});
+		}
+		if (mode === 'state') {
+			return list.sort((a, b) => (stateRank[a.state] ?? 9) - (stateRank[b.state] ?? 9));
+		}
+		if (mode === 'name') {
+			return list.sort((a, b) => a.name.localeCompare(b.name));
+		}
+		if (mode === 'activity') {
+			const seqs = lattice.agentActivitySeq;
+			return list.sort((a, b) => (seqs[b.paneId] ?? 0) - (seqs[a.paneId] ?? 0));
+		}
+		return list;
+	});
+
+	function statusSymbolFor(st: string): string {
+		if (st === 'working') return '◐';
+		if (st === 'blocked') return '!';
+		if (st === 'error') return '×';
+		if (st === 'done') return '✓';
+		return '○';
+	}
 
 	let idleAgentsCount = $derived(lattice.agents.filter((a) => a.state === 'idle' || a.state === 'done').length);
 	let blockedAgentsCount = $derived(lattice.agents.filter((a) => a.state === 'blocked' || a.state === 'error').length);
@@ -174,6 +237,7 @@
 	}
 
 	function activateWorkspaceRow(wsId: string) {
+		if (lattice.traceModalOpen) lattice.closeTraceModal();
 		lattice.selectWorkspace(wsId);
 		if (collapsedWorkspaces[wsId]) {
 			collapsedWorkspaces[wsId] = false;
@@ -181,11 +245,13 @@
 	}
 
 	function activateTabRow(wsId: string, tabId: string, closeOnMobile = false) {
+		if (lattice.traceModalOpen) lattice.closeTraceModal();
 		lattice.selectTab(wsId, tabId);
 		if (closeOnMobile) closeDrawerOnMobile();
 	}
 
 	function activatePaneRow(wsId: string, tabId: string, paneId: string, closeOnMobile = false) {
+		if (lattice.traceModalOpen) lattice.closeTraceModal();
 		lattice.focusPane(wsId, tabId, paneId);
 		if (closeOnMobile) closeDrawerOnMobile();
 	}
@@ -351,29 +417,31 @@
 	</div>
 
 	<!-- Workspace / pane search filter -->
-	<div class="shrink-0 px-2.5 pt-1 pb-2">
-		<div class="relative flex items-center">
-			<Search class="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-dim" />
-			<input
-				type="text"
-				bind:value={sidebarFilterQuery}
-				placeholder="Filter workspaces..."
-				aria-label="Filter workspaces"
-				data-sidebar-filter-input
-				class="h-8 w-full rounded-lg border border-border-subtle bg-canvas/75 pl-8 pr-7 text-[12px] text-ink placeholder:text-ink-dim transition-colors focus:border-border-strong focus:bg-canvas focus:outline-none"
-			/>
-			{#if sidebarFilterQuery}
-				<button
-					type="button"
-					onclick={() => (sidebarFilterQuery = '')}
-					aria-label="Clear filter"
-					class="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
-				>
-					<X class="h-3 w-3" />
-				</button>
-			{/if}
+	{#if latticeSettings.data.sidebarFilter}
+		<div class="shrink-0 px-2.5 pt-1 pb-2" data-sidebar-filter-box>
+			<div class="relative flex items-center">
+				<Search class="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-dim" />
+				<input
+					type="text"
+					bind:value={sidebarFilterQuery}
+					placeholder="Filter workspaces..."
+					aria-label="Filter workspaces"
+					data-sidebar-filter-input
+					class="h-8 w-full rounded-lg border border-border-subtle bg-canvas/75 pl-8 pr-7 text-[12px] text-ink placeholder:text-ink-dim transition-colors focus:border-border-strong focus:bg-canvas focus:outline-none"
+				/>
+				{#if sidebarFilterQuery}
+					<button
+						type="button"
+						onclick={() => (sidebarFilterQuery = '')}
+						aria-label="Clear filter"
+						class="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+					>
+						<X class="h-3 w-3" />
+					</button>
+				{/if}
+			</div>
 		</div>
-	</div>
+	{/if}
 
 	<div class="flex flex-1 flex-col gap-4 overflow-y-auto px-2.5 pt-1 pb-3">
 		<!-- WORKSPACES -> TABS (with monogram user avatars & count badges) -> AGENTS/PANES -->
@@ -452,7 +520,7 @@
 
 			<div class="flex flex-col gap-2">
 				{#each filteredWorkspaces as ws, wsIdx (ws.id)}
-					{@const isWsActive = ws.id === lattice.activeWorkspace.id}
+					{@const isWsActive = !lattice.traceModalOpen && ws.id === lattice.activeWorkspace.id}
 					{@const isExpanded = sidebarFilterQuery.trim().length > 0 ? true : !(collapsedWorkspaces[ws.id] ?? false)}
 					{@const wsHost = lattice.computerById(ws.computerId)}
 					<div
@@ -796,14 +864,41 @@
 															class="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
 														>
 															<span class="flex min-w-0 items-center gap-2">
-																{#if st === 'working'}
-																	<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
+																{#if latticeSettings.data.statusIndicators === 'symbols'}
+																	<span
+																		data-status-symbol={st}
+																		class="w-3 shrink-0 text-center font-mono text-[11px] leading-none {st === 'working'
+																			? latticeSettings.data.workingStyle === 'dot'
+																				? 'text-ink'
+																				: 'animate-pulse text-ink'
+																			: st === 'blocked'
+																				? 'text-status-warn'
+																				: st === 'error'
+																					? 'text-status-err'
+																					: st === 'done'
+																						? 'text-status-ok'
+																						: isPaneActive
+																							? 'text-ink'
+																							: 'text-ink-dim'}"
+																	>
+																		{statusSymbolFor(st)}
+																	</span>
+																{:else if st === 'working'}
+																	{#if latticeSettings.data.workingStyle === 'dot'}
+																		<span class="h-[7px] w-[7px] shrink-0 rounded-full bg-ink" aria-hidden="true"></span>
+																	{:else if latticeSettings.data.workingStyle === 'spark'}
+																		<span class="h-[7px] w-[7px] shrink-0 animate-ping rounded-full bg-ink" aria-hidden="true"></span>
+																	{:else if latticeSettings.data.workingStyle === 'minimal'}
+																		<span class="h-[7px] w-[7px] shrink-0 animate-pulse rounded-full bg-ink" aria-hidden="true"></span>
+																	{:else}
+																		<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
+																	{/if}
 																{:else if st === 'blocked'}
-																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-amber-400" />
+																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-status-warn" />
 																{:else if st === 'error'}
-																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-red-400" />
+																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-status-err" />
 																{:else if st === 'done'}
-																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-emerald-400" />
+																	<CircleDot class="h-2.5 w-2.5 shrink-0 text-status-ok" />
 																{:else if isPaneActive}
 																	<span
 																		class="h-[7px] w-[7px] shrink-0 rounded-full bg-ink {lattice.theme === 'dark'
@@ -818,12 +913,27 @@
 																		aria-hidden="true"
 																	></span>
 																{/if}
-																<span
-																	class="truncate text-[12.5px] tracking-[-0.01em] {isPaneActive
-																		? 'font-medium text-ink'
-																		: 'font-normal'}"
-																>
-																	{agentLabel}
+																<span class="flex min-w-0 flex-col">
+																	<span class="flex min-w-0 items-center gap-1">
+																		<span
+																			class="truncate text-[12.5px] tracking-[-0.01em] {isPaneActive
+																				? 'font-medium text-ink'
+																				: 'font-normal'}"
+																		>
+																			{agentLabel}
+																		</span>
+																		{#if latticeSettings.isPaneLocked(pane.id)}
+																			<Lock class="h-2.5 w-2.5 shrink-0 text-ink-dim" aria-label="Locked" />
+																		{/if}
+																	</span>
+																	{#if latticeSettings.data.sidebarRows === 'two'}
+																		<span
+																			data-sidebar-second-line
+																			class="truncate font-mono text-[10px] text-ink-dim"
+																		>
+																			{pane.statusMessage || paneTarget}
+																		</span>
+																	{/if}
 																</span>
 															</span>
 
@@ -833,17 +943,17 @@
 																		class="font-mono text-[10px] {st === 'working'
 																			? 'text-ink-muted'
 																			: st === 'blocked'
-																				? 'text-amber-300'
+																				? 'text-status-warn'
 																				: st === 'error'
-																					? 'text-red-400'
-																					: 'text-emerald-400'}"
+																					? 'text-status-err'
+																					: 'text-status-ok'}"
 																	>
 																		{st}
 																	</span>
 																{/if}
 																<HarnessIcon
 																	harness={pane.harness}
-																	class="h-3 w-3 {isPaneActive ? 'text-ink-muted' : 'text-ink-dim'}"
+																	class="h-3.5 w-3.5 shrink-0 {isPaneActive ? 'text-ink' : 'text-ink-muted'}"
 																/>
 															</span>
 															<span
@@ -974,10 +1084,14 @@
 			{/if}
 
 			{#if agentsExpanded}
-				<div class="flex max-h-56 flex-col gap-0.5 overflow-y-auto border-t border-border-subtle/70 p-1.5">
-					{#each lattice.agents as agent (agent.id)}
+				<div
+					class="flex max-h-56 flex-col gap-0.5 overflow-y-auto border-t border-border-subtle/70 p-1.5"
+					data-agents-order={latticeSettings.data.agentOrder}
+				>
+					{#each orderedAgents as agent (agent.id)}
 						{@const targetCode = lattice.getAgentTargetCode(agent)}
 						{@const isFocused =
+							!lattice.traceModalOpen &&
 							agent.workspaceId === lattice.activeWorkspace.id &&
 							agent.tabId === lattice.activeTab.id &&
 							agent.paneId === lattice.activePane.id}
@@ -988,9 +1102,11 @@
 							title="{agent.state} · {targetCode} · right-click to manage"
 							onpointerdown={(e) => {
 								if (e.button !== 0 || e.pointerType === 'touch') return;
+								if (lattice.traceModalOpen) lattice.closeTraceModal();
 								lattice.focusAgent(agent);
 							}}
 							onclick={() => {
+								if (lattice.traceModalOpen) lattice.closeTraceModal();
 								lattice.focusAgent(agent);
 								closeDrawerOnMobile();
 							}}
@@ -1003,11 +1119,11 @@
 								{#if agent.state === 'working'}
 									<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
 								{:else if agent.state === 'blocked'}
-									<CircleDot class="h-3 w-3 shrink-0 text-amber-400" />
+									<CircleDot class="h-3 w-3 shrink-0 text-status-warn" />
 								{:else if agent.state === 'error'}
-									<CircleDot class="h-3 w-3 shrink-0 text-red-400" />
+									<CircleDot class="h-3 w-3 shrink-0 text-status-err" />
 								{:else if agent.state === 'done'}
-									<CircleDot class="h-3 w-3 shrink-0 text-emerald-400" />
+									<CircleDot class="h-3 w-3 shrink-0 text-status-ok" />
 								{:else if agent.state === 'active'}
 									<CircleDot class="h-3 w-3 shrink-0 text-ink-muted" />
 								{:else}
@@ -1021,11 +1137,11 @@
 									class="font-mono text-[10px] {agent.state === 'working'
 										? 'text-ink-muted'
 										: agent.state === 'blocked'
-											? 'text-amber-300'
+											? 'text-status-warn'
 											: agent.state === 'error'
-												? 'text-red-400'
+												? 'text-status-err'
 												: agent.state === 'done'
-													? 'text-emerald-400'
+													? 'text-status-ok'
 													: 'text-ink-dim'}"
 								>
 									{agent.state}
@@ -1146,15 +1262,17 @@
 		>
 			{#each disconnectedComputers as comp (comp.id)}
 				{@const st = comp.status ?? 'offline'}
+				{@const hiddenWs = lattice.isComputerWorkspacesHidden(comp.id)}
 				<div
 					class="flex items-center justify-between gap-1.5 rounded px-1.5 py-1 text-[11px] text-ink-muted hover:bg-hover/60"
 					data-sidebar-disconnect-item={comp.id}
+					data-workspaces-hidden={hiddenWs ? 'true' : undefined}
 				>
 					<button
 						type="button"
 						onclick={() => lattice.openSettings('environments')}
 						class="flex min-w-0 flex-1 items-center gap-2 text-left"
-						title="{comp.label} is {st}{comp.lastError ? ` · ${comp.lastError}` : ''} — click to manage"
+						title="{comp.label} is {st}{hiddenWs ? ' · workspaces hidden after 10m (will restore on reconnect)' : ''}{comp.lastError ? ` · ${comp.lastError}` : ''} — click to manage"
 					>
 						{#if st === 'reconnecting'}
 							<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink-dim" />
@@ -1167,7 +1285,7 @@
 						{/if}
 						<span class="truncate font-medium text-ink opacity-75">{comp.label}</span>
 						<span class="shrink-0 font-mono text-[10px] text-ink-dim">
-							{st === 'reconnecting' ? 'reconnecting' : 'offline'}
+							{hiddenWs ? 'hidden' : st === 'reconnecting' ? 'reconnecting' : 'offline'}
 						</span>
 					</button>
 					{#if !comp.isLocal}
@@ -1186,13 +1304,14 @@
 		</div>
 	{/if}
 
-	<!-- Clean Geist Bottom-Left Utility Bar (ALL icons preserved: Settings gear, Usage metrics, Loop watches, Theme toggle, ⌘K Palette keycap) -->
+	<!-- Clean Geist Bottom-Left Utility Bar (Settings, Usage metrics, Global Trace toggle, Loop watches, Theme toggle; Info/Updates "i" + ⌘K Palette on right) -->
 	<div class="relative flex h-10 shrink-0 items-center justify-between border-t border-border-subtle/80 px-2.5">
-		<div class="flex items-center gap-1">
+		<div class="flex items-center gap-0.5">
 			<button
 				type="button"
 				onclick={() => {
 					metricsOpen = false;
+					infoOpen = false;
 					lattice.openSettings('appearance');
 				}}
 				data-settings-btn
@@ -1211,6 +1330,7 @@
 					onpointerenter={() => lattice.ensureUsageWarm()}
 					onfocus={() => lattice.ensureUsageWarm()}
 					onclick={() => {
+						infoOpen = false;
 						metricsOpen = !metricsOpen;
 					}}
 					data-usage-metrics-btn
@@ -1229,6 +1349,25 @@
 				type="button"
 				onclick={() => {
 					metricsOpen = false;
+					infoOpen = false;
+					lattice.toggleTraceView();
+				}}
+				data-trace-viewer-btn
+				aria-pressed={lattice.traceModalOpen}
+				class="flex h-7 w-7 items-center justify-center rounded-md transition-colors {lattice.traceModalOpen
+					? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
+					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+				aria-label={lattice.traceModalOpen ? 'Back to terminals' : 'Trace Search & Viewer'}
+				title={lattice.traceModalOpen ? 'Back to terminals (click to return)' : 'Trace Search & Viewer'}
+			>
+				<Activity class="h-3.5 w-3.5" />
+			</button>
+
+			<button
+				type="button"
+				onclick={() => {
+					metricsOpen = false;
+					infoOpen = false;
 					void lattice.openWatchModal(lattice.activePane?.id || null);
 				}}
 				data-watch-modal-btn
@@ -1260,17 +1399,50 @@
 			</button>
 		</div>
 
-		<button
-			type="button"
-			onclick={() => (lattice.paletteOpen = true)}
-			data-command-palette-btn
-			class="flex h-6 items-center justify-center rounded-md border border-border-subtle bg-canvas/80 px-1.5 font-mono text-[11px] font-medium text-ink-muted transition-colors hover:border-border-strong hover:text-ink"
-			aria-label="Command palette"
-			title="Command palette (Ctrl+K)"
-		>
-			⌘K
-		</button>
+		<div class="flex items-center gap-1">
+			<button
+				type="button"
+				onclick={() => {
+					metricsOpen = false;
+					infoOpen = !infoOpen;
+				}}
+				data-info-updates-btn
+				aria-expanded={infoOpen}
+				class="relative flex h-7 w-7 items-center justify-center rounded-md transition-colors {infoOpen
+					? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
+					: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+				aria-label="Updates and info"
+				title={updatesStore.hasUpdate
+					? 'Lattice update available — click to view & update'
+					: 'Updates & version info'}
+			>
+				<Info class="h-3.5 w-3.5" />
+				{#if updatesStore.hasAttention}
+					<span
+						data-info-unread-dot
+						class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-ink"
+						aria-hidden="true"
+					></span>
+				{/if}
+			</button>
+
+			<button
+				type="button"
+				onclick={() => {
+					metricsOpen = false;
+					infoOpen = false;
+					lattice.paletteOpen = true;
+				}}
+				data-command-palette-btn
+				class="flex h-6 items-center justify-center rounded-md border border-border-subtle bg-canvas/80 px-1.5 font-mono text-[11px] font-medium text-ink-muted transition-colors hover:border-border-strong hover:text-ink"
+				aria-label="Command palette"
+				title="Command palette (Ctrl+K)"
+			>
+				⌘K
+			</button>
+		</div>
 
 		<UsageMetricsPopover open={metricsOpen} onClose={() => (metricsOpen = false)} />
+		<InfoUpdatesPopover open={infoOpen} onClose={() => (infoOpen = false)} />
 	</div>
 </aside>

@@ -9,6 +9,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { defaultRuntimeDir } from './pty-raw.mjs'
 import { resolveLatticeCliBinary } from './tailcat-host.mjs'
+import { connectDaemonControl, readMtlsDiscovery, socketReadyEvent } from './tls-config.mjs'
 
 export function controlSockPath(runtimeDir = defaultRuntimeDir()) {
 	return path.join(runtimeDir, 'control.sock')
@@ -16,6 +17,31 @@ export function controlSockPath(runtimeDir = defaultRuntimeDir()) {
 
 export function probeDaemon(runtimeDir = defaultRuntimeDir(), timeoutMs = 400) {
 	return new Promise((resolve) => {
+		let disc = null
+		try {
+			disc = readMtlsDiscovery(runtimeDir)
+		} catch {
+			// Symlinked or invalid mtls.json fails closed
+			resolve(false)
+			return
+		}
+		const envMtls =
+			process.env.LATTICE_MTLS === '1' ||
+			process.env.LATTICE_MTLS === 'true' ||
+			process.env.LATTICE_MTLS_REQUIRED === '1' ||
+			process.env.LATTICE_MTLS_REQUIRED === 'true'
+		const useMtls = Boolean(disc?.control_tls_port || disc?.required || envMtls)
+
+		let sock
+		try {
+			sock = useMtls
+				? connectDaemonControl(runtimeDir)
+				: net.createConnection(controlSockPath(runtimeDir))
+		} catch {
+			resolve(false)
+			return
+		}
+
 		let settled = false
 		const done = (ok) => {
 			if (settled) return
@@ -27,9 +53,9 @@ export function probeDaemon(runtimeDir = defaultRuntimeDir(), timeoutMs = 400) {
 			}
 			resolve(ok)
 		}
-		const sock = net.createConnection(controlSockPath(runtimeDir))
-		sock.setTimeout(timeoutMs)
-		sock.once('connect', () => done(true))
+		const effectiveTimeout = sock.encrypted ? Math.max(timeoutMs, 1000) : timeoutMs
+		sock.setTimeout(effectiveTimeout)
+		sock.once(socketReadyEvent(sock), () => done(true))
 		sock.once('error', () => done(false))
 		sock.once('timeout', () => done(false))
 	})
@@ -63,7 +89,19 @@ export async function ensureLocalDaemon(opts = {}) {
 	const bin = resolveLatticeCliBinary()
 	fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 })
 	const logPath = path.join(runtimeDir, 'lattice-daemon.log')
-	const logFd = fs.openSync(logPath, 'a')
+	try {
+		if (fs.lstatSync(logPath).isSymbolicLink()) {
+			throw new Error(`refusing to open symlinked daemon log: ${logPath}`)
+		}
+	} catch (err) {
+		if (err?.code !== 'ENOENT') throw err
+	}
+	const logFd = fs.openSync(logPath, 'a', 0o600)
+	try {
+		fs.chmodSync(logPath, 0o600)
+	} catch {
+		/* ignore */
+	}
 	const args = ['daemon', 'start', '--tui-only', '--runtime-dir', runtimeDir]
 	const dataDir = opts.dataDir || process.env.LATTICE_DATA_DIR
 	if (dataDir) args.push('--data-dir', dataDir)
@@ -71,6 +109,20 @@ export async function ensureLocalDaemon(opts = {}) {
 	if (harness) args.push('--orchestrator-harness', harness)
 	if (process.env.LATTICE_NO_ORCHESTRATOR_BOOTSTRAP !== '0') {
 		args.push('--no-orchestrator-bootstrap')
+	}
+	if (
+		process.env.LATTICE_MTLS === '1' ||
+		process.env.LATTICE_MTLS === 'true' ||
+		opts.mtls === true
+	) {
+		args.push('--mtls')
+	}
+	if (
+		process.env.LATTICE_MTLS_REQUIRED === '1' ||
+		process.env.LATTICE_MTLS_REQUIRED === 'true' ||
+		opts.mtlsRequired === true
+	) {
+		args.push('--mtls-required')
 	}
 
 	const child = spawn(bin, args, {

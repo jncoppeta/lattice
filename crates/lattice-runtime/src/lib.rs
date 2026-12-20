@@ -1,12 +1,41 @@
+pub mod api_adapter;
 pub mod engine;
 pub mod eval;
+pub mod eval_evaluators;
+pub mod eval_mesh;
+pub mod http_codec;
+pub mod loop_engine;
 pub mod orchestrator;
+pub mod pipeline_transform;
 pub mod worktree;
 
+pub use api_adapter::{
+    AdapterInvokeRequest, AdapterInvokeResult, AdapterResilienceRegistry, RemoteEnqueueIntent,
+    decode_protobuf_to_json, encode_protobuf_from_json, global_resilience_registry,
+    invoke_api_adapter,
+};
 pub use engine::{ExecutionEngine, RuntimeError};
 pub use eval::{
-    EvalError, GuardrailDecision, GuardrailReport, run_local_evaluation,
+    EvalError, EvalLoopStartRequest, EvalRunner, GuardrailDecision, GuardrailReport,
+    LiveTraceEvalSnapshot, ParsedJudgeDecision, build_decision_judge_prompt,
+    parse_judge_decision_json, resolve_eval_judge_status, run_local_evaluation,
     verify_bundle_mutation_guardrails,
+};
+pub use eval_evaluators::{
+    EvaluatorSpec, RunComparisonItemDelta, RunMetricSummary, build_nonce_isolated_judge_prompt,
+    calibrate_judge_vs_human, compare_eval_runs, redact_eval_text, redact_eval_value,
+    run_budget_evaluator, run_deterministic_evaluator, run_sandbox_verifier,
+    run_trajectory_evaluator,
+};
+pub use eval_mesh::{
+    EvalProgressEvent, FEDERATION_OUTBOX_QUEUE, FederatedPushOutcome, FederationClient,
+    MultiMachineCollectResult, MultiMachineTraceCollector, MultiMachineTraceQuery, PeerEndpoint,
+    PeerFetchStatus, PeerOpStatus, ProviderRateLimiter, collect_multimachine_queue_overview,
+    collect_multimachine_resource_overview, rpc_peer,
+};
+pub use loop_engine::{
+    ActionError, ActionExecutionOutcome, LoopRuntimeContext, LoopSupervisorHandle, ParsedCron,
+    TokenBucket, execute_loop_action, is_seat_idle, sanitize_prompt_for_pty, validate_watch_path,
 };
 pub use orchestrator::{
     BundleSuggestion, ORCHESTRATOR_SEAT_ID, OrchestratorMessage, OrchestratorSeat, suggest_bundles,
@@ -396,7 +425,7 @@ mod tests {
             .unwrap()
             .start_bundle_run(
                 "lattice.hotwash",
-                Some("1.0.0"),
+                Some("1.1.0"),
                 &json!({ "window_hours": "24", "focus": "all" }),
                 None,
                 None,

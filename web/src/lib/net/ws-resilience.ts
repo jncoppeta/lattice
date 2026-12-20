@@ -36,8 +36,8 @@ export const CONNECT_TIMEOUT_BASE_MS = 8_000;
 export const CONNECT_TIMEOUT_MAX_MS = 24_000;
 export const IDLE_PROBE_MS = 20_000;
 export const IDLE_CHECK_MS = 5_000;
-export const PROBE_TIMEOUT_BASE_MS = 3_000;
-export const PROBE_TIMEOUT_MAX_MS = 12_000;
+export const PROBE_TIMEOUT_BASE_MS = 4_500;
+export const PROBE_TIMEOUT_MAX_MS = 14_000;
 export const PROBE_OVERDUE_MS = 2_000;
 
 /**
@@ -100,6 +100,7 @@ export class ResilientWebSocket {
 	private activeProbeIds = new Set<number>();
 	private probeAttempt = 0;
 	private probeDeadlineAt = 0;
+	private lastProbeAt = 0;
 
 	private connectTimer: ReturnType<typeof setTimeout> | null = null;
 	private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -375,9 +376,15 @@ export class ResilientWebSocket {
 			this.pauseProbe();
 			return;
 		}
+		const now = Date.now();
 		if (this.state === 'reconnecting' || this.state === 'offline') {
 			this.wake(true);
-		} else if (this.ws && this.ws.readyState === 1 && Date.now() - this.lastRxAt > IDLE_PROBE_MS / 2) {
+		} else if (
+			this.ws &&
+			this.ws.readyState === 1 &&
+			now - this.lastRxAt >= IDLE_PROBE_MS &&
+			now - this.lastProbeAt >= 10_000
+		) {
 			this.startProbe();
 		}
 	}
@@ -397,6 +404,7 @@ export class ResilientWebSocket {
 	private startProbe() {
 		if (this.disposed || !this.pingSupported || !this.ws || this.ws.readyState !== 1) return;
 		if (this.probeTimer) return;
+		this.lastProbeAt = Date.now();
 		this.activeProbeIds.clear();
 		this.probeAttempt = 0;
 		this.setState('probing');

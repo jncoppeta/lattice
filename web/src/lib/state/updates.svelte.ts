@@ -1,0 +1,273 @@
+export interface WebUpdateInfo {
+	currentVersion: string;
+	revision: string | null;
+	branch: string | null;
+	dirty: boolean;
+	isGitRepo: boolean;
+	repoSlug: string | null;
+	latestVersion: string;
+	latestTag: string | null;
+	latestRevision: string | null;
+	updateAvailable: boolean;
+	canAutoUpdate: boolean;
+	blockedReason: string | null;
+	checkError: string | null;
+	checkedAt: string | null;
+}
+
+export interface CliUpdateInfo {
+	currentVersion: string;
+	revision: string | null;
+	latestVersion: string;
+	latestRevision: string | null;
+	updateAvailable: boolean;
+	canAutoUpdate: boolean;
+	rpcSupported: boolean;
+	source?: string | null;
+	phase?: string | null;
+	releaseUrl?: string | null;
+	rollbackAvailable?: boolean;
+	blockedReason: string | null;
+	checkError: string | null;
+	checkedAt: string | null;
+}
+
+export interface UpdateInstallState {
+	active: boolean;
+	target: 'web' | 'cli' | null;
+	phase: 'idle' | 'pulling' | 'installing' | 'building' | 'restarting' | 'failed' | 'up_to_date';
+	message: string | null;
+	error: string | null;
+	startedAt: string | null;
+	finishedAt: string | null;
+}
+
+export interface UpdateNotice {
+	key: string;
+	kind: 'update_available' | 'just_updated' | 'error' | 'info';
+	component: 'web' | 'cli';
+	title: string;
+	detail: string;
+	unread: boolean;
+	actionable: boolean;
+	createdAt: string | null;
+}
+
+export interface UpdatesSnapshot {
+	web: WebUpdateInfo;
+	cli: CliUpdateInfo;
+	install: UpdateInstallState;
+	notices: UpdateNotice[];
+	unreadCount: number;
+	hasUpdate: boolean;
+	checkedAt: string | null;
+}
+
+class UpdatesStore {
+	snapshot = $state<UpdatesSnapshot | null>(null);
+	loading = $state(false);
+	checking = $state(false);
+	installingTarget = $state<'web' | 'cli' | null>(null);
+	actionError = $state<string | null>(null);
+	readyToReload = $state(false);
+
+	private loadedOnce = false;
+	private deferredTimer: ReturnType<typeof setTimeout> | null = null;
+	private pollTimer: ReturnType<typeof setInterval> | null = null;
+
+	get unreadCount(): number {
+		return this.snapshot?.unreadCount ?? 0;
+	}
+
+	get hasUpdate(): boolean {
+		return Boolean(this.snapshot?.hasUpdate);
+	}
+
+	get hasAttention(): boolean {
+		return this.readyToReload || this.unreadCount > 0 || this.hasUpdate;
+	}
+
+	ensureLoaded(delayMs = 2500) {
+		if (this.loadedOnce || typeof window === 'undefined') return;
+		this.loadedOnce = true;
+		const run = () => {
+			this.deferredTimer = null;
+			void this.fetchStatus();
+		};
+		if (delayMs <= 0) {
+			run();
+			return;
+		}
+		this.deferredTimer = setTimeout(() => {
+			this.deferredTimer = null;
+			if (typeof requestIdleCallback === 'function') {
+				requestIdleCallback(() => void this.fetchStatus(), { timeout: 1000 });
+			} else {
+				void this.fetchStatus();
+			}
+		}, delayMs);
+	}
+
+	async fetchStatus(): Promise<UpdatesSnapshot | null> {
+		if (typeof window === 'undefined') return null;
+		if (this.deferredTimer) {
+			clearTimeout(this.deferredTimer);
+			this.deferredTimer = null;
+		}
+		this.loadedOnce = true;
+		this.loading = true;
+		try {
+			const res = await fetch('/api/updates', { cache: 'no-store' });
+			if (!res.ok) return this.snapshot;
+			const data = (await res.json()) as UpdatesSnapshot;
+			this.snapshot = data;
+			if (data.install?.active) {
+				this.installingTarget = data.install.target;
+				this.startInstallPoll(data.web?.revision || null);
+			} else if (this.installingTarget && !data.install?.active) {
+				this.installingTarget = null;
+				this.stopInstallPoll();
+			}
+			return data;
+		} catch {
+			return this.snapshot;
+		} finally {
+			this.loading = false;
+		}
+	}
+
+	async checkNow(): Promise<UpdatesSnapshot | null> {
+		if (typeof window === 'undefined') return null;
+		this.checking = true;
+		this.actionError = null;
+		try {
+			const res = await fetch('/api/updates/check', { method: 'POST', cache: 'no-store' });
+			if (!res.ok) {
+				this.actionError = `Update check failed (${res.status})`;
+				return this.snapshot;
+			}
+			const data = (await res.json()) as UpdatesSnapshot;
+			this.snapshot = data;
+			return data;
+		} catch (err) {
+			this.actionError = err instanceof Error ? err.message : 'Unable to check for updates';
+			return this.snapshot;
+		} finally {
+			this.checking = false;
+		}
+	}
+
+	async ackAll(): Promise<void> {
+		if (typeof window === 'undefined') return;
+		if (!this.snapshot || this.snapshot.unreadCount === 0) return;
+		try {
+			const res = await fetch('/api/updates/ack', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({})
+			});
+			if (res.ok) {
+				this.snapshot = (await res.json()) as UpdatesSnapshot;
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+
+	async install(target: 'web' | 'cli'): Promise<boolean> {
+		if (typeof window === 'undefined') return false;
+		this.actionError = null;
+		this.installingTarget = target;
+		const prevWebRev = this.snapshot?.web?.revision || null;
+		try {
+			const res = await fetch('/api/updates/install', {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/json',
+					'x-lattice-update': '1'
+				},
+				body: JSON.stringify({ target })
+			});
+			const body = await res.json().catch(() => ({}));
+			if (!res.ok || body?.ok === false) {
+				this.installingTarget = null;
+				this.actionError = body?.error || body?.blocked_reason || `Update failed (${res.status})`;
+				return false;
+			}
+			if (body?.install && this.snapshot) {
+				this.snapshot = { ...this.snapshot, install: body.install };
+			}
+			if (res.status === 202 || body?.install?.active) {
+				this.startInstallPoll(prevWebRev);
+			} else {
+				this.installingTarget = null;
+				await this.checkNow();
+			}
+			return true;
+		} catch (err) {
+			this.installingTarget = null;
+			this.actionError = err instanceof Error ? err.message : 'Update request failed';
+			return false;
+		}
+	}
+
+	private startInstallPoll(prevWebRev: string | null) {
+		this.stopInstallPoll();
+		let sawDisconnect = false;
+		let attempts = 0;
+		this.pollTimer = setInterval(async () => {
+			attempts += 1;
+			if (attempts > 120) {
+				this.stopInstallPoll();
+				this.installingTarget = null;
+				return;
+			}
+			try {
+				const res = await fetch('/api/updates', { cache: 'no-store' });
+				if (!res.ok) {
+					sawDisconnect = true;
+					return;
+				}
+				const data = (await res.json()) as UpdatesSnapshot;
+				this.snapshot = data;
+				const phase = data.install?.phase;
+				if (sawDisconnect && !data.install?.active) {
+					this.stopInstallPoll();
+					this.installingTarget = null;
+					this.readyToReload = true;
+					return;
+				}
+				if (
+					prevWebRev &&
+					data.web?.revision &&
+					data.web.revision !== prevWebRev &&
+					!data.install?.active
+				) {
+					this.stopInstallPoll();
+					this.installingTarget = null;
+					this.readyToReload = true;
+					return;
+				}
+				if (!data.install?.active && (phase === 'failed' || phase === 'up_to_date' || phase === 'idle')) {
+					this.stopInstallPoll();
+					this.installingTarget = null;
+					if (phase === 'failed' && data.install?.error) {
+						this.actionError = data.install.error;
+					}
+				}
+			} catch {
+				// Server is mid-restart — keep polling until it comes back up
+				sawDisconnect = true;
+			}
+		}, 1500);
+	}
+
+	private stopInstallPoll() {
+		if (this.pollTimer) {
+			clearInterval(this.pollTimer);
+			this.pollTimer = null;
+		}
+	}
+}
+
+export const updatesStore = new UpdatesStore();

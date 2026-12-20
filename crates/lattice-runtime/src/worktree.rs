@@ -21,6 +21,17 @@ pub struct ProvisionedWorktree {
     pub is_git_worktree: bool,
 }
 
+const SAFE_GIT_ARGS: [&str; 8] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "protocol.ext.allow=never",
+];
+
 /// Provisions or reuses a dedicated Git worktree on branch `lattice/<run_id>/<safe_seat>`
 /// under `<data_dir>/worktrees/<run_id>/<safe_seat>` (`ADR-0016`, `AT-05`).
 /// Never modifies or auto-merges into the user's checked-out branch.
@@ -36,6 +47,7 @@ pub fn provision_worktree(
 
     // Verify repo_path is a valid git repository with at least one commit
     let head_check = Command::new("git")
+        .args(SAFE_GIT_ARGS)
         .args(["-C", repo_path.to_str().unwrap_or("."), "rev-parse", "HEAD"])
         .output();
 
@@ -76,6 +88,7 @@ pub fn provision_worktree(
     }
 
     let add_out = Command::new("git")
+        .args(SAFE_GIT_ARGS)
         .args([
             "-C",
             repo_path.to_str().unwrap_or("."),
@@ -83,6 +96,7 @@ pub fn provision_worktree(
             "add",
             "-b",
             &branch,
+            "--",
             wt_dir.to_str().unwrap_or("."),
             "HEAD",
         ])
@@ -110,6 +124,7 @@ pub fn inspect_change_ref(worktree_path: &Path, base_sha: &str, artifacts_dir: &
         return None;
     }
     let head = Command::new("git")
+        .args(SAFE_GIT_ARGS)
         .args(["-C", worktree_path.to_str()?, "rev-parse", "HEAD"])
         .output()
         .ok()?;
@@ -122,6 +137,7 @@ pub fn inspect_change_ref(worktree_path: &Path, base_sha: &str, artifacts_dir: &
 
     // Fallback: capture uncommitted diff as a patch artifact if working tree is dirty
     let diff = Command::new("git")
+        .args(SAFE_GIT_ARGS)
         .args(["-C", worktree_path.to_str()?, "diff", "HEAD"])
         .output()
         .ok()?;

@@ -31,8 +31,9 @@ use tokio::sync::{Notify, mpsc};
 use crate::theme::{THEMES, ThemePalette, theme_by_id};
 pub use crate::tui_clipboard::base64_encode;
 use crate::tui_clipboard::{
-    ClipboardContent, InputPauseHandle, detect_dropped_image_file, has_local_gui_display,
-    mime_to_ext, read_client_clipboard, stage_clipboard_image_local, write_clipboard,
+    ClipboardContent, ClipboardReadOutcome, InputPauseHandle, detect_dropped_image_file,
+    has_local_gui_display, mime_to_ext, read_client_clipboard, read_client_clipboard_detailed,
+    stage_clipboard_image_local, write_clipboard,
 };
 use crate::tui_config::{
     AgentPanelSort, PaneBordersMode, StatusIndicatorStyle, ToastDelivery, TuiConfig,
@@ -471,6 +472,8 @@ impl PlatformTab {
 #[derive(Debug, Clone, Default)]
 pub struct PlatformData {
     pub memory_enabled: bool,
+    pub memory_hot_count: usize,
+    pub memory_cold_count: usize,
     pub memories: Vec<Value>,
     pub bundles: Vec<Value>,
     pub default_bundle: Option<String>,
@@ -608,10 +611,10 @@ impl PaneContextAction {
         match self {
             Self::LaunchAgent => "launch agent",
             Self::MessagePane => "message pane",
-            Self::SplitRight => "split right │",
-            Self::SplitLeft => "split left │",
-            Self::SplitDown => "split down ─",
-            Self::SplitUp => "split up ─",
+            Self::SplitRight => "split right",
+            Self::SplitLeft => "split left",
+            Self::SplitDown => "split down",
+            Self::SplitUp => "split up",
             Self::PinPeerPane => {
                 if is_pinned {
                     "unpin split"
@@ -831,6 +834,12 @@ pub const KEYBIND_ENTRIES: &[KeybindEntry] = &[
     KeybindEntry { section: "panes", keys: "prefix+y / shift+y", desc: "copy viewport / m:w:t:p target" },
     KeybindEntry { section: "panes", keys: "prefix+ctrl+k / K", desc: "clear pane screen" },
     KeybindEntry { section: "panes", keys: "shift+pgup / pgdn", desc: "scroll pane history" },
+    // clipboard & copy/paste (local, SSH OSC 5522/52, tmux & Electron)
+    KeybindEntry { section: "clipboard", keys: "ctrl+v", desc: "smart paste (image or text, SSH-safe)" },
+    KeybindEntry { section: "clipboard", keys: "ctrl+shift+v / alt+v", desc: "paste clipboard (OS / OSC 5522 / 52)" },
+    KeybindEntry { section: "clipboard", keys: "prefix+]", desc: "paste from clipboard / TUI buffer" },
+    KeybindEntry { section: "clipboard", keys: "ctrl+shift+c", desc: "copy selection (or pane viewport)" },
+    KeybindEntry { section: "clipboard", keys: "prefix+ctrl+v", desc: "send literal ctrl+v (0x16) to pane" },
 ];
 
 #[derive(Debug, Clone)]
@@ -937,6 +946,7 @@ pub struct ToastState {
 pub struct TuiApp {
     pub config: TuiConfig,
     pub theme: ThemePalette,
+    pub last_synced_bg: Option<ratatui::style::Color>,
     pub saved_theme_before_settings: Option<String>,
     pub mode: TuiMode,
     pub modal: ModalState,
@@ -1038,6 +1048,7 @@ impl Default for TuiApp {
         Self {
             config,
             theme,
+            last_synced_bg: None,
             saved_theme_before_settings: None,
             mode: TuiMode::Normal,
             modal: ModalState::None,
@@ -2038,6 +2049,7 @@ pub enum PtyInbound {
         alive: bool,
     },
     ClipboardWrite {
+        seat_id: String,
         text: String,
     },
     Disconnected {
@@ -2072,21 +2084,33 @@ async fn connect_or_autostart(
             opts.runtime_dir.display()
         );
         eprintln!("Start the daemon first (or omit --no-auto-start):");
-        eprintln!("  lattice daemon start");
+        eprintln!("  lattice daemon start --tui-only   # local Unix sockets only (zero ports)");
+        eprintln!("  lattice daemon start              # with Tailcat transport (port 3478)");
         return Err("the Lattice daemon is not running".into());
     }
 
     fs::create_dir_all(&opts.runtime_dir)?;
     let _ = fs::set_permissions(&opts.runtime_dir, fs::Permissions::from_mode(0o700));
     let log_path = opts.runtime_dir.join("lattice-daemon.log");
-    let log_out = OpenOptions::new().create(true).append(true).open(&log_path)?;
+    let log_out = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&log_path)?
+    };
+    let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
     let log_err = log_out.try_clone()?;
 
+    // Bare `lattice` / TUI auto-start ALWAYS launches the daemon in TUI-only mode
+    // (local Unix sockets only — zero Tailcat, SSH, host API, or network ports).
     let std_cmd = crate::host::daemon_command(
         &opts.runtime_dir,
         opts.data_dir.as_deref(),
         opts.orchestrator_harness.as_deref(),
-        opts.tui_only,
+        true,
     );
     let daemon_bin = PathBuf::from(std_cmd.get_program());
     let mut cmd = Command::from(std_cmd);
@@ -2251,6 +2275,26 @@ async fn refresh_machine_session_now(
     }
 }
 
+/// Sync host terminal's outer margin / cell-remainder background color (OSC 11) with the active
+/// Lattice theme's `panel_bg` so switching themes never leaves a mismatched band below the bottom bar.
+fn sync_terminal_bg_if_changed(w: &mut impl Write, app: &mut TuiApp) {
+    let target = app.theme.panel_bg;
+    if app.last_synced_bg == Some(target) {
+        return;
+    }
+    match target {
+        ratatui::style::Color::Rgb(r, g, b) => {
+            let _ = write!(w, "\x1b]11;#{r:02x}{g:02x}{b:02x}\x07");
+        }
+        _ => {
+            if app.last_synced_bg.is_some() {
+                let _ = w.write_all(b"\x1b]111\x07");
+            }
+        }
+    }
+    app.last_synced_bg = Some(target);
+}
+
 /// Zero-flicker atomic frame draw using DEC 2026 Synchronized Output + 64 KiB userspace BufWriter
 /// (emits the entire frame in 1 kernel `write()` syscall instead of ~6,900 tiny unbuffered writes!).
 fn draw_synchronized(
@@ -2258,6 +2302,7 @@ fn draw_synchronized(
     app: &mut TuiApp,
 ) -> io::Result<()> {
     let _ = terminal.backend_mut().write_all(b"\x1b[?2026h");
+    sync_terminal_bg_if_changed(terminal.backend_mut(), app);
     let res = terminal.draw(|f| draw_tui(f, app)).map(|_| ());
     let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
     let _ = terminal.backend_mut().flush();
@@ -2311,6 +2356,9 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<(), Box<dyn std::error::E
         conn.abort.abort();
     }
 
+    if matches!(app.last_synced_bg, Some(ratatui::style::Color::Rgb(_, _, _))) {
+        let _ = terminal.backend_mut().write_all(b"\x1b]111\x07");
+    }
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -2318,6 +2366,7 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<(), Box<dyn std::error::E
         DisableMouseCapture,
         LeaveAlternateScreen
     )?;
+    let _ = terminal.backend_mut().flush();
     terminal.show_cursor()?;
 
     if let Err(err) = res {
@@ -2427,7 +2476,7 @@ async fn run_event_loop(
 
             let (machines_opt, dags) = tokio::join!(
                 async {
-                    if tui_only {
+                    if tui_only || !bg_run_dir.join("bus.sock").exists() {
                         None
                     } else {
                         fetch_all_machines(&bg_run_dir, &bg_hostname).await
@@ -2832,9 +2881,7 @@ async fn handle_key(
         || (key.modifiers == KeyModifiers::ALT
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')));
     if is_explicit_paste {
-        if !paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool).await {
-            app.show_toast("clipboard empty · copy first or enable terminal clipboard-read", false, false);
-        }
+        paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool, true).await;
         return ActionOutcome {
             redraw: true,
             ..Default::default()
@@ -2853,19 +2900,18 @@ async fn handle_key(
                 )
         });
         if is_agent_pane || has_local_gui_display() {
-            if paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool).await {
-                return ActionOutcome {
-                    redraw: true,
-                    ..Default::default()
-                };
-            }
-            // Never forward raw 0x16 to a headless coding agent (avoids Codex X11 timeout error!)
-            if is_agent_pane && !has_local_gui_display() {
-                app.show_toast(
-                    "clipboard unavailable · enable terminal clipboard-read or paste text with ctrl+shift+v",
-                    false,
-                    true,
-                );
+            let suppress_forward = is_agent_pane && !has_local_gui_display();
+            if paste_from_clipboard_into_focused(
+                client,
+                runtime_dir,
+                app,
+                pty_tx,
+                pty_pool,
+                suppress_forward,
+            )
+            .await
+                || suppress_forward
+            {
                 return ActionOutcome {
                     redraw: true,
                     ..Default::default()
@@ -3066,9 +3112,7 @@ async fn handle_prefix_key(
 
     // tmux/Herdr paste-buffer shortcut: `^b ]` pastes from clipboard / internal buffer
     if key.code == KeyCode::Char(']') && key.modifiers.is_empty() {
-        if !paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool).await {
-            app.show_toast("clipboard empty", false, false);
-        }
+        paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool, true).await;
         return out;
     }
 
@@ -4562,7 +4606,7 @@ async fn handle_modal_key(
                         if matches!(
                             c,
                             'e' | 'a' | 'p' | 'd' | 'P' | 'i' | 's' | 'u' | 'f' | 'c' | 'g'
-                                | 't' | 'x' | 'y' | 'n'
+                                | 't' | 'x' | 'y' | 'n' | 'w' | 'b'
                         ) =>
                     {
                         execute_platform_action(
@@ -4752,6 +4796,8 @@ async fn refresh_platform_tab(
         PlatformTab::Memory => {
             if let Ok(v) = control_rpc(client, "memory.list", json!({ "limit": 80 })).await {
                 app.platform.memory_enabled = v["enabled"].as_bool().unwrap_or(false);
+                app.platform.memory_hot_count = v["hot_count"].as_u64().unwrap_or(0) as usize;
+                app.platform.memory_cold_count = v["cold_count"].as_u64().unwrap_or(0) as usize;
                 app.platform.memories = v["memories"].as_array().cloned().unwrap_or_default();
             }
         }
@@ -5235,7 +5281,70 @@ async fn execute_platform_action(
                 }
             }
         }
-        PlatformTab::TracesMetrics | PlatformTab::ModelsHarnesses => {}
+        PlatformTab::ModelsHarnesses => {
+            let ep_len = app.platform.endpoints.len();
+            if ch == 'b' {
+                match control_rpc(
+                    client,
+                    "orchestrator.restart_pty",
+                    json!({ "cols": 120, "rows": 34 }),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        app.show_toast("restarted orchestrator PTY", false, false);
+                        refresh_platform_tab(tab, client, runtime_dir, app).await;
+                    }
+                    Err(e) => app.show_toast(format!("restart failed: {e}"), false, true),
+                }
+            } else if selected >= ep_len
+                && let Some(h_prof) = app.platform.harnesses.get(selected - ep_len)
+                && let Some(h_name) = h_prof["name"].as_str().map(str::to_string)
+            {
+                match ch {
+                    '\r' | 's' => {
+                        match control_rpc(
+                            client,
+                            "orchestrator.switch_harness",
+                            json!({ "harness": h_name, "bootstrap": false }),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                app.show_toast(
+                                    format!("orchestrator harness -> {h_name}"),
+                                    false,
+                                    false,
+                                );
+                                refresh_platform_tab(tab, client, runtime_dir, app).await;
+                            }
+                            Err(e) => app.show_toast(format!("switch failed: {e}"), false, true),
+                        }
+                    }
+                    'w' => {
+                        match control_rpc(
+                            client,
+                            "settings.update",
+                            json!({ "worker_harness": h_name }),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                app.show_toast(
+                                    format!("default worker harness -> {h_name}"),
+                                    false,
+                                    false,
+                                );
+                                refresh_platform_tab(tab, client, runtime_dir, app).await;
+                            }
+                            Err(e) => app.show_toast(format!("update failed: {e}"), false, true),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        PlatformTab::TracesMetrics => {}
     }
 }
 
@@ -5394,10 +5503,8 @@ async fn execute_pane_context_action(
             app.toggle_zoom();
         }
         PaneContextAction::Paste => {
-            if !paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool).await
-            {
-                app.show_toast("clipboard empty", false, false);
-            }
+            paste_from_clipboard_into_focused(client, runtime_dir, app, pty_tx, pty_pool, true)
+                .await;
         }
         PaneContextAction::CopyViewport => {
             copy_focused_pane_viewport(app);
@@ -5406,7 +5513,11 @@ async fn execute_pane_context_action(
             copy_focused_pane_target(app);
         }
         PaneContextAction::ClosePane => {
-            close_focused_pane_flow(client, runtime_dir, app, out).await;
+            if let Some(meta) = app.resolve_pane_by_key(pk, is_pinned) {
+                close_pane_meta_flow(meta, client, runtime_dir, app, out).await;
+            } else {
+                close_focused_pane_flow(client, runtime_dir, app, out).await;
+            }
         }
     }
 }
@@ -5704,7 +5815,6 @@ async fn split_focused_pane(
     .await
     {
         Ok(res) => {
-            out.mutated_machine = Some(mid.clone());
             let new_seat = res["seat_id"].as_str().map(String::from);
             if let (Some(seat), Some(tkey), Some(fpk)) = (new_seat, tkey, focused_pk) {
                 let new_pk = pane_key(&mid, &seat);
@@ -5714,6 +5824,10 @@ async fn split_focused_pane(
                 refresh_machine_session_now(client, runtime_dir, &mid, app).await;
                 app.zoomed_tabs.remove(&tkey);
                 app.focus_pane_key_in_current_tab(&new_pk);
+                // Session was just refreshed above; trigger immediate redraw without a redundant second refresh!
+                out.redraw = true;
+            } else {
+                out.mutated_machine = Some(mid.clone());
             }
         }
         Err(e) => app.show_toast(format!("split failed: {e}"), false, true),
@@ -5729,6 +5843,16 @@ async fn close_focused_pane_flow(
     let Some(meta) = app.focused_pane_meta() else {
         return;
     };
+    close_pane_meta_flow(meta, client, runtime_dir, app, out).await;
+}
+
+async fn close_pane_meta_flow(
+    meta: RenderedPaneMeta,
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    app: &mut TuiApp,
+    out: &mut ActionOutcome,
+) {
     // Unpinning a cross-machine pinned split never destroys the remote pane!
     if meta.is_pinned {
         app.unpin_pane_from_current_split(&meta.key);
@@ -5736,7 +5860,13 @@ async fn close_focused_pane_flow(
         return;
     }
 
-    let pane_count = app.active_tab().map(|t| t.panes.len()).unwrap_or(1);
+    let pane_count = app
+        .sessions_by_machine
+        .get(&meta.machine_id)
+        .and_then(|s| s.workspaces.iter().find(|w| w.id == meta.workspace_id))
+        .and_then(|w| w.tabs.iter().find(|t| t.id == meta.tab_id))
+        .map(|t| t.panes.len())
+        .unwrap_or_else(|| app.active_tab().map(|t| t.panes.len()).unwrap_or(1));
     let target = format!("{}:{}:{}", meta.workspace_id, meta.tab_id, meta.pane_id);
     if pane_count <= 1 && app.config.confirm_close {
         app.modal = ModalState::Confirm {
@@ -5748,9 +5878,8 @@ async fn close_focused_pane_flow(
             detail: format!("Close pane {} in tab '{}'?", meta.short_target, meta.tab_name),
         };
     } else {
-        if let Some(tkey) = app.current_tab_key()
-            && let Some(tree) = app.split_trees.get_mut(&tkey)
-        {
+        let tkey = format!("{}:{}:{}", meta.machine_id, meta.workspace_id, meta.tab_id);
+        if let Some(tree) = app.split_trees.get_mut(&tkey) {
             tree.remove_leaf(&meta.key);
         }
         match machine_rpc(
@@ -5758,17 +5887,20 @@ async fn close_focused_pane_flow(
             runtime_dir,
             &meta.machine_id,
             "session.pane.close",
-            json!({ "target": target }),
+            json!({ "target": target, "seat_id": meta.seat_id, "force": true }),
         )
         .await
         {
             Ok(res) => {
-                out.mutated_machine = Some(meta.machine_id);
+                out.mutated_machine = Some(meta.machine_id.clone());
+                refresh_machine_session_now(client, runtime_dir, &meta.machine_id, app).await;
                 if res["respawned"].as_bool().unwrap_or(false) {
                     app.show_toast("closed pane · fresh shell", false, false);
+                } else {
+                    app.show_toast(format!("closed {}", meta.pane_id), false, false);
                 }
             }
-            Err(e) => app.show_toast(e, false, true),
+            Err(e) => app.show_toast(format!("close failed: {e}"), false, true),
         }
     }
 }
@@ -6003,7 +6135,10 @@ async fn submit_confirm_action(
             )
             .await
             {
-                Ok(_) => out.mutated_machine = Some(machine_id),
+                Ok(_) => {
+                    out.mutated_machine = Some(machine_id.clone());
+                    refresh_machine_session_now(client, runtime_dir, &machine_id, app).await;
+                }
                 Err(e) => app.show_toast(e, false, true),
             }
         }
@@ -6017,11 +6152,14 @@ async fn submit_confirm_action(
                 runtime_dir,
                 &machine_id,
                 "session.tab.close",
-                json!({ "workspace_id": workspace_id, "tab_id": tab_id }),
+                json!({ "workspace_id": workspace_id, "tab_id": tab_id, "force": true }),
             )
             .await
             {
-                Ok(_) => out.mutated_machine = Some(machine_id),
+                Ok(_) => {
+                    out.mutated_machine = Some(machine_id.clone());
+                    refresh_machine_session_now(client, runtime_dir, &machine_id, app).await;
+                }
                 Err(e) => app.show_toast(e, false, true),
             }
         }
@@ -6035,17 +6173,27 @@ async fn submit_confirm_action(
             {
                 tree.remove_leaf(&pk);
             }
+            let seat_id = pk.split_once("::").map(|(_, s)| s).unwrap_or("");
             match machine_rpc(
                 client,
                 runtime_dir,
                 &machine_id,
                 "session.pane.close",
-                json!({ "target": target }),
+                json!({ "target": target, "seat_id": seat_id, "force": true }),
             )
             .await
             {
-                Ok(_) => out.mutated_machine = Some(machine_id),
-                Err(e) => app.show_toast(e, false, true),
+                Ok(res) => {
+                    out.mutated_machine = Some(machine_id.clone());
+                    refresh_machine_session_now(client, runtime_dir, &machine_id, app).await;
+                    let msg = if res["respawned"].as_bool().unwrap_or(false) {
+                        "closed pane · fresh shell"
+                    } else {
+                        "closed pane"
+                    };
+                    app.show_toast(msg, false, false);
+                }
+                Err(e) => app.show_toast(format!("close failed: {e}"), false, true),
             }
         }
     }
@@ -6062,53 +6210,117 @@ async fn handle_mouse(
     let mut out = ActionOutcome::default();
     let (x, y) = (me.column, me.row);
 
-    // 1. Popover clicks (SidebarMenu or PaneContextMenu)
+    // 1. Popover clicks, hover & re-right-click (SidebarMenu or PaneContextMenu)
     if matches!(
         app.modal,
         ModalState::SidebarMenu { .. } | ModalState::PaneContextMenu { .. }
     ) {
-        if let MouseEventKind::Down(MouseButton::Left) = me.kind {
-            if let Some((idx, _)) = app
-                .popover_item_rects
-                .iter()
-                .find(|(_, r)| hit(*r, x, y))
-                .copied()
-            {
-                match app.modal.clone() {
-                    ModalState::SidebarMenu { .. } => {
-                        if let Some(&act) = MenuAction::ALL.get(idx) {
-                            execute_menu_action(act, client, runtime_dir, app, &mut out).await;
+        match me.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Right) => {
+                if let Some((idx, _)) = app
+                    .popover_item_rects
+                    .iter()
+                    .find(|(_, r)| hit(*r, x, y))
+                    .copied()
+                {
+                    match &mut app.modal {
+                        ModalState::SidebarMenu { selected }
+                        | ModalState::PaneContextMenu { selected, .. } => {
+                            if *selected != idx {
+                                *selected = idx;
+                                out.redraw = true;
+                            }
                         }
+                        _ => {}
                     }
-                    ModalState::PaneContextMenu {
-                        pane_key: pk,
-                        is_pinned,
-                        ..
-                    } => {
-                        app.modal = ModalState::None;
-                        if let Some(&act) = PaneContextAction::ALL.get(idx) {
-                            execute_pane_context_action(
-                                act,
-                                &pk,
-                                is_pinned,
-                                client,
-                                runtime_dir,
-                                app,
-                                pty_tx,
-                                pty_pool,
-                                &mut out,
-                            )
-                            .await;
-                        }
-                    }
-                    _ => {}
                 }
-            } else {
-                app.modal = ModalState::None;
+                return out;
             }
-            out.redraw = true;
+            MouseEventKind::Up(MouseButton::Right) => {
+                // Support hold-right-click -> drag onto item -> release to activate,
+                // while keeping a normal click-and-release at the origin open.
+                if let ModalState::PaneContextMenu {
+                    pane_key: pk,
+                    is_pinned,
+                    x: open_x,
+                    y: open_y,
+                    ..
+                } = app.modal.clone()
+                    && (x != open_x || y != open_y)
+                    && let Some((idx, _)) = app
+                        .popover_item_rects
+                        .iter()
+                        .find(|(_, r)| hit(*r, x, y))
+                        .copied()
+                {
+                    app.modal = ModalState::None;
+                    if let Some(&act) = PaneContextAction::ALL.get(idx) {
+                        execute_pane_context_action(
+                            act,
+                            &pk,
+                            is_pinned,
+                            client,
+                            runtime_dir,
+                            app,
+                            pty_tx,
+                            pty_pool,
+                            &mut out,
+                        )
+                        .await;
+                    }
+                    out.redraw = true;
+                }
+                return out;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((idx, _)) = app
+                    .popover_item_rects
+                    .iter()
+                    .find(|(_, r)| hit(*r, x, y))
+                    .copied()
+                {
+                    match app.modal.clone() {
+                        ModalState::SidebarMenu { .. } => {
+                            if let Some(&act) = MenuAction::ALL.get(idx) {
+                                execute_menu_action(act, client, runtime_dir, app, &mut out).await;
+                            }
+                        }
+                        ModalState::PaneContextMenu {
+                            pane_key: pk,
+                            is_pinned,
+                            ..
+                        } => {
+                            app.modal = ModalState::None;
+                            if let Some(&act) = PaneContextAction::ALL.get(idx) {
+                                execute_pane_context_action(
+                                    act,
+                                    &pk,
+                                    is_pinned,
+                                    client,
+                                    runtime_dir,
+                                    app,
+                                    pty_tx,
+                                    pty_pool,
+                                    &mut out,
+                                )
+                                .await;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    app.modal = ModalState::None;
+                }
+                out.redraw = true;
+                return out;
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                // Dismiss current popover and fall through so right-clicking a new pane opens its menu immediately!
+                app.modal = ModalState::None;
+                out.redraw = true;
+            }
+            _ => return out,
         }
-        return out;
     }
 
     // 2. Interactive clicks & scroll inside CreateNew popover or centered modals
@@ -6565,7 +6777,7 @@ async fn handle_mouse(
                             runtime_dir,
                             &machine_id,
                             "session.pane.close",
-                            json!({ "target": target }),
+                            json!({ "target": target, "seat_id": seat_id, "force": true }),
                         )
                         .await
                         {
@@ -6818,7 +7030,7 @@ async fn handle_mouse(
             }
         }
         MouseEventKind::Down(MouseButton::Right) => {
-            // Right-click a tree pane row -> pin directly into split view!
+            // Right-click a sidebar tree pane row -> focus pane & open right-click context menu (close/split/rename/pin)!
             if let Some((
                 TreeHitAction::SelectPane {
                     machine_id,
@@ -6830,27 +7042,30 @@ async fn handle_mouse(
                 _,
             )) = app.tree_hitboxes.iter().find(|(_, r)| hit(*r, x, y)).cloned()
             {
-                let pin = PinnedSplitPane {
-                    machine_id: machine_id.clone(),
-                    workspace_id,
-                    tab_id,
-                    pane_id,
-                    seat_id,
+                app.focus_location(&machine_id, &workspace_id, &tab_id, &pane_id);
+                persist_focus(client, runtime_dir, app).await;
+                let pk = pane_key(&machine_id, &seat_id);
+                let is_pinned = app
+                    .pane_hitboxes
+                    .iter()
+                    .find(|p| p.pane_key == pk)
+                    .map(|p| p.is_pinned)
+                    .unwrap_or(false);
+                app.modal = ModalState::PaneContextMenu {
+                    pane_key: pk,
+                    is_pinned,
+                    x,
+                    y,
+                    selected: 0,
                 };
-                if app.pin_pane_into_current_split(pin, SplitAxis::Vertical) {
-                    app.show_toast(
-                        format!("pinned {} in split", app.machine_tag(&machine_id)),
-                        false,
-                        false,
-                    );
-                }
                 out.redraw = true;
                 return out;
             }
 
-            // Right-click pane -> context menu
+            // Right-click inside any pane viewport -> focus & open context menu!
             if let Some(ph) = app.pane_hitboxes.iter().find(|p| hit(p.outer, x, y)).cloned() {
                 app.focus_pane_key_in_current_tab(&ph.pane_key);
+                persist_focus(client, runtime_dir, app).await;
                 app.modal = ModalState::PaneContextMenu {
                     pane_key: ph.pane_key,
                     is_pinned: ph.is_pinned,
@@ -7074,17 +7289,20 @@ async fn paste_from_clipboard_into_focused(
     app: &mut TuiApp,
     pty_tx: &mpsc::UnboundedSender<PtyInbound>,
     pty_pool: &mut HashMap<String, PtyConn>,
+    show_failure_toast: bool,
 ) -> bool {
     let pause = app.input_pause.clone();
     let fallback = app.clipboard_buffer.clone();
-    let content = tokio::task::spawn_blocking(move || {
-        read_client_clipboard(&pause, Some(&fallback))
+    let outcome = tokio::task::spawn_blocking(move || {
+        read_client_clipboard_detailed(&pause, Some(&fallback))
     })
     .await
-    .unwrap_or(ClipboardContent::Empty);
+    .unwrap_or(ClipboardReadOutcome::Unavailable {
+        osc5522_supported: false,
+    });
 
-    match content {
-        ClipboardContent::Image { mime, bytes } => {
+    match outcome {
+        ClipboardReadOutcome::Content(ClipboardContent::Image { mime, bytes }) => {
             deliver_image_to_focused_pane(
                 client,
                 runtime_dir,
@@ -7096,12 +7314,38 @@ async fn paste_from_clipboard_into_focused(
             )
             .await
         }
-        ClipboardContent::Text(text) => {
+        ClipboardReadOutcome::Content(ClipboardContent::Text(text)) => {
             handle_paste(&text, client, runtime_dir, app, pty_tx, pty_pool).await;
             app.show_toast("pasted", false, false);
             true
         }
-        ClipboardContent::Empty => false,
+        ClipboardReadOutcome::Content(ClipboardContent::Empty) | ClipboardReadOutcome::Empty => {
+            if show_failure_toast {
+                app.show_toast("clipboard is empty", false, false);
+            }
+            false
+        }
+        ClipboardReadOutcome::Denied => {
+            if show_failure_toast {
+                app.show_toast(
+                    "clipboard denied · set 'clipboard-read = allow' in ~/.config/ghostty/config (or kitty.conf)",
+                    false,
+                    true,
+                );
+            }
+            false
+        }
+        ClipboardReadOutcome::Unavailable { osc5522_supported } => {
+            if show_failure_toast {
+                let msg = if osc5522_supported {
+                    "clipboard read timed out · set 'clipboard-read = allow' in terminal config"
+                } else {
+                    "terminal did not reply to clipboard read · use ghostty 1.4+/kitty with 'clipboard-read = allow' or `lattice upload`"
+                };
+                app.show_toast(msg, false, true);
+            }
+            false
+        }
     }
 }
 
@@ -7256,12 +7500,12 @@ fn spawn_single_pty_conn(
         return;
     }
 
-    // Local pane -> ultra-fast binary `pty.sock` stream!
+    // Local pane -> ultra-fast binary `pty.sock` stream (or strict TLS 1.3 mTLS when active)!
     let Some(token_str) = token_raw else {
         return;
     };
     let token = token_str.trim().to_string();
-    let sock_path = runtime_dir.join("pty.sock");
+    let rt_dir = runtime_dir.to_path_buf();
     let (write_tx, mut write_rx) = mpsc::unbounded_channel::<PtyWriteCmd>();
     let (res_tx, mut res_rx) = mpsc::unbounded_channel::<(u16, u16)>();
     let (scroll_tx, mut scroll_rx) = mpsc::unbounded_channel::<(i32, u16, u16)>();
@@ -7270,7 +7514,7 @@ fn spawn_single_pty_conn(
     let seat_c = seat_id;
 
     let handle = tokio::spawn(async move {
-        let Ok(stream) = UnixStream::connect(&sock_path).await else {
+        let Ok(stream) = lattice_ipc::connect_pty_stream(&rt_dir).await else {
             let _ = out_tx.send(PtyInbound::Disconnected { seat_id: pk_c });
             return;
         };
@@ -7325,7 +7569,10 @@ fn spawn_single_pty_conn(
                                 if let Ok(text) = String::from_utf8(f.payload)
                                     && !text.is_empty()
                                 {
-                                    let _ = out_tx.send(PtyInbound::ClipboardWrite { text });
+                                    let _ = out_tx.send(PtyInbound::ClipboardWrite {
+                                        seat_id: pk_c.clone(),
+                                        text,
+                                    });
                                 }
                             }
                             PtyFrameType::StreamEof => {
@@ -7593,9 +7840,13 @@ fn apply_pty_inbound(app: &mut TuiApp, msg: PtyInbound) {
         PtyInbound::Status { seat_id, alive } => {
             app.pty_alive.insert(seat_id, alive);
         }
-        PtyInbound::ClipboardWrite { text } => {
-            app.clipboard_buffer = text.clone();
-            let _ = write_clipboard(&text);
+        PtyInbound::ClipboardWrite { seat_id, text } => {
+            // Only honor OSC 52 clipboard writes from the currently focused pane (blocks silent background hijacking).
+            let focused_key = app.focused_pane_meta().map(|m| m.key);
+            if focused_key.as_deref() == Some(seat_id.as_str()) {
+                app.clipboard_buffer = text.clone();
+                let _ = write_clipboard(&text);
+            }
         }
         PtyInbound::Disconnected { seat_id } => {
             // Preserve last rendered snapshot so panes NEVER flicker blank on reconnect!
@@ -8199,7 +8450,7 @@ fn resolve_configured_prefix_key(cfg: &TuiConfig, pressed: KeyCode) -> KeyCode {
     pressed
 }
 
-/// Herdr-compatible `prefix+e`: export focused pane scrollback to `/tmp/lattice-scrollback-<target>.txt`.
+/// Herdr-compatible `prefix+e`: export focused pane scrollback to a private `0600` file inside `runtime_dir/scrollback`.
 fn export_focused_pane_scrollback(app: &mut TuiApp) {
     let Some(meta) = app.focused_pane_meta() else {
         return;
@@ -8220,9 +8471,46 @@ fn export_focused_pane_scrollback(app: &mut TuiApp) {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let safe_target = meta.short_target.replace(':', "-");
-    let out_path = format!("/tmp/lattice-scrollback-{safe_target}.txt");
-    match fs::write(&out_path, text.trim_end()) {
+    let safe_target: String = meta
+        .short_target
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let export_dir = lattice_ipc::default_runtime_dir().join("scrollback");
+    let _ = fs::create_dir_all(&export_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&export_dir, fs::Permissions::from_mode(0o700));
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let out_file = export_dir.join(format!(
+        "lattice-scrollback-{safe_target}-{}-{nonce}.txt",
+        std::process::id()
+    ));
+    let write_res: io::Result<()> = (|| {
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&out_file)?;
+        f.write_all(text.trim_end().as_bytes())?;
+        f.sync_all()
+    })();
+    let out_path = out_file.display().to_string();
+    match write_res {
         Ok(_) => {
             copy_to_clipboard(&out_path);
             app.show_toast(format!("exported scrollback → {out_path}"), true, false);
@@ -8396,9 +8684,20 @@ fn infer_agent_state_from_snapshot(snap: &ScreenSnapshot) -> AgentState {
 }
 
 fn probe_git_for_cwds(cwds: &[String]) -> HashMap<String, GitInfo> {
+    const SAFE_GIT_ARGS: [&str; 8] = [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.ext.allow=never",
+    ];
     let mut out = HashMap::new();
     for cwd in cwds {
         let branch_out = std::process::Command::new("git")
+            .args(SAFE_GIT_ARGS)
             .args(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -8412,6 +8711,7 @@ fn probe_git_for_cwds(cwds: &[String]) -> HashMap<String, GitInfo> {
             continue;
         }
         let dirty = std::process::Command::new("git")
+            .args(SAFE_GIT_ARGS)
             .args(["-C", cwd, "status", "--porcelain"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -8490,14 +8790,14 @@ fn detect_installed_agents() -> Vec<(String, bool)> {
         ("cursor", "cursor-agent"),
         ("pi", "pi"),
         ("amp", "amp"),
+        ("aider", "aider"),
+        ("goose", "goose"),
         ("droid", "droid"),
     ];
-    let path_var = std::env::var("PATH").unwrap_or_default();
-    let dirs: Vec<&str> = path_var.split(':').collect();
     candidates
         .iter()
         .map(|(label, bin)| {
-            let found = dirs.iter().any(|d| Path::new(d).join(bin).is_file());
+            let found = lattice_adapters::find_harness_binary(bin).is_some();
             ((*label).to_string(), found)
         })
         .collect()
@@ -8565,11 +8865,17 @@ fn detect_hostname() -> String {
 }
 
 fn update_window_title(app: &mut TuiApp) {
-    let title = if let Some(meta) = app.focused_pane_meta() {
+    let raw_title = if let Some(meta) = app.focused_pane_meta() {
         format!("lattice · {} · {}", meta.short_target, meta.workspace_name)
     } else {
         format!("lattice · {}", app.hostname)
     };
+    // Strip all C0/C1 control characters (including BEL/ESC) to prevent OSC 2 terminal escape injection.
+    let title: String = raw_title
+        .chars()
+        .filter(|&c| !c.is_control())
+        .take(128)
+        .collect();
     if title != app.last_window_title {
         app.last_window_title = title.clone();
         let _ = write!(io::stdout(), "\x1b]2;{title}\x07");

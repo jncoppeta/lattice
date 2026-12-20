@@ -1,11 +1,14 @@
 /**
- * Ovis-inspired device enrollment, 6-digit pairing codes, and unique device color assignment.
+ * Ovis-inspired device enrollment, 6-digit pairing codes, unique device colors,
+ * and SQLite-backed device registry (`lattice-db.mjs` via built-in `node:sqlite`).
  *
  * Security & durability properties adopted from Ovis:
  * - 6-digit zero-padded pairing code (`crypto.randomInt`) + 32-hex pairing ID
  * - Dual-clock 10-minute TTL (wall clock + monotonic `performance.now()`)
  * - Constant-time digit comparison (`crypto.timingSafeEqual`), single-use, max 5 attempts
- * - SHA-256 hashed device tokens stored atomically (`0600` temp file + fsync + rename)
+ * - SHA-256 hashed device tokens stored atomically in zero-dependency SQLite (`0600`)
+ * - Revoked token tombstones (`revoked_tokens`) so any removed browser ALWAYS hits the
+ *   6-digit registration prompt when navigating back (even on loopback!)
  * - One-way `gate_closed_at` (revoking all devices keeps remote gate closed)
  * - Unconfirmed first-pair buffer: first browser pairing does not close the gate until
  *   the browser sends the `lattice_device` cookie back on a follow-up request
@@ -14,8 +17,8 @@
  */
 
 import crypto from 'node:crypto'
-import fs from 'node:fs'
 import path from 'node:path'
+import { createLatticeDb, defaultWebDbPath } from './lattice-db.mjs'
 
 export const DEVICE_COOKIE_NAME = 'lattice_device'
 export const CODE_TTL_MS = 10 * 60_000
@@ -113,7 +116,6 @@ export function pickNextColor(existingDevices, preferredColor = null, reserveLoc
 	if (preferredColor && DEVICE_COLORS.includes(preferredColor)) return preferredColor
 	const counts = new Map(DEVICE_COLORS.map((c) => [c, 0]))
 	if (reserveLocalDefault) {
-		// Reserve DEVICE_COLORS[0] for local-host so the first enrolled device always gets a distinct color
 		counts.set(DEVICE_COLORS[0], 1)
 	}
 	for (const d of existingDevices || []) {
@@ -131,20 +133,6 @@ export function pickNextColor(existingDevices, preferredColor = null, reserveLoc
 		}
 	}
 	return best
-}
-
-function writeAtomicPrivateJson(filePath, data) {
-	const dir = path.dirname(filePath)
-	fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-	const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`)
-	const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
-	try {
-		fs.writeFileSync(fd, JSON.stringify(data, null, 2), 'utf8')
-		fs.fsyncSync(fd)
-	} finally {
-		fs.closeSync(fd)
-	}
-	fs.renameSync(tmp, filePath)
 }
 
 export function isLoopbackAddress(addr) {
@@ -173,54 +161,41 @@ export function isDirectLoopbackRequest(req) {
 	return isLoopbackAuthority(h.host)
 }
 
-export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = () => Date.now(), mono = () => performance.now() } = {}) {
-	let state = { gate_closed_at: null, devices: [] }
-	let corrupt = false
+export function createDeviceRegistry({
+	db = null,
+	dbPath = null,
+	filePath = defaultDevicesFile(),
+	now = () => Date.now(),
+	mono = () => performance.now(),
+	allowOpenGate = true
+} = {}) {
+	const resolvedDbPath =
+		dbPath ||
+		(db
+			? db.dbPath
+			: filePath && filePath !== defaultDevicesFile()
+				? path.join(path.dirname(filePath), `${path.basename(filePath, path.extname(filePath))}.sqlite`)
+				: defaultWebDbPath())
+
+	const ownsDb = !db
+	const store = db || createLatticeDb({ dbPath: resolvedDbPath, now })
+
+	if (filePath) {
+		store.migrateLegacyDevicesJson(filePath)
+	}
+
 	let pending = null // { id, code, createdAt, expiresAt, deadlineMono, attempts }
 	let codeIssuedAt = []
 	let failedRedemptionsAt = []
+	const failedRedemptionsByIp = new Map() // ip -> number[] (per-IP rate limit prevents global DoS)
 	const unconfirmedFirstPairs = new Map() // tokenHash -> { device, expiresAt }
 	const revokeListeners = new Map() // deviceId -> Set<() => void>
 	const lastSeenWrittenAt = new Map()
 
-	function load() {
-		try {
-			if (!fs.existsSync(filePath)) {
-				state = { gate_closed_at: null, devices: [] }
-				corrupt = false
-				return
-			}
-			const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-			if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.devices)) {
-				throw new Error('invalid devices.json structure')
-			}
-			state = {
-				gate_closed_at: typeof parsed.gate_closed_at === 'string' ? parsed.gate_closed_at : null,
-				devices: parsed.devices.map((d, i) => ({
-					id: String(d.id || crypto.randomBytes(8).toString('hex')),
-					label: normalizeLabel(d.label, 'Device'),
-					kind: d.kind === 'phone' ? 'phone' : 'computer',
-					color: DEVICE_COLORS.includes(d.color) ? d.color : DEVICE_COLORS[i % DEVICE_COLORS.length],
-					token_hash: String(d.token_hash || ''),
-					created_at: String(d.created_at || new Date(now()).toISOString()),
-					last_seen_at: d.last_seen_at ? String(d.last_seen_at) : null
-				}))
-			}
-			corrupt = false
-		} catch {
-			// Fail closed on corrupt state (Ovis pattern)
-			corrupt = true
-			state = { gate_closed_at: new Date(now()).toISOString(), devices: [] }
-		}
-	}
-
-	function save() {
-		if (corrupt) throw new Error('devices state is corrupted; refusing overwrite')
-		writeAtomicPrivateJson(filePath, state)
-	}
-
 	function isGated() {
-		return corrupt || state.gate_closed_at !== null || state.devices.length > 0
+		const closedAt = store.getMeta('gate_closed_at')
+		if (closedAt) return true
+		return store.listDevices().length > 0
 	}
 
 	function prunePending() {
@@ -262,17 +237,18 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 		if (!rawToken || rawToken.length < 16) return null
 		const h = hashToken(rawToken)
 
-		// Check confirmed devices first
-		for (const d of state.devices) {
+		const devices = store.listDevices()
+		for (const d of devices) {
 			if (!d.token_hash || d.token_hash.length !== h.length) continue
 			if (crypto.timingSafeEqual(Buffer.from(d.token_hash, 'utf8'), Buffer.from(h, 'utf8'))) {
 				const t = now()
 				const prevWrite = lastSeenWrittenAt.get(d.id) || 0
 				if (t - prevWrite >= LAST_SEEN_WRITE_MS) {
-					d.last_seen_at = new Date(t).toISOString()
+					const iso = new Date(t).toISOString()
+					d.last_seen_at = iso
 					lastSeenWrittenAt.set(d.id, t)
 					try {
-						save()
+						store.touchDeviceLastSeen(d.id, iso)
 					} catch {
 						/* telemetry failure never denies a valid credential */
 					}
@@ -286,18 +262,14 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 		const pendingEntry = unconfirmedFirstPairs.get(h)
 		if (pendingEntry) {
 			unconfirmedFirstPairs.delete(h)
+			const iso = new Date(now()).toISOString()
 			const confirmed = {
 				...pendingEntry.device,
-				last_seen_at: new Date(now()).toISOString()
+				last_seen_at: iso
 			}
-			state.devices.push(confirmed)
-			if (!state.gate_closed_at) {
-				state.gate_closed_at = new Date(now()).toISOString()
-			}
-			try {
-				save()
-			} catch {
-				/* ignore */
+			store.insertDevice(confirmed)
+			if (!store.getMeta('gate_closed_at')) {
+				store.setMeta('gate_closed_at', iso)
 			}
 			return confirmed
 		}
@@ -314,7 +286,21 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 				via: 'device',
 				device: formatPublicDevice(matched, matched.id),
 				gate_closed: isGated(),
-				pairing_required: false
+				pairing_required: false,
+				revoked: false
+			}
+		}
+
+		// If this browser holds a revoked device cookie, ALWAYS require re-registration with a code
+		// (even on loopback), so removing a browser from the registered list locks it out immediately!
+		if (rawToken && rawToken.length >= 16 && store.isTokenRevoked(hashToken(rawToken))) {
+			return {
+				authenticated: false,
+				via: null,
+				device: null,
+				gate_closed: true,
+				pairing_required: true,
+				revoked: true
 			}
 		}
 
@@ -332,18 +318,21 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 					current: true
 				},
 				gate_closed: isGated(),
-				pairing_required: false
+				pairing_required: false,
+				revoked: false
 			}
 		}
 
-		// Before any device has enrolled (gate open), remote browser can access freely OR enroll
-		if (!isGated()) {
+		// Before any device has enrolled (gate open), only allow unauthenticated open access when
+		// `allowOpenGate` is enabled (loopback default; non-loopback binds fail closed until paired!).
+		if (!isGated() && allowOpenGate) {
 			return {
 				authenticated: true,
 				via: 'open',
 				device: null,
 				gate_closed: false,
-				pairing_required: false
+				pairing_required: false,
+				revoked: false
 			}
 		}
 
@@ -352,16 +341,12 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 			via: null,
 			device: null,
 			gate_closed: true,
-			pairing_required: true
+			pairing_required: true,
+			revoked: false
 		}
 	}
 
 	function startPairing() {
-		if (corrupt) {
-			const err = new Error('Device registry is corrupted')
-			err.status = 503
-			throw err
-		}
 		const t = now()
 		codeIssuedAt = codeIssuedAt.filter((ts) => t - ts < PAIR_RATE_WINDOW_MS)
 		if (codeIssuedAt.length >= MAX_CODES_PER_WINDOW) {
@@ -412,24 +397,60 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 		}
 	}
 
-	function redeemPairingCode({ code, label, kind, userAgent = '', confirmImmediately = false }) {
-		if (corrupt) {
-			const err = new Error('Device registry is unavailable')
-			err.status = 503
+	function createEnrolledDeviceRecord({ label, kind, userAgent = '', t = now() }) {
+		const token = crypto.randomBytes(32).toString('hex')
+		const tokenHash = hashToken(token)
+		const allKnown = [
+			...store.listDevices(),
+			...Array.from(unconfirmedFirstPairs.values()).map((u) => u.device)
+		]
+		const resolvedLabel = normalizeLabel(label || inferBrowserLabel(userAgent), 'Device')
+		const resolvedKind = inferDeviceKind(kind, userAgent, resolvedLabel)
+		const iso = new Date(t).toISOString()
+		const device = {
+			id: crypto.randomBytes(8).toString('hex'),
+			label: resolvedLabel,
+			kind: resolvedKind,
+			color: pickNextColor(allKnown),
+			token_hash: tokenHash,
+			user_agent: String(userAgent || '').slice(0, 240),
+			created_at: iso,
+			last_seen_at: iso
+		}
+		return { token, tokenHash, device }
+	}
+
+	function redeemPairingCode({ code, label, kind, userAgent = '', confirmImmediately = false, clientIp = '' }) {
+		const t = now()
+		const ipKey = String(clientIp || 'unknown').trim() || 'unknown'
+		const ipArr = (failedRedemptionsByIp.get(ipKey) || []).filter((ts) => t - ts < PAIR_RATE_WINDOW_MS)
+		if (ipArr.length >= MAX_CODE_ATTEMPTS * 2) {
+			failedRedemptionsByIp.set(ipKey, ipArr)
+			const err = new Error('Too many failed pairing attempts from this client; try again later')
+			err.status = 429
 			throw err
 		}
-		const t = now()
 		failedRedemptionsAt = failedRedemptionsAt.filter((ts) => t - ts < PAIR_RATE_WINDOW_MS)
-		if (failedRedemptionsAt.length >= MAX_FAILED_PAIRS_PER_WINDOW) {
+		if (failedRedemptionsAt.length >= MAX_FAILED_PAIRS_PER_WINDOW * 5) {
 			const err = new Error('Too many failed pairing attempts; try again later')
 			err.status = 429
 			throw err
 		}
 
+		const recordFailure = () => {
+			failedRedemptionsAt.push(t)
+			ipArr.push(t)
+			if (!failedRedemptionsByIp.has(ipKey) && failedRedemptionsByIp.size >= 1024) {
+				const oldest = failedRedemptionsByIp.keys().next().value
+				if (oldest !== undefined) failedRedemptionsByIp.delete(oldest)
+			}
+			failedRedemptionsByIp.set(ipKey, ipArr)
+		}
+
 		prunePending()
 		const digits = String(code || '').replace(/\D/g, '')
 		if (!pending || digits.length !== 6) {
-			failedRedemptionsAt.push(t)
+			recordFailure()
 			const err = new Error('Invalid or expired pairing code')
 			err.status = 401
 			throw err
@@ -438,7 +459,7 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 		const ok = crypto.timingSafeEqual(Buffer.from(digits, 'utf8'), Buffer.from(pending.code, 'utf8'))
 		if (!ok) {
 			pending.attempts += 1
-			failedRedemptionsAt.push(t)
+			recordFailure()
 			if (pending.attempts >= MAX_CODE_ATTEMPTS) {
 				pending = null
 			}
@@ -450,27 +471,9 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 		// Valid single-use code! Void immediately.
 		pending = null
 
-		const token = crypto.randomBytes(32).toString('hex')
-		const tokenHash = hashToken(token)
-		const allKnown = [
-			...state.devices,
-			...Array.from(unconfirmedFirstPairs.values()).map((u) => u.device)
-		]
-		const resolvedLabel = normalizeLabel(label || inferBrowserLabel(userAgent), 'Device')
-		const resolvedKind = inferDeviceKind(kind, userAgent, resolvedLabel)
-		const device = {
-			id: crypto.randomBytes(8).toString('hex'),
-			label: resolvedLabel,
-			kind: resolvedKind,
-			color: pickNextColor(allKnown),
-			token_hash: tokenHash,
-			created_at: new Date(t).toISOString(),
-			last_seen_at: new Date(t).toISOString()
-		}
-
+		const { token, tokenHash, device } = createEnrolledDeviceRecord({ label, kind, userAgent, t })
 		const isFirstBrowserPair = !isGated() && !confirmImmediately
 		if (isFirstBrowserPair) {
-			// Ovis unconfirmed first-pair guard: keep gate open until cookie comes back
 			pruneUnconfirmed()
 			if (unconfirmedFirstPairs.size >= 8) {
 				const oldestKey = unconfirmedFirstPairs.keys().next().value
@@ -478,11 +481,10 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 			}
 			unconfirmedFirstPairs.set(tokenHash, { device, expiresAt: t + UNCONFIRMED_TTL_MS })
 		} else {
-			state.devices.push(device)
-			if (!state.gate_closed_at) {
-				state.gate_closed_at = new Date(t).toISOString()
+			store.insertDevice(device)
+			if (!store.getMeta('gate_closed_at')) {
+				store.setMeta('gate_closed_at', new Date(t).toISOString())
 			}
-			save()
 		}
 
 		return {
@@ -492,26 +494,41 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 		}
 	}
 
+	/**
+	 * Enrolls an already-authenticated local browser (e.g. Chrome on this host) as a first-class
+	 * named device in SQLite so it gets its own isolated device settings & revocable identity.
+	 * MUST only be called when `authenticateRequest(req).via === 'local'`.
+	 */
+	function enrollLocalBrowser({ label, kind, userAgent = '' } = {}) {
+		const t = now()
+		const { token, device } = createEnrolledDeviceRecord({ label, kind, userAgent, t })
+		store.insertDevice(device)
+		if (!store.getMeta('gate_closed_at')) {
+			store.setMeta('gate_closed_at', new Date(t).toISOString())
+		}
+		return {
+			token,
+			device: formatPublicDevice(device, device.id)
+		}
+	}
+
 	function listDevices(currentId = null) {
 		pruneUnconfirmed()
+		const devices = store.listDevices()
 		return {
 			gate_closed: isGated(),
-			gate_closed_at: state.gate_closed_at,
-			devices: state.devices.map((d) => formatPublicDevice(d, currentId))
+			gate_closed_at: store.getMeta('gate_closed_at'),
+			devices: devices.map((d) => formatPublicDevice(d, currentId))
 		}
 	}
 
 	function updateDevice(id, patch = {}) {
-		const device = state.devices.find((d) => d.id === id)
-		if (!device) return null
-		if (patch.label !== undefined) {
-			device.label = normalizeLabel(patch.label, device.label)
-		}
-		if (patch.color && DEVICE_COLORS.includes(patch.color)) {
-			device.color = patch.color
-		}
-		save()
-		return formatPublicDevice(device, null)
+		const existing = store.getDeviceById(id)
+		if (!existing) return null
+		const nextLabel = patch.label !== undefined ? normalizeLabel(patch.label, existing.label) : existing.label
+		const nextColor = patch.color && DEVICE_COLORS.includes(patch.color) ? patch.color : existing.color
+		store.updateDevice(id, { label: nextLabel, color: nextColor })
+		return formatPublicDevice({ ...existing, label: nextLabel, color: nextColor }, null)
 	}
 
 	function notifyRevoke(id) {
@@ -528,11 +545,12 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 	}
 
 	function revokeDevice(id) {
-		const idx = state.devices.findIndex((d) => d.id === id)
-		if (idx === -1) return false
-		state.devices.splice(idx, 1)
+		const removed = store.deleteDeviceAndRecordRevoked(id, new Date(now()).toISOString())
+		if (!removed) return false
 		// Keep gate_closed_at set once closed (Ovis one-way gate)
-		save()
+		if (!store.getMeta('gate_closed_at')) {
+			store.setMeta('gate_closed_at', new Date(now()).toISOString())
+		}
 		notifyRevoke(id)
 		return true
 	}
@@ -564,20 +582,38 @@ export function createDeviceRegistry({ filePath = defaultDevicesFile(), now = ()
 		return parts.join('; ')
 	}
 
-	load()
+	function buildClearCookieHeader(req) {
+		const isHttps =
+			String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase() === 'https' ||
+			Boolean(req?.socket?.encrypted)
+		const parts = [
+			`${DEVICE_COOKIE_NAME}=`,
+			'Path=/',
+			'HttpOnly',
+			'SameSite=Strict',
+			'Max-Age=0'
+		]
+		if (isHttps) parts.push('Secure')
+		return parts.join('; ')
+	}
 
 	return {
+		db: store,
 		authenticateRequest,
 		startPairing,
 		cancelPairing,
 		getPairingStatus,
 		redeemPairingCode,
+		enrollLocalBrowser,
 		listDevices,
 		updateDevice,
 		revokeDevice,
 		onRevoke,
 		buildCookieHeader,
+		buildClearCookieHeader,
 		isGated,
-		reload: load
+		close: () => {
+			if (ownsDb) store.close()
+		}
 	}
 }

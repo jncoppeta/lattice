@@ -32,8 +32,10 @@ import {
 
 const NATIVE_DRAG_OSC52_PROGRAMS = new Set(['opencode', 'codex']);
 
-export function usesNativeTuiSelection(program: string): boolean {
-	return NATIVE_DRAG_OSC52_PROGRAMS.has(String(program || '').trim().toLowerCase());
+export function usesNativeTuiSelection(program: string, codexNative = true): boolean {
+	const norm = String(program || '').trim().toLowerCase();
+	if (norm === 'codex') return codexNative;
+	return NATIVE_DRAG_OSC52_PROGRAMS.has(norm);
 }
 
 export { encodeSgrMouseClick };
@@ -52,6 +54,7 @@ interface ClickKeys {
 
 export interface TuiMouseSelectionOptions {
 	getProgram: () => string;
+	codexNativeDrag?: () => boolean;
 	sendInput?: (data: string) => void;
 	autoCopy?: boolean;
 	onCopyFeedback?: (copied: boolean, text: string) => void;
@@ -173,20 +176,21 @@ export function attachTuiMouseSelection(
 
 	const fulfillOsc52 = async (text: string): Promise<boolean> => {
 		if (!text) return false;
-		if (pendingOsc52) {
-			const reserved = pendingOsc52;
-			pendingOsc52 = null;
-			clearTimeout(reserved.timer);
-			reserved.resolve(text);
-			const ok = await reserved.writePromise;
-			if (ok) {
-				opts.onCopyFeedback?.(true, text);
-				return true;
-			}
+		// Only write OSC 52 clipboard payloads in response to an active user selection/copy gesture
+		// (prevents unsolicited paste-jacking from untrusted terminal output).
+		if (!pendingOsc52) return false;
+		const reserved = pendingOsc52;
+		pendingOsc52 = null;
+		clearTimeout(reserved.timer);
+		reserved.resolve(text);
+		const ok = await reserved.writePromise;
+		if (ok) {
+			opts.onCopyFeedback?.(true, text);
+			return true;
 		}
-		const ok = await copyToClipboard(text);
-		opts.onCopyFeedback?.(ok, text);
-		return ok;
+		const fallbackOk = await copyToClipboard(text);
+		opts.onCopyFeedback?.(fallbackOk, text);
+		return fallbackOk;
 	};
 
 	const screenRect = () => {
@@ -392,7 +396,8 @@ export function attachTuiMouseSelection(
 		// OpenCode and Codex implement native panel-aware drag selection + clickable UI + OSC 52 copy.
 		// Pass plain left-click & drag straight through to xterm's SGR mouse reporter; Shift+drag
 		// (Option+drag on macOS) remains an override for raw xterm selection.
-		if (reporting && usesNativeTuiSelection(program) && !event.shiftKey && !event.altKey) {
+		const codexNative = opts.codexNativeDrag ? opts.codexNativeDrag() : true;
+		if (reporting && usesNativeTuiSelection(program, codexNative) && !event.shiftKey && !event.altKey) {
 			if (term.hasSelection()) term.clearSelection();
 			nativeProgramPress = { anchor, moved: false };
 			return;

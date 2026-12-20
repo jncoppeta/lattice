@@ -389,6 +389,56 @@ test('usage-metrics invalidates immediately on auth file change, handles timer j
 	}
 })
 
+test('claudeProvider detects Console/API-key sign-in from ~/.claude.json when .credentials.json is empty', async () => {
+	const home = makeTempHome()
+	const binDir = path.join(home, 'bin')
+	fs.mkdirSync(binDir, { recursive: true })
+	fs.writeFileSync(path.join(binDir, 'claude'), '#!/bin/sh\n', { mode: 0o755 })
+	fs.mkdirSync(path.join(home, '.claude'), { recursive: true })
+	fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '{}')
+	fs.writeFileSync(
+		path.join(home, '.claude.json'),
+		JSON.stringify({
+			primaryApiKey: 'sk-ant-api03-test-placeholder-key',
+			oauthAccount: {
+				accountUuid: '59343fe7-8b94-4d4e-a99e-7c7a1b98f681',
+				emailAddress: 'console-user@example.com',
+				billingType: 'prepaid'
+			}
+		})
+	)
+
+	try {
+		const svc = createUsageService({
+			ctx: {
+				home,
+				platform: 'linux',
+				env: { HOME: home, PATH: binDir },
+				now: () => Date.now(),
+				findBinary(name) {
+					const p = path.join(binDir, name)
+					return fs.existsSync(p) ? p : null
+				},
+				async run() {
+					return null
+				},
+				async fetch() {
+					throw new Error('should not hit oauth/usage for api_key auth')
+				}
+			}
+		})
+		const rep = await svc.report(true)
+		const cl = rep.providers.find((p) => p.id === 'claude')
+		assert.ok(cl, 'Claude Console API-key sign-in should appear in signed-in providers')
+		assert.equal(cl.account, 'console-user@example.com')
+		assert.equal(cl.plan, 'API · prepaid')
+		assert.equal(cl.problem, null)
+		assert.equal(rep.installed_harnesses.find((h) => h.id === 'claude')?.has_usage, true)
+	} finally {
+		fs.rmSync(home, { recursive: true, force: true })
+	}
+})
+
 test('usage-format pickGlanceWindow selects session vs week accurately and formats problems', () => {
 	const wins = [
 		{ kind: 'session', scope: null, used_percent: 0, resets_at: null, starts_at: null },

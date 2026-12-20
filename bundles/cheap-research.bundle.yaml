@@ -59,8 +59,8 @@ escalation_policy:
 roles:
   researcher:
     description: Fast, low-cost read-only researcher using Gemini 4 Hydrogen on low effort.
-    harness: CPE
-    model: gcp.gemini-4-hydrogen
+    harness: auto
+    model: auto
     reasoning_effort: low
     instructions: |
       Perform fast, focused, read-only reconnaissance on your assigned angle.
@@ -76,8 +76,8 @@ roles:
 
   summarizer:
     description: Synthesizes all 3 parallel research reports into one concise, evidence-backed brief using Gemini 4 Neon on medium effort.
-    harness: CPE
-    model: gcp.gemini-4-neon
+    harness: auto
+    model: auto
     reasoning_effort: medium
     instructions: |
       Combine the 3 independent researcher reports into a single, crisp, scannable

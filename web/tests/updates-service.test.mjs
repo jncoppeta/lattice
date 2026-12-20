@@ -1,0 +1,248 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {
+	buildUpdateNotices,
+	compareSemver,
+	createUpdatesService,
+	detectJustUpdated,
+	evaluateWebUpdateSafety,
+	normalizeGitHubRepo,
+	parseCliVersion,
+	parseSemver,
+	pickLatestSemverTag
+} from '../updates-service.mjs'
+
+test('semver parsing, comparison, CLI version, GitHub slug, and tag picking', () => {
+	assert.deepEqual(parseSemver('v1.2.3'), { major: 1, minor: 2, patch: 3, prerelease: '' })
+	assert.equal(compareSemver('0.2.0', '0.1.9') > 0, true)
+	assert.equal(compareSemver('0.1.0', '0.1.0'), 0)
+	assert.equal(compareSemver('0.2.0-rc.1', '0.2.0') < 0, true)
+
+	assert.deepEqual(parseCliVersion('lattice 0.3.1 (deadbee)'), {
+		version: '0.3.1',
+		revision: 'deadbee',
+		raw: 'lattice 0.3.1 (deadbee)'
+	})
+	assert.equal(normalizeGitHubRepo('https://github.com/jncoppeta/lattice.git'), 'jncoppeta/lattice')
+	assert.equal(normalizeGitHubRepo('git@github.com:jncoppeta/lattice.git'), 'jncoppeta/lattice')
+
+	const tags = [
+		'1111111111111111111111111111111111111111\trefs/tags/v0.1.0',
+		'2222222222222222222222222222222222222222\trefs/tags/v0.3.2',
+		'3333333333333333333333333333333333333333\trefs/tags/v0.3.2^{}',
+		'4444444444444444444444444444444444444444\trefs/tags/v0.2.9'
+	].join('\n')
+	assert.equal(pickLatestSemverTag(tags), '0.3.2')
+})
+
+test('evaluateWebUpdateSafety enforces Ovis clean main-branch invariants', () => {
+	assert.deepEqual(evaluateWebUpdateSafety({ isGitRepo: true, branch: 'main', dirty: false }), {
+		canAutoUpdate: true,
+		blockedReason: null
+	})
+	const dirty = evaluateWebUpdateSafety({ isGitRepo: true, branch: 'main', dirty: true })
+	assert.equal(dirty.canAutoUpdate, false)
+	assert.match(dirty.blockedReason || '', /uncommitted changes/i)
+
+	const nonMain = evaluateWebUpdateSafety({ isGitRepo: true, branch: 'feat/test', dirty: false })
+	assert.equal(nonMain.canAutoUpdate, false)
+	assert.match(nonMain.blockedReason || '', /main branch/i)
+
+	const nonGit = evaluateWebUpdateSafety({ isGitRepo: false, branch: null, dirty: false })
+	assert.equal(nonGit.canAutoUpdate, false)
+})
+
+test('detectJustUpdated and buildUpdateNotices track unread and ack state', () => {
+	const notices = detectJustUpdated(
+		{ lastWebVersion: '0.1.0', lastWebRevision: 'aaaa111', lastCliVersion: '0.1.0' },
+		{ version: '0.1.0', revision: 'bbbb222' },
+		{ version: '0.2.0', revision: null },
+		'2026-12-19T20:00:00Z'
+	)
+	assert.equal(notices.length, 2)
+	assert.match(notices[0].title, /Lattice Web UI was updated/)
+	assert.match(notices[1].title, /Lattice CLI was updated/)
+
+	const built = buildUpdateNotices({
+		web: {
+			currentVersion: '0.1.0',
+			latestVersion: '0.1.0',
+			latestRevision: 'cccc333',
+			updateAvailable: true,
+			canAutoUpdate: true,
+			checkedAt: '2026-12-19T20:00:00Z'
+		},
+		cli: {
+			currentVersion: '0.2.0',
+			latestVersion: '0.2.0',
+			updateAvailable: false
+		},
+		recentNotices: notices,
+		ackedKeys: [notices[0].key]
+	})
+	assert.equal(built.length, 3)
+	assert.equal(built[0].kind, 'update_available')
+	assert.equal(built[0].unread, true)
+	assert.equal(built.find((n) => n.key === notices[0].key)?.unread, false)
+	assert.equal(built.find((n) => n.key === notices[1].key)?.unread, true)
+
+	// Duplicate persisted notices with different mtime keys but identical component+title collapse to one
+	const deduped = buildUpdateNotices({
+		web: { currentVersion: '0.1.0', latestVersion: '0.1.0', updateAvailable: false },
+		cli: { currentVersion: '0.1.0', latestVersion: '0.1.0', updateAvailable: false },
+		recentNotices: [
+			{ key: 'just_updated:cli:0.1.0:100', kind: 'just_updated', component: 'cli', title: 'Lattice CLI was updated to v0.1.0', detail: 'Updated from v0.1.0.' },
+			{ key: 'just_updated:cli:0.1.0:200', kind: 'just_updated', component: 'cli', title: 'Lattice CLI was updated to v0.1.0', detail: 'Updated from v0.1.0.' },
+			{ key: 'just_updated:cli:0.1.0:300', kind: 'just_updated', component: 'cli', title: 'Lattice CLI was updated to v0.1.0', detail: 'Updated from v0.1.0.' }
+		],
+		ackedKeys: []
+	})
+	assert.equal(deduped.length, 1)
+})
+
+test('createUpdatesService detects behind/ahead commits, blocks dirty install, and runs clean auto-update', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-updates-test-'))
+	const webDir = path.join(tmpDir, 'web')
+	fs.mkdirSync(webDir, { recursive: true })
+	fs.writeFileSync(path.join(webDir, 'package.json'), JSON.stringify({ version: '0.1.0' }))
+	const stateFile = path.join(tmpDir, 'update-state.json')
+
+	let dirty = true
+	let headSha = '1111111111111111111111111111111111111111'
+	let remoteMainSha = '2222222222222222222222222222222222222222'
+	let remoteIsAncestor = false
+	let restarted = false
+	const ran = []
+
+	const execCmd = async (cmd, args) => {
+		ran.push(`${cmd} ${args.join(' ')}`)
+		if (cmd === 'git' && args[0] === 'rev-parse') return { stdout: `${headSha}\n`, stderr: '' }
+		if (cmd === 'git' && args[0] === 'branch') return { stdout: 'main\n', stderr: '' }
+		if (cmd === 'git' && args[0] === 'status') return { stdout: dirty ? ' M foo.ts\n' : '', stderr: '' }
+		if (cmd === 'git' && args[0] === 'remote') {
+			return { stdout: 'https://github.com/jncoppeta/lattice.git\n', stderr: '' }
+		}
+		if (cmd === 'git' && args[0] === 'ls-remote' && args[1] === 'origin') {
+			return { stdout: `${remoteMainSha}\trefs/heads/main\n`, stderr: '' }
+		}
+		if (cmd === 'git' && args[0] === 'ls-remote' && args[1] === '--tags') {
+			return { stdout: '', stderr: '' }
+		}
+		if (cmd === 'git' && args[0] === 'merge-base') {
+			if (remoteIsAncestor) return { stdout: '', stderr: '' }
+			throw new Error('not ancestor')
+		}
+		if (cmd === 'git' && args[0] === 'pull') {
+			headSha = remoteMainSha
+			return { stdout: 'Fast-forward\n', stderr: '' }
+		}
+		if (cmd === 'git' && args[0] === 'diff') return { stdout: '', stderr: '' }
+		if (cmd === 'npm' && args[0] === 'run' && args[1] === 'build') return { stdout: 'built\n', stderr: '' }
+		if (cmd === 'lattice' && args[0] === '--version') return { stdout: 'lattice 0.1.0\n', stderr: '' }
+		throw new Error(`unexpected cmd: ${cmd} ${args.join(' ')}`)
+	}
+
+	const svc = createUpdatesService({
+		stateFile,
+		repoDir: tmpDir,
+		webDir,
+		resolveCliBinary: () => 'lattice',
+		dispatchRpc: async () => {
+			throw new Error('Method not found: system.update.status')
+		},
+		execCmd,
+		onRestart: () => {
+			restarted = true
+		}
+	})
+
+	// 1. Dirty repo sees update available, but blocks auto-install with 409
+	const snap1 = await svc.check({ force: true })
+	assert.equal(snap1.web.updateAvailable, true)
+	assert.equal(snap1.web.canAutoUpdate, false)
+	assert.equal(snap1.unreadCount, 1)
+
+	const blockedRes = await svc.install({ target: 'web' })
+	assert.equal(blockedRes.ok, false)
+	assert.equal(blockedRes.status, 409)
+
+	// 2. Ack clears unread count
+	const acked = svc.ack({})
+	assert.equal(acked.unreadCount, 0)
+
+	// 3. Unpushed local commits ahead of origin/main should NOT falsely claim updateAvailable
+	remoteIsAncestor = true
+	const aheadSnap = await svc.check({ force: true })
+	assert.equal(aheadSnap.web.updateAvailable, false)
+
+	// 4. Clean main behind origin/main succeeds through pull -> build -> restart
+	remoteIsAncestor = false
+	dirty = false
+	const okRes = await svc.install({ target: 'web' })
+	assert.equal(okRes.ok, true)
+	assert.equal(okRes.status, 202)
+	await new Promise((r) => setTimeout(r, 30))
+	assert.equal(restarted, true)
+	assert.ok(ran.some((c) => c === 'git pull --ff-only origin main'))
+	assert.ok(ran.some((c) => c === 'npm run build'))
+
+	// 5. Next boot detects new revision and surfaces "just updated" unread notice
+	const snapAfter = await svc.check({ force: true })
+	assert.equal(snapAfter.web.updateAvailable, false)
+	assert.ok(snapAfter.notices.some((n) => n.kind === 'just_updated' && n.component === 'web' && n.unread))
+
+	fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('createUpdatesService integrates daemon system.update.* RPCs when supported', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-updates-cli-rpc-'))
+	const webDir = path.join(tmpDir, 'web')
+	fs.mkdirSync(webDir, { recursive: true })
+	fs.writeFileSync(path.join(webDir, 'package.json'), JSON.stringify({ version: '0.1.0' }))
+
+	let installedViaRpc = false
+	const svc = createUpdatesService({
+		stateFile: path.join(tmpDir, 'update-state.json'),
+		repoDir: tmpDir,
+		webDir,
+		execCmd: async (cmd, args) => {
+			if (cmd === 'lattice' && args[0] === '--version') return { stdout: 'lattice 0.1.0\n', stderr: '' }
+			throw new Error('not a git repo')
+		},
+		dispatchRpc: async (method) => {
+			if (method === 'system.update.check' || method === 'system.update.status') {
+				return {
+					current_version: '0.1.0',
+					latest_version: '0.2.0',
+					current_revision: '01a980a',
+					latest_revision: '9999999',
+					available: true,
+					phase: 'update_available',
+					source: 'github_release',
+					release_url: 'https://github.com/jncoppeta/lattice/releases/tag/v0.2.0',
+					rollback_available: false
+				}
+			}
+			if (method === 'system.update.install') {
+				installedViaRpc = true
+				return { ok: true, upgraded_to: '0.2.0' }
+			}
+			throw new Error(`unexpected rpc ${method}`)
+		}
+	})
+
+	const snap = await svc.check({ force: true })
+	assert.equal(snap.cli.updateAvailable, true)
+	assert.equal(snap.cli.latestVersion, '0.2.0')
+	assert.equal(snap.cli.canAutoUpdate, true)
+	assert.equal(snap.cli.rpcSupported, true)
+
+	const res = await svc.install({ target: 'cli' })
+	assert.equal(res.ok, true)
+	assert.equal(installedViaRpc, true)
+
+	fs.rmSync(tmpDir, { recursive: true, force: true })
+})

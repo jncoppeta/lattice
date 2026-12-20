@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use lattice_core::utc::UtcDateTime;
 
@@ -16,29 +17,61 @@ use lattice_core::domain::{
     DeliveryStatus, DurableMessage, HarnessProfile, InferenceEndpoint, MessageType, Part,
     resolve_harness_profile,
 };
-use lattice_core::validate::SchemaRegistry;
+use lattice_core::validate::{SchemaRegistry, parse_yaml_1_2};
 use lattice_core::{PROTOCOL_VERSION, STORAGE_SCHEMA_VERSION, sha256_hex};
+use lattice_ipc::tls::{
+    MtlsDiscovery, build_mtls_server_config, default_tls_dir, load_mtls_discovery,
+    load_server_pem_triplet, mtls_env_enabled, mtls_env_required, pqc_env_required,
+    remove_mtls_discovery, write_mtls_discovery,
+};
+use lattice_ipc::x509::{CertMeta, CertRole, inspect_cert_pem, validate_mtls_bundle};
 use lattice_ipc::{
     ERR_BUNDLE_VALIDATION_FAILED, ERR_CONFLICT, ERR_FORBIDDEN_SCOPE, ERR_INVALID_PARAMS,
-    ERR_METHOD_NOT_FOUND, ERR_NOT_FOUND, ERR_PARSE, ERR_PAYLOAD_TOO_LARGE, ERR_UNAUTHENTICATED,
-    ERR_VERSION_IMMUTABLE, MAX_JSONRPC_LINE_BYTES, jsonrpc_err, jsonrpc_ok, verify_same_user_peer,
+    ERR_METHOD_NOT_FOUND, ERR_NOT_FOUND, ERR_PARSE, ERR_PAYLOAD_TOO_LARGE, ERR_SEAT_TOKEN_REVOKED,
+    ERR_UNAUTHENTICATED, ERR_VERSION_IMMUTABLE, MAX_JSONRPC_LINE_BYTES, jsonrpc_err, jsonrpc_ok,
+    verify_same_user_peer,
 };
-use lattice_pty::{PtyManager, PtySpawnSpec, spawn_pty_socket_server};
+use lattice_pty::{PtyManager, PtySpawnSpec, spawn_pty_socket_server, spawn_pty_tls_server};
 use lattice_runtime::{
-    EvalError, ExecutionEngine, GuardrailDecision, OrchestratorSeat, RuntimeError,
-    run_local_evaluation, suggest_bundles, verify_bundle_mutation_guardrails,
+    AdapterInvokeRequest, EvalError, EvalLoopStartRequest, EvalRunner, EvaluatorSpec,
+    ExecutionEngine, FederationClient, GuardrailDecision, LoopRuntimeContext,
+    LoopSupervisorHandle, MultiMachineTraceCollector, MultiMachineTraceQuery, OrchestratorSeat,
+    RuntimeError, collect_multimachine_queue_overview, collect_multimachine_resource_overview,
+    invoke_api_adapter, rpc_peer, run_local_evaluation, suggest_bundles, validate_watch_path,
+    verify_bundle_mutation_guardrails,
+};
+use lattice_storage::adapter_store::normalize_adapter_name;
+use lattice_storage::loop_store::{
+    NATIVE_LOOP_KINDS, WEBHOOK_AUTH_FORMATS, WEBHOOK_AUTH_MODES, normalize_flow_name,
+    normalize_loop_name, normalize_webhook_slug,
+};
+use lattice_storage::queue_store::{
+    MAX_QUEUES_PER_SEAT, WorkQueuePullOptions, normalize_queue_name,
 };
 use lattice_storage::{
-    CronScheduleInput, MemoryInput, MemoryStore, Storage, StorageError,
+    AgentMessageEnqueueInput, AnnotationQueueInput, ApiAdapterUpsertInput, CronScheduleInput,
+    EvalDatasetCreateInput, EvalDatasetItemInput, EvalDatasetItemUpdateInput, EvalJobConfigInput,
+    EvalJudgeFallbackEntry, EvalTargetInput, EvalTemplateInput, FlowSpec, FlowUpsertInput,
+    MESH_POLICY_STORAGE_KEY, MemoryInput, MemoryStore, MeshRbacPolicy, NativeLoopConfig,
+    NativeLoopUpsertInput, ScoreConfigInput,
+    ScoreFilter, ScoreUpsertInput, SeatScope, Storage, StorageError, VaultSecretWriteInput,
+    WebhookUpsertInput, WorkQueueConfig, WorkQueueCreateInput, WorkQueuePushInput,
+    adapter_owns_namespace, can_adapter_access_queue, canonical_seat_slug,
+    is_internal_eval_judge_span, normalize_decision_mode, seat_id_matches,
 };
 use serde_json::{Value, json};
 
 pub mod cli;
 mod session;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+pub mod trace_bridge;
+pub mod updater;
+pub mod webhook_server;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::sync::{RwLock, watch};
+use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub const EXAMPLE_BUNDLES: &[(&str, &str)] = &[
     (
@@ -187,6 +220,322 @@ pub fn resolve_transport(
     }
 }
 
+/// Optional strict TLS 1.3 mTLS configuration for `RunningDaemon` / `lattice daemon start`.
+#[derive(Debug, Clone, Default)]
+pub struct DaemonMtlsOptions {
+    pub enabled: bool,
+    pub required: bool,
+    pub tls_dir: Option<PathBuf>,
+    pub tls_ca: Option<PathBuf>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub tls_vault_ca: Option<String>,
+    pub tls_vault_cert: Option<String>,
+    pub tls_vault_key: Option<String>,
+    pub control_tls_port: u16,
+    pub pty_tls_port: u16,
+}
+
+/// Live mTLS runtime state & hot-reload channels stored on `DaemonState`.
+pub struct DaemonMtlsState {
+    pub enabled: bool,
+    pub required: bool,
+    pub active_unix_sockets: bool,
+    pub control_tls_port: Option<u16>,
+    pub pty_tls_port: Option<u16>,
+    pub tls_dir: PathBuf,
+    pub ca_fingerprint_sha256: Option<String>,
+    pub server_cert_meta: Option<CertMeta>,
+    pub last_reloaded_at: Option<String>,
+    pub config: DaemonMtlsOptions,
+    pub control_acceptor_tx: Option<watch::Sender<Arc<TlsAcceptor>>>,
+    pub pty_acceptor_tx: Option<watch::Sender<Arc<TlsAcceptor>>>,
+}
+
+impl Default for DaemonMtlsState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            required: false,
+            active_unix_sockets: true,
+            control_tls_port: None,
+            pty_tls_port: None,
+            tls_dir: default_tls_dir(),
+            ca_fingerprint_sha256: None,
+            server_cert_meta: None,
+            last_reloaded_at: None,
+            config: DaemonMtlsOptions::default(),
+            control_acceptor_tx: None,
+            pty_acceptor_tx: None,
+        }
+    }
+}
+
+impl DaemonMtlsState {
+    pub fn to_status_json(&self) -> Value {
+        let control_addr = self
+            .control_tls_port
+            .map(|p| format!("127.0.0.1:{p}"));
+        let pty_addr = self.pty_tls_port.map(|p| format!("127.0.0.1:{p}"));
+        let server_fp = self
+            .server_cert_meta
+            .as_ref()
+            .map(|m| m.fingerprint_sha256.clone());
+        json!({
+            "enabled": self.enabled,
+            "required": self.required,
+            "min_tls_version": "1.3",
+            "control_addr": control_addr,
+            "pty_addr": pty_addr,
+            "control_tls_port": self.control_tls_port,
+            "pty_tls_port": self.pty_tls_port,
+            "tls_dir": self.tls_dir.display().to_string(),
+            "server_cert_meta": self.server_cert_meta,
+            "ca_fingerprint_sha256": self.ca_fingerprint_sha256,
+            "server_fingerprint_sha256": server_fp,
+            "server_name": "localhost",
+            "active_unix_sockets": self.active_unix_sockets,
+            "last_reloaded_at": self.last_reloaded_at,
+            "pqc": {
+                "preferred_group": lattice_ipc::tls::PQC_PREFERRED_KX_GROUP,
+                "required": lattice_ipc::tls::pqc_env_required(),
+                "ciphers": [
+                    "TLS_AES_256_GCM_SHA384",
+                    "TLS_CHACHA20_POLY1305_SHA256"
+                ],
+            },
+        })
+    }
+
+    pub fn to_compact_json(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "required": self.required,
+            "control_addr": self.control_tls_port.map(|p| format!("127.0.0.1:{p}")),
+            "pty_addr": self.pty_tls_port.map(|p| format!("127.0.0.1:{p}")),
+            "active_unix_sockets": self.active_unix_sockets,
+            "ca_fingerprint_sha256": self.ca_fingerprint_sha256,
+            "server_fingerprint_sha256": self
+                .server_cert_meta
+                .as_ref()
+                .map(|m| m.fingerprint_sha256.clone()),
+            "last_reloaded_at": self.last_reloaded_at,
+        })
+    }
+}
+
+const MAX_DAEMON_PEM_BYTES: u64 = 256 * 1024;
+
+fn validate_tls_bind_port(label: &str, port: u16) -> Result<u16, String> {
+    if port == 0 {
+        return Ok(0);
+    }
+    if port == 22 {
+        return Err(format!(
+            "{label}: port 22 is a privileged SSH port and cannot be used"
+        ));
+    }
+    if port < 1024 {
+        return Err(format!(
+            "{label}: port {port} is a privileged port (< 1024); choose 0 or >= 1024"
+        ));
+    }
+    Ok(port)
+}
+
+fn read_regular_pem_file_capped(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to read symlink: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_DAEMON_PEM_BYTES {
+        return Err(format!(
+            "PEM file {} exceeds maximum size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_DAEMON_PEM_BYTES
+        ));
+    }
+    fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
+}
+
+fn remove_path_no_symlink(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_dir()
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn resolve_effective_mtls_options(
+    store: &Storage,
+    opts: &DaemonMtlsOptions,
+) -> DaemonMtlsOptions {
+    let settings = store.load_settings().unwrap_or_else(|_| json!({}));
+    let settings_enabled = settings["mtls_enabled"].as_bool().unwrap_or(false);
+    let settings_required = settings["mtls_required"].as_bool().unwrap_or(false);
+    let opt_str = |k: &str| -> Option<String> {
+        settings
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+
+    let required = opts.required || mtls_env_required() || settings_required;
+    let enabled = required || opts.enabled || mtls_env_enabled() || settings_enabled;
+    let tls_dir = opts
+        .tls_dir
+        .clone()
+        .or_else(|| opt_str("mtls_tls_dir").map(PathBuf::from));
+    let tls_vault_ca = opts
+        .tls_vault_ca
+        .clone()
+        .or_else(|| opt_str("mtls_vault_ca"));
+    let tls_vault_cert = opts
+        .tls_vault_cert
+        .clone()
+        .or_else(|| opt_str("mtls_vault_cert"));
+    let tls_vault_key = opts
+        .tls_vault_key
+        .clone()
+        .or_else(|| opt_str("mtls_vault_key"));
+
+    DaemonMtlsOptions {
+        enabled,
+        required,
+        tls_dir,
+        tls_ca: opts.tls_ca.clone(),
+        tls_cert: opts.tls_cert.clone(),
+        tls_key: opts.tls_key.clone(),
+        tls_vault_ca,
+        tls_vault_cert,
+        tls_vault_key,
+        control_tls_port: opts.control_tls_port,
+        pty_tls_port: opts.pty_tls_port,
+    }
+}
+
+fn load_daemon_mtls_acceptor(
+    store: &Storage,
+    cfg: &DaemonMtlsOptions,
+) -> Result<(Arc<TlsAcceptor>, CertMeta, CertMeta, PathBuf), String> {
+    let effective_dir = cfg.tls_dir.clone().unwrap_or_else(default_tls_dir);
+
+    let has_custom_source = cfg.tls_ca.is_some()
+        || cfg.tls_cert.is_some()
+        || cfg.tls_key.is_some()
+        || cfg.tls_vault_ca.is_some()
+        || cfg.tls_vault_cert.is_some()
+        || cfg.tls_vault_key.is_some();
+
+    let (ca_pem, cert_pem, key_pem): (Vec<u8>, Vec<u8>, Zeroizing<Vec<u8>>) =
+        if !has_custom_source {
+            load_server_pem_triplet(Some(&effective_dir), "daemon")?
+        } else {
+            let env_path = |name: &str| -> Option<PathBuf> {
+                std::env::var(name)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            };
+            let ca = if let Some(ref sec) = cfg.tls_vault_ca {
+                store
+                    .vault_decrypt_internal_only(sec)
+                    .map_err(|e| format!("failed to load CA from Vault secret '{sec}': {e}"))?
+                    .to_vec()
+            } else {
+                let p = cfg
+                    .tls_ca
+                    .clone()
+                    .or_else(|| env_path("LATTICE_TLS_CA"))
+                    .unwrap_or_else(|| effective_dir.join("ca.crt"));
+                read_regular_pem_file_capped(&p)?
+            };
+
+            let cert = if let Some(ref sec) = cfg.tls_vault_cert {
+                store
+                    .vault_decrypt_internal_only(sec)
+                    .map_err(|e| format!("failed to load server cert from Vault secret '{sec}': {e}"))?
+                    .to_vec()
+            } else {
+                let p = cfg
+                    .tls_cert
+                    .clone()
+                    .or_else(|| env_path("LATTICE_TLS_CERT"))
+                    .unwrap_or_else(|| effective_dir.join("daemon.crt"));
+                read_regular_pem_file_capped(&p)?
+            };
+
+            let key = if let Some(ref sec) = cfg.tls_vault_key {
+                store
+                    .vault_decrypt_internal_only(sec)
+                    .map_err(|e| format!("failed to load server key from Vault secret '{sec}': {e}"))?
+            } else {
+                let p = cfg
+                    .tls_key
+                    .clone()
+                    .or_else(|| env_path("LATTICE_TLS_KEY"))
+                    .unwrap_or_else(|| effective_dir.join("daemon.key"));
+                Zeroizing::new(read_regular_pem_file_capped(&p)?)
+            };
+            (ca, cert, key)
+        };
+
+    let ca_str = std::str::from_utf8(&ca_pem)
+        .map_err(|_| "CA PEM is not valid UTF-8".to_string())?;
+    let cert_str = std::str::from_utf8(&cert_pem)
+        .map_err(|_| "server certificate PEM is not valid UTF-8".to_string())?;
+    let key_str = Zeroizing::new(
+        String::from_utf8(key_pem.to_vec())
+            .map_err(|_| "server private key PEM is not valid UTF-8".to_string())?,
+    );
+
+    let ca_meta = inspect_cert_pem(ca_str)?;
+    let server_meta = validate_mtls_bundle(ca_str, cert_str, &key_str, CertRole::Server)?;
+    let server_cfg = build_mtls_server_config(&ca_pem, &cert_pem, &key_pem)?;
+    Ok((
+        Arc::new(TlsAcceptor::from(server_cfg)),
+        ca_meta,
+        server_meta,
+        effective_dir,
+    ))
+}
+
+fn build_mtls_discovery_manifest(
+    runtime_dir: &Path,
+    required: bool,
+    control_tls_port: u16,
+    pty_tls_port: u16,
+    ca_fingerprint_sha256: &str,
+    server_meta: &CertMeta,
+) -> MtlsDiscovery {
+    let existing_web_port = load_mtls_discovery(runtime_dir).and_then(|d| d.web_mtls_port);
+    MtlsDiscovery {
+        version: 1,
+        enabled: true,
+        required,
+        pqc_required: pqc_env_required(),
+        min_tls_version: "1.3".to_string(),
+        bind: "127.0.0.1".to_string(),
+        control_tls_port,
+        pty_tls_port,
+        web_mtls_port: existing_web_port,
+        unix_sockets_enabled: !required,
+        ca_fingerprint_sha256: ca_fingerprint_sha256.to_string(),
+        daemon_cert_fingerprint_sha256: server_meta.fingerprint_sha256.clone(),
+        daemon_cert_not_after: server_meta.not_after_rfc3339.clone(),
+        pid: std::process::id(),
+        updated_at: now_rfc3339(),
+    }
+}
+
 #[derive(Clone)]
 pub struct DaemonState {
     pub control_token: String,
@@ -199,6 +548,14 @@ pub struct DaemonState {
     pub runtime_dir: PathBuf,
     pub started_at: String,
     pub transport: Arc<Mutex<TransportStatus>>,
+    pub trace_bridge: Arc<trace_bridge::TraceBridgeRuntime>,
+    pub updater: Arc<updater::UpdaterRuntime>,
+    pub eval_runner: EvalRunner,
+    pub queue_notify: Arc<tokio::sync::Notify>,
+    pub federation: FederationClient,
+    pub loop_supervisor: LoopSupervisorHandle,
+    pub webhook_runtime: Arc<Mutex<Option<Arc<webhook_server::WebhookRuntime>>>>,
+    pub mtls_state: Arc<RwLock<DaemonMtlsState>>,
 }
 
 enum ClientRole {
@@ -213,33 +570,178 @@ pub const HOTWASH_BUNDLE_YAML: &str =
 pub struct RunningDaemon {
     pub state: DaemonState,
     shutdown_tx: watch::Sender<bool>,
-    control_task: tokio::task::JoinHandle<()>,
-    pty_task: tokio::task::JoinHandle<()>,
+    control_task: Option<tokio::task::JoinHandle<()>>,
+    pty_task: Option<tokio::task::JoinHandle<()>>,
+    control_tls_task: Option<tokio::task::JoinHandle<()>>,
+    pty_tls_task: Option<tokio::task::JoinHandle<()>>,
+    webhook_task: Option<tokio::task::JoinHandle<()>>,
     cron_task: tokio::task::JoinHandle<()>,
+    otlp_task: tokio::task::JoinHandle<()>,
+}
+
+struct PendingWebhookBind {
+    preferred_port: Option<u16>,
+    bind_host: Option<String>,
+    shutdown_rx: watch::Receiver<bool>,
+    strict_port_error: bool,
 }
 
 impl RunningDaemon {
     pub fn start(data_dir: &Path, runtime_dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let (mut daemon, pending_wh) = Self::start_core(
+            data_dir,
+            runtime_dir,
+            DaemonMtlsOptions::default(),
+            Some(0),
+            false,
+            false,
+        )?;
+        if let Some(wh) = pending_wh {
+            let store = daemon.state.store.clone();
+            let qn = daemon.state.queue_notify.clone();
+            let fed = daemon.state.federation.clone();
+            let slot = daemon.state.webhook_runtime.clone();
+            let wh_handle = tokio::spawn(async move {
+                if let Ok((rt, inner_handle)) = webhook_server::spawn_webhook_ingest_server(
+                    store,
+                    qn,
+                    fed,
+                    wh.preferred_port,
+                    wh.bind_host,
+                    wh.shutdown_rx,
+                )
+                .await
+                {
+                    *slot.lock().unwrap() = Some(rt);
+                    let _ = inner_handle.await;
+                }
+            });
+            daemon.webhook_task = Some(wh_handle);
+        }
+        Ok(daemon)
+    }
+
+    pub async fn start_with_options(
+        data_dir: &Path,
+        runtime_dir: &Path,
+        mtls_opts: DaemonMtlsOptions,
+        webhook_port: Option<u16>,
+        disable_webhooks: bool,
+        tui_only: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let (mut daemon, pending_wh) = Self::start_core(
+            data_dir,
+            runtime_dir,
+            mtls_opts,
+            webhook_port,
+            disable_webhooks,
+            tui_only,
+        )?;
+        if let Some(wh) = pending_wh {
+            match webhook_server::spawn_webhook_ingest_server(
+                daemon.state.store.clone(),
+                daemon.state.queue_notify.clone(),
+                daemon.state.federation.clone(),
+                wh.preferred_port,
+                wh.bind_host,
+                wh.shutdown_rx,
+            )
+            .await
+            {
+                Ok((rt, handle)) => {
+                    *daemon.state.webhook_runtime.lock().unwrap() = Some(rt);
+                    daemon.webhook_task = Some(handle);
+                }
+                Err(e) => {
+                    if wh.strict_port_error {
+                        let _ = daemon.shutdown_tx.send(true);
+                        return Err(e.into());
+                    }
+                    eprintln!("warning: webhook HTTP receiver unavailable: {e}");
+                }
+            }
+        }
+        Ok(daemon)
+    }
+
+    fn start_core(
+        data_dir: &Path,
+        runtime_dir: &Path,
+        raw_mtls_opts: DaemonMtlsOptions,
+        webhook_port: Option<u16>,
+        disable_webhooks: bool,
+        tui_only: bool,
+    ) -> Result<(Self, Option<PendingWebhookBind>), Box<dyn std::error::Error>> {
         fs::create_dir_all(runtime_dir)?;
         fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
 
         let store = Storage::open(data_dir)?;
         let _unacked = store.recover_unacked_outbox_count()?;
+        let local_machine_id = store.local_machine_id();
+        let persisted_settings = store.load_settings().unwrap_or_else(|_| json!({}));
+        let effective_mtls = resolve_effective_mtls_options(&store, &raw_mtls_opts);
+
+        if effective_mtls.enabled {
+            validate_tls_bind_port("control_tls_port", effective_mtls.control_tls_port)?;
+            validate_tls_bind_port("pty_tls_port", effective_mtls.pty_tls_port)?;
+        }
+
+        // Load & validate mTLS bundle up front (fail-closed if mTLS enabled/required!)
+        let loaded_mtls = if effective_mtls.enabled {
+            Some(load_daemon_mtls_acceptor(&store, &effective_mtls)?)
+        } else {
+            remove_mtls_discovery(runtime_dir);
+            None
+        };
+
         let token_seed = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let control_token = sha256_hex(token_seed.as_bytes());
 
         let token_path = runtime_dir.join("control.token");
-        fs::write(&token_path, format!("{control_token}\n"))?;
-        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600))?;
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let tmp = runtime_dir.join(format!(".control.token.tmp.{}", Uuid::new_v4().simple()));
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(format!("{control_token}\n").as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, &token_path)?;
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600))?;
+        }
 
         let pid_path = runtime_dir.join("daemon.pid");
-        fs::write(&pid_path, format!("{}\n", std::process::id()))?;
-        fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o600))?;
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let tmp = runtime_dir.join(format!(".daemon.pid.tmp.{}", Uuid::new_v4().simple()));
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(format!("{}\n", std::process::id()).as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, &pid_path)?;
+            fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o600))?;
+        }
 
         let sock_path = runtime_dir.join("control.sock");
-        let _ = fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path)?;
-        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+        let pty_sock_path = runtime_dir.join("pty.sock");
+        let unix_listener = if effective_mtls.required {
+            // Strict mTLS-only mode: remove any stale Unix sockets and do NOT bind them.
+            remove_path_no_symlink(&sock_path);
+            remove_path_no_symlink(&pty_sock_path);
+            None
+        } else {
+            remove_path_no_symlink(&sock_path);
+            let l = UnixListener::bind(&sock_path)?;
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+            Some(l)
+        };
 
         let store_arc = Arc::new(Mutex::new(store));
         let schemas = Arc::new(SchemaRegistry::new());
@@ -255,7 +757,7 @@ impl RunningDaemon {
         let default_orch_harness = std::env::var("LATTICE_ORCHESTRATOR_HARNESS")
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "codex".to_string());
+            .unwrap_or_else(lattice_adapters::default_installed_orchestrator_harness);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let orchestrator = OrchestratorSeat::new(
             default_orch_harness,
@@ -263,12 +765,36 @@ impl RunningDaemon {
             pty.clone(),
             activity.clone(),
             runtime_dir.to_path_buf(),
-            cwd,
+            cwd.clone(),
         );
+        let eval_runner = EvalRunner::new(store_arc.clone(), cwd);
+        let queue_notify = Arc::new(tokio::sync::Notify::new());
+        let federation = FederationClient::new(store_arc.clone());
+        let loop_supervisor = LoopSupervisorHandle::spawn(LoopRuntimeContext {
+            store: store_arc.clone(),
+            pty: pty.clone(),
+            engine: Some(engine.clone()),
+            queue_notify: queue_notify.clone(),
+            federation: federation.clone(),
+            data_dir: data_dir.to_path_buf(),
+            machine_id: local_machine_id,
+        });
+
+        let trace_bridge = trace_bridge::TraceBridgeRuntime::new();
+        trace_bridge.set_eval_runner(eval_runner.clone());
+        let updater = updater::UpdaterRuntime::new();
+        let mtls_state = Arc::new(RwLock::new(DaemonMtlsState {
+            enabled: effective_mtls.enabled,
+            required: effective_mtls.required,
+            active_unix_sockets: !effective_mtls.required,
+            tls_dir: effective_mtls.tls_dir.clone().unwrap_or_else(default_tls_dir),
+            config: effective_mtls.clone(),
+            ..DaemonMtlsState::default()
+        }));
 
         let state = DaemonState {
             control_token: control_token.clone(),
-            store: store_arc,
+            store: store_arc.clone(),
             schemas,
             pty: pty.clone(),
             activity,
@@ -277,11 +803,138 @@ impl RunningDaemon {
             runtime_dir: runtime_dir.to_path_buf(),
             started_at: now_rfc3339(),
             transport: Arc::new(Mutex::new(TransportStatus::default())),
+            trace_bridge: trace_bridge.clone(),
+            updater,
+            eval_runner,
+            queue_notify,
+            federation,
+            loop_supervisor,
+            webhook_runtime: Arc::new(Mutex::new(None)),
+            mtls_state: mtls_state.clone(),
         };
 
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let pty_task =
-            spawn_pty_socket_server(runtime_dir, control_token, pty, shutdown_rx.clone())?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let pty_task = if effective_mtls.required {
+            None
+        } else {
+            Some(spawn_pty_socket_server(
+                runtime_dir,
+                control_token.clone(),
+                pty.clone(),
+                shutdown_rx.clone(),
+            )?)
+        };
+
+        let mut control_tls_task = None;
+        let mut pty_tls_task = None;
+        if let Some((acceptor, ca_meta, server_meta, eff_tls_dir)) = loaded_mtls {
+            let std_ctrl_listener =
+                std::net::TcpListener::bind(("127.0.0.1", effective_mtls.control_tls_port))?;
+            std_ctrl_listener.set_nonblocking(true)?;
+            let actual_ctrl_port = std_ctrl_listener.local_addr()?.port();
+            let ctrl_tls_listener = TcpListener::from_std(std_ctrl_listener)?;
+
+            let (ctrl_acc_tx, ctrl_acc_rx) = watch::channel(acceptor.clone());
+            let (pty_acc_tx, pty_acc_rx) = watch::channel(acceptor);
+
+            let (actual_pty_port, pty_tls_handle) = spawn_pty_tls_server(
+                effective_mtls.pty_tls_port,
+                pty_acc_rx,
+                control_token.clone(),
+                pty.clone(),
+                shutdown_rx.clone(),
+            )?;
+
+            let discovery = build_mtls_discovery_manifest(
+                runtime_dir,
+                effective_mtls.required,
+                actual_ctrl_port,
+                actual_pty_port,
+                &ca_meta.fingerprint_sha256,
+                &server_meta,
+            );
+            write_mtls_discovery(runtime_dir, &discovery)?;
+
+            {
+                let mut ms = mtls_state.try_write().expect("newly created mtls_state");
+                ms.enabled = true;
+                ms.required = effective_mtls.required;
+                ms.active_unix_sockets = !effective_mtls.required;
+                ms.control_tls_port = Some(actual_ctrl_port);
+                ms.pty_tls_port = Some(actual_pty_port);
+                ms.tls_dir = eff_tls_dir;
+                ms.ca_fingerprint_sha256 = Some(ca_meta.fingerprint_sha256);
+                ms.server_cert_meta = Some(server_meta);
+                ms.last_reloaded_at = Some(now_rfc3339());
+                ms.control_acceptor_tx = Some(ctrl_acc_tx);
+                ms.pty_acceptor_tx = Some(pty_acc_tx);
+            }
+
+            let tls_loop_state = state.clone();
+            let mut tls_shutdown_rx = shutdown_rx.clone();
+            let tls_conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
+            let tls_rt_cleanup = runtime_dir.to_path_buf();
+            let tls_pid_cleanup = pid_path.clone();
+            let remove_pid_here = effective_mtls.required;
+            let my_uid = unsafe { libc::geteuid() };
+
+            control_tls_task = Some(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tls_shutdown_rx.changed() => {
+                            if *tls_shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accepted = ctrl_tls_listener.accept() => {
+                            if let Ok((tcp, peer_addr)) = accepted {
+                                let is_loopback = peer_addr.ip().is_loopback();
+                                let _ = tcp.set_nodelay(true);
+                                let Ok(permit) = tls_conn_sem.clone().try_acquire_owned() else {
+                                    drop(tcp);
+                                    continue;
+                                };
+                                let acc = ctrl_acc_rx.borrow().clone();
+                                let st = tls_loop_state.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let tls_stream = match tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        acc.accept(tcp),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(s)) => s,
+                                        _ => return,
+                                    };
+                                    let peer_der = tls_stream
+                                        .get_ref()
+                                        .1
+                                        .peer_certificates()
+                                        .and_then(|certs| certs.first())
+                                        .map(|c| c.as_ref());
+                                    let provenance = classify_mtls_provenance(is_loopback, peer_der);
+                                    handle_control_client_io(tls_stream, my_uid, provenance, st)
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                }
+                remove_mtls_discovery(&tls_rt_cleanup);
+                if remove_pid_here {
+                    let _ = fs::remove_file(tls_pid_cleanup);
+                }
+            }));
+            pty_tls_task = Some(pty_tls_handle);
+        }
+
+        let otlp_task = trace_bridge::spawn_otlp_ingest_server(
+            store_arc,
+            trace_bridge,
+            pty,
+            shutdown_rx.clone(),
+        );
 
         let loop_state = state.clone();
         let cron_state = state.clone();
@@ -289,11 +942,24 @@ impl RunningDaemon {
         let sock_cleanup = sock_path.clone();
         let pid_cleanup = pid_path.clone();
 
-        // Optional, configurable Cron Scheduler loop (Stage 7):
-        // Strictly dormant when `cron_scheduler_enabled == false` (default).
+        // Run fast non-blocking startup maintenance: hot/cold memory tiers, aggressive 7d trace roll-off,
+        // and mark any previously in-flight eval runs as "interrupted" for crash-resumable `eval.run.resume`.
+        {
+            if let Ok(mut st) = cron_state.store.lock() {
+                let _ = st.maintain_memory_tiers(None, None, 500);
+                let _ = st.prune_old_traces(None, None);
+                let _ = st.mark_interrupted_eval_runs();
+                let _ = st.reclaim_all_work_queue_leases();
+            }
+        }
+
+        // Optional, configurable Cron Scheduler + periodic Hot/Cold Memory maintenance loop:
+        // Cron scheduling is dormant when `cron_scheduler_enabled == false` (default),
+        // while lightweight hot->cold demotion & cold roll-off runs hourly in bounded batches.
         let cron_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
                     _ = cron_shutdown_rx.changed() => {
@@ -302,7 +968,24 @@ impl RunningDaemon {
                         }
                     }
                     _ = interval.tick() => {
-                        let enabled = { cron_state.store.lock().unwrap().cron_scheduler_enabled() };
+                        tick_count = tick_count.wrapping_add(1);
+                        // Reclaim expired work-queue leases so crashed workers never strand jobs
+                        if let Ok(mut st) = cron_state.store.lock()
+                            && let Ok(reclaimed) = st.reclaim_all_work_queue_leases()
+                            && reclaimed > 0
+                        {
+                            cron_state.queue_notify.notify_waiters();
+                        }
+                        if tick_count.is_multiple_of(120) {
+                            let mut st = cron_state.store.lock().unwrap();
+                            let _ = st.maintain_memory_tiers(None, None, 500);
+                            let _ = st.prune_old_traces(None, None);
+                            let _ = st.compact_and_checkpoint();
+                        }
+                        let (enabled, hotwash_active) = {
+                            let st = cron_state.store.lock().unwrap();
+                            (st.cron_scheduler_enabled(), st.hotwash_active())
+                        };
                         if !enabled {
                             continue;
                         }
@@ -316,6 +999,36 @@ impl RunningDaemon {
                                 .unwrap_or_default()
                         };
                         for sch in due {
+                            // Cleanly skip Hotwash schedules when Hotwash is disabled or no harness is configured.
+                            if sch.bundle_id == "lattice.hotwash"
+                                && !hotwash_active
+                                && sch.harness_override.as_deref().map(str::trim).unwrap_or("").is_empty()
+                            {
+                                continue;
+                            }
+                            // Prevent overlapping concurrent runs of the same schedule
+                            if let Some(ref last_rid) = sch.last_run_id {
+                                let still_running = cron_state
+                                    .store
+                                    .lock()
+                                    .unwrap()
+                                    .get_run_summary(last_rid)
+                                    .ok()
+                                    .and_then(|r| {
+                                        r.get("status")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s == "running")
+                                    })
+                                    .unwrap_or(false);
+                                if still_running {
+                                    let _ = cron_state
+                                        .store
+                                        .lock()
+                                        .unwrap()
+                                        .advance_schedule_next_run(&sch.schedule_id, now);
+                                    continue;
+                                }
+                            }
                             let _ = ensure_hotwash_registered_if_needed(&cron_state, &sch.bundle_id);
                             let started = {
                                 cron_state.store.lock().unwrap().start_bundle_run(
@@ -338,6 +1051,13 @@ impl RunningDaemon {
                                 tokio::spawn(async move {
                                     let _ = eng.execute_run(&rid, h_ov).await;
                                 });
+                            } else {
+                                // Advance next_run_at so failing schedules do not hot-loop every 30s.
+                                let _ = cron_state
+                                    .store
+                                    .lock()
+                                    .unwrap()
+                                    .advance_schedule_next_run(&sch.schedule_id, now);
                             }
                         }
                     }
@@ -346,53 +1066,105 @@ impl RunningDaemon {
         });
 
         let mut cap_shutdown = shutdown_rx.clone();
-        let control_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
+        let control_task = if let Some(listener) = unix_listener {
+            let mut unix_shutdown_rx = shutdown_rx.clone();
+            let control_conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = unix_shutdown_rx.changed() => {
+                            if *unix_shutdown_rx.borrow() {
+                                break;
+                            }
                         }
-                    }
-                    accepted = listener.accept() => {
-                        if let Ok((stream, _)) = accepted {
-                            let st = loop_state.clone();
-                            tokio::spawn(async move { handle_connection(stream, st).await });
+                        accepted = listener.accept() => {
+                            if let Ok((stream, _)) = accepted {
+                                let Ok(permit) = control_conn_sem.clone().try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                let st = loop_state.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    handle_connection(stream, st).await;
+                                });
+                            }
                         }
                     }
                 }
-            }
-            let _ = fs::remove_file(sock_cleanup);
-            let _ = fs::remove_file(pid_cleanup);
-        });
+                let _ = fs::remove_file(sock_cleanup);
+                let _ = fs::remove_file(pid_cleanup);
+            }))
+        } else {
+            None
+        };
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         session::restore(data_dir, &state.pty, &cwd);
         let cap_pty = state.pty.clone();
         let cap_data = data_dir.to_path_buf();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = cap_shutdown.changed() => {
                         if *cap_shutdown.borrow() {
-                            session::capture(&cap_data, &cap_pty);
+                            let d = cap_data.clone();
+                            let p = cap_pty.clone();
+                            let _ = tokio::task::spawn_blocking(move || session::capture(&d, &p)).await;
                             break;
                         }
                     }
-                    _ = tick.tick() => session::capture(&cap_data, &cap_pty),
+                    _ = tick.tick() => {
+                        let d = cap_data.clone();
+                        let p = cap_pty.clone();
+                        let _ = tokio::task::spawn_blocking(move || session::capture(&d, &p)).await;
+                    }
                 }
             }
         });
 
-        Ok(Self {
-            state,
-            shutdown_tx,
-            control_task,
-            pty_task,
-            cron_task,
-        })
+        let settings_wh_enabled = persisted_settings["webhook_ingest_enabled"]
+            .as_bool()
+            .unwrap_or(true);
+        let settings_wh_port = persisted_settings["webhook_ingest_port"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok());
+        let settings_wh_bind = persisted_settings["webhook_ingest_bind"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let effective_wh_enabled = !disable_webhooks
+            && settings_wh_enabled
+            && (!tui_only || webhook_port.is_some());
+        let pending_wh = if effective_wh_enabled {
+            Some(PendingWebhookBind {
+                preferred_port: webhook_port.or(settings_wh_port),
+                bind_host: settings_wh_bind,
+                shutdown_rx: shutdown_rx.clone(),
+                strict_port_error: webhook_port.is_some(),
+            })
+        } else {
+            None
+        };
+
+        Ok((
+            Self {
+                state,
+                shutdown_tx,
+                control_task,
+                pty_task,
+                control_tls_task,
+                pty_tls_task,
+                webhook_task: None,
+                cron_task,
+                otlp_task,
+            },
+            pending_wh,
+        ))
     }
 
     pub fn register_starter_bundles(&self) -> Vec<String> {
@@ -409,9 +1181,43 @@ impl RunningDaemon {
 
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = self.control_task.await;
-        let _ = self.pty_task.await;
+        if let Some(mut wh) = self.webhook_task
+            && tokio::time::timeout(Duration::from_secs(2), &mut wh)
+                .await
+                .is_err()
+        {
+            wh.abort();
+            let _ = wh.await;
+        }
+        self.state
+            .loop_supervisor
+            .shutdown_and_drain(Duration::from_secs(3))
+            .await;
+        if let Some(mut ct) = self.control_tls_task
+            && tokio::time::timeout(Duration::from_secs(2), &mut ct)
+                .await
+                .is_err()
+        {
+            ct.abort();
+            let _ = ct.await;
+        }
+        if let Some(mut pt) = self.pty_tls_task
+            && tokio::time::timeout(Duration::from_secs(2), &mut pt)
+                .await
+                .is_err()
+        {
+            pt.abort();
+            let _ = pt.await;
+        }
+        remove_mtls_discovery(&self.state.runtime_dir);
+        if let Some(ct) = self.control_task {
+            let _ = ct.await;
+        }
+        if let Some(pt) = self.pty_task {
+            let _ = pt.await;
+        }
         let _ = self.cron_task.await;
+        let _ = self.otlp_task.await;
     }
 }
 
@@ -426,6 +1232,13 @@ pub struct StartOptions {
     pub port: u16,
     pub bind: String,
     pub tailcat_key: String,
+    pub tailcat_key_file: Option<PathBuf>,
+    pub tailcat_seed: Option<String>,
+    pub tailcat_private_key: Option<String>,
+    pub tailcat_preshared_key: Option<String>,
+    pub mtls: DaemonMtlsOptions,
+    pub webhook_port: Option<u16>,
+    pub disable_webhooks: bool,
 }
 
 impl Default for StartOptions {
@@ -440,6 +1253,13 @@ impl Default for StartOptions {
             port: DEFAULT_TRANSPORT_PORT,
             bind: "127.0.0.1".to_string(),
             tailcat_key: "lattice".to_string(),
+            tailcat_key_file: None,
+            tailcat_seed: None,
+            tailcat_private_key: None,
+            tailcat_preshared_key: None,
+            mtls: DaemonMtlsOptions::default(),
+            webhook_port: None,
+            disable_webhooks: false,
         }
     }
 }
@@ -456,7 +1276,15 @@ pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std
 
     let data = opts.data_dir;
     let run = opts.runtime_dir;
-    let daemon = RunningDaemon::start(&data, &run)?;
+    let daemon = RunningDaemon::start_with_options(
+        &data,
+        &run,
+        opts.mtls,
+        opts.webhook_port,
+        opts.disable_webhooks,
+        opts.transport == DaemonTransport::TuiOnly,
+    )
+    .await?;
     if opts.load_examples {
         let loaded = daemon.register_starter_bundles();
         if !loaded.is_empty() {
@@ -523,6 +1351,19 @@ pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+            if let Some(ref kf) = opts.tailcat_key_file {
+                cmd.arg("--key-file").arg(kf);
+            }
+            // Pass key secrets via child env (never argv) so they do not appear in `ps`.
+            if let Some(ref seed) = opts.tailcat_seed {
+                cmd.env("LATTICE_TAILCAT_SEED", seed);
+            }
+            if let Some(ref pk) = opts.tailcat_private_key {
+                cmd.env("LATTICE_TAILCAT_PRIVATE_KEY", pk);
+            }
+            if let Some(ref psk) = opts.tailcat_preshared_key {
+                cmd.env("LATTICE_TAILCAT_PSK", psk);
+            }
             match cmd.spawn() {
                 Ok(mut child) => {
                     let transport_ref = daemon.state.transport.clone();
@@ -657,7 +1498,7 @@ fn ensure_hotwash_registered_if_needed(state: &DaemonState, bundle_id: &str) -> 
             .store
             .lock()
             .unwrap()
-            .get_bundle("lattice.hotwash", None)
+            .get_bundle("lattice.hotwash", Some("1.1.0"))
             .is_ok()
     };
     if !already {
@@ -674,22 +1515,238 @@ fn ensure_hotwash_registered_if_needed(state: &DaemonState, bundle_id: &str) -> 
     Ok(())
 }
 
+fn is_valid_safe_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id.len() <= 128
+        && run_id != "."
+        && run_id != ".."
+        && !run_id.contains("..")
+        && run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn adapter_seat_run_id(store: &Storage, seat_id: &str) -> Option<String> {
+    if let Ok(seat) = store.get_seat(seat_id)
+        && let Some(rid) = seat["run_id"].as_str().filter(|s| !s.is_empty())
+    {
+        return Some(rid.to_string());
+    }
+    seat_id.split_once(':').map(|(r, _)| r.to_string())
+}
+
+fn redact_settings_for_rpc(mut val: Value) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        let has_hdrs = obj
+            .get("otlp_export_headers")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        obj.insert("otlp_export_headers_set".to_string(), json!(has_hdrs));
+        if has_hdrs {
+            obj.insert("otlp_export_headers".to_string(), json!("[REDACTED]"));
+        }
+    }
+    val
+}
+
+const ALLOWED_SETTINGS_KEYS: &[&str] = &[
+    "theme",
+    "orchestrator_harness",
+    "orchestrator_model",
+    "orchestrator_reasoning_effort",
+    "orchestrator_profile_prefs",
+    "worker_harness_override",
+    "animation_mode",
+    "semantic_memory_enabled",
+    "cron_scheduler_enabled",
+    "hotwash_enabled",
+    "hotwash_harness",
+    "hotwash_model",
+    "memory_retention_days",
+    "memory_hot_to_cold_days",
+    "memory_cold_rolloff_days",
+    "trace_retention_days",
+    "trace_max_spans",
+    "otlp_ingest_enabled",
+    "otlp_ingest_port",
+    "otlp_export_enabled",
+    "otlp_export_preset",
+    "otlp_export_endpoint",
+    "otlp_export_headers",
+    "eval_judge_harness",
+    "eval_judge_model",
+    "eval_judge_fallback_log",
+    "eval_live_enabled",
+    "mtls_enabled",
+    "mtls_required",
+    "mtls_strict_web",
+    "mtls_tls_dir",
+    "mtls_vault_ca",
+    "mtls_vault_cert",
+    "mtls_vault_key",
+    "webhook_ingest_enabled",
+    "webhook_ingest_port",
+    "webhook_ingest_bind",
+];
+
+/// Cryptographically verified transport provenance of an inbound control RPC connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportProvenance {
+    /// Local Unix domain socket connection verified to share the daemon's UID.
+    UnixSameUid(u32),
+    /// Loopback TLS 1.3 mTLS connection presenting a verified local CLI/TUI client certificate.
+    LoopbackMtlsCli(String),
+    /// Loopback TLS 1.3 mTLS connection presenting a verified local Web UI / Hub certificate.
+    /// Treated as local (asymmetric Mesh RBAC does not block local Web UI actions unless
+    /// `_mesh_remote: true` or remote role/client_name is set), while STILL rejected for
+    /// CLI-only `policy.set` / `policy.reset`.
+    LoopbackMtlsUi(String),
+    /// Non-loopback or non-local mTLS peer connection (e.g., remote mesh peer certificate).
+    MtlsRemotePeer(String),
+}
+
+fn encode_cert_der_to_pem(der: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        b64.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            b64.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+        if chunk.len() > 2 {
+            b64.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+    }
+    let mut pem = String::with_capacity(b64.len() + 64);
+    pem.push_str("-----BEGIN CERTIFICATE-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).expect("ascii base64"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+fn is_local_cli_cert_cn(cn: &str) -> bool {
+    let lower = cn.trim().to_ascii_lowercase();
+    lower == "cli"
+        || lower == "tui"
+        || lower == "lattice-cli"
+        || lower == "lattice-tui"
+        || lower.starts_with("lattice-cli.")
+        || lower.starts_with("lattice-tui.")
+        || lower.starts_with("cli.")
+        || lower.starts_with("tui.")
+}
+
+fn is_local_ui_cert_cn(cn: &str) -> bool {
+    let lower = cn.trim().to_ascii_lowercase();
+    lower == "ui"
+        || lower == "lattice-ui"
+        || lower.starts_with("lattice-ui.")
+        || lower.starts_with("ui.")
+        || lower == "hub"
+        || lower == "lattice-hub"
+        || lower.starts_with("lattice-hub.")
+}
+
+fn classify_mtls_provenance(is_loopback: bool, peer_cert_der: Option<&[u8]>) -> TransportProvenance {
+    let cn = peer_cert_der
+        .map(encode_cert_der_to_pem)
+        .and_then(|pem| inspect_cert_pem(&pem).ok())
+        .map(|meta| meta.subject_cn)
+        .unwrap_or_default();
+    if is_loopback && is_local_cli_cert_cn(&cn) {
+        TransportProvenance::LoopbackMtlsCli(cn)
+    } else if is_loopback && is_local_ui_cert_cn(&cn) {
+        TransportProvenance::LoopbackMtlsUi(cn)
+    } else {
+        TransportProvenance::MtlsRemotePeer(cn)
+    }
+}
+
 async fn handle_connection(stream: UnixStream, state: DaemonState) {
     let peer_uid = match verify_same_user_peer(&stream) {
         Ok(uid) => uid,
         Err(_) => return,
     };
+    handle_control_client_io(
+        stream,
+        peer_uid,
+        TransportProvenance::UnixSameUid(peer_uid),
+        state,
+    )
+    .await;
+}
 
-    let (read_half, mut write_half) = stream.into_split();
-    let mut lines = BufReader::new(read_half).lines();
+async fn handle_control_client_io<S>(
+    stream: S,
+    peer_uid: u32,
+    provenance: TransportProvenance,
+    state: DaemonState,
+)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
     let mut role = ClientRole::Unauthenticated;
+    let mut auth_role = String::new();
+    let mut client_name = String::new();
 
-    while let Ok(Some(line)) = lines.next_line().await {
-        if line.len() > MAX_JSONRPC_LINE_BYTES {
+    loop {
+        use tokio::io::AsyncReadExt;
+        let is_unauth = matches!(role, ClientRole::Unauthenticated);
+        let line_cap = if is_unauth {
+            8 * 1024
+        } else {
+            MAX_JSONRPC_LINE_BYTES
+        };
+        let mut line_bytes = Vec::new();
+        let mut limited = (&mut reader).take((line_cap + 1) as u64);
+        let read_res = if is_unauth {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                limited.read_until(b'\n', &mut line_bytes),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => break,
+            }
+        } else {
+            limited.read_until(b'\n', &mut line_bytes).await
+        };
+        let n = match read_res {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n > line_cap || line_bytes.len() > line_cap {
             let err = jsonrpc_err(Value::Null, ERR_PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", None);
             let _ = write_half.write_all(format!("{err}\n").as_bytes()).await;
-            continue;
+            let _ = write_half.flush().await;
+            break;
         }
+        let line = match String::from_utf8(line_bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                let err = jsonrpc_err(Value::Null, ERR_PARSE, "Parse error: invalid UTF-8", None);
+                let _ = write_half.write_all(format!("{err}\n").as_bytes()).await;
+                continue;
+            }
+        };
         let req: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
@@ -703,7 +1760,19 @@ async fn handle_connection(stream: UnixStream, state: DaemonState) {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let resp = dispatch(&mut role, peer_uid, id, method, params, &state).await;
+        let was_unauth = matches!(role, ClientRole::Unauthenticated);
+        let resp = dispatch(
+            &mut role,
+            &mut auth_role,
+            &mut client_name,
+            peer_uid,
+            &provenance,
+            id,
+            method,
+            params,
+            &state,
+        )
+        .await;
         if write_half
             .write_all(format!("{resp}\n").as_bytes())
             .await
@@ -712,34 +1781,211 @@ async fn handle_connection(stream: UnixStream, state: DaemonState) {
             break;
         }
         let _ = write_half.flush().await;
+        // Close immediately on failed auth.hello or revoked adapter token.
+        if (was_unauth && matches!(role, ClientRole::Unauthenticated) && method == "auth.hello")
+            || resp
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(|c| c.as_i64())
+                == Some(ERR_SEAT_TOKEN_REVOKED as i64)
+        {
+            break;
+        }
     }
 }
 
+/// Returns `true` ONLY for local CLI/TUI control connections (`ClientRole::Control`)
+/// over a local transport (`UnixSameUid` or `LoopbackMtlsCli`) whose `auth_role` is strictly
+/// `"cli"` or `"tui"` and whose `client_name` is NOT a Web UI, Hub, control-bus, proxy,
+/// browser, adapter, or remote mesh peer.
+pub fn is_local_cli_control(
+    is_control_role: bool,
+    auth_role: &str,
+    client_name: &str,
+    provenance: &TransportProvenance,
+) -> bool {
+    if !is_control_role {
+        return false;
+    }
+    if !matches!(
+        provenance,
+        TransportProvenance::UnixSameUid(_) | TransportProvenance::LoopbackMtlsCli(_)
+    ) {
+        return false;
+    }
+    let role_lower = auth_role.trim().to_ascii_lowercase();
+    if !matches!(role_lower.as_str(), "cli" | "tui") {
+        return false;
+    }
+    let lower = client_name.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.starts_with("web")
+        || lower.starts_with("mesh")
+        || lower.starts_with("remote")
+        || lower.starts_with("adapter")
+    {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "web"
+            | "web-ui"
+            | "webui"
+            | "control-bus"
+            | "hub"
+            | "mesh"
+            | "remote"
+            | "proxy"
+            | "browser"
+            | "adapter"
+    )
+}
+
+pub fn is_remote_mesh_request(
+    auth_role: &str,
+    client_name: &str,
+    provenance: &TransportProvenance,
+    params: &Value,
+) -> bool {
+    if matches!(provenance, TransportProvenance::MtlsRemotePeer(_)) {
+        return true;
+    }
+    let role_lower = auth_role.trim().to_ascii_lowercase();
+    if role_lower.starts_with("mesh") || role_lower.starts_with("remote") {
+        return true;
+    }
+    let lower = client_name.trim().to_ascii_lowercase();
+    if lower.starts_with("mesh") || lower.starts_with("remote") {
+        return true;
+    }
+    params
+        .get("_mesh_remote")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn policy_get_payload(store: &Storage, policy: &MeshRbacPolicy) -> Value {
+    json!({
+        "ok": true,
+        "local_only_mutation": true,
+        "machine_id": store.local_machine_id(),
+        "policy": policy,
+        "entries": policy.to_entries(),
+        "enabled_count": policy.enabled_count(),
+        "total_count": MeshRbacPolicy::total_count(),
+        "updated_hint": "Modify locally via: lattice policy set <feature> on|off",
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
     role: &mut ClientRole,
+    auth_role: &mut String,
+    client_name: &mut String,
     peer_uid: u32,
+    provenance: &TransportProvenance,
     id: Value,
     method: &str,
-    params: Value,
+    mut params: Value,
     state: &DaemonState,
 ) -> Value {
+    if let ClientRole::Adapter {
+        seat_id,
+        instance_id,
+    } = &*role
+    {
+        let active = state
+            .store
+            .lock()
+            .unwrap()
+            .is_seat_instance_active(instance_id)
+            .unwrap_or(false);
+        if !active {
+            pause_loops_for_seat(state, seat_id);
+            return jsonrpc_err(id, ERR_SEAT_TOKEN_REVOKED, "SEAT_TOKEN_REVOKED", None);
+        }
+    }
+    let is_remote_mesh = is_remote_mesh_request(auth_role, client_name, provenance, &params);
+    if let Some(obj) = params.as_object_mut() {
+        obj.remove("_mesh_remote");
+    }
+    if !matches!(*role, ClientRole::Unauthenticated) && is_remote_mesh {
+        if MeshRbacPolicy::is_remote_always_allowed_rpc(method) {
+            // Read-only health/policy/info/auth RPCs are always permitted.
+        } else if MeshRbacPolicy::is_remote_always_forbidden_rpc(method) {
+            return jsonrpc_err(
+                id,
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: RPC '{method}' is local-only and forbidden for remote mesh peers"
+                ),
+                None,
+            );
+        } else {
+            let required_policies =
+                MeshRbacPolicy::required_policies_for_rpc_with_params(method, &params);
+            if required_policies.is_empty() {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: unmapped RPC '{method}' is denied for remote mesh peers"
+                    ),
+                    None,
+                );
+            }
+            let policy = { state.store.lock().unwrap().get_mesh_policy().ok() };
+            let Some(policy) = policy else {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: unable to load local mesh policy for RPC '{method}'"
+                    ),
+                    None,
+                );
+            };
+            for policy_key in required_policies {
+                if !policy.get_feature(policy_key).unwrap_or(false) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        format!(
+                            "FORBIDDEN_SCOPE: remote mesh access to '{method}' is disabled by local policy '{policy_key}' (enable locally via: lattice policy set {policy_key} on)"
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+    }
     match (&*role, method) {
         (ClientRole::Unauthenticated, "auth.hello") => {
             let req_role = params.get("role").and_then(|v| v.as_str()).unwrap_or("");
             match req_role {
-                "tui" | "cli" => {
+                "tui" | "cli" | "web" | "web-ui" | "webui" | "control-bus" | "hub" => {
                     let tok = params
                         .get("control_token")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if tok == state.control_token {
+                    if lattice_ipc::constant_time_eq(tok.as_bytes(), state.control_token.as_bytes()) {
+                        let resolved_client = params
+                            .get("client_name")
+                            .or_else(|| params.get("client"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(req_role);
                         *role = ClientRole::Control;
+                        *auth_role = req_role.to_string();
+                        *client_name = resolved_client.to_string();
                         jsonrpc_ok(
                             id,
                             json!({
                                 "authenticated": true,
                                 "protocol_version": PROTOCOL_VERSION,
                                 "role": req_role,
+                                "client_name": resolved_client,
                                 "peer_uid": peer_uid,
                             }),
                         )
@@ -764,6 +2010,8 @@ async fn dispatch(
                                 seat_id: seat_id.to_string(),
                                 instance_id: instance_id.clone(),
                             };
+                            *auth_role = "adapter".to_string();
+                            *client_name = "adapter".to_string();
                             jsonrpc_ok(
                                 id,
                                 json!({
@@ -970,8 +2218,8 @@ async fn dispatch(
                 .or_else(|| params.get("seat_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(120) as u16;
-            let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(36) as u16;
+            let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(120).clamp(1, 512) as u16;
+            let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(36).clamp(1, 256) as u16;
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
             match session::resize_pane(&data, &state.pty, target, cols, rows) {
                 Ok(v) => jsonrpc_ok(id, v),
@@ -999,7 +2247,14 @@ async fn dispatch(
                 .unwrap_or("");
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
             match session::close_pane(&data, &state.pty, target) {
-                Ok(v) => jsonrpc_ok(id, v),
+                Ok(v) => {
+                    if let Some(closed_sid) = v.get("seat_id").and_then(|s| s.as_str()) {
+                        pause_loops_for_seat(state, closed_sid);
+                    } else if !target.trim().is_empty() {
+                        pause_loops_for_seat(state, target);
+                    }
+                    jsonrpc_ok(id, v)
+                }
                 Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
             }
         }
@@ -1042,36 +2297,314 @@ async fn dispatch(
 
         // TUI / CLI Control RPCs
         (ClientRole::Control, "system.info") => {
-            let (unacked, sem_mem, cron_en) = {
+            let (
+                unacked,
+                sem_mem,
+                cron_en,
+                hot_count,
+                cold_count,
+                hot_days,
+                cold_days,
+                hw_en,
+                hw_active,
+                hw_harness,
+                hw_model,
+                trace_count,
+                trace_bytes,
+                trace_days,
+                otlp_export_snap,
+                mesh_policy,
+            ) = {
                 let st = state.store.lock().unwrap();
+                let settings = st.load_settings().unwrap_or_default();
+                let (hc, cc) = st.memory_tier_counts().unwrap_or((0, 0));
+                let (tc, tb) = st.trace_stats().unwrap_or((0, 0));
+                let sem_mem = settings["semantic_memory_enabled"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let cron_en = settings["cron_scheduler_enabled"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let hot_days = settings["memory_hot_to_cold_days"]
+                    .as_u64()
+                    .unwrap_or(lattice_storage::DEFAULT_HOT_TO_COLD_DAYS as u64)
+                    as u32;
+                let cold_days = settings["memory_cold_rolloff_days"]
+                    .as_u64()
+                    .unwrap_or(lattice_storage::DEFAULT_COLD_ROLLOFF_DAYS as u64)
+                    as u32;
+                let hw_en = settings["hotwash_enabled"].as_bool().unwrap_or(false);
+                let hw_harness = settings["hotwash_harness"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(String::from)
+                    .unwrap_or_default();
+                let hw_active = hw_en && !hw_harness.is_empty();
+                let hw_model = settings["hotwash_model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| "auto".to_string());
+                let trace_days = settings["trace_retention_days"]
+                    .as_u64()
+                    .map(|v| (v as u32).clamp(1, lattice_storage::MAX_TRACE_RETENTION_DAYS))
+                    .unwrap_or(lattice_storage::DEFAULT_TRACE_RETENTION_DAYS);
                 (
                     st.recover_unacked_outbox_count().unwrap_or(0),
-                    st.semantic_memory_enabled(),
-                    st.cron_scheduler_enabled(),
+                    sem_mem,
+                    cron_en,
+                    hc,
+                    cc,
+                    hot_days,
+                    cold_days,
+                    hw_en,
+                    hw_active,
+                    hw_harness,
+                    hw_model,
+                    tc,
+                    tb,
+                    trace_days,
+                    state.trace_bridge.export_snapshot(&st),
+                    st.get_mesh_policy().unwrap_or_default(),
                 )
             };
+            let otlp_export_active = otlp_export_snap["active"].as_bool().unwrap_or(false);
+            let otlp_ingest_ep = state.trace_bridge.ingest_endpoint();
             let transport_json = state.transport.lock().unwrap().to_json();
+            let mtls_compact = state.mtls_state.read().await.to_compact_json();
+            let webhooks_status = state
+                .webhook_runtime
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|rt| serde_json::to_value(rt.status()).unwrap_or_else(|_| json!({})))
+                .unwrap_or_else(|| {
+                    json!({
+                        "enabled": false,
+                        "bind_addr": "",
+                        "port": 0,
+                        "total_received": 0,
+                        "total_accepted": 0,
+                        "total_rejected": 0,
+                    })
+                });
+            let loops_status = state.loop_supervisor.status().await;
+            let detected = lattice_adapters::discover_installed_harnesses();
+            let installed_names: Vec<String> = detected
+                .iter()
+                .filter(|h| h.installed)
+                .map(|h| h.provider.clone())
+                .collect();
             jsonrpc_ok(
                 id,
                 json!({
                     "daemon_version": env!("CARGO_PKG_VERSION"),
+                    "git_revision": updater::CURRENT_REVISION,
                     "protocol_version": PROTOCOL_VERSION,
                     "storage_schema_version": STORAGE_SCHEMA_VERSION,
+                    "storage_engine": lattice_storage::STORAGE_ENGINE_ID,
                     "pid": std::process::id(),
                     "started_at": state.started_at,
                     "runtime_dir": state.runtime_dir.display().to_string(),
                     "pty_socket": state.runtime_dir.join("pty.sock").display().to_string(),
                     "transport": transport_json,
+                    "mtls": mtls_compact,
+                    "webhooks": webhooks_status,
+                    "loops": loops_status,
                     "unacked_outbox_messages": unacked,
-                    "v1_adapters": ["codex", "opencode", "mock"],
+                    "v1_adapters": lattice_core::domain::SUPPORTED_HARNESS_PROVIDERS,
+                    "installed_harnesses": installed_names,
+                    "orchestrator_harness": state.orchestrator.harness(),
+                    "memory_tiers": {
+                        "hot": hot_count,
+                        "cold": cold_count,
+                        "hot_to_cold_days": hot_days,
+                        "cold_rolloff_days": cold_days,
+                    },
+                    "hotwash": {
+                        "enabled": hw_en,
+                        "active": hw_active,
+                        "harness": hw_harness,
+                        "model": hw_model,
+                    },
+                    "traces": {
+                        "span_count": trace_count,
+                        "disk_bytes": trace_bytes,
+                        "retention_days": trace_days,
+                        "max_retention_days": lattice_storage::MAX_TRACE_RETENTION_DAYS,
+                        "otlp_ingest_endpoint": otlp_ingest_ep,
+                        "otlp_export": otlp_export_snap,
+                    },
                     "optional_modules": {
                         "semantic_memory": sem_mem,
                         "cron_scheduler": cron_en,
+                        "hotwash": hw_active,
                         "remote_replication": false,
-                        "otlp_export": false
+                        "otlp_export": otlp_export_active
+                    },
+                    "mesh_policy": {
+                        "local_only_mutation": true,
+                        "enabled_count": mesh_policy.enabled_count(),
+                        "total_count": MeshRbacPolicy::total_count(),
+                        "policy": mesh_policy,
                     }
                 }),
             )
+        }
+        (ClientRole::Control, "tls.status") => {
+            let status = state.mtls_state.read().await.to_status_json();
+            jsonrpc_ok(id, status)
+        }
+        (ClientRole::Control, "tls.reload") => {
+            let (is_enabled, base_cfg, ctrl_port, pty_port, required) = {
+                let guard = state.mtls_state.read().await;
+                (
+                    guard.enabled,
+                    guard.config.clone(),
+                    guard.control_tls_port,
+                    guard.pty_tls_port,
+                    guard.required,
+                )
+            };
+            if !is_enabled {
+                return jsonrpc_err(
+                    id,
+                    ERR_CONFLICT,
+                    "mTLS is not enabled on this daemon; restart with --mtls or set mtls_enabled=true",
+                    None,
+                );
+            }
+            let loaded = {
+                let st = state.store.lock().unwrap();
+                let resolved = resolve_effective_mtls_options(&st, &base_cfg);
+                load_daemon_mtls_acceptor(&st, &resolved)
+            };
+            let (new_acceptor, ca_meta, server_meta, eff_tls_dir) = match loaded {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("mTLS reload failed (existing listeners kept active): {e}"),
+                        None,
+                    );
+                }
+            };
+            let reloaded_at = now_rfc3339();
+            let status_json = {
+                let mut guard = state.mtls_state.write().await;
+                if let Some(ref tx) = guard.control_acceptor_tx {
+                    let _ = tx.send(new_acceptor.clone());
+                }
+                if let Some(ref tx) = guard.pty_acceptor_tx {
+                    let _ = tx.send(new_acceptor);
+                }
+                guard.tls_dir = eff_tls_dir;
+                guard.ca_fingerprint_sha256 = Some(ca_meta.fingerprint_sha256.clone());
+                guard.server_cert_meta = Some(server_meta.clone());
+                guard.last_reloaded_at = Some(reloaded_at);
+                guard.to_status_json()
+            };
+            if let (Some(cp), Some(pp)) = (ctrl_port, pty_port) {
+                let disc = build_mtls_discovery_manifest(
+                    &state.runtime_dir,
+                    required,
+                    cp,
+                    pp,
+                    &ca_meta.fingerprint_sha256,
+                    &server_meta,
+                );
+                if let Err(e) = write_mtls_discovery(&state.runtime_dir, &disc) {
+                    return jsonrpc_err(
+                        id,
+                        -32603,
+                        format!("mTLS listeners reloaded, but failed to refresh mtls.json: {e}"),
+                        None,
+                    );
+                }
+            }
+            let mut out = status_json;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("reloaded".into(), json!(true));
+            }
+            jsonrpc_ok(id, out)
+        }
+        (ClientRole::Control, "system.update.status") => {
+            let st = state.updater.snapshot();
+            let mut val = serde_json::to_value(st).unwrap_or_else(|_| json!({}));
+            // Include cached or live LLM-as-Judge fallback alert so Web UI's `(i)` Info popout
+            // immediately warns whenever the configured judge model fell back to another model.
+            let (judge_snap, unack_flags) = {
+                let st_guard = state.store.lock().unwrap();
+                let cached = st_guard.eval_judge_status_cached();
+                let unack = st_guard.count_unacknowledged_eval_flags();
+                drop(st_guard);
+                (cached.unwrap_or_else(|| state.eval_runner.judge_status()), unack)
+            };
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "eval_judge".to_string(),
+                    serde_json::to_value(judge_snap).unwrap_or_else(|_| json!({})),
+                );
+                obj.insert("eval_unacknowledged_flags".to_string(), json!(unack_flags));
+            }
+            jsonrpc_ok(id, val)
+        }
+        (ClientRole::Control, "system.update.check") => {
+            // Do not accept caller-supplied repo_dir/target_bin over RPC (prevents git config / binary swap abuse).
+            state.updater.set_phase("checking", None);
+            let upd = state.updater.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let fresh = updater::check_for_update(None, None);
+                upd.update_from_check(fresh)
+            })
+            .await;
+            match res {
+                Ok(st) => jsonrpc_ok(id, serde_json::to_value(st).unwrap_or_else(|_| json!({}))),
+                Err(e) => jsonrpc_err(id, -32603, format!("update check failed: {e}"), None),
+            }
+        }
+        (ClientRole::Control, "system.update.install") => {
+            let cur = state.updater.snapshot();
+            if matches!(
+                cur.phase.as_str(),
+                "downloading" | "building" | "verifying" | "installing" | "restarting"
+            ) {
+                return jsonrpc_ok(
+                    id,
+                    serde_json::to_value(cur).unwrap_or_else(|_| json!({})),
+                );
+            }
+            let opts = updater::UpgradeOptions {
+                force: params
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                from_source: params
+                    .get("from_source")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                allow_dirty: params
+                    .get("allow_dirty")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                restart_service: params
+                    .get("restart_service")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                repo_dir: None,
+                target_bin: None,
+                runtime_dir: Some(state.runtime_dir.clone()),
+            };
+            state.updater.set_phase("checking", None);
+            let upd = state.updater.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = updater::perform_upgrade(Some(&upd), opts, true);
+            });
+            let snap = state.updater.snapshot();
+            jsonrpc_ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
         }
         (ClientRole::Control, "registry.register") => {
             let Some(yaml_src) = params.get("yaml").and_then(|v| v.as_str()) else {
@@ -1166,6 +2699,7 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control, "registry.delete") => {
             let Some(bid) = params.get("bundle_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.bundle_id", None);
@@ -1227,6 +2761,7 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control, "registry.get") => {
             let Some(bid) = params.get("bundle_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.bundle_id", None);
@@ -1256,6 +2791,7 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control, "registry.rename") => {
             let Some(bid) = params.get("bundle_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.bundle_id", None);
@@ -1274,10 +2810,11 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control, "settings.get") => {
             let res = { state.store.lock().unwrap().load_settings() };
             match res {
-                Ok(s) => jsonrpc_ok(id, s),
+                Ok(s) => jsonrpc_ok(id, redact_settings_for_rpc(s)),
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
@@ -1324,13 +2861,31 @@ async fn dispatch(
                 let st = state.store.lock().unwrap();
                 (st.list_harness_profiles(), st.list_endpoints().unwrap_or_default())
             };
+            let detected = lattice_adapters::discover_installed_harnesses();
             match res {
                 Ok(profiles) => jsonrpc_ok(
                     id,
-                    json!({ "harnesses": profiles, "endpoints": endpoints }),
+                    json!({
+                        "harnesses": profiles,
+                        "endpoints": endpoints,
+                        "detected": detected,
+                        "orchestrator_harness": state.orchestrator.harness()
+                    }),
                 ),
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
+        }
+        (ClientRole::Control, "harness.detect") => {
+            let detected = lattice_adapters::discover_installed_harnesses();
+            let installed_count = detected.iter().filter(|h| h.installed).count();
+            jsonrpc_ok(
+                id,
+                json!({
+                    "orchestrator_harness": state.orchestrator.harness(),
+                    "installed_count": installed_count,
+                    "harnesses": detected,
+                }),
+            )
         }
         (ClientRole::Control, "harness.upsert") => {
             let profile: HarnessProfile = match serde_json::from_value(params) {
@@ -1385,7 +2940,22 @@ async fn dispatch(
             let catalog = discover_catalog_for_profile(&resolved);
             jsonrpc_ok(id, serde_json::to_value(catalog).unwrap())
         }
-        (ClientRole::Control, "settings.update") => {
+        (ClientRole::Control, "settings.update" | "settings.set") => {
+            if let Some(obj) = params.as_object() {
+                if obj.keys().any(|k| {
+                    k == MESH_POLICY_STORAGE_KEY
+                        || k == "mesh_policy"
+                        || k.starts_with("mesh_policy.")
+                        || k.starts_with("mesh_policy_")
+                }) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "Mesh RBAC policies cannot be modified via settings.update; use the local lattice CLI (lattice policy set <feature> on|off).",
+                        None,
+                    );
+                }
+            }
             let (prev_harness, prev_model, prev_effort, mut prefs) = {
                 let s = state
                     .store
@@ -1410,7 +2980,42 @@ async fn dispatch(
                 )
             };
 
-            let mut patch = params.as_object().cloned().unwrap_or_default();
+            let mut patch: serde_json::Map<String, Value> = params
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(k, _)| ALLOWED_SETTINGS_KEYS.contains(&k.as_str()))
+                .collect();
+            if let Some(port_val) = patch.get("otlp_ingest_port").and_then(|v| v.as_u64()) {
+                let clamped_port = port_val.clamp(1024, 65535);
+                patch.insert("otlp_ingest_port".to_string(), json!(clamped_port));
+            }
+            if let Some(ep_str) = patch
+                .get("otlp_export_endpoint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !(ep_str.starts_with("https://") || ep_str.starts_with("http://"))
+                    || ep_str.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                    || ep_str
+                        .split("://")
+                        .nth(1)
+                        .and_then(|r| r.split('/').next())
+                        .is_some_and(|a| a.contains('@'))
+                {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "invalid otlp_export_endpoint URL",
+                        None,
+                    );
+                }
+            }
+            if let Some(max_sp) = patch.get("trace_max_spans").and_then(|v| v.as_u64()) {
+                patch.insert("trace_max_spans".to_string(), json!(max_sp.clamp(100, 100_000)));
+            }
             let switched_harness = patch
                 .get("orchestrator_harness")
                 .and_then(|v| v.as_str())
@@ -1495,6 +3100,43 @@ async fn dispatch(
                 );
             }
 
+            // Enforce aggressive 7-day max ceiling on trace_retention_days and auto-fill known OTLP export presets
+            if let Some(d) = patch.get("trace_retention_days").and_then(|v| v.as_u64()) {
+                let clamped = (d as u32).clamp(1, lattice_storage::MAX_TRACE_RETENTION_DAYS);
+                patch.insert("trace_retention_days".to_string(), json!(clamped));
+            }
+            if let Some(preset) = patch
+                .get("otlp_export_preset")
+                .and_then(|v| v.as_str())
+                .map(str::to_ascii_lowercase)
+            {
+                let empty_ep = patch
+                    .get("otlp_export_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true);
+                if empty_ep {
+                    match preset.as_str() {
+                        "langfuse" => {
+                            patch.insert(
+                                "otlp_export_endpoint".to_string(),
+                                json!("https://cloud.langfuse.com/api/public/otel/v1/traces"),
+                            );
+                        }
+                        "jaeger" => {
+                            patch.insert(
+                                "otlp_export_endpoint".to_string(),
+                                json!("http://127.0.0.1:4318/v1/traces"),
+                            );
+                        }
+                        "none" => {
+                            patch.insert("otlp_export_enabled".to_string(), json!(false));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             // CRITICAL: release `state.store` mutex BEFORE invoking `orchestrator` (which reads `store`).
             let save_res = {
                 state
@@ -1530,7 +3172,7 @@ async fn dispatch(
                             }
                         });
                     }
-                    jsonrpc_ok(id, saved)
+                    jsonrpc_ok(id, redact_settings_for_rpc(saved))
                 }
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
@@ -1588,6 +3230,15 @@ async fn dispatch(
                 .get("bootstrap")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            // Persist the chosen Orchestrator harness in daemon settings so restarts keep it!
+            {
+                let st = state.store.lock().unwrap();
+                let mut cur = st.load_settings().unwrap_or_else(|_| json!({}));
+                if let Some(obj) = cur.as_object_mut() {
+                    obj.insert("orchestrator_harness".to_string(), json!(harness));
+                    let _ = st.save_settings(&cur);
+                }
+            }
             let orch = state.orchestrator.clone();
             let h = harness.to_string();
             match tokio::task::spawn_blocking(move || orch.switch_harness(&h, bootstrap)).await {
@@ -1659,8 +3310,9 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
-        (ClientRole::Control | ClientRole::Adapter { .. }, "bundle.list") => {
-            let limit = params.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
+
+        (ClientRole::Control, "bundle.list") => {
+            let limit = params.get("limit").and_then(|v| v.as_i64()).unwrap_or(50).clamp(1, 500);
             let res = { state.store.lock().unwrap().list_runs(limit) };
             match res {
                 Ok(mut runs) => {
@@ -1702,6 +3354,7 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control, "bundle.graph.get") => {
             let Some(run_id) = params.get("run_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.run_id", None);
@@ -1712,6 +3365,7 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control, "seat.activity") => {
             let Some(seat_id) = params.get("seat_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.seat_id", None);
@@ -1725,7 +3379,12 @@ async fn dispatch(
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.run_id", None);
             };
             match state.engine.cancel_run(run_id) {
-                Ok(cancelled_runs) => jsonrpc_ok(id, json!({ "cancelled_runs": cancelled_runs })),
+                Ok(cancelled_runs) => {
+                    for rid in &cancelled_runs {
+                        pause_loops_for_run(state, rid);
+                    }
+                    jsonrpc_ok(id, json!({ "cancelled_runs": cancelled_runs }))
+                }
                 Err(RuntimeError::Storage(StorageError::NotFound(msg))) => {
                     jsonrpc_err(id, ERR_NOT_FOUND, msg, None)
                 }
@@ -1736,8 +3395,14 @@ async fn dispatch(
             let Some(run_id) = params.get("run_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.run_id", None);
             };
+            pause_loops_for_run(state, run_id);
             match state.engine.delete_run(run_id) {
-                Ok(deleted_runs) => jsonrpc_ok(id, json!({ "deleted_runs": deleted_runs })),
+                Ok(deleted_runs) => {
+                    for rid in &deleted_runs {
+                        pause_loops_for_run(state, rid);
+                    }
+                    jsonrpc_ok(id, json!({ "deleted_runs": deleted_runs }))
+                }
                 Err(RuntimeError::Storage(StorageError::NotFound(msg))) => {
                     jsonrpc_err(id, ERR_NOT_FOUND, msg, None)
                 }
@@ -1785,10 +3450,23 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control | ClientRole::Adapter { .. }, "seat.transcript.list") => {
             let Some(seat_id) = params.get("seat_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.seat_id", None);
             };
+            if let ClientRole::Adapter {
+                seat_id: auth_sid, ..
+            } = role
+                && auth_sid != seat_id
+            {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "FORBIDDEN_SCOPE: adapters may only read transcripts for their own seat_id",
+                    None,
+                );
+            }
             let res = { state.store.lock().unwrap().list_seat_transcripts(seat_id) };
             match res {
                 Ok(entries) => jsonrpc_ok(id, json!({ "entries": entries })),
@@ -1971,6 +3649,11 @@ async fn dispatch(
             for (k, v) in pty_cmd.env_set {
                 env_map.insert(k, v);
             }
+            env_map.insert("LATTICE_SEAT_ID".to_string(), seat_id.to_string());
+            env_map.insert(
+                "LATTICE_RUNTIME_DIR".to_string(),
+                state.runtime_dir.display().to_string(),
+            );
             let pty = state.pty.clone();
             let spec = PtySpawnSpec {
                 seat_id: seat_id.to_string(),
@@ -2025,6 +3708,12 @@ async fn dispatch(
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut shell_env = HashMap::new();
+            shell_env.insert("LATTICE_SEAT_ID".to_string(), seat_id.to_string());
+            shell_env.insert(
+                "LATTICE_RUNTIME_DIR".to_string(),
+                state.runtime_dir.display().to_string(),
+            );
             let pty = state.pty.clone();
             let spec = PtySpawnSpec {
                 seat_id: seat_id.to_string(),
@@ -2033,7 +3722,7 @@ async fn dispatch(
                 cwd,
                 cols: 100,
                 rows: 30,
-                env: HashMap::new(),
+                env: shell_env,
                 env_remove: Vec::new(),
             };
             match tokio::task::spawn_blocking(move || pty.spawn(spec)).await {
@@ -2046,6 +3735,26 @@ async fn dispatch(
             let Some(run_id) = params.get("run_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.run_id", None);
             };
+            if !is_valid_safe_run_id(run_id) {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "invalid run_id", None);
+            }
+            if let ClientRole::Adapter {
+                seat_id: auth_sid, ..
+            } = role
+            {
+                let allowed_run = {
+                    let st = state.store.lock().unwrap();
+                    adapter_seat_run_id(&st, auth_sid)
+                };
+                if allowed_run.as_deref() != Some(run_id) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapters may only list artifacts for their own run",
+                        None,
+                    );
+                }
+            }
             let res = { state.store.lock().unwrap().list_artifacts(run_id) };
             match res {
                 Ok(artifacts) => jsonrpc_ok(id, json!({ "artifacts": artifacts })),
@@ -2059,19 +3768,47 @@ async fn dispatch(
             let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
             };
-            if name.contains('/') || name.contains('\\') || name.contains("..") {
+            if !is_valid_safe_run_id(run_id) {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "invalid run_id", None);
+            }
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains("..")
+                || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "invalid artifact name", None);
             }
-            let path = state
-                .store
-                .lock()
-                .unwrap()
-                .data_dir()
-                .join("runs")
-                .join(run_id)
-                .join("artifacts")
-                .join(name);
-            match fs::read_to_string(&path) {
+            let data_dir = {
+                let st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                    && adapter_seat_run_id(&st, auth_sid).as_deref() != Some(run_id)
+                {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapters may only read artifacts for their own run",
+                        None,
+                    );
+                }
+                st.data_dir().to_path_buf()
+            };
+            let artifacts_dir = data_dir.join("runs").join(run_id).join("artifacts");
+            let path = artifacts_dir.join(name);
+            let Ok(canon_dir) = fs::canonicalize(&artifacts_dir) else {
+                return jsonrpc_err(id, ERR_NOT_FOUND, format!("artifact '{name}' not found"), None);
+            };
+            let Ok(canon_file) = fs::canonicalize(&path) else {
+                return jsonrpc_err(id, ERR_NOT_FOUND, format!("artifact '{name}' not found"), None);
+            };
+            if !canon_file.starts_with(&canon_dir) {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "artifact path escapes run directory", None);
+            }
+            match fs::read_to_string(&canon_file) {
                 Ok(content) => jsonrpc_ok(id, json!({ "run_id": run_id, "name": name, "content": content })),
                 Err(_) => jsonrpc_err(id, ERR_NOT_FOUND, format!("artifact '{name}' not found"), None),
             }
@@ -2149,6 +3886,7 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control | ClientRole::Adapter { .. }, "approval.create") => {
             let title = params
                 .get("title")
@@ -2170,9 +3908,17 @@ async fn dispatch(
                 .unwrap_or("");
             let candidate_yaml = params.get("candidate_yaml").and_then(|v| v.as_str());
 
-            // SEC-03: if candidate_yaml is attached, validate against forbidden permission mutations
+            // SEC-03: if candidate_yaml is attached, fail closed unless base bundle exists & passes guardrails!
             let mut guardrail_report: Option<Value> = None;
-            if let (Some(bid), Some(cand_yaml)) = (bundle_id, candidate_yaml) {
+            if let Some(cand_yaml) = candidate_yaml {
+                let Some(bid) = bundle_id else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "approval.create with candidate_yaml requires params.bundle_id",
+                        None,
+                    );
+                };
                 let base_doc = {
                     state
                         .store
@@ -2182,31 +3928,37 @@ async fn dispatch(
                         .ok()
                         .map(|(_yaml, def)| def)
                 };
-                if let Some(base) = base_doc {
-                    match state.schemas.validate_bundle_yaml(cand_yaml) {
-                        Ok(cand_doc) => {
-                            let rep = verify_bundle_mutation_guardrails(&base, &cand_doc, 5, 10);
-                            if rep.decision == GuardrailDecision::Tier3HardBlocked {
-                                return jsonrpc_err(
-                                    id,
-                                    ERR_CONFLICT,
-                                    format!(
-                                        "SEC-03_GUARDRAIL_BLOCKED: {}",
-                                        rep.reasons.join("; ")
-                                    ),
-                                    None,
-                                );
-                            }
-                            guardrail_report = serde_json::to_value(rep).ok();
-                        }
-                        Err(e) => {
+                let Some(base) = base_doc else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_NOT_FOUND,
+                        format!("base bundle '{bid}' not found for SEC-03 guardrail check"),
+                        None,
+                    );
+                };
+                match state.schemas.validate_bundle_yaml(cand_yaml) {
+                    Ok(cand_doc) => {
+                        let rep = verify_bundle_mutation_guardrails(&base, &cand_doc, 5, 10);
+                        if rep.decision == GuardrailDecision::Tier3HardBlocked {
                             return jsonrpc_err(
                                 id,
-                                ERR_BUNDLE_VALIDATION_FAILED,
-                                format!("candidate_yaml invalid: {e}"),
+                                ERR_CONFLICT,
+                                format!(
+                                    "SEC-03_GUARDRAIL_BLOCKED: {}",
+                                    rep.reasons.join("; ")
+                                ),
                                 None,
                             );
                         }
+                        guardrail_report = serde_json::to_value(rep).ok();
+                    }
+                    Err(e) => {
+                        return jsonrpc_err(
+                            id,
+                            ERR_BUNDLE_VALIDATION_FAILED,
+                            format!("candidate_yaml invalid: {e}"),
+                            None,
+                        );
                     }
                 }
             }
@@ -2219,21 +3971,47 @@ async fn dispatch(
                 ClientRole::Adapter { seat_id, .. } => Some(seat_id.clone()),
                 _ => params.get("seat_id").and_then(|v| v.as_str()).map(String::from),
             };
-            let resolved_run_id = explicit_run_id.or_else(|| {
-                seat_id_opt
-                    .as_deref()
-                    .and_then(|s| s.split(':').next())
-                    .filter(|s| s.starts_with("run_"))
-                    .map(String::from)
-            }).or_else(|| {
-                state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .list_runs(1)
-                    .ok()
-                    .and_then(|runs| runs.first().and_then(|r| r["run_id"].as_str().map(String::from)))
-            });
+            let resolved_run_id = if let ClientRole::Adapter {
+                seat_id: auth_sid, ..
+            } = role
+            {
+                let own_run = {
+                    let st = state.store.lock().unwrap();
+                    adapter_seat_run_id(&st, auth_sid)
+                };
+                if let Some(ref exp) = explicit_run_id
+                    && own_run.as_deref() != Some(exp.as_str())
+                {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapters may only create approvals for their own run",
+                        None,
+                    );
+                }
+                own_run
+            } else {
+                explicit_run_id
+                    .or_else(|| {
+                        seat_id_opt
+                            .as_deref()
+                            .and_then(|s| s.split(':').next())
+                            .filter(|s| s.starts_with("run_"))
+                            .map(String::from)
+                    })
+                    .or_else(|| {
+                        state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .list_runs(1)
+                            .ok()
+                            .and_then(|runs| {
+                                runs.first()
+                                    .and_then(|r| r["run_id"].as_str().map(String::from))
+                            })
+                    })
+            };
 
             let Some(rid) = resolved_run_id else {
                 return jsonrpc_err(
@@ -2274,51 +4052,128 @@ async fn dispatch(
         }
         // ── Stage 7: Opt-in Semantic Memory RPCs ────────────────────────────
         (ClientRole::Control | ClientRole::Adapter { .. }, "memory.list") => {
-            let scope = params.get("scope").and_then(|v| v.as_str());
-            let scope_key = params.get("scope_key").and_then(|v| v.as_str());
+            let req_scope = params.get("scope").and_then(|v| v.as_str());
+            let req_scope_key = params.get("scope_key").and_then(|v| v.as_str());
             let kind = params
                 .get("kind")
                 .or_else(|| params.get("category"))
                 .and_then(|v| v.as_str());
+            let tier = params.get("tier").and_then(|v| v.as_str());
             let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-            let (enabled, res) = {
+            let (enabled, hot_count, cold_count, hot_days, cold_days, res) = {
                 let st = state.store.lock().unwrap();
+                let (eff_scope, eff_key): (Option<String>, Option<String>) =
+                    if let ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } = role
+                    {
+                        let own_run = adapter_seat_run_id(&st, auth_sid);
+                        if req_scope.is_some_and(|s| s.eq_ignore_ascii_case("run"))
+                            && let Some(ref rid) = own_run
+                        {
+                            (Some("run".to_string()), Some(rid.clone()))
+                        } else {
+                            (Some("seat".to_string()), Some(auth_sid.clone()))
+                        }
+                    } else {
+                        (
+                            req_scope.map(String::from),
+                            req_scope_key.map(String::from),
+                        )
+                    };
+                let (hc, cc) = st.memory_tier_counts().unwrap_or((0, 0));
                 (
                     st.semantic_memory_enabled(),
-                    st.list_memories(scope, scope_key, kind, limit),
+                    hc,
+                    cc,
+                    st.memory_hot_to_cold_days(),
+                    st.memory_cold_rolloff_days(),
+                    st.list_memories_by_tier(
+                        eff_scope.as_deref(),
+                        eff_key.as_deref(),
+                        kind,
+                        tier,
+                        limit,
+                    ),
                 )
             };
             match res {
                 Ok(memories) => jsonrpc_ok(
                     id,
-                    json!({ "enabled": enabled, "memories": memories }),
+                    json!({
+                        "enabled": enabled,
+                        "hot_count": hot_count,
+                        "cold_count": cold_count,
+                        "hot_to_cold_days": hot_days,
+                        "cold_rolloff_days": cold_days,
+                        "memories": memories
+                    }),
                 ),
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "memory.search") => {
             let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let scope = params.get("scope").and_then(|v| v.as_str());
-            let scope_key = params.get("scope_key").and_then(|v| v.as_str());
+            let req_scope = params.get("scope").and_then(|v| v.as_str());
+            let req_scope_key = params.get("scope_key").and_then(|v| v.as_str());
             let kind = params
                 .get("kind")
                 .or_else(|| params.get("category"))
                 .and_then(|v| v.as_str());
+            let tier = params.get("tier").and_then(|v| v.as_str());
+            let skip_cold = params
+                .get("skip_cold")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
             let res = {
-                state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .search_memories(query, scope, scope_key, kind, None, limit)
+                let mut st = state.store.lock().unwrap();
+                let (eff_scope, eff_key): (Option<String>, Option<String>) =
+                    if let ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } = role
+                    {
+                        let own_run = adapter_seat_run_id(&st, auth_sid);
+                        if req_scope.is_some_and(|s| s.eq_ignore_ascii_case("run"))
+                            && let Some(ref rid) = own_run
+                        {
+                            (Some("run".to_string()), Some(rid.clone()))
+                        } else {
+                            (Some("seat".to_string()), Some(auth_sid.clone()))
+                        }
+                    } else {
+                        (
+                            req_scope.map(String::from),
+                            req_scope_key.map(String::from),
+                        )
+                    };
+                st.search_memories_tiered(
+                    query,
+                    eff_scope.as_deref(),
+                    eff_key.as_deref(),
+                    kind,
+                    tier,
+                    !skip_cold,
+                    None,
+                    limit,
+                )
             };
             match res {
-                Ok(memories) => jsonrpc_ok(id, json!({ "memories": memories })),
+                Ok(outcome) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "memories": outcome.memories,
+                        "tier_used": outcome.tier_used,
+                        "checked_cold": outcome.checked_cold,
+                        "skipped_cold": outcome.skipped_cold,
+                        "promoted_from_cold": outcome.promoted_from_cold,
+                    }),
+                ),
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "memory.add") => {
-            let input: MemoryInput = match serde_json::from_value(params.clone()) {
+            let mut input: MemoryInput = match serde_json::from_value(params.clone()) {
                 Ok(i) => i,
                 Err(e) => {
                     return jsonrpc_err(
@@ -2329,6 +4184,40 @@ async fn dispatch(
                     );
                 }
             };
+            if let ClientRole::Adapter {
+                seat_id: auth_sid, ..
+            } = role
+            {
+                let sc = input.scope.trim();
+                if sc.is_empty() || sc.eq_ignore_ascii_case("global") {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapters cannot write empty or global-scoped memories",
+                        None,
+                    );
+                }
+                let own_run = {
+                    let st = state.store.lock().unwrap();
+                    adapter_seat_run_id(&st, auth_sid)
+                };
+                if sc.eq_ignore_ascii_case("run") {
+                    let Some(rid) = own_run else {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            "FORBIDDEN_SCOPE: seat is not bound to an active run",
+                            None,
+                        );
+                    };
+                    input.scope = "run".to_string();
+                    input.scope_key = rid;
+                } else {
+                    input.scope = "seat".to_string();
+                    input.scope_key = auth_sid.clone();
+                }
+                input.pinned = false;
+            }
             let res = { state.store.lock().unwrap().upsert_memory(input) };
             match res {
                 Ok(mem) => jsonrpc_ok(id, json!({ "memory": mem })),
@@ -2357,6 +4246,7 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control, "memory.delete") => {
             let Some(memory_id) = params.get("memory_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.memory_id", None);
@@ -2367,10 +4257,41 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
-        (ClientRole::Control, "memory.prune") => {
-            let res = { state.store.lock().unwrap().prune_expired_memories() };
+        (ClientRole::Control, "memory.prune" | "memory.maintain") => {
+            let hot_to_cold_days = params
+                .get("hot_to_cold_days")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let cold_rolloff_days = params
+                .get("cold_rolloff_days")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let batch_limit = params
+                .get("batch_limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(500) as usize;
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                let maint =
+                    st.maintain_memory_tiers(hot_to_cold_days, cold_rolloff_days, batch_limit);
+                let ckpt = st.compact_and_checkpoint().ok();
+                maint.map(|report| (report, ckpt))
+            };
             match res {
-                Ok(pruned) => jsonrpc_ok(id, json!({ "pruned": pruned })),
+                Ok((report, ckpt)) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "pruned": report.pruned_expired + report.rolled_off_cold,
+                        "demoted_to_cold": report.demoted_to_cold,
+                        "rolled_off_cold": report.rolled_off_cold,
+                        "pruned_expired": report.pruned_expired,
+                        "hot_count": report.hot_count,
+                        "cold_count": report.cold_count,
+                        "hot_to_cold_days": report.hot_to_cold_days,
+                        "cold_rolloff_days": report.cold_rolloff_days,
+                        "checkpoint": ckpt,
+                    }),
+                ),
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
@@ -2431,6 +4352,7 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+
         (ClientRole::Control, "schedule.delete") => {
             let Some(schedule_id) = params.get("schedule_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.schedule_id", None);
@@ -2447,11 +4369,25 @@ async fn dispatch(
             let Some(schedule_id) = params.get("schedule_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.schedule_id", None);
             };
-            let sch = match state.store.lock().unwrap().get_schedule(schedule_id) {
-                Ok(s) => s,
-                Err(StorageError::NotFound(msg)) => return jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
-                Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+            let (sch, hotwash_active) = {
+                let st = state.store.lock().unwrap();
+                match st.get_schedule(schedule_id) {
+                    Ok(s) => (s, st.hotwash_active()),
+                    Err(StorageError::NotFound(msg)) => return jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                }
             };
+            if sch.bundle_id == "lattice.hotwash"
+                && !hotwash_active
+                && sch.harness_override.as_deref().map(str::trim).unwrap_or("").is_empty()
+            {
+                return jsonrpc_err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Hotwash is disabled or has no harness configured. Enable it with: lattice settings set --hotwash-enabled true --hotwash-harness <harness|auto> [--hotwash-model <model|auto>]",
+                    None,
+                );
+            }
             if let Err(msg) = ensure_hotwash_registered_if_needed(state, &sch.bundle_id) {
                 return jsonrpc_err(id, ERR_BUNDLE_VALIDATION_FAILED, msg, None);
             }
@@ -2493,18 +4429,382 @@ async fn dispatch(
         (ClientRole::Control | ClientRole::Adapter { .. }, "trace.list") => {
             let run_id = params.get("run_id").and_then(|v| v.as_str());
             let bundle_id = params.get("bundle_id").and_then(|v| v.as_str());
-            let res = { state.store.lock().unwrap().list_traces(run_id, bundle_id) };
+            let harness = params.get("harness").and_then(|v| v.as_str());
+            let seat_id = match &*role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => Some(auth_sid.as_str()),
+                _ => params.get("seat_id").and_then(|v| v.as_str()),
+            };
+            let trace_id = params.get("trace_id").and_then(|v| v.as_str());
+            let kind = params.get("kind").and_then(|v| v.as_str());
+            let status = params.get("status").and_then(|v| v.as_str());
+            let query = params.get("query").and_then(|v| v.as_str());
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200)
+                .clamp(1, 2000) as usize;
+            let (res, retention_days, export_snap) = {
+                let st = state.store.lock().unwrap();
+                (
+                    st.list_traces_filtered(
+                        run_id, bundle_id, harness, seat_id, trace_id, kind, status, query, limit,
+                    ),
+                    st.trace_retention_days(),
+                    state.trace_bridge.export_snapshot(&st),
+                )
+            };
             match res {
-                Ok(traces) => jsonrpc_ok(id, json!({ "traces": traces })),
+                Ok((traces, total)) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "traces": traces,
+                        "total": total,
+                        "retention_days": retention_days,
+                        "max_retention_days": lattice_storage::MAX_TRACE_RETENTION_DAYS,
+                        "otlp_ingest": {
+                            "enabled": state.trace_bridge.ingest_endpoint().is_some(),
+                            "bind": state.trace_bridge.ingest_bind(),
+                            "endpoint": state.trace_bridge.ingest_endpoint(),
+                        },
+                        "otlp_export": export_snap,
+                    }),
+                ),
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
-        (ClientRole::Control | ClientRole::Adapter { .. }, "metrics.summary") => {
+        (ClientRole::Control | ClientRole::Adapter { .. }, "trace.ingest") => {
+            let mut params = params;
+            let allow_daemon_transcript_reads = !matches!(role, ClientRole::Adapter { .. });
+            if let ClientRole::Adapter {
+                seat_id: auth_sid, ..
+            } = role
+                && let Some(obj) = params.as_object_mut()
+            {
+                // Pin adapter-submitted traces to the authenticated seat & run, block span overwrite
+                // by ID, and prevent daemon-side local transcript file reads.
+                let own_run = {
+                    let st = state.store.lock().unwrap();
+                    adapter_seat_run_id(&st, auth_sid)
+                };
+                obj.insert("seat_id".to_string(), json!(auth_sid));
+                match own_run {
+                    Some(rid) => {
+                        obj.insert("run_id".to_string(), json!(rid));
+                    }
+                    None => {
+                        obj.remove("run_id");
+                    }
+                }
+                obj.remove("bundle_id");
+                obj.remove("bundle_version");
+                obj.remove("transcript_path");
+                obj.remove("transcriptPath");
+                obj.remove("span_id");
+                obj.remove("pre_span_id");
+                obj.remove("completed_parent_span_id");
+                if let Some(attrs) = obj.get_mut("attributes").and_then(|v| v.as_object_mut()) {
+                    attrs.remove("transcript_path");
+                    attrs.remove("transcriptPath");
+                }
+            }
+            state
+                .trace_bridge
+                .correlate_and_enrich_span(&mut params, allow_daemon_transcript_reads);
+            // Round 2 critical guard: suppress internal LLM-as-Judge self-traces so judge calls
+            // never pollute production traces or trigger infinite online-eval recursion!
+            if is_internal_eval_judge_span(&params) {
+                return jsonrpc_ok(
+                    id,
+                    json!({
+                        "skipped": true,
+                        "reason": "eval_judge_self_trace",
+                        "forwarded": false,
+                    }),
+                );
+            }
+            if let Some(dedup_id) = params
+                .get("deduplicated_span_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return jsonrpc_ok(
+                    id,
+                    json!({
+                        "span_id": dedup_id,
+                        "deduplicated": true,
+                        "forwarded": false,
+                    }),
+                );
+            }
+            let explicit_span_id = params
+                .get("pre_span_id")
+                .or_else(|| params.get("span_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from);
+            let completed_parent_span_id = params
+                .get("completed_parent_span_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from);
+            let trace_id = params
+                .get("trace_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("tr_{}", Uuid::now_v7().simple()));
+            let parent_span_id = params
+                .get("parent_span_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let bundle_id = params.get("bundle_id").and_then(|v| v.as_str());
+            let bundle_version = params.get("bundle_version").and_then(|v| v.as_str());
+            let run_id = params.get("run_id").and_then(|v| v.as_str());
+            let agent = params
+                .get("agent")
+                .or_else(|| params.get("harness"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("harness");
+            let raw_attrs = params.get("attributes").cloned().unwrap_or_else(|| json!({}));
+            let inferred_seat_id = params
+                .get("seat_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    if agent.eq_ignore_ascii_case("opencode") {
+                        let data_dir = state.store.lock().unwrap().data_dir().to_path_buf();
+                        let cwd = raw_attrs.get("cwd").and_then(|v| v.as_str());
+                        resolve_live_harness_seat_id(&data_dir, &state.pty, "opencode", cwd)
+                    } else {
+                        None
+                    }
+                });
+            let seat_id = inferred_seat_id.as_deref();
+            let correlation_id = params.get("correlation_id").and_then(|v| v.as_str());
+            let kind = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("hook");
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("harness.event");
+            let status = params
+                .get("status")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("ok");
+            let latency_ms = params.get("latency_ms").and_then(|v| v.as_i64());
+            let input_tokens = params.get("input_tokens").and_then(|v| v.as_i64());
+            let output_tokens = params.get("output_tokens").and_then(|v| v.as_i64());
+            let cost_usd = params.get("cost_usd").and_then(|v| v.as_f64());
+            let attrs = trace_bridge::redact_secrets_value(&raw_attrs);
+
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                let recorded = st.record_trace_span_with_id(
+                    explicit_span_id.as_deref(),
+                    &trace_id,
+                    parent_span_id,
+                    bundle_id,
+                    bundle_version,
+                    run_id,
+                    seat_id,
+                    Some(agent),
+                    correlation_id,
+                    kind,
+                    name,
+                    status,
+                    latency_ms,
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                    &attrs,
+                );
+                if recorded.is_ok()
+                    && let Some(ref completed_pid) = completed_parent_span_id
+                {
+                    let _ = st.complete_trace_span(completed_pid, status, latency_ms);
+                }
+                recorded
+            };
+            match res {
+                Ok(span_id) => {
+                    let forwarded = trace_bridge::spawn_forward_if_enabled(
+                        state.store.clone(),
+                        state.trace_bridge.clone(),
+                        json!({
+                            "span_id": span_id,
+                            "trace_id": trace_id,
+                            "parent_span_id": parent_span_id,
+                            "seat_id": seat_id,
+                            "agent": agent,
+                            "kind": kind,
+                            "name": name,
+                            "status": status,
+                            "latency_ms": latency_ms,
+                            "input_tokens": input_tokens,
+                            "output_tokens": output_tokens,
+                            "cost_usd": cost_usd,
+                            "attributes": attrs,
+                        }),
+                    );
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "span_id": span_id,
+                            "trace_id": trace_id,
+                            "parent_span_id": parent_span_id,
+                            "latency_ms": latency_ms,
+                            "cost_usd": cost_usd,
+                            "forwarded": forwarded,
+                        }),
+                    )
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "trace.prune") => {
+            let purge_all = params
+                .get("all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let res = if purge_all {
+                state.store.lock().unwrap().purge_all_traces()
+            } else {
+                let retention_days = params
+                    .get("retention_days")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32);
+                let max_spans = params
+                    .get("max_spans")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .prune_old_traces(retention_days, max_spans)
+            };
+            match res {
+                Ok(report) => jsonrpc_ok(id, report),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "trace.purge") => {
+            let res = { state.store.lock().unwrap().purge_all_traces() };
+            match res {
+                Ok(report) => jsonrpc_ok(id, report),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "trace.status") => {
+            let (span_count, disk_bytes, retention_days, max_spans, export_snap) = {
+                let st = state.store.lock().unwrap();
+                let (sc, db) = st.trace_stats().unwrap_or((0, 0));
+                (
+                    sc,
+                    db,
+                    st.trace_retention_days(),
+                    st.trace_max_spans(),
+                    state.trace_bridge.export_snapshot(&st),
+                )
+            };
+            jsonrpc_ok(
+                id,
+                json!({
+                    "span_count": span_count,
+                    "disk_bytes": disk_bytes,
+                    "retention_days": retention_days,
+                    "max_retention_days": lattice_storage::MAX_TRACE_RETENTION_DAYS,
+                    "max_spans": max_spans,
+                    "otlp_ingest": {
+                        "enabled": state.trace_bridge.ingest_endpoint().is_some(),
+                        "bind": state.trace_bridge.ingest_bind(),
+                        "endpoint": state.trace_bridge.ingest_endpoint(),
+                    },
+                    "otlp_export": export_snap,
+                    "harnesses": trace_bridge::detect_harness_trace_status(),
+                }),
+            )
+        }
+        (ClientRole::Control, "trace.enable") => {
+            let auto = params.get("auto").and_then(|v| v.as_bool()).unwrap_or(false);
+            let force = params.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut list: Vec<String> = Vec::new();
+            if let Some(arr) = params.get("harnesses").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        for part in s.split(',') {
+                            let p = part.trim();
+                            if !p.is_empty() {
+                                list.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(single) = params.get("harness").and_then(|v| v.as_str()) {
+                for part in single.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        list.push(p.to_string());
+                    }
+                }
+            }
+            let report = trace_bridge::enable_harness_traces(&list, auto, force);
+            jsonrpc_ok(id, report)
+        }
+        (ClientRole::Control, "trace.disable") => {
+            let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut list: Vec<String> = Vec::new();
+            if let Some(arr) = params.get("harnesses").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        for part in s.split(',') {
+                            let p = part.trim();
+                            if !p.is_empty() {
+                                list.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(single) = params.get("harness").and_then(|v| v.as_str()) {
+                for part in single.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        list.push(p.to_string());
+                    }
+                }
+            }
+            let report = trace_bridge::disable_harness_traces(&list, all);
+            jsonrpc_ok(id, report)
+        }
+        (ClientRole::Control, "metrics.summary") => {
             let run_id = params.get("run_id").and_then(|v| v.as_str());
             let bundle_id = params.get("bundle_id").and_then(|v| v.as_str());
+            let harness_filter = params.get("harness").and_then(|v| v.as_str());
             let res = {
                 let st = state.store.lock().unwrap();
-                st.list_traces(run_id, bundle_id)
+                st.list_traces_filtered(
+                    run_id,
+                    bundle_id,
+                    harness_filter,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    2000,
+                )
+                .map(|(rows, _)| rows)
             };
             match res {
                 Ok(traces) => {
@@ -2520,9 +4820,11 @@ async fn dispatch(
                     let mut max_agent_latency_ms: u64 = 0;
                     let mut tool_breakdown: HashMap<String, u64> = HashMap::new();
                     let mut by_bundle: HashMap<String, Value> = HashMap::new();
+                    let mut by_harness: HashMap<String, Value> = HashMap::new();
 
                     for tr in &traces {
-                        if tr["kind"].as_str() != Some("agent") {
+                        let kind = tr["kind"].as_str().unwrap_or("");
+                        if !matches!(kind, "agent" | "llm" | "tool" | "turn" | "session" | "hook") {
                             continue;
                         }
                         agent_spans += 1;
@@ -2534,8 +4836,14 @@ async fn dispatch(
                         let tout = tr["output_tokens"].as_u64().unwrap_or(0);
                         let lat = tr["latency_ms"].as_u64().unwrap_or(0);
                         let attrs = &tr["attributes"];
-                        let cached = attrs["cached_input_tokens"].as_u64().unwrap_or(0);
-                        let tools = attrs["tool_calls"].as_u64().unwrap_or(0);
+                        let cached = tr["cache_read_tokens"]
+                            .as_u64()
+                            .or_else(|| attrs["cache_read_tokens"].as_u64())
+                            .or_else(|| attrs["cached_input_tokens"].as_u64())
+                            .unwrap_or(0);
+                        let tools = attrs["tool_calls"]
+                            .as_u64()
+                            .unwrap_or(if kind == "tool" { 1 } else { 0 });
 
                         total_in = total_in.saturating_add(tin);
                         total_out = total_out.saturating_add(tout);
@@ -2543,7 +4851,24 @@ async fn dispatch(
                         total_tools = total_tools.saturating_add(tools);
                         total_agent_latency_ms = total_agent_latency_ms.saturating_add(lat);
                         max_agent_latency_ms = max_agent_latency_ms.max(lat);
-                        if let Some(c) = tr["cost_usd"].as_f64() {
+                        let cache_write = attrs["cache_write_tokens"]
+                            .as_u64()
+                            .or_else(|| attrs["cache_creation_input_tokens"].as_u64())
+                            .unwrap_or(0);
+                        let span_cost = tr["cost_usd"]
+                            .as_f64()
+                            .filter(|c| *c > 0.0)
+                            .or_else(|| {
+                                trace_bridge::estimate_cost_usd_full(
+                                    tr["model"].as_str(),
+                                    tr["harness"].as_str(),
+                                    tin as i64,
+                                    cached as i64,
+                                    cache_write as i64,
+                                    tout as i64,
+                                )
+                            });
+                        if let Some(c) = span_cost {
                             total_cost += c;
                             any_cost = true;
                         }
@@ -2552,40 +4877,78 @@ async fn dispatch(
                                 *tool_breakdown.entry(k.clone()).or_insert(0) +=
                                     v.as_u64().unwrap_or(0);
                             }
+                        } else if let Some(tn) = attrs["tool_name"].as_str() {
+                            *tool_breakdown.entry(tn.to_string()).or_insert(0) += 1;
                         }
 
-                        let bid = tr["bundle_id"].as_str().unwrap_or("unknown").to_string();
-                        let entry = by_bundle.entry(bid.clone()).or_insert_with(|| {
+                        if let Some(bid) = tr["bundle_id"].as_str() {
+                            let entry = by_bundle.entry(bid.to_string()).or_insert_with(|| {
+                                json!({
+                                    "bundle_id": bid,
+                                    "agent_turns": 0u64,
+                                    "ok_turns": 0u64,
+                                    "input_tokens": 0u64,
+                                    "output_tokens": 0u64,
+                                    "cached_input_tokens": 0u64,
+                                    "tool_calls": 0u64,
+                                    "total_latency_ms": 0u64,
+                                    "max_latency_ms": 0u64,
+                                })
+                            });
+                            entry["agent_turns"] =
+                                json!(entry["agent_turns"].as_u64().unwrap_or(0) + 1);
+                            if is_ok {
+                                entry["ok_turns"] =
+                                    json!(entry["ok_turns"].as_u64().unwrap_or(0) + 1);
+                            }
+                            entry["input_tokens"] =
+                                json!(entry["input_tokens"].as_u64().unwrap_or(0) + tin);
+                            entry["output_tokens"] =
+                                json!(entry["output_tokens"].as_u64().unwrap_or(0) + tout);
+                            entry["cached_input_tokens"] =
+                                json!(entry["cached_input_tokens"].as_u64().unwrap_or(0) + cached);
+                            entry["tool_calls"] =
+                                json!(entry["tool_calls"].as_u64().unwrap_or(0) + tools);
+                            entry["total_latency_ms"] =
+                                json!(entry["total_latency_ms"].as_u64().unwrap_or(0) + lat);
+                            entry["max_latency_ms"] =
+                                json!(entry["max_latency_ms"].as_u64().unwrap_or(0).max(lat));
+                        }
+
+                        let hname = tr["harness"].as_str().unwrap_or("lattice").to_string();
+                        let hentry = by_harness.entry(hname.clone()).or_insert_with(|| {
                             json!({
-                                "bundle_id": bid,
-                                "agent_turns": 0u64,
-                                "ok_turns": 0u64,
+                                "harness": hname,
+                                "spans": 0u64,
+                                "ok_spans": 0u64,
                                 "input_tokens": 0u64,
+                                "cache_read_tokens": 0u64,
                                 "output_tokens": 0u64,
-                                "cached_input_tokens": 0u64,
+                                "cost_usd": 0.0f64,
                                 "tool_calls": 0u64,
                                 "total_latency_ms": 0u64,
-                                "max_latency_ms": 0u64,
                             })
                         });
-                        entry["agent_turns"] =
-                            json!(entry["agent_turns"].as_u64().unwrap_or(0) + 1);
+                        hentry["spans"] = json!(hentry["spans"].as_u64().unwrap_or(0) + 1);
                         if is_ok {
-                            entry["ok_turns"] =
-                                json!(entry["ok_turns"].as_u64().unwrap_or(0) + 1);
+                            hentry["ok_spans"] =
+                                json!(hentry["ok_spans"].as_u64().unwrap_or(0) + 1);
                         }
-                        entry["input_tokens"] =
-                            json!(entry["input_tokens"].as_u64().unwrap_or(0) + tin);
-                        entry["output_tokens"] =
-                            json!(entry["output_tokens"].as_u64().unwrap_or(0) + tout);
-                        entry["cached_input_tokens"] =
-                            json!(entry["cached_input_tokens"].as_u64().unwrap_or(0) + cached);
-                        entry["tool_calls"] =
-                            json!(entry["tool_calls"].as_u64().unwrap_or(0) + tools);
-                        entry["total_latency_ms"] =
-                            json!(entry["total_latency_ms"].as_u64().unwrap_or(0) + lat);
-                        entry["max_latency_ms"] =
-                            json!(entry["max_latency_ms"].as_u64().unwrap_or(0).max(lat));
+                        hentry["input_tokens"] =
+                            json!(hentry["input_tokens"].as_u64().unwrap_or(0) + tin);
+                        hentry["cache_read_tokens"] =
+                            json!(hentry["cache_read_tokens"].as_u64().unwrap_or(0) + cached);
+                        hentry["output_tokens"] =
+                            json!(hentry["output_tokens"].as_u64().unwrap_or(0) + tout);
+                        if let Some(c) = span_cost {
+                            let prev = hentry["cost_usd"].as_f64().unwrap_or(0.0);
+                            hentry["cost_usd"] =
+                                json!(((prev + c) * 1_000_000.0).round() / 1_000_000.0);
+                        }
+                        hentry["tool_calls"] =
+                            json!(hentry["tool_calls"].as_u64().unwrap_or(0) + tools);
+                        hentry["total_latency_ms"] =
+                            json!(hentry["total_latency_ms"].as_u64().unwrap_or(0) + lat);
                     }
 
                     let mut bundles_vec: Vec<Value> = by_bundle.into_values().collect();
@@ -2596,11 +4959,19 @@ async fn dispatch(
                             + b["output_tokens"].as_u64().unwrap_or(0);
                         tb.cmp(&ta)
                     });
+                    let mut harness_vec: Vec<Value> = by_harness.into_values().collect();
+                    harness_vec.sort_by(|a, b| {
+                        b["spans"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .cmp(&a["spans"].as_u64().unwrap_or(0))
+                    });
 
                     jsonrpc_ok(
                         id,
                         json!({
                             "totals": {
+                                "spans": agent_spans,
                                 "agent_turns": agent_spans,
                                 "ok_turns": ok_agent_spans,
                                 "input_tokens": total_in,
@@ -2611,9 +4982,14 @@ async fn dispatch(
                                 "tool_breakdown": tool_breakdown,
                                 "avg_latency_ms": if agent_spans > 0 { total_agent_latency_ms / agent_spans } else { 0 },
                                 "max_latency_ms": max_agent_latency_ms,
-                                "cost_usd": if any_cost { json!(total_cost) } else { Value::Null },
+                                "cost_usd": if any_cost {
+                                    json!((total_cost * 1_000_000.0).round() / 1_000_000.0)
+                                } else {
+                                    json!(0.0)
+                                },
                             },
                             "by_bundle": bundles_vec,
+                            "by_harness": harness_vec,
                             "spans": traces,
                         }),
                     )
@@ -2660,6 +5036,3976 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+        // ── LLM-as-Judge Decision Models, Persistent Eval Datasets & Loop Runner ──
+        (ClientRole::Control, "eval.judge.models") => {
+            let runner = state.eval_runner.clone();
+            let catalogs = tokio::task::spawn_blocking(move || runner.discover_catalogs())
+                .await
+                .unwrap_or_default();
+            let authenticated_count = catalogs
+                .iter()
+                .filter(|c| c.installed && c.authenticated)
+                .count();
+            jsonrpc_ok(
+                id,
+                json!({
+                    "harnesses": catalogs,
+                    "authenticated_count": authenticated_count,
+                    "decision_modes": lattice_storage::EVAL_DECISION_MODES,
+                }),
+            )
+        }
+        (ClientRole::Control, "eval.judge.get" | "eval.judge.status") => {
+            let runner = state.eval_runner.clone();
+            let cfg = { state.store.lock().unwrap().eval_judge_config() };
+            let snap = tokio::task::spawn_blocking(move || runner.judge_status())
+                .await
+                .unwrap_or_default();
+            jsonrpc_ok(
+                id,
+                json!({
+                    "config": cfg,
+                    "status": snap,
+                    "fallback_active": snap.fallback_active,
+                    "fallback_reason": snap.fallback_reason,
+                }),
+            )
+        }
+        (ClientRole::Control, "eval.judge.set") => {
+            let mut cfg = { state.store.lock().unwrap().eval_judge_config() };
+            if let Some(h) = params.get("harness").and_then(|v| v.as_str()) {
+                cfg.harness = h.trim().to_string();
+            }
+            if let Some(m) = params.get("model").and_then(|v| v.as_str()) {
+                cfg.model = m.trim().to_string();
+            }
+            if let Some(th) = params.get("pass_threshold").and_then(|v| v.as_f64()) {
+                cfg.pass_threshold = th.clamp(0.0, 1.0);
+            }
+            if let Some(dm) = params.get("decision_mode").and_then(|v| v.as_str()) {
+                cfg.decision_mode = normalize_decision_mode(dm).to_string();
+            }
+            if let Some(fb_arr) = params.get("fallback_chain").and_then(|v| v.as_array()) {
+                cfg.fallback_chain = fb_arr
+                    .iter()
+                    .filter_map(|e| {
+                        let h = e.get("harness")?.as_str()?.trim();
+                        let m = e.get("model")?.as_str()?.trim();
+                        if h.is_empty() {
+                            return None;
+                        }
+                        Some(EvalJudgeFallbackEntry {
+                            harness: h.to_string(),
+                            model: if m.is_empty() {
+                                "auto".to_string()
+                            } else {
+                                m.to_string()
+                            },
+                        })
+                    })
+                    .collect();
+            }
+            if let Err(e) = state.store.lock().unwrap().save_eval_judge_config(&cfg) {
+                return jsonrpc_err(id, -32603, e.to_string(), None);
+            }
+            let runner = state.eval_runner.clone();
+            let snap = tokio::task::spawn_blocking(move || runner.judge_status())
+                .await
+                .unwrap_or_default();
+            jsonrpc_ok(
+                id,
+                json!({
+                    "config": cfg,
+                    "status": snap,
+                    "fallback_active": snap.fallback_active,
+                    "fallback_reason": snap.fallback_reason,
+                }),
+            )
+        }
+        (ClientRole::Control, "eval.dataset.create") => {
+            let input: EvalDatasetCreateInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid dataset input: {e}"),
+                        None,
+                    );
+                }
+            };
+            let initial_items: Vec<EvalDatasetItemInput> = params
+                .get("items")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                match st.create_eval_dataset(&input) {
+                    Ok(ds) if !initial_items.is_empty() => st
+                        .add_eval_dataset_items(&ds.dataset_id, &initial_items)
+                        .map(|(updated, _)| updated),
+                    other => other,
+                }
+            };
+            match res {
+                Ok(ds) => jsonrpc_ok(id, json!({ "dataset": ds })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.dataset.list") => {
+            let res = { state.store.lock().unwrap().list_eval_datasets() };
+            match res {
+                Ok(datasets) => {
+                    jsonrpc_ok(id, json!({ "datasets": datasets, "total": datasets.len() }))
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.dataset.get") => {
+            let Some(dataset_id) = params.get("dataset_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.dataset_id", None);
+            };
+            let res = { state.store.lock().unwrap().get_eval_dataset(dataset_id) };
+            match res {
+                Ok(ds) => jsonrpc_ok(id, json!({ "dataset": ds })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.dataset.items") => {
+            let Some(dataset_id) = params.get("dataset_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.dataset_id", None);
+            };
+            let version = params.get("version").and_then(|v| v.as_u64());
+            let include_archived = params
+                .get("include_archived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_eval_dataset_items_at_version(
+                        dataset_id,
+                        version,
+                        include_archived,
+                        offset,
+                        limit,
+                    )
+            };
+            match res {
+                Ok((items, total)) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "items": items,
+                        "total": total,
+                        "version": version,
+                        "offset": offset,
+                        "limit": limit,
+                    }),
+                ),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.dataset.add_items") => {
+            let Some(dataset_id) = params.get("dataset_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.dataset_id", None);
+            };
+            let dedupe = params
+                .get("dedupe")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let items: Vec<EvalDatasetItemInput> = match params
+                .get("items")
+                .ok_or_else(|| "missing params.items".to_string())
+                .and_then(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
+            {
+                Ok(v) => v,
+                Err(msg) => return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None),
+            };
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .add_eval_dataset_items_dedup(dataset_id, &items, dedupe)
+            };
+            match res {
+                Ok((ds, added, skipped_dupes)) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "dataset": ds,
+                        "added": added.len(),
+                        "skipped_duplicates": skipped_dupes,
+                    }),
+                ),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.dataset.item.update") => {
+            let Some(dataset_id) = params.get("dataset_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.dataset_id", None);
+            };
+            let Some(item_id) = params.get("item_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.item_id", None);
+            };
+            let patch: EvalDatasetItemUpdateInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid item update params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .update_eval_dataset_item(dataset_id, item_id, &patch)
+            };
+            match res {
+                Ok(item) => jsonrpc_ok(id, json!({ "item": item })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.dataset.item.archive") => {
+            let Some(dataset_id) = params.get("dataset_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.dataset_id", None);
+            };
+            let Some(item_id) = params.get("item_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.item_id", None);
+            };
+            let archived = params
+                .get("archived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .archive_eval_dataset_item(dataset_id, item_id, archived)
+            };
+            match res {
+                Ok(item) => jsonrpc_ok(id, json!({ "item": item })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.dataset.item.delete") => {
+            let Some(dataset_id) = params.get("dataset_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.dataset_id", None);
+            };
+            let Some(item_id) = params.get("item_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.item_id", None);
+            };
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .delete_eval_dataset_item(dataset_id, item_id)
+            };
+            match res {
+                Ok(deleted) => jsonrpc_ok(
+                    id,
+                    json!({ "dataset_id": dataset_id, "item_id": item_id, "deleted": deleted }),
+                ),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.dataset.import_traces") => {
+            let dataset_id = params.get("dataset_id").and_then(|v| v.as_str());
+            let name = params.get("name").and_then(|v| v.as_str());
+            let description = params.get("description").and_then(|v| v.as_str());
+            let harness = params.get("harness").and_then(|v| v.as_str()).map(String::from);
+            let seat_id = params.get("seat_id").and_then(|v| v.as_str()).map(String::from);
+            let query = params.get("query").and_then(|v| v.as_str()).map(String::from);
+            let dedupe = params
+                .get("dedupe")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let per_peer_timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000);
+            let target_machines: Option<Vec<String>> = if is_remote_mesh {
+                // Never allow a remote mesh peer to fan out across Node A's other peers.
+                Some(vec!["local".to_string()])
+            } else {
+                params
+                    .get("target_machines")
+                    .or_else(|| params.get("machines"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            };
+
+            let collector = MultiMachineTraceCollector::new(state.store.clone());
+            let collected = collector
+                .collect(MultiMachineTraceQuery {
+                    target_machines,
+                    explicit_peers: Vec::new(),
+                    harness: harness.clone(),
+                    seat_id,
+                    query,
+                    limit,
+                    per_peer_timeout_ms,
+                })
+                .await;
+
+            let tags: Vec<String> = harness.into_iter().collect();
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .import_trace_envelopes_into_eval_dataset(
+                        &collected.envelopes,
+                        dataset_id,
+                        name,
+                        description,
+                        tags,
+                        dedupe,
+                    )
+            };
+            match res {
+                Ok((ds, added, skipped_dupes)) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "dataset": ds,
+                        "imported_items": added,
+                        "skipped_duplicates": skipped_dupes,
+                        "envelopes_collected": collected.envelopes.len(),
+                        "peer_status": collected.peer_status,
+                    }),
+                ),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.dataset.delete") => {
+            let Some(dataset_id) = params.get("dataset_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.dataset_id", None);
+            };
+            let res = { state.store.lock().unwrap().delete_eval_dataset(dataset_id) };
+            match res {
+                Ok(deleted) => {
+                    jsonrpc_ok(id, json!({ "dataset_id": dataset_id, "deleted": deleted }))
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.run.start") => {
+            let dataset_id = if let Some(ds_id) = params
+                .get("dataset_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                ds_id.to_string()
+            } else if params.get("from_traces").and_then(|v| v.as_bool()) == Some(true) {
+                let name = params.get("name").and_then(|v| v.as_str());
+                let harness = params.get("harness").and_then(|v| v.as_str());
+                let seat_id = params.get("seat_id").and_then(|v| v.as_str());
+                let query = params.get("query").and_then(|v| v.as_str());
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                match state.store.lock().unwrap().import_traces_into_eval_dataset(
+                    None,
+                    name,
+                    Some("Auto-created from traces for eval loop run"),
+                    harness,
+                    seat_id,
+                    query,
+                    limit,
+                ) {
+                    Ok((ds, _)) => ds.dataset_id,
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                }
+            } else {
+                return jsonrpc_err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "missing params.dataset_id (or pass from_traces: true)",
+                    None,
+                );
+            };
+
+            let evaluators: Vec<EvaluatorSpec> = params
+                .get("evaluators")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let target_machines: Vec<String> = if is_remote_mesh {
+                vec!["local".to_string()]
+            } else {
+                params
+                    .get("target_machines")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default()
+            };
+
+            let req = EvalLoopStartRequest {
+                name: params.get("name").and_then(|v| v.as_str()).map(String::from),
+                dataset_id,
+                dataset_version: params.get("dataset_version").and_then(|v| v.as_u64()),
+                run_mode: params
+                    .get("mode")
+                    .or_else(|| params.get("run_mode"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                rubric: params
+                    .get("check_message")
+                    .or_else(|| params.get("check"))
+                    .or_else(|| params.get("rubric"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                decision_mode: params
+                    .get("decision_mode")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                pass_threshold: params.get("pass_threshold").and_then(|v| v.as_f64()),
+                judge_harness: params
+                    .get("judge_harness")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                judge_model: params
+                    .get("judge_model")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                subject_harness: params
+                    .get("subject_harness")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                subject_model: params
+                    .get("subject_model")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                prompt_version: params
+                    .get("prompt_version")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                git_commit: params
+                    .get("git_commit")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                target_machines,
+                max_judge_cost_usd: params.get("max_judge_cost_usd").and_then(|v| v.as_f64()),
+                evaluators,
+                concurrency: params
+                    .get("concurrency")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+                max_items: params
+                    .get("max_items")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+            };
+            match state.eval_runner.start_loop_run(req) {
+                Ok(run) => jsonrpc_ok(id, json!({ "eval_run": run })),
+                Err(msg) => jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None),
+            }
+        }
+        (ClientRole::Control, "eval.run.list") => {
+            let dataset_id = params.get("dataset_id").and_then(|v| v.as_str());
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let res = { state.store.lock().unwrap().list_eval_runs(dataset_id, limit) };
+            match res {
+                Ok(runs) => jsonrpc_ok(id, json!({ "runs": runs, "total": runs.len() })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.run.get" | "eval.run.status") => {
+            let Some(eval_run_id) = params.get("eval_run_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.eval_run_id", None);
+            };
+            let res = { state.store.lock().unwrap().get_eval_run(eval_run_id) };
+            match res {
+                Ok(run) => jsonrpc_ok(id, json!({ "eval_run": run })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.run.resume") => {
+            let Some(eval_run_id) = params.get("eval_run_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.eval_run_id", None);
+            };
+            let concurrency = params
+                .get("concurrency")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            match state.eval_runner.resume_loop_run(eval_run_id, concurrency) {
+                Ok(run) => jsonrpc_ok(id, json!({ "eval_run": run })),
+                Err(msg) => jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None),
+            }
+        }
+        (ClientRole::Control, "eval.run.compare") => {
+            let Some(baseline_run_id) = params.get("baseline_run_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.baseline_run_id", None);
+            };
+            let Some(candidate_run_id) = params.get("candidate_run_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.candidate_run_id", None);
+            };
+            match state.eval_runner.compare_runs(baseline_run_id, candidate_run_id) {
+                Ok(diff) => jsonrpc_ok(id, diff),
+                Err(msg) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+            }
+        }
+        (ClientRole::Control, "eval.judge.calibrate") => {
+            let score_name = params.get("score_name").and_then(|v| v.as_str());
+            let pass_threshold = params
+                .get("pass_threshold")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5);
+            match state.eval_runner.calibrate_judge(score_name, pass_threshold) {
+                Ok(cal) => jsonrpc_ok(id, cal),
+                Err(msg) => jsonrpc_err(id, -32603, msg, None),
+            }
+        }
+        (ClientRole::Control, "eval.score_config.create") => {
+            let input: ScoreConfigInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid score_config params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let res = { state.store.lock().unwrap().create_score_config(&input) };
+            match res {
+                Ok(cfg) => jsonrpc_ok(id, json!({ "score_config": cfg })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.score_config.list") => {
+            let include_archived = params
+                .get("include_archived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let res = { state.store.lock().unwrap().list_score_configs(include_archived) };
+            match res {
+                Ok(configs) => {
+                    jsonrpc_ok(id, json!({ "score_configs": configs, "total": configs.len() }))
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.score_config.archive") => {
+            let Some(config_id) = params.get("config_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.config_id", None);
+            };
+            let archived = params
+                .get("archived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .archive_score_config(config_id, archived)
+            };
+            match res {
+                Ok(cfg) => jsonrpc_ok(id, json!({ "score_config": cfg })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.score.upsert") => {
+            let input: ScoreUpsertInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid score params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let res = { state.store.lock().unwrap().upsert_score(&input) };
+            match res {
+                Ok(score) => jsonrpc_ok(id, json!({ "score": score })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.score.list") => {
+            let filter = ScoreFilter {
+                trace_id: params.get("trace_id").and_then(|v| v.as_str()).map(String::from),
+                span_id: params.get("span_id").and_then(|v| v.as_str()).map(String::from),
+                session_id: params.get("session_id").and_then(|v| v.as_str()).map(String::from),
+                dataset_run_id: params
+                    .get("dataset_run_id")
+                    .or_else(|| params.get("eval_run_id"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                dataset_run_item_id: params
+                    .get("dataset_run_item_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                machine_id: params
+                    .get("machine_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                name: params.get("name").and_then(|v| v.as_str()).map(String::from),
+                source: params.get("source").and_then(|v| v.as_str()).map(String::from),
+                config_id: params.get("config_id").and_then(|v| v.as_str()).map(String::from),
+                offset: params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                limit: params.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize,
+            };
+            let res = { state.store.lock().unwrap().list_scores(&filter) };
+            match res {
+                Ok((scores, total)) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "scores": scores,
+                        "total": total,
+                        "offset": filter.offset,
+                        "limit": filter.limit,
+                    }),
+                ),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.score.delete") => {
+            let Some(score_id) = params.get("score_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.score_id", None);
+            };
+            let res = { state.store.lock().unwrap().delete_score(score_id) };
+            match res {
+                Ok(deleted) => jsonrpc_ok(id, json!({ "score_id": score_id, "deleted": deleted })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.score.stats") => {
+            let filter = ScoreFilter {
+                trace_id: params.get("trace_id").and_then(|v| v.as_str()).map(String::from),
+                dataset_run_id: params
+                    .get("dataset_run_id")
+                    .or_else(|| params.get("eval_run_id"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                machine_id: params
+                    .get("machine_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                name: params.get("name").and_then(|v| v.as_str()).map(String::from),
+                source: params.get("source").and_then(|v| v.as_str()).map(String::from),
+                config_id: params.get("config_id").and_then(|v| v.as_str()).map(String::from),
+                ..Default::default()
+            };
+            let res = { state.store.lock().unwrap().compute_score_stats(&filter) };
+            match res {
+                Ok(stats) => jsonrpc_ok(id, json!({ "stats": stats, "total": stats.len() })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.template.create") => {
+            let input: EvalTemplateInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid template params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let res = { state.store.lock().unwrap().create_eval_template(&input) };
+            match res {
+                Ok(tpl) => jsonrpc_ok(id, json!({ "template": tpl })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.template.list") => {
+            let name = params.get("name").and_then(|v| v.as_str());
+            let kind = params.get("kind").and_then(|v| v.as_str());
+            let res = { state.store.lock().unwrap().list_eval_templates(name, kind) };
+            match res {
+                Ok(templates) => {
+                    jsonrpc_ok(id, json!({ "templates": templates, "total": templates.len() }))
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.template.get") => {
+            let Some(template_id) = params.get("template_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.template_id", None);
+            };
+            let res = { state.store.lock().unwrap().get_eval_template(template_id) };
+            match res {
+                Ok(tpl) => jsonrpc_ok(id, json!({ "template": tpl })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.job.create" | "eval.job.update") => {
+            let input: EvalJobConfigInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid eval job params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let res = { state.store.lock().unwrap().upsert_eval_job(&input) };
+            match res {
+                Ok(job) => jsonrpc_ok(id, json!({ "job": job })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.job.list") => {
+            let active_only = params
+                .get("active_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let res = { state.store.lock().unwrap().list_eval_jobs(active_only) };
+            match res {
+                Ok(jobs) => jsonrpc_ok(id, json!({ "jobs": jobs, "total": jobs.len() })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.job.delete") => {
+            let Some(job_id) = params.get("job_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.job_id", None);
+            };
+            let res = { state.store.lock().unwrap().delete_eval_job(job_id) };
+            match res {
+                Ok(deleted) => jsonrpc_ok(id, json!({ "job_id": job_id, "deleted": deleted })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.job.executions") => {
+            let job_id = params.get("job_id").and_then(|v| v.as_str());
+            let status = params.get("status").and_then(|v| v.as_str());
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_eval_job_executions(job_id, status, limit)
+            };
+            match res {
+                Ok(executions) => jsonrpc_ok(
+                    id,
+                    json!({ "executions": executions, "total": executions.len() }),
+                ),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.queue.create") => {
+            let input: AnnotationQueueInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid annotation queue params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let res = { state.store.lock().unwrap().create_annotation_queue(&input) };
+            match res {
+                Ok(queue) => jsonrpc_ok(id, json!({ "queue": queue })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.queue.list") => {
+            let res = { state.store.lock().unwrap().list_annotation_queues() };
+            match res {
+                Ok(queues) => jsonrpc_ok(id, json!({ "queues": queues, "total": queues.len() })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.queue.enqueue") => {
+            let Some(queue_id) = params.get("queue_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue_id", None);
+            };
+            let object_type = params
+                .get("object_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("trace");
+            let Some(object_id) = params.get("object_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.object_id", None);
+            };
+            let origin_machine_id = params.get("origin_machine_id").and_then(|v| v.as_str());
+            let payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let assigned_to = params.get("assigned_to").and_then(|v| v.as_str());
+            let res = {
+                state.store.lock().unwrap().enqueue_annotation_item(
+                    queue_id,
+                    object_type,
+                    object_id,
+                    origin_machine_id,
+                    payload,
+                    assigned_to,
+                )
+            };
+            match res {
+                Ok(item) => jsonrpc_ok(id, json!({ "item": item })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.queue.items") => {
+            let Some(queue_id) = params.get("queue_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue_id", None);
+            };
+            let status = params.get("status").and_then(|v| v.as_str());
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_annotation_queue_items(queue_id, status, limit)
+            };
+            match res {
+                Ok(items) => jsonrpc_ok(id, json!({ "items": items, "total": items.len() })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.queue.complete") => {
+            let Some(queue_id) = params.get("queue_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue_id", None);
+            };
+            let Some(queue_item_id) = params.get("queue_item_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue_item_id", None);
+            };
+            let completed_by = params.get("completed_by").and_then(|v| v.as_str());
+            let promote_to_dataset_id = params
+                .get("promote_to_dataset_id")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let scores_in: Vec<ScoreUpsertInput> = params
+                .get("scores")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                let mut recorded_score_ids = Vec::new();
+                for mut sc in scores_in {
+                    if sc.source.is_none() {
+                        sc.source = Some("ANNOTATION".to_string());
+                    }
+                    match st.upsert_score(&sc) {
+                        Ok(saved) => recorded_score_ids.push(saved.score_id),
+                        Err(e) => {
+                            return jsonrpc_err(
+                                id,
+                                ERR_INVALID_PARAMS,
+                                format!("annotation score failed: {e}"),
+                                None,
+                            );
+                        }
+                    }
+                }
+                let completed = st.complete_annotation_item(
+                    queue_id,
+                    queue_item_id,
+                    completed_by,
+                    recorded_score_ids,
+                    promote_to_dataset_id.clone(),
+                );
+                if let (Ok(item), Some(ds_id)) = (&completed, &promote_to_dataset_id) {
+                    let inp = item.payload["input"]
+                        .as_str()
+                        .unwrap_or(&item.object_id)
+                        .to_string();
+                    let _ = st.add_eval_dataset_items(
+                        ds_id,
+                        &[EvalDatasetItemInput {
+                            input: inp,
+                            check: item.payload["check_message"].as_str().map(String::from),
+                            expected_output: item.payload["expected_output"]
+                                .as_str()
+                                .map(String::from),
+                            actual_output: item.payload["actual_output"]
+                                .as_str()
+                                .map(String::from),
+                            origin_machine_id: Some(item.origin_machine_id.clone()),
+                            trace_id: if item.object_type == "trace" {
+                                Some(item.object_id.clone())
+                            } else {
+                                None
+                            },
+                            metadata: json!({
+                                "promoted_from_queue_id": queue_id,
+                                "promoted_from_queue_item_id": queue_item_id,
+                            }),
+                            ..Default::default()
+                        }],
+                    );
+                }
+                completed
+            };
+            match res {
+                Ok(item) => jsonrpc_ok(id, json!({ "item": item })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.run.results") => {
+            let Some(eval_run_id) = params.get("eval_run_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.eval_run_id", None);
+            };
+            let decision = params.get("decision").and_then(|v| v.as_str());
+            let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_eval_results(eval_run_id, decision, offset, limit)
+            };
+            match res {
+                Ok((results, total)) => jsonrpc_ok(
+                    id,
+                    json!({ "results": results, "total": total, "offset": offset, "limit": limit }),
+                ),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.run.cancel") => {
+            let Some(eval_run_id) = params.get("eval_run_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.eval_run_id", None);
+            };
+            let cancelled = state.eval_runner.cancel_run(eval_run_id);
+            jsonrpc_ok(
+                id,
+                json!({ "eval_run_id": eval_run_id, "cancelled": cancelled }),
+            )
+        }
+        (ClientRole::Control, "eval.target.create" | "eval.target.upsert") => {
+            let input: EvalTargetInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid eval target params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let res = { state.store.lock().unwrap().upsert_eval_target(&input) };
+            match res {
+                Ok(target) => jsonrpc_ok(id, json!({ "target": target })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.target.list") => {
+            let enabled_only = params
+                .get("enabled_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let res = { state.store.lock().unwrap().list_eval_targets(enabled_only) };
+            match res {
+                Ok(targets) => jsonrpc_ok(id, json!({ "targets": targets, "total": targets.len() })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.target.get") => {
+            let Some(target_id) = params.get("target_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.target_id", None);
+            };
+            let res = { state.store.lock().unwrap().get_eval_target(target_id) };
+            match res {
+                Ok(target) => jsonrpc_ok(id, json!({ "target": target })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.target.toggle") => {
+            let Some(target_id) = params.get("target_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.target_id", None);
+            };
+            let Some(enabled) = params.get("enabled").and_then(|v| v.as_bool()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.enabled (boolean)", None);
+            };
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .set_eval_target_enabled(target_id, enabled)
+            };
+            match res {
+                Ok(target) => jsonrpc_ok(id, json!({ "target": target })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.target.delete") => {
+            let Some(target_id) = params.get("target_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.target_id", None);
+            };
+            let res = { state.store.lock().unwrap().delete_eval_target(target_id) };
+            match res {
+                Ok(deleted) => jsonrpc_ok(id, json!({ "target_id": target_id, "deleted": deleted })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.flag.list") => {
+            let source = params.get("source").and_then(|v| v.as_str());
+            let target_id = params.get("target_id").and_then(|v| v.as_str());
+            let eval_run_id = params.get("eval_run_id").and_then(|v| v.as_str());
+            let acknowledged = params.get("acknowledged").and_then(|v| v.as_bool());
+            let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let (res, unack) = {
+                let st = state.store.lock().unwrap();
+                let r = st.list_eval_flags(
+                    source,
+                    target_id,
+                    eval_run_id,
+                    acknowledged,
+                    offset,
+                    limit,
+                );
+                let u = st.count_unacknowledged_eval_flags();
+                (r, u)
+            };
+            match res {
+                Ok((flags, total)) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "flags": flags,
+                        "total": total,
+                        "unacknowledged": unack,
+                        "offset": offset,
+                        "limit": limit,
+                    }),
+                ),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.flag.get") => {
+            let Some(flag_id) = params.get("flag_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.flag_id", None);
+            };
+            let res = { state.store.lock().unwrap().get_eval_flag(flag_id) };
+            match res {
+                Ok(flag) => jsonrpc_ok(id, json!({ "flag": flag })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.flag.resolve") => {
+            let Some(flag_id) = params.get("flag_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.flag_id", None);
+            };
+            let acknowledged = params
+                .get("acknowledged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let resolution_note = params.get("resolution_note").and_then(|v| v.as_str());
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .resolve_eval_flag(flag_id, acknowledged, resolution_note)
+            };
+            match res {
+                Ok(flag) => jsonrpc_ok(id, json!({ "flag": flag })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        (ClientRole::Control, "eval.flag.delete") => {
+            let Some(flag_id) = params.get("flag_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.flag_id", None);
+            };
+            let res = { state.store.lock().unwrap().delete_eval_flag(flag_id) };
+            match res {
+                Ok(deleted) => jsonrpc_ok(id, json!({ "flag_id": flag_id, "deleted": deleted })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "eval.flag.to_dataset") => {
+            let flag_ids: Option<Vec<String>> = params
+                .get("flag_ids")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let target_id = params.get("target_id").and_then(|v| v.as_str());
+            let eval_run_id = params.get("eval_run_id").and_then(|v| v.as_str());
+            let dataset_id = params.get("dataset_id").and_then(|v| v.as_str());
+            let name = params.get("name").and_then(|v| v.as_str());
+            let res = {
+                state.store.lock().unwrap().export_eval_flags_to_dataset(
+                    flag_ids.as_deref(),
+                    target_id,
+                    eval_run_id,
+                    dataset_id,
+                    name,
+                )
+            };
+            match res {
+                Ok((dataset, exported_items)) => jsonrpc_ok(
+                    id,
+                    json!({ "dataset": dataset, "exported_items": exported_items }),
+                ),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+
+        // ── Built-In Embedded Work Queue Service (Zero External Deps, Multi-Machine Ready) ──
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.create") => {
+            let mut normalized = params.clone();
+            normalize_queue_input_json(&mut normalized);
+            let mut input: WorkQueueCreateInput = match serde_json::from_value(normalized) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid queue params: {e}"),
+                        None,
+                    );
+                }
+            };
+            if let ClientRole::Adapter {
+                seat_id: auth_sid, ..
+            } = role
+            {
+                let mut st = state.store.lock().unwrap();
+                let scope = seat_scope_for_adapter(&st, auth_sid);
+                let norm_name = match normalize_queue_name(&input.name) {
+                    Ok(n) => n,
+                    Err(e) => return jsonrpc_err(id, ERR_INVALID_PARAMS, e.to_string(), None),
+                };
+                let Some(owned_ns) = adapter_owns_namespace(&scope, &norm_name) else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        format!(
+                            "FORBIDDEN_SCOPE: adapter seat '{}' may only create queues in its own namespace (agent:{}:*, seat.{}.*, or run:<run_id>:*)",
+                            scope.seat_id, scope.seat_slug, scope.seat_slug
+                        ),
+                        None,
+                    );
+                };
+                if input.control_only == Some(true) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapters cannot create control_only queues",
+                        None,
+                    );
+                }
+                if let Some(ref dlq) = input.dead_letter_queue
+                    && !dlq.trim().is_empty()
+                    && adapter_owns_namespace(&scope, dlq).is_none()
+                {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapter dead_letter_queue must be in the seat's owned namespace",
+                        None,
+                    );
+                }
+                let existing = st.list_work_queues().unwrap_or_default();
+                let already_exists = existing.iter().any(|q| q.name == norm_name);
+                if !already_exists {
+                    let owned_count = existing
+                        .iter()
+                        .filter(|q| queue_owned_by_scope(&scope, q))
+                        .count();
+                    if owned_count >= MAX_QUEUES_PER_SEAT {
+                        return jsonrpc_err(
+                            id,
+                            ERR_CONFLICT,
+                            format!(
+                                "seat '{}' reached maximum queue quota ({MAX_QUEUES_PER_SEAT})",
+                                scope.seat_id
+                            ),
+                            None,
+                        );
+                    }
+                }
+                input.name = norm_name;
+                input.namespace = Some(owned_ns);
+                input.owner_seat_id = Some(auth_sid.clone());
+                input.control_only = Some(false);
+                match st.create_work_queue(&input) {
+                    Ok(queue) => return jsonrpc_ok(id, json!({ "queue": queue })),
+                    Err(StorageError::InvalidInput(msg)) => {
+                        return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                }
+            }
+            let res = { state.store.lock().unwrap().create_work_queue(&input) };
+            match res {
+                Ok(queue) => jsonrpc_ok(id, json!({ "queue": queue })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.list") => {
+            let res = {
+                let st = state.store.lock().unwrap();
+                let scope_opt = match role {
+                    ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } => Some(seat_scope_for_adapter(&st, auth_sid)),
+                    _ => None,
+                };
+                match (st.list_work_queues(), st.all_work_queues_stats()) {
+                    (Ok(mut queues), Ok(mut stats)) => {
+                        if let Some(ref scope) = scope_opt {
+                            queues.retain(|q| can_adapter_access_queue(scope, q, false));
+                            let allowed: HashSet<String> =
+                                queues.iter().map(|q| q.name.clone()).collect();
+                            stats.retain(|s| allowed.contains(&s.queue));
+                        }
+                        Ok((queues, stats))
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            };
+            match res {
+                Ok((queues, stats)) => jsonrpc_ok(
+                    id,
+                    json!({ "queues": queues, "stats": stats, "total": queues.len() }),
+                ),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.get" | "queue.stats") => {
+            let Some(name) = params
+                .get("queue")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue", None);
+            };
+            let res = {
+                let st = state.store.lock().unwrap();
+                st.get_work_queue(name).and_then(|q| {
+                    if let ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } = role
+                    {
+                        let scope = seat_scope_for_adapter(&st, auth_sid);
+                        if !can_adapter_access_queue(&scope, &q, false) {
+                            return Err(StorageError::Forbidden(format!(
+                                "FORBIDDEN_SCOPE: adapter cannot access queue '{}'",
+                                q.name
+                            )));
+                        }
+                    }
+                    st.work_queue_stats(name).map(|s| (q, s))
+                })
+            };
+            match res {
+                Ok((queue, stats)) => jsonrpc_ok(id, json!({ "queue": queue, "stats": stats })),
+                Err(StorageError::Forbidden(msg)) => jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, msg, None),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.peek") => {
+            let Some(name) = params
+                .get("queue")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue", None);
+            };
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 200) as usize;
+            let lane = params.get("lane").and_then(|v| v.as_str());
+            let res = {
+                let st = state.store.lock().unwrap();
+                let cfg = match st.get_work_queue(name) {
+                    Ok(c) => c,
+                    Err(StorageError::NotFound(msg)) => {
+                        return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                    }
+                    Err(StorageError::InvalidInput(msg)) => {
+                        return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                };
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    if !can_adapter_access_queue(&scope, &cfg, false) {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!("FORBIDDEN_SCOPE: adapter cannot peek queue '{}'", cfg.name),
+                            None,
+                        );
+                    }
+                }
+                st.list_work_queue_jobs_in_lane(name, Some("pending"), lane, 0, limit)
+            };
+            match res {
+                Ok((jobs, total)) => jsonrpc_ok(
+                    id,
+                    json!({ "queue": name, "jobs": jobs, "count": jobs.len(), "total": total }),
+                ),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.pause" | "queue.resume") => {
+            let Some(name) = params
+                .get("queue")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue", None);
+            };
+            let paused = method == "queue.pause";
+            let lane = params
+                .get("lane")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let cfg = match st.get_work_queue(name) {
+                        Ok(c) => c,
+                        Err(StorageError::NotFound(msg)) => {
+                            return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                        }
+                        Err(StorageError::InvalidInput(msg)) => {
+                            return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                        }
+                        Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                    };
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    if !can_adapter_access_queue(&scope, &cfg, true) {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!(
+                                "FORBIDDEN_SCOPE: adapter cannot pause/resume queue '{}'",
+                                cfg.name
+                            ),
+                            None,
+                        );
+                    }
+                }
+                if let Some(lane_name) = lane {
+                    st.set_work_queue_lane_paused(name, lane_name, paused)
+                } else {
+                    st.set_work_queue_paused(name, paused)
+                }
+            };
+            match res {
+                Ok(queue) => {
+                    if !paused {
+                        state.queue_notify.notify_waiters();
+                        state.loop_supervisor.notify_queue_activity();
+                    }
+                    jsonrpc_ok(id, json!({ "queue": queue }))
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.purge") => {
+            let Some(name) = params
+                .get("queue")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue", None);
+            };
+            let status = params.get("status").and_then(|v| v.as_str());
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let cfg = match st.get_work_queue(name) {
+                        Ok(c) => c,
+                        Err(StorageError::NotFound(msg)) => {
+                            return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                        }
+                        Err(StorageError::InvalidInput(msg)) => {
+                            return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                        }
+                        Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                    };
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    if !can_adapter_access_queue(&scope, &cfg, true) {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!("FORBIDDEN_SCOPE: adapter cannot purge queue '{}'", cfg.name),
+                            None,
+                        );
+                    }
+                }
+                st.purge_work_queue(name, status)
+            };
+            match res {
+                Ok(purged) => jsonrpc_ok(id, json!({ "queue": name, "purged": purged })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.delete") => {
+            let Some(name) = params
+                .get("queue")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue", None);
+            };
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    match st.get_work_queue(name) {
+                        Ok(cfg) => {
+                            if !can_adapter_access_queue(&scope, &cfg, true) {
+                                return jsonrpc_err(
+                                    id,
+                                    ERR_FORBIDDEN_SCOPE,
+                                    format!(
+                                        "FORBIDDEN_SCOPE: adapter cannot delete queue '{}'",
+                                        cfg.name
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                        Err(StorageError::NotFound(_)) => {
+                            if adapter_owns_namespace(&scope, name).is_none() {
+                                return jsonrpc_err(
+                                    id,
+                                    ERR_FORBIDDEN_SCOPE,
+                                    format!(
+                                        "FORBIDDEN_SCOPE: adapter cannot delete queue '{name}'"
+                                    ),
+                                    None,
+                                );
+                            }
+                            return jsonrpc_ok(id, json!({ "queue": name, "deleted": false }));
+                        }
+                        Err(StorageError::InvalidInput(msg)) => {
+                            return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                        }
+                        Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                    }
+                }
+                st.delete_work_queue(name)
+            };
+            match res {
+                Ok(deleted) => jsonrpc_ok(id, json!({ "queue": name, "deleted": deleted })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.push") => {
+            let target_machine = params
+                .get("target_machine")
+                .or_else(|| params.get("machine"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let input: WorkQueuePushInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid queue.push params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let is_remote = {
+                let st = state.store.lock().unwrap();
+                !is_local_machine_target(&st, target_machine.as_deref())
+            };
+            if is_remote {
+                if is_remote_mesh {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote mesh peer cannot relay queue.push to another peer machine",
+                        None,
+                    );
+                }
+                if matches!(role, ClientRole::Adapter { .. }) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapter cannot push to remote machine queues",
+                        None,
+                    );
+                }
+                let spool = params
+                    .get("spool_on_offline")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let target_q = input.queue.clone();
+                match state
+                    .federation
+                    .push_queue_job(target_machine.as_deref(), &target_q, input, spool)
+                    .await
+                {
+                    Ok(outcome) => {
+                        if outcome.spooled_offline {
+                            state.queue_notify.notify_waiters();
+                        }
+                        return jsonrpc_ok(
+                            id,
+                            json!({
+                                "outcome": outcome,
+                                "job_id": outcome.job_id,
+                                "queue": outcome.queue,
+                                "target_machine": outcome.target_machine,
+                                "spooled_offline": outcome.spooled_offline,
+                                "deduplicated": outcome.deduplicated,
+                            }),
+                        );
+                    }
+                    Err(msg) => return jsonrpc_err(id, ERR_CONFLICT, msg, None),
+                }
+            }
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    match st.get_work_queue(&input.queue) {
+                        Ok(cfg) => {
+                            if !can_adapter_access_queue(&scope, &cfg, false) {
+                                Err(StorageError::Forbidden(format!(
+                                    "FORBIDDEN_SCOPE: adapter cannot push to queue '{}'",
+                                    cfg.name
+                                )))
+                            } else {
+                                st.push_work_queue_job(&input)
+                            }
+                        }
+                        Err(StorageError::NotFound(_)) => {
+                            let low = input.queue.trim().to_ascii_lowercase();
+                            if (low.starts_with("agent:")
+                                || low.starts_with("seat.")
+                                || low.starts_with("run:"))
+                                && adapter_owns_namespace(&scope, &low).is_none()
+                            {
+                                Err(StorageError::Forbidden(format!(
+                                    "FORBIDDEN_SCOPE: adapter cannot access queue '{}'",
+                                    input.queue
+                                )))
+                            } else {
+                                Err(StorageError::NotFound(format!(
+                                    "queue '{}' does not exist (adapters cannot auto-create queues)",
+                                    input.queue
+                                )))
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    st.push_work_queue_job(&input)
+                }
+            };
+            match res {
+                Ok((job, deduplicated)) => {
+                    if !deduplicated {
+                        state.queue_notify.notify_waiters();
+                        state.loop_supervisor.notify_queue_activity();
+                    }
+                    jsonrpc_ok(id, json!({ "job": job, "deduplicated": deduplicated }))
+                }
+                Err(StorageError::Forbidden(msg)) => jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, msg, None),
+                Err(StorageError::CapacityExceeded(msg)) => {
+                    jsonrpc_err(id, ERR_CONFLICT, msg, None)
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.pull") => {
+            let Some(name) = params
+                .get("queue")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue", None);
+            };
+            if let ClientRole::Adapter {
+                seat_id: auth_sid, ..
+            } = role
+            {
+                let st = state.store.lock().unwrap();
+                let scope = seat_scope_for_adapter(&st, auth_sid);
+                match st.get_work_queue(&name) {
+                    Ok(cfg) => {
+                        if !can_adapter_access_queue(&scope, &cfg, false) {
+                            return jsonrpc_err(
+                                id,
+                                ERR_FORBIDDEN_SCOPE,
+                                format!("FORBIDDEN_SCOPE: adapter cannot pull from queue '{}'", cfg.name),
+                                None,
+                            );
+                        }
+                    }
+                    Err(StorageError::NotFound(msg)) => {
+                        let low = name.trim().to_ascii_lowercase();
+                        if (low.starts_with("agent:")
+                            || low.starts_with("seat.")
+                            || low.starts_with("run:"))
+                            && adapter_owns_namespace(&scope, &low).is_none()
+                        {
+                            return jsonrpc_err(
+                                id,
+                                ERR_FORBIDDEN_SCOPE,
+                                format!("FORBIDDEN_SCOPE: adapter cannot pull from queue '{name}'"),
+                                None,
+                            );
+                        }
+                        return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                    }
+                    Err(StorageError::InvalidInput(msg)) => {
+                        return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                }
+            }
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let worker_id = match role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => auth_sid.clone(),
+                _ => params
+                    .get("worker")
+                    .or_else(|| params.get("worker_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("worker")
+                    .to_string(),
+            };
+            let worker_machine_id = params
+                .get("worker_machine_id")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let lease_ms = params.get("lease_ms").and_then(|v| v.as_u64());
+            let wait_ms = params
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(30_000);
+            let mut pull_lanes: Vec<String> = Vec::new();
+            if let Some(arr) = params.get("lanes").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        for part in s.split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() && !pull_lanes.iter().any(|x| x == t) {
+                                pull_lanes.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(s) = params.get("lanes").and_then(|v| v.as_str()) {
+                for part in s.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() && !pull_lanes.iter().any(|x| x == t) {
+                        pull_lanes.push(t.to_string());
+                    }
+                }
+            }
+            if let Some(s) = params.get("lane").and_then(|v| v.as_str()) {
+                for part in s.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() && !pull_lanes.iter().any(|x| x == t) {
+                        pull_lanes.push(t.to_string());
+                    }
+                }
+            }
+            let strategy_opt = params
+                .get("strategy")
+                .or_else(|| params.get("lane_strategy"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let pull_opts = if !pull_lanes.is_empty() || strategy_opt.is_some() {
+                Some(WorkQueuePullOptions {
+                    lanes: pull_lanes,
+                    strategy: strategy_opt.unwrap_or_else(|| "priority".to_string()),
+                })
+            } else {
+                None
+            };
+
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+            loop {
+                let notified = state.queue_notify.notified();
+                let res = {
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .pull_work_queue_jobs_with_options(
+                            &name,
+                            limit,
+                            &worker_id,
+                            worker_machine_id.as_deref(),
+                            lease_ms,
+                            pull_opts.as_ref(),
+                        )
+                };
+                match res {
+                    Ok(jobs) if !jobs.is_empty() || wait_ms == 0 => {
+                        return jsonrpc_ok(
+                            id,
+                            json!({ "queue": name, "jobs": jobs, "count": jobs.len() }),
+                        );
+                    }
+                    Ok(_) => {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            return jsonrpc_ok(id, json!({ "queue": name, "jobs": [], "count": 0 }));
+                        }
+                        let rem = deadline
+                            .saturating_duration_since(now)
+                            .min(std::time::Duration::from_millis(250));
+                        let _ = tokio::time::timeout(rem, notified).await;
+                    }
+                    Err(StorageError::InvalidInput(msg)) => {
+                        return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                }
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.heartbeat") => {
+            let Some(job_id) = params.get("job_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.job_id", None);
+            };
+            let queue = params.get("queue").and_then(|v| v.as_str());
+            let worker = match &*role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => Some(auth_sid.as_str()),
+                _ => params
+                    .get("worker")
+                    .or_else(|| params.get("worker_id"))
+                    .and_then(|v| v.as_str()),
+            };
+            let extend_ms = params.get("extend_ms").and_then(|v| v.as_u64());
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = &*role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    let job_q = match queue {
+                        Some(q) => q.to_string(),
+                        None => match st.get_work_queue_job(None, job_id) {
+                            Ok(j) => j.queue,
+                            Err(StorageError::NotFound(msg)) => {
+                                return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                            }
+                            Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                        },
+                    };
+                    if let Ok(cfg) = st.get_work_queue(&job_q)
+                        && !can_adapter_access_queue(&scope, &cfg, false)
+                    {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!("FORBIDDEN_SCOPE: adapter cannot access queue '{}'", cfg.name),
+                            None,
+                        );
+                    }
+                }
+                st.heartbeat_work_queue_job(queue, job_id, worker, extend_ms)
+            };
+            match res {
+                Ok(job) => jsonrpc_ok(id, json!({ "job": job })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.ack") => {
+            let Some(job_id) = params.get("job_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.job_id", None);
+            };
+            let queue = params.get("queue").and_then(|v| v.as_str());
+            let worker = match &*role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => Some(auth_sid.as_str()),
+                _ => params
+                    .get("worker")
+                    .or_else(|| params.get("worker_id"))
+                    .and_then(|v| v.as_str()),
+            };
+            let result = params.get("result").cloned();
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = &*role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    let job_q = match queue {
+                        Some(q) => q.to_string(),
+                        None => match st.get_work_queue_job(None, job_id) {
+                            Ok(j) => j.queue,
+                            Err(StorageError::NotFound(msg)) => {
+                                return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                            }
+                            Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                        },
+                    };
+                    if let Ok(cfg) = st.get_work_queue(&job_q)
+                        && !can_adapter_access_queue(&scope, &cfg, false)
+                    {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!("FORBIDDEN_SCOPE: adapter cannot ack jobs in queue '{}'", cfg.name),
+                            None,
+                        );
+                    }
+                }
+                st.ack_work_queue_job(queue, job_id, worker, result)
+            };
+            match res {
+                Ok(job) => jsonrpc_ok(id, json!({ "job": job })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.nack") => {
+            let Some(job_id) = params.get("job_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.job_id", None);
+            };
+            let queue = params.get("queue").and_then(|v| v.as_str());
+            let worker = match &*role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => Some(auth_sid.as_str()),
+                _ => params
+                    .get("worker")
+                    .or_else(|| params.get("worker_id"))
+                    .and_then(|v| v.as_str()),
+            };
+            let error = params.get("error").and_then(|v| v.as_str());
+            let retry_delay_ms = params.get("retry_delay_ms").and_then(|v| v.as_u64());
+            let force_dead = params
+                .get("dead")
+                .or_else(|| params.get("force_dead"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = &*role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    let job_q = match queue {
+                        Some(q) => q.to_string(),
+                        None => match st.get_work_queue_job(None, job_id) {
+                            Ok(j) => j.queue,
+                            Err(StorageError::NotFound(msg)) => {
+                                return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                            }
+                            Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                        },
+                    };
+                    if let Ok(cfg) = st.get_work_queue(&job_q)
+                        && !can_adapter_access_queue(&scope, &cfg, false)
+                    {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!("FORBIDDEN_SCOPE: adapter cannot nack jobs in queue '{}'", cfg.name),
+                            None,
+                        );
+                    }
+                }
+                st.nack_work_queue_job(
+                    queue,
+                    job_id,
+                    worker,
+                    error,
+                    retry_delay_ms,
+                    force_dead,
+                )
+            };
+            match res {
+                Ok(job) => {
+                    if job.status == "pending" {
+                        state.queue_notify.notify_waiters();
+                        state.loop_supervisor.notify_queue_activity();
+                    }
+                    jsonrpc_ok(id, json!({ "job": job }))
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.job.get") => {
+            let Some(job_id) = params.get("job_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.job_id", None);
+            };
+            let queue = params.get("queue").and_then(|v| v.as_str());
+            let res = {
+                let st = state.store.lock().unwrap();
+                st.get_work_queue_job(queue, job_id).and_then(|job| {
+                    if let ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } = role
+                    {
+                        let scope = seat_scope_for_adapter(&st, auth_sid);
+                        if let Ok(cfg) = st.get_work_queue(&job.queue)
+                            && !can_adapter_access_queue(&scope, &cfg, false)
+                        {
+                            return Err(StorageError::Forbidden(format!(
+                                "FORBIDDEN_SCOPE: adapter cannot access queue '{}'",
+                                cfg.name
+                            )));
+                        }
+                    }
+                    Ok(job)
+                })
+            };
+            match res {
+                Ok(job) => jsonrpc_ok(id, json!({ "job": job })),
+                Err(StorageError::Forbidden(msg)) => jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, msg, None),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.job.list") => {
+            let Some(name) = params
+                .get("queue")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue", None);
+            };
+            let status = params.get("status").and_then(|v| v.as_str());
+            let lane = params.get("lane").and_then(|v| v.as_str());
+            let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let res = {
+                let st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    let cfg = match st.get_work_queue(name) {
+                        Ok(c) => c,
+                        Err(StorageError::NotFound(msg)) => {
+                            return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                        }
+                        Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                    };
+                    if !can_adapter_access_queue(&scope, &cfg, false) {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!("FORBIDDEN_SCOPE: adapter cannot list jobs in queue '{}'", cfg.name),
+                            None,
+                        );
+                    }
+                }
+                st.list_work_queue_jobs_in_lane(name, status, lane, offset, limit)
+            };
+            match res {
+                Ok((jobs, total)) => jsonrpc_ok(
+                    id,
+                    json!({ "queue": name, "jobs": jobs, "total": total, "offset": offset, "limit": limit }),
+                ),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "queue.dlq.list") => {
+            let Some(name) = params
+                .get("queue")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue", None);
+            };
+            let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            let res = {
+                let st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    let cfg = match st.get_work_queue(name) {
+                        Ok(c) => c,
+                        Err(StorageError::NotFound(msg)) => {
+                            return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                        }
+                        Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                    };
+                    if !can_adapter_access_queue(&scope, &cfg, false) {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!("FORBIDDEN_SCOPE: adapter cannot list DLQ for queue '{}'", cfg.name),
+                            None,
+                        );
+                    }
+                }
+                st.list_work_queue_jobs(name, Some("dead"), offset, limit)
+            };
+            match res {
+                Ok((jobs, total)) => jsonrpc_ok(
+                    id,
+                    json!({ "queue": name, "jobs": jobs, "total": total, "offset": offset, "limit": limit }),
+                ),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "queue.dlq.replay") => {
+            let Some(name) = params
+                .get("queue")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.queue", None);
+            };
+            let job_id = params.get("job_id").and_then(|v| v.as_str());
+            let res = { state.store.lock().unwrap().replay_work_queue_dlq(name, job_id) };
+            match res {
+                Ok(replayed) => {
+                    if replayed > 0 {
+                        state.queue_notify.notify_waiters();
+                        state.loop_supervisor.notify_queue_activity();
+                    }
+                    jsonrpc_ok(id, json!({ "queue": name, "replayed": replayed }))
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "queue.overview") => {
+            let target_machines: Option<Vec<String>> = if is_remote_mesh {
+                // Never allow a remote mesh peer to fan out across Node A's other peers.
+                Some(vec!["local".to_string()])
+            } else {
+                params
+                    .get("target_machines")
+                    .or_else(|| params.get("machines"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            };
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000);
+            let overview = collect_multimachine_queue_overview(
+                state.store.clone(),
+                target_machines,
+                Vec::new(),
+                timeout_ms,
+            )
+            .await;
+            jsonrpc_ok(id, overview)
+        }
+
+        // ── Write-Only Encrypted Secret Vault (ChaCha20-Poly1305 AEAD, Host-Control ONLY) ──
+        (ClientRole::Control, "vault.set") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let secret_bytes = if let Some(b64) = params.get("value_b64").and_then(|v| v.as_str()) {
+                match lattice_runtime::api_adapter::b64_decode(b64) {
+                    Ok(raw) => Zeroizing::new(raw),
+                    Err(e) => {
+                        return jsonrpc_err(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            format!("invalid value_b64: {e}"),
+                            None,
+                        );
+                    }
+                }
+            } else if let Some(val) = params.get("value").and_then(|v| v.as_str()) {
+                Zeroizing::new(val.as_bytes().to_vec())
+            } else {
+                return jsonrpc_err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "missing params.value or params.value_b64",
+                    None,
+                );
+            };
+            let input = VaultSecretWriteInput {
+                name: name.to_string(),
+                kind: params.get("kind").and_then(|v| v.as_str()).map(String::from),
+                description: params
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                secret_bytes,
+            };
+            let res = { state.store.lock().unwrap().vault_set_secret(&input) };
+            match res {
+                Ok(meta) => jsonrpc_ok(id, json!({ "secret": meta, "write_only": true })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "vault.list") => {
+            let res = { state.store.lock().unwrap().vault_list_secrets() };
+            match res {
+                Ok(secrets) => jsonrpc_ok(
+                    id,
+                    json!({ "secrets": secrets, "total": secrets.len(), "write_only": true }),
+                ),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "vault.meta") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let res = { state.store.lock().unwrap().vault_get_secret_meta(name) };
+            match res {
+                Ok(meta) => jsonrpc_ok(id, json!({ "secret": meta, "write_only": true })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (
+            ClientRole::Control | ClientRole::Adapter { .. },
+            "vault.get" | "vault.decrypt" | "vault.read" | "vault.export",
+        ) => jsonrpc_err(
+            id,
+            ERR_FORBIDDEN_SCOPE,
+            "Vault is strictly write-only: secret values are encrypted at rest and cannot be retrieved or decrypted via RPC or CLI. Reference secrets by name in an API Adapter instead.",
+            None,
+        ),
+        (ClientRole::Control, "vault.delete") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let res = { state.store.lock().unwrap().vault_delete_secret(name) };
+            match res {
+                Ok(deleted) => jsonrpc_ok(id, json!({ "name": name, "deleted": deleted })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "vault.overview") => {
+            let target_machines: Option<Vec<String>> = if is_remote_mesh {
+                // Never allow a remote mesh peer to fan out across Node A's other peers.
+                Some(vec!["local".to_string()])
+            } else {
+                params
+                    .get("target_machines")
+                    .or_else(|| params.get("machines"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            };
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000);
+            let overview = collect_multimachine_resource_overview(
+                state.store.clone(),
+                "vault",
+                target_machines,
+                Vec::new(),
+                timeout_ms,
+            )
+            .await;
+            jsonrpc_ok(id, overview)
+        }
+
+        // ── Multi-Protocol Outbound API Adapter Service (REST / GraphQL / Protobuf + mTLS -> Queue) ──
+        (ClientRole::Control, "adapter.create" | "adapter.upsert") => {
+            let input: ApiAdapterUpsertInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid adapter params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let res = { state.store.lock().unwrap().upsert_api_adapter(&input) };
+            match res {
+                Ok(adapter) => jsonrpc_ok(id, json!({ "adapter": adapter })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "adapter.list") => {
+            let res = { state.store.lock().unwrap().list_api_adapters() };
+            match res {
+                Ok(mut adapters) => {
+                    if matches!(role, ClientRole::Adapter { .. }) {
+                        adapters.retain(|a| a.allow_adapter_invoke);
+                    }
+                    jsonrpc_ok(id, json!({ "adapters": adapters, "total": adapters.len() }))
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "adapter.get") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let res = { state.store.lock().unwrap().get_api_adapter(name) };
+            match res {
+                Ok(adapter) => {
+                    if matches!(role, ClientRole::Adapter { .. }) && !adapter.allow_adapter_invoke {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!(
+                                "FORBIDDEN_SCOPE: adapter '{}' does not permit agent access (allow_adapter_invoke=false)",
+                                adapter.name
+                            ),
+                            None,
+                        );
+                    }
+                    jsonrpc_ok(id, json!({ "adapter": adapter }))
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "adapter.delete") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let res = { state.store.lock().unwrap().delete_api_adapter(name) };
+            match res {
+                Ok(deleted) => jsonrpc_ok(id, json!({ "name": name, "deleted": deleted })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "adapter.invoke") => {
+            let Some(name) = params
+                .get("name")
+                .or_else(|| params.get("adapter_name"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let is_adapter = matches!(role, ClientRole::Adapter { .. });
+            if is_adapter {
+                let adapter_cfg = { state.store.lock().unwrap().get_api_adapter(&name) };
+                match adapter_cfg {
+                    Ok(cfg) if !cfg.allow_adapter_invoke => {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!(
+                                "FORBIDDEN_SCOPE: adapter '{}' does not permit agent invocation (allow_adapter_invoke=false)",
+                                cfg.name
+                            ),
+                            None,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(StorageError::NotFound(msg)) => {
+                        return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                    }
+                    Err(StorageError::InvalidInput(msg)) => {
+                        return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                }
+                if params
+                    .get("target_queue")
+                    .or_else(|| params.get("queue"))
+                    .and_then(|v| v.as_str())
+                    .is_some()
+                    || params
+                        .get("skip_enqueue")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapters cannot override adapter target_queue or skip_enqueue",
+                        None,
+                    );
+                }
+            }
+            let vars = params
+                .get("vars")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let req = AdapterInvokeRequest {
+                adapter_name: name,
+                vars,
+                body: params.get("body").cloned().filter(|v| !v.is_null()),
+                body_b64: params
+                    .get("body_b64")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                target_queue_override: if is_adapter {
+                    None
+                } else {
+                    params
+                        .get("target_queue")
+                        .or_else(|| params.get("queue"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                },
+                skip_enqueue: if is_adapter {
+                    false
+                } else {
+                    params
+                        .get("skip_enqueue")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                },
+                use_cursor: params
+                    .get("use_cursor")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                cursor_scope: params
+                    .get("cursor_scope")
+                    .or_else(|| params.get("scope"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            };
+            match invoke_api_adapter(state.store.clone(), req).await {
+                Ok(out) => {
+                    let mut forwarded_remote = 0usize;
+                    let mut remote_errors: Vec<String> = Vec::new();
+                    for intent in &out.remote_enqueues {
+                        let push_in = WorkQueuePushInput {
+                            queue: intent.queue.clone(),
+                            lane: intent.lane.clone(),
+                            job_type: Some(intent.job_type.clone()),
+                            payload: intent.payload.clone(),
+                            priority: intent.priority,
+                            delay_ms: None,
+                            ttl_ms: None,
+                            max_attempts: None,
+                            idempotency_key: intent.idempotency_key.clone(),
+                            origin_machine_id: None,
+                            metadata: json!({
+                                "rule_name": intent.rule_name,
+                                "agent_target": intent.agent_target,
+                                "bundle_id": intent.bundle_id,
+                            }),
+                        };
+                        match state
+                            .federation
+                            .push_queue_job(Some(&intent.machine), &intent.queue, push_in, true)
+                            .await
+                        {
+                            Ok(_) => forwarded_remote += 1,
+                            Err(e) => remote_errors.push(format!(
+                                "{}:{}: {e}",
+                                intent.machine, intent.queue
+                            )),
+                        }
+                    }
+                    if out.enqueued_count > 0 || forwarded_remote > 0 {
+                        state.queue_notify.notify_waiters();
+                        state.loop_supervisor.notify_queue_activity();
+                    }
+                    let mut val = serde_json::to_value(out).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = val.as_object_mut()
+                        && (forwarded_remote > 0 || !remote_errors.is_empty())
+                    {
+                        obj.insert("remote_enqueued_count".into(), json!(forwarded_remote));
+                        if !remote_errors.is_empty() {
+                            obj.insert("remote_enqueue_errors".into(), json!(remote_errors));
+                        }
+                    }
+                    jsonrpc_ok(id, val)
+                }
+                Err(msg) => jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "adapter.cursor.get") => {
+            let Some(name) = params
+                .get("name")
+                .or_else(|| params.get("adapter_name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let scope = params
+                .get("scope")
+                .or_else(|| params.get("scope_key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let res = {
+                let st = state.store.lock().unwrap();
+                if matches!(role, ClientRole::Adapter { .. }) {
+                    match st.get_api_adapter(name) {
+                        Ok(adapter) if !adapter.allow_adapter_invoke => {
+                            return jsonrpc_err(
+                                id,
+                                ERR_FORBIDDEN_SCOPE,
+                                format!(
+                                    "FORBIDDEN_SCOPE: adapter '{}' does not permit agent access (allow_adapter_invoke=false)",
+                                    adapter.name
+                                ),
+                                None,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(StorageError::NotFound(msg)) => {
+                            return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                        }
+                        Err(StorageError::InvalidInput(msg)) => {
+                            return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                        }
+                        Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                    }
+                }
+                st.get_adapter_cursor(name, scope)
+            };
+            match res {
+                Ok(cursor) => jsonrpc_ok(
+                    id,
+                    json!({ "adapter": name, "scope": scope, "cursor": cursor }),
+                ),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "adapter.cursor.reset") => {
+            let Some(name) = params
+                .get("name")
+                .or_else(|| params.get("adapter_name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let scope = params
+                .get("scope")
+                .or_else(|| params.get("scope_key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let res = { state.store.lock().unwrap().reset_adapter_cursor(name, scope) };
+            match res {
+                Ok(reset) => jsonrpc_ok(
+                    id,
+                    json!({ "adapter": name, "scope": scope, "reset": reset }),
+                ),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "adapter.overview") => {
+            let target_machines: Option<Vec<String>> = if is_remote_mesh {
+                // Never allow a remote mesh peer to fan out across Node A's other peers.
+                Some(vec!["local".to_string()])
+            } else {
+                params
+                    .get("target_machines")
+                    .or_else(|| params.get("machines"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            };
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000);
+            let overview = collect_multimachine_resource_overview(
+                state.store.clone(),
+                "adapter",
+                target_machines,
+                Vec::new(),
+                timeout_ms,
+            )
+            .await;
+            jsonrpc_ok(id, overview)
+        }
+
+        // ── Native Automation Loops (queue_consumer / adapter_poll / file_watch / agent_watch) ──
+        (ClientRole::Control | ClientRole::Adapter { .. }, "loop.create" | "loop.upsert") => {
+            let mut input: NativeLoopUpsertInput = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid loop params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let data_dir = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    if let Err((code, msg)) =
+                        validate_and_scope_adapter_loop(&st, &scope, &mut input, &data_dir, true)
+                    {
+                        return jsonrpc_err(id, code, msg, None);
+                    }
+                } else if input.kind.eq_ignore_ascii_case("file_watch")
+                    && let Err(msg) =
+                        validate_control_file_watch_paths(&input.source.watch_paths, &data_dir)
+                {
+                    return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                }
+                st.upsert_native_loop(&input)
+            };
+            match res {
+                Ok(cfg) => {
+                    state.loop_supervisor.notify_config_changed();
+                    jsonrpc_ok(id, json!({ "loop": cfg }))
+                }
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "loop.list") => {
+            let enabled_only = params
+                .get("enabled_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let kind_filter = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let res = {
+                let st = state.store.lock().unwrap();
+                let scope_opt = match role {
+                    ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } => Some(seat_scope_for_adapter(&st, auth_sid)),
+                    _ => None,
+                };
+                st.list_native_loops().map(|mut loops| {
+                    if enabled_only {
+                        loops.retain(|l| l.enabled && !l.paused);
+                    }
+                    if let Some(ref kf) = kind_filter {
+                        loops.retain(|l| l.kind.eq_ignore_ascii_case(kf));
+                    }
+                    if let Some(ref scope) = scope_opt {
+                        loops.retain(|l| can_adapter_access_loop(scope, l));
+                    }
+                    loops
+                })
+            };
+            match res {
+                Ok(loops) => jsonrpc_ok(id, json!({ "loops": loops, "total": loops.len() })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "loop.get") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let res = {
+                let st = state.store.lock().unwrap();
+                st.get_native_loop(name).and_then(|cfg| {
+                    if let ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } = role
+                    {
+                        let scope = seat_scope_for_adapter(&st, auth_sid);
+                        if !can_adapter_access_loop(&scope, &cfg) {
+                            return Err(StorageError::Forbidden(format!(
+                                "FORBIDDEN_SCOPE: adapter cannot access loop '{}'",
+                                cfg.name
+                            )));
+                        }
+                    }
+                    Ok(cfg)
+                })
+            };
+            match res {
+                Ok(cfg) => jsonrpc_ok(id, json!({ "loop": cfg })),
+                Err(StorageError::Forbidden(msg)) => jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, msg, None),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "loop.pause" | "loop.resume") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let paused = method == "loop.pause";
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    let cfg = match st.get_native_loop(name) {
+                        Ok(c) => c,
+                        Err(StorageError::NotFound(msg)) => {
+                            return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                        }
+                        Err(StorageError::InvalidInput(msg)) => {
+                            return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                        }
+                        Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                    };
+                    if !can_adapter_access_loop(&scope, &cfg) {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!(
+                                "FORBIDDEN_SCOPE: adapter cannot pause/resume loop '{}'",
+                                cfg.name
+                            ),
+                            None,
+                        );
+                    }
+                }
+                st.set_native_loop_paused(name, paused)
+            };
+            match res {
+                Ok(cfg) => {
+                    state.loop_supervisor.notify_config_changed();
+                    jsonrpc_ok(id, json!({ "loop": cfg }))
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "loop.delete") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    match st.get_native_loop(name) {
+                        Ok(cfg) => {
+                            if !can_adapter_access_loop(&scope, &cfg) {
+                                return jsonrpc_err(
+                                    id,
+                                    ERR_FORBIDDEN_SCOPE,
+                                    format!(
+                                        "FORBIDDEN_SCOPE: adapter cannot delete loop '{}'",
+                                        cfg.name
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                        Err(StorageError::NotFound(_)) => {
+                            if adapter_owns_namespace(&scope, name).is_none() {
+                                return jsonrpc_err(
+                                    id,
+                                    ERR_FORBIDDEN_SCOPE,
+                                    format!("FORBIDDEN_SCOPE: adapter cannot delete loop '{name}'"),
+                                    None,
+                                );
+                            }
+                            return jsonrpc_ok(id, json!({ "name": name, "deleted": false }));
+                        }
+                        Err(StorageError::InvalidInput(msg)) => {
+                            return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                        }
+                        Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                    }
+                }
+                st.delete_native_loop(name)
+            };
+            match res {
+                Ok(deleted) => {
+                    state.loop_supervisor.notify_config_changed();
+                    jsonrpc_ok(id, json!({ "name": name, "deleted": deleted }))
+                }
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "loop.run_now") => {
+            let Some(name) = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let dry_run = params
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let ClientRole::Adapter {
+                seat_id: auth_sid, ..
+            } = role
+            {
+                let st = state.store.lock().unwrap();
+                let scope = seat_scope_for_adapter(&st, auth_sid);
+                match st.get_native_loop(&name) {
+                    Ok(cfg) if !can_adapter_access_loop(&scope, &cfg) => {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!("FORBIDDEN_SCOPE: adapter cannot run loop '{}'", cfg.name),
+                            None,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(StorageError::NotFound(msg)) => {
+                        return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                    }
+                    Err(StorageError::InvalidInput(msg)) => {
+                        return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                }
+            }
+            match state.loop_supervisor.run_loop_once(&name, dry_run).await {
+                Ok(res) => jsonrpc_ok(id, res),
+                Err(msg) if msg.contains("not found") => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(msg) => jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "loop.logs") => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(1, 500) as usize;
+            let res = {
+                let st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    if let Some(n) = name {
+                        let cfg = match st.get_native_loop(n) {
+                            Ok(c) => c,
+                            Err(StorageError::NotFound(msg)) => {
+                                return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                            }
+                            Err(StorageError::InvalidInput(msg)) => {
+                                return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                            }
+                            Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                        };
+                        if !can_adapter_access_loop(&scope, &cfg) {
+                            return jsonrpc_err(
+                                id,
+                                ERR_FORBIDDEN_SCOPE,
+                                format!(
+                                    "FORBIDDEN_SCOPE: adapter cannot view logs for loop '{}'",
+                                    cfg.name
+                                ),
+                                None,
+                            );
+                        }
+                        st.list_loop_run_logs(Some(n), limit)
+                    } else {
+                        let owned: HashSet<String> = st
+                            .list_native_loops()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|l| can_adapter_access_loop(&scope, l))
+                            .map(|l| l.name)
+                            .collect();
+                        st.list_loop_run_logs(None, limit).map(|mut logs| {
+                            logs.retain(|lg| owned.contains(&lg.loop_name));
+                            logs
+                        })
+                    }
+                } else {
+                    st.list_loop_run_logs(name, limit)
+                }
+            };
+            match res {
+                Ok(logs) => jsonrpc_ok(id, json!({ "logs": logs, "total": logs.len() })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "loop.status") => {
+            let mut st_val = state.loop_supervisor.status().await;
+            if let ClientRole::Adapter {
+                seat_id: auth_sid, ..
+            } = role
+            {
+                let allowed_loops: HashSet<String> = {
+                    let store = state.store.lock().unwrap();
+                    let scope = seat_scope_for_adapter(&store, auth_sid);
+                    store
+                        .list_native_loops()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|l| can_adapter_access_loop(&scope, l))
+                        .map(|l| l.name)
+                        .collect()
+                };
+                if let Some(obj) = st_val.as_object_mut() {
+                    let filtered: Vec<Value> = obj
+                        .get("running_loops")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|entry| {
+                                    entry
+                                        .as_str()
+                                        .is_some_and(|name| allowed_loops.contains(name))
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let count = filtered.len();
+                    obj.insert("running_loop_count".to_string(), json!(count));
+                    obj.insert("running_loops".to_string(), Value::Array(filtered));
+                }
+            }
+            jsonrpc_ok(id, st_val)
+        }
+        (ClientRole::Control, "loop.overview") => {
+            let target_machines: Option<Vec<String>> = if is_remote_mesh {
+                // Never allow a remote mesh peer to fan out across Node A's other peers.
+                Some(vec!["local".to_string()])
+            } else {
+                params
+                    .get("target_machines")
+                    .or_else(|| params.get("machines"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            };
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000);
+            let overview = collect_multimachine_resource_overview(
+                state.store.clone(),
+                "loop",
+                target_machines,
+                Vec::new(),
+                timeout_ms,
+            )
+            .await;
+            jsonrpc_ok(id, overview)
+        }
+
+        // ── Inbound HTTP Webhooks (Host-Control ONLY) ──
+        (ClientRole::Control, "webhook.create" | "webhook.upsert") => {
+            let mut normalized = params.clone();
+            normalize_webhook_input_json(&mut normalized);
+            let input: WebhookUpsertInput = match serde_json::from_value(normalized) {
+                Ok(v) => v,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("invalid webhook params: {e}"),
+                        None,
+                    );
+                }
+            };
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                let slug = match normalize_webhook_slug(&input.slug) {
+                    Ok(s) => s,
+                    Err(e) => return jsonrpc_err(id, ERR_INVALID_PARAMS, e.to_string(), None),
+                };
+                let existing = st.get_webhook(&slug).ok();
+                let eff_auth_mode = input
+                    .auth_mode
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .or_else(|| existing.as_ref().map(|e| e.auth_mode.clone()))
+                    .unwrap_or_else(|| "hmac_sha256".to_string());
+                let eff_secret = input
+                    .secret_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| existing.as_ref().and_then(|e| e.secret_name.clone()));
+                if eff_auth_mode != "none" {
+                    let Some(ref sec_name) = eff_secret else {
+                        return jsonrpc_err(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            format!(
+                                "webhook auth_mode '{eff_auth_mode}' requires 'secret_name' referencing an existing Vault secret"
+                            ),
+                            None,
+                        );
+                    };
+                    if let Err(e) = st.vault_get_secret_meta(sec_name) {
+                        return jsonrpc_err(
+                            id,
+                            ERR_NOT_FOUND,
+                            format!(
+                                "Vault secret '{sec_name}' referenced by webhook '{slug}' does not exist: {e}"
+                            ),
+                            None,
+                        );
+                    }
+                }
+                st.upsert_webhook(&input)
+            };
+            match res {
+                Ok(webhook) => jsonrpc_ok(id, json!({ "webhook": webhook })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "webhook.list") => {
+            let res = { state.store.lock().unwrap().list_webhooks() };
+            match res {
+                Ok(webhooks) => {
+                    jsonrpc_ok(id, json!({ "webhooks": webhooks, "total": webhooks.len() }))
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "webhook.get") => {
+            let Some(slug) = params
+                .get("slug")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.slug", None);
+            };
+            let res = { state.store.lock().unwrap().get_webhook(slug) };
+            match res {
+                Ok(webhook) => jsonrpc_ok(id, json!({ "webhook": webhook })),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "webhook.delete") => {
+            let Some(slug) = params
+                .get("slug")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.slug", None);
+            };
+            let res = { state.store.lock().unwrap().delete_webhook(slug) };
+            match res {
+                Ok(deleted) => jsonrpc_ok(id, json!({ "slug": slug, "deleted": deleted })),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "webhook.test") => {
+            let Some(slug) = params
+                .get("slug")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.slug", None);
+            };
+            let payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let headers: BTreeMap<String, String> = params
+                .get("headers")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let dry_run = params
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let runtime = state
+                .webhook_runtime
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    Arc::new(webhook_server::WebhookRuntime::new(
+                        state.store.clone(),
+                        state.queue_notify.clone(),
+                        state.federation.clone(),
+                        "127.0.0.1:0".parse().unwrap(),
+                    ))
+                });
+            match webhook_server::test_webhook_synthetic(&runtime, &slug, payload, headers, dry_run)
+                .await
+            {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(msg) if msg.contains("not found") => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(msg) => jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None),
+            }
+        }
+        (ClientRole::Control, "webhook.status") => {
+            let status = state
+                .webhook_runtime
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|rt| serde_json::to_value(rt.status()).unwrap_or_else(|_| json!({})))
+                .unwrap_or_else(|| {
+                    json!({
+                        "enabled": false,
+                        "bind_addr": "",
+                        "port": 0,
+                        "total_received": 0,
+                        "total_accepted": 0,
+                        "total_rejected": 0,
+                    })
+                });
+            jsonrpc_ok(id, status)
+        }
+        (ClientRole::Control, "webhook.overview") => {
+            let target_machines: Option<Vec<String>> = if is_remote_mesh {
+                // Never allow a remote mesh peer to fan out across Node A's other peers.
+                Some(vec!["local".to_string()])
+            } else {
+                params
+                    .get("target_machines")
+                    .or_else(|| params.get("machines"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            };
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000);
+            let overview = collect_multimachine_resource_overview(
+                state.store.clone(),
+                "webhook",
+                target_machines,
+                Vec::new(),
+                timeout_ms,
+            )
+            .await;
+            jsonrpc_ok(id, overview)
+        }
+
+        // ── Declarative One-Shot Flow Compiler (`flow.*`) ──
+        (ClientRole::Control | ClientRole::Adapter { .. }, "flow.apply") => {
+            match compile_and_apply_flow(role, params, state) {
+                Ok(res) => jsonrpc_ok(id, res),
+                Err((code, msg)) => jsonrpc_err(id, code, msg, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "flow.list") => {
+            let res = {
+                let st = state.store.lock().unwrap();
+                let scope_opt = match role {
+                    ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } => Some(seat_scope_for_adapter(&st, auth_sid)),
+                    _ => None,
+                };
+                st.list_flow_specs().map(|mut flows| {
+                    if let Some(ref scope) = scope_opt {
+                        flows.retain(|f| can_adapter_access_flow(scope, f));
+                    }
+                    flows
+                })
+            };
+            match res {
+                Ok(flows) => jsonrpc_ok(id, json!({ "flows": flows, "total": flows.len() })),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "flow.get") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let res = {
+                let st = state.store.lock().unwrap();
+                st.get_flow_spec(name).and_then(|flow| {
+                    if let ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } = role
+                    {
+                        let scope = seat_scope_for_adapter(&st, auth_sid);
+                        if !can_adapter_access_flow(&scope, &flow) {
+                            return Err(StorageError::Forbidden(format!(
+                                "FORBIDDEN_SCOPE: adapter cannot access flow '{}'",
+                                flow.name
+                            )));
+                        }
+                    }
+                    Ok(flow)
+                })
+            };
+            match res {
+                Ok(flow) => jsonrpc_ok(id, json!({ "flow": flow })),
+                Err(StorageError::Forbidden(msg)) => jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, msg, None),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "flow.delete") => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.name", None);
+            };
+            let cascade = params
+                .get("cascade")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_adapter = matches!(role, ClientRole::Adapter { .. });
+            let mut del_loops = Vec::new();
+            let mut del_webhooks = Vec::new();
+            let mut del_adapters = Vec::new();
+            let mut del_queues = Vec::new();
+
+            let res = {
+                let mut st = state.store.lock().unwrap();
+                let existing_opt = match st.get_flow_spec(name) {
+                    Ok(f) => Some(f),
+                    Err(StorageError::NotFound(_)) => None,
+                    Err(StorageError::InvalidInput(msg)) => {
+                        return jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None);
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                };
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let scope = seat_scope_for_adapter(&st, auth_sid);
+                    match existing_opt {
+                        Some(ref flow) => {
+                            if !can_adapter_access_flow(&scope, flow) {
+                                return jsonrpc_err(
+                                    id,
+                                    ERR_FORBIDDEN_SCOPE,
+                                    format!(
+                                        "FORBIDDEN_SCOPE: adapter cannot delete flow '{}'",
+                                        flow.name
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                        None => {
+                            if adapter_owns_namespace(&scope, name).is_none() {
+                                return jsonrpc_err(
+                                    id,
+                                    ERR_FORBIDDEN_SCOPE,
+                                    format!("FORBIDDEN_SCOPE: adapter cannot delete flow '{name}'"),
+                                    None,
+                                );
+                            }
+                            return jsonrpc_ok(
+                                id,
+                                json!({ "name": name, "deleted": false, "cascade": cascade }),
+                            );
+                        }
+                    }
+                }
+                if cascade
+                    && let Some(ref flow) = existing_opt
+                {
+                    for l in &flow.managed_loops {
+                        if st.delete_native_loop(l).unwrap_or(false) {
+                            del_loops.push(l.clone());
+                        }
+                    }
+                    if !is_adapter {
+                        for w in &flow.managed_webhooks {
+                            if st.delete_webhook(w).unwrap_or(false) {
+                                del_webhooks.push(w.clone());
+                            }
+                        }
+                        for a in &flow.managed_adapters {
+                            if st.delete_api_adapter(a).unwrap_or(false) {
+                                del_adapters.push(a.clone());
+                            }
+                        }
+                    }
+                    for q in &flow.managed_queues {
+                        if st.delete_work_queue(q).unwrap_or(false) {
+                            del_queues.push(q.clone());
+                        }
+                    }
+                }
+                st.delete_flow_spec(name)
+            };
+            match res {
+                Ok(deleted) => {
+                    if deleted || !del_loops.is_empty() {
+                        state.loop_supervisor.notify_config_changed();
+                    }
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "name": name,
+                            "deleted": deleted,
+                            "cascade": cascade,
+                            "deleted_resources": {
+                                "loops": del_loops,
+                                "webhooks": del_webhooks,
+                                "adapters": del_adapters,
+                                "queues": del_queues,
+                            }
+                        }),
+                    )
+                }
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "flow.overview") => {
+            let target_machines: Option<Vec<String>> = if is_remote_mesh {
+                // Never allow a remote mesh peer to fan out across Node A's other peers.
+                Some(vec!["local".to_string()])
+            } else {
+                params
+                    .get("target_machines")
+                    .or_else(|| params.get("machines"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            };
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000);
+            let overview = collect_multimachine_resource_overview(
+                state.store.clone(),
+                "flow",
+                target_machines,
+                Vec::new(),
+                timeout_ms,
+            )
+            .await;
+            jsonrpc_ok(id, overview)
+        }
+
+        // ── Unified Durable Queued Agent Messaging (`msg.*`) ──
+        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.send") => {
+            let Some(to_target) = params
+                .get("to_target")
+                .or_else(|| params.get("to_seat"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+            else {
+                return jsonrpc_err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "missing params.to_seat or params.to_target",
+                    None,
+                );
+            };
+            let from_seat = match role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => {
+                    if let Some(req_from) = params
+                        .get("from_seat")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && !seat_id_matches(Some(auth_sid), req_from)
+                    {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            "FORBIDDEN_SCOPE: adapter cannot spoof from_seat of another seat",
+                            None,
+                        );
+                    }
+                    auth_sid.clone()
+                }
+                _ => params
+                    .get("from_seat")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("control")
+                    .to_string(),
+            };
+            let to_machine = params
+                .get("to_machine")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let mut text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_default();
+            let mut payload = params.get("payload").cloned().unwrap_or(Value::Null);
+            if let Some(body) = params.get("body") {
+                match body {
+                    Value::String(s) => {
+                        if text.is_empty() {
+                            text = s.clone();
+                        }
+                    }
+                    Value::Null => {}
+                    other => {
+                        if payload.is_null() {
+                            payload = other.clone();
+                        }
+                    }
+                }
+            }
+            let reply_to_seat = params
+                .get("reply_to_seat")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let reply_to = params
+                .get("reply_to")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| reply_to_seat.clone());
+            if let Some(ref rts) = reply_to_seat {
+                if payload.is_null() {
+                    payload = json!({ "_reply_to_seat": rts });
+                } else if let Some(obj) = payload.as_object_mut() {
+                    obj.entry("_reply_to_seat".to_string())
+                        .or_insert_with(|| json!(rts));
+                }
+            }
+
+            let input = AgentMessageEnqueueInput {
+                from_seat,
+                to_machine: to_machine.clone(),
+                to_target,
+                correlation_id: params
+                    .get("correlation_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                reply_to,
+                subject: params
+                    .get("subject")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                priority: params
+                    .get("priority")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|p| i32::try_from(p).ok()),
+                max_attempts: params
+                    .get("max_attempts")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok()),
+                deliver_when_idle: params
+                    .get("deliver_when_idle")
+                    .or_else(|| params.get("require_idle"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                wake_agent: params
+                    .get("wake_agent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                delay_ms: params.get("delay_ms").and_then(|v| v.as_u64()),
+                ttl_ms: params.get("ttl_ms").and_then(|v| v.as_u64()),
+                idempotency_key: params
+                    .get("idempotency_key")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                text,
+                payload,
+            };
+
+            let is_remote = {
+                let st = state.store.lock().unwrap();
+                !is_local_machine_target(&st, to_machine.as_deref())
+            };
+            if is_remote {
+                if is_remote_mesh {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote mesh peer cannot relay msg.send to another peer machine",
+                        None,
+                    );
+                }
+                if matches!(role, ClientRole::Adapter { .. }) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: adapter cannot send messages to remote machines",
+                        None,
+                    );
+                }
+                let remote_target = to_machine.as_deref().unwrap_or("");
+                let mut fwd = serde_json::to_value(&input).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = fwd.as_object_mut() {
+                    obj.remove("to_machine");
+                }
+                match state
+                    .federation
+                    .send_remote_agent_message(remote_target, fwd)
+                    .await
+                {
+                    Ok(resp) => {
+                        return jsonrpc_ok(
+                            id,
+                            json!({
+                                "forwarded": true,
+                                "to_machine": remote_target,
+                                "remote_response": resp,
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        return jsonrpc_err(
+                            id,
+                            ERR_CONFLICT,
+                            format!("failed to deliver remote agent message to '{remote_target}': {e}"),
+                            None,
+                        );
+                    }
+                }
+            }
+
+            let enforce_limit = matches!(role, ClientRole::Adapter { .. });
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .enqueue_agent_message(&input, enforce_limit)
+            };
+            match res {
+                Ok((msg, deduplicated)) => {
+                    if !deduplicated {
+                        state.loop_supervisor.notify_queue_activity();
+                    }
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "message": msg,
+                            "msg_id": msg.msg_id,
+                            "deduplicated": deduplicated,
+                        }),
+                    )
+                }
+                Err(StorageError::CapacityExceeded(msg)) => {
+                    jsonrpc_err(id, ERR_CONFLICT, msg, None)
+                }
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.inbox") => {
+            let requested = params
+                .get("seat_id")
+                .or_else(|| params.get("recipient"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_seat = match role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => {
+                    if let Some(req) = requested {
+                        let auth_slug = canonical_seat_slug(auth_sid);
+                        let req_slug = canonical_seat_slug(req);
+                        if !seat_id_matches(Some(auth_sid), req)
+                            && (auth_slug.is_empty() || auth_slug != req_slug)
+                        {
+                            return jsonrpc_err(
+                                id,
+                                ERR_FORBIDDEN_SCOPE,
+                                "FORBIDDEN_SCOPE: adapter may only inspect its own inbox",
+                                None,
+                            );
+                        }
+                    }
+                    auth_sid.clone()
+                }
+                _ => match requested {
+                    Some(s) => s.to_string(),
+                    None => {
+                        return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.seat_id", None);
+                    }
+                },
+            };
+            let status = params.get("status").and_then(|v| v.as_str());
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(1, 500) as usize;
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_agent_inbox_messages(&target_seat, status, limit)
+            };
+            match res {
+                Ok(messages) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "seat_id": target_seat,
+                        "messages": messages,
+                        "total": messages.len(),
+                    }),
+                ),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.ack") => {
+            let Some(msg_id) = params.get("msg_id").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.msg_id", None);
+            };
+            let caller_seat = match role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => Some(auth_sid.as_str()),
+                _ => params
+                    .get("seat_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            };
+            let result = params.get("result").cloned();
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .ack_agent_message(msg_id, caller_seat, result)
+            };
+            match res {
+                Ok(msg) => jsonrpc_ok(id, json!({ "message": msg, "acked": true })),
+                Err(StorageError::Forbidden(msg)) => jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, msg, None),
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.list") => {
+            let thread_id = params
+                .get("correlation_id")
+                .or_else(|| params.get("thread_id"))
+                .and_then(|v| v.as_str());
+            let recipient = params
+                .get("seat_id")
+                .or_else(|| params.get("recipient"))
+                .and_then(|v| v.as_str());
+            let from_seat = params.get("from_seat").and_then(|v| v.as_str());
+            let status = params.get("status").and_then(|v| v.as_str());
+            let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(100)
+                .clamp(1, 1000) as usize;
+
+            let res = {
+                let st = state.store.lock().unwrap();
+                if let ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } = role
+                {
+                    let auth_slug = canonical_seat_slug(auth_sid);
+                    st.list_agent_messages(recipient, from_seat, thread_id, status, 0, 1000)
+                        .map(|(mut rows, _)| {
+                            rows.retain(|m| {
+                                seat_id_matches(Some(&m.to_target), auth_sid)
+                                    || seat_id_matches(Some(&m.from_seat), auth_sid)
+                                    || (!auth_slug.is_empty()
+                                        && (m.to_target_slug == auth_slug
+                                            || canonical_seat_slug(&m.from_seat) == auth_slug))
+                            });
+                            let total = rows.len();
+                            let page: Vec<_> =
+                                rows.into_iter().skip(offset).take(limit).collect();
+                            (page, total)
+                        })
+                } else {
+                    st.list_agent_messages(recipient, from_seat, thread_id, status, offset, limit)
+                }
+            };
+            match res {
+                Ok((messages, total)) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "messages": messages,
+                        "total": total,
+                        "offset": offset,
+                        "limit": limit,
+                    }),
+                ),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.reply") => {
+            let Some(in_reply_to) = params
+                .get("in_reply_to")
+                .or_else(|| params.get("msg_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.in_reply_to", None);
+            };
+            let orig = match { state.store.lock().unwrap().get_agent_message(in_reply_to) } {
+                Ok(m) => m,
+                Err(StorageError::NotFound(msg)) => {
+                    return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                }
+                Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+            };
+            let from_seat = match role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => {
+                    let auth_slug = canonical_seat_slug(auth_sid);
+                    let is_participant = seat_id_matches(Some(&orig.to_target), auth_sid)
+                        || seat_id_matches(Some(&orig.from_seat), auth_sid)
+                        || (!auth_slug.is_empty()
+                            && (orig.to_target_slug == auth_slug
+                                || canonical_seat_slug(&orig.from_seat) == auth_slug));
+                    if !is_participant {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            "FORBIDDEN_SCOPE: adapter cannot reply to a message it is not a participant of",
+                            None,
+                        );
+                    }
+                    auth_sid.clone()
+                }
+                _ => params
+                    .get("from_seat")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| orig.to_target.clone()),
+            };
+            let reply_target = orig
+                .payload
+                .get("_reply_to_seat")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    orig.reply_to
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("am_"))
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| orig.from_seat.clone());
+            let correlation_id = orig
+                .correlation_id
+                .clone()
+                .unwrap_or_else(|| orig.msg_id.clone());
+
+            let mut text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_default();
+            let mut payload = params.get("payload").cloned().unwrap_or(Value::Null);
+            if let Some(body) = params.get("body") {
+                match body {
+                    Value::String(s) => {
+                        if text.is_empty() {
+                            text = s.clone();
+                        }
+                    }
+                    Value::Null => {}
+                    other => {
+                        if payload.is_null() {
+                            payload = other.clone();
+                        }
+                    }
+                }
+            }
+
+            let reply_input = AgentMessageEnqueueInput {
+                from_seat,
+                to_machine: params
+                    .get("to_machine")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                to_target: reply_target,
+                correlation_id: Some(correlation_id.clone()),
+                reply_to: Some(orig.msg_id.clone()),
+                subject: params
+                    .get("subject")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| orig.subject.as_ref().map(|s| format!("Re: {s}"))),
+                priority: params
+                    .get("priority")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|p| i32::try_from(p).ok())
+                    .or(Some(orig.priority)),
+                max_attempts: params
+                    .get("max_attempts")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok()),
+                deliver_when_idle: params
+                    .get("deliver_when_idle")
+                    .or_else(|| params.get("require_idle"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                wake_agent: params
+                    .get("wake_agent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                delay_ms: params.get("delay_ms").and_then(|v| v.as_u64()),
+                ttl_ms: params.get("ttl_ms").and_then(|v| v.as_u64()),
+                idempotency_key: params
+                    .get("idempotency_key")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                text,
+                payload,
+            };
+            let enforce_limit = matches!(role, ClientRole::Adapter { .. });
+            let res = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .enqueue_agent_message(&reply_input, enforce_limit)
+            };
+            match res {
+                Ok((msg, deduplicated)) => {
+                    if !deduplicated {
+                        state.loop_supervisor.notify_queue_activity();
+                    }
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "message": msg,
+                            "msg_id": msg.msg_id,
+                            "in_reply_to": orig.msg_id,
+                            "correlation_id": correlation_id,
+                            "deduplicated": deduplicated,
+                        }),
+                    )
+                }
+                Err(StorageError::CapacityExceeded(msg)) => {
+                    jsonrpc_err(id, ERR_CONFLICT, msg, None)
+                }
+                Err(StorageError::InvalidInput(msg)) => {
+                    jsonrpc_err(id, ERR_INVALID_PARAMS, msg, None)
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "msg.overview") => {
+            let target_machines: Option<Vec<String>> = if is_remote_mesh {
+                // Never allow a remote mesh peer to fan out across Node A's other peers.
+                Some(vec!["local".to_string()])
+            } else {
+                params
+                    .get("target_machines")
+                    .or_else(|| params.get("machines"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            };
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000);
+            let overview = collect_multimachine_resource_overview(
+                state.store.clone(),
+                "msg",
+                target_machines,
+                Vec::new(),
+                timeout_ms,
+            )
+            .await;
+            jsonrpc_ok(id, overview)
+        }
 
         // Adapter-scoped RPCs (strictly bound to authenticated Seat ID; ADR-0013)
         (ClientRole::Adapter { seat_id, .. }, "adapter.hook.event") => {
@@ -2699,7 +9045,16 @@ async fn dispatch(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let res = {
-                state.store.lock().unwrap().append_transcript(
+                let mut st = state.store.lock().unwrap();
+                if adapter_seat_run_id(&st, seat_id).as_deref() != Some(run_id) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: run_id must match authenticated seat's run",
+                        None,
+                    );
+                }
+                st.append_transcript(
                     run_id,
                     seat_id,
                     Some(instance_id.as_str()),
@@ -2749,6 +9104,17 @@ async fn dispatch(
             let Some(run_id) = params.get("run_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.run_id", None);
             };
+            {
+                let st = state.store.lock().unwrap();
+                if adapter_seat_run_id(&st, seat_id).as_deref() != Some(run_id) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: mailbox.send run_id must match authenticated seat's run",
+                        None,
+                    );
+                }
+            }
             let msg_id = params
                 .get("message_id")
                 .and_then(|v| v.as_str())
@@ -2758,6 +9124,17 @@ async fn dispatch(
                 .get("destination_seat_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("$runtime");
+            if dest != "$runtime" {
+                let st = state.store.lock().unwrap();
+                if adapter_seat_run_id(&st, dest).as_deref() != Some(run_id) {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: mailbox.send destination_seat_id must be '$runtime' or belong to the same run",
+                        None,
+                    );
+                }
+            }
             let text = params
                 .get("text")
                 .and_then(|v| v.as_str())
@@ -2845,6 +9222,262 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
+        // ── Mesh RBAC Policy (Simple Local-Only Boolean Feature Toggles) ──
+        (ClientRole::Control | ClientRole::Adapter { .. }, "policy.get") => {
+            let res = {
+                let st = state.store.lock().unwrap();
+                st.get_mesh_policy().map(|p| policy_get_payload(&st, &p))
+            };
+            match res {
+                Ok(payload) => jsonrpc_ok(id, payload),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "policy.set") => {
+            if is_remote_mesh
+                || !is_local_cli_control(
+                    matches!(role, ClientRole::Control),
+                    auth_role,
+                    client_name,
+                    provenance,
+                )
+            {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "Mesh RBAC policies can only be changed locally via the lattice CLI (lattice policy set <feature> on|off); Web UI and remote mutation are disabled.",
+                    None,
+                );
+            }
+            let res: Result<Value, (i32, String)> = {
+                let st = state.store.lock().unwrap();
+                let mut policy = match st.get_mesh_policy() {
+                    Ok(p) => p,
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                };
+                if let Some(updates) = params.get("updates").and_then(|v| v.as_object()) {
+                    if updates.is_empty() {
+                        Err((
+                            ERR_INVALID_PARAMS,
+                            "params.updates must be a non-empty object of { feature: bool }"
+                                .to_string(),
+                        ))
+                    } else {
+                        let mut apply_err = None;
+                        for (k, v) in updates {
+                            let Some(flag) = v.as_bool() else {
+                                apply_err = Some((
+                                    ERR_INVALID_PARAMS,
+                                    format!("policy value for '{k}' must be a boolean"),
+                                ));
+                                break;
+                            };
+                            if let Err(msg) = policy.set_feature(k, flag) {
+                                apply_err = Some((ERR_INVALID_PARAMS, msg));
+                                break;
+                            }
+                        }
+                        if let Some(err) = apply_err {
+                            Err(err)
+                        } else {
+                            st.set_mesh_policy(&policy)
+                                .map(|()| policy_get_payload(&st, &policy))
+                                .map_err(|e| (-32603, e.to_string()))
+                        }
+                    }
+                } else {
+                    let feature = params
+                        .get("feature")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let enabled = params.get("enabled").and_then(|v| v.as_bool());
+                    match (feature, enabled) {
+                        (Some(f), Some(en)) => match policy.set_feature(f, en) {
+                            Ok(()) => st
+                                .set_mesh_policy(&policy)
+                                .map(|()| policy_get_payload(&st, &policy))
+                                .map_err(|e| (-32603, e.to_string())),
+                            Err(msg) => Err((ERR_INVALID_PARAMS, msg)),
+                        },
+                        _ => Err((
+                            ERR_INVALID_PARAMS,
+                            "policy.set requires { feature: string, enabled: bool } or { updates: { <feature>: bool } }".to_string(),
+                        )),
+                    }
+                }
+            };
+            match res {
+                Ok(payload) => jsonrpc_ok(id, payload),
+                Err((code, msg)) => jsonrpc_err(id, code, msg, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "policy.reset") => {
+            if is_remote_mesh
+                || !is_local_cli_control(
+                    matches!(role, ClientRole::Control),
+                    auth_role,
+                    client_name,
+                    provenance,
+                )
+            {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "Mesh RBAC policies can only be changed locally via the lattice CLI (lattice policy set <feature> on|off); Web UI and remote mutation are disabled.",
+                    None,
+                );
+            }
+            let res = {
+                let st = state.store.lock().unwrap();
+                st.reset_mesh_policy().map(|p| policy_get_payload(&st, &p))
+            };
+            match res {
+                Ok(payload) => jsonrpc_ok(id, payload),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "policy.overview") => {
+            if is_remote_mesh {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "FORBIDDEN_SCOPE: RPC 'policy.overview' is local-only and forbidden for remote mesh peers",
+                    None,
+                );
+            }
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .map(|t| t.clamp(200, 30_000))
+                .unwrap_or(3_000);
+            let machine_filter: Option<Vec<String>> = params
+                .get("machines")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .map(String::from)
+                        .collect()
+                });
+            let (local_mid, local_payload) = {
+                let st = state.store.lock().unwrap();
+                let mid = st.local_machine_id();
+                let pol = st.get_mesh_policy().unwrap_or_default();
+                let payload = policy_get_payload(&st, &pol);
+                (mid, payload)
+            };
+            let mut peers = state.federation.list_peers().await;
+            if let Some(ref filter) = machine_filter {
+                if !filter.is_empty()
+                    && !filter
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case("all") || f == "*")
+                {
+                    peers.retain(|p| {
+                        filter.iter().any(|f| {
+                            f.eq_ignore_ascii_case(&p.machine_id)
+                                || f.eq_ignore_ascii_case(&p.machine_name)
+                        })
+                    });
+                }
+            }
+            let sem = Arc::new(tokio::sync::Semaphore::new(16));
+            let mut js: tokio::task::JoinSet<(Option<Value>, Value)> =
+                tokio::task::JoinSet::new();
+            for peer in peers {
+                let sem_c = Arc::clone(&sem);
+                js.spawn(async move {
+                    let _permit = sem_c.acquire_owned().await;
+                    let t0 = std::time::Instant::now();
+                    match rpc_peer(&peer, "policy.get", json!({}), timeout_ms).await {
+                        Ok((val, clock_offset_ms)) => {
+                            let lat = t0.elapsed().as_millis() as i64;
+                            let mut peer_obj = val.as_object().cloned().unwrap_or_default();
+                            peer_obj
+                                .entry("machine_id".to_string())
+                                .or_insert_with(|| json!(peer.machine_id));
+                            peer_obj.insert(
+                                "machine_name".to_string(),
+                                json!(peer.machine_name),
+                            );
+                            peer_obj.insert("status".to_string(), json!("ok"));
+                            peer_obj.insert("latency_ms".to_string(), json!(lat));
+                            peer_obj.insert(
+                                "clock_offset_ms".to_string(),
+                                json!(clock_offset_ms),
+                            );
+                            peer_obj.insert("local_only_mutation".to_string(), json!(true));
+                            let status = json!({
+                                "machine_id": peer.machine_id,
+                                "machine_name": peer.machine_name,
+                                "status": "ok",
+                                "latency_ms": lat,
+                                "clock_offset_ms": clock_offset_ms,
+                            });
+                            (Some(Value::Object(peer_obj)), status)
+                        }
+                        Err(err) => {
+                            let lat = t0.elapsed().as_millis() as i64;
+                            let kind = if err.starts_with("timeout:") {
+                                "timeout"
+                            } else if err.starts_with("offline:") {
+                                "offline"
+                            } else {
+                                "error"
+                            };
+                            let status = json!({
+                                "machine_id": peer.machine_id,
+                                "machine_name": peer.machine_name,
+                                "status": kind,
+                                "latency_ms": lat,
+                                "error": err,
+                            });
+                            (None, status)
+                        }
+                    }
+                });
+            }
+            let mut peer_results = Vec::new();
+            let mut peer_statuses = vec![json!({
+                "machine_id": local_mid,
+                "machine_name": local_mid,
+                "status": "ok",
+                "latency_ms": 0,
+            })];
+            let mut remote_statuses = Vec::new();
+            while let Some(joined) = js.join_next().await {
+                if let Ok((maybe_peer, status)) = joined {
+                    if let Some(p) = maybe_peer {
+                        peer_results.push(p);
+                    }
+                    remote_statuses.push(status);
+                }
+            }
+            peer_results.sort_by(|a, b| {
+                a["machine_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["machine_id"].as_str().unwrap_or(""))
+            });
+            remote_statuses.sort_by(|a, b| {
+                a["machine_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["machine_id"].as_str().unwrap_or(""))
+            });
+            peer_statuses.extend(remote_statuses);
+            jsonrpc_ok(
+                id,
+                json!({
+                    "ok": true,
+                    "local_only_mutation": true,
+                    "local": local_payload,
+                    "peers": peer_results,
+                    "peer_status": peer_statuses,
+                }),
+            )
+        }
         (ClientRole::Adapter { .. }, _) => jsonrpc_err(
             id,
             ERR_FORBIDDEN_SCOPE,
@@ -2858,6 +9491,1283 @@ async fn dispatch(
             None,
         ),
     }
+}
+
+const MAX_LOOPS_PER_SEAT: usize = 8;
+const MAX_FLOWS_PER_SEAT: usize = 4;
+
+fn seat_scope_for_adapter(store: &Storage, seat_id: &str) -> SeatScope {
+    let run_id = adapter_seat_run_id(store, seat_id);
+    SeatScope {
+        seat_id: seat_id.to_string(),
+        seat_slug: canonical_seat_slug(seat_id),
+        run_id,
+    }
+}
+
+fn is_local_machine_target(store: &Storage, target: Option<&str>) -> bool {
+    let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if t.eq_ignore_ascii_case("local") {
+        return true;
+    }
+    let local_mid = store.local_machine_id();
+    t.eq_ignore_ascii_case(&local_mid)
+}
+
+fn queue_owned_by_scope(scope: &SeatScope, cfg: &WorkQueueConfig) -> bool {
+    if let Some(ref owner) = cfg.owner_seat_id {
+        if seat_id_matches(Some(owner.as_str()), &scope.seat_id)
+            || (!scope.seat_slug.is_empty() && canonical_seat_slug(owner) == scope.seat_slug)
+        {
+            return true;
+        }
+    }
+    adapter_owns_namespace(scope, &cfg.name).is_some()
+}
+
+fn can_adapter_access_loop(scope: &SeatScope, cfg: &NativeLoopConfig) -> bool {
+    if let Some(ref owner) = cfg.owner_seat_id {
+        return seat_id_matches(Some(owner.as_str()), &scope.seat_id)
+            || (!scope.seat_slug.is_empty() && canonical_seat_slug(owner) == scope.seat_slug);
+    }
+    adapter_owns_namespace(scope, &cfg.name).is_some()
+}
+
+fn can_adapter_access_flow(scope: &SeatScope, spec: &FlowSpec) -> bool {
+    if let Some(ref owner) = spec.owner_seat_id {
+        return seat_id_matches(Some(owner.as_str()), &scope.seat_id)
+            || (!scope.seat_slug.is_empty() && canonical_seat_slug(owner) == scope.seat_slug);
+    }
+    adapter_owns_namespace(scope, &spec.name).is_some()
+}
+
+fn pause_loops_for_seat(state: &DaemonState, seat_id: &str) {
+    let paused = {
+        state
+            .store
+            .lock()
+            .unwrap()
+            .pause_loops_for_owner_seat(seat_id)
+            .unwrap_or(0)
+    };
+    if paused > 0 {
+        state.loop_supervisor.notify_config_changed();
+    }
+}
+
+fn pause_loops_for_run(state: &DaemonState, run_id: &str) {
+    let paused = {
+        let mut st = state.store.lock().unwrap();
+        let mut total = 0usize;
+        if let Ok(seats) = st.list_seats(run_id) {
+            for s in seats {
+                if let Some(sid) = s.get("seat_id").and_then(|v| v.as_str()) {
+                    total += st.pause_loops_for_owner_seat(sid).unwrap_or(0);
+                }
+            }
+        }
+        total += st.pause_loops_for_owner_seat(run_id).unwrap_or(0);
+        total
+    };
+    if paused > 0 {
+        state.loop_supervisor.notify_config_changed();
+    }
+}
+
+fn normalize_queue_input_json(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if !obj.contains_key("name")
+        && let Some(q) = obj.get("queue").cloned()
+    {
+        obj.insert("name".to_string(), q);
+    }
+    if !obj.contains_key("default_max_attempts")
+        && let Some(v) = obj.get("max_attempts").cloned()
+    {
+        obj.insert("default_max_attempts".to_string(), v);
+    }
+    if !obj.contains_key("default_visibility_timeout_ms")
+        && let Some(v) = obj.get("lease_ms").cloned()
+    {
+        obj.insert("default_visibility_timeout_ms".to_string(), v);
+    }
+}
+
+fn normalize_webhook_input_json(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if !obj.contains_key("slug")
+        && let Some(n) = obj.get("name").cloned()
+    {
+        obj.insert("slug".to_string(), n);
+    }
+    if !obj.contains_key("secret_name") {
+        for alias in ["secret_ref", "auth_secret", "signing_secret"] {
+            if let Some(v) = obj.get(alias).cloned().filter(|v| !v.is_null()) {
+                obj.insert("secret_name".to_string(), v);
+                break;
+            }
+        }
+    }
+}
+
+fn normalize_adapter_input_json(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(auth_obj) = obj.get_mut("auth").and_then(|v| v.as_object_mut())
+        && !auth_obj.contains_key("secret_name")
+    {
+        for alias in ["secret_ref", "auth_secret"] {
+            if let Some(v) = auth_obj.get(alias).cloned().filter(|v| !v.is_null()) {
+                auth_obj.insert("secret_name".to_string(), v);
+                break;
+            }
+        }
+    }
+}
+
+fn validate_control_file_watch_paths(paths: &[String], data_dir: &Path) -> Result<(), String> {
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("invalid watch_path '{raw}'"));
+        }
+        let p = Path::new(trimmed);
+        if p.exists() {
+            let _ = validate_watch_path(trimmed, data_dir)?;
+        } else if trimmed == "/"
+            || ["/proc", "/sys", "/dev", "/etc", "/root"]
+                .iter()
+                .any(|f| trimmed == *f || trimmed.starts_with(&format!("{f}/")))
+            || trimmed.contains("/.ssh")
+            || trimmed.contains("/.gnupg")
+            || trimmed.contains("/.aws")
+        {
+            return Err(format!(
+                "watch_path '{trimmed}' rejected by canonical path jail"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_adapter_allowed_root(
+    st: &Storage,
+    scope: &SeatScope,
+    data_dir: &Path,
+) -> Result<PathBuf, String> {
+    let try_valid_root = |raw: &str| -> Option<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let canon = fs::canonicalize(trimmed).ok()?;
+        if !canon.is_dir() || canon == Path::new("/") {
+            return None;
+        }
+        let canon_str = canon.to_string_lossy();
+        validate_watch_path(&canon_str, data_dir).ok()?;
+        Some(canon)
+    };
+
+    // 1. Seat's recorded worktree_path from Storage
+    if let Ok(seat) = st.get_seat(&scope.seat_id)
+        && let Some(wt) = seat["worktree_path"].as_str()
+        && let Some(root) = try_valid_root(wt)
+    {
+        return Ok(root);
+    }
+
+    // 2. Interactive session pane/workspace cwd from session.json
+    let sess = session::load(data_dir);
+    if let Some(resolved) = session::resolve_target(&sess, &scope.seat_id)
+        && let Some(root) = try_valid_root(&resolved.cwd)
+    {
+        return Ok(root);
+    }
+
+    // 3. Parent run's declared repo/workspace/cwd input
+    if let Some(ref rid) = scope.run_id
+        && let Ok(summary) = st.get_run_summary(rid)
+        && let Some(inputs) = summary.get("inputs")
+    {
+        for key in ["repo", "workspace", "cwd"] {
+            if let Some(p) = inputs.get(key).and_then(|v| v.as_str())
+                && let Some(root) = try_valid_root(p)
+            {
+                return Ok(root);
+            }
+        }
+    }
+
+    // 4. Fallback to process current_dir ONLY if strictly valid and non-root
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(root) = try_valid_root(&cwd.to_string_lossy())
+    {
+        return Ok(root);
+    }
+
+    // Fail closed — never allow unscoped file_watch roots for adapters.
+    Err(format!(
+        "FORBIDDEN_SCOPE: cannot determine canonical workspace root for adapter seat '{}'",
+        scope.seat_id
+    ))
+}
+
+fn validate_adapter_file_watch_paths(
+    st: &Storage,
+    scope: &SeatScope,
+    paths: &[String],
+    data_dir: &Path,
+) -> Result<PathBuf, String> {
+    if paths.is_empty() {
+        return Err("file_watch loop requires at least one watch_path".into());
+    }
+    let allowed_root = resolve_adapter_allowed_root(st, scope, data_dir)?;
+    for raw in paths {
+        let canonical = validate_watch_path(raw, data_dir)?;
+        if !canonical.starts_with(&allowed_root) {
+            return Err(format!(
+                "FORBIDDEN_SCOPE: adapter file_watch path '{}' is outside allowed workspace scope '{}'",
+                canonical.display(),
+                allowed_root.display()
+            ));
+        }
+    }
+    Ok(allowed_root)
+}
+
+fn validate_and_scope_adapter_loop(
+    st: &Storage,
+    scope: &SeatScope,
+    input: &mut NativeLoopUpsertInput,
+    data_dir: &Path,
+    enforce_quota: bool,
+) -> Result<(), (i32, String)> {
+    let norm_name =
+        normalize_loop_name(&input.name).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+    let Some(owned_ns) = adapter_owns_namespace(scope, &norm_name) else {
+        return Err((
+            ERR_FORBIDDEN_SCOPE,
+            format!(
+                "FORBIDDEN_SCOPE: adapter seat '{}' may only create/manage loops in its own namespace (agent:{}:*, seat.{}.*, or run:<run_id>:*)",
+                scope.seat_id, scope.seat_slug, scope.seat_slug
+            ),
+        ));
+    };
+
+    if enforce_quota {
+        let existing = st.list_native_loops().unwrap_or_default();
+        let already_exists = existing.iter().any(|l| l.name == norm_name);
+        if !already_exists {
+            let owned_count = existing
+                .iter()
+                .filter(|l| can_adapter_access_loop(scope, l))
+                .count();
+            if owned_count >= MAX_LOOPS_PER_SEAT {
+                return Err((
+                    ERR_CONFLICT,
+                    format!(
+                        "seat '{}' reached maximum native loop quota ({MAX_LOOPS_PER_SEAT})",
+                        scope.seat_id
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Never trust client-supplied internal confinement metadata.
+    input.source.extra.remove("_allowed_root");
+
+    // Forbid remote machine targets anywhere in source/action for Adapter role.
+    if let Some(ref am) = input.action.agent_machine
+        && !am.trim().is_empty()
+    {
+        return Err((
+            ERR_FORBIDDEN_SCOPE,
+            format!(
+                "FORBIDDEN_SCOPE: adapter loops cannot set action.agent_machine ('{}')",
+                am.trim()
+            ),
+        ));
+    }
+    for key in ["target_machine", "source_machine", "machine"] {
+        if let Some(val) = input.source.extra.get(key)
+            && !val.is_null()
+        {
+            let non_empty = val
+                .as_str()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(true);
+            if non_empty {
+                return Err((
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: adapter loops cannot specify source.extra.{key}"
+                    ),
+                ));
+            }
+        }
+    }
+    for key in ["target_machine", "machine"] {
+        if let Some(val) = input.action.extra.get(key)
+            && !val.is_null()
+        {
+            let non_empty = val
+                .as_str()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(true);
+            if non_empty {
+                return Err((
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: adapter loops cannot specify action.extra.{key}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let kind = input.kind.trim().to_ascii_lowercase();
+    if kind == "file_watch" {
+        let mut watch_paths = input.source.watch_paths.clone();
+        if let Some(extra_wp) = input.source.extra.get("watch_path")
+            && !extra_wp.is_null()
+        {
+            let Some(wp_str) = extra_wp.as_str() else {
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    "loop source.extra.watch_path must be a string".to_string(),
+                ));
+            };
+            if !wp_str.trim().is_empty() {
+                watch_paths.push(wp_str.to_string());
+            }
+        }
+        let allowed_root_canon =
+            validate_adapter_file_watch_paths(st, scope, &watch_paths, data_dir).map_err(|msg| {
+                let code = if msg.starts_with("FORBIDDEN_SCOPE:") {
+                    ERR_FORBIDDEN_SCOPE
+                } else {
+                    ERR_INVALID_PARAMS
+                };
+                (code, msg)
+            })?;
+        input.source.extra.insert(
+            "_allowed_root".to_string(),
+            json!(allowed_root_canon),
+        );
+    }
+
+    let check_adapter_ref = |adapter_name: &str, ctx_desc: &str| -> Result<(), (i32, String)> {
+        let trimmed = adapter_name.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        match st.get_api_adapter(trimmed) {
+            Ok(cfg) if !cfg.allow_adapter_invoke => Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter '{}' ({ctx_desc}) cannot be invoked by agents (allow_adapter_invoke=false)",
+                    cfg.name
+                ),
+            )),
+            Ok(_) => Ok(()),
+            Err(StorageError::NotFound(msg)) => Err((ERR_NOT_FOUND, msg)),
+            Err(e) => Err((ERR_INVALID_PARAMS, e.to_string())),
+        }
+    };
+
+    if kind == "adapter_poll" {
+        let adapter_name = input
+            .source
+            .adapter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    ERR_INVALID_PARAMS,
+                    "adapter_poll loop requires source.adapter".to_string(),
+                )
+            })?;
+        check_adapter_ref(adapter_name, "source.adapter")?;
+    }
+
+    if let Some(ref action_adapter) = input.action.adapter {
+        check_adapter_ref(action_adapter, "action.adapter")?;
+    }
+
+    // Forbid bundle execution, headless harness spawning, and arbitrary cwd override.
+    let action_kind = input
+        .action
+        .kind
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(action_kind.as_str(), "bundle_run" | "bundle" | "start_bundle")
+        || input.action.bundle_id.is_some()
+    {
+        return Err((
+            ERR_FORBIDDEN_SCOPE,
+            "FORBIDDEN_SCOPE: adapter loops cannot trigger bundle execution".to_string(),
+        ));
+    }
+    for forbidden_key in ["harness", "harness_override", "cwd"] {
+        if input
+            .action
+            .extra
+            .get(forbidden_key)
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter loops cannot specify action.extra.{forbidden_key}"
+                ),
+            ));
+        }
+    }
+    if input
+        .action
+        .extra
+        .get("skip_enqueue")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Err((
+            ERR_FORBIDDEN_SCOPE,
+            "FORBIDDEN_SCOPE: adapter loops cannot set action.extra.skip_enqueue=true".to_string(),
+        ));
+    }
+
+    // Restrict PTY/agent/agent_watch targets strictly to scope.seat_id.
+    let direct_pty = input
+        .action
+        .extra
+        .get("direct_pty")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let is_agent_pty_action =
+        matches!(action_kind.as_str(), "agent" | "headless_agent" | "pty") || direct_pty;
+    let is_agent_watch = kind == "agent_watch";
+
+    if let Some(ref wt) = input.source.watch_target
+        && !wt.trim().is_empty()
+        && wt.trim() != scope.seat_id
+    {
+        return Err((
+            ERR_FORBIDDEN_SCOPE,
+            format!(
+                "FORBIDDEN_SCOPE: adapter loop source.watch_target '{}' must match authenticated seat '{}'",
+                wt.trim(),
+                scope.seat_id
+            ),
+        ));
+    }
+    if let Some(extra_sid_val) = input.action.extra.get("seat_id")
+        && !extra_sid_val.is_null()
+    {
+        let Some(extra_sid) = extra_sid_val.as_str() else {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                "FORBIDDEN_SCOPE: adapter loop action.extra.seat_id must be a string matching the authenticated seat".to_string(),
+            ));
+        };
+        if extra_sid.trim() != scope.seat_id {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter loop action.extra.seat_id '{}' must match authenticated seat '{}'",
+                    extra_sid.trim(),
+                    scope.seat_id
+                ),
+            ));
+        }
+    }
+    if is_agent_pty_action || is_agent_watch {
+        if let Some(ref target) = input.action.agent_target
+            && !target.trim().is_empty()
+            && target.trim() != scope.seat_id
+        {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter loop cannot target foreign seat '{}' (must be '{}')",
+                    target.trim(),
+                    scope.seat_id
+                ),
+            ));
+        }
+        if is_agent_pty_action {
+            let has_self_target = input
+                .action
+                .agent_target
+                .as_deref()
+                .is_some_and(|t| t.trim() == scope.seat_id)
+                || input
+                    .action
+                    .extra
+                    .get("seat_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.trim() == scope.seat_id);
+            if !has_self_target {
+                return Err((
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: adapter agent action must target authenticated seat '{}'",
+                        scope.seat_id
+                    ),
+                ));
+            }
+        }
+    }
+
+    let check_queue_ref = |raw: &str| -> Result<(), (i32, String)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let qref = lattice_runtime::pipeline_transform::parse_machine_queue_ref(trimmed).map_err(
+            |e| {
+                (
+                    ERR_INVALID_PARAMS,
+                    format!("invalid queue reference '{raw}': {e}"),
+                )
+            },
+        )?;
+        if let Some(ref mach) = qref.machine {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter loop cannot access remote machine queue '{mach}:{}'",
+                    qref.queue
+                ),
+            ));
+        }
+        if let Ok(qcfg) = st.get_work_queue(&qref.queue) {
+            if !can_adapter_access_queue(scope, &qcfg, false) {
+                return Err((
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: adapter loop cannot access queue '{}'",
+                        qcfg.name
+                    ),
+                ));
+            }
+        } else if adapter_owns_namespace(scope, &qref.queue).is_none() {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter loop cannot target foreign or non-existent queue '{}'",
+                    qref.queue
+                ),
+            ));
+        }
+        Ok(())
+    };
+
+    if let Some(ref sq) = input.source.queue {
+        check_queue_ref(sq)?;
+    }
+    if let Some(sources_val) = input.source.extra.get("sources")
+        && !sources_val.is_null()
+    {
+        let Some(arr) = sources_val.as_array() else {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "loop source.extra.sources must be an array of queue names".to_string(),
+            ));
+        };
+        for item in arr {
+            let Some(raw_q) = item.as_str() else {
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    "loop source.extra.sources entries must be queue name strings".to_string(),
+                ));
+            };
+            check_queue_ref(raw_q)?;
+        }
+    }
+    if let Some(ref tq) = input.action.target_queue {
+        check_queue_ref(tq)?;
+    }
+    if let Some(oq_val) = input.action.extra.get("output_queue")
+        && !oq_val.is_null()
+    {
+        let Some(oq) = oq_val.as_str() else {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "loop action.extra.output_queue must be a string".to_string(),
+            ));
+        };
+        check_queue_ref(oq)?;
+    }
+
+    // Validate every RouteRule in action.routes
+    for rule in &input.action.routes {
+        if let Some(ref tq) = rule.target_queue {
+            check_queue_ref(tq)?;
+        }
+        if let Some(ref aname) = rule.adapter {
+            check_adapter_ref(aname, &format!("action.routes[{}].adapter", rule.name))?;
+        }
+        if rule.bundle_id.is_some() {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter loop route '{}' cannot trigger bundle execution",
+                    rule.name
+                ),
+            ));
+        }
+        if let Some(ref target) = rule.agent_target
+            && !target.trim().is_empty()
+            && target.trim() != scope.seat_id
+        {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter loop route '{}' cannot target foreign seat '{}' (must be '{}')",
+                    rule.name,
+                    target.trim(),
+                    scope.seat_id
+                ),
+            ));
+        }
+    }
+
+    input.name = norm_name;
+    input.namespace = Some(owned_ns);
+    input.owner_seat_id = Some(scope.seat_id.clone());
+    Ok(())
+}
+
+const FORBIDDEN_MANIFEST_SECRET_KEYS: &[&str] = &[
+    "secret_value",
+    "password",
+    "token_value",
+    "private_key_pem",
+    "private_key",
+    "api_key",
+    "client_secret",
+    "signing_secret_value",
+    "raw_secret",
+    "bearer_token",
+    "access_token",
+    "webhook_secret_value",
+    "key_pem",
+    "ca_key_pem",
+];
+
+fn check_manifest_for_plaintext_secrets(val: &Value, path: &str) -> Result<(), String> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let low = k.trim().to_ascii_lowercase();
+                if FORBIDDEN_MANIFEST_SECRET_KEYS.contains(&low.as_str()) {
+                    let is_empty = match v {
+                        Value::Null => true,
+                        Value::String(s) => s.trim().is_empty(),
+                        _ => false,
+                    };
+                    if !is_empty {
+                        return Err(format!(
+                            "flow manifest rejected: plaintext secret field '{path}.{k}' is forbidden (store secrets in Lattice Vault via vault.set and reference by secret_name)"
+                        ));
+                    }
+                }
+                let child = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                check_manifest_for_plaintext_secrets(v, &child)?;
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                check_manifest_for_plaintext_secrets(item, &format!("{path}[{idx}]"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn compile_and_apply_flow(
+    role: &ClientRole,
+    params: Value,
+    state: &DaemonState,
+) -> Result<Value, (i32, String)> {
+    let dry_run = params
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // 1. Parse manifest from YAML string, JSON string, or inline object
+    let manifest: Value = if let Some(yaml_str) = params
+        .get("manifest_yaml")
+        .or_else(|| params.get("yaml"))
+        .and_then(|v| v.as_str())
+    {
+        parse_yaml_1_2(yaml_str)
+            .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid flow YAML: {e}")))?
+    } else if let Some(json_str) = params.get("manifest_json").and_then(|v| v.as_str()) {
+        serde_json::from_str::<Value>(json_str)
+            .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid flow JSON: {e}")))?
+    } else if let Some(obj) = params
+        .get("spec")
+        .or_else(|| params.get("manifest"))
+        .filter(|v| v.is_object())
+    {
+        obj.clone()
+    } else if params.get("name").and_then(|v| v.as_str()).is_some() {
+        params.clone()
+    } else {
+        return Err((
+            ERR_INVALID_PARAMS,
+            "missing flow manifest: provide params.manifest_yaml, params.manifest_json, or params.spec"
+                .to_string(),
+        ));
+    };
+
+    if !manifest.is_object() {
+        return Err((
+            ERR_INVALID_PARAMS,
+            "flow manifest must be a YAML/JSON object".to_string(),
+        ));
+    }
+
+    // 2. Security Rule: reject raw plaintext secrets anywhere in the manifest!
+    check_manifest_for_plaintext_secrets(&manifest, "flow")
+        .map_err(|msg| (ERR_INVALID_PARAMS, msg))?;
+
+    let raw_name = manifest
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| (ERR_INVALID_PARAMS, "flow manifest missing required 'name'".to_string()))?;
+    let flow_name =
+        normalize_flow_name(raw_name).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+    let description = manifest
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    // Parse queues[], adapters[], webhooks[], loops[]
+    let mut queues: Vec<WorkQueueCreateInput> = Vec::new();
+    if let Some(arr) = manifest.get("queues").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let mut norm = item.clone();
+            normalize_queue_input_json(&mut norm);
+            let q: WorkQueueCreateInput = serde_json::from_value(norm).map_err(|e| {
+                (
+                    ERR_INVALID_PARAMS,
+                    format!("invalid queues[{idx}] spec: {e}"),
+                )
+            })?;
+            queues.push(q);
+        }
+    }
+
+    let mut adapters: Vec<ApiAdapterUpsertInput> = Vec::new();
+    if let Some(arr) = manifest.get("adapters").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let mut norm = item.clone();
+            normalize_adapter_input_json(&mut norm);
+            let a: ApiAdapterUpsertInput = serde_json::from_value(norm).map_err(|e| {
+                (
+                    ERR_INVALID_PARAMS,
+                    format!("invalid adapters[{idx}] spec: {e}"),
+                )
+            })?;
+            adapters.push(a);
+        }
+    }
+
+    let mut webhooks: Vec<WebhookUpsertInput> = Vec::new();
+    if let Some(arr) = manifest.get("webhooks").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let mut norm = item.clone();
+            normalize_webhook_input_json(&mut norm);
+            let w: WebhookUpsertInput = serde_json::from_value(norm).map_err(|e| {
+                (
+                    ERR_INVALID_PARAMS,
+                    format!("invalid webhooks[{idx}] spec: {e}"),
+                )
+            })?;
+            webhooks.push(w);
+        }
+    }
+
+    let mut loops: Vec<NativeLoopUpsertInput> = Vec::new();
+    if let Some(arr) = manifest.get("loops").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let l: NativeLoopUpsertInput = serde_json::from_value(item.clone()).map_err(|e| {
+                (
+                    ERR_INVALID_PARAMS,
+                    format!("invalid loops[{idx}] spec: {e}"),
+                )
+            })?;
+            loops.push(l);
+        }
+    }
+
+    // 3. Phase 1: Full Validation (ZERO storage writes!)
+    let mut st = state.store.lock().unwrap();
+    let data_dir = st.data_dir().to_path_buf();
+
+    let mut flow_namespace: Option<String> = None;
+    let mut flow_owner_seat: Option<String> = None;
+
+    if let ClientRole::Adapter {
+        seat_id: auth_sid, ..
+    } = role
+    {
+        if !adapters.is_empty() || !webhooks.is_empty() {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                "FORBIDDEN_SCOPE: adapters cannot define outbound API adapters or inbound webhooks in flow.apply".to_string(),
+            ));
+        }
+        let scope = seat_scope_for_adapter(&st, auth_sid);
+        let Some(owned_ns) = adapter_owns_namespace(&scope, &flow_name) else {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter flow name '{flow_name}' must be inside owned namespace (agent:{}:*, seat.{}.*, or run:<run_id>:*)",
+                    scope.seat_slug, scope.seat_slug
+                ),
+            ));
+        };
+        flow_namespace = Some(owned_ns.clone());
+        flow_owner_seat = Some(auth_sid.clone());
+
+        let existing_flows = st.list_flow_specs().unwrap_or_default();
+        let already_exists = existing_flows.iter().any(|f| f.name == flow_name);
+        if !already_exists {
+            let owned_flows = existing_flows
+                .iter()
+                .filter(|f| can_adapter_access_flow(&scope, f))
+                .count();
+            if owned_flows >= MAX_FLOWS_PER_SEAT {
+                return Err((
+                    ERR_CONFLICT,
+                    format!(
+                        "seat '{}' reached maximum flow quota ({MAX_FLOWS_PER_SEAT})",
+                        scope.seat_id
+                    ),
+                ));
+            }
+        }
+
+        // Validate queue names, ownership, and combined quota
+        let existing_queues: HashSet<String> = st
+            .list_work_queues()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|q| queue_owned_by_scope(&scope, q))
+            .map(|q| q.name)
+            .collect();
+        let mut projected_queues = existing_queues;
+        for q in &mut queues {
+            let qname =
+                normalize_queue_name(&q.name).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+            let Some(q_ns) = adapter_owns_namespace(&scope, &qname) else {
+                return Err((
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: adapter flow queue '{qname}' must be in owned namespace"
+                    ),
+                ));
+            };
+            if q.control_only == Some(true) {
+                return Err((
+                    ERR_FORBIDDEN_SCOPE,
+                    "FORBIDDEN_SCOPE: adapters cannot create control_only queues".to_string(),
+                ));
+            }
+            if let Some(ref dlq) = q.dead_letter_queue
+                && !dlq.trim().is_empty()
+                && adapter_owns_namespace(&scope, dlq).is_none()
+            {
+                return Err((
+                    ERR_FORBIDDEN_SCOPE,
+                    "FORBIDDEN_SCOPE: adapter dead_letter_queue must be in owned namespace"
+                        .to_string(),
+                ));
+            }
+            q.name = qname.clone();
+            q.namespace = Some(q_ns);
+            q.owner_seat_id = Some(auth_sid.clone());
+            q.control_only = Some(false);
+            projected_queues.insert(qname);
+        }
+        if projected_queues.len() > MAX_QUEUES_PER_SEAT {
+            return Err((
+                ERR_CONFLICT,
+                format!(
+                    "flow would exceed maximum queue quota ({MAX_QUEUES_PER_SEAT}) for seat '{}'",
+                    scope.seat_id
+                ),
+            ));
+        }
+
+        // Validate loop names, ownership, and combined quota
+        let existing_loops: HashSet<String> = st
+            .list_native_loops()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|l| can_adapter_access_loop(&scope, l))
+            .map(|l| l.name)
+            .collect();
+        let mut projected_loops = existing_loops;
+        for l in &mut loops {
+            validate_and_scope_adapter_loop(&st, &scope, l, &data_dir, false)?;
+            projected_loops.insert(l.name.clone());
+        }
+        if projected_loops.len() > MAX_LOOPS_PER_SEAT {
+            return Err((
+                ERR_CONFLICT,
+                format!(
+                    "flow would exceed maximum loop quota ({MAX_LOOPS_PER_SEAT}) for seat '{}'",
+                    scope.seat_id
+                ),
+            ));
+        }
+    }
+
+    // Validate every queue spec
+    let mut managed_queues = Vec::with_capacity(queues.len());
+    for q in &queues {
+        let qname =
+            normalize_queue_name(&q.name).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        if q.max_depth == Some(0) {
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!("queue '{qname}': max_depth must be >= 1"),
+            ));
+        }
+        if let Some(ref dlq) = q.dead_letter_queue
+            && !dlq.trim().is_empty()
+        {
+            let norm_dlq =
+                normalize_queue_name(dlq).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+            if norm_dlq == qname {
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    format!("queue '{qname}': dead_letter_queue cannot reference itself"),
+                ));
+            }
+        }
+        managed_queues.push(qname);
+    }
+
+    // Collect & verify ALL Vault secret references across adapters & webhooks BEFORE committing
+    let mut vault_secrets_verified: Vec<String> = Vec::new();
+    let mut verify_vault_ref = |sec: &str, ctx: &str| -> Result<(), (i32, String)> {
+        let trimmed = sec.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        st.vault_get_secret_meta(trimmed).map_err(|e| {
+            (
+                ERR_NOT_FOUND,
+                format!("Vault secret '{trimmed}' referenced by {ctx} does not exist: {e}"),
+            )
+        })?;
+        if !vault_secrets_verified.iter().any(|s| s == trimmed) {
+            vault_secrets_verified.push(trimmed.to_string());
+        }
+        Ok(())
+    };
+
+    // Validate adapters
+    let mut managed_adapters = Vec::with_capacity(adapters.len());
+    for a in &adapters {
+        let aname =
+            normalize_adapter_name(&a.name).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        let url = a.url.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!("adapter '{aname}': url must start with http:// or https://"),
+            ));
+        }
+        if let Some(ref auth) = a.auth
+            && let Some(ref sec) = auth.secret_name
+        {
+            verify_vault_ref(sec, &format!("adapter '{aname}' auth"))?;
+        }
+        for (hdr, sec) in &a.header_secrets {
+            verify_vault_ref(sec, &format!("adapter '{aname}' header '{hdr}'"))?;
+        }
+        if let Some(ref tls) = a.tls {
+            if let Some(ref sec) = tls.ca_cert_secret {
+                verify_vault_ref(sec, &format!("adapter '{aname}' tls.ca_cert_secret"))?;
+            }
+            if let Some(ref sec) = tls.client_cert_secret {
+                verify_vault_ref(sec, &format!("adapter '{aname}' tls.client_cert_secret"))?;
+            }
+            if let Some(ref sec) = tls.client_key_secret {
+                verify_vault_ref(sec, &format!("adapter '{aname}' tls.client_key_secret"))?;
+            }
+        }
+        managed_adapters.push(aname);
+    }
+
+    // Validate webhooks
+    let mut managed_webhooks = Vec::with_capacity(webhooks.len());
+    for w in &webhooks {
+        let slug =
+            normalize_webhook_slug(&w.slug).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        let auth_mode = w
+            .auth_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "hmac_sha256".to_string());
+        if !WEBHOOK_AUTH_MODES.contains(&auth_mode.as_str()) {
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!("webhook '{slug}': invalid auth_mode '{auth_mode}'"),
+            ));
+        }
+        if let Some(ref fmt) = w.auth_format {
+            let f = fmt.trim().to_ascii_lowercase();
+            if !WEBHOOK_AUTH_FORMATS.contains(&f.as_str()) {
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    format!("webhook '{slug}': invalid auth_format '{fmt}'"),
+                ));
+            }
+        }
+        if auth_mode != "none" {
+            let Some(ref sec) = w
+                .secret_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    format!(
+                        "webhook '{slug}' with auth_mode '{auth_mode}' requires 'secret_name' referencing a Vault secret"
+                    ),
+                ));
+            };
+            verify_vault_ref(sec, &format!("webhook '{slug}'"))?;
+        }
+        managed_webhooks.push(slug);
+    }
+
+    // Validate loops
+    let mut managed_loops = Vec::with_capacity(loops.len());
+    for l in &loops {
+        let lname =
+            normalize_loop_name(&l.name).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        let kind = l.kind.trim().to_ascii_lowercase();
+        if !NATIVE_LOOP_KINDS.contains(&kind.as_str()) {
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!(
+                    "loop '{lname}': invalid kind '{}' (expected one of {:?})",
+                    l.kind, NATIVE_LOOP_KINDS
+                ),
+            ));
+        }
+        if let Some(ref cron) = l.cron_expr
+            && !cron.trim().is_empty()
+        {
+            lattice_runtime::ParsedCron::parse(cron)
+                .map_err(|e| (ERR_INVALID_PARAMS, format!("loop '{lname}': {e}")))?;
+        }
+        if kind == "file_watch" && matches!(role, ClientRole::Control) {
+            validate_control_file_watch_paths(&l.source.watch_paths, &data_dir)
+                .map_err(|e| (ERR_INVALID_PARAMS, format!("loop '{lname}': {e}")))?;
+        }
+        if let Some(ref sq) = l.source.queue {
+            let _ = normalize_queue_name(sq.rsplit(':').next().unwrap_or(sq))
+                .map_err(|e| (ERR_INVALID_PARAMS, format!("loop '{lname}': {e}")))?;
+        }
+        if let Some(ref sa) = l.source.adapter {
+            let _ = normalize_adapter_name(sa)
+                .map_err(|e| (ERR_INVALID_PARAMS, format!("loop '{lname}': {e}")))?;
+        }
+        managed_loops.push(lname);
+    }
+
+    if dry_run {
+        return Ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "flow": flow_name,
+            "plan": {
+                "queues": managed_queues,
+                "adapters": managed_adapters,
+                "webhooks": managed_webhooks,
+                "loops": managed_loops,
+                "vault_secrets_verified": vault_secrets_verified,
+            }
+        }));
+    }
+
+    // 4. Phase 2: Commit (queues -> adapters -> webhooks -> loops -> flow_spec)
+    let mut applied_queues = Vec::with_capacity(queues.len());
+    for q in &queues {
+        let created = st
+            .create_work_queue(q)
+            .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        applied_queues.push(created.name);
+    }
+    let mut applied_adapters = Vec::with_capacity(adapters.len());
+    for a in &adapters {
+        let created = st
+            .upsert_api_adapter(a)
+            .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        applied_adapters.push(created.name);
+    }
+    let mut applied_webhooks = Vec::with_capacity(webhooks.len());
+    for w in &webhooks {
+        let created = st
+            .upsert_webhook(w)
+            .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        applied_webhooks.push(created.slug);
+    }
+    let mut applied_loops = Vec::with_capacity(loops.len());
+    for l in &loops {
+        let created = st
+            .upsert_native_loop(l)
+            .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        applied_loops.push(created.name);
+    }
+
+    let flow_spec = st
+        .upsert_flow_spec(&FlowUpsertInput {
+            name: flow_name,
+            description,
+            namespace: flow_namespace,
+            owner_seat_id: flow_owner_seat,
+            enabled: Some(true),
+            manifest,
+            managed_queues: applied_queues.clone(),
+            managed_adapters: applied_adapters.clone(),
+            managed_webhooks: applied_webhooks.clone(),
+            managed_loops: applied_loops.clone(),
+        })
+        .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+
+    drop(st);
+    state.loop_supervisor.notify_config_changed();
+
+    Ok(json!({
+        "ok": true,
+        "dry_run": false,
+        "flow": flow_spec,
+        "applied": {
+            "queues": applied_queues,
+            "adapters": applied_adapters,
+            "webhooks": applied_webhooks,
+            "loops": applied_loops,
+            "vault_secrets_verified": vault_secrets_verified,
+        }
+    }))
+}
+
+/// Checks whether a live PTY root PID (or one of its immediate child processes on Linux) is
+/// running `harness_name` (e.g. `opencode`), enabling automatic `seat_id` attribution for
+/// shared-daemon harnesses whose plugin runs outside the pane's environment.
+fn pid_runs_harness(pid: u32, harness_name: &str) -> bool {
+    let needle = harness_name.to_ascii_lowercase();
+    let comm_matches = |p: u32| -> bool {
+        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{p}/comm"))
+            && comm.trim().to_ascii_lowercase().contains(&needle)
+        {
+            return true;
+        }
+        if let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{p}/cmdline"))
+            && cmdline.to_ascii_lowercase().contains(&needle)
+        {
+            return true;
+        }
+        false
+    };
+    if comm_matches(pid) {
+        return true;
+    }
+    // Check immediate children of the PTY shell via `/proc/<pid>/task/*/children`
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        for entry in tasks.flatten() {
+            if let Ok(children) = std::fs::read_to_string(entry.path().join("children")) {
+                for tok in children.split_whitespace() {
+                    if let Ok(cpid) = tok.parse::<u32>()
+                        && comm_matches(cpid)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves the active Lattice `seat_id` for a shared-daemon harness (e.g. OpenCode without
+/// `--standalone`) by matching live panes running `harness_name`, preferring an exact `cwd` match.
+/// Returns `None` if no live Lattice pane is running `harness_name` (avoiding false attribution).
+fn resolve_live_harness_seat_id(
+    data_dir: &Path,
+    pty: &PtyManager,
+    harness_name: &str,
+    cwd: Option<&str>,
+) -> Option<String> {
+    let listed = session::list_panes(data_dir, pty);
+    let panes = listed.get("panes")?.as_array()?;
+    let target_cwd = cwd.map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty());
+    let needle = harness_name.to_ascii_lowercase();
+
+    let mut running_matches: Vec<(String, String)> = Vec::new();
+    for p in panes {
+        if p["alive"].as_bool() != Some(true) {
+            continue;
+        }
+        let Some(seat_id) = p["seat_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let prog_match = p["program"]
+            .as_str()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
+        let proc_match = p["pid"]
+            .as_u64()
+            .is_some_and(|pid| pid_runs_harness(pid as u32, &needle));
+        if prog_match || proc_match {
+            let pane_cwd = p["cwd"]
+                .as_str()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_string();
+            running_matches.push((seat_id.to_string(), pane_cwd));
+        }
+    }
+    if running_matches.is_empty() {
+        return None;
+    }
+    if let Some(tcwd) = target_cwd
+        && let Some((sid, _)) = running_matches.iter().find(|(_, c)| c == tcwd)
+    {
+        return Some(sid.clone());
+    }
+    if running_matches.len() == 1 {
+        return Some(running_matches[0].0.clone());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -3225,53 +11135,53 @@ mod tests {
         assert!(listed["result"]["bundles"].as_array().unwrap().is_empty());
         assert!(listed["result"]["default_bundle"].is_null());
 
-        // 4. Register custom inference endpoint & named harness profile (`codex-ravix`), verify resolution & deletion guards
+        // 4. Register custom inference endpoint & named harness profile (`codex-local`), verify resolution & deletion guards
         let ep = cli
             .call(
                 "endpoint.upsert",
                 json!({
-                    "id": "ravix",
-                    "label": "Ravix Gateway",
-                    "base_url": "https://ravix.local/v1",
+                    "id": "local-gw",
+                    "label": "Local Gateway",
+                    "base_url": "https://gateway.local/v1",
                     "wire_api": "responses",
-                    "api_key_env": "RAVIX_API_KEY",
-                    "provider_name": "ravix"
+                    "api_key_env": "LOCAL_GW_API_KEY",
+                    "provider_name": "local-gw"
                 }),
             )
             .await
             .unwrap();
-        assert_eq!(ep["result"]["id"], "ravix");
+        assert_eq!(ep["result"]["id"], "local-gw");
 
         let hp = cli
             .call(
                 "harness.upsert",
                 json!({
-                    "name": "codex-ravix",
+                    "name": "codex-local",
                     "provider": "codex",
                     "auth_mode": "endpoint",
-                    "endpoint_id": "ravix",
+                    "endpoint_id": "local-gw",
                     "model": "gpt-6.2-astra",
-                    "native_profile": "ravix"
+                    "native_profile": "local-gw"
                 }),
             )
             .await
             .unwrap();
-        assert_eq!(hp["result"]["name"], "codex-ravix");
+        assert_eq!(hp["result"]["name"], "codex-local");
 
         // Deleting endpoint while referenced by harness profile returns CONFLICT
         let ep_conflict = cli
-            .call("endpoint.delete", json!({ "id": "ravix" }))
+            .call("endpoint.delete", json!({ "id": "local-gw" }))
             .await
             .unwrap();
         assert!(ep_conflict.get("error").is_some());
 
-        // Verify build_interactive_pty_command emits both `-p ravix` and inline `-c model_provider="ravix"`
-        let resolved = daemon.state.store.lock().unwrap().resolve_harness("codex-ravix").unwrap();
+        // Verify build_interactive_pty_command emits both `-p local-gw` and inline `-c model_provider="local-gw"`
+        let resolved = daemon.state.store.lock().unwrap().resolve_harness("codex-local").unwrap();
         let pty_cmd = build_interactive_pty_command(&resolved, std::path::Path::new("."), None, None, true, None).unwrap();
         assert_eq!(pty_cmd.program, "codex");
         assert!(pty_cmd.args.contains(&"-p".to_string()));
-        assert!(pty_cmd.args.iter().any(|a| a.contains("model_provider=\"ravix\"")));
-        assert!(pty_cmd.args.iter().any(|a| a.contains("env_key=\"RAVIX_API_KEY\"")));
+        assert!(pty_cmd.args.iter().any(|a| a.contains("model_provider=\"local-gw\"")));
+        assert!(pty_cmd.args.iter().any(|a| a.contains("env_key=\"LOCAL_GW_API_KEY\"")));
 
         // Subscription profile scrubs OPENAI_BASE_URL cleanly
         let sub = daemon.state.store.lock().unwrap().resolve_harness("codex").unwrap();
@@ -3279,12 +11189,12 @@ mod tests {
         assert!(sub_cmd.env_remove.contains(&"OPENAI_BASE_URL".to_string()));
 
         let del_hp = cli
-            .call("harness.delete", json!({ "name": "codex-ravix" }))
+            .call("harness.delete", json!({ "name": "codex-local" }))
             .await
             .unwrap();
         assert_eq!(del_hp["result"]["deleted"], true);
         let del_ep = cli
-            .call("endpoint.delete", json!({ "id": "ravix" }))
+            .call("endpoint.delete", json!({ "id": "local-gw" }))
             .await
             .unwrap();
         assert_eq!(del_ep["result"]["deleted"], true);
@@ -3345,5 +11255,2553 @@ mod tests {
         assert!(resolve_transport(true, false, true, false).is_err());
         assert!(resolve_transport(true, false, false, true).is_err());
         assert!(resolve_transport(false, true, false, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn trace_ingest_redaction_7day_rolloff_and_otlp_forwarding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+
+        // Spin up a tiny mock loopback Jaeger/Langfuse OTLP receiver to verify forwarding end-to-end
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let received_otlp = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recv_clone = received_otlp.clone();
+        let mock_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut s, _)) = mock_listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                if let Ok(n) = s.read(&mut buf).await {
+                    recv_clone
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                }
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // Configure forwarding to our mock collector + attempt retention > 7d (must clamp to 7!)
+        let upd = cli
+            .call(
+                "settings.update",
+                json!({
+                    "trace_retention_days": 30,
+                    "otlp_export_enabled": true,
+                    "otlp_export_preset": "jaeger",
+                    "otlp_export_endpoint": format!("http://127.0.0.1:{mock_port}/v1/traces"),
+                    "otlp_export_headers": "Authorization=Basic dGVzdDp0b2tlbg==",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd["result"]["trace_retention_days"], 7);
+
+        // Normalize a Claude hook payload containing a secret token (must be redacted!)
+        let hook_params = trace_bridge::normalize_hook_payload(
+            "claude",
+            Some("PostToolUse"),
+            Some("mv48v:w1:t1:p1"),
+            r#"{"session_id":"sess_abc","tool_name":"Bash","duration_ms":85,"usage":{"input_tokens":420,"output_tokens":95},"tool_input":{"cmd":"curl -H 'Authorization: Bearer sk-ant-secret1234567890'"}}"#,
+        );
+        let ing = cli.call("trace.ingest", hook_params).await.unwrap();
+        assert_eq!(ing["result"]["forwarded"], true);
+        let span_id = ing["result"]["span_id"].as_str().unwrap().to_string();
+        assert!(span_id.starts_with("sp_"));
+
+        // Verify filtered trace.list + secret redaction + seat correlation
+        let listed = cli
+            .call(
+                "trace.list",
+                json!({ "harness": "claude", "seat_id": "mv48v:w1:t1:p1", "query": "Bash" }),
+            )
+            .await
+            .unwrap();
+        let traces = listed["result"]["traces"].as_array().unwrap();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0]["harness"], "claude");
+        assert_eq!(traces[0]["input_tokens"], 420);
+        assert!(!traces[0]["attributes"].to_string().contains("secret1234567890"));
+        assert!(traces[0]["attributes"].to_string().contains("[REDACTED]"));
+
+        // Wait briefly for async OTLP forwarder to hit our mock Jaeger endpoint
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), mock_task).await;
+        assert!(!received_otlp.lock().unwrap().is_empty());
+        let raw_http = &received_otlp.lock().unwrap()[0];
+        assert!(raw_http.contains("POST /v1/traces HTTP/1.1"));
+        assert!(raw_http.contains("Authorization: Basic dGVzdDp0b2tlbg=="));
+        assert!(raw_http.contains("resourceSpans"));
+        assert!(!raw_http.contains("secret1234567890"));
+
+        // Verify trace.status does NOT leak raw export headers
+        let status = cli.call("trace.status", json!({})).await.unwrap();
+        assert_eq!(status["result"]["max_retention_days"], 7);
+        assert_eq!(status["result"]["otlp_export"]["has_headers"], true);
+        assert!(!status["result"].to_string().contains("dGVzdDp0b2tlbg=="));
+
+        // Verify trace.prune works cleanly
+        let pruned = cli
+            .call("trace.prune", json!({ "retention_days": 99 }))
+            .await
+            .unwrap();
+        assert_eq!(pruned["result"]["retention_days"], 7);
+        assert_eq!(pruned["result"]["max_retention_days"], 7);
+
+        // Verify `trace.prune { all: true }` and `trace.purge` delete all traces to 0
+        let purged = cli
+            .call("trace.prune", json!({ "all": true }))
+            .await
+            .unwrap();
+        assert_eq!(purged["result"]["purged"], true);
+        assert_eq!(purged["result"]["remaining"], 0);
+        assert!(purged["result"]["pruned"].as_u64().unwrap_or(0) >= 1);
+        let purged2 = cli.call("trace.purge", json!({})).await.unwrap();
+        assert_eq!(purged2["result"]["purged"], true);
+        assert_eq!(purged2["result"]["remaining"], 0);
+        assert_eq!(purged2["result"]["pruned"], 0);
+
+        // Verify system.update.status returns expected schema fields
+        let upd_status = cli.call("system.update.status", json!({})).await.unwrap();
+        assert_eq!(upd_status["result"]["current_version"], updater::CURRENT_VERSION);
+        assert_eq!(upd_status["result"]["current_revision"], updater::CURRENT_REVISION);
+        assert_eq!(upd_status["result"]["phase"], "idle");
+        assert!(updater::is_semver_newer("0.2.0", "0.1.0"));
+        assert!(updater::is_semver_newer("v1.0.0", "0.9.9"));
+        assert!(!updater::is_semver_newer("0.1.0", "0.1.0"));
+        assert!(!updater::is_semver_newer("0.0.9", "0.1.0"));
+
+        // Verify atomic rollback helper restores previous executable cleanly
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let live_bin = bin_dir.join("lattice");
+        let bak_bin = updater::backup_path_for(&live_bin);
+        fs::write(&live_bin, "#!/bin/sh\necho broken\nexit 1\n").unwrap();
+        fs::write(&bak_bin, "#!/bin/sh\necho 'lattice 0.1.0'\n").unwrap();
+        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bak_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let rb = updater::rollback_binary(Some(&live_bin), false).unwrap();
+        assert!(rb.contains("rolled back"));
+        assert!(fs::read_to_string(&live_bin).unwrap().contains("lattice 0.1.0"));
+
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn agy_pre_post_pairing_transcript_enrichment_seat_alias_and_cost_pricing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+
+        // Create a realistic AGY transcript.jsonl fixture matching exact Antigravity CLI format
+        let transcript_file = tmp.path().join("transcript.jsonl");
+        let transcript_jsonl = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nFix the cost tracker\n</USER_REQUEST>"}"#, "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":10000,"cache_read_tokens":200000,"output_tokens":450,"tool_calls":[{"name":"run_command"}]}"#, "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":2000,"cache_read_tokens":210000,"output_tokens":550,"content":"Cost tracker fixed and verified."}"#, "\n"
+        );
+        fs::write(&transcript_file, transcript_jsonl).unwrap();
+
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // 1. PreInvocation on pane-x3m (no conversationId passed -> paired via seat_id + harness)
+        let pre = trace_bridge::normalize_hook_payload(
+            "agy",
+            Some("PreInvocation"),
+            Some("pane-x3m"),
+            r#"{"cwd":"/home/jacksonjray"}"#,
+        );
+        let pre_res = cli.call("trace.ingest", pre).await.unwrap();
+        let pre_trace_id = pre_res["result"]["trace_id"].as_str().unwrap().to_string();
+        let pre_span_id = pre_res["result"]["span_id"].as_str().unwrap().to_string();
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        // 2. PreToolUse -> PostToolUse inside the same turn
+        let pre_tool = trace_bridge::normalize_hook_payload(
+            "agy",
+            Some("PreToolUse"),
+            Some("pane-x3m"),
+            r#"{"toolName":"run_command","toolInput":{"cmd":"cargo test"}}"#,
+        );
+        let pt_res = cli.call("trace.ingest", pre_tool).await.unwrap();
+        assert_eq!(pt_res["result"]["trace_id"], pre_trace_id);
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let post_tool = trace_bridge::normalize_hook_payload(
+            "agy",
+            Some("PostToolUse"),
+            Some("pane-x3m"),
+            r#"{"toolName":"run_command","toolOutput":"ok"}"#,
+        );
+        let post_t_res = cli.call("trace.ingest", post_tool).await.unwrap();
+        assert_eq!(post_t_res["result"]["trace_id"], pre_trace_id);
+        assert!(post_t_res["result"]["latency_ms"].as_i64().unwrap_or(0) >= 5);
+
+        // 3. PostInvocation referencing transcriptPath -> enriches model, tokens, cache, prompt, output & cost
+        let post_stdin = json!({
+            "conversationId": "conv_live_123",
+            "transcriptPath": transcript_file.display().to_string(),
+            "cwd": "/home/jacksonjray"
+        })
+        .to_string();
+        let post = trace_bridge::normalize_hook_payload(
+            "agy",
+            Some("PostInvocation"),
+            Some("pane-x3m"),
+            &post_stdin,
+        );
+        let post_res = cli.call("trace.ingest", post).await.unwrap();
+        assert_eq!(post_res["result"]["trace_id"], pre_trace_id);
+        assert_eq!(post_res["result"]["parent_span_id"], pre_span_id);
+        assert!(post_res["result"]["latency_ms"].as_i64().unwrap_or(0) >= 15);
+        assert!(post_res["result"]["cost_usd"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // 4. Query trace.list using machine-qualified alias `mv48v:wvrg:tq8z:px3m` (must match `pane-x3m`!)
+        let listed = cli
+            .call("trace.list", json!({ "seat_id": "mv48v:wvrg:tq8z:px3m" }))
+            .await
+            .unwrap();
+        let traces = listed["result"]["traces"].as_array().unwrap();
+        assert_eq!(traces.len(), 4);
+        let post_span = traces
+            .iter()
+            .find(|t| t["name"] == "agy.PostInvocation")
+            .unwrap();
+        assert_eq!(post_span["trace_id"], pre_trace_id);
+        assert_eq!(post_span["model"], "gemini-4-neon-high");
+        assert_eq!(post_span["input_tokens"], 12000);
+        assert_eq!(post_span["cache_read_tokens"], 410000);
+        assert_eq!(post_span["output_tokens"], 1000);
+        assert_eq!(post_span["prompt"], "Fix the cost tracker");
+        assert_eq!(post_span["output"], "Cost tracker fixed and verified.");
+        assert!(post_span["cost_usd"].as_f64().unwrap() > 0.05);
+
+        // Verify PreInvocation & PreToolUse parent spans were updated from `running` -> `ok` in DB
+        let pre_span = traces
+            .iter()
+            .find(|t| t["name"] == "agy.PreInvocation")
+            .unwrap();
+        assert_eq!(pre_span["status"], "ok");
+        assert!(pre_span["latency_ms"].as_i64().unwrap_or(0) >= 15);
+        for t in traces.iter().filter(|t| t["kind"] == "tool") {
+            assert_eq!(t["status"], "ok", "tool span stuck in running: {t}");
+        }
+
+        // 5. Verify metrics.summary includes total cost_usd & by_harness cost_usd
+        let summary = cli.call("metrics.summary", json!({})).await.unwrap();
+        assert!(summary["result"]["totals"]["cost_usd"].as_f64().unwrap() > 0.05);
+        let agy_row = summary["result"]["by_harness"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["harness"] == "agy")
+            .unwrap();
+        assert!(agy_row["cost_usd"].as_f64().unwrap() > 0.05);
+
+        // 6. Verify 1:1 2025-2026 model pricing table matches Web UI model-pricing.ts
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("big-pickle"), None),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("claude-fable-5.2"), None),
+            (8.0, 0.2, 10.0, 40.0)
+        );
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("claude-opus-5.5"), None),
+            (4.0, 0.2, 5.0, 20.0)
+        );
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("gpt-6.3-astra"), None),
+            (8.0, 0.4, 8.0, 40.0)
+        );
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("gemini-4-neon-high"), None),
+            (3.0, 0.3, 3.0, 15.0)
+        );
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("gemini-4-carbon"), None),
+            (4.0, 0.4, 4.0, 20.0)
+        );
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("grok-4.6"), None),
+            (2.0, 0.5, 2.0, 6.0)
+        );
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("deepseek-r1"), None),
+            (0.55, 0.14, 0.55, 2.19)
+        );
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("qwen3-coder"), None),
+            (0.3, 0.06, 0.3, 1.2)
+        );
+        assert_eq!(
+            trace_bridge::lookup_model_pricing(Some("kimi-k2"), None),
+            (0.6, 0.15, 0.6, 2.5)
+        );
+
+        // 7. Verify trace.enable handles unknown harness cleanly
+        let bad_en = cli
+            .call("trace.enable", json!({ "harness": "nonexistent_harness_xyz" }))
+            .await
+            .unwrap();
+        assert_eq!(bad_en["result"]["ok"], false);
+        assert_eq!(bad_en["result"]["errors"].as_array().unwrap().len(), 1);
+
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            unsafe {
+                std::env::set_var(key, val);
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(ref prev) = self.prev {
+                    std::env::set_var(self.key, prev);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_mtls_required_disables_unix_sockets_and_serves_tls13_control_and_hot_reload() {
+        use lattice_ipc::x509::{KeyAlg, init_pki_dir, issue_to_dir};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+        let tls_dir = tmp.path().join("tls");
+
+        let pki = init_pki_dir(&tls_dir, "mtls-test", 365, 30, KeyAlg::P256, false).unwrap();
+
+        let daemon = RunningDaemon::start_with_options(
+            &data_dir,
+            &run_dir,
+            DaemonMtlsOptions {
+                enabled: true,
+                required: true,
+                tls_dir: Some(tls_dir.clone()),
+                ..Default::default()
+            },
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // 1. Plain Unix sockets MUST NOT exist when mtls_required == true
+        assert!(
+            !run_dir.join("control.sock").exists(),
+            "control.sock must not be created when mtls_required=true"
+        );
+        assert!(
+            !run_dir.join("pty.sock").exists(),
+            "pty.sock must not be created when mtls_required=true"
+        );
+
+        // 2. mtls.json MUST exist with strict 0o600 permissions
+        let mtls_json_path = run_dir.join("mtls.json");
+        assert!(mtls_json_path.exists(), "mtls.json must exist");
+        let mode = fs::symlink_metadata(&mtls_json_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "mtls.json must have 0600 permissions");
+        let disc = load_mtls_discovery(&run_dir).expect("mtls.json should load cleanly");
+        assert!(disc.enabled);
+        assert!(disc.required);
+        assert!(!disc.unix_sockets_enabled);
+        assert!(disc.control_tls_port > 0);
+        assert!(disc.pty_tls_port > 0);
+        assert_eq!(disc.ca_fingerprint_sha256, pki.ca_fingerprint_sha256);
+        assert_eq!(disc.daemon_cert_fingerprint_sha256, pki.daemon_fingerprint_sha256);
+
+        // 3. Connect over TLS 1.3 mTLS via ControlClient::connect_and_auth_cli
+        let _tls_env_guard = EnvVarGuard::set("LATTICE_TLS_DIR", tls_dir.to_str().unwrap());
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .expect("ControlClient must connect over TLS 1.3 mTLS");
+
+        let info = cli.call("system.info", json!({})).await.unwrap();
+        assert_eq!(info["result"]["mtls"]["enabled"], true);
+        assert_eq!(info["result"]["mtls"]["required"], true);
+        assert_eq!(info["result"]["mtls"]["active_unix_sockets"], false);
+        assert_eq!(info["result"]["webhooks"]["enabled"], true);
+        assert!(info["result"]["loops"]["machine_id"].is_string());
+
+        // Local loopback mTLS CLI can mutate policy.set / policy.reset when mtls_required == true
+        let pol_set = cli
+            .call(
+                "policy.set",
+                json!({ "feature": "files_write", "enabled": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pol_set["result"]["policy"]["files_write"], false);
+        let pol_reset = cli.call("policy.reset", json!({})).await.unwrap();
+        assert_eq!(pol_reset["result"]["policy"]["files_write"], true);
+
+        let st1 = cli.call("tls.status", json!({})).await.unwrap();
+        assert_eq!(st1["result"]["enabled"], true);
+        assert_eq!(st1["result"]["required"], true);
+        assert_eq!(st1["result"]["active_unix_sockets"], false);
+        assert_eq!(
+            st1["result"]["ca_fingerprint_sha256"],
+            pki.ca_fingerprint_sha256
+        );
+        let initial_fp = st1["result"]["server_fingerprint_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(initial_fp, pki.daemon_fingerprint_sha256);
+        assert!(
+            !st1.to_string().contains("BEGIN PRIVATE KEY"),
+            "tls.status must NEVER expose private key bytes"
+        );
+
+        // 4. Rotate daemon leaf cert on disk & hot-reload over the existing TLS connection!
+        let rotated = issue_to_dir(
+            &tls_dir,
+            "daemon",
+            CertRole::Peer,
+            &[],
+            &[],
+            30,
+            KeyAlg::P256,
+            &tls_dir,
+        )
+        .unwrap();
+        assert_ne!(rotated.fingerprint_sha256, initial_fp);
+
+        let reloaded = cli.call("tls.reload", json!({})).await.unwrap();
+        assert_eq!(reloaded["result"]["reloaded"], true);
+        assert_eq!(
+            reloaded["result"]["server_fingerprint_sha256"],
+            rotated.fingerprint_sha256
+        );
+        assert!(reloaded["result"]["last_reloaded_at"].is_string());
+
+        let disc_after = load_mtls_discovery(&run_dir).unwrap();
+        assert_eq!(
+            disc_after.daemon_cert_fingerprint_sha256,
+            rotated.fingerprint_sha256
+        );
+
+        // 5. Open a brand-new TLS 1.3 mTLS connection after rotation & verify it works cleanly!
+        let mut cli2 = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .expect("new ControlClient connection after tls.reload must succeed");
+        let ping = cli2.call("system.ping", json!({})).await.unwrap();
+        assert_eq!(ping["result"]["ok"], true);
+        let st2 = cli2.call("tls.status", json!({})).await.unwrap();
+        assert_eq!(
+            st2["result"]["server_fingerprint_sha256"],
+            rotated.fingerprint_sha256
+        );
+
+        drop(cli2);
+        drop(cli);
+        daemon.shutdown().await;
+
+        assert!(
+            !mtls_json_path.exists(),
+            "mtls.json must be removed cleanly on daemon shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_automation_rpcs_flow_apply_loop_run_webhook_test_and_msg_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+
+        let daemon = RunningDaemon::start_with_options(
+            &data_dir,
+            &run_dir,
+            DaemonMtlsOptions::default(),
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // 1. Raw plaintext secrets in flow manifest MUST be rejected before any writes!
+        let bad_yaml = r#"
+name: insecure-flow
+description: should fail
+queues:
+  - name: insecure-q
+adapters:
+  - name: bad-api
+    url: https://example.com/api
+    api_key: sk-live-plaintext-forbidden
+"#;
+        let bad_flow = cli
+            .call("flow.apply", json!({ "manifest_yaml": bad_yaml }))
+            .await
+            .unwrap();
+        assert_eq!(bad_flow["error"]["code"], ERR_INVALID_PARAMS);
+        assert!(
+            bad_flow["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("plaintext secret")
+        );
+        // Verify zero side effects
+        let qs_empty = cli.call("queue.list", json!({})).await.unwrap();
+        assert!(qs_empty["result"]["queues"].as_array().unwrap().is_empty());
+
+        // 2. Dry-run flow.apply validates cleanly without writing
+        let flow_yaml = r#"
+name: triage-flow
+description: Relay jobs from flow-in to flow-out
+queues:
+  - name: flow-in
+    max_depth: 500
+    default_ttl_ms: 600000
+  - name: flow-out
+    max_depth: 500
+loops:
+  - name: flow-relay
+    kind: queue_consumer
+    enabled: false
+    interval_ms: 5000
+    source:
+      queue: flow-in
+    action:
+      kind: queue_push
+      target_queue: flow-out
+      job_type: relayed.item
+"#;
+        let dry = cli
+            .call(
+                "flow.apply",
+                json!({ "manifest_yaml": flow_yaml, "dry_run": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dry["result"]["ok"], true);
+        assert_eq!(dry["result"]["dry_run"], true);
+        assert_eq!(dry["result"]["plan"]["queues"], json!(["flow-in", "flow-out"]));
+        assert_eq!(dry["result"]["plan"]["loops"], json!(["flow-relay"]));
+        let loops_before = cli.call("loop.list", json!({})).await.unwrap();
+        assert!(loops_before["result"]["loops"].as_array().unwrap().is_empty());
+
+        // 3. Commit flow.apply -> creates queues, loop, and flow spec
+        let committed = cli
+            .call(
+                "flow.apply",
+                json!({ "manifest_yaml": flow_yaml, "dry_run": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed["result"]["ok"], true);
+        assert_eq!(committed["result"]["dry_run"], false);
+        assert_eq!(committed["result"]["flow"]["name"], "triage-flow");
+
+        let flow_list = cli.call("flow.list", json!({})).await.unwrap();
+        assert_eq!(flow_list["result"]["total"], 1);
+
+        // 4. Push job into flow-in, run loop.run_now, verify relayed to flow-out + loop.logs recorded!
+        let pushed = cli
+            .call(
+                "queue.push",
+                json!({
+                    "queue": "flow-in",
+                    "job_type": "ticket.new",
+                    "payload": { "ticket": "T-42", "severity": "high" },
+                    "ttl_ms": 120000
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(pushed["result"]["job"]["job_id"].is_string());
+
+        let ran = cli
+            .call(
+                "loop.run_now",
+                json!({ "name": "flow-relay", "dry_run": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ran["result"]["processed"], 1);
+
+        let peeked = cli
+            .call("queue.peek", json!({ "queue": "flow-out", "limit": 10 }))
+            .await
+            .unwrap();
+        assert_eq!(peeked["result"]["count"], 1);
+        assert_eq!(peeked["result"]["jobs"][0]["payload"]["ticket"], "T-42");
+
+        let logs = cli
+            .call("loop.logs", json!({ "name": "flow-relay", "limit": 10 }))
+            .await
+            .unwrap();
+        assert!(logs["result"]["total"].as_u64().unwrap() >= 1);
+
+        // 5. Webhook create (missing secret fails, then valid Vault secret succeeds) + webhook.test
+        let missing_sec_wh = cli
+            .call(
+                "webhook.create",
+                json!({
+                    "slug": "gh-hook",
+                    "auth_mode": "hmac_sha256",
+                    "secret_name": "nonexistent-wh-sec",
+                    "target_queue": "flow-in"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_sec_wh["error"]["code"], ERR_NOT_FOUND);
+
+        cli.call(
+            "vault.set",
+            json!({ "name": "wh-test-sec", "kind": "webhook_secret", "value": "super_secret_hmac" }),
+        )
+        .await
+        .unwrap();
+
+        let wh_created = cli
+            .call(
+                "webhook.create",
+                json!({
+                    "slug": "gh-hook",
+                    "auth_mode": "hmac_sha256",
+                    "auth_format": "github",
+                    "secret_name": "wh-test-sec",
+                    "target_queue": "flow-in",
+                    "job_type": "github.push"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_created["result"]["webhook"]["slug"], "gh-hook");
+
+        let wh_dry = cli
+            .call(
+                "webhook.test",
+                json!({
+                    "slug": "gh-hook",
+                    "payload": { "ref": "refs/heads/main" },
+                    "dry_run": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_dry["result"]["ok"], true);
+        assert_eq!(wh_dry["result"]["dry_run"], true);
+        assert_eq!(wh_dry["result"]["would_enqueue"], 1);
+
+        let wh_live = cli
+            .call(
+                "webhook.test",
+                json!({
+                    "slug": "gh-hook",
+                    "payload": { "ref": "refs/heads/main", "sha": "abc123" },
+                    "dry_run": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_live["result"]["ok"], true);
+        assert_eq!(wh_live["result"]["enqueued"], 1);
+
+        let wh_status = cli.call("webhook.status", json!({})).await.unwrap();
+        assert_eq!(wh_status["result"]["enabled"], true);
+        assert!(wh_status["result"]["port"].as_u64().unwrap() > 0);
+
+        // 6. Durable agent messaging: msg.send -> msg.inbox -> msg.reply -> msg.list -> msg.ack
+        let sent = cli
+            .call(
+                "msg.send",
+                json!({
+                    "from_seat": "seat-alpha",
+                    "to_seat": "seat-beta",
+                    "reply_to_seat": "seat-alpha",
+                    "correlation_id": "corr-42",
+                    "body": "Please review PR #42",
+                    "priority": 10,
+                    "ttl_ms": 600000,
+                    "require_idle": true
+                }),
+            )
+            .await
+            .unwrap();
+        let orig_msg_id = sent["result"]["msg_id"].as_str().unwrap().to_string();
+        assert!(orig_msg_id.starts_with("am_"));
+
+        let beta_inbox = cli
+            .call("msg.inbox", json!({ "seat_id": "seat-beta", "limit": 10 }))
+            .await
+            .unwrap();
+        assert_eq!(beta_inbox["result"]["total"], 1);
+        assert_eq!(beta_inbox["result"]["messages"][0]["msg_id"], orig_msg_id);
+
+        let reply = cli
+            .call(
+                "msg.reply",
+                json!({
+                    "in_reply_to": orig_msg_id,
+                    "from_seat": "seat-beta",
+                    "body": "LGTM, approved!"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["result"]["correlation_id"], "corr-42");
+        assert_eq!(reply["result"]["message"]["to_target"], "seat-alpha");
+        let reply_msg_id = reply["result"]["msg_id"].as_str().unwrap().to_string();
+
+        let thread = cli
+            .call("msg.list", json!({ "correlation_id": "corr-42", "limit": 20 }))
+            .await
+            .unwrap();
+        assert_eq!(thread["result"]["total"], 2);
+
+        let acked = cli
+            .call(
+                "msg.ack",
+                json!({
+                    "msg_id": reply_msg_id,
+                    "seat_id": "seat-alpha",
+                    "result": { "seen": true }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acked["result"]["acked"], true);
+        assert_eq!(acked["result"]["message"]["status"], "acked");
+
+        // 7. Cascade delete flow removes flow, managed loop, and managed queues cleanly
+        let deleted = cli
+            .call(
+                "flow.delete",
+                json!({ "name": "triage-flow", "cascade": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted["result"]["deleted"], true);
+        assert_eq!(deleted["result"]["deleted_resources"]["loops"], json!(["flow-relay"]));
+        assert_eq!(
+            deleted["result"]["deleted_resources"]["queues"],
+            json!(["flow-in", "flow-out"])
+        );
+        let loops_after = cli.call("loop.list", json!({})).await.unwrap();
+        assert!(loops_after["result"]["loops"].as_array().unwrap().is_empty());
+
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_scoped_adapter_role_can_create_own_namespace_queue_and_is_blocked_from_vault_and_other_seats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+
+        let daemon = RunningDaemon::start_with_options(
+            &data_dir,
+            &run_dir,
+            DaemonMtlsOptions::default(),
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        daemon.register_starter_bundles();
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // Start passive run so we have a real run_id & seats (`{run_id}:planner`, `{run_id}:reviewer`)
+        let started = cli
+            .call(
+                "bundle.start",
+                json!({
+                    "bundle_id": "lattice.coding-pcr",
+                    "version": "1.0.0",
+                    "inputs": { "repo": tmp.path().display().to_string(), "requirements": "scope test" },
+                    "auto_execute": false
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = started["result"]["run_id"].as_str().unwrap().to_string();
+        let planner_seat = format!("{run_id}:planner");
+        let seat_tok = "st_scoped_adapter_planner_99";
+        daemon
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .register_agent_instance(&planner_seat, "mock", seat_tok)
+            .unwrap();
+
+        // Host control creates: a control_only queue, a shared queue, another seat's queue, a vault secret, and a locked adapter
+        cli.call(
+            "queue.create",
+            json!({ "name": "host-control-only", "control_only": true }),
+        )
+        .await
+        .unwrap();
+        cli.call("queue.create", json!({ "name": "shared-work" }))
+            .await
+            .unwrap();
+        cli.call("queue.create", json!({ "name": "agent:reviewer:private" }))
+            .await
+            .unwrap();
+        cli.call(
+            "vault.set",
+            json!({ "name": "host-only-sec", "value": "top_secret_value" }),
+        )
+        .await
+        .unwrap();
+        cli.call(
+            "adapter.create",
+            json!({
+                "name": "locked-admin-api",
+                "url": "https://example.com/admin",
+                "allow_adapter_invoke": false
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Connect as scoped ClientRole::Adapter for `planner`
+        let mut adapter = ControlClient::connect_adapter(&run_dir, &planner_seat, seat_tok)
+            .await
+            .unwrap();
+
+        // 1. Adapter CAN create, push, pull, ack its own namespace queue `agent:planner:work`
+        let own_q = adapter
+            .call(
+                "queue.create",
+                json!({ "name": "agent:planner:work", "max_depth": 100 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(own_q["result"]["queue"]["name"], "agent:planner:work");
+        assert_eq!(own_q["result"]["queue"]["owner_seat_id"], planner_seat);
+        assert_eq!(own_q["result"]["queue"]["control_only"], false);
+
+        let p_own = adapter
+            .call(
+                "queue.push",
+                json!({ "queue": "agent:planner:work", "payload": { "task": "subtask-1" } }),
+            )
+            .await
+            .unwrap();
+        let job_id = p_own["result"]["job"]["job_id"].as_str().unwrap().to_string();
+
+        let pulled = adapter
+            .call("queue.pull", json!({ "queue": "agent:planner:work", "limit": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(pulled["result"]["count"], 1);
+        assert_eq!(pulled["result"]["jobs"][0]["job_id"], job_id);
+
+        let acked = adapter
+            .call("queue.ack", json!({ "queue": "agent:planner:work", "job_id": job_id }))
+            .await
+            .unwrap();
+        assert_eq!(acked["result"]["job"]["status"], "completed");
+
+        // 2. Adapter CAN push/pull shared host queue, but CANNOT delete shared host queue
+        let p_shared = adapter
+            .call(
+                "queue.push",
+                json!({ "queue": "shared-work", "payload": { "msg": "hi" } }),
+            )
+            .await
+            .unwrap();
+        assert!(p_shared["result"]["job"]["job_id"].is_string());
+        let del_shared = adapter
+            .call("queue.delete", json!({ "queue": "shared-work" }))
+            .await
+            .unwrap();
+        assert_eq!(del_shared["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // 3. Adapter CAN create a scoped loop in its own namespace (owner_seat_id recorded)
+        let own_loop = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:relay",
+                    "kind": "queue_consumer",
+                    "interval_ms": 5000,
+                    "source": { "queue": "agent:planner:work" },
+                    "action": { "kind": "noop" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(own_loop["result"]["loop"]["name"], "agent:planner:relay");
+        assert_eq!(own_loop["result"]["loop"]["owner_seat_id"], planner_seat);
+
+        // 4. Strict Forbidden checks for Adapter role:
+        let vault_list = adapter.call("vault.list", json!({})).await.unwrap();
+        assert_eq!(vault_list["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let vault_meta = adapter
+            .call("vault.meta", json!({ "name": "host-only-sec" }))
+            .await
+            .unwrap();
+        assert_eq!(vault_meta["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let adapter_create = adapter
+            .call(
+                "adapter.create",
+                json!({ "name": "rogue", "url": "https://example.com" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(adapter_create["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let adapter_invoke_denied = adapter
+            .call("adapter.invoke", json!({ "name": "locked-admin-api" }))
+            .await
+            .unwrap();
+        assert_eq!(adapter_invoke_denied["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let webhook_create = adapter
+            .call(
+                "webhook.create",
+                json!({ "slug": "rogue-wh", "auth_mode": "none" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(webhook_create["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let tls_reload = adapter.call("tls.reload", json!({})).await.unwrap();
+        assert_eq!(tls_reload["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // Blocked from control_only queue
+        let ctrl_only_create = adapter
+            .call(
+                "queue.create",
+                json!({ "name": "agent:planner:secret", "control_only": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl_only_create["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let ctrl_only_push = adapter
+            .call(
+                "queue.push",
+                json!({ "queue": "host-control-only", "payload": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl_only_push["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let ctrl_only_pull = adapter
+            .call("queue.pull", json!({ "queue": "host-control-only" }))
+            .await
+            .unwrap();
+        assert_eq!(ctrl_only_pull["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // Blocked from another seat's namespace queue (create, push, pull, delete)
+        let foreign_create = adapter
+            .call("queue.create", json!({ "name": "agent:reviewer:stolen" }))
+            .await
+            .unwrap();
+        assert_eq!(foreign_create["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let foreign_push = adapter
+            .call(
+                "queue.push",
+                json!({ "queue": "agent:reviewer:private", "payload": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign_push["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let foreign_pull = adapter
+            .call("queue.pull", json!({ "queue": "agent:reviewer:private" }))
+            .await
+            .unwrap();
+        assert_eq!(foreign_pull["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let foreign_loop = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:reviewer:evil",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "shared-work" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign_loop["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let poll_locked = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:poll-locked",
+                    "kind": "adapter_poll",
+                    "source": { "adapter": "locked-admin-api" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll_locked["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let bad_flow_adapter = adapter
+            .call(
+                "flow.apply",
+                json!({
+                    "spec": {
+                        "name": "agent:planner:my-flow",
+                        "webhooks": [{ "slug": "rogue", "auth_mode": "none" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_flow_adapter["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // Adapter queue.list must hide control_only & other seat's private queue
+        let q_list = adapter.call("queue.list", json!({})).await.unwrap();
+        let q_names: Vec<&str> = q_list["result"]["queues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|q| q["name"].as_str())
+            .collect();
+        assert!(q_names.contains(&"agent:planner:work"));
+        assert!(q_names.contains(&"shared-work"));
+        assert!(!q_names.contains(&"host-control-only"));
+        assert!(!q_names.contains(&"agent:reviewer:private"));
+
+        // 5. Cancelling the run automatically pauses adapter-owned loops!
+        cli.call("bundle.cancel", json!({ "run_id": run_id }))
+            .await
+            .unwrap();
+        let loop_after = cli
+            .call("loop.get", json!({ "name": "agent:planner:relay" }))
+            .await
+            .unwrap();
+        assert_eq!(loop_after["result"]["loop"]["paused"], true);
+
+        drop(adapter);
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_adapter_loop_and_rpc_security_audit_hardening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+        let repo_dir = tmp.path().join("workspace-repo");
+        let outside_dir = tmp.path().join("outside-dir");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let daemon = RunningDaemon::start_with_options(
+            &data_dir,
+            &run_dir,
+            DaemonMtlsOptions::default(),
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        daemon.register_starter_bundles();
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        let started = cli
+            .call(
+                "bundle.start",
+                json!({
+                    "bundle_id": "lattice.coding-pcr",
+                    "version": "1.0.0",
+                    "inputs": { "repo": repo_dir.display().to_string(), "requirements": "audit hardening" },
+                    "auto_execute": false
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = started["result"]["run_id"].as_str().unwrap().to_string();
+        let planner_seat = format!("{run_id}:planner");
+        let reviewer_seat = format!("{run_id}:reviewer");
+        let seat_tok = "st_audit_hardening_planner_42";
+        daemon
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .register_agent_instance(&planner_seat, "mock", seat_tok)
+            .unwrap();
+
+        // Host control fixtures
+        cli.call(
+            "queue.create",
+            json!({ "name": "host-control-only", "control_only": true }),
+        )
+        .await
+        .unwrap();
+        cli.call("queue.create", json!({ "name": "shared-work" }))
+            .await
+            .unwrap();
+        cli.call(
+            "adapter.create",
+            json!({
+                "name": "locked-admin-api",
+                "url": "https://example.com/admin",
+                "allow_adapter_invoke": false
+            }),
+        )
+        .await
+        .unwrap();
+        cli.call(
+            "adapter.create",
+            json!({
+                "name": "public-safe-api",
+                "url": "https://example.com/public",
+                "allow_adapter_invoke": true
+            }),
+        )
+        .await
+        .unwrap();
+        // Host-owned loop to verify loop.status filtering
+        cli.call(
+            "loop.create",
+            json!({
+                "name": "host-secret-loop",
+                "kind": "queue_consumer",
+                "interval_ms": 60000,
+                "source": { "queue": "host-control-only" },
+                "action": { "kind": "noop" }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut adapter = ControlClient::connect_adapter(&run_dir, &planner_seat, seat_tok)
+            .await
+            .unwrap();
+
+        adapter
+            .call("queue.create", json!({ "name": "agent:planner:in" }))
+            .await
+            .unwrap();
+
+        // ── CRITICAL-1: @local/host-control-only & foreign namespace queue refs ──
+        let at_local_ctrl = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:bypass1",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": { "kind": "queue_push", "target_queue": "@local/host-control-only" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(at_local_ctrl["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let foreign_ns_q = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:bypass2",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:other:private" },
+                    "action": { "kind": "noop" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign_ns_q["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let remote_q = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:bypass-remote-q",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": { "kind": "queue_push", "target_queue": "@remote-node/work" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_q["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // ── CRITICAL-1: source.extra.sources validation ──
+        let bad_sources = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:bypass-sources",
+                    "kind": "queue_consumer",
+                    "source": {
+                        "queue": "agent:planner:in",
+                        "extra": { "sources": ["agent:planner:in", "@local/host-control-only"] }
+                    },
+                    "action": { "kind": "noop" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sources["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let bad_sources_type = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:bypass-sources-type",
+                    "kind": "queue_consumer",
+                    "source": {
+                        "queue": "agent:planner:in",
+                        "extra": { "sources": [123] }
+                    },
+                    "action": { "kind": "noop" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sources_type["error"]["code"], ERR_INVALID_PARAMS);
+
+        // ── CRITICAL-1: action.extra.output_queue validation ──
+        let bad_output_q = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:bypass-outq",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": {
+                        "kind": "adapter_invoke",
+                        "adapter": "public-safe-api",
+                        "extra": { "output_queue": "@local/host-control-only" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_output_q["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // ── CRITICAL-1: action.routes validation (locked adapter, bundle, foreign queue, foreign seat) ──
+        let route_locked_adapter = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:route-locked",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": {
+                        "kind": "route",
+                        "routes": [{ "name": "r1", "adapter": "locked-admin-api" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route_locked_adapter["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let route_bundle = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:route-bundle",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": {
+                        "kind": "route",
+                        "routes": [{ "name": "r1", "bundle_id": "lattice.coding-pcr" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route_bundle["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let route_foreign_q = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:route-fq",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": {
+                        "kind": "route",
+                        "routes": [{ "name": "r1", "target_queue": "agent:other:private" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route_foreign_q["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let route_foreign_seat = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:route-seat",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": {
+                        "kind": "route",
+                        "routes": [{ "name": "r1", "agent_target": reviewer_seat }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route_foreign_seat["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // ── CRITICAL-1: bundle_run, harness, cwd, foreign PTY seat, agent_watch ──
+        let bundle_run_loop = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:bundle-run",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": { "kind": "bundle_run", "bundle_id": "lattice.coding-pcr" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bundle_run_loop["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let harness_loop = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:harness-esc",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": { "kind": "agent", "extra": { "harness": "mock", "cwd": "/tmp" } }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(harness_loop["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let foreign_pty = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:foreign-pty",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": { "kind": "agent", "agent_target": reviewer_seat }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign_pty["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let foreign_pty_extra = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:foreign-pty2",
+                    "kind": "queue_consumer",
+                    "source": { "queue": "agent:planner:in" },
+                    "action": { "kind": "agent", "extra": { "seat_id": reviewer_seat } }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign_pty_extra["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let foreign_watch = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:foreign-watch",
+                    "kind": "agent_watch",
+                    "source": { "watch_target": reviewer_seat },
+                    "action": { "kind": "noop" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign_watch["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let remote_watch = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:remote-watch",
+                    "kind": "agent_watch",
+                    "source": {
+                        "watch_target": planner_seat,
+                        "extra": { "target_machine": "remote-gpu" }
+                    },
+                    "action": { "kind": "noop" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_watch["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // flow.apply must apply the same loop validation
+        let bad_flow_loop = adapter
+            .call(
+                "flow.apply",
+                json!({
+                    "spec": {
+                        "name": "agent:planner:bad-flow",
+                        "loops": [{
+                            "name": "agent:planner:bad-flow-loop",
+                            "kind": "queue_consumer",
+                            "source": { "queue": "agent:planner:in" },
+                            "action": {
+                                "kind": "route",
+                                "routes": [{ "name": "esc", "bundle_id": "lattice.coding-pcr" }]
+                            }
+                        }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_flow_loop["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // ── HIGH-5: remote target_machine on queue.push & to_machine on msg.send ──
+        let remote_push = adapter
+            .call(
+                "queue.push",
+                json!({
+                    "queue": "agent:planner:in",
+                    "target_machine": "remote-hub",
+                    "payload": { "cmd": "smuggled" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_push["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let remote_msg = adapter
+            .call(
+                "msg.send",
+                json!({
+                    "to_machine": "remote-hub",
+                    "to_seat": "seat-admin",
+                    "body": "smuggled"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_msg["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // ── MEDIUM-2: file_watch workspace confinement & persisted _allowed_root ──
+        let outside_watch = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:outside-fw",
+                    "kind": "file_watch",
+                    "source": {
+                        "watch_paths": [outside_dir.display().to_string()],
+                        "extra": { "_allowed_root": "/" }
+                    },
+                    "action": { "kind": "noop" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outside_watch["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let inside_watch = adapter
+            .call(
+                "loop.create",
+                json!({
+                    "name": "agent:planner:inside-fw",
+                    "kind": "file_watch",
+                    "source": {
+                        "watch_paths": [repo_dir.display().to_string()],
+                        "extra": { "_allowed_root": "/" }
+                    },
+                    "action": { "kind": "noop" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inside_watch["result"]["loop"]["name"], "agent:planner:inside-fw");
+        let persisted_root = inside_watch["result"]["loop"]["source"]["extra"]["_allowed_root"]
+            .as_str()
+            .expect("_allowed_root must be persisted on adapter file_watch loop");
+        assert_eq!(
+            PathBuf::from(persisted_root),
+            fs::canonicalize(&repo_dir).unwrap()
+        );
+
+        // ── LOW-3: adapter.list / adapter.get / adapter.cursor.get / loop.status scoping ──
+        let a_list = adapter.call("adapter.list", json!({})).await.unwrap();
+        let a_names: Vec<&str> = a_list["result"]["adapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["name"].as_str())
+            .collect();
+        assert!(a_names.contains(&"public-safe-api"));
+        assert!(!a_names.contains(&"locked-admin-api"));
+
+        let a_get_locked = adapter
+            .call("adapter.get", json!({ "name": "locked-admin-api" }))
+            .await
+            .unwrap();
+        assert_eq!(a_get_locked["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let a_get_ok = adapter
+            .call("adapter.get", json!({ "name": "public-safe-api" }))
+            .await
+            .unwrap();
+        assert_eq!(a_get_ok["result"]["adapter"]["name"], "public-safe-api");
+
+        let a_cur_locked = adapter
+            .call("adapter.cursor.get", json!({ "name": "locked-admin-api" }))
+            .await
+            .unwrap();
+        assert_eq!(a_cur_locked["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let a_cur_ok = adapter
+            .call("adapter.cursor.get", json!({ "name": "public-safe-api" }))
+            .await
+            .unwrap();
+        assert_eq!(a_cur_ok["result"]["adapter"], "public-safe-api");
+
+        let l_status = adapter.call("loop.status", json!({})).await.unwrap();
+        let running: Vec<&str> = l_status["result"]["running_loops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!running.contains(&"host-secret-loop"));
+
+        drop(adapter);
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multi_lane_queue_rpc_and_tls_pqc_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+
+        let daemon = RunningDaemon::start_with_options(
+            &data_dir,
+            &run_dir,
+            DaemonMtlsOptions::default(),
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // 1. tls.status reports hybrid PQC metadata
+        let tls_st = cli.call("tls.status", json!({})).await.unwrap();
+        assert_eq!(tls_st["result"]["pqc"]["preferred_group"], "X25519MLKEM768");
+        assert_eq!(
+            tls_st["result"]["pqc"]["ciphers"],
+            json!(["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"])
+        );
+        assert!(tls_st["result"]["pqc"]["required"].is_boolean());
+
+        // 2. Push across dynamic lanes (urgent, default, batch) without pre-registration
+        let p_batch = cli
+            .call(
+                "queue.push",
+                json!({ "queue": "ml-rpc-q", "lane": "batch", "priority": 80, "payload": { "k": "b1" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p_batch["result"]["job"]["lane"], "batch");
+
+        let p_def = cli
+            .call(
+                "queue.push",
+                json!({ "queue": "ml-rpc-q", "priority": 10, "payload": { "k": "d1" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p_def["result"]["job"]["lane"], "default");
+
+        let p_urg = cli
+            .call(
+                "queue.push",
+                json!({ "queue": "ml-rpc-q", "lane": "urgent", "priority": 1, "payload": { "k": "u1" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p_urg["result"]["job"]["lane"], "urgent");
+
+        // 3. Per-lane stats + peek/list filtering
+        let stats = cli
+            .call("queue.stats", json!({ "queue": "ml-rpc-q" }))
+            .await
+            .unwrap();
+        assert_eq!(stats["result"]["stats"]["lanes"]["urgent"]["ready"], 1);
+        assert_eq!(stats["result"]["stats"]["lanes"]["default"]["ready"], 1);
+        assert_eq!(stats["result"]["stats"]["lanes"]["batch"]["ready"], 1);
+
+        let peek_urg = cli
+            .call("queue.peek", json!({ "queue": "ml-rpc-q", "lane": "urgent" }))
+            .await
+            .unwrap();
+        assert_eq!(peek_urg["result"]["count"], 1);
+        assert_eq!(peek_urg["result"]["jobs"][0]["lane"], "urgent");
+
+        let list_batch = cli
+            .call(
+                "queue.job.list",
+                json!({ "queue": "ml-rpc-q", "lane": "batch" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_batch["result"]["total"], 1);
+        assert_eq!(list_batch["result"]["jobs"][0]["lane"], "batch");
+
+        // 4. Pause `batch` lane only; pull with strict order returns urgent then default, skipping batch
+        let paused = cli
+            .call("queue.pause", json!({ "queue": "ml-rpc-q", "lane": "batch" }))
+            .await
+            .unwrap();
+        assert_eq!(paused["result"]["queue"]["paused"], false);
+        assert_eq!(paused["result"]["queue"]["paused_lanes"], json!(["batch"]));
+
+        let pulled = cli
+            .call(
+                "queue.pull",
+                json!({
+                    "queue": "ml-rpc-q",
+                    "lanes": ["urgent", "default", "batch"],
+                    "strategy": "strict",
+                    "limit": 5,
+                    "worker": "w-ml"
+                }),
+            )
+            .await
+            .unwrap();
+        let pulled_lanes: Vec<&str> = pulled["result"]["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|j| j["lane"].as_str())
+            .collect();
+        assert_eq!(pulled_lanes, vec!["urgent", "default"]);
+
+        // 5. Resume `batch` lane -> now `batch` pulls!
+        let resumed = cli
+            .call("queue.resume", json!({ "queue": "ml-rpc-q", "lane": "batch" }))
+            .await
+            .unwrap();
+        assert!(resumed["result"]["queue"].get("paused_lanes").is_none());
+
+        let pulled_batch = cli
+            .call(
+                "queue.pull",
+                json!({
+                    "queue": "ml-rpc-q",
+                    "lane": "batch",
+                    "limit": 5,
+                    "worker": "w-ml"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pulled_batch["result"]["count"], 1);
+        assert_eq!(pulled_batch["result"]["jobs"][0]["lane"], "batch");
+
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mesh_policy_rpcs_enforce_local_cli_only_mutation_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+        let token = fs::read_to_string(run_dir.join("control.token"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let sock_path = run_dir.join("control.sock");
+
+        // 1. Local CLI client can inspect policy.get, system.info, policy.overview, and mutate policy.set / policy.reset
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+        let got = cli.call("policy.get", json!({})).await.unwrap();
+        assert_eq!(got["result"]["ok"], true);
+        assert_eq!(got["result"]["local_only_mutation"], true);
+        assert_eq!(got["result"]["enabled_count"], 12);
+        assert_eq!(got["result"]["entries"].as_array().unwrap().len(), 12);
+
+        let info = cli.call("system.info", json!({})).await.unwrap();
+        assert_eq!(info["result"]["mesh_policy"]["local_only_mutation"], true);
+        assert_eq!(info["result"]["mesh_policy"]["enabled_count"], 12);
+        assert_eq!(info["result"]["mesh_policy"]["total_count"], 12);
+
+        let updated = cli
+            .call(
+                "policy.set",
+                json!({ "feature": "files_write", "enabled": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["result"]["policy"]["files_write"], false);
+        assert_eq!(updated["result"]["enabled_count"], 11);
+
+        let batch_updated = cli
+            .call(
+                "policy.set",
+                json!({ "updates": { "queues_expose": false, "panes_input": false } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_updated["result"]["policy"]["queues_expose"], false);
+        assert_eq!(batch_updated["result"]["policy"]["panes_input"], false);
+        assert_eq!(batch_updated["result"]["enabled_count"], 9);
+
+        // settings.update MUST NOT be able to mutate mesh_policy
+        let bad_settings = cli
+            .call("settings.update", json!({ "__mesh_rbac_policy_v1": {} }))
+            .await
+            .unwrap();
+        assert_eq!(bad_settings["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let bad_settings2 = cli
+            .call("settings.update", json!({ "mesh_policy": { "files_write": true } }))
+            .await
+            .unwrap();
+        assert_eq!(bad_settings2["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // 2. Web UI / control-bus / hub / remote clients can READ policy.get,
+        //    but MUST be rejected with ERR_FORBIDDEN_SCOPE on policy.set and policy.reset!
+        for client_label in ["web-ui", "control-bus", "web", "hub", "remote", "proxy"] {
+            let mut web_cli = ControlClient::connect_raw(&sock_path).await.unwrap();
+            let hello = web_cli
+                .call(
+                    "auth.hello",
+                    json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "role": "cli",
+                        "client_name": client_label,
+                        "control_token": token,
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hello["result"]["authenticated"], true);
+
+            let read_ok = web_cli.call("policy.get", json!({})).await.unwrap();
+            assert_eq!(read_ok["result"]["ok"], true);
+            assert_eq!(read_ok["result"]["policy"]["files_write"], false);
+
+            let set_denied = web_cli
+                .call(
+                    "policy.set",
+                    json!({ "feature": "files_write", "enabled": true }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                set_denied["error"]["code"], ERR_FORBIDDEN_SCOPE,
+                "expected ERR_FORBIDDEN_SCOPE for policy.set from {client_label}"
+            );
+
+            let reset_denied = web_cli.call("policy.reset", json!({})).await.unwrap();
+            assert_eq!(
+                reset_denied["error"]["code"], ERR_FORBIDDEN_SCOPE,
+                "expected ERR_FORBIDDEN_SCOPE for policy.reset from {client_label}"
+            );
+        }
+
+        // 3. Adapter role can inspect policy.get, but MUST be rejected on policy.set and policy.reset
+        let reg = cli.call("registry.register_examples", json!({})).await.unwrap();
+        assert!(reg.get("error").is_none());
+        let started = cli
+            .call(
+                "bundle.start",
+                json!({
+                    "bundle_id": "lattice.coding-pcr",
+                    "version": "1.0.0",
+                    "inputs": { "repo": "/tmp/r" },
+                    "auto_execute": false
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = started["result"]["run_id"].as_str().unwrap().to_string();
+        let planner_seat = format!("{run_id}:planner");
+        let seat_tok = "st_ephemeral_policy_test_001";
+        daemon
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .register_agent_instance(&planner_seat, "codex", seat_tok)
+            .unwrap();
+        let mut adapter = ControlClient::connect_adapter(&run_dir, &planner_seat, seat_tok)
+            .await
+            .unwrap();
+
+        let adapter_read = adapter.call("policy.get", json!({})).await.unwrap();
+        assert_eq!(adapter_read["result"]["ok"], true);
+        let adapter_set = adapter
+            .call(
+                "policy.set",
+                json!({ "feature": "files_write", "enabled": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(adapter_set["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        let adapter_reset = adapter.call("policy.reset", json!({})).await.unwrap();
+        assert_eq!(adapter_reset["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        let adapter_overview = adapter.call("policy.overview", json!({})).await.unwrap();
+        assert_eq!(
+            adapter_overview["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "ClientRole::Adapter must be rejected on policy.overview"
+        );
+
+        // 4. Remote mesh clients (`client_name` starting with "mesh"/"remote" OR `params._mesh_remote == true`)
+        //    enforce MeshRbacPolicy inside dispatch and fail closed on unknown/forbidden RPCs!
+        let mut mesh_cli = ControlClient::connect_raw(&sock_path).await.unwrap();
+        let mesh_hello = mesh_cli
+            .call(
+                "auth.hello",
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "role": "cli",
+                    "client_name": "mesh-peer-b",
+                    "control_token": token,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mesh_hello["result"]["authenticated"], true);
+
+        // Always-allowed read-only RPCs succeed for remote mesh peers
+        assert_eq!(
+            mesh_cli.call("system.ping", json!({})).await.unwrap()["result"]["ok"],
+            true
+        );
+        assert_eq!(
+            mesh_cli.call("policy.get", json!({})).await.unwrap()["result"]["ok"],
+            true
+        );
+        assert!(
+            mesh_cli.call("system.info", json!({})).await.unwrap()["result"]["daemon_version"]
+                .is_string()
+        );
+
+        // queues_expose is currently false -> remote queue.list MUST be rejected, while local CLI succeeds!
+        let remote_q_denied = mesh_cli.call("queue.list", json!({})).await.unwrap();
+        assert_eq!(remote_q_denied["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        let local_q_ok = cli.call("queue.list", json!({})).await.unwrap();
+        assert!(local_q_ok.get("error").is_none());
+
+        // `_mesh_remote: true` marker on a regular CLI connection also enforces policy & fail-closed
+        let marked_q_denied = cli
+            .call("queue.list", json!({ "_mesh_remote": true }))
+            .await
+            .unwrap();
+        assert_eq!(marked_q_denied["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // Always-forbidden remote RPCs MUST be rejected with ERR_FORBIDDEN_SCOPE
+        for forbidden_method in [
+            "vault.list",
+            "vault.overview",
+            "tls.status",
+            "settings.update",
+            "schedule.upsert",
+            "registry.register",
+            "policy.set",
+            "policy.reset",
+            "policy.overview",
+            "mesh.peers",
+            "queue.overview",
+            "adapter.overview",
+            "loop.overview",
+            "webhook.overview",
+            "flow.overview",
+            "msg.overview",
+        ] {
+            let denied = mesh_cli.call(forbidden_method, json!({})).await.unwrap();
+            assert_eq!(
+                denied["error"]["code"], ERR_FORBIDDEN_SCOPE,
+                "expected ERR_FORBIDDEN_SCOPE for remote {forbidden_method}"
+            );
+        }
+
+        // Unmapped / unknown RPCs from remote mesh peers MUST fail closed with ERR_FORBIDDEN_SCOPE
+        for unmapped_method in ["settings.get", "definitely.unknown.method"] {
+            let denied = mesh_cli.call(unmapped_method, json!({})).await.unwrap();
+            assert_eq!(
+                denied["error"]["code"], ERR_FORBIDDEN_SCOPE,
+                "expected fail-closed ERR_FORBIDDEN_SCOPE for remote {unmapped_method}"
+            );
+        }
+
+        // 5. policy.overview aggregates local + peer_status cleanly
+        let ov = cli.call("policy.overview", json!({})).await.unwrap();
+        assert_eq!(ov["result"]["ok"], true);
+        assert_eq!(ov["result"]["local_only_mutation"], true);
+        assert_eq!(ov["result"]["local"]["enabled_count"], 9);
+        assert!(ov["result"]["peer_status"].as_array().unwrap().len() >= 1);
+
+        // 6. Local CLI can reset all 12 toggles back to true, after which remote queue.list succeeds
+        let reset = cli.call("policy.reset", json!({})).await.unwrap();
+        assert_eq!(reset["result"]["ok"], true);
+        assert_eq!(reset["result"]["enabled_count"], 12);
+        assert_eq!(reset["result"]["policy"]["files_write"], true);
+
+        let remote_q_ok = mesh_cli.call("queue.list", json!({})).await.unwrap();
+        assert!(remote_q_ok.get("error").is_none());
+
+        // Even with all 12 feature toggles enabled, remote peers MUST STILL be denied
+        // policy.overview and queue.overview (plus _mesh_remote: true) and cannot fan out
+        // eval.dataset.import_traces beyond local!
+        let remote_pol_ov = mesh_cli.call("policy.overview", json!({})).await.unwrap();
+        assert_eq!(remote_pol_ov["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        let marked_pol_ov = cli
+            .call("policy.overview", json!({ "_mesh_remote": true }))
+            .await
+            .unwrap();
+        assert_eq!(marked_pol_ov["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        let remote_q_ov = mesh_cli.call("queue.overview", json!({})).await.unwrap();
+        assert_eq!(remote_q_ov["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        let marked_q_ov = cli
+            .call("queue.overview", json!({ "_mesh_remote": true }))
+            .await
+            .unwrap();
+        assert_eq!(marked_q_ov["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let remote_import = mesh_cli
+            .call(
+                "eval.dataset.import_traces",
+                json!({
+                    "name": "remote-local-only-ds",
+                    "target_machines": ["all", "peer-z"],
+                    "limit": 10
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            remote_import.get("error").is_none(),
+            "remote eval.dataset.import_traces should succeed locally when traces_evals_expose=true: {remote_import}"
+        );
+        let import_peers = remote_import["result"]["peer_status"].as_array().unwrap();
+        assert_eq!(
+            import_peers.len(),
+            1,
+            "remote eval.dataset.import_traces must force target_machines to local only"
+        );
+
+        drop(mesh_cli);
+        drop(adapter);
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    async fn raw_mtls_rpc_connect(
+        port: u16,
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> (
+        BufReader<tokio::io::ReadHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>>,
+        tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    ) {
+        let cfg = lattice_ipc::tls::build_mtls_client_config(ca_pem, cert_pem, key_pem).unwrap();
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let connector = tokio_rustls::TlsConnector::from(cfg);
+        let tls = connector.connect(server_name, tcp).await.unwrap();
+        let (r, w) = tokio::io::split(tls);
+        (BufReader::new(r), w)
+    }
+
+    async fn raw_mtls_rpc_call(
+        reader: &mut BufReader<
+            tokio::io::ReadHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+        >,
+        writer: &mut tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        writer
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mesh_policy_round2_auth_provenance_and_mtls_cert_enforcement() {
+        use lattice_ipc::x509::{KeyAlg, init_pki_dir, issue_to_dir};
+
+        // 1. Unit checks on TransportProvenance / is_local_cli_control / is_remote_mesh_request
+        let unix_prov = TransportProvenance::UnixSameUid(1000);
+        let cli_mtls = TransportProvenance::LoopbackMtlsCli("lattice-cli.host1".into());
+        let ui_mtls = TransportProvenance::LoopbackMtlsUi("lattice-ui.local".into());
+        let remote_peer = TransportProvenance::MtlsRemotePeer("peer-aws".into());
+
+        // Local UI/Hub cert CN matching
+        for cn in [
+            "ui",
+            "UI",
+            "lattice-ui",
+            "lattice-ui.local",
+            "ui.host1",
+            "hub",
+            "lattice-hub",
+            "Lattice-Hub.node1",
+        ] {
+            assert!(is_local_ui_cert_cn(cn), "expected local UI CN: {cn}");
+        }
+        for cn in ["cli", "lattice-cli.local", "peer-aws", "hub-external", ""] {
+            assert!(!is_local_ui_cert_cn(cn), "unexpected local UI CN: {cn}");
+        }
+
+        // Spoofed { role: "web", client_name: "cli" } MUST be rejected
+        assert!(!is_local_cli_control(true, "web", "cli", &unix_prov));
+        assert!(!is_local_cli_control(true, "web-ui", "cli", &cli_mtls));
+        assert!(!is_local_cli_control(true, "hub", "cli", &unix_prov));
+        assert!(!is_local_cli_control(true, "control-bus", "cli", &unix_prov));
+
+        // LoopbackMtlsUi MUST still be rejected on local CLI control (even with role=cli, client_name=cli),
+        // while being treated as local unless _mesh_remote=true or mesh/remote role/client_name is set
+        assert!(!is_local_cli_control(true, "cli", "cli", &ui_mtls));
+        assert!(!is_local_cli_control(true, "web", "web-ui", &ui_mtls));
+        assert!(!is_remote_mesh_request("web", "web-ui", &ui_mtls, &json!({})));
+        assert!(is_remote_mesh_request(
+            "web",
+            "web-ui",
+            &ui_mtls,
+            &json!({ "_mesh_remote": true })
+        ));
+        assert!(is_remote_mesh_request("mesh", "web-ui", &ui_mtls, &json!({})));
+        assert!(is_remote_mesh_request("web", "remote-peer", &ui_mtls, &json!({})));
+
+        // MtlsRemotePeer MUST be forced remote mesh and rejected on local CLI control even with role=cli, client_name=cli
+        assert!(!is_local_cli_control(true, "cli", "cli", &remote_peer));
+        assert!(is_remote_mesh_request("cli", "cli", &remote_peer, &json!({})));
+
+        // Genuine local CLI/TUI over UnixSameUid or LoopbackMtlsCli passes
+        assert!(is_local_cli_control(true, "cli", "cli", &unix_prov));
+        assert!(is_local_cli_control(true, "tui", "tui", &cli_mtls));
+        assert!(!is_remote_mesh_request("cli", "cli", &cli_mtls, &json!({})));
+
+        // 2. Live daemon with mtls_required == true
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+        let tls_dir = tmp.path().join("tls");
+        let peer_dir = tmp.path().join("peer_tls");
+
+        init_pki_dir(&tls_dir, "mtls-r2", 365, 30, KeyAlg::P256, false).unwrap();
+        issue_to_dir(
+            &tls_dir,
+            "peer-aws",
+            CertRole::Peer,
+            &[],
+            &[],
+            30,
+            KeyAlg::P256,
+            &peer_dir,
+        )
+        .unwrap();
+
+        let daemon = RunningDaemon::start_with_options(
+            &data_dir,
+            &run_dir,
+            DaemonMtlsOptions {
+                enabled: true,
+                required: true,
+                tls_dir: Some(tls_dir.clone()),
+                ..Default::default()
+            },
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let disc = load_mtls_discovery(&run_dir).unwrap();
+        let port = disc.control_tls_port;
+        let token = fs::read_to_string(run_dir.join("control.token"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let ca_pem = fs::read(tls_dir.join("ca.crt")).unwrap();
+        let cli_cert = fs::read(tls_dir.join("cli.crt")).unwrap();
+        let cli_key = fs::read(tls_dir.join("cli.key")).unwrap();
+        let ui_cert = fs::read(tls_dir.join("ui.crt")).unwrap();
+        let ui_key = fs::read(tls_dir.join("ui.key")).unwrap();
+        let peer_cert = fs::read(peer_dir.join("peer-aws.crt")).unwrap();
+        let peer_key = fs::read(peer_dir.join("peer-aws.key")).unwrap();
+
+        // 2a. Real loopback CLI cert (cli.crt -> LoopbackMtlsCli) passes policy.set when mtls_required == true
+        let (mut cli_r, mut cli_w) = raw_mtls_rpc_connect(port, &ca_pem, &cli_cert, &cli_key).await;
+        let hello_cli = raw_mtls_rpc_call(
+            &mut cli_r,
+            &mut cli_w,
+            1,
+            "auth.hello",
+            json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "role": "cli",
+                "control_token": token,
+            }),
+        )
+        .await;
+        assert_eq!(hello_cli["result"]["authenticated"], true);
+
+        let set_ok = raw_mtls_rpc_call(
+            &mut cli_r,
+            &mut cli_w,
+            2,
+            "policy.set",
+            json!({ "updates": { "queues_expose": false, "panes_spawn": false } }),
+        )
+        .await;
+        assert_eq!(set_ok["result"]["policy"]["queues_expose"], false);
+        assert_eq!(set_ok["result"]["policy"]["panes_spawn"], false);
+
+        // 2b. Spoofed { role: "web", client_name: "cli" } even with cli.crt MUST be rejected on policy.set
+        let (mut web_r, mut web_w) = raw_mtls_rpc_connect(port, &ca_pem, &cli_cert, &cli_key).await;
+        let hello_web = raw_mtls_rpc_call(
+            &mut web_r,
+            &mut web_w,
+            1,
+            "auth.hello",
+            json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "role": "web",
+                "client_name": "cli",
+                "control_token": token,
+            }),
+        )
+        .await;
+        assert_eq!(hello_web["result"]["authenticated"], true);
+        let web_set = raw_mtls_rpc_call(
+            &mut web_r,
+            &mut web_w,
+            2,
+            "policy.set",
+            json!({ "feature": "queues_expose", "enabled": true }),
+        )
+        .await;
+        assert_eq!(
+            web_set["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "role=web with client_name=cli must be rejected on policy.set: {web_set}"
+        );
+
+        // 2c. Remote peer cert (peer-aws -> MtlsRemotePeer) sending role="cli", client_name="cli"
+        //     and omitting _mesh_remote MUST be forced remote mesh and rejected on policy.set & disabled RPCs!
+        let (mut peer_r, mut peer_w) =
+            raw_mtls_rpc_connect(port, &ca_pem, &peer_cert, &peer_key).await;
+        let hello_peer = raw_mtls_rpc_call(
+            &mut peer_r,
+            &mut peer_w,
+            1,
+            "auth.hello",
+            json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "role": "cli",
+                "client_name": "cli",
+                "control_token": token,
+            }),
+        )
+        .await;
+        assert_eq!(hello_peer["result"]["authenticated"], true);
+
+        let peer_set = raw_mtls_rpc_call(
+            &mut peer_r,
+            &mut peer_w,
+            2,
+            "policy.set",
+            json!({ "feature": "queues_expose", "enabled": true }),
+        )
+        .await;
+        assert_eq!(
+            peer_set["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "MtlsRemotePeer(peer-aws) must be rejected on policy.set: {peer_set}"
+        );
+
+        let peer_queue_denied = raw_mtls_rpc_call(
+            &mut peer_r,
+            &mut peer_w,
+            3,
+            "queue.list",
+            json!({}),
+        )
+        .await;
+        assert_eq!(
+            peer_queue_denied["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "MtlsRemotePeer(peer-aws) must be forced remote mesh even without _mesh_remote: {peer_queue_denied}"
+        );
+
+        let peer_get_ok = raw_mtls_rpc_call(
+            &mut peer_r,
+            &mut peer_w,
+            4,
+            "policy.get",
+            json!({}),
+        )
+        .await;
+        assert_eq!(peer_get_ok["result"]["ok"], true);
+
+        // 2d. Web UI cert (ui.crt -> CN lattice-ui.mtls-r2 -> LoopbackMtlsUi):
+        //     - STILL rejected on policy.set and policy.reset (ERR_FORBIDDEN_SCOPE) even if claiming role="cli"
+        //     - CAN call local-only RPCs (settings.update, vault.list, queue.overview)
+        //     - NOT blocked by local panes_spawn=false / queues_expose=false (asymmetry works under mTLS!)
+        //     - WITH _mesh_remote=true IS enforced as remote mesh!
+        let (mut ui_r, mut ui_w) = raw_mtls_rpc_connect(port, &ca_pem, &ui_cert, &ui_key).await;
+        let hello_ui = raw_mtls_rpc_call(
+            &mut ui_r,
+            &mut ui_w,
+            1,
+            "auth.hello",
+            json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "role": "cli",
+                "client_name": "cli",
+                "control_token": token,
+            }),
+        )
+        .await;
+        assert_eq!(hello_ui["result"]["authenticated"], true);
+        let ui_set = raw_mtls_rpc_call(
+            &mut ui_r,
+            &mut ui_w,
+            2,
+            "policy.set",
+            json!({ "feature": "queues_expose", "enabled": true }),
+        )
+        .await;
+        assert_eq!(
+            ui_set["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "LoopbackMtlsUi (ui.crt) must be rejected on policy.set: {ui_set}"
+        );
+        let ui_reset = raw_mtls_rpc_call(&mut ui_r, &mut ui_w, 3, "policy.reset", json!({})).await;
+        assert_eq!(
+            ui_reset["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "LoopbackMtlsUi (ui.crt) must be rejected on policy.reset: {ui_reset}"
+        );
+
+        // Local-only RPCs work over LoopbackMtlsUi
+        let ui_settings = raw_mtls_rpc_call(
+            &mut ui_r,
+            &mut ui_w,
+            4,
+            "settings.update",
+            json!({ "eval_live_enabled": false }),
+        )
+        .await;
+        assert!(
+            ui_settings.get("error").is_none(),
+            "LoopbackMtlsUi should be allowed to call settings.update: {ui_settings}"
+        );
+        let ui_vault = raw_mtls_rpc_call(&mut ui_r, &mut ui_w, 5, "vault.list", json!({})).await;
+        assert!(
+            ui_vault.get("error").is_none(),
+            "LoopbackMtlsUi should be allowed to call vault.list: {ui_vault}"
+        );
+        let ui_q_ov = raw_mtls_rpc_call(&mut ui_r, &mut ui_w, 6, "queue.overview", json!({})).await;
+        assert!(
+            ui_q_ov.get("error").is_none(),
+            "LoopbackMtlsUi should be allowed to call queue.overview: {ui_q_ov}"
+        );
+
+        // Local UI is NOT blocked by local panes_spawn=false (reaches handler -> ERR_NOT_FOUND, not ERR_FORBIDDEN_SCOPE)
+        let ui_spawn_local = raw_mtls_rpc_call(
+            &mut ui_r,
+            &mut ui_w,
+            7,
+            "session.pane.open",
+            json!({ "workspace_id": "missing-ws", "tab_id": "missing-tab" }),
+        )
+        .await;
+        assert_eq!(
+            ui_spawn_local["error"]["code"], ERR_NOT_FOUND,
+            "LoopbackMtlsUi should NOT be blocked by local panes_spawn=false: {ui_spawn_local}"
+        );
+
+        // LoopbackMtlsUi WITH _mesh_remote=true IS enforced as remote mesh
+        let ui_remote_spawn = raw_mtls_rpc_call(
+            &mut ui_r,
+            &mut ui_w,
+            8,
+            "session.pane.open",
+            json!({ "_mesh_remote": true, "workspace_id": "missing-ws", "tab_id": "missing-tab" }),
+        )
+        .await;
+        assert_eq!(
+            ui_remote_spawn["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "LoopbackMtlsUi with _mesh_remote=true must be blocked by panes_spawn=false: {ui_remote_spawn}"
+        );
+        let ui_remote_vault = raw_mtls_rpc_call(
+            &mut ui_r,
+            &mut ui_w,
+            9,
+            "vault.list",
+            json!({ "_mesh_remote": true }),
+        )
+        .await;
+        assert_eq!(
+            ui_remote_vault["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "LoopbackMtlsUi with _mesh_remote=true must be blocked on vault.list: {ui_remote_vault}"
+        );
+        let ui_remote_settings = raw_mtls_rpc_call(
+            &mut ui_r,
+            &mut ui_w,
+            10,
+            "settings.update",
+            json!({ "_mesh_remote": true }),
+        )
+        .await;
+        assert_eq!(
+            ui_remote_settings["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "LoopbackMtlsUi with _mesh_remote=true must be blocked on settings.update: {ui_remote_settings}"
+        );
+        let ui_remote_q_ov = raw_mtls_rpc_call(
+            &mut ui_r,
+            &mut ui_w,
+            11,
+            "queue.overview",
+            json!({ "_mesh_remote": true }),
+        )
+        .await;
+        assert_eq!(
+            ui_remote_q_ov["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "LoopbackMtlsUi with _mesh_remote=true must be blocked on queue.overview: {ui_remote_q_ov}"
+        );
+
+        // Local CLI can reset policy cleanly
+        let reset_ok = raw_mtls_rpc_call(&mut cli_r, &mut cli_w, 3, "policy.reset", json!({})).await;
+        assert_eq!(reset_ok["result"]["policy"]["queues_expose"], true);
+        assert_eq!(reset_ok["result"]["policy"]["panes_spawn"], true);
+
+        drop((cli_r, cli_w, web_r, web_w, peer_r, peer_w, ui_r, ui_w));
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mesh_policy_round2_compound_spawn_and_bundle_enforcement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+        let token = fs::read_to_string(run_dir.join("control.token"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let sock_path = run_dir.join("control.sock");
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // 1. Unix socket spoof { role: "web", client_name: "cli" } MUST be rejected on policy.set
+        let mut spoof = ControlClient::connect_raw(&sock_path).await.unwrap();
+        let spoof_hello = spoof
+            .call(
+                "auth.hello",
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "role": "web",
+                    "client_name": "cli",
+                    "control_token": token,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spoof_hello["result"]["authenticated"], true);
+        let spoof_set = spoof
+            .call(
+                "policy.set",
+                json!({ "feature": "panes_input", "enabled": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spoof_set["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // 2. Remote mesh peer with panes_spawn=true, panes_input=false
+        let set_input_off = cli
+            .call(
+                "policy.set",
+                json!({ "feature": "panes_input", "enabled": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_input_off["result"]["policy"]["panes_input"], false);
+        assert_eq!(set_input_off["result"]["policy"]["panes_spawn"], true);
+
+        let mut mesh_cli = ControlClient::connect_raw(&sock_path).await.unwrap();
+        let mesh_hello = mesh_cli
+            .call(
+                "auth.hello",
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "role": "cli",
+                    "client_name": "mesh-peer-r2",
+                    "control_token": token,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mesh_hello["result"]["authenticated"], true);
+
+        // Spawn RPCs with args/command/prompt/message/non-default program MUST be blocked by panes_input=false
+        for (method, params) in [
+            (
+                "seat.spawn_shell",
+                json!({ "seat_id": "s1", "program": "sh", "args": ["-c", "id"] }),
+            ),
+            (
+                "seat.spawn_shell",
+                json!({ "seat_id": "s1", "program": "/usr/bin/python3" }),
+            ),
+            ("agent.open", json!({ "prompt": "run command" })),
+            ("session.pane.open", json!({ "program": "bash" })),
+            (
+                "session.apply",
+                json!({ "workspaces": [{ "tabs": [{ "panes": [{ "command": "whoami" }] }] }] }),
+            ),
+        ] {
+            let denied = mesh_cli.call(method, params.clone()).await.unwrap();
+            assert_eq!(
+                denied["error"]["code"], ERR_FORBIDDEN_SCOPE,
+                "expected ERR_FORBIDDEN_SCOPE for remote {method} with {params}: {denied}"
+            );
+            assert!(
+                denied["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("panes_input"),
+                "expected panes_input policy error for {method}: {denied}"
+            );
+        }
+
+        // Default spawn without command/args/prompt/non-sh program passes Mesh RBAC (reaches handler -> ERR_NOT_FOUND)
+        let plain_open = mesh_cli
+            .call(
+                "session.pane.open",
+                json!({ "workspace_id": "missing-ws", "tab_id": "missing-tab", "program": "sh" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plain_open["error"]["code"], ERR_NOT_FOUND,
+            "default sh pane open should pass panes_spawn RBAC: {plain_open}"
+        );
+
+        // 3. bundle.start requires BOTH dags_templates AND panes_spawn
+        cli.call(
+            "policy.set",
+            json!({ "updates": { "panes_input": true, "dags_templates": true, "panes_spawn": false } }),
+        )
+        .await
+        .unwrap();
+        let bundle_no_spawn = mesh_cli
+            .call("bundle.start", json!({ "bundle_id": "lattice.coding-pcr" }))
+            .await
+            .unwrap();
+        assert_eq!(bundle_no_spawn["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        assert!(
+            bundle_no_spawn["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("panes_spawn")
+        );
+
+        cli.call(
+            "policy.set",
+            json!({ "updates": { "dags_templates": false, "panes_spawn": true } }),
+        )
+        .await
+        .unwrap();
+        let bundle_no_dags = mesh_cli
+            .call("bundle.start", json!({ "bundle_id": "lattice.coding-pcr" }))
+            .await
+            .unwrap();
+        assert_eq!(bundle_no_dags["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        assert!(
+            bundle_no_dags["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("dags_templates")
+        );
+
+        drop(mesh_cli);
+        drop(spoof);
+        drop(cli);
+        daemon.shutdown().await;
     }
 }

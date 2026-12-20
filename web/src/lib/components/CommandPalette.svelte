@@ -77,6 +77,14 @@
 				run: () => lattice.toggleTheme()
 			},
 			{
+				id: 'act-traces',
+				label: 'Open Trace Viewer',
+				hint: 'traces / otlp / langfuse / jaeger',
+				group: 'Actions',
+				icon: 'workspace',
+				run: () => lattice.openTraceModal()
+			},
+			{
 				id: 'act-settings',
 				label: 'Settings',
 				hint: 'Ctrl+Shift+,',
@@ -123,6 +131,14 @@
 				group: 'Settings',
 				icon: 'tunnel',
 				run: () => lattice.openSettings('environments')
+			},
+			{
+				id: 'act-settings-mesh-policies',
+				label: 'Settings: Mesh Policies (read-only)',
+				hint: 'rbac / security / peers',
+				group: 'Settings',
+				icon: 'tunnel',
+				run: () => lattice.openSettings('mesh-policies')
 			}
 		];
 

@@ -1,13 +1,22 @@
+pub mod pqc;
+pub mod tls;
+pub mod x509;
+
 use std::env;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use lattice_core::terminal::{DirtyRow, ScreenSnapshot, TerminalCell, TerminalColor};
+use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::net::{TcpStream, UnixStream};
+use tokio_rustls::TlsConnector;
 
 pub const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PTY_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -116,6 +125,13 @@ impl PtyFrame {
     }
 
     pub async fn read_from<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Self, IpcError> {
+        Self::read_from_capped(reader, MAX_PTY_PAYLOAD_BYTES).await
+    }
+
+    pub async fn read_from_capped<R: AsyncReadExt + Unpin>(
+        reader: &mut R,
+        max_payload_bytes: usize,
+    ) -> Result<Self, IpcError> {
         let mut hdr = [0u8; PTY_HEADER_LEN];
         match reader.read_exact(&mut hdr).await {
             Ok(_) => {}
@@ -134,7 +150,8 @@ impl PtyFrame {
         let flags = u16::from_be_bytes([hdr[4], hdr[5]]);
         let stream_id = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
         let len = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-        if len > MAX_PTY_PAYLOAD_BYTES {
+        let cap = max_payload_bytes.min(MAX_PTY_PAYLOAD_BYTES);
+        if len > cap {
             return Err(IpcError::PayloadTooLarge(len));
         }
         let mut payload = vec![0u8; len];
@@ -146,6 +163,11 @@ impl PtyFrame {
             payload,
         })
     }
+}
+
+/// Constant-time byte slice comparison (prevents timing side-channels on tokens/hashes).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    lattice_core::constant_time_eq(a, b)
 }
 
 // ============================================================================
@@ -224,12 +246,19 @@ pub fn encode_row_binary(cells: &[TerminalCell], out: &mut Vec<u8>) {
     }
 }
 
+const MAX_BINARY_SCREEN_COLS: usize = 512;
+const MAX_BINARY_SCREEN_ROWS: usize = 256;
+
 fn decode_row_binary(buf: &[u8], pos: &mut usize) -> Option<Vec<TerminalCell>> {
     if *pos + 2 > buf.len() {
         return None;
     }
     let count = u16::from_be_bytes([buf[*pos], buf[*pos + 1]]) as usize;
     *pos += 2;
+    let remaining = buf.len().saturating_sub(*pos);
+    if count > MAX_BINARY_SCREEN_COLS || count > remaining {
+        return None;
+    }
     let mut row = Vec::with_capacity(count);
     for _ in 0..count {
         let head = *buf.get(*pos)?;
@@ -294,6 +323,9 @@ pub fn decode_screen_snapshot_binary(buf: &[u8]) -> Option<ScreenSnapshot> {
     let cursor_y = u16::from_be_bytes([buf[6], buf[7]]);
     let num_rows = u16::from_be_bytes([buf[8], buf[9]]) as usize;
     let mut pos = 10;
+    if num_rows > MAX_BINARY_SCREEN_ROWS || num_rows > (buf.len().saturating_sub(pos)) / 2 {
+        return None;
+    }
     let mut grid = Vec::with_capacity(num_rows);
     for _ in 0..num_rows {
         grid.push(decode_row_binary(buf, &mut pos)?);
@@ -345,6 +377,9 @@ pub fn decode_screen_diff_binary(buf: &[u8]) -> Option<ScreenDiffPacket> {
     let cursor_y = u16::from_be_bytes([buf[6], buf[7]]);
     let count = u16::from_be_bytes([buf[8], buf[9]]) as usize;
     let mut pos = 10;
+    if count > MAX_BINARY_SCREEN_ROWS || count > (buf.len().saturating_sub(pos)) / 4 {
+        return None;
+    }
     let mut dirty_rows = Vec::with_capacity(count);
     for _ in 0..count {
         if pos + 2 > buf.len() {
@@ -409,9 +444,141 @@ pub fn verify_same_user_peer(stream: &UnixStream) -> Result<u32, IpcError> {
     Ok(cred.uid())
 }
 
+/// Unified local IPC stream supporting either same-user Unix domain sockets or strict TLS 1.3 mTLS over loopback TCP.
+pub enum IpcStream {
+    Unix(UnixStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl IpcStream {
+    pub fn into_split(self) -> (tokio::io::ReadHalf<Self>, tokio::io::WriteHalf<Self>) {
+        tokio::io::split(self)
+    }
+}
+
+impl AsyncRead for IpcStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            IpcStream::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            IpcStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for IpcStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            IpcStream::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            IpcStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            IpcStream::Unix(s) => Pin::new(s).poll_flush(cx),
+            IpcStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            IpcStream::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            IpcStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+fn ipc_perm_err(msg: impl Into<String>) -> IpcError {
+    IpcError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        msg.into(),
+    ))
+}
+
+async fn connect_mtls_loopback_with_triplet(
+    port: u16,
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<IpcStream, IpcError> {
+    let cfg = tls::build_mtls_client_config(ca_pem, cert_pem, key_pem).map_err(ipc_perm_err)?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .map_err(|_| IpcError::Timeout(5_000))??;
+    let _ = tcp.set_nodelay(true);
+    let server_name = ServerName::try_from("localhost").map_err(|e| ipc_perm_err(e.to_string()))?;
+    let connector = TlsConnector::from(cfg);
+    let tls_stream =
+        tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| IpcError::Timeout(5_000))??;
+    Ok(IpcStream::Tls(Box::new(tls_stream)))
+}
+
+async fn connect_ipc_endpoint(
+    runtime_dir: &Path,
+    sock_name: &str,
+    role_stem: &str,
+    port_of: fn(&tls::MtlsDiscovery) -> u16,
+) -> Result<IpcStream, IpcError> {
+    let disc = tls::load_mtls_discovery(runtime_dir);
+    let env_required = tls::mtls_env_required();
+    let env_enabled = tls::mtls_env_enabled();
+    let disc_requires_mtls = disc
+        .as_ref()
+        .is_some_and(|d| d.required || !d.unix_sockets_enabled);
+
+    if env_required || disc_requires_mtls {
+        let Some(d) = disc.as_ref().filter(|d| d.enabled && port_of(d) > 0) else {
+            return Err(ipc_perm_err(
+                "mTLS is required, but daemon mtls.json is missing, disabled, or has port 0",
+            ));
+        };
+        let (ca, cert, key) =
+            tls::load_client_pem_triplet(None, role_stem).map_err(ipc_perm_err)?;
+        return connect_mtls_loopback_with_triplet(port_of(d), &ca, &cert, &key).await;
+    }
+
+    if env_enabled {
+        let Some(d) = disc.as_ref().filter(|d| d.enabled && port_of(d) > 0) else {
+            return Err(ipc_perm_err(
+                "LATTICE_MTLS=1 is set, but daemon is not advertising an active mTLS endpoint in mtls.json",
+            ));
+        };
+        let (ca, cert, key) =
+            tls::load_client_pem_triplet(None, role_stem).map_err(ipc_perm_err)?;
+        return connect_mtls_loopback_with_triplet(port_of(d), &ca, &cert, &key).await;
+    }
+
+    if let Some(d) = disc.as_ref().filter(|d| d.enabled && port_of(d) > 0)
+        && let Ok((ca, cert, key)) = tls::load_client_pem_triplet(None, role_stem)
+    {
+        return connect_mtls_loopback_with_triplet(port_of(d), &ca, &cert, &key).await;
+    }
+
+    let sock_path = runtime_dir.join(sock_name);
+    let stream = UnixStream::connect(&sock_path).await?;
+    verify_same_user_peer(&stream)?;
+    Ok(IpcStream::Unix(stream))
+}
+
+/// Connects to the daemon PTY binary stream using the fail-closed mTLS / Unix socket decision matrix.
+pub async fn connect_pty_stream(runtime_dir: &Path) -> Result<IpcStream, IpcError> {
+    connect_ipc_endpoint(runtime_dir, "pty.sock", "cli", |d| d.pty_tls_port).await
+}
+
 pub struct ControlClient {
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    writer: tokio::net::unix::OwnedWriteHalf,
+    reader: BufReader<tokio::io::ReadHalf<IpcStream>>,
+    writer: tokio::io::WriteHalf<IpcStream>,
     next_id: u64,
 }
 
@@ -420,10 +587,11 @@ impl ControlClient {
         runtime_dir: &Path,
         role: &str,
     ) -> Result<Self, IpcError> {
-        let sock_path = runtime_dir.join("control.sock");
         let token_path = runtime_dir.join("control.token");
         let token = std::fs::read_to_string(&token_path)?.trim().to_string();
-        let stream = UnixStream::connect(&sock_path).await?;
+        let stream =
+            connect_ipc_endpoint(runtime_dir, "control.sock", role, |d| d.control_tls_port)
+                .await?;
         let (r, w) = stream.into_split();
         let mut client = Self {
             reader: BufReader::new(r),
@@ -454,8 +622,9 @@ impl ControlClient {
         seat_id: &str,
         seat_token: &str,
     ) -> Result<Self, IpcError> {
-        let sock_path = runtime_dir.join("control.sock");
-        let stream = UnixStream::connect(&sock_path).await?;
+        let stream =
+            connect_ipc_endpoint(runtime_dir, "control.sock", "cli", |d| d.control_tls_port)
+                .await?;
         let (r, w) = stream.into_split();
         let mut client = Self {
             reader: BufReader::new(r),
@@ -484,7 +653,7 @@ impl ControlClient {
 
     pub async fn connect_raw(sock_path: &Path) -> Result<Self, IpcError> {
         let stream = UnixStream::connect(sock_path).await?;
-        let (r, w) = stream.into_split();
+        let (r, w) = IpcStream::Unix(stream).into_split();
         Ok(Self {
             reader: BufReader::new(r),
             writer: w,
@@ -522,11 +691,23 @@ impl ControlClient {
             self.writer.write_all(line.as_bytes()).await?;
             self.writer.flush().await?;
 
-            let mut resp_line = String::new();
-            let n = self.reader.read_line(&mut resp_line).await?;
+            let mut resp_bytes = Vec::new();
+            let n = (&mut self.reader)
+                .take((MAX_JSONRPC_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut resp_bytes)
+                .await?;
             if n == 0 {
                 return Err(IpcError::Closed);
             }
+            if resp_bytes.len() > MAX_JSONRPC_LINE_BYTES {
+                return Err(IpcError::PayloadTooLarge(resp_bytes.len()));
+            }
+            let resp_line = String::from_utf8(resp_bytes).map_err(|e| {
+                IpcError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e.to_string(),
+                ))
+            })?;
             Ok(serde_json::from_str(&resp_line)?)
         })
         .await
@@ -571,9 +752,19 @@ fn live_runtime_dir() -> Option<PathBuf> {
     {
         candidates.push(PathBuf::from(xdg).join("lattice"));
     }
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("control.sock").exists())
+    candidates.into_iter().find(|dir| {
+        if dir.join("control.sock").exists() {
+            return true;
+        }
+        if let Some(disc) = tls::load_mtls_discovery(dir)
+            && disc.enabled
+            && disc.control_tls_port > 0
+        {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, disc.control_tls_port));
+            return std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok();
+        }
+        false
+    })
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -684,6 +875,384 @@ mod tests {
             bin_diff.len() < 300,
             "single-row diff too large: {} bytes",
             bin_diff.len()
+        );
+    }
+
+    #[test]
+    fn x509_p256_and_ed25519_pki_init_inspect_validate_and_issue_to_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        use x509::{
+            CertRole, KeyAlg, generate_ca, init_pki_dir, inspect_cert_pem, issue_leaf,
+            issue_to_dir, validate_mtls_bundle,
+        };
+
+        for alg in [KeyAlg::P256, KeyAlg::Ed25519] {
+            let ca = generate_ca("Lattice Test CA", 3650, alg).unwrap();
+            let ca_meta = inspect_cert_pem(&ca.cert_pem).unwrap();
+            assert!(ca_meta.is_ca);
+            assert!(!ca_meta.expired);
+            assert_eq!(ca_meta.subject_cn, "Lattice Test CA");
+            assert_eq!(ca_meta.fingerprint_sha256, ca.fingerprint_sha256);
+            validate_mtls_bundle(&ca.cert_pem, &ca.cert_pem, &ca.key_pem, CertRole::Ca).unwrap();
+
+            let srv = issue_leaf(
+                &ca.cert_pem,
+                &ca.key_pem,
+                "lattice-daemon.test",
+                CertRole::Server,
+                &["daemon.internal".to_string()],
+                &["10.0.0.5".parse().unwrap()],
+                365,
+                alg,
+            )
+            .unwrap();
+            let srv_meta =
+                validate_mtls_bundle(&ca.cert_pem, &srv.cert_pem, &srv.key_pem, CertRole::Server)
+                    .unwrap();
+            assert!(!srv_meta.is_ca);
+            assert_eq!(srv_meta.subject_cn, "lattice-daemon.test");
+
+            let cli = issue_leaf(
+                &ca.cert_pem,
+                &ca.key_pem,
+                "lattice-cli.test",
+                CertRole::Client,
+                &[],
+                &[],
+                365,
+                alg,
+            )
+            .unwrap();
+            let cli_meta =
+                validate_mtls_bundle(&ca.cert_pem, &cli.cert_pem, &cli.key_pem, CertRole::Client)
+                    .unwrap();
+            assert!(!cli_meta.is_ca);
+            assert_eq!(cli_meta.subject_cn, "lattice-cli.test");
+
+            let peer = issue_leaf(
+                &ca.cert_pem,
+                &ca.key_pem,
+                "lattice-ui.test",
+                CertRole::Peer,
+                &[],
+                &[],
+                365,
+                alg,
+            )
+            .unwrap();
+            validate_mtls_bundle(&ca.cert_pem, &peer.cert_pem, &peer.key_pem, CertRole::Peer)
+                .unwrap();
+
+            // Key mismatch must fail validate_mtls_bundle
+            assert!(
+                validate_mtls_bundle(&ca.cert_pem, &srv.cert_pem, &cli.key_pem, CertRole::Server)
+                    .is_err()
+            );
+
+            // init_pki_dir + issue_to_dir
+            let tmp = tempfile::tempdir().unwrap();
+            let pki_dir = tmp.path().join("pki");
+            let res = init_pki_dir(&pki_dir, "node-1", 3650, 365, alg, false).unwrap();
+            assert_eq!(res.files.len(), 8);
+            assert_eq!(
+                std::fs::metadata(&pki_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(pki_dir.join("ca.key"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            // Re-init without force must fail
+            assert!(init_pki_dir(&pki_dir, "node-1", 3650, 365, alg, false).is_err());
+
+            // issue_to_dir must copy ca.crt + write peer cert/key, NEVER ca.key
+            let out_dir = tmp.path().join("remote-peer");
+            let issued = issue_to_dir(
+                &pki_dir,
+                "worker-a",
+                CertRole::Client,
+                &[],
+                &[],
+                90,
+                alg,
+                &out_dir,
+            )
+            .unwrap();
+            assert!(out_dir.join("ca.crt").exists());
+            assert!(out_dir.join("worker-a.crt").exists());
+            assert!(out_dir.join("worker-a.key").exists());
+            assert!(
+                !out_dir.join("ca.key").exists(),
+                "issue_to_dir MUST NEVER copy ca.key!"
+            );
+            assert_eq!(issued.subject_cn, "worker-a");
+        }
+    }
+
+    #[tokio::test]
+    async fn tls13_mtls_loopback_handshake_wrong_ca_and_no_client_cert_rejection() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+        use x509::{CertRole, KeyAlg, generate_ca, issue_leaf};
+
+        for alg in [KeyAlg::P256, KeyAlg::Ed25519] {
+            let ca_a = generate_ca("Lattice CA A", 365, alg).unwrap();
+            let srv_a = issue_leaf(
+                &ca_a.cert_pem,
+                &ca_a.key_pem,
+                "daemon.a",
+                CertRole::Peer,
+                &[],
+                &[],
+                30,
+                alg,
+            )
+            .unwrap();
+            let cli_a = issue_leaf(
+                &ca_a.cert_pem,
+                &ca_a.key_pem,
+                "cli.a",
+                CertRole::Client,
+                &[],
+                &[],
+                30,
+                alg,
+            )
+            .unwrap();
+
+            let ca_b = generate_ca("Lattice CA B", 365, alg).unwrap();
+            let cli_b = issue_leaf(
+                &ca_b.cert_pem,
+                &ca_b.key_pem,
+                "cli.b",
+                CertRole::Client,
+                &[],
+                &[],
+                30,
+                alg,
+            )
+            .unwrap();
+
+            let server_cfg = tls::build_mtls_server_config(
+                ca_a.cert_pem.as_bytes(),
+                srv_a.cert_pem.as_bytes(),
+                srv_a.key_pem.as_bytes(),
+            )
+            .unwrap();
+            let acceptor = TlsAcceptor::from(server_cfg);
+
+            // 1. Valid TLS 1.3 mTLS loopback handshake
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acc_ok = acceptor.clone();
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut stream = acc_ok.accept(tcp).await.unwrap();
+                assert_eq!(
+                    stream.get_ref().1.protocol_version(),
+                    Some(rustls::ProtocolVersion::TLSv1_3)
+                );
+                let mut buf = [0u8; 4];
+                stream.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                stream.write_all(b"pong").await.unwrap();
+                stream.flush().await.unwrap();
+            });
+
+            let cli_cfg = tls::build_mtls_client_config(
+                ca_a.cert_pem.as_bytes(),
+                cli_a.cert_pem.as_bytes(),
+                cli_a.key_pem.as_bytes(),
+            )
+            .unwrap();
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut client_stream = TlsConnector::from(cli_cfg)
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            assert_eq!(
+                client_stream.get_ref().1.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            client_stream.write_all(b"ping").await.unwrap();
+            client_stream.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            client_stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong");
+            server_task.await.unwrap();
+
+            // 2. Wrong-CA client certificate MUST be rejected by server
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acc_bad_ca = acceptor.clone();
+            let server_reject = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                acc_bad_ca.accept(tcp).await.is_err()
+            });
+            // Client trusts CA A (so it accepts server A), but presents cert signed by CA B
+            let bad_cli_cfg = tls::build_mtls_client_config(
+                ca_a.cert_pem.as_bytes(),
+                cli_b.cert_pem.as_bytes(),
+                cli_b.key_pem.as_bytes(),
+            )
+            .unwrap();
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let cli_res = TlsConnector::from(bad_cli_cfg)
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await;
+            if let Ok(mut s) = cli_res {
+                // In TLS 1.3, client finishes handshake before server sends CertificateVerify alert;
+                // reading from the stream observes the server's alert!
+                let mut b = [0u8; 1];
+                assert!(s.read(&mut b).await.is_err() || s.read(&mut b).await.unwrap() == 0);
+            }
+            assert!(
+                server_reject.await.unwrap(),
+                "server MUST reject client signed by untrusted CA"
+            );
+
+            // 3. Client WITHOUT client certificate MUST be rejected by server
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acc_no_cert = acceptor.clone();
+            let server_reject_nocert = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                acc_no_cert.accept(tcp).await.is_err()
+            });
+            let mut roots = rustls::RootCertStore::empty();
+            use rustls_pki_types::pem::PemObject;
+            for c in rustls_pki_types::CertificateDer::pem_slice_iter(ca_a.cert_pem.as_bytes()) {
+                roots.add(c.unwrap()).unwrap();
+            }
+            let provider = tls::ring_crypto_provider();
+            let no_cert_cfg = Arc::new(
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            );
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let no_cert_res = TlsConnector::from(no_cert_cfg)
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await;
+            if let Ok(mut s) = no_cert_res {
+                let mut b = [0u8; 1];
+                assert!(s.read(&mut b).await.is_err() || s.read(&mut b).await.unwrap() == 0);
+            }
+            assert!(
+                server_reject_nocert.await.unwrap(),
+                "server MUST reject client without a client certificate"
+            );
+
+            // 4. TLS 1.2-only client MUST be rejected by strict TLS 1.3 server
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acc_tls12 = acceptor.clone();
+            let server_reject_tls12 = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                acc_tls12.accept(tcp).await.is_err()
+            });
+            let mut roots12 = rustls::RootCertStore::empty();
+            for c in rustls_pki_types::CertificateDer::pem_slice_iter(ca_a.cert_pem.as_bytes()) {
+                roots12.add(c.unwrap()).unwrap();
+            }
+            let certs12: Vec<_> =
+                rustls_pki_types::CertificateDer::pem_slice_iter(cli_a.cert_pem.as_bytes())
+                    .map(|c| c.unwrap())
+                    .collect();
+            let key12 =
+                rustls_pki_types::PrivateKeyDer::from_pem_slice(cli_a.key_pem.as_bytes()).unwrap();
+            let tls12_cfg = Arc::new(
+                rustls::ClientConfig::builder_with_provider(tls::ring_crypto_provider())
+                    .with_protocol_versions(&[&rustls::version::TLS12])
+                    .unwrap()
+                    .with_root_certificates(roots12)
+                    .with_client_auth_cert(certs12, key12)
+                    .unwrap(),
+            );
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls12_res = TlsConnector::from(tls12_cfg)
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await;
+            assert!(
+                tls12_res.is_err(),
+                "TLS 1.2 client MUST be rejected by TLS 1.3-only server"
+            );
+            assert!(
+                server_reject_tls12.await.unwrap(),
+                "server MUST reject TLS 1.2 handshake"
+            );
+        }
+    }
+
+    #[test]
+    fn mtls_discovery_roundtrip_and_symlink_rejection() {
+        use std::os::unix::fs::PermissionsExt;
+        use tls::{MtlsDiscovery, load_mtls_discovery, remove_mtls_discovery, write_mtls_discovery};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let disc = MtlsDiscovery {
+            version: 1,
+            enabled: true,
+            required: false,
+            pqc_required: false,
+            min_tls_version: "1.3".to_string(),
+            bind: "127.0.0.1".to_string(),
+            control_tls_port: 41234,
+            pty_tls_port: 41235,
+            web_mtls_port: Some(8443),
+            unix_sockets_enabled: true,
+            ca_fingerprint_sha256: "a".repeat(64),
+            daemon_cert_fingerprint_sha256: "b".repeat(64),
+            daemon_cert_not_after: "2030-01-01T00:00:00Z".to_string(),
+            pid: 12345,
+            updated_at: "2026-12-20T00:00:00Z".to_string(),
+        };
+
+        write_mtls_discovery(tmp.path(), &disc).unwrap();
+        let mode = std::fs::metadata(tmp.path().join("mtls.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let loaded = load_mtls_discovery(tmp.path()).unwrap();
+        assert_eq!(loaded, disc);
+
+        // Verify `pqc_required: true` round-trips and legacy JSON without `pqc_required` defaults to false.
+        let pqc_disc = MtlsDiscovery {
+            pqc_required: true,
+            ..disc.clone()
+        };
+        write_mtls_discovery(tmp.path(), &pqc_disc).unwrap();
+        assert_eq!(load_mtls_discovery(tmp.path()).unwrap(), pqc_disc);
+
+        let mut legacy_val = serde_json::to_value(&pqc_disc).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("pqc_required");
+        let legacy_parsed: MtlsDiscovery = serde_json::from_value(legacy_val).unwrap();
+        assert!(!legacy_parsed.pqc_required);
+
+        remove_mtls_discovery(tmp.path());
+        assert!(load_mtls_discovery(tmp.path()).is_none());
+
+        // Symlink rejection on mtls.json
+        let target = tmp.path().join("target.json");
+        std::fs::write(&target, serde_json::to_vec(&disc).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, tmp.path().join("mtls.json")).unwrap();
+        assert!(
+            load_mtls_discovery(tmp.path()).is_none(),
+            "load_mtls_discovery must reject symlinks"
+        );
+        assert!(
+            write_mtls_discovery(tmp.path(), &disc).is_err(),
+            "write_mtls_discovery must reject symlinks"
         );
     }
 }

@@ -39,7 +39,15 @@ test('default Lattice port is 3478 for listening and remote connections', () => 
 test('saved settings change the listen and remote ports; PORT env wins over saved settings', () => {
 	withTempSettings(() => {
 		writeNetworkSettings({ listen_port: 4100, default_remote_port: 4200 })
-		assert.deepEqual(readNetworkSettings(), { listen_port: 4100, default_remote_port: 4200 })
+		assert.deepEqual(readNetworkSettings(), {
+			listen_port: 4100,
+			default_remote_port: 4200,
+			auto_remove_offline_enabled: true,
+			auto_remove_offline_hours: 96
+		})
+		writeNetworkSettings({ auto_remove_offline_enabled: false, auto_remove_offline_hours: 168 })
+		assert.equal(readNetworkSettings().auto_remove_offline_enabled, false)
+		assert.equal(readNetworkSettings().auto_remove_offline_hours, 168)
 		assert.equal(resolveListenPort(), 4100)
 		assert.equal(defaultRemotePort(), 4200)
 		process.env.PORT = '5000'

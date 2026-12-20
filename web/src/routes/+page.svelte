@@ -5,16 +5,19 @@
 	import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
 	import PromptDialog from '$lib/components/PromptDialog.svelte';
+	import SecretPromptModal from '$lib/components/SecretPromptModal.svelte';
 	import Toast from '$lib/components/Toast.svelte';
 	import AgentNotifications from '$lib/components/AgentNotifications.svelte';
 	import type { Tab, WorkspaceItem } from '$lib/types';
 	import { attachViewportTracker } from '$lib/terminal/viewport';
 	import { lattice } from '$lib/state/lattice.svelte';
 	import { latticeSettings } from '$lib/state/settings.svelte';
+	import { matchAppShortcut } from '$lib/shortcuts';
 
 	let activeDragHandle = $state<string | null>(null);
 	let splitDragging = $state(false);
 	let sidebarAnimating = $state(false);
+	let sidebarPeeking = $state(false);
 	let sidebarAnimTimer: ReturnType<typeof setTimeout> | null = null;
 
 	function toggleSidebarAnimated() {
@@ -122,14 +125,7 @@
 	}
 
 	function handleGlobalKeydown(e: KeyboardEvent) {
-		if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === ',') {
-			e.preventDefault();
-			if (lattice.settingsModalOpen) lattice.closeSettings();
-			else lattice.openSettings('appearance');
-		} else if ((e.ctrlKey || e.metaKey) && (e.key === '.' || e.key.toLowerCase() === 'k')) {
-			e.preventDefault();
-			lattice.paletteOpen = !lattice.paletteOpen;
-		} else if (e.key === 'Escape') {
+		if (e.key === 'Escape') {
 			const hadOverlay = Boolean(
 				lattice.contextMenu ||
 					lattice.promptDialog ||
@@ -138,6 +134,7 @@
 					lattice.managingComputerId ||
 					lattice.devicesModalOpen ||
 					lattice.watchModalOpen ||
+					lattice.traceModalOpen ||
 					lattice.paletteOpen ||
 					lattice.addComputerOpen ||
 					(lattice.isMobile && lattice.sidebarOpen)
@@ -153,9 +150,105 @@
 			if (lattice.managingComputerId) lattice.closeMachineModal();
 			if (lattice.devicesModalOpen) lattice.closeDevicesModal();
 			if (lattice.watchModalOpen) lattice.closeWatchModal();
+			if (lattice.traceModalOpen) lattice.closeTraceModal();
 			if (lattice.paletteOpen) lattice.paletteOpen = false;
 			if (lattice.addComputerOpen) lattice.addComputerOpen = false;
 			if (lattice.isMobile && lattice.sidebarOpen) lattice.sidebarOpen = false;
+			return;
+		}
+
+		// Don't hijack shortcuts while recording a keybinding in Settings
+		if (
+			lattice.settingsModalOpen &&
+			document.querySelector('[data-recording-shortcut="true"]')
+		) {
+			return;
+		}
+
+		const action = matchAppShortcut(e, latticeSettings.data.shortcutOverrides);
+		if (!action) return;
+
+		// Skip destructive/navigation shortcuts when a modal dialog is open (except palette/settings)
+		const modalOpen = Boolean(
+			lattice.settingsModalOpen ||
+				lattice.promptDialog ||
+				lattice.networkSettingsOpen ||
+				lattice.managingComputerId ||
+				lattice.devicesModalOpen ||
+				lattice.watchModalOpen ||
+				lattice.traceModalOpen ||
+				lattice.addComputerOpen
+		);
+		if (modalOpen && action !== 'settings' && action !== 'palette') return;
+
+		e.preventDefault();
+		e.stopPropagation();
+
+		switch (action) {
+			case 'palette':
+				lattice.paletteOpen = !lattice.paletteOpen;
+				break;
+			case 'settings':
+				if (lattice.settingsModalOpen) lattice.closeSettings();
+				else lattice.openSettings('appearance');
+				break;
+			case 'toggle-sidebar':
+				toggleSidebarAnimated();
+				break;
+			case 'find': {
+				if (!lattice.sidebarOpen) lattice.sidebarOpen = true;
+				if (!latticeSettings.data.sidebarFilter) {
+					latticeSettings.update('sidebarFilter', true);
+				}
+				requestAnimationFrame(() => {
+					const input = document.querySelector('[data-sidebar-filter-input]') as HTMLInputElement | null;
+					input?.focus();
+					input?.select();
+				});
+				break;
+			}
+			case 'toggle-view':
+				lattice.cycleActivePaneLens();
+				break;
+			case 'focus-input':
+				lattice.focusActiveTerminal();
+				break;
+			case 'new-tab':
+				void lattice.createTab('shell');
+				break;
+			case 'split-right':
+				void lattice.addPane('right', 'shell');
+				break;
+			case 'split-down':
+				void lattice.addPane('down', 'shell');
+				break;
+			case 'zoom-pane':
+				lattice.toggleZoomActivePane();
+				break;
+			case 'close-pane':
+				if (!e.repeat) void lattice.closePane();
+				break;
+			case 'previous-pane':
+				lattice.focusRelativePane(-1);
+				break;
+			case 'next-pane':
+				lattice.focusRelativePane(1);
+				break;
+			case 'previous-tab':
+				lattice.selectRelativeTab(-1);
+				break;
+			case 'next-tab':
+				lattice.selectRelativeTab(1);
+				break;
+			case 'scroll-up':
+				lattice.scrollActiveTerminalPages(-1);
+				break;
+			case 'scroll-down':
+				lattice.scrollActiveTerminalPages(1);
+				break;
+			case 'new-session':
+				if (!e.repeat) void lattice.createTab('agent');
+				break;
 		}
 	}
 
@@ -243,20 +336,38 @@
 		</button>
 
 		{#if !lattice.isMobile}
+			<!-- Left-edge hover sensor for sidebarPeek when collapsed -->
+			{#if !lattice.sidebarOpen && latticeSettings.data.sidebarPeek && !sidebarPeeking}
+				<div
+					role="presentation"
+					data-sidebar-peek-edge
+					onpointerenter={() => {
+						sidebarPeeking = true;
+					}}
+					class="fixed inset-y-0 left-0 z-40 w-2.5"
+				></div>
+			{/if}
+
 			<!-- Desktop smooth sliding sidebar tray: rigid inner container prevents any icon/text squishing -->
 			<div
 				class={[
 					'lattice-sidebar-tray relative flex h-full shrink-0 justify-end overflow-hidden',
 					{
-						'is-open': lattice.sidebarOpen,
+						'is-open': lattice.sidebarOpen || sidebarPeeking,
 						'is-animating': sidebarAnimating,
 						'is-resizing': activeDragHandle === 'sidebar'
 					}
 				]}
-				style="width: {lattice.sidebarOpen ? lattice.sidebarWidth + 1 : 0}px;"
-				aria-hidden={!lattice.sidebarOpen}
-				inert={!lattice.sidebarOpen}
+				style={sidebarPeeking && !lattice.sidebarOpen
+					? `position: fixed; inset: 0 auto 0 0; z-index: 42; width: ${lattice.sidebarWidth + 1}px; box-shadow: 0 12px 40px rgba(0,0,0,0.45);`
+					: `width: ${lattice.sidebarOpen ? lattice.sidebarWidth + 1 : 0}px;`}
+				onpointerleave={() => {
+					if (sidebarPeeking && !lattice.sidebarOpen) sidebarPeeking = false;
+				}}
+				aria-hidden={!lattice.sidebarOpen && !sidebarPeeking}
+				inert={!lattice.sidebarOpen && !sidebarPeeking}
 				data-sidebar-tray
+				data-sidebar-peeking={sidebarPeeking && !lattice.sidebarOpen ? 'true' : undefined}
 			>
 				<div class="flex h-full shrink-0" style="width: {lattice.sidebarWidth + 1}px;">
 					<Sidebar />
@@ -328,7 +439,7 @@
 			<ConnectionBanner />
 			<div class="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
 				{#each mountedTabEntries as entry (entry.key)}
-					{@const isEntryActive = entry.key === activeTabKey}
+					{@const isEntryActive = entry.key === activeTabKey && !lattice.traceModalOpen}
 					<div
 						data-tab-layer={entry.key}
 						data-tab-layer-active={isEntryActive ? 'true' : 'false'}
@@ -349,13 +460,28 @@
 						/>
 					</div>
 				{/each}
+
+				{#if lattice.traceModalOpen}
+					<div
+						class="absolute inset-0 z-20 flex min-h-0 min-w-0 overflow-hidden bg-canvas"
+						data-global-trace-view
+					>
+						{#await safeLazyImport(() => import('$lib/components/TraceViewer.svelte')) then { default: TraceViewer }}
+							<TraceViewer
+								mode="global"
+								onClose={() => lattice.closeTraceModal()}
+							/>
+						{/await}
+					</div>
+				{/if}
 			</div>
 
-			<!-- Clean Ovis-style bottom frame bar: Host › Workspace + CPU/Memory/Disk on left; m:w:t:p target & zoom on right (zero horizontal shift!) -->
-			<footer
-				data-bottom-bar
-				class="hidden h-9 shrink-0 items-center justify-between gap-4 border-t border-border-subtle bg-panel px-4 font-mono text-[11px] text-ink-dim select-none tabular-nums md:flex"
-			>
+			<!-- Clean Ovis-style bottom frame bar: hidden while standalone Global Tracing window is open -->
+			{#if !lattice.traceModalOpen}
+				<footer
+					data-bottom-bar
+					class="hidden h-9 shrink-0 items-center justify-between gap-4 border-t border-border-subtle bg-panel px-4 font-mono text-[11px] text-ink-dim select-none tabular-nums md:flex"
+				>
 				<div class="flex min-w-0 items-center gap-2.5 truncate">
 					<span class="flex shrink-0 items-center gap-1.5 text-ink-muted" data-footer-host>
 						<Monitor class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
@@ -424,6 +550,7 @@
 					</div>
 				</div>
 			</footer>
+			{/if}
 		</main>
 	</div>
 
@@ -489,6 +616,7 @@
 		{/await}
 	{/if}
 	<PromptDialog />
+	<SecretPromptModal />
 	<ContextMenu />
 	<AgentNotifications />
 	<Toast />

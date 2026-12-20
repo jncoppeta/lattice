@@ -11,6 +11,8 @@ import "C"
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -31,33 +33,126 @@ import (
 	"tailscale.com/wgengine/filter"
 )
 
+func isBlockedDerpIPAddr(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Block loopback, RFC1918, link-local (169.254.0.0/16), CGNAT (100.64.0.0/10 incl. Alibaba IMDS 100.100.100.200),
+		// unspecified (0.0.0.0), and multicast.
+		if v4[0] == 100 && (v4[1]&0xc0) == 64 {
+			return true
+		}
+		return v4.IsLoopback() || v4.IsPrivate() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() || v4.IsUnspecified() || v4.IsMulticast()
+	}
+	v16 := ip.To16()
+	if v16 == nil {
+		return true
+	}
+	// Block IPv4-compatible IPv6 (::/96)
+	allZero12 := true
+	for i := 0; i < 12; i++ {
+		if v16[i] != 0 {
+			allZero12 = false
+			break
+		}
+	}
+	if allZero12 {
+		return true
+	}
+	// Block AWS IPv6 IMDS fd00:ec2::/32
+	if v16[0] == 0xfd && v16[1] == 0x00 && v16[2] == 0x0e && v16[3] == 0xc2 {
+		return true
+	}
+	return v16.IsLoopback() || v16.IsPrivate() || v16.IsLinkLocalUnicast() || v16.IsLinkLocalMulticast() || v16.IsUnspecified() || v16.IsMulticast()
+}
+
+func isBlockedDerpIP(ipStr string) bool {
+	s := strings.TrimSpace(ipStr)
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	if s == "" {
+		return false
+	}
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return false
+	}
+	return isBlockedDerpIPAddr(ip)
+}
+
 // validateDialAddr verifies that an untrusted tc... address has a valid
-// preshared key and does not attempt to disable DERP TLS verification via
-// InsecureForTests (MITM protection).
-func validateDialAddr(addr string) error {
+// preshared key, does not attempt to disable DERP TLS verification via
+// InsecureForTests (MITM protection), and does not point custom DERP nodes
+// at internal/loopback/link-local/metadata IPs (SSRF protection, including DNS
+// pinning directly onto embedded DERP node IPs to prevent DNS rebinding TOCTOU).
+func validateDialAddr(addr string) (tailcat.Addr, error) {
 	ci, err := tailcat.ParseAddr(tailcat.Addr(addr))
 	if err != nil {
-		return err
+		return "", err
 	}
 	if ci.ServerDiscoPublic.IsZero() {
-		return fmt.Errorf("tailcat address missing disco public key")
+		return "", fmt.Errorf("tailcat address missing disco public key")
 	}
 	if ci.PresharedKey.IsZero() && os.Getenv("LATTICE_TC_ALLOW_NO_PSK") != "1" {
-		return fmt.Errorf("tailcat address missing WireGuard preshared key")
+		return "", fmt.Errorf("tailcat address missing WireGuard preshared key")
 	}
+	pinnedAny := false
 	if os.Getenv("LATTICE_TC_ALLOW_INSECURE_TESTS") != "1" {
 		for _, reg := range ci.Region {
 			if reg == nil {
 				continue
 			}
 			for _, node := range reg.Nodes {
-				if node != nil && node.InsecureForTests {
-					return fmt.Errorf("tailcat address rejected: embedded DERP node disables TLS verification")
+				if node == nil {
+					continue
+				}
+				if node.InsecureForTests {
+					return "", fmt.Errorf("tailcat address rejected: embedded DERP node disables TLS verification")
+				}
+				h := strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(node.HostName), "["), "]"), "."))
+				if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || h == "metadata.google.internal" || isBlockedDerpIP(h) || isBlockedDerpIP(node.IPv4) || isBlockedDerpIP(node.IPv6) {
+					return "", fmt.Errorf("tailcat address rejected: embedded DERP node targets private/loopback/link-local address")
+				}
+				if h != "" && net.ParseIP(h) == nil {
+					lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					ips, lerr := net.DefaultResolver.LookupIPAddr(lookupCtx, h)
+					cancel()
+					if lerr != nil || len(ips) == 0 {
+						return "", fmt.Errorf("tailcat address rejected: embedded DERP node hostname %q failed DNS validation", h)
+					}
+					var pinV4, pinV6 string
+					for _, ipAddr := range ips {
+						if isBlockedDerpIPAddr(ipAddr.IP) {
+							return "", fmt.Errorf("tailcat address rejected: embedded DERP node %q resolved to blocked address", h)
+						}
+						if v4 := ipAddr.IP.To4(); v4 != nil {
+							if pinV4 == "" {
+								pinV4 = v4.String()
+							}
+						} else if pinV6 == "" {
+							pinV6 = ipAddr.IP.String()
+						}
+					}
+					// Pin validated IP(s) into the node so tailcat.Client never re-resolves DNS (blocks TOCTOU rebinding).
+					if strings.TrimSpace(node.IPv4) == "" && pinV4 != "" {
+						node.IPv4 = pinV4
+						pinnedAny = true
+					}
+					if strings.TrimSpace(node.IPv6) == "" && pinV6 != "" {
+						node.IPv6 = pinV6
+						pinnedAny = true
+					}
 				}
 			}
 		}
 	}
-	return nil
+	if pinnedAny {
+		if reencoded := ci.Addr(); reencoded != "" {
+			return reencoded, nil
+		}
+	}
+	return tailcat.Addr(addr), nil
 }
 
 func main() {}
@@ -92,7 +187,7 @@ func defaultDERPMapCache() tailcat.DERPMapCache {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			base = filepath.Join(home, ".cache")
 		} else {
-			base = os.TempDir()
+			base = filepath.Join(os.TempDir(), fmt.Sprintf("lattice-cache-%d", os.Geteuid()))
 		}
 	}
 	return &fileDERPMapCache{
@@ -130,18 +225,37 @@ func (c *fileDERPMapCache) Put(url string, data []byte, etag string) error {
 		ETag:     etag,
 		StoredAt: time.Now().UTC(),
 	}
-	if err := os.MkdirAll(filepath.Dir(c.path), 0o700); err != nil {
+	if fi, err := os.Lstat(c.path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to overwrite symlinked DERP cache %s", c.path)
+	}
+	dir := filepath.Dir(c.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	tmp := c.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".derpmap-cache-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.path)
+	tmp := f.Name()
+	_ = f.Chmod(0o600)
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, c.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 var stdoutMu sync.Mutex
@@ -212,19 +326,219 @@ func setOut(out **C.char, value string) {
 	}
 }
 
+func parseNodePrivateText(raw string) (key.NodePrivate, error) {
+	var priv key.NodePrivate
+	s := strings.TrimSpace(raw)
+	if len(s) == 64 && !strings.Contains(s, ":") {
+		s = "privkey:" + s
+	}
+	if err := priv.UnmarshalText([]byte(s)); err != nil || priv.IsZero() {
+		return key.NodePrivate{}, fmt.Errorf("invalid Tailcat private key (expected privkey:<64-hex> or 64-char hex)")
+	}
+	return priv, nil
+}
+
+func parsePresharedKeyText(raw string) (tailcat.PresharedKey, error) {
+	var psk tailcat.PresharedKey
+	s := strings.TrimSpace(raw)
+	if len(s) == 64 && !strings.Contains(s, ":") {
+		s = "psk:" + s
+	}
+	if err := psk.UnmarshalText([]byte(s)); err != nil || psk.IsZero() {
+		return tailcat.PresharedKey{}, fmt.Errorf("invalid Tailcat preshared key (expected psk:<64-hex> or 64-char hex)")
+	}
+	return psk, nil
+}
+
+func deriveDeterministicKeys(seed string) (key.NodePrivate, tailcat.PresharedKey, error) {
+	privHash := sha256.Sum256([]byte("lattice-tailcat-node-private-v1\x00" + seed))
+	defer clear(privHash[:])
+	// Standard Curve25519 clamping so the serialized key matches its canonical representation.
+	privHash[0] &= 248
+	privHash[31] = (privHash[31] & 127) | 64
+	priv, err := parseNodePrivateText("privkey:" + hex.EncodeToString(privHash[:]))
+	if err != nil {
+		return key.NodePrivate{}, tailcat.PresharedKey{}, err
+	}
+	pskHash := sha256.Sum256([]byte("lattice-tailcat-preshared-key-v1\x00" + seed))
+	defer clear(pskHash[:])
+	var psk tailcat.PresharedKey
+	copy(psk[:], pskHash[:])
+	return priv, psk, nil
+}
+
+func writePersistedKey(path string, priv key.NodePrivate, psk tailcat.PresharedKey) (persistedKey, error) {
+	privTxt, err := priv.MarshalText()
+	if err != nil {
+		return persistedKey{}, fmt.Errorf("marshal private key: %w", err)
+	}
+	defer clear(privTxt)
+	pskTxt, err := psk.MarshalText()
+	if err != nil {
+		return persistedKey{}, fmt.Errorf("marshal preshared key: %w", err)
+	}
+	defer clear(pskTxt)
+	pk := persistedKey{
+		PrivateKey:   string(privTxt),
+		PublicKey:    priv.Public().String(),
+		PresharedKey: string(pskTxt),
+	}
+	if path != "" {
+		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return persistedKey{}, fmt.Errorf("refusing to overwrite symlinked key file %s", path)
+		}
+		dir := filepath.Dir(path)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return persistedKey{}, fmt.Errorf("mkdir key dir: %w", err)
+		}
+		_ = os.Chmod(dir, 0o700)
+		data, err := json.MarshalIndent(pk, "", "  ")
+		if err != nil {
+			return persistedKey{}, err
+		}
+		defer clear(data)
+		tmpFile, err := os.CreateTemp(dir, ".tailcat-key-*.tmp")
+		if err != nil {
+			return persistedKey{}, fmt.Errorf("create temp key file: %w", err)
+		}
+		tmpPath := tmpFile.Name()
+		if err := tmpFile.Chmod(0o600); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return persistedKey{}, err
+		}
+		if _, err := tmpFile.Write(append(data, '\n')); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return persistedKey{}, fmt.Errorf("write key file: %w", err)
+		}
+		_ = tmpFile.Sync()
+		_ = tmpFile.Close()
+		if err := os.Rename(tmpPath, path); err != nil {
+			_ = os.Remove(tmpPath)
+			return persistedKey{}, fmt.Errorf("rename key file: %w", err)
+		}
+		_ = os.Chmod(path, 0o600)
+	}
+	return pk, nil
+}
+
+// resolveKeyWithOverrides resolves the Tailcat keypair without random generation whenever
+// explicit key material or a deterministic seed is provided via arguments or environment:
+//   - privateKey / LATTICE_TAILCAT_PRIVATE_KEY (+ optional psk / LATTICE_TAILCAT_PSK)
+//   - seed / LATTICE_TAILCAT_SEED (deterministic SHA-256 derivation of both keys)
+//   - LATTICE_TAILCAT_KEY_FILE (explicit pre-existing JSON key file path)
+func resolveKeyWithOverrides(path string, force bool, seed string, privOverride string, pskOverride string) (key.NodePrivate, tailcat.PresharedKey, persistedKey, string, error) {
+	if strings.TrimSpace(seed) == "" {
+		seed = strings.TrimSpace(os.Getenv("LATTICE_TAILCAT_SEED"))
+	}
+	if strings.TrimSpace(privOverride) == "" {
+		privOverride = strings.TrimSpace(os.Getenv("LATTICE_TAILCAT_PRIVATE_KEY"))
+	}
+	if strings.TrimSpace(pskOverride) == "" {
+		pskOverride = strings.TrimSpace(os.Getenv("LATTICE_TAILCAT_PSK"))
+	}
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv("LATTICE_TAILCAT_KEY_FILE"))
+	} else if envFile := strings.TrimSpace(os.Getenv("LATTICE_TAILCAT_KEY_FILE")); envFile != "" && !force {
+		// Only override default path when caller didn't pass an explicit non-default override;
+		// callers pass explicit path directly when --key-file is used.
+		_ = envFile
+	}
+
+	if privOverride != "" || pskOverride != "" {
+		var priv key.NodePrivate
+		var err error
+		if privOverride != "" {
+			priv, err = parseNodePrivateText(privOverride)
+			if err != nil {
+				return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", err
+			}
+		} else if seed != "" {
+			priv, _, err = deriveDeterministicKeys(seed)
+			if err != nil {
+				return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", err
+			}
+		} else if path != "" {
+			// Load existing private key if only --preshared-key was overridden
+			existingPriv, _, _, loadErr := loadOrCreateKey(path, false)
+			if loadErr != nil {
+				return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", loadErr
+			}
+			priv = existingPriv
+		} else {
+			return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", fmt.Errorf("--preshared-key requires --private-key, --seed, or an existing key file")
+		}
+
+		var psk tailcat.PresharedKey
+		if pskOverride != "" {
+			psk, err = parsePresharedKeyText(pskOverride)
+			if err != nil {
+				return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", err
+			}
+		} else if seed != "" {
+			_, psk, err = deriveDeterministicKeys(seed)
+			if err != nil {
+				return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", err
+			}
+		} else {
+			// Derive PSK deterministically from private key so explicit --private-key is 100% deterministic!
+			privTxt, _ := priv.MarshalText()
+			defer clear(privTxt)
+			pskHash := sha256.Sum256([]byte("lattice-tailcat-derived-psk-v1\x00" + string(privTxt)))
+			defer clear(pskHash[:])
+			copy(psk[:], pskHash[:])
+		}
+
+		pk, err := writePersistedKey(path, priv, psk)
+		if err != nil {
+			return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", err
+		}
+		return priv, psk, pk, "explicit", nil
+	}
+
+	if seed != "" {
+		priv, psk, err := deriveDeterministicKeys(seed)
+		if err != nil {
+			return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", err
+		}
+		pk, err := writePersistedKey(path, priv, psk)
+		if err != nil {
+			return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", err
+		}
+		return priv, psk, pk, "seed", nil
+	}
+
+	priv, psk, pk, err := loadOrCreateKey(path, force)
+	if err != nil {
+		return key.NodePrivate{}, tailcat.PresharedKey{}, persistedKey{}, "", err
+	}
+	return priv, psk, pk, "file", nil
+}
+
 func loadOrCreateKey(path string, force bool) (key.NodePrivate, tailcat.PresharedKey, persistedKey, error) {
 	var zeroPriv key.NodePrivate
 	var zeroPSK tailcat.PresharedKey
 
 	if !force && path != "" {
+		if fi, lerr := os.Lstat(path); lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return zeroPriv, zeroPSK, persistedKey{}, fmt.Errorf("refusing to load symlinked tailcat key file %s", path)
+			}
+			if fi.Mode().Perm()&0o077 != 0 {
+				_ = os.Chmod(path, 0o600)
+			}
+		}
 		if raw, err := os.ReadFile(path); err == nil {
 			var pk persistedKey
 			if err := json.Unmarshal(raw, &pk); err == nil && pk.PrivateKey != "" {
-				var priv key.NodePrivate
-				if err := priv.UnmarshalText([]byte(pk.PrivateKey)); err == nil && !priv.IsZero() {
+				if priv, err := parseNodePrivateText(pk.PrivateKey); err == nil && !priv.IsZero() {
 					var psk tailcat.PresharedKey
 					if pk.PresharedKey != "" {
-						if err := psk.UnmarshalText([]byte(pk.PresharedKey)); err != nil || psk.IsZero() {
+						parsed, pErr := parsePresharedKeyText(pk.PresharedKey)
+						if pErr == nil && !parsed.IsZero() {
+							psk = parsed
+						} else {
 							psk = tailcat.NewPresharedKey()
 						}
 					} else {
@@ -242,30 +556,9 @@ func loadOrCreateKey(path string, force bool) (key.NodePrivate, tailcat.Preshare
 
 	priv := key.NewNode()
 	psk := tailcat.NewPresharedKey()
-	privTxt, err := priv.MarshalText()
+	pk, err := writePersistedKey(path, priv, psk)
 	if err != nil {
-		return zeroPriv, zeroPSK, persistedKey{}, fmt.Errorf("marshal private key: %w", err)
-	}
-	pskTxt, err := psk.MarshalText()
-	if err != nil {
-		return zeroPriv, zeroPSK, persistedKey{}, fmt.Errorf("marshal preshared key: %w", err)
-	}
-	pk := persistedKey{
-		PrivateKey:   string(privTxt),
-		PublicKey:    priv.Public().String(),
-		PresharedKey: string(pskTxt),
-	}
-	if path != "" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return zeroPriv, zeroPSK, persistedKey{}, fmt.Errorf("mkdir key dir: %w", err)
-		}
-		data, err := json.MarshalIndent(pk, "", "  ")
-		if err != nil {
-			return zeroPriv, zeroPSK, persistedKey{}, err
-		}
-		if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
-			return zeroPriv, zeroPSK, persistedKey{}, fmt.Errorf("write key file: %w", err)
-		}
+		return zeroPriv, zeroPSK, persistedKey{}, err
 	}
 	return priv, psk, pk, nil
 }
@@ -281,6 +574,42 @@ func lattice_tc_free(ptr unsafe.Pointer) {
 func lattice_tc_version(out **C.char) C.int32_t {
 	setOut(out, "tailcat-native/0.8.0")
 	return 0
+}
+
+//export lattice_tc_setkey
+func lattice_tc_setkey(keyPathC *C.char, seedC *C.char, privKeyC *C.char, pskC *C.char, out **C.char, errOut **C.char) C.int32_t {
+	keyPath := ""
+	if keyPathC != nil {
+		keyPath = strings.TrimSpace(C.GoString(keyPathC))
+	}
+	seed := ""
+	if seedC != nil {
+		seed = strings.TrimSpace(C.GoString(seedC))
+	}
+	privKey := ""
+	if privKeyC != nil {
+		privKey = strings.TrimSpace(C.GoString(privKeyC))
+	}
+	psk := ""
+	if pskC != nil {
+		psk = strings.TrimSpace(C.GoString(pskC))
+	}
+	_, _, pk, source, err := resolveKeyWithOverrides(keyPath, false, seed, privKey, psk)
+	if err != nil {
+		return setErr(errOut, err)
+	}
+	resp := map[string]any{
+		"key_path":          keyPath,
+		"public_key":        pk.PublicKey,
+		"has_preshared_key": pk.PresharedKey != "",
+		"source":            source,
+	}
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return setErr(errOut, err)
+	}
+	setOut(out, string(b))
+	return setErr(errOut, nil)
 }
 
 //export lattice_tc_genkey
@@ -336,7 +665,8 @@ func lattice_tc_ping(addrC *C.char, untilDirect C.int32_t, timeoutMs C.int64_t, 
 		return setErr(errOut, fmt.Errorf("address is required"))
 	}
 	addr := strings.TrimSpace(C.GoString(addrC))
-	if err := validateDialAddr(addr); err != nil {
+	safeAddr, err := validateDialAddr(addr)
+	if err != nil {
 		return setErr(errOut, err)
 	}
 	if timeoutMs <= 0 {
@@ -346,7 +676,7 @@ func lattice_tc_ping(addrC *C.char, untilDirect C.int32_t, timeoutMs C.int64_t, 
 	defer cancel()
 
 	cl := &tailcat.Client{
-		Server:       tailcat.Addr(addr),
+		Server:       safeAddr,
 		Logf:         logger.Discard,
 		ListenPort:   udpListenPort(),
 		DERPMapCache: defaultDERPMapCache(),
@@ -427,7 +757,7 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 	if err != nil {
 		return setErr(errOut, err)
 	}
-	priv, psk, _, err := loadOrCreateKey(keyPath, regenerate != 0)
+	priv, psk, _, _, err := resolveKeyWithOverrides(keyPath, regenerate != 0, "", "", "")
 	if err != nil {
 		return setErr(errOut, err)
 	}
@@ -464,6 +794,7 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 		}
 		listeners = append(listeners, ln)
 		targetAddr := fmt.Sprintf("127.0.0.1:%d", p)
+		connSem := make(chan struct{}, 256)
 		wg.Add(1)
 		go func(l net.Listener, dest string) {
 			defer wg.Done()
@@ -472,8 +803,17 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 				if err != nil {
 					return
 				}
+				select {
+				case connSem <- struct{}{}:
+				default:
+					_ = conn.Close()
+					continue
+				}
 				go func(remote net.Conn) {
-					defer remote.Close()
+					defer func() {
+						<-connSem
+						remote.Close()
+					}()
 					dialer := net.Dialer{Timeout: 5 * time.Second}
 					local, err := dialer.DialContext(ctx, "tcp", dest)
 					if err != nil {
@@ -546,7 +886,8 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 		return setErr(errOut, fmt.Errorf("tailcat address is required"))
 	}
 	addr := strings.TrimSpace(C.GoString(addrC))
-	if err := validateDialAddr(addr); err != nil {
+	safeAddr, err := validateDialAddr(addr)
+	if err != nil {
 		return setErr(errOut, err)
 	}
 	bind := "127.0.0.1"
@@ -582,7 +923,7 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 	}
 	newClient := func() *tailcat.Client {
 		return &tailcat.Client{
-			Server:             tailcat.Addr(addr),
+			Server:             safeAddr,
 			Logf:               tcLogf,
 			ListenPort:         udpListenPort(),
 			DERPMapCache:       derpCache,
@@ -693,6 +1034,7 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 			"local":  ln.Addr().String(),
 			"remote": m.remotePort,
 		})
+		connSem := make(chan struct{}, 256)
 		wg.Add(1)
 		go func(l net.Listener, remotePort uint16) {
 			defer wg.Done()
@@ -701,8 +1043,17 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 				if err != nil {
 					return
 				}
+				select {
+				case connSem <- struct{}{}:
+				default:
+					_ = localConn.Close()
+					continue
+				}
 				go func(c net.Conn) {
-					defer c.Close()
+					defer func() {
+						<-connSem
+						c.Close()
+					}()
 					tuneLocalTCP(c)
 					cl := curClient.Load()
 					firstTimeout := 2500 * time.Millisecond

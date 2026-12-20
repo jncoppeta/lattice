@@ -9,8 +9,8 @@
 //!   `build.rs`), extracted to the user cache directory on first use.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -18,7 +18,89 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use lattice_ipc::tls::{
+    MtlsDiscovery, build_mtls_client_config, load_client_pem_triplet, load_mtls_discovery,
+    mtls_env_enabled, mtls_env_required,
+};
+use rustls_pki_types::ServerName;
 use serde_json::{Value, json};
+
+const MTLS_PROPAGATE_ENVS: &[&str] = &[
+    "LATTICE_MTLS",
+    "LATTICE_MTLS_REQUIRED",
+    "LATTICE_MTLS_STRICT_WEB",
+    "LATTICE_TLS_DIR",
+    "LATTICE_TLS_CA",
+    "LATTICE_TLS_CERT",
+    "LATTICE_TLS_KEY",
+];
+
+fn env_is_one(name: &str) -> bool {
+    std::env::var(name).map(|v| v.trim() == "1").unwrap_or(false)
+}
+
+fn propagate_mtls_env(cmd: &mut Command) {
+    for key in MTLS_PROPAGATE_ENVS {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            cmd.env(key, val);
+        }
+    }
+}
+
+fn discovery_control_addr(disc: &MtlsDiscovery) -> Option<SocketAddr> {
+    if !disc.enabled || disc.control_tls_port == 0 {
+        return None;
+    }
+    let ip: IpAddr = disc
+        .bind
+        .trim()
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|ip| !ip.is_unspecified())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    Some(SocketAddr::new(ip, disc.control_tls_port))
+}
+
+fn resolve_tailcat_target_port(
+    disc: Option<&MtlsDiscovery>,
+    port: u16,
+    env_enabled: bool,
+    headless: bool,
+    strict_web: bool,
+) -> u16 {
+    let mtls_active = env_enabled || disc.is_some_and(|d| d.enabled);
+    if !mtls_active {
+        return port;
+    }
+    if headless || strict_web {
+        return port;
+    }
+    if let Some(p) = disc
+        .filter(|d| d.enabled)
+        .and_then(|d| d.web_mtls_port)
+        .filter(|&p| p > 0)
+    {
+        return p;
+    }
+    port.checked_add(1).unwrap_or(port)
+}
+
+/// Resolve the internal port that `tailcat serve` should forward to so the outer
+/// Tailcat tunnel carries the inner TLS 1.3 mTLS channel when mTLS is active:
+/// - `port` when mTLS is disabled, or when `LATTICE_HEADLESS=1` / `LATTICE_MTLS_STRICT_WEB=1`
+/// - `mtls.json.web_mtls_port` (or `port + 1`) when split-listener Web UI mTLS is active.
+pub fn tailcat_target_port(runtime_dir: &Path, port: u16) -> u16 {
+    let disc = load_mtls_discovery(runtime_dir);
+    resolve_tailcat_target_port(
+        disc.as_ref(),
+        port,
+        mtls_env_enabled(),
+        env_is_one("LATTICE_HEADLESS"),
+        env_is_one("LATTICE_MTLS_STRICT_WEB"),
+    )
+}
 
 mod embed {
     include!(concat!(env!("OUT_DIR"), "/host_embed.rs"));
@@ -51,7 +133,15 @@ pub fn has_embedded_host() -> bool {
 // ── Daemon ──────────────────────────────────────────────────────────────────
 
 pub fn daemon_running(runtime_dir: &Path) -> bool {
-    UnixStream::connect(runtime_dir.join("control.sock")).is_ok()
+    if UnixStream::connect(runtime_dir.join("control.sock")).is_ok() {
+        return true;
+    }
+    if let Some(disc) = load_mtls_discovery(runtime_dir)
+        && let Some(addr) = discovery_control_addr(&disc)
+    {
+        return TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok();
+    }
+    false
 }
 
 /// Command that starts the daemon: this same binary (`lattice daemon start`),
@@ -77,6 +167,13 @@ pub fn daemon_command(
     if tui_only {
         cmd.args(["--tui-only", "--no-orchestrator-bootstrap"]);
     }
+    propagate_mtls_env(&mut cmd);
+    if mtls_env_enabled() {
+        cmd.arg("--mtls");
+    }
+    if mtls_env_required() {
+        cmd.arg("--mtls-required");
+    }
     cmd
 }
 
@@ -88,7 +185,16 @@ pub fn ensure_daemon(opts: &HostOptions) -> HostResult<bool> {
     fs::create_dir_all(&opts.runtime_dir)?;
     let _ = fs::set_permissions(&opts.runtime_dir, fs::Permissions::from_mode(0o700));
     let log_path = opts.runtime_dir.join("lattice-daemon.log");
-    let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
+    let log = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&log_path)?
+    };
+    let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
     // When `ensure_host` starts the daemon (for SSH `host start` or `tailcat serve`),
     // run the daemon in `--tui-only` socket mode so only one transport is active at a time.
     let mut cmd = daemon_command(
@@ -120,17 +226,19 @@ pub fn ensure_daemon(opts: &HostOptions) -> HostResult<bool> {
 // ── Host runtime ────────────────────────────────────────────────────────────
 
 fn cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache")
-        })
-        .join("lattice/host")
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("lattice/host");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".cache/lattice/host");
+    }
+    let uid = unsafe { libc::geteuid() };
+    std::env::temp_dir().join(format!("lattice-host-{uid}"))
 }
 
 /// Resolve an executable host runtime: `LATTICE_HOST_BIN`, then the embedded
-/// copy (extracted once per build), then `lattice-host` next to `lattice`.
+/// copy (extracted once per build with full SHA-256 + ownership verification),
+/// then `lattice-host` next to `lattice`.
 pub fn host_binary() -> HostResult<PathBuf> {
     if let Some(p) = std::env::var_os("LATTICE_HOST_BIN").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(p);
@@ -140,20 +248,59 @@ pub fn host_binary() -> HostResult<PathBuf> {
         return Err(format!("LATTICE_HOST_BIN={} does not exist", p.display()).into());
     }
     if has_embedded_host() {
-        let dir = cache_dir().join(embed::HOST_HASH);
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let base_cache = cache_dir();
+        let dir = base_cache.join(embed::HOST_HASH);
         let bin = dir.join("lattice-host");
-        let fresh = fs::metadata(&bin)
-            .map(|m| m.len() == embed::HOST_BIN.len() as u64)
-            .unwrap_or(false);
+        let my_uid = unsafe { libc::geteuid() };
+        let expected_sha = lattice_core::sha256_hex(embed::HOST_BIN);
+        let fresh = fs::symlink_metadata(&bin)
+            .ok()
+            .filter(|m| {
+                !m.file_type().is_symlink()
+                    && m.is_file()
+                    && m.uid() == my_uid
+                    && (m.permissions().mode() & 0o022) == 0
+                    && m.len() == embed::HOST_BIN.len() as u64
+            })
+            .and_then(|_| fs::read(&bin).ok())
+            .is_some_and(|bytes| lattice_core::sha256_hex(&bytes) == expected_sha);
         if !fresh {
-            fs::create_dir_all(&dir)?;
-            let tmp = dir.join(format!("lattice-host.{}.tmp", std::process::id()));
+            if let Ok(bm) = fs::symlink_metadata(&base_cache)
+                && (bm.file_type().is_symlink() || bm.uid() != my_uid)
             {
-                let mut f = fs::File::create(&tmp)?;
+                return Err(format!(
+                    "refusing untrusted host cache directory {}",
+                    base_cache.display()
+                )
+                .into());
+            }
+            if let Ok(dm) = fs::symlink_metadata(&dir)
+                && (dm.file_type().is_symlink() || dm.uid() != my_uid)
+            {
+                return Err(format!(
+                    "refusing untrusted host version directory {}",
+                    dir.display()
+                )
+                .into());
+            }
+            fs::create_dir_all(&dir)?;
+            let _ = fs::set_permissions(&base_cache, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = dir.join(format!("lattice-host.{}.{nonce}.tmp", std::process::id()));
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o700)
+                    .open(&tmp)?;
                 f.write_all(embed::HOST_BIN)?;
                 f.sync_all()?;
             }
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
             fs::rename(&tmp, &bin)?;
         }
         return Ok(bin);
@@ -175,18 +322,103 @@ fn host_addr(opts: &HostOptions) -> HostResult<SocketAddr> {
         .ok_or_else(|| format!("cannot resolve {}:{}", opts.bind, opts.port).into())
 }
 
-/// Verify that a Lattice host at `addr` completes RFC 6455 WebSocket upgrades.
-pub fn probe_host_ws(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("WS probe connect to {addr} failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+enum HostStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for HostStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            HostStream::Plain(s) => s.read(buf),
+            HostStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HostStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            HostStream::Plain(s) => s.write(buf),
+            HostStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            HostStream::Plain(s) => s.flush(),
+            HostStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn connect_plain_stream(addr: SocketAddr, timeout: Duration) -> Option<HostStream> {
+    let s = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = s.set_nodelay(true);
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
+    Some(HostStream::Plain(s))
+}
+
+fn connect_mtls_stream(
+    addr: SocketAddr,
+    timeout: Duration,
+    tls_dir_override: Option<&Path>,
+) -> Result<Option<HostStream>, String> {
+    let tcp = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let (ca_pem, cert_pem, key_pem) = load_client_pem_triplet(tls_dir_override, "cli")?;
+    let cfg = build_mtls_client_config(&ca_pem, &cert_pem, &key_pem)?;
+    let server_name =
+        ServerName::try_from("localhost").map_err(|e| format!("invalid TLS server name: {e}"))?;
+    let conn = rustls::ClientConnection::new(cfg, server_name)
+        .map_err(|e| format!("TLS 1.3 client init failed: {e}"))?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.conn
+        .complete_io(&mut tls.sock)
+        .map_err(|e| format!("TLS 1.3 mTLS handshake to {addr} failed: {e}"))?;
+    Ok(Some(HostStream::Tls(Box::new(tls))))
+}
+
+fn decode_chunked_simple(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(crlf_rel) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&raw[i..i + crlf_rel]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            break;
+        };
+        i += crlf_rel + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = i.saturating_add(chunk_len).min(raw.len());
+        out.extend_from_slice(&raw[i..end]);
+        i = end;
+        if raw.get(i..i + 2) == Some(b"\r\n") {
+            i += 2;
+        }
+    }
+    out
+}
+
+fn ws_upgrade_on_stream(stream: &mut HostStream, addr: SocketAddr) -> Result<(), String> {
     let req = format!(
         "GET /ws/presence HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("WS probe write to {addr} failed: {e}"))?;
+    let _ = stream.flush();
     let mut buf = [0u8; 256];
     let n = stream
         .read(&mut buf)
@@ -202,37 +434,320 @@ pub fn probe_host_ws(addr: SocketAddr, timeout: Duration) -> Result<(), String> 
     }
 }
 
-/// `GET /api/bridge` on the host port. `Ok(Some(body))` means a Lattice host
-/// answered; `Ok(None)` means nothing is listening; `Err` means something
-/// else owns the port.
-pub fn probe_host(addr: SocketAddr, timeout: Duration) -> Result<Option<Value>, String> {
-    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(s) => s,
-        Err(_) => return Ok(None),
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+fn probe_host_ws_plain(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
+    let mut stream = connect_plain_stream(addr, timeout)
+        .ok_or_else(|| format!("WS probe connect to {addr} failed"))?;
+    ws_upgrade_on_stream(&mut stream, addr)
+}
+
+fn probe_host_ws_mtls(
+    addr: SocketAddr,
+    timeout: Duration,
+    tls_dir_override: Option<&Path>,
+) -> Result<(), String> {
+    let mut stream = connect_mtls_stream(addr, timeout, tls_dir_override)?
+        .ok_or_else(|| format!("mTLS WS probe connect to {addr} failed"))?;
+    ws_upgrade_on_stream(&mut stream, addr)
+}
+
+fn probe_host_ws_resolved(
+    addr: SocketAddr,
+    tls: bool,
+    tls_dir_override: Option<&Path>,
+    timeout: Duration,
+) -> Result<(), String> {
+    if tls {
+        probe_host_ws_mtls(addr, timeout, tls_dir_override)
+    } else {
+        probe_host_ws_plain(addr, timeout)
+    }
+}
+
+fn secondary_mtls_addr(
+    addr: SocketAddr,
+    disc: Option<&MtlsDiscovery>,
+    strict_web: bool,
+) -> Option<SocketAddr> {
+    disc.filter(|d| d.enabled)
+        .and_then(|d| d.web_mtls_port)
+        .filter(|&p| p > 0 && p != addr.port())
+        .map(|p| SocketAddr::new(addr.ip(), p))
+        .or_else(|| {
+            if !strict_web {
+                addr.port()
+                    .checked_add(1)
+                    .map(|p| SocketAddr::new(addr.ip(), p))
+            } else {
+                None
+            }
+        })
+}
+
+#[allow(dead_code)]
+fn probe_host_ws_with_policy(
+    addr: SocketAddr,
+    disc: Option<&MtlsDiscovery>,
+    env_enabled: bool,
+    env_required: bool,
+    strict_web: bool,
+    tls_dir_override: Option<&Path>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let disc_required = disc.is_some_and(|d| d.required);
+    let disc_enabled = disc.is_some_and(|d| d.enabled);
+    if env_required || disc_required {
+        match probe_host_ws_mtls(addr, timeout, tls_dir_override) {
+            Ok(()) => return Ok(()),
+            Err(first_err) => {
+                if let Some(sec) = secondary_mtls_addr(addr, disc, strict_web)
+                    && probe_host_ws_mtls(sec, timeout, tls_dir_override).is_ok()
+                {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "mTLS is required; refusing plaintext WebSocket probe on {addr} ({first_err})"
+                ));
+            }
+        }
+    }
+    if env_enabled || disc_enabled || strict_web {
+        if probe_host_ws_mtls(addr, timeout, tls_dir_override).is_ok() {
+            return Ok(());
+        }
+        if let Some(sec) = secondary_mtls_addr(addr, disc, strict_web)
+            && probe_host_ws_mtls(sec, timeout, tls_dir_override).is_ok()
+        {
+            return Ok(());
+        }
+        if strict_web {
+            return Err(format!(
+                "LATTICE_MTLS_STRICT_WEB=1 is set; TLS 1.3 mTLS WebSocket probe to {addr} failed"
+            ));
+        }
+    }
+    probe_host_ws_plain(addr, timeout)
+}
+
+/// Verify that a Lattice host at `addr` completes RFC 6455 WebSocket upgrades.
+#[allow(dead_code)]
+pub fn probe_host_ws(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
+    probe_host_ws_with_policy(
+        addr,
+        None,
+        mtls_env_enabled(),
+        mtls_env_required(),
+        env_is_one("LATTICE_MTLS_STRICT_WEB"),
+        None,
+        timeout,
+    )
+}
+
+fn http_get_bridge_on_stream(
+    stream: &mut HostStream,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<Value, String> {
     let req = format!(
         "GET /api/bridge HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
-        return Err(format!("{addr} accepted a connection but is not a Lattice host"));
+        return Err(format!(
+            "{addr} accepted a connection but is not a Lattice host"
+        ));
     }
+    let _ = stream.flush();
     let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw);
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-        return Err(format!("{addr} is in use by a program that is not a Lattice host"));
-    };
-    if !head.starts_with("HTTP/1.") {
-        return Err(format!("{addr} is in use by a program that is not a Lattice host"));
+    let deadline = Instant::now() + timeout;
+    let mut chunk = [0u8; 4096];
+    while Instant::now() < deadline && raw.len() < 64 * 1024 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min((64usize * 1024).saturating_sub(raw.len()));
+                raw.extend_from_slice(&chunk[..take]);
+            }
+            Err(_) => break,
+        }
     }
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("{addr} is in use by a program that is not a Lattice host"))?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    if !head.starts_with("HTTP/1.") {
+        return Err(format!(
+            "{addr} is in use by a program that is not a Lattice host"
+        ));
+    }
+    let is_chunked = head.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let body_bytes = if is_chunked {
+        decode_chunked_simple(&raw[split + 4..])
+    } else {
+        raw[split + 4..].to_vec()
+    };
+    let body = String::from_utf8_lossy(&body_bytes);
     match serde_json::from_str::<Value>(body.trim()) {
-        Ok(v) if v.get("daemon_ok").is_some() || v.get("protocol").is_some() => Ok(Some(v)),
+        Ok(v) if v.get("daemon_ok").is_some() || v.get("protocol").is_some() => Ok(v),
         _ => Err(format!(
             "{addr} is in use by a program that is not a Lattice host (no /api/bridge)"
         )),
     }
+}
+
+fn probe_host_plain(addr: SocketAddr, timeout: Duration) -> Result<Option<Value>, String> {
+    let Some(mut stream) = connect_plain_stream(addr, timeout) else {
+        return Ok(None);
+    };
+    http_get_bridge_on_stream(&mut stream, addr, timeout).map(Some)
+}
+
+fn probe_host_mtls(
+    addr: SocketAddr,
+    timeout: Duration,
+    tls_dir_override: Option<&Path>,
+) -> Result<Option<Value>, String> {
+    let Some(mut stream) = connect_mtls_stream(addr, timeout, tls_dir_override)? else {
+        return Ok(None);
+    };
+    http_get_bridge_on_stream(&mut stream, addr, timeout).map(Some)
+}
+
+struct ResolvedHostProbe {
+    bridge: Value,
+    addr: SocketAddr,
+    tls: bool,
+}
+
+fn probe_host_with_policy(
+    addr: SocketAddr,
+    disc: Option<&MtlsDiscovery>,
+    env_enabled: bool,
+    env_required: bool,
+    strict_web: bool,
+    tls_dir_override: Option<&Path>,
+    timeout: Duration,
+) -> Result<Option<ResolvedHostProbe>, String> {
+    let disc_required = disc.is_some_and(|d| d.required);
+    let disc_enabled = disc.is_some_and(|d| d.enabled);
+    let sec_addr = secondary_mtls_addr(addr, disc, strict_web);
+
+    // Fail closed when mTLS is required: never downgrade to plaintext HTTP probe.
+    if env_required || disc_required {
+        match probe_host_mtls(addr, timeout, tls_dir_override) {
+            Ok(Some(bridge)) => {
+                return Ok(Some(ResolvedHostProbe {
+                    bridge,
+                    addr,
+                    tls: true,
+                }));
+            }
+            Ok(None) => {
+                if let Some(sec) = sec_addr {
+                    return probe_host_mtls(sec, timeout, tls_dir_override).map(|opt| {
+                        opt.map(|bridge| ResolvedHostProbe {
+                            bridge,
+                            addr: sec,
+                            tls: true,
+                        })
+                    });
+                }
+                return Ok(None);
+            }
+            Err(first_err) => {
+                if let Some(sec) = sec_addr
+                    && let Ok(Some(bridge)) = probe_host_mtls(sec, timeout, tls_dir_override)
+                {
+                    return Ok(Some(ResolvedHostProbe {
+                        bridge,
+                        addr: sec,
+                        tls: true,
+                    }));
+                }
+                return Err(format!(
+                    "mTLS is required; refusing plaintext HTTP probe on {addr} ({first_err})"
+                ));
+            }
+        }
+    }
+
+    if env_enabled || disc_enabled || strict_web {
+        match probe_host_mtls(addr, timeout, tls_dir_override) {
+            Ok(Some(bridge)) => {
+                return Ok(Some(ResolvedHostProbe {
+                    bridge,
+                    addr,
+                    tls: true,
+                }));
+            }
+            Ok(None) => {
+                if let Some(sec) = disc
+                    .filter(|d| d.enabled)
+                    .and_then(|d| d.web_mtls_port)
+                    .filter(|&p| p > 0 && p != addr.port())
+                    .map(|p| SocketAddr::new(addr.ip(), p))
+                    && let Ok(Some(bridge)) = probe_host_mtls(sec, timeout, tls_dir_override)
+                {
+                    return Ok(Some(ResolvedHostProbe {
+                        bridge,
+                        addr: sec,
+                        tls: true,
+                    }));
+                }
+                return Ok(None);
+            }
+            Err(tls_err) => {
+                if let Some(sec) = sec_addr
+                    && let Ok(Some(bridge)) = probe_host_mtls(sec, timeout, tls_dir_override)
+                {
+                    return Ok(Some(ResolvedHostProbe {
+                        bridge,
+                        addr: sec,
+                        tls: true,
+                    }));
+                }
+                if strict_web {
+                    return Err(tls_err);
+                }
+                return probe_host_plain(addr, timeout)
+                    .map(|opt| {
+                        opt.map(|bridge| ResolvedHostProbe {
+                            bridge,
+                            addr,
+                            tls: false,
+                        })
+                    })
+                    .map_err(|_| tls_err);
+            }
+        }
+    }
+
+    probe_host_plain(addr, timeout).map(|opt| {
+        opt.map(|bridge| ResolvedHostProbe {
+            bridge,
+            addr,
+            tls: false,
+        })
+    })
+}
+
+/// `GET /api/bridge` on the host port. `Ok(Some(body))` means a Lattice host
+/// answered; `Ok(None)` means nothing is listening; `Err` means something
+/// else owns the port.
+#[allow(dead_code)]
+pub fn probe_host(addr: SocketAddr, timeout: Duration) -> Result<Option<Value>, String> {
+    probe_host_with_policy(
+        addr,
+        None,
+        mtls_env_enabled(),
+        mtls_env_required(),
+        env_is_one("LATTICE_MTLS_STRICT_WEB"),
+        None,
+        timeout,
+    )
+    .map(|opt| opt.map(|r| r.bridge))
 }
 
 fn pid_path(runtime_dir: &Path) -> PathBuf {
@@ -254,16 +769,38 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
     )?;
     let daemon_started = ensure_daemon(opts)?;
     let addr = host_addr(opts)?;
-    if let Some(bridge) = probe_host(addr, Duration::from_millis(1500))? {
-        if probe_host_ws(addr, Duration::from_millis(1500)).is_ok() {
+    let disc = load_mtls_discovery(&opts.runtime_dir);
+    let env_enabled = mtls_env_enabled();
+    let env_required = mtls_env_required();
+    let strict_web = env_is_one("LATTICE_MTLS_STRICT_WEB");
+
+    if let Some(res) = probe_host_with_policy(
+        addr,
+        disc.as_ref(),
+        env_enabled,
+        env_required,
+        strict_web,
+        None,
+        Duration::from_millis(1500),
+    )? {
+        if probe_host_ws_resolved(res.addr, res.tls, None, Duration::from_millis(1500)).is_ok() {
+            let target_port = resolve_tailcat_target_port(
+                disc.as_ref(),
+                opts.port,
+                env_enabled,
+                env_is_one("LATTICE_HEADLESS") || res.addr.port() == opts.port && res.tls,
+                strict_web,
+            );
             return Ok(json!({
                 "host": "running",
                 "started": false,
                 "daemon_started": daemon_started,
-                "listen": addr.to_string(),
+                "listen": res.addr.to_string(),
                 "pid": read_pid(&opts.runtime_dir),
-                "bridge": bridge,
+                "bridge": res.bridge,
                 "ws_ok": true,
+                "mtls": res.tls,
+                "tailcat_target_port": target_port,
             }));
         }
         // Existing host failed WebSocket upgrade self-check (e.g. stale pre-1.4 Bun host);
@@ -272,7 +809,8 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
             let _ = stop_host(opts);
         } else {
             return Err(format!(
-                "existing Lattice host on {addr} failed WebSocket upgrade self-check; restart it with an updated lattice binary"
+                "existing Lattice host on {} failed WebSocket upgrade self-check; restart it with an updated lattice binary",
+                res.addr
             )
             .into());
         }
@@ -280,7 +818,15 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
 
     let bin = host_binary()?;
     let log_path = opts.runtime_dir.join("host.log");
-    let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
+    let log = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&log_path)?
+    };
     let lattice_bin = std::env::current_exe()?;
     let mut cmd = Command::new(&bin);
     cmd.env("PORT", opts.port.to_string())
@@ -292,16 +838,48 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
         .env(HOST_CHILD_ENV, "1")
         .env_remove("LATTICE_BUS_SOCKET")
         .env_remove("LATTICE_SOCKET")
+        .env_remove("LATTICE_VAULT_MASTER_KEY")
+        .env_remove("LATTICE_TAILCAT_SEED")
+        .env_remove("LATTICE_TAILCAT_PRIVATE_KEY")
+        .env_remove("LATTICE_TAILCAT_PSK")
+        .env_remove("LATTICE_TAILCAT_KEY_FILE")
+        .env_remove("LATTICE_CONTROL_TOKEN")
+        .env_remove("LATTICE_SEAT_TOKEN")
+        .env_remove("LATTICE_EVAL_ALLOW_SANDBOX")
         .current_dir(&opts.runtime_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
+    propagate_mtls_env(&mut cmd);
+    if let Some(d) = disc.as_ref() {
+        if d.enabled && !env_enabled {
+            cmd.env("LATTICE_MTLS", "1");
+        }
+        if d.required && !env_required {
+            cmd.env("LATTICE_MTLS_REQUIRED", "1");
+        }
+    }
     detach(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start host runtime {}: {e}", bin.display()))?;
     let pid = child.id() as i32;
-    let _ = fs::write(pid_path(&opts.runtime_dir), format!("{pid}\n"));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let p_tmp = opts
+            .runtime_dir
+            .join(format!(".host.pid.{}.tmp", std::process::id()));
+        if let Ok(mut pf) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p_tmp)
+        {
+            let _ = pf.write_all(format!("{pid}\n").as_bytes());
+            let _ = pf.sync_all();
+            let _ = fs::rename(&p_tmp, pid_path(&opts.runtime_dir));
+        }
+    }
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
@@ -312,17 +890,36 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
             )
             .into());
         }
-        if let Ok(Some(bridge)) = probe_host(addr, Duration::from_millis(800)) {
-            probe_host_ws(addr, Duration::from_millis(1500))?;
+        let fresh_disc = load_mtls_discovery(&opts.runtime_dir);
+        if let Ok(Some(res)) = probe_host_with_policy(
+            addr,
+            fresh_disc.as_ref(),
+            env_enabled,
+            env_required,
+            strict_web,
+            None,
+            Duration::from_millis(800),
+        ) {
+            probe_host_ws_resolved(res.addr, res.tls, None, Duration::from_millis(1500))?;
+            // Headless host listens directly on `opts.port` (TLS 1.3 mTLS when enabled).
+            let target_port = resolve_tailcat_target_port(
+                fresh_disc.as_ref(),
+                opts.port,
+                env_enabled,
+                true,
+                strict_web,
+            );
             return Ok(json!({
                 "host": "running",
                 "started": true,
                 "daemon_started": daemon_started,
-                "listen": addr.to_string(),
+                "listen": res.addr.to_string(),
                 "pid": pid,
                 "log": log_path.display().to_string(),
-                "bridge": bridge,
+                "bridge": res.bridge,
                 "ws_ok": true,
+                "mtls": res.tls,
+                "tailcat_target_port": target_port,
             }));
         }
         std::thread::sleep(Duration::from_millis(150));
@@ -336,7 +933,21 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
 
 pub fn host_status(opts: &HostOptions) -> HostResult<Value> {
     let addr = host_addr(opts)?;
-    let probe = probe_host(addr, Duration::from_millis(1500));
+    let disc = load_mtls_discovery(&opts.runtime_dir);
+    let probe = probe_host_with_policy(
+        addr,
+        disc.as_ref(),
+        mtls_env_enabled(),
+        mtls_env_required(),
+        env_is_one("LATTICE_MTLS_STRICT_WEB"),
+        None,
+        Duration::from_millis(1500),
+    );
+    let resolved_tls = probe
+        .as_ref()
+        .ok()
+        .and_then(|o| o.as_ref())
+        .is_some_and(|r| r.tls);
     Ok(json!({
         "listen": addr.to_string(),
         "daemon_running": daemon_running(&opts.runtime_dir),
@@ -345,7 +956,9 @@ pub fn host_status(opts: &HostOptions) -> HostResult<Value> {
             Ok(None) => "stopped",
             Err(_) => "port_in_use",
         },
-        "bridge": probe.as_ref().ok().cloned().flatten(),
+        "mtls": resolved_tls,
+        "tailcat_target_port": tailcat_target_port(&opts.runtime_dir, opts.port),
+        "bridge": probe.as_ref().ok().and_then(|o| o.as_ref().map(|r| r.bridge.clone())),
         "error": probe.err(),
         "pid": read_pid(&opts.runtime_dir),
         "embedded_runtime": has_embedded_host(),
@@ -357,6 +970,21 @@ pub fn stop_host(opts: &HostOptions) -> HostResult<Value> {
         let _ = fs::remove_file(pid_path(&opts.runtime_dir));
         return Ok(json!({ "stopped": false, "reason": "no host started by lattice is running" }));
     };
+    if pid <= 1 {
+        let _ = fs::remove_file(pid_path(&opts.runtime_dir));
+        return Ok(json!({ "stopped": false, "reason": "invalid host pid" }));
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
+        let cmd_str = String::from_utf8_lossy(&cmdline);
+        if !cmd_str.contains("lattice-host") && !cmd_str.contains("server.mjs") {
+            let _ = fs::remove_file(pid_path(&opts.runtime_dir));
+            return Ok(json!({
+                "stopped": false,
+                "reason": format!("pid {pid} is no longer a lattice-host process (stale host.pid cleaned)")
+            }));
+        }
+    }
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
@@ -426,5 +1054,162 @@ mod tests {
         let got = probe_host(addr, Duration::from_millis(500)).unwrap().unwrap();
         assert_eq!(got["daemon_ok"], json!(true));
         t.join().unwrap();
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lattice-host-test-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_discovery(control_tls_port: u16, web_mtls_port: Option<u16>, required: bool) -> MtlsDiscovery {
+        MtlsDiscovery {
+            version: 1,
+            enabled: true,
+            required,
+            pqc_required: false,
+            min_tls_version: "TLSv1.3".into(),
+            bind: "127.0.0.1".into(),
+            control_tls_port,
+            pty_tls_port: control_tls_port.saturating_add(1),
+            web_mtls_port,
+            unix_sockets_enabled: !required,
+            ca_fingerprint_sha256: "test-ca".into(),
+            daemon_cert_fingerprint_sha256: "test-daemon".into(),
+            daemon_cert_not_after: "2099-01-01T00:00:00Z".into(),
+            pid: std::process::id(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn daemon_running_detects_mtls_discovery_tcp() {
+        let rt_dir = temp_test_dir("daemon-running");
+        assert!(!daemon_running(&rt_dir));
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let disc = sample_discovery(port, None, true);
+        lattice_ipc::tls::write_mtls_discovery(&rt_dir, &disc).unwrap();
+
+        assert!(daemon_running(&rt_dir));
+        drop(l);
+        assert!(!daemon_running(&rt_dir));
+        let _ = fs::remove_dir_all(&rt_dir);
+    }
+
+    #[test]
+    fn tailcat_target_port_selects_internal_mtls_port() {
+        let disc = sample_discovery(14001, Some(3479), false);
+        assert_eq!(resolve_tailcat_target_port(None, 3478, false, false, false), 3478);
+        assert_eq!(resolve_tailcat_target_port(Some(&disc), 3478, false, false, false), 3479);
+        assert_eq!(resolve_tailcat_target_port(None, 3478, true, false, false), 3479);
+        assert_eq!(resolve_tailcat_target_port(Some(&disc), 3478, true, true, false), 3478);
+        assert_eq!(resolve_tailcat_target_port(Some(&disc), 3478, true, false, true), 3478);
+    }
+
+    #[test]
+    fn probe_host_mtls_roundtrip_and_fail_closed() {
+        let tls_dir = temp_test_dir("mtls-probe");
+        lattice_ipc::x509::init_pki_dir(
+            &tls_dir,
+            "test-host",
+            365,
+            90,
+            lattice_ipc::x509::KeyAlg::P256,
+            true,
+        )
+        .unwrap();
+        let (ca, cert, key) = lattice_ipc::tls::load_server_pem_triplet(Some(&tls_dir), "ui").unwrap();
+        let server_cfg = lattice_ipc::tls::build_mtls_server_config(&ca, &cert, &key).unwrap();
+
+        // 1. TLS 1.3 mTLS server handling /api/bridge and /ws/presence
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv_cfg_c = server_cfg.clone();
+        let t = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (tcp, _) = l.accept().unwrap();
+                let conn = rustls::ServerConnection::new(srv_cfg_c.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 1024];
+                let n = tls.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /ws/presence") {
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    );
+                } else {
+                    let body = r#"{"ok":true,"protocol":"lattice.ipc/v1","daemon_ok":true}"#;
+                    let _ = tls.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+        });
+
+        let disc = sample_discovery(14001, Some(addr.port()), true);
+        let res = probe_host_with_policy(
+            addr,
+            Some(&disc),
+            true,
+            true,
+            true,
+            Some(&tls_dir),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(res.tls);
+        assert_eq!(res.bridge["daemon_ok"], json!(true));
+        probe_host_ws_with_policy(
+            addr,
+            Some(&disc),
+            true,
+            true,
+            true,
+            Some(&tls_dir),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        t.join().unwrap();
+
+        // 2. Fail-closed: plaintext HTTP server MUST be rejected when required == true
+        let plain_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain_addr = plain_l.local_addr().unwrap();
+        let pt = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = plain_l.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\n{\"daemon_ok\":true}");
+            }
+        });
+        let strict_disc = sample_discovery(14001, Some(plain_addr.port()), true);
+        let err = probe_host_with_policy(
+            plain_addr,
+            Some(&strict_disc),
+            true,
+            true,
+            true,
+            Some(&tls_dir),
+            Duration::from_millis(800),
+        );
+        assert!(err.is_err(), "mtls required must fail closed against plaintext HTTP");
+        let _ = pt.join();
+        let _ = fs::remove_dir_all(&tls_dir);
     }
 }

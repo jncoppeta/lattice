@@ -1,18 +1,23 @@
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import tls from 'node:tls'
+import { fileURLToPath } from 'node:url'
 import zlib from 'node:zlib'
 import {
 	conflictErrorMessage,
+	evaluateOfflineMachineCleanup,
 	findHostConflict,
 	isBlockedByTailcat,
 	machineMode,
 	normalizeTailcatAddress
 } from './machines-policy.mjs'
+import { assertSafeWebhookUrl, createAlertWebhookDispatcher, normalizeWebhookConfig } from './alert-webhook.mjs'
 import {
 	AttachmentError,
 	MAX_ATTACHMENT_BYTES,
@@ -65,12 +70,15 @@ import {
 } from './tailcat-host.mjs'
 import { createMachineSupervisor } from './machine-supervisor.mjs'
 import { createWakeDetector } from './wake-detector.mjs'
+import { createLatticeDb } from './lattice-db.mjs'
 import { createDeviceRegistry } from './devices.mjs'
 import { createPresenceHub } from './presence.mjs'
 import { createUsageService } from './usage-metrics.mjs'
+import { createUpdatesService } from './updates-service.mjs'
 import { AgentStatusTracker, extractOscSignalsFromRawChunk } from './agent-status.mjs'
 import { createControlBus } from './control-bus.mjs'
 import {
+	LOCAL_MACHINE_ALIASES,
 	MAX_MESH_HOPS,
 	createMeshLinks,
 	createRelayEndpoint,
@@ -79,30 +87,51 @@ import {
 	machineSlug,
 	matchMachine,
 	meshTimeoutFor,
-	newMachineId
+	newMachineId,
+	stripCallerHints
 } from './mesh.mjs'
 import { syncHarnessIntegrations } from './harness-integration.mjs'
 import {
 	DEFAULT_LATTICE_PORT,
+	DEFAULT_MTLS_PORT,
 	defaultRemotePort,
+	isValidMtlsPort,
 	readNetworkSettings,
 	resolveListenPort,
 	writeNetworkSettings
 } from './lattice-ports.mjs'
 import { ensureLocalDaemon } from './ensure-daemon.mjs'
+import {
+	PQC_STRICT_GROUPS,
+	PQC_TLS13_CIPHERS,
+	buildMtlsServerOptions,
+	buildMtlsTlsOptions,
+	createMtlsHttpsAgent,
+	inspectTlsSocketPqc,
+	loadPeerTlsMaterial,
+	loadTlsMaterial,
+	normalizeSha256Fingerprint,
+	readMtlsDiscovery,
+	removePeerCertBundle,
+	resolveMtlsPolicy,
+	storePeerCertBundle,
+	testMtlsHandshake,
+	validatePeerCertBundle
+} from './tls-config.mjs'
 
 // The SvelteKit UI is optional. The all-in-one `lattice` CLI runs this server
 // headless (LATTICE_HEADLESS=1) as the host that remote Web UIs connect to over
 // Tailcat/SSH, so it must start without `./build` (ADR-0022). The computed path
 // keeps `bun build --compile` from bundling the UI into the host binary.
 const headless = process.env.LATTICE_HEADLESS === '1'
+const noListen = process.env.LATTICE_SERVER_NO_LISTEN === '1'
 let handler = (_req, res) =>
 	sendJson(res, 200, {
 		lattice_host: true,
 		headless: true,
 		message: 'Lattice host is running. Connect to it from the Lattice Web UI on another computer.'
 	})
-if (!headless) {
+if (!headless && !noListen) {
 	const uiHandlerPath = ['.', 'build', 'handler.js'].join('/')
 	try {
 		;({ handler } = await import(uiHandlerPath))
@@ -111,7 +140,7 @@ if (!headless) {
 	}
 }
 
-if (process.env.LATTICE_SKIP_HARNESS_SYNC !== '1') {
+if (!noListen && process.env.LATTICE_SKIP_HARNESS_SYNC !== '1') {
 	try {
 		syncHarnessIntegrations()
 	} catch {
@@ -134,6 +163,21 @@ function classifyBindScope(host) {
 }
 const bindScope = classifyBindScope(bindHost)
 
+// Resolve Two-Layer mTLS policy at startup (fail-closed: throws loudly if mTLS is
+// enabled/required and CA/cert/key are missing, symlinked, or invalid).
+const mtlsPolicy = resolveMtlsPolicy({
+	runtimeDir: defaultRuntimeDir(),
+	networkSettings: readNetworkSettings()
+})
+const effectiveWebSocketPath = mtlsPolicy.required ? '' : webSocketPath
+let activeTlsMaterial = mtlsPolicy.enabled ? mtlsPolicy.material : null
+const mainServerIsMtls = Boolean(mtlsPolicy.enabled && (headless || mtlsPolicy.strictWeb))
+let splitMtlsPort =
+	mtlsPolicy.enabled && !mainServerIsMtls
+		? mtlsPolicy.mtlsPort || (port + 1 <= 65535 ? port + 1 : DEFAULT_MTLS_PORT)
+		: null
+let mtlsListenerPort = mainServerIsMtls ? port : splitMtlsPort
+
 function networkSettingsView(saved = readNetworkSettings()) {
 	const envOverride = Boolean(process.env.PORT)
 	const effectiveNext = envOverride ? port : saved.listen_port
@@ -142,6 +186,16 @@ function networkSettingsView(saved = readNetworkSettings()) {
 		active_port: port,
 		listen_port: saved.listen_port,
 		default_remote_port: saved.default_remote_port,
+		auto_remove_offline_enabled: saved.auto_remove_offline_enabled,
+		auto_remove_offline_hours: saved.auto_remove_offline_hours,
+		mtls_enabled: Boolean(saved.mtls_enabled),
+		mtls_required: Boolean(saved.mtls_required),
+		mtls_port: saved.mtls_port ?? (saved.listen_port + 1 <= 65535 ? saved.listen_port + 1 : DEFAULT_MTLS_PORT),
+		mtls_default_for_peers: Boolean(saved.mtls_default_for_peers),
+		mtls_strict_web: Boolean(saved.mtls_strict_web),
+		mtls_tls_dir: saved.mtls_tls_dir || null,
+		mtls_active: Boolean(mtlsPolicy.enabled),
+		mtls_listener_port: mtlsListenerPort,
 		env_override: envOverride,
 		restart_required: effectiveNext !== port,
 		cli_flag: saved.listen_port === DEFAULT_LATTICE_PORT ? null : `--web-port ${saved.listen_port}`
@@ -217,13 +271,881 @@ const httpAgent = new http.Agent({
 	maxFreeSockets: 16,
 	noDelay: true
 })
-const httpsAgent = new https.Agent({
-	keepAlive: true,
-	keepAliveMsecs: 10_000,
-	maxSockets: 64,
-	maxFreeSockets: 16,
-	noDelay: true
-})
+function createDefaultHttpsAgent() {
+	if (activeTlsMaterial) {
+		return createMtlsHttpsAgent({
+			tlsDir: mtlsPolicy.tlsDir,
+			role: 'ui',
+			material: activeTlsMaterial,
+			policy: mtlsPolicy
+		})
+	}
+	return new https.Agent({
+		keepAlive: true,
+		keepAliveMsecs: 10_000,
+		maxSockets: 64,
+		maxFreeSockets: 16,
+		noDelay: true
+	})
+}
+let httpsAgent = createDefaultHttpsAgent()
+const peerHttpsAgents = new Map()
+let serverRef = null
+let mtlsServer = null
+
+const SSH_PQC_KEX_CANDIDATES = ['mlkem768x25519-sha256', 'sntrup761x25519-sha512@openssh.com']
+const SSH_KEX_LIST_RE = /^[a-z0-9@._-]+(?:,[a-z0-9@._-]+)*$/i
+const cachedSshPqcKex = { preferred: undefined, strict: undefined }
+
+/**
+ * Probe `ssh -Q kex` once (cached for both strict and preferred modes) and return a
+ * KexAlgorithms list preferring post-quantum hybrid KEX (`mlkem768x25519-sha256` /
+ * `sntrup761x25519-sha512@openssh.com`). When `pqcRequired` is true, omits the
+ * `curve25519-sha256` classical fallback (returning `null` if no PQC KEX is supported).
+ */
+export function resolveSshPqcKexAlgorithms({ probeFn = null, resetCache = false, pqcRequired = false } = {}) {
+	const cacheKey = pqcRequired ? 'strict' : 'preferred'
+	if (resetCache) {
+		cachedSshPqcKex.preferred = undefined
+		cachedSshPqcKex.strict = undefined
+	}
+	if (!probeFn && cachedSshPqcKex[cacheKey] !== undefined) return cachedSshPqcKex[cacheKey]
+	let raw = ''
+	try {
+		raw = probeFn
+			? String(probeFn() || '')
+			: execFileSync('ssh', ['-Q', 'kex'], {
+					timeout: 2000,
+					encoding: 'utf8',
+					stdio: ['ignore', 'pipe', 'ignore']
+				})
+	} catch {
+		if (!probeFn) {
+			cachedSshPqcKex.preferred = null
+			cachedSshPqcKex.strict = null
+		}
+		return null
+	}
+	const supported = new Set(
+		raw
+			.split(/\r?\n/)
+			.map((l) => l.trim())
+			.filter(Boolean)
+	)
+	const pqcSupported = SSH_PQC_KEX_CANDIDATES.filter((alg) => supported.has(alg))
+	const preferredResult = pqcSupported.length > 0 ? `${pqcSupported.join(',')},curve25519-sha256` : null
+	const strictResult = pqcSupported.length > 0 ? pqcSupported.join(',') : null
+	if (!probeFn) {
+		cachedSshPqcKex.preferred = preferredResult
+		cachedSshPqcKex.strict = strictResult
+	}
+	return pqcRequired ? strictResult : preferredResult
+}
+
+export function injectSshPqcKexArgs(
+	args,
+	kexAlgorithms = resolveSshPqcKexAlgorithms({ pqcRequired: Boolean(mtlsPolicy?.pqcRequired) })
+) {
+	if (!Array.isArray(args)) return args
+	if (kexAlgorithms === null || kexAlgorithms === undefined) return args
+	if (typeof kexAlgorithms !== 'string' || !SSH_KEX_LIST_RE.test(kexAlgorithms)) {
+		throw new Error('invalid SSH KexAlgorithms specification')
+	}
+	let alreadyHasKex = false
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i]
+		if (typeof a !== 'string') continue
+		if (a === '--') break
+		if (/^-oKexAlgorithms(?:=|\s+)/i.test(a)) {
+			alreadyHasKex = true
+			break
+		}
+		if (a === '-o' && i + 1 < args.length) {
+			const next = args[i + 1]
+			if (typeof next === 'string' && /^KexAlgorithms(?:=|\s+)/i.test(next.trimStart())) {
+				alreadyHasKex = true
+				break
+			}
+			i += 1
+		}
+	}
+	if (alreadyHasKex) return args
+	return ['-o', `KexAlgorithms=${kexAlgorithms}`, ...args]
+}
+
+export function spawnWithSshPqc(
+	command,
+	args,
+	options,
+	{ pqcRequired = Boolean(mtlsPolicy?.pqcRequired), probeFn = null, spawnImpl = spawn } = {}
+) {
+	if (command === 'ssh' && Array.isArray(args)) {
+		const kex = resolveSshPqcKexAlgorithms({ pqcRequired, probeFn })
+		if (pqcRequired && !kex) {
+			throw new Error(
+				'PQC is required (pqcRequired=true), but local ssh does not support post-quantum KEX; refusing to spawn classical-only ssh'
+			)
+		}
+		return spawnImpl(command, injectSshPqcKexArgs(args, kex), options)
+	}
+	return spawnImpl(command, args, options)
+}
+
+// ── Safe mTLS Primary-Transport Fallback Tracker ────────────────────────────
+// When optional mTLS is enabled on a remote peer and the TLS 1.3 handshake fails,
+// we safely fall back to the already-encrypted primary transport (Tailcat WireGuard
+// or SSH tunnel) so communication is never blocked, and proactively re-probe mTLS
+// every 30s to upgrade back once mTLS recovers. Strict mode (`mtlsPolicy.required`
+// or `machine.mtls_required === true`) NEVER falls back (fail-closed invariant).
+const mtlsFallbackState = new Map() // machineId -> { active: true, reason: string, since: number, lastProbeAt: number }
+const MTLS_RECOVERY_INTERVAL_MS = 30_000
+
+const MTLS_FAILURE_CODES = new Set([
+	'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+	'CERT_HAS_EXPIRED',
+	'CERT_NOT_YET_VALID',
+	'DEPTH_ZERO_SELF_SIGNED_CERT',
+	'SELF_SIGNED_CERT_IN_CHAIN',
+	'UNABLE_TO_GET_ISSUER_CERT',
+	'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+	'ERR_TLS_CERT_ALTNAME_INVALID',
+	'HOSTNAME_MISMATCH',
+	'EPROTO'
+])
+
+export function isMtlsFailureError(err, machine = null) {
+	if (!err) return false
+	const code = String(err.code || '')
+	const msg = String(err.message || err || '')
+	if (code.startsWith('ERR_TLS_') || code.startsWith('ERR_SSL_') || MTLS_FAILURE_CODES.has(code)) {
+		return true
+	}
+	if (machine) {
+		const primaryPort = Number(machine.remote_port) || DEFAULT_LATTICE_PORT
+		const mtlsPortNum = Number(machine.mtls_port)
+		if (Number.isInteger(mtlsPortNum) && mtlsPortNum > 0 && mtlsPortNum !== primaryPort) {
+			if (
+				code === 'ECONNREFUSED' ||
+				code === 'ECONNRESET' ||
+				code === 'ETIMEDOUT' ||
+				code === 'EPIPE' ||
+				/timeout|timed out|econnrefused|econnreset|etimedout|socket hang up/i.test(msg)
+			) {
+				return true
+			}
+		}
+	}
+	if (
+		/fingerprint mismatch|wrong version number|ssl|tls|certificate|handshake|alert|eproto|socket hang up/i.test(
+			msg
+		)
+	) {
+		return true
+	}
+	return false
+}
+
+function isMtlsRequiredForMachine(machine) {
+	return Boolean(mtlsPolicy.required || machine?.mtls_required === true)
+}
+
+function isMtlsFallbackActive(machine) {
+	return Boolean(machine?.id && !isMtlsRequiredForMachine(machine) && mtlsFallbackState.get(machine.id)?.active)
+}
+
+function machineWantsMtls(machine) {
+	if (isMtlsRequiredForMachine(machine)) return true
+	if (machine && typeof machine.mtls === 'boolean') return machine.mtls
+	if (readNetworkSettings().mtls_default_for_peers) return true
+	return Boolean(mtlsPolicy.enabled)
+}
+
+function machineUsesMtls(machine) {
+	if (isMtlsFallbackActive(machine)) return false
+	return machineWantsMtls(machine)
+}
+
+function resolvePrimaryRemotePort(machine) {
+	return Number(machine?.remote_port) || DEFAULT_LATTICE_PORT
+}
+
+function resolveMachineRemotePort(machine) {
+	if (
+		machineUsesMtls(machine) &&
+		Number.isInteger(Number(machine?.mtls_port)) &&
+		Number(machine.mtls_port) > 0
+	) {
+		return Number(machine.mtls_port)
+	}
+	return resolvePrimaryRemotePort(machine)
+}
+
+function activateMtlsFallback(machine, reason = 'mTLS handshake failed') {
+	if (!machine?.id || machine.id === 'local') return { activated: false, restartedTunnel: false }
+	if (isMtlsRequiredForMachine(machine)) return { activated: false, restartedTunnel: false }
+	const now = Date.now()
+	const prev = mtlsFallbackState.get(machine.id)
+	const cleanReason = String(reason || 'mTLS handshake failed').trim().slice(0, 240)
+	mtlsFallbackState.set(machine.id, {
+		active: true,
+		reason: cleanReason,
+		since: prev?.since || now,
+		lastProbeAt: now
+	})
+	invalidatePeerHttpsAgents(machine.id)
+
+	let restartedTunnel = false
+	const primaryPort = resolvePrimaryRemotePort(machine)
+	const mtlsPortNum = Number(machine.mtls_port)
+	const portDiffers = Number.isInteger(mtlsPortNum) && mtlsPortNum > 0 && mtlsPortNum !== primaryPort
+	if (
+		!prev?.active &&
+		portDiffers &&
+		machineSupervisor?.hasActiveTunnel?.(machine.id) &&
+		machineSupervisor.getActiveRemotePort?.(machine.id) !== primaryPort
+	) {
+		restartedTunnel = true
+		void machineSupervisor.startTunnel(machine)
+	}
+	if (!prev?.active || prev.reason !== cleanReason) {
+		broadcastMachinesCatalogNow()
+	}
+	return { activated: true, restartedTunnel }
+}
+
+function clearMtlsFallback(machineId) {
+	if (!machineId) return false
+	const had = mtlsFallbackState.delete(machineId)
+	invalidatePeerHttpsAgents(machineId)
+	if (had) {
+		broadcastMachinesCatalogNow()
+	}
+	return had
+}
+
+function machineOuterTransport(machine) {
+	if (!machine || machine.id === 'local') return 'local-loopback'
+	return machineMode(machine) === 'tailcat' ? 'tailcat-wireguard' : 'ssh-tunnel'
+}
+
+async function attemptMtlsRecovery(machine) {
+	if (!machine?.id || machine.id === 'local') return false
+	if (isMtlsRequiredForMachine(machine)) return false
+	if (!machineWantsMtls(machine)) return false
+	const entry = mtlsFallbackState.get(machine.id)
+	if (!entry?.active) return false
+	entry.lastProbeAt = Date.now()
+
+	let material
+	try {
+		material = resolveMachineTlsMaterial(machine)
+	} catch {
+		return false
+	}
+	const primaryPort = resolvePrimaryRemotePort(machine)
+	const mtlsPortNum = Number(machine.mtls_port)
+	const portDiffers = Number.isInteger(mtlsPortNum) && mtlsPortNum > 0 && mtlsPortNum !== primaryPort
+	// When mtls_port differs from remote_port and the active tunnel is pinned to primaryPort,
+	// we cannot probe mtls_port through the primary-port tunnel without bouncing it; skip
+	// background disruption unless same-port (explicit PATCH / reconnect / test-mtls re-tries it).
+	if (portDiffers && machineSupervisor?.hasActiveTunnel?.(machine.id)) {
+		return false
+	}
+	const effectivePort = machineSupervisor
+		? machineSupervisor.getEffectiveLocalPort(machine.id, machine.local_port)
+		: machine.local_port
+	if (!effectivePort) return false
+
+	try {
+		const res = await testMtlsHandshake({
+			host: '127.0.0.1',
+			port: effectivePort,
+			serverName: machine.mtls_server_name || 'localhost',
+			fingerprint: machine.mtls_fingerprint || null,
+			material,
+			pqcRequired: Boolean(mtlsPolicy.pqcRequired),
+			probeBridge: true,
+			timeoutMs: 2500
+		})
+		if (res.ok) {
+			clearMtlsFallback(machine.id)
+			return true
+		}
+	} catch {
+		/* stay safely on primary transport */
+	}
+	return false
+}
+
+function machineBaseUrl(machine, effectivePort) {
+	const proto = machineUsesMtls(machine) ? 'https' : 'http'
+	return `${proto}://127.0.0.1:${effectivePort}`
+}
+
+function resolveMachineTlsMaterial(machine) {
+	if (machine?.id && machine.id !== 'local' && machine.mtls_has_custom_certs) {
+		return loadPeerTlsMaterial({
+			tlsDir: mtlsPolicy.tlsDir,
+			machineId: machine.id,
+			fallbackRole: 'ui'
+		})
+	}
+	if (activeTlsMaterial) return activeTlsMaterial
+	return loadPeerTlsMaterial({
+		tlsDir: mtlsPolicy.tlsDir,
+		machineId: machine?.id && machine.id !== 'local' ? machine.id : null,
+		fallbackRole: 'ui'
+	})
+}
+
+function getMachineTlsClientOptions(machine) {
+	return buildMtlsTlsOptions({
+		tlsDir: mtlsPolicy.tlsDir,
+		role: 'ui',
+		serverName: machine?.mtls_server_name || 'localhost',
+		fingerprint: machine?.mtls_fingerprint || null,
+		material: resolveMachineTlsMaterial(machine),
+		policy: mtlsPolicy
+	})
+}
+
+function invalidatePeerHttpsAgents(machineId = null) {
+	for (const [key, agent] of Array.from(peerHttpsAgents.entries())) {
+		if (!machineId || key.startsWith(`${machineId}|`)) {
+			try {
+				agent.destroy()
+			} catch {
+				/* ignore */
+			}
+			peerHttpsAgents.delete(key)
+		}
+	}
+}
+
+function machineHttpsAgent(machine) {
+	if (!machineUsesMtls(machine)) return httpsAgent
+	const serverName = machine?.mtls_server_name || 'localhost'
+	const fingerprint = machine?.mtls_fingerprint || null
+	const hasCustom = Boolean(machine?.mtls_has_custom_certs)
+	if (!hasCustom && serverName === 'localhost' && !fingerprint && activeTlsMaterial) {
+		return httpsAgent
+	}
+	const certTag = hasCustom
+		? machine?.mtls_cert_fingerprint || 'custom'
+		: activeTlsMaterial?.certFingerprintSha256 || 'default'
+	const key = `${machine?.id || ''}|${certTag}|${serverName}|${fingerprint || ''}`
+	let agent = peerHttpsAgents.get(key)
+	if (!agent) {
+		agent = createMtlsHttpsAgent({
+			tlsDir: mtlsPolicy.tlsDir,
+			role: 'ui',
+			serverName,
+			fingerprint,
+			material: resolveMachineTlsMaterial(machine),
+			policy: mtlsPolicy
+		})
+		peerHttpsAgents.set(key, agent)
+	}
+	return agent
+}
+
+function getLocalMtlsCertMeta() {
+	const raw = readLocalMachineFile()
+	let mat = activeTlsMaterial
+	if (!mat) {
+		try {
+			mat = loadTlsMaterial({ tlsDir: mtlsPolicy.tlsDir, role: 'ui' })
+		} catch {
+			mat = null
+		}
+	}
+	return {
+		has_custom_certs: Boolean(raw.mtls_has_custom_certs),
+		ca_fingerprint: mat?.caFingerprintSha256 ?? null,
+		cert_fingerprint: mat?.certFingerprintSha256 ?? null,
+		cert_subject: mat?.subjectCN ?? null,
+		cert_not_after: mat?.certNotAfter ?? null
+	}
+}
+
+function validateMtlsCertsInput(raw) {
+	if (raw === undefined || raw === null) return null
+	if (typeof raw !== 'object' || Array.isArray(raw)) {
+		const err = new Error('mtls_certs must be an object with ca_pem, cert_pem, and key_pem')
+		err.status = 400
+		throw err
+	}
+	const ca = typeof raw.ca_pem === 'string' ? raw.ca_pem : raw.ca_pem ? String(raw.ca_pem) : ''
+	const cert = typeof raw.cert_pem === 'string' ? raw.cert_pem : raw.cert_pem ? String(raw.cert_pem) : ''
+	const key = typeof raw.key_pem === 'string' ? raw.key_pem : raw.key_pem ? String(raw.key_pem) : ''
+	const providedCount = [ca, cert, key].filter((v) => v.trim().length > 0).length
+	if (providedCount === 0) return null
+	if (providedCount < 3) {
+		const err = new Error(
+			'All three PEM files (ca_pem, cert_pem, and key_pem) are required when uploading mTLS certificates'
+		)
+		err.status = 400
+		throw err
+	}
+	return { ca_pem: ca, cert_pem: cert, key_pem: key }
+}
+
+function ensureLocalPkiInitialized() {
+	try {
+		return loadTlsMaterial({ tlsDir: mtlsPolicy.tlsDir, role: 'ui' })
+	} catch (initialErr) {
+		// Only auto-init when files are missing (ENOENT); never swallow symlink or invalid cert errors
+		if (initialErr?.code !== 'ENOENT' && !/ENOENT/i.test(String(initialErr?.message || ''))) {
+			throw initialErr
+		}
+		try {
+			execFileSync(resolveLatticeCliBinary(), ['tls', 'init', '--dir', mtlsPolicy.tlsDir], {
+				timeout: 15_000,
+				encoding: 'utf8',
+				stdio: ['ignore', 'pipe', 'pipe']
+			})
+		} catch (initErr) {
+			const detail = String(initErr?.stderr || initErr?.message || '').trim()
+			const err = new Error(
+				`Local mTLS certificates not found in ${mtlsPolicy.tlsDir} and auto-init failed${detail ? ` (${detail})` : ''}. Upload certificates or run 'lattice tls init'.`
+			)
+			err.status = 400
+			throw err
+		}
+		return loadTlsMaterial({ tlsDir: mtlsPolicy.tlsDir, role: 'ui' })
+	}
+}
+
+async function stopLiveMtlsListener() {
+	if (mtlsPolicy.required) {
+		const err = new Error('mTLS is required by host policy and cannot be turned off')
+		err.status = 403
+		throw err
+	}
+	if (mainServerIsMtls) {
+		const err = new Error('Cannot disable mTLS live while main web server is bound in strict mTLS mode')
+		err.status = 400
+		throw err
+	}
+	const prevSrv = mtlsServer
+	mtlsServer = null
+	if (prevSrv) {
+		await new Promise((resolve) => {
+			let done = false
+			const finish = () => {
+				if (done) return
+				done = true
+				resolve()
+			}
+			const t = setTimeout(finish, 1500)
+			t.unref?.()
+			try {
+				prevSrv.close(() => {
+					clearTimeout(t)
+					finish()
+				})
+				prevSrv.closeAllConnections?.()
+			} catch {
+				clearTimeout(t)
+				finish()
+			}
+		})
+	}
+	mtlsPolicy.enabled = false
+	splitMtlsPort = null
+	mtlsListenerPort = null
+	activeTlsMaterial = null
+	const prevAgent = httpsAgent
+	httpsAgent = createDefaultHttpsAgent()
+	try {
+		prevAgent.destroy()
+	} catch {
+		/* ignore */
+	}
+	invalidatePeerHttpsAgents()
+	try {
+		updateMtlsDiscoveryWebPort(defaultRuntimeDir(), null)
+	} catch {
+		/* non-fatal discovery update */
+	}
+}
+
+async function startLiveMtlsListener(requestedPort = null) {
+	const nextMaterial = ensureLocalPkiInitialized()
+	activeTlsMaterial = nextMaterial
+
+	if (mainServerIsMtls) {
+		mtlsPolicy.enabled = true
+		mtlsListenerPort = port
+		reloadTlsContext()
+		return { port }
+	}
+
+	const fallbackPort = port + 1 <= 65535 ? port + 1 : DEFAULT_MTLS_PORT
+	const targetPort =
+		requestedPort !== null && requestedPort !== undefined
+			? Number(requestedPort)
+			: mtlsPolicy.mtlsPort || fallbackPort
+	if (!isValidMtlsPort(targetPort, port)) {
+		const err = new Error(
+			`mtls_port must be an integer between 1024 and 65535, not 22, and must not equal listen port (${port})`
+		)
+		err.status = 400
+		throw err
+	}
+
+	const currentAddr = mtlsServer?.listening ? mtlsServer.address() : null
+	const currentPort = typeof currentAddr === 'object' && currentAddr ? currentAddr.port : null
+	if (mtlsServer && currentPort === targetPort) {
+		mtlsPolicy.enabled = true
+		mtlsPolicy.mtlsPort = targetPort
+		splitMtlsPort = targetPort
+		mtlsListenerPort = targetPort
+		reloadTlsContext()
+		return { port: targetPort }
+	}
+
+	if (mtlsServer) {
+		const oldSrv = mtlsServer
+		mtlsServer = null
+		await new Promise((resolve) => {
+			try {
+				oldSrv.close(() => resolve())
+				oldSrv.closeAllConnections?.()
+			} catch {
+				resolve()
+			}
+		})
+	}
+
+	const nextSrv = https.createServer(
+		buildMtlsServerOptions({ material: nextMaterial, policy: mtlsPolicy }),
+		(req, res) => {
+			req._latticeMtlsListener = true
+			return requestHandler(req, res)
+		}
+	)
+	nextSrv.on('connection', (socket) => {
+		socket.setNoDelay(true)
+	})
+	nextSrv.on('tlsClientError', () => {})
+	nextSrv.on('upgrade', (req, socket, head) => {
+		req._latticeMtlsListener = true
+		return upgradeHandler(req, socket, head)
+	})
+	nextSrv.keepAliveTimeout = 65_000
+	nextSrv.headersTimeout = 70_000
+	nextSrv.requestTimeout = 0
+
+	const boundPort = await new Promise((resolve, reject) => {
+		const onErr = (err) => {
+			const e = new Error(
+				err?.code === 'EADDRINUSE'
+					? `mTLS port ${targetPort} is already in use on 127.0.0.1`
+					: `Failed to start mTLS listener on port ${targetPort}: ${err?.message || err}`
+			)
+			e.status = err?.code === 'EADDRINUSE' ? 409 : 500
+			reject(e)
+		}
+		nextSrv.once('error', onErr)
+		nextSrv.listen(targetPort, '127.0.0.1', () => {
+			nextSrv.removeListener('error', onErr)
+			const addr = nextSrv.address()
+			resolve(typeof addr === 'object' && addr ? addr.port : targetPort)
+		})
+	})
+
+	mtlsServer = nextSrv
+	mtlsPolicy.enabled = true
+	mtlsPolicy.mtlsPort = boundPort
+	splitMtlsPort = boundPort
+	mtlsListenerPort = boundPort
+	reloadTlsContext()
+	try {
+		updateMtlsDiscoveryWebPort(defaultRuntimeDir(), boundPort)
+	} catch {
+		/* non-fatal discovery update */
+	}
+	return { port: boundPort }
+}
+
+function isSafeTestMtlsHost(rawHost) {
+	const h = String(rawHost || '').trim().toLowerCase()
+	if (!h || h.length > 253) return false
+	if (/[\s/@\\]/.test(h)) return false
+	const bare = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h
+	if (bare === '127.0.0.1' || bare === 'localhost' || bare === '::1') return true
+	// Block cloud metadata & link-local SSRF targets
+	if (
+		bare === '0.0.0.0' ||
+		bare === '::' ||
+		bare === '100.100.100.200' ||
+		bare.startsWith('169.254.') ||
+		bare.startsWith('fe80:') ||
+		bare.startsWith('::ffff:169.254.') ||
+		bare === 'metadata.google.internal' ||
+		bare === 'metadata.azure.internal' ||
+		bare.endsWith('.metadata.google.internal')
+	) {
+		return false
+	}
+	return /^[a-z0-9.:_-]+$/.test(bare)
+}
+
+function findMachineByLocalPort(portNum) {
+	const p = Number(portNum)
+	if (!Number.isInteger(p) || p <= 0) return null
+	const list = readTunnels()
+	for (const m of list) {
+		const eff = machineSupervisor ? machineSupervisor.getEffectiveLocalPort(m.id, m.local_port) : m.local_port
+		const effWeb = machineSupervisor ? machineSupervisor.getEffectiveWebLocalPort(m.id, m.local_port) : m.local_port
+		if (Number(eff) === p || Number(effWeb) === p || Number(m.local_port) === p) {
+			return m
+		}
+	}
+	return null
+}
+
+function detectDaemonIpcMtls() {
+	try {
+		const disc = readMtlsDiscovery(defaultRuntimeDir())
+		if (disc?.control_tls_port) return true
+		if (disc?.required) return true
+	} catch {
+		/* ignore */
+	}
+	return Boolean(mtlsPolicy.required || process.env.LATTICE_MTLS === '1' || process.env.LATTICE_MTLS === 'true')
+}
+
+function buildEncryptionStatus({
+	outerTransport,
+	innerMtls,
+	mtlsRequired,
+	daemonIpcMtls,
+	remoteEncryption = null,
+	peerFingerprint = null,
+	socketPqc = null,
+	fallbackActive = false,
+	fallbackReason = null
+}) {
+	const mat = activeTlsMaterial
+	const remotePqc =
+		remoteEncryption?.pqc && typeof remoteEncryption.pqc === 'object' ? remoteEncryption.pqc : null
+	return {
+		outer_transport: outerTransport,
+		inner_mtls: Boolean(innerMtls),
+		mtls_required: Boolean(mtlsRequired),
+		fallback_active: Boolean(fallbackActive),
+		fallback_reason: fallbackActive ? (fallbackReason || null) : null,
+		tls_version: innerMtls ? 'TLSv1.3' : null,
+		daemon_ipc_mtls: Boolean(daemonIpcMtls),
+		ca_fingerprint_sha256: remoteEncryption?.ca_fingerprint_sha256 ?? mat?.caFingerprintSha256 ?? null,
+		cert_fingerprint_sha256:
+			remoteEncryption?.cert_fingerprint_sha256 ?? peerFingerprint ?? mat?.certFingerprintSha256 ?? null,
+		cert_not_after: remoteEncryption?.cert_not_after ?? mat?.certNotAfter ?? null,
+		pqc: {
+			preferred_group: remotePqc?.preferred_group ?? 'X25519MLKEM768',
+			strict_groups: remotePqc?.strict_groups ?? PQC_STRICT_GROUPS,
+			ciphers: Array.isArray(remotePqc?.ciphers)
+				? remotePqc.ciphers
+				: PQC_TLS13_CIPHERS.split(':'),
+			required: Boolean(remotePqc?.required ?? mtlsPolicy.pqcRequired),
+			...(socketPqc?.cipher ? { negotiated_cipher: socketPqc.cipher } : {}),
+			...(socketPqc?.keyExchange ? { negotiated_group: socketPqc.keyExchange } : {})
+		}
+	}
+}
+
+function reloadTlsContext() {
+	const nextMaterial = loadTlsMaterial({ tlsDir: mtlsPolicy.tlsDir, role: 'ui' })
+	activeTlsMaterial = nextMaterial
+	const ctxOpts = buildMtlsServerOptions({ material: nextMaterial, policy: mtlsPolicy })
+	if (mainServerIsMtls && serverRef && typeof serverRef.setSecureContext === 'function') {
+		serverRef.setSecureContext(ctxOpts)
+	}
+	if (mtlsServer && typeof mtlsServer.setSecureContext === 'function') {
+		mtlsServer.setSecureContext(ctxOpts)
+	}
+	const prevAgent = httpsAgent
+	httpsAgent = createDefaultHttpsAgent()
+	try {
+		prevAgent.destroy()
+	} catch {
+		/* ignore */
+	}
+	for (const agent of peerHttpsAgents.values()) {
+		try {
+			agent.destroy()
+		} catch {
+			/* ignore */
+		}
+	}
+	peerHttpsAgents.clear()
+	return {
+		ok: true,
+		reloaded_at: new Date().toISOString(),
+		ca_fingerprint_sha256: nextMaterial.caFingerprintSha256,
+		cert_fingerprint_sha256: nextMaterial.certFingerprintSha256,
+		cert_not_after: nextMaterial.certNotAfter,
+		subject_cn: nextMaterial.subjectCN
+	}
+}
+
+/**
+ * Atomically update `web_mtls_port` in `<runtimeDir>/mtls.json` (mode `0o600`),
+ * preserving all daemon-owned fields (`control_tls_port`, `pty_tls_port`,
+ * `control_addr`, `pty_addr`, fingerprints, etc.) and rejecting symlinks via `lstatSync`.
+ */
+export function updateMtlsDiscoveryWebPort(runtimeDir, webMtlsPort) {
+	if (!runtimeDir || typeof runtimeDir !== 'string') return null
+	const normalizedPort =
+		webMtlsPort === null || webMtlsPort === undefined ? null : Number(webMtlsPort)
+	if (
+		normalizedPort !== null &&
+		(!Number.isInteger(normalizedPort) || normalizedPort < 1 || normalizedPort > 65535)
+	) {
+		throw new Error(`invalid web_mtls_port: ${webMtlsPort}`)
+	}
+
+	const filePath = path.join(runtimeDir, 'mtls.json')
+	let existing = null
+	try {
+		const stat = fs.lstatSync(filePath)
+		if (stat.isSymbolicLink()) {
+			throw new Error(`refusing to update symlinked mtls discovery file: ${filePath}`)
+		}
+		if (!stat.isFile()) {
+			throw new Error(`refusing to update non-regular mtls discovery file: ${filePath}`)
+		}
+		const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			throw new Error(`invalid mtls discovery object in ${filePath}`)
+		}
+		existing = parsed
+	} catch (err) {
+		if (err?.code === 'ENOENT') {
+			if (normalizedPort === null) return null
+			existing = {
+				version: 1,
+				enabled: true,
+				required: Boolean(mtlsPolicy?.required),
+				min_tls_version: '1.3',
+				bind: '127.0.0.1',
+				control_tls_port: 0,
+				pty_tls_port: 0,
+				web_mtls_port: normalizedPort,
+				unix_sockets_enabled: !Boolean(mtlsPolicy?.required),
+				ca_fingerprint_sha256: activeTlsMaterial?.caFingerprintSha256 || '',
+				daemon_cert_fingerprint_sha256: activeTlsMaterial?.certFingerprintSha256 || '',
+				daemon_cert_not_after: activeTlsMaterial?.certNotAfter || '',
+				pid: process.pid
+			}
+		} else {
+			throw err
+		}
+	}
+
+	fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 })
+	const next = {
+		...existing,
+		web_mtls_port: normalizedPort,
+		updated_at: new Date().toISOString()
+	}
+
+	const tmpPath = path.join(runtimeDir, `.mtls.json.tmp.${process.pid}`)
+	try {
+		const tmpStat = fs.lstatSync(tmpPath)
+		if (tmpStat.isSymbolicLink() || tmpStat.isFile()) {
+			fs.unlinkSync(tmpPath)
+		}
+	} catch (err) {
+		if (err?.code !== 'ENOENT') throw err
+	}
+
+	const payload = `${JSON.stringify(next, null, 2)}\n`
+	try {
+		fs.writeFileSync(tmpPath, payload, { flag: 'wx', mode: 0o600 })
+		fs.chmodSync(tmpPath, 0o600)
+		try {
+			const destStat = fs.lstatSync(filePath)
+			if (destStat.isSymbolicLink()) {
+				throw new Error(`refusing to update symlinked mtls discovery file: ${filePath}`)
+			}
+		} catch (err) {
+			if (err?.code !== 'ENOENT') throw err
+		}
+		fs.renameSync(tmpPath, filePath)
+		fs.chmodSync(filePath, 0o600)
+	} catch (err) {
+		try {
+			fs.unlinkSync(tmpPath)
+		} catch {
+			/* ignore cleanup error */
+		}
+		throw err
+	}
+	return next
+}
+
+function validateMachineMtlsPatch(payload, existing = null) {
+	const out = {}
+	if (payload.mtls_required !== undefined) {
+		out.mtls_required = Boolean(payload.mtls_required)
+	}
+	if (payload.mtls !== undefined) {
+		out.mtls = Boolean(payload.mtls)
+	}
+	const effectiveRequired =
+		out.mtls_required !== undefined ? out.mtls_required : Boolean(existing?.mtls_required)
+	if (effectiveRequired && out.mtls === false) {
+		const err = new Error('mTLS is required for this machine and cannot be disabled')
+		err.status = 403
+		throw err
+	}
+	if (out.mtls_required === true) {
+		out.mtls = true
+	}
+	if (payload.mtls_port !== undefined) {
+		if (payload.mtls_port === null || payload.mtls_port === '') {
+			out.mtls_port = undefined
+		} else {
+			const n = Number(payload.mtls_port)
+			if (!Number.isInteger(n) || n < 1024 || n > 65535 || n === 22) {
+				const err = new Error('mtls_port must be an integer between 1024 and 65535 (and not 22)')
+				err.status = 400
+				throw err
+			}
+			out.mtls_port = n
+		}
+	}
+	if (payload.mtls_server_name !== undefined) {
+		if (payload.mtls_server_name === null || String(payload.mtls_server_name).trim() === '') {
+			out.mtls_server_name = undefined
+		} else {
+			const sn = String(payload.mtls_server_name).trim()
+			if (!/^[A-Za-z0-9._-]{1,253}$/.test(sn)) {
+				const err = new Error('mtls_server_name must be a valid DNS hostname')
+				err.status = 400
+				throw err
+			}
+			out.mtls_server_name = sn
+		}
+	}
+	if (payload.mtls_fingerprint !== undefined) {
+		if (payload.mtls_fingerprint === null || String(payload.mtls_fingerprint).trim() === '') {
+			out.mtls_fingerprint = undefined
+		} else {
+			const fp = normalizeSha256Fingerprint(payload.mtls_fingerprint)
+			if (!fp) {
+				const err = new Error('mtls_fingerprint must be a valid 64-hex SHA-256 certificate fingerprint')
+				err.status = 400
+				throw err
+			}
+			out.mtls_fingerprint = fp
+		}
+	}
+	return out
+}
 
 /**
  * Low-latency pooled HTTP/HTTPS JSON helper backed by `httpAgent`/`httpsAgent`
@@ -232,7 +1154,7 @@ const httpsAgent = new https.Agent({
  * Retries once automatically on stale keep-alive socket resets before any bytes arrive.
  */
 function pooledHttpJson(targetUrl, opts = {}, retryCount = 0) {
-	const url = targetUrl instanceof URL ? targetUrl : new URL(String(targetUrl))
+	const rawUrl = targetUrl instanceof URL ? targetUrl : new URL(String(targetUrl))
 	const method = String(opts.method || 'GET').toUpperCase()
 	const timeoutMs = Math.max(250, Number(opts.timeoutMs) || 15_000)
 	const signal = opts.signal || null
@@ -252,9 +1174,75 @@ function pooledHttpJson(targetUrl, opts = {}, retryCount = 0) {
 		}
 		reqHeaders['content-length'] = String(Buffer.byteLength(payload))
 	}
+	const resolvedMachine =
+		opts.machine ||
+		(rawUrl.protocol === 'https:' && (rawUrl.hostname === '127.0.0.1' || rawUrl.hostname === 'localhost')
+			? findMachineByLocalPort(rawUrl.port)
+			: null)
+
+	// If safe mTLS fallback is already active for this optional-mTLS machine, route cleanly
+	// over the primary transport (HTTP inside Tailcat/SSH tunnel) unless explicitly probing mTLS.
+	let url = rawUrl
+	if (
+		url.protocol === 'https:' &&
+		resolvedMachine &&
+		!opts._mtlsProbe &&
+		isMtlsFallbackActive(resolvedMachine)
+	) {
+		url = new URL(url.toString())
+		url.protocol = 'http:'
+	}
+
 	const isHttps = url.protocol === 'https:'
+	const canFallbackToPrimary = Boolean(
+		isHttps &&
+			resolvedMachine &&
+			resolvedMachine.id !== 'local' &&
+			!opts._mtlsProbe &&
+			!opts._mtlsFallbackTried &&
+			!isMtlsRequiredForMachine(resolvedMachine)
+	)
+
+	const retryOverPrimary = (err, resolve, reject) => {
+		const { restartedTunnel } = activateMtlsFallback(
+			resolvedMachine,
+			err?.message || err?.code || 'mTLS handshake failed'
+		)
+		const fallbackUrl = new URL(url.toString())
+		fallbackUrl.protocol = 'http:'
+		const nextOpts = { ...opts, agent: httpAgent, _mtlsFallbackTried: true }
+		const runRetry = () => {
+			if (machineSupervisor && resolvedMachine.id) {
+				const effPort = machineSupervisor.getEffectiveLocalPort(
+					resolvedMachine.id,
+					Number(fallbackUrl.port) || resolvedMachine.local_port
+				)
+				if (effPort) fallbackUrl.port = String(effPort)
+			}
+			pooledHttpJson(fallbackUrl, nextOpts, 1).then(resolve, reject)
+		}
+		if (restartedTunnel) {
+			const nextPort = machineSupervisor
+				? machineSupervisor.getEffectiveLocalPort(resolvedMachine.id, resolvedMachine.local_port)
+				: resolvedMachine.local_port
+			waitForPort(nextPort, 1500).then(runRetry, runRetry)
+		} else {
+			runRetry()
+		}
+	}
+
 	const lib = isHttps ? https : http
-	const agent = isHttps ? httpsAgent : httpAgent
+	let agent
+	try {
+		agent = isHttps
+			? opts.agent || (resolvedMachine ? machineHttpsAgent(resolvedMachine) : httpsAgent)
+			: opts.agent || httpAgent
+	} catch (agentErr) {
+		if (canFallbackToPrimary) {
+			return new Promise((resolve, reject) => retryOverPrimary(agentErr, resolve, reject))
+		}
+		return Promise.reject(agentErr)
+	}
 
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
@@ -298,8 +1286,17 @@ function pooledHttpJson(targetUrl, opts = {}, retryCount = 0) {
 			},
 			(res) => {
 				responseStarted = true
+				const MAX_POOLED_HTTP_BYTES = 8 * 1024 * 1024
 				const chunks = []
-				res.on('data', (chunk) => chunks.push(chunk))
+				let totalBytes = 0
+				res.on('data', (chunk) => {
+					totalBytes += chunk.length
+					if (totalBytes > MAX_POOLED_HTTP_BYTES) {
+						req.destroy(new Error('remote response exceeded 8 MiB limit'))
+						return
+					}
+					chunks.push(chunk)
+				})
 				res.on('end', () => {
 					const latencyMs = Math.round(performance.now() - t0)
 					const raw = Buffer.concat(chunks).toString('utf8')
@@ -338,6 +1335,18 @@ function pooledHttpJson(targetUrl, opts = {}, retryCount = 0) {
 		})
 		req.on('error', (err) => {
 			const code = err?.code || ''
+			if (
+				!responseStarted &&
+				!abortedBySignal &&
+				canFallbackToPrimary &&
+				isMtlsFailureError(err, resolvedMachine)
+			) {
+				if (settled) return
+				settled = true
+				cleanup()
+				retryOverPrimary(err, resolve, reject)
+				return
+			}
 			const staleReset =
 				!responseStarted &&
 				!abortedBySignal &&
@@ -360,9 +1369,13 @@ function pooledHttpJson(targetUrl, opts = {}, retryCount = 0) {
 
 /** fetch()-compatible adapter backed by `pooledHttpJson` for `createMeshLinks`. */
 async function pooledFetchJson(url, init = {}) {
+	const headers = { ...(init.headers || {}) }
+	if (!headers['x-lattice-mesh-peer'] && !headers['X-Lattice-Mesh-Peer']) {
+		headers['x-lattice-mesh-peer'] = localIdentity().machine_id
+	}
 	const res = await pooledHttpJson(url, {
 		method: init.method || 'GET',
-		headers: init.headers || {},
+		headers,
 		body: init.body ?? null,
 		timeoutMs: init.timeoutMs || 60_000,
 		signal: init.signal || null
@@ -474,17 +1487,17 @@ function cleanTailcatTarget(raw) {
 	return cleaned
 }
 
-async function probeDaemonFingerprint(baseUrl, timeoutMs = 1200) {
+async function probeDaemonFingerprint(baseUrl, timeoutMs = 1200, machine = null) {
 	try {
-		const res = await fetch(new URL('/api/rpc', baseUrl), {
+		const res = await pooledHttpJson(new URL('/api/rpc', baseUrl), {
 			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ method: 'system.info', params: {} }),
-			signal: AbortSignal.timeout(timeoutMs)
+			headers: { 'x-lattice-mesh-peer': localIdentity().machine_id },
+			body: { method: 'system.info', params: {} },
+			timeoutMs,
+			machine
 		})
 		if (!res.ok) return null
-		const body = await res.json().catch(() => null)
-		const info = body?.result
+		const info = res.body?.result
 		if (!info || typeof info !== 'object') return null
 		if (info.started_at && info.pid && info.runtime_dir) {
 			return `${info.runtime_dir}|${info.pid}|${info.started_at}`
@@ -502,11 +1515,12 @@ async function fetchUpstreamMachines() {
 
 const BROTLI_FAST_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } }
 const GZIP_FAST_OPTS = { level: 4 }
+const JSON_COMPRESS_MIN_BYTES = 512
 
 function sendJson(res, status, body, req = null) {
 	const raw = Buffer.from(JSON.stringify(body), 'utf8')
 	const ae = req ? String(req.headers['accept-encoding'] || '') : ''
-	if (raw.length >= 2048 && ae.includes('br')) {
+	if (raw.length >= JSON_COMPRESS_MIN_BYTES && ae.includes('br')) {
 		zlib.brotliCompress(raw, BROTLI_FAST_OPTS, (err, compressed) => {
 			if (res.writableEnded || res.destroyed) return
 			if (err || !compressed) {
@@ -524,7 +1538,7 @@ function sendJson(res, status, body, req = null) {
 		})
 		return
 	}
-	if (raw.length >= 2048 && ae.includes('gzip')) {
+	if (raw.length >= JSON_COMPRESS_MIN_BYTES && ae.includes('gzip')) {
 		zlib.gzip(raw, GZIP_FAST_OPTS, (err, compressed) => {
 			if (res.writableEnded || res.destroyed) return
 			if (err || !compressed) {
@@ -549,6 +1563,237 @@ function sendJson(res, status, body, req = null) {
 	res.end(raw)
 }
 
+// ── Bounded Compressed Static Asset Cache (Slow-4G Optimization) ────────────
+const STATIC_ASSET_MIME = {
+	'.js': 'text/javascript; charset=utf-8',
+	'.mjs': 'text/javascript; charset=utf-8',
+	'.css': 'text/css; charset=utf-8',
+	'.html': 'text/html; charset=utf-8',
+	'.svg': 'image/svg+xml',
+	'.json': 'application/json; charset=utf-8',
+	'.webmanifest': 'application/manifest+json; charset=utf-8',
+	'.xml': 'text/xml; charset=utf-8',
+	'.txt': 'text/plain; charset=utf-8',
+	'.woff2': 'font/woff2',
+	'.woff': 'font/woff',
+	'.png': 'image/png',
+	'.jpg': 'image/jpeg',
+	'.jpeg': 'image/jpeg',
+	'.webp': 'image/webp',
+	'.gif': 'image/gif',
+	'.ico': 'image/x-icon',
+	'.avif': 'image/avif',
+	'.wasm': 'application/wasm'
+}
+// Never re-compress already-compressed binary formats (woff2, png, jpg, webp, avif, ico, gif)
+const STATIC_COMPRESSIBLE_EXTS = new Set([
+	'.js',
+	'.mjs',
+	'.css',
+	'.html',
+	'.svg',
+	'.json',
+	'.webmanifest',
+	'.xml',
+	'.txt'
+])
+const STATIC_BROTLI_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } }
+const STATIC_GZIP_OPTS = { level: 6 }
+const STATIC_CACHE_MAX_FILE_BYTES = 8 * 1024 * 1024
+
+function acceptEncodingSupports(header, token) {
+	if (!header) return false
+	const parts = String(header).toLowerCase().split(',')
+	for (const part of parts) {
+		const [enc, ...params] = part.split(';').map((s) => s.trim())
+		if (enc !== token) continue
+		let q = 1
+		for (const p of params) {
+			if (p.startsWith('q=')) {
+				const parsed = Number.parseFloat(p.slice(2))
+				q = Number.isFinite(parsed) ? parsed : 0
+			}
+		}
+		if (q > 0) return true
+	}
+	return false
+}
+
+function etagMatchesHeader(ifNoneMatch, etag) {
+	if (!ifNoneMatch) return false
+	const trimmed = String(ifNoneMatch).trim()
+	if (trimmed === '*') return true
+	const cleanTarget = etag.replace(/^W\//, '')
+	return trimmed.split(',').some((part) => part.trim().replace(/^W\//, '') === cleanTarget)
+}
+
+export function createStaticAssetHandler({ rootDir, maxEntries = 64 } = {}) {
+	const resolvedRoot = path.resolve(rootDir)
+	const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
+	/** @type {Map<string, any>} */
+	const cache = new Map()
+
+	function cacheControlFor(pathname) {
+		if (pathname.startsWith('/_app/immutable/') || pathname.startsWith('/fonts/')) {
+			return 'public, max-age=31536000, immutable'
+		}
+		if (
+			pathname.startsWith('/brand/') ||
+			/^\/(?:favicon|apple-touch-icon|android-chrome|maskable-icon|mstile|safari-pinned-tab|og-image|twitter-card|site\.webmanifest|browserconfig\.xml)/.test(
+				pathname
+			)
+		) {
+			return 'public, max-age=604800, stale-while-revalidate=86400'
+		}
+		if (pathname === '/_app/version.json' || pathname === '/index.html') {
+			return 'no-cache'
+		}
+		return 'public, max-age=3600'
+	}
+
+	function readRegularPrecompressed(filePath, rawMtimeMs) {
+		try {
+			const st = fs.lstatSync(filePath)
+			if (st.isSymbolicLink() || !st.isFile() || st.mtimeMs < rawMtimeMs - 1000) return null
+			if (st.size > STATIC_CACHE_MAX_FILE_BYTES) return null
+			return fs.readFileSync(filePath)
+		} catch {
+			return null
+		}
+	}
+
+	function loadAsset(pathname) {
+		let decoded
+		try {
+			decoded = decodeURIComponent(pathname)
+		} catch {
+			return null
+		}
+		if (!decoded || decoded === '/' || decoded.includes('\0') || decoded.includes('\\')) return null
+		if (decoded.endsWith('.br') || decoded.endsWith('.gz')) return null
+		const rel = decoded.replace(/^\/+/, '')
+		if (!rel) return null
+		const fullPath = path.resolve(resolvedRoot, rel)
+		if (!fullPath.startsWith(rootPrefix)) return null
+
+		const immutable = pathname.startsWith('/_app/immutable/') || pathname.startsWith('/fonts/')
+		const existing = cache.get(pathname)
+		if (existing && immutable) {
+			cache.delete(pathname)
+			cache.set(pathname, existing)
+			return existing
+		}
+
+		let st
+		try {
+			st = fs.lstatSync(fullPath)
+		} catch {
+			return null
+		}
+		if (st.isSymbolicLink() || !st.isFile() || st.size > STATIC_CACHE_MAX_FILE_BYTES) return null
+
+		if (existing && existing.mtimeMs === st.mtimeMs && existing.size === st.size) {
+			cache.delete(pathname)
+			cache.set(pathname, existing)
+			return existing
+		}
+
+		const ext = path.extname(fullPath).toLowerCase()
+		const contentType = STATIC_ASSET_MIME[ext]
+		if (!contentType) return null
+
+		const raw = fs.readFileSync(fullPath)
+		const compressible = STATIC_COMPRESSIBLE_EXTS.has(ext)
+		let br = null
+		let gz = null
+		if (compressible) {
+			br =
+				readRegularPrecompressed(`${fullPath}.br`, st.mtimeMs) ||
+				zlib.brotliCompressSync(raw, STATIC_BROTLI_OPTS)
+			gz =
+				readRegularPrecompressed(`${fullPath}.gz`, st.mtimeMs) ||
+				zlib.gzipSync(raw, STATIC_GZIP_OPTS)
+		}
+
+		const baseTag = `${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}`
+		const entry = {
+			raw,
+			br,
+			gz,
+			baseTag,
+			contentType,
+			cacheControl: cacheControlFor(pathname),
+			compressible,
+			mtimeMs: st.mtimeMs,
+			size: st.size
+		}
+
+		if (cache.has(pathname)) {
+			cache.delete(pathname)
+		} else if (cache.size >= maxEntries) {
+			const oldestKey = cache.keys().next().value
+			if (oldestKey !== undefined) cache.delete(oldestKey)
+		}
+		cache.set(pathname, entry)
+		return entry
+	}
+
+	function serve(req, res, pathname) {
+		if (req.method !== 'GET' && req.method !== 'HEAD') return false
+		const entry = loadAsset(pathname)
+		if (!entry) return false
+
+		const ae = String(req.headers['accept-encoding'] || '')
+		let encoding = null
+		let body = entry.raw
+		let etag = `"${entry.baseTag}"`
+		if (entry.compressible) {
+			if (entry.br && acceptEncodingSupports(ae, 'br')) {
+				encoding = 'br'
+				body = entry.br
+				etag = `"${entry.baseTag}-br"`
+			} else if (entry.gz && acceptEncodingSupports(ae, 'gzip')) {
+				encoding = 'gzip'
+				body = entry.gz
+				etag = `"${entry.baseTag}-gz"`
+			}
+		}
+
+		const headers = {
+			etag,
+			'cache-control': entry.cacheControl
+		}
+		if (entry.compressible) {
+			headers.vary = 'Accept-Encoding'
+		}
+
+		if (etagMatchesHeader(req.headers['if-none-match'], etag)) {
+			res.writeHead(304, headers)
+			res.end()
+			return true
+		}
+
+		headers['content-type'] = entry.contentType
+		headers['content-length'] = body.length
+		if (encoding) {
+			headers['content-encoding'] = encoding
+		}
+		res.writeHead(200, headers)
+		if (req.method === 'HEAD') {
+			res.end()
+		} else {
+			res.end(body)
+		}
+		return true
+	}
+
+	return {
+		serve,
+		cacheSize: () => cache.size,
+		clear: () => cache.clear()
+	}
+}
+
 async function readBody(req, maxBytes = 4 * 1024 * 1024) {
 	const chunks = []
 	let total = 0
@@ -564,6 +1809,11 @@ async function readBody(req, maxBytes = 4 * 1024 * 1024) {
 
 const REMOTE_STRIP_HEADERS = new Set([
 	'cookie',
+	'authorization',
+	'proxy-authorization',
+	'origin',
+	'sec-fetch-site',
+	'referer',
 	'x-forwarded-for',
 	'x-forwarded-host',
 	'x-forwarded-proto',
@@ -571,8 +1821,1180 @@ const REMOTE_STRIP_HEADERS = new Set([
 	'forwarded',
 	'via',
 	'keep-alive',
-	'proxy-connection'
+	'proxy-connection',
+	'x-lattice-forwarded',
+	'x-lattice-mesh-peer',
+	'x-lattice-mesh-remote'
 ])
+
+const REMOTE_PROXY_ALLOWED_PREFIXES = [
+	'/api/rpc',
+	'/api/policy',
+	'/api/panes',
+	'/api/pane/',
+	'/api/bootstrap',
+	'/api/fs/',
+	'/api/attachments',
+	'/api/system/metrics',
+	'/api/usage',
+	'/api/dags',
+	'/api/dag-templates',
+	'/api/events',
+	'/api/status',
+	'/api/presence',
+	'/api/bridge',
+	'/api/health',
+	'/api/batch',
+	'/api/traces',
+	'/api/evals'
+]
+
+export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
+	{
+		key: 'panes_view',
+		label: 'View Panes & Terminals',
+		category: 'Terminals & Panes',
+		group: 'Terminals & Panes',
+		description: 'Allow remote mesh peers to view workspaces, tabs, panes, and attach terminal streams'
+	},
+	{
+		key: 'panes_spawn',
+		label: 'Spawn & Manage Panes',
+		category: 'Terminals & Panes',
+		group: 'Terminals & Panes',
+		description: 'Allow remote mesh peers to create, split, rename, and close workspaces, tabs, and panes'
+	},
+	{
+		key: 'panes_input',
+		label: 'Send Pane Input & Prompts',
+		category: 'Terminals & Panes',
+		group: 'Terminals & Panes',
+		description: 'Allow remote mesh peers to send keystrokes, pastes, agent launches, and pane prompts'
+	},
+	{
+		key: 'files_read',
+		label: 'Read & Download Files',
+		category: 'Files & Workflows',
+		group: 'Files & Workflows',
+		description: 'Allow remote mesh peers to browse directories and download files'
+	},
+	{
+		key: 'files_write',
+		label: 'Upload & Modify Files',
+		category: 'Files & Workflows',
+		group: 'Files & Workflows',
+		description: 'Allow remote mesh peers to upload, modify, or delete files'
+	},
+	{
+		key: 'dags_templates',
+		label: 'DAGs & Templates',
+		category: 'Files & Workflows',
+		group: 'Files & Workflows',
+		description: 'Expose DAG library, saved DAG templates, and pane DAGs to remote mesh peers'
+	},
+	{
+		key: 'queues_expose',
+		label: 'Work Queues',
+		category: 'Automation & Mesh',
+		group: 'Automation & Mesh',
+		description: 'Expose work queues (push, pull, ack, nack, stats) to remote mesh peers'
+	},
+	{
+		key: 'messaging_expose',
+		label: 'Agent Messaging',
+		category: 'Automation & Mesh',
+		group: 'Automation & Mesh',
+		description: 'Expose durable agent messaging (send, inbox, reply, ack) to remote mesh peers'
+	},
+	{
+		key: 'loops_expose',
+		label: 'Loops & Flows',
+		category: 'Automation & Mesh',
+		group: 'Automation & Mesh',
+		description: 'Expose automation loops, watches, schedules, and declarative flows to remote mesh peers'
+	},
+	{
+		key: 'adapters_expose',
+		label: 'Adapters & Webhooks',
+		category: 'Automation & Mesh',
+		group: 'Automation & Mesh',
+		description: 'Expose API adapters and inbound webhook status/metadata to remote mesh peers'
+	},
+	{
+		key: 'traces_evals_expose',
+		label: 'Traces, Metrics & Evals',
+		category: 'Observability & Memory',
+		group: 'Observability & Memory',
+		description: 'Expose traces, metrics, usage, datasets, and eval execution to remote mesh peers'
+	},
+	{
+		key: 'memory_expose',
+		label: 'Memory & Transcripts',
+		category: 'Observability & Memory',
+		group: 'Observability & Memory',
+		description: 'Expose semantic memory recall and transcripts to remote mesh peers'
+	}
+])
+
+export const MESH_RBAC_POLICY_KEYS = Object.freeze(MESH_RBAC_POLICY_DESCRIPTORS.map((d) => d.key))
+
+export const READ_ONLY_BATCH_RPC_METHODS = new Set([
+	'session.get',
+	'session.pane.list',
+	'session.pane.get',
+	'system.info',
+	'system.ping',
+	'policy.get',
+	'queue.list',
+	'queue.stats',
+	'queue.get',
+	'loop.list',
+	'adapter.list',
+	'webhook.list',
+	'flow.list',
+	'msg.list'
+])
+
+async function mapWithConcurrency(items, concurrency, workerFn) {
+	const results = new Array(items.length)
+	if (items.length === 0) return results
+	let cursor = 0
+	const limit = Math.max(1, Math.min(concurrency, items.length))
+	await Promise.all(
+		Array.from({ length: limit }, async () => {
+			while (true) {
+				const idx = cursor++
+				if (idx >= items.length) break
+				results[idx] = await workerFn(items[idx], idx)
+			}
+		})
+	)
+	return results
+}
+
+export const POLICY_MUTATION_FORBIDDEN_ERROR =
+	'Mesh RBAC policies are local CLI-only (run `lattice policy set <feature> on|off` on this host) and cannot be changed from the Web UI or remote peers.'
+
+export function defaultMeshRbacPolicy() {
+	const out = {}
+	for (const key of MESH_RBAC_POLICY_KEYS) out[key] = true
+	return out
+}
+
+export function normalizeMeshRbacPolicy(raw) {
+	const policy = defaultMeshRbacPolicy()
+	if (!raw || typeof raw !== 'object') return policy
+	const source =
+		raw.policy && typeof raw.policy === 'object'
+			? raw.policy
+			: raw.features && typeof raw.features === 'object'
+				? raw.features
+				: raw
+	for (const key of MESH_RBAC_POLICY_KEYS) {
+		if (typeof source[key] === 'boolean') {
+			policy[key] = source[key]
+		}
+	}
+	if (Array.isArray(raw.entries)) {
+		for (const entry of raw.entries) {
+			if (entry && typeof entry.key === 'string' && typeof entry.enabled === 'boolean') {
+				if (Object.prototype.hasOwnProperty.call(policy, entry.key)) {
+					policy[entry.key] = entry.enabled
+				}
+			}
+		}
+	}
+	return policy
+}
+
+export function buildMeshPolicyEntries(policy = defaultMeshRbacPolicy(), rawEntries = null) {
+	const normalized = normalizeMeshRbacPolicy(policy)
+	const rawByKey = new Map()
+	if (Array.isArray(rawEntries)) {
+		for (const item of rawEntries) {
+			if (item && typeof item.key === 'string') {
+				rawByKey.set(item.key, item)
+			}
+		}
+	}
+	const knownKeys = new Set()
+	const entries = MESH_RBAC_POLICY_DESCRIPTORS.map((desc) => {
+		knownKeys.add(desc.key)
+		const fromRaw = rawByKey.get(desc.key)
+		const enabled = Boolean(normalized[desc.key])
+		return {
+			key: desc.key,
+			label: fromRaw?.label || desc.label,
+			category: desc.category,
+			group: desc.group,
+			description: fromRaw?.description || desc.description,
+			enabled,
+			cli_toggle: `lattice policy set ${desc.key} ${enabled ? 'off' : 'on'}`
+		}
+	})
+	if (Array.isArray(rawEntries)) {
+		for (const item of rawEntries) {
+			if (!item || typeof item.key !== 'string' || knownKeys.has(item.key)) continue
+			knownKeys.add(item.key)
+			const enabled = Boolean(item.enabled)
+			const category = String(item.category || item.group || 'Other')
+			entries.push({
+				key: item.key,
+				label: String(item.label || item.key),
+				category,
+				group: category,
+				description: String(item.description || ''),
+				enabled,
+				cli_toggle: `lattice policy set ${item.key} ${enabled ? 'off' : 'on'}`
+			})
+		}
+	}
+	return entries
+}
+
+export function isForbiddenPolicyMutationRpc(method, params = null) {
+	if (typeof method === 'string') {
+		const m = method.trim().toLowerCase()
+		if (m === 'policy.set' || m === 'policy.reset') return true
+		if (m === 'session.batch' || m === 'batch') {
+			const ops = Array.isArray(params?.ops)
+				? params.ops
+				: Array.isArray(params?.commands)
+					? params.commands
+					: []
+			return ops.some((op) => isForbiddenPolicyMutationRpc(op?.method, op?.params))
+		}
+	}
+	return false
+}
+
+export function findForbiddenPolicyMutationRpc(body, { isBatchEndpoint = false } = {}) {
+	if (!body) return false
+	if (isBatchEndpoint) {
+		const ops = Array.isArray(body)
+			? body
+			: Array.isArray(body?.ops)
+				? body.ops
+				: Array.isArray(body?.commands)
+					? body.commands
+					: []
+		return ops.some((op) => isForbiddenPolicyMutationRpc(op?.method, op?.params))
+	}
+	const items = Array.isArray(body) ? body : [body]
+	return items.some((item) => isForbiddenPolicyMutationRpc(item?.method, item?.params))
+}
+
+function collectRpcCallsFromPayload(body, { isBatchEndpoint = false } = {}) {
+	const out = []
+	const visit = (item, depth = 0) => {
+		if (!item || typeof item !== 'object' || depth > 4) return
+		const m = String(item.method || '').trim().toLowerCase()
+		if (!m) return
+		const p = item.params && typeof item.params === 'object' ? item.params : {}
+		if (m === 'session.batch' || m === 'batch') {
+			const ops = Array.isArray(p.ops) ? p.ops : Array.isArray(p.commands) ? p.commands : []
+			for (const op of ops) visit(op, depth + 1)
+			return
+		}
+		out.push({ method: m, params: p })
+	}
+	if (isBatchEndpoint) {
+		const ops = Array.isArray(body)
+			? body
+			: Array.isArray(body?.ops)
+				? body.ops
+				: Array.isArray(body?.commands)
+					? body.commands
+					: []
+		for (const op of ops) visit(op, 0)
+		return out
+	}
+	const items = Array.isArray(body) ? body : [body]
+	for (const item of items) visit(item, 0)
+	return out
+}
+
+const RPC_EXEMPT_READ_ONLY_METHODS = new Set([
+	'policy.get',
+	'system.info',
+	'system.ping',
+	'health',
+	'auth.hello',
+	'mesh.identity'
+])
+
+const RPC_PANES_SPAWN_EXACT = new Set([
+	'session.apply',
+	'pane.respawn',
+	'session.pty.cleanup',
+	'session.pane.resize',
+	'session.tab.layout',
+	'session.pane.zoom',
+	'session.ui.set',
+	'seat.spawn_shell',
+	'seat.open_live_tui',
+	'seat.swap_harness',
+	'orchestrator.bootstrap',
+	'orchestrator.restart_pty',
+	'orchestrator.switch_harness'
+])
+
+const RPC_PANES_INPUT_EXACT = new Set([
+	'agent.tell',
+	'agent.ask',
+	'agent.reply',
+	'agent.broadcast',
+	'seat.delegate',
+	'orchestrator.chat',
+	'approval.resolve',
+	'approval.create',
+	'escalation.respond'
+])
+
+const RPC_PANES_VIEW_EXACT = new Set([
+	'agent.list',
+	'agent.roster',
+	'agent.resolve',
+	'agent.find',
+	'agent.whoami',
+	'agent.read',
+	'agent.wait',
+	'session.focus',
+	'session.workspace.focus',
+	'session.tab.focus',
+	'session.pane.focus',
+	'session.pane.wait',
+	'session.pane.scroll',
+	'session.bootstrap',
+	'session.list',
+	'seat.list',
+	'seat.get',
+	'seat.activity',
+	'orchestrator.status',
+	'orchestrator.suggest',
+	'approval.list',
+	'escalation.list',
+	'harness.list',
+	'harness.detect',
+	'harness.models',
+	'endpoint.list',
+	'presence.list'
+])
+
+const RPC_WATCH_INPUT_METHODS = new Set([
+	'watch.start',
+	'watch.once',
+	'watch.set',
+	'watch.restart',
+	'watch.on',
+	'watch.enable',
+	'watch.resume',
+	'watch.toggle'
+])
+
+const RPC_WATCH_PANES_VIEW_METHODS = new Set([
+	'watch.panes',
+	'watch.list_all'
+])
+
+const RPC_FILES_READ_RE = /^(?:artifact|files?)\.(?:read|list|stat|download|get|search|tree)$/
+const RPC_PANES_SPAWN_RE =
+	/^(?:session\.(?:workspace|tab|pane)\.(?:new|create|open|split|close|delete|rename|kill|remove|move|swap|restart|respawn)|(?:workspace|tab)\.[a-z0-9_.-]+)$/
+const RPC_PANES_INPUT_RE =
+	/^session\.pane\.(?:input|paste|message|tell|launch|send_keys|send_text|ask|broadcast|reply|run|interrupt|clear)$/
+const RPC_PANES_VIEW_RE =
+	/^(?:session\.(?:get|state|export|find)|session\.(?:workspace|tab|pane)\.(?:get|list|read|find|status|capture|screen|snapshot))$/
+const HTTP_PANES_SPAWN_RE =
+	/^\/api\/session\/(?:workspace|tab|pane)\/(?:new|create|open|split|close|delete|rename|kill|remove|move|swap|restart|respawn)(?:\/|$)/
+const HTTP_PANES_INPUT_RE = /^\/api\/pane\/(?:input|paste|message|tell|send|keys|launch)(?:\/|$)/
+const HTTP_PANES_VIEW_RE = /^\/api\/pane\/(?:capture|screen|snapshot)(?:\/|$)/
+const HTTP_FS_READ_RE = /^\/api\/fs\/(?:list|tree|read|download|download-zip|download-ticket|stat|search|cwd)(?:\/|$)/
+const HTTP_FS_WRITE_RE = /^\/api\/fs\/(?:upload|write|mkdir|rename|delete|rm|attachments)(?:\/|$)/
+
+const RPC_SPAWN_WITH_EXEC_PARAMS = new Set([
+	'session.workspace.open',
+	'session.workspace.create',
+	'session.tab.open',
+	'session.tab.create',
+	'session.pane.open',
+	'session.pane.split',
+	'session.pane.create',
+	'session.pane.new',
+	'session.pane.restart',
+	'session.apply',
+	'seat.spawn_shell'
+])
+
+function hasSpawnExecParams(params, depth = 0) {
+	if (!params || typeof params !== 'object' || depth > 8) return false
+	const hasNonEmptyStr = (v) => typeof v === 'string' && v.trim().length > 0
+	const hasNonEmptyArgs = (v) =>
+		(Array.isArray(v) && v.some((a) => String(a ?? '').trim().length > 0)) || hasNonEmptyStr(v)
+	const isNonDefaultProgram = (v) => {
+		if (typeof v !== 'string') return false
+		const trimmed = v.trim().toLowerCase()
+		return trimmed.length > 0 && trimmed !== 'sh' && trimmed !== '/bin/sh'
+	}
+	if (
+		hasNonEmptyArgs(params.args) ||
+		hasNonEmptyStr(params.command) ||
+		hasNonEmptyStr(params.prompt) ||
+		hasNonEmptyStr(params.message) ||
+		isNonDefaultProgram(params.program) ||
+		isNonDefaultProgram(params.harness)
+	) {
+		return true
+	}
+	if (params.spec && typeof params.spec === 'object') {
+		if (hasSpawnExecParams(params.spec, depth + 1)) return true
+	}
+	if (Array.isArray(params.workspaces)) {
+		for (const ws of params.workspaces) {
+			if (hasSpawnExecParams(ws, depth + 1)) return true
+			if (Array.isArray(ws?.tabs)) {
+				for (const tab of ws.tabs) {
+					if (hasSpawnExecParams(tab, depth + 1)) return true
+					if (Array.isArray(tab?.panes)) {
+						for (const pane of tab.panes) {
+							if (hasSpawnExecParams(pane, depth + 1)) return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+export const REMOTE_EXEMPT_HTTP_PATHS = new Set([
+	'GET /api/health',
+	'HEAD /api/health',
+	'GET /api/bridge',
+	'HEAD /api/bridge',
+	'GET /api/policy',
+	'HEAD /api/policy',
+	'GET /api/bootstrap',
+	'GET /api/auth/me',
+	'GET /api/presence',
+	'GET /api/events',
+	'GET /api/machines/local/status',
+	'POST /api/mesh/poll',
+	'POST /api/mesh/result',
+	'POST /api/rpc',
+	'POST /api/batch'
+])
+
+/**
+ * Return the full ordered list of Mesh RBAC policy keys required for a remote peer to
+ * invoke `rpcMethod` (with optional `params`).
+ *
+ * - Returns `[]` ONLY for explicitly exempt read-only metadata/discovery RPCs.
+ * - Returns `['unknown_rpc']` for unmapped RPC methods (fail-closed default!).
+ */
+export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
+	const rpc = String(rpcMethod || '').trim().toLowerCase()
+	if (!rpc) return ['unknown_rpc']
+	if (RPC_EXEMPT_READ_ONLY_METHODS.has(rpc)) return []
+
+	// Memory & transcripts MUST be checked BEFORE `adapter.*` and `seat.*`!
+	if (
+		rpc.startsWith('memory.') ||
+		rpc.startsWith('transcript.') ||
+		rpc.startsWith('seat.transcript.') ||
+		rpc.startsWith('adapter.transcript.')
+	) {
+		return ['memory_expose']
+	}
+
+	// Agent spawn/open (also requires `panes_input` when params carry an initial prompt/message/command/args,
+	// and `dags_templates` when params specify `template` or `dag_template`)
+	if (rpc === 'agent.open' || rpc === 'agent.spawn') {
+		const p = params && typeof params === 'object' ? params : null
+		const keys = ['panes_spawn']
+		const hasPrompt = Boolean(
+			p &&
+				((typeof p.prompt === 'string' && p.prompt.trim().length > 0) ||
+					(typeof p.message === 'string' && p.message.trim().length > 0) ||
+					(typeof p.command === 'string' && p.command.trim().length > 0) ||
+					(Array.isArray(p.args) && p.args.some((a) => String(a ?? '').trim().length > 0)) ||
+					(typeof p.args === 'string' && p.args.trim().length > 0))
+		)
+		if (hasPrompt) keys.push('panes_input')
+		const hasDagTemplate = Boolean(
+			p &&
+				((typeof p.template === 'string' && p.template.trim().length > 0) ||
+					(typeof p.dag_template === 'string' && p.dag_template.trim().length > 0))
+		)
+		if (hasDagTemplate) keys.push('dags_templates')
+		return keys
+	}
+	if (RPC_SPAWN_WITH_EXEC_PARAMS.has(rpc)) {
+		return hasSpawnExecParams(params) ? ['panes_spawn', 'panes_input'] : ['panes_spawn']
+	}
+	if (rpc === 'agent.inbox' || rpc === 'session.pane.inbox' || rpc === 'notifications.push') {
+		return ['messaging_expose']
+	}
+
+	if (rpc === 'session.pane.attach') {
+		const keys = ['panes_input']
+		const hasFiles = Array.isArray(params?.files) && params.files.length > 0
+		const hasFilePaths = Array.isArray(params?.file_paths) && params.file_paths.length > 0
+		if (hasFilePaths) keys.push('files_read')
+		if (hasFiles || hasFilePaths) keys.push('files_write')
+		return keys
+	}
+
+	// Exact pane view/input/spawn sets (check focus/view before generic session.workspace.*/session.tab.*)
+	if (RPC_PANES_VIEW_EXACT.has(rpc)) return ['panes_view']
+	if (RPC_PANES_INPUT_EXACT.has(rpc)) return ['panes_input']
+	if (RPC_PANES_SPAWN_EXACT.has(rpc)) return ['panes_spawn']
+	if (RPC_PANES_SPAWN_RE.test(rpc)) return ['panes_spawn']
+	if (RPC_PANES_INPUT_RE.test(rpc)) return ['panes_input']
+	if (RPC_PANES_VIEW_RE.test(rpc)) return ['panes_view']
+
+	// Watches & schedules (mutating/prompt-sending watches also require `panes_input`;
+	// pane-listing watch helpers also require `panes_view`)
+	if (RPC_WATCH_INPUT_METHODS.has(rpc)) return ['loops_expose', 'panes_input']
+	if (RPC_WATCH_PANES_VIEW_METHODS.has(rpc)) return ['loops_expose', 'panes_view']
+	if (rpc.startsWith('watch.') || rpc.startsWith('schedule.') || rpc.startsWith('loop.') || rpc.startsWith('flow.')) {
+		return ['loops_expose']
+	}
+
+	// DAGs, templates, bundles & registry (`bundle.start` also spawns panes)
+	if (rpc === 'bundle.start') return ['dags_templates', 'panes_spawn']
+	if (
+		rpc.startsWith('dag.') ||
+		rpc.startsWith('dag_template.') ||
+		rpc.startsWith('template.') ||
+		rpc.startsWith('bundle.') ||
+		rpc.startsWith('registry.')
+	) {
+		return ['dags_templates']
+	}
+
+	// Files & artifacts
+	if (rpc.startsWith('artifact.') || rpc.startsWith('file.') || rpc.startsWith('files.')) {
+		return [RPC_FILES_READ_RE.test(rpc) ? 'files_read' : 'files_write']
+	}
+
+	// Work queues
+	if (rpc.startsWith('queue.')) return ['queues_expose']
+
+	// Durable messaging & mailbox
+	if (rpc.startsWith('msg.') || rpc.startsWith('mailbox.')) return ['messaging_expose']
+
+	// Outbound API adapters & inbound webhooks
+	if (rpc.startsWith('adapter.') || rpc.startsWith('webhook.')) return ['adapters_expose']
+
+	// Traces, evals, metrics, scores, usage & datasets
+	if (
+		rpc.startsWith('trace.') ||
+		rpc.startsWith('eval.') ||
+		rpc.startsWith('metrics.') ||
+		rpc.startsWith('dataset.') ||
+		rpc.startsWith('score.') ||
+		rpc.startsWith('usage.')
+	) {
+		return ['traces_evals_expose']
+	}
+
+	// Fail-closed default for any unknown RPC method from a remote mesh peer!
+	return ['unknown_rpc']
+}
+
+/**
+ * Map an HTTP route, WebSocket upgrade path, or RPC method name to its controlling
+ * Mesh RBAC policy key (one of the 12 boolean feature toggles, or `'unknown_rpc'` for
+ * fail-closed unmapped RPCs), or `null` for explicitly exempt read-only status/identity probes.
+ */
+export function requiredMeshPolicyForRequest(method, pathname, rpcMethod = null) {
+	const httpMethod = String(method || 'GET').trim().toUpperCase()
+	const rawPath = String(pathname || '').trim().split('?')[0]
+	const normPath = rawPath.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/'
+	const lowerPath = normPath.toLowerCase()
+	const rpc = rpcMethod ? String(rpcMethod).trim().toLowerCase() : ''
+
+	// RPC method mapping takes precedence when an RPC method is supplied
+	if (rpc) {
+		const keys = requiredMeshPolicyKeysForRpc(rpc, null)
+		return keys.length > 0 ? keys[0] : null
+	}
+
+	// Always-readable status, health, identity & policy inspection probes
+	if (
+		lowerPath === '/api/health' ||
+		lowerPath === '/api/bridge' ||
+		lowerPath === '/api/policy' ||
+		lowerPath === '/api/bootstrap' ||
+		lowerPath === '/api/auth/me' ||
+		lowerPath === '/api/presence' ||
+		lowerPath === '/ws/presence' ||
+		/^\/api\/machines\/[^/]+\/status$/.test(lowerPath) ||
+		/^\/api\/machines\/[^/]+\/api\/policy$/.test(lowerPath)
+	) {
+		return null
+	}
+
+	// WebSocket terminal streams
+	if (lowerPath === '/ws/raw' || lowerPath === '/ws') {
+		return 'panes_view'
+	}
+
+	// Panes & sessions
+	if (httpMethod === 'POST' && HTTP_PANES_SPAWN_RE.test(lowerPath)) return 'panes_spawn'
+	if (httpMethod === 'POST' && HTTP_PANES_INPUT_RE.test(lowerPath)) return 'panes_input'
+	if (httpMethod === 'POST' && lowerPath === '/api/pane/seen') return 'panes_view'
+	if (lowerPath === '/api/pane/inbox' || lowerPath.startsWith('/api/pane/inbox/')) return 'messaging_expose'
+	if (
+		(httpMethod === 'GET' || httpMethod === 'HEAD') &&
+		(HTTP_PANES_VIEW_RE.test(lowerPath) ||
+			lowerPath === '/api/session' ||
+			lowerPath === '/api/panes' ||
+			lowerPath === '/api/status')
+	) {
+		return 'panes_view'
+	}
+
+	// Filesystem & attachments
+	if (
+		(httpMethod === 'POST' || httpMethod === 'PUT' || httpMethod === 'DELETE') &&
+		(HTTP_FS_WRITE_RE.test(lowerPath) || lowerPath === '/api/attachments' || lowerPath.startsWith('/api/attachments/'))
+	) {
+		return 'files_write'
+	}
+	if (
+		HTTP_FS_READ_RE.test(lowerPath) ||
+		((httpMethod === 'GET' || httpMethod === 'HEAD') && lowerPath.startsWith('/api/attachments/'))
+	) {
+		return 'files_read'
+	}
+
+	// DAGs & templates
+	if (
+		lowerPath === '/api/dag' ||
+		lowerPath.startsWith('/api/dag/') ||
+		lowerPath === '/api/dags' ||
+		lowerPath.startsWith('/api/dags/') ||
+		lowerPath === '/api/dag-library' ||
+		lowerPath.startsWith('/api/dag-library/') ||
+		lowerPath === '/api/dag-templates' ||
+		lowerPath.startsWith('/api/dag-templates/') ||
+		lowerPath === '/api/templates' ||
+		lowerPath.startsWith('/api/templates/')
+	) {
+		return 'dags_templates'
+	}
+
+	// Queues
+	if (lowerPath === '/api/queues' || lowerPath.startsWith('/api/queues/') || lowerPath.startsWith('/api/queue/')) {
+		return 'queues_expose'
+	}
+
+	// Messaging
+	if (lowerPath === '/api/messages' || lowerPath.startsWith('/api/messages/') || lowerPath.startsWith('/api/msg/')) {
+		return 'messaging_expose'
+	}
+
+	// Loops & flows
+	if (
+		lowerPath === '/api/loops' ||
+		lowerPath.startsWith('/api/loops/') ||
+		lowerPath.startsWith('/api/loop/') ||
+		lowerPath === '/api/flows' ||
+		lowerPath.startsWith('/api/flows/') ||
+		lowerPath.startsWith('/api/flow/')
+	) {
+		return 'loops_expose'
+	}
+
+	// Adapters & inbound webhooks
+	if (
+		lowerPath === '/api/adapters' ||
+		lowerPath.startsWith('/api/adapters/') ||
+		lowerPath === '/api/webhooks' ||
+		lowerPath.startsWith('/api/webhooks/') ||
+		(httpMethod === 'POST' && lowerPath.startsWith('/webhooks/'))
+	) {
+		return 'adapters_expose'
+	}
+
+	// Traces, evals, metrics & usage
+	if (
+		lowerPath === '/api/traces' ||
+		lowerPath.startsWith('/api/traces/') ||
+		lowerPath === '/api/evals' ||
+		lowerPath.startsWith('/api/evals/') ||
+		lowerPath === '/api/metrics' ||
+		lowerPath.startsWith('/api/metrics/') ||
+		lowerPath === '/api/datasets' ||
+		lowerPath.startsWith('/api/datasets/') ||
+		lowerPath === '/api/system/metrics' ||
+		lowerPath === '/api/usage'
+	) {
+		return 'traces_evals_expose'
+	}
+
+	// Memory & transcripts
+	if (
+		lowerPath === '/api/memory' ||
+		lowerPath.startsWith('/api/memory/') ||
+		lowerPath === '/api/transcripts' ||
+		lowerPath.startsWith('/api/transcripts/')
+	) {
+		return 'memory_expose'
+	}
+
+	return null
+}
+
+const LOCAL_CLI_MTLS_CN_RE = /^(?:lattice-)?(?:cli|tui)(?:\..+)?$/i
+
+function isLoopbackAddr(addr) {
+	const raw = String(addr || '').trim().toLowerCase()
+	if (!raw) return false
+	if (raw === '::1') return true
+	const v4 = raw.startsWith('::ffff:') ? raw.slice(7) : raw
+	return net.isIPv4(v4) && v4.startsWith('127.')
+}
+
+/**
+ * Determine whether an inbound request arrived from a remote mesh peer rather than
+ * the local user/browser/CLI on this host.
+ */
+export function isRemoteMeshRequest(req, opts = {}) {
+	if (!req || typeof req !== 'object') return false
+	const headers = req.headers || {}
+	const hasMeshPeerHeader = String(headers['x-lattice-mesh-peer'] || '').trim().length > 0
+	const hasMeshRemoteHeader = String(headers['x-lattice-mesh-remote'] || '').trim().length > 0
+	if (hasMeshPeerHeader) {
+		return true
+	}
+	if (String(headers['x-lattice-mesh-remote'] || '').trim() === '1') {
+		return true
+	}
+	const sock = req.socket
+	if (sock?.encrypted && sock.authorized === true) {
+		try {
+			const peerCert = typeof sock.getPeerCertificate === 'function' ? sock.getPeerCertificate() : null
+			const cn = typeof peerCert?.subject?.CN === 'string' ? peerCert.subject.CN.trim() : ''
+			const peerFp = peerCert?.fingerprint256 ? normalizeSha256Fingerprint(peerCert.fingerprint256) : null
+			const localFp = activeTlsMaterial?.certFingerprintSha256 || null
+			const matchesLocalHostCert = Boolean(
+				peerFp &&
+					localFp &&
+					peerFp.length === localFp.length &&
+					timingSafeEqual(Buffer.from(peerFp, 'hex'), Buffer.from(localFp, 'hex'))
+			)
+			if (
+				!hasMeshPeerHeader &&
+				!hasMeshRemoteHeader &&
+				isLoopbackAddr(sock.remoteAddress) &&
+				((cn && LOCAL_CLI_MTLS_CN_RE.test(cn)) || matchesLocalHostCert)
+			) {
+				return false
+			}
+			if (peerCert && typeof peerCert === 'object' && Object.keys(peerCert).length > 0) {
+				return true
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+	if (req._latticeMtlsListener === true) {
+		return true
+	}
+	const isHeadlessNode = opts.headless !== undefined ? Boolean(opts.headless) : process.env.LATTICE_HEADLESS === '1'
+	if (isHeadlessNode) {
+		const isFromWebSock =
+			req._latticeWebSock === true || (Boolean(sock) && !sock.remoteAddress && !sock.encrypted)
+		if (!isFromWebSock) return true
+	}
+	return false
+}
+
+const MESH_POLICY_CACHE_TTL_MS = 2_000
+let meshPolicyCache = null
+let meshPolicyCachedAt = 0
+let meshPolicyInFlight = null
+let meshPolicyRawEntriesCache = null
+
+export function resetMeshPolicyCache() {
+	meshPolicyCache = null
+	meshPolicyCachedAt = 0
+	meshPolicyInFlight = null
+	meshPolicyRawEntriesCache = null
+}
+
+/**
+ * Synchronous O(1) read of the cached local Mesh RBAC policy (triggers a non-blocking
+ * background refresh whenever the 2s TTL expires). Used by WebSocket frame handlers and
+ * SSE/presence stream filters.
+ */
+function getCachedLocalMeshPolicySync() {
+	const now = Date.now()
+	if (!meshPolicyCache || now - meshPolicyCachedAt >= MESH_POLICY_CACHE_TTL_MS) {
+		void getCachedLocalMeshPolicy().catch(() => {})
+	}
+	return meshPolicyCache || defaultMeshRbacPolicy()
+}
+
+/**
+ * Fetch and cache the local node's Mesh RBAC policy (2s TTL) from the local daemon
+ * (`policy.get`), falling back to all-ON defaults if the daemon does not yet respond.
+ */
+export async function getCachedLocalMeshPolicy({ fresh = false } = {}) {
+	const now = Date.now()
+	if (!fresh && meshPolicyCache && now - meshPolicyCachedAt < MESH_POLICY_CACHE_TTL_MS) {
+		return meshPolicyCache
+	}
+	if (!fresh && meshPolicyInFlight) {
+		return meshPolicyInFlight
+	}
+	const loadPromise = (async () => {
+		try {
+			if (!controlBusRef) {
+				const fallback = defaultMeshRbacPolicy()
+				meshPolicyCache = fallback
+				meshPolicyCachedAt = Date.now()
+				return fallback
+			}
+			const raw = await controlBusRef.dispatch('policy.get', {})
+			const normalized = normalizeMeshRbacPolicy(raw)
+			meshPolicyCache = normalized
+			meshPolicyRawEntriesCache = Array.isArray(raw?.entries) ? raw.entries : null
+			meshPolicyCachedAt = Date.now()
+			return normalized
+		} catch {
+			const fallback = defaultMeshRbacPolicy()
+			meshPolicyCache = fallback
+			meshPolicyCachedAt = Date.now()
+			return fallback
+		} finally {
+			meshPolicyInFlight = null
+		}
+	})()
+	meshPolicyInFlight = loadPromise
+	return loadPromise
+}
+
+function meshPolicyBlockedPayload(requiredKey, detail = null) {
+	if (requiredKey === 'unknown_rpc' || requiredKey === 'unknown_route') {
+		return {
+			ok: false,
+			error:
+				detail ||
+				`Blocked by remote node Mesh RBAC policy (${requiredKey}): unmapped endpoint is not allowed from remote mesh peers.`,
+			policy_key: requiredKey
+		}
+	}
+	return {
+		ok: false,
+		error: `Blocked by remote node Mesh RBAC policy (${requiredKey}=off). Run \`lattice policy set ${requiredKey} on\` locally on that node to enable.`,
+		policy_key: requiredKey
+	}
+}
+
+function sendMeshPolicyBlocked(res, requiredKey, detail = null) {
+	sendJson(res, 403, meshPolicyBlockedPayload(requiredKey, detail))
+}
+
+function sanitizeRemoteRpcParams(method, params, depth = 0) {
+	const clean = stripCallerHints(params && typeof params === 'object' ? params : {})
+	if (depth > 4) return clean
+	const m = String(method || '').trim().toLowerCase()
+	if (m === 'session.batch' || m === 'batch') {
+		if (Array.isArray(clean.ops)) {
+			clean.ops = clean.ops.map((op) =>
+				op && typeof op === 'object'
+					? { ...op, params: sanitizeRemoteRpcParams(op.method, op.params, depth + 1) }
+					: op
+			)
+		}
+		if (Array.isArray(clean.commands)) {
+			clean.commands = clean.commands.map((op) =>
+				op && typeof op === 'object'
+					? { ...op, params: sanitizeRemoteRpcParams(op.method, op.params, depth + 1) }
+					: op
+			)
+		}
+	}
+	return clean
+}
+
+function createRemoteRpcBeforeOp() {
+	return async (opMethod, interpolatedParams) => {
+		if (isForbiddenPolicyMutationRpc(opMethod, interpolatedParams)) {
+			const err = new Error(POLICY_MUTATION_FORBIDDEN_ERROR)
+			err.status = 403
+			err.code = 'POLICY_LOCAL_CLI_ONLY'
+			throw err
+		}
+		assertAllowedRemoteRpcPayload(
+			{ method: opMethod, params: interpolatedParams },
+			{ isBatchEndpoint: false }
+		)
+		const policy = await getCachedLocalMeshPolicy()
+		for (const reqKey of requiredMeshPolicyKeysForRpc(opMethod, interpolatedParams)) {
+			if (reqKey === 'unknown_rpc' || policy[reqKey] === false) {
+				const payload = meshPolicyBlockedPayload(
+					reqKey,
+					reqKey === 'unknown_rpc'
+						? `Blocked by remote node Mesh RBAC policy (unknown_rpc): method '${opMethod}' is not permitted for remote mesh peers.`
+						: null
+				)
+				const err = new Error(payload.error)
+				err.status = 403
+				err.policy_key = reqKey
+				err.code = 'MESH_POLICY_DENIED'
+				throw err
+			}
+		}
+	}
+}
+
+function isSseEventAllowedForRemote(ev, policy) {
+	if (!ev || typeof ev !== 'object') return true
+	const kind = String(ev.kind || ev.type || '').toLowerCase()
+	if (
+		kind === 'secret_prompts_update' ||
+		kind === 'machines_catalog' ||
+		kind === 'machine_states' ||
+		kind === 'devices_update'
+	) {
+		return false
+	}
+	if (!policy) return true
+	if (
+		(kind === 'session_snapshot' ||
+			kind === 'agent_statuses' ||
+			kind === 'session_event' ||
+			kind === 'presence') &&
+		policy.panes_view === false
+	) {
+		return false
+	}
+	if (kind === 'pane_dag_update' && policy.dags_templates === false) return false
+	if (kind === 'watches_update' && policy.loops_expose === false) return false
+	if (kind === 'usage_update' && policy.traces_evals_expose === false) return false
+	if (kind === 'agent_notification' && policy.messaging_expose === false) return false
+	return true
+}
+
+export const REMOTE_FORBIDDEN_RPC_PREFIXES = [
+	'policy.set',
+	'policy.reset',
+	'policy.overview',
+	'mesh.peers',
+	'devices.',
+	'machines.',
+	'system.update.',
+	'secret.prompt',
+	'secret.status',
+	'bindings.info',
+	'watch.global',
+	'watch.kill.schedule',
+	'watch.remove_all',
+	'watch.clear',
+	'vault.',
+	'adapter.create',
+	'adapter.upsert',
+	'adapter.delete',
+	'adapter.cursor.reset',
+	'adapter.overview',
+	'harness.upsert',
+	'harness.delete',
+	'endpoint.upsert',
+	'endpoint.delete',
+	'schedule.upsert',
+	'schedule.toggle',
+	'schedule.delete',
+	'schedule.run_now',
+	'registry.register',
+	'registry.delete',
+	'registry.clear',
+	'registry.set_default',
+	'registry.rename',
+	'flow.apply',
+	'flow.delete',
+	'flow.overview',
+	'loop.create',
+	'loop.upsert',
+	'loop.delete',
+	'loop.pause',
+	'loop.resume',
+	'loop.run_now',
+	'loop.overview',
+	'webhook.create',
+	'webhook.upsert',
+	'webhook.delete',
+	'webhook.test',
+	'webhook.overview',
+	'settings.update',
+	'settings.set',
+	'queue.create',
+	'queue.delete',
+	'queue.purge',
+	'queue.pause',
+	'queue.resume',
+	'queue.dlq.replay',
+	'queue.overview',
+	'msg.overview',
+	'trace.enable',
+	'trace.disable',
+	'trace.purge',
+	'trace.prune',
+	'eval.judge.set',
+	'eval.target.create',
+	'eval.target.upsert',
+	'eval.target.delete',
+	'eval.target.toggle',
+	'orchestrator.switch_harness',
+	'tls.'
+]
+
+export function isAllowedRemoteRpcMethod(method) {
+	const m = String(method || '').trim().toLowerCase()
+	if (!m) return false
+	return !REMOTE_FORBIDDEN_RPC_PREFIXES.some((pfx) => m === pfx || m.startsWith(pfx))
+}
+
+function normalizeRemoteProxyPath(rawPathname) {
+	const raw = String(rawPathname || '')
+	if (/(?:%2f|%5c|%00|\\)/i.test(raw)) return null
+	let decoded
+	try {
+		decoded = decodeURIComponent(raw)
+	} catch {
+		return null
+	}
+	const collapsed = '/' + decoded.replace(/^\/+/, '').replace(/\/{2,}/g, '/')
+	const segs = collapsed.split('/')
+	if (segs.some((s) => s === '.' || s === '..')) return null
+	return collapsed
+}
+
+export function assertAllowedRemoteRpcPayload(body, { isBatchEndpoint = false } = {}) {
+	const checkMethod = (m) => {
+		if (!isAllowedRemoteRpcMethod(m)) {
+			const err = new Error(`RPC method '${m}' cannot be invoked via remote machine proxy`)
+			err.status = 403
+			err.code = 'FORBIDDEN_PROXY_RPC'
+			throw err
+		}
+	}
+	const checkBatchOps = (ops) => {
+		if (!Array.isArray(ops)) return
+		if (ops.length > 64) {
+			const err = new Error('batch exceeds maximum of 64 operations')
+			err.status = 400
+			throw err
+		}
+		for (const op of ops) {
+			const om = String(op?.method || '').trim().toLowerCase()
+			if (om === 'session.batch' || om === 'batch') {
+				const err = new Error('nested session.batch calls are not permitted')
+				err.status = 400
+				throw err
+			}
+			if (om) checkMethod(om)
+		}
+	}
+	if (isBatchEndpoint) {
+		const ops = Array.isArray(body) ? body : Array.isArray(body?.ops) ? body.ops : Array.isArray(body?.commands) ? body.commands : []
+		checkBatchOps(ops)
+		return
+	}
+	const items = Array.isArray(body) ? body : [body]
+	if (items.length > 64) {
+		const err = new Error('JSON-RPC batch exceeds maximum of 64 operations')
+		err.status = 400
+		throw err
+	}
+	for (const it of items) {
+		const m = String(it?.method || '').trim().toLowerCase()
+		if (!m) continue
+		checkMethod(m)
+		if (m === 'session.batch' || m === 'batch') {
+			const p = it?.params && typeof it.params === 'object' ? it.params : {}
+			checkBatchOps(Array.isArray(p.ops) ? p.ops : Array.isArray(p.commands) ? p.commands : [])
+		}
+	}
+}
+
+export function isBlockedRemoteProxyPath(rawPathname) {
+	const normalized = normalizeRemoteProxyPath(rawPathname)
+	if (!normalized) return true
+	const lower = normalized.toLowerCase()
+	if (lower === '/api/policy/overview' || lower.startsWith('/api/policy/overview/')) {
+		return true
+	}
+	for (const pfx of REMOTE_PROXY_ALLOWED_PREFIXES) {
+		if (lower === pfx || lower.startsWith(pfx.endsWith('/') ? pfx : `${pfx}/`)) {
+			return false
+		}
+	}
+	return true
+}
+
+const ALLOWED_EXPLICIT_HOSTS = new Set(
+	String(process.env.LATTICE_ALLOWED_HOSTS || '')
+		.split(',')
+		.map((s) => s.trim().toLowerCase())
+		.filter(Boolean)
+)
+
+function isAllowedRequestHost(req) {
+	const raw = String(req.headers.host || '').trim().toLowerCase()
+	// Requests arriving over Unix domain socket (`web.sock`) have no TCP remoteAddress
+	if (!raw) return !req.socket?.remoteAddress
+	if (/[\s/\\@]/.test(raw)) return false
+	const hostOnly = raw.startsWith('[')
+		? raw.slice(0, raw.indexOf(']') + 1)
+		: raw.split(':')[0]
+	if (hostOnly === '127.0.0.1' || hostOnly === 'localhost' || hostOnly === '[::1]') {
+		return true
+	}
+	if (ALLOWED_EXPLICIT_HOSTS.has(hostOnly) || ALLOWED_EXPLICIT_HOSTS.has(raw)) {
+		return true
+	}
+	if (bindScope === 'loopback') {
+		return false
+	}
+	// When intentionally bound to LAN/Tailnet/all, validate well-formed hostname or IP literal
+	return /^[a-z0-9.\-:\[\]]+$/.test(hostOnly)
+}
+
+function isSameOriginHeader(originHeader, hostHeader) {
+	const rawOrigin = String(originHeader || '').trim()
+	if (!rawOrigin) return true
+	const rawHost = String(hostHeader || '').trim().toLowerCase()
+	if (!rawHost) return false
+	try {
+		const parsed = new URL(rawOrigin)
+		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+		return parsed.host.toLowerCase() === rawHost
+	} catch {
+		return false
+	}
+}
+
+const ACTIVE_ATTACHMENT_MIMES = new Set([
+	'text/html',
+	'image/svg+xml',
+	'application/xhtml+xml',
+	'application/xml',
+	'text/xml',
+	'text/javascript',
+	'application/javascript',
+	'application/ecmascript'
+])
+
+function applyGlobalSecurityHeaders(res) {
+	res.setHeader('x-content-type-options', 'nosniff')
+	res.setHeader('x-frame-options', 'DENY')
+	res.setHeader('referrer-policy', 'no-referrer')
+	res.setHeader('content-security-policy', "frame-ancestors 'none'")
+}
 
 function sanitizeRemoteProxyHeaders(rawHeaders, targetHost, { isUpgrade = false, hasBufferedBody = false } = {}) {
 	const out = {}
@@ -590,6 +3012,7 @@ function sanitizeRemoteProxyHeaders(rawHeaders, targetHost, { isUpgrade = false,
 
 function isStreamingProxyPath(pathname) {
 	return (
+		pathname === '/api/events' ||
 		pathname.startsWith('/api/fs/download') ||
 		pathname.startsWith('/api/fs/upload') ||
 		pathname.startsWith('/api/attachments/')
@@ -597,19 +3020,123 @@ function isStreamingProxyPath(pathname) {
 }
 
 function proxyRequest(req, res, target, body, machineId = null, retryAttempt = 0) {
-	const lib = target.protocol === 'https:' ? https : http
-	const agent = target.protocol === 'https:' ? httpsAgent : httpAgent
+	const machineObj = machineId ? readTunnels().find((item) => item.id === machineId) || null : null
+	let effectiveTarget = target
+	if (
+		effectiveTarget.protocol === 'https:' &&
+		machineObj &&
+		isMtlsFallbackActive(machineObj)
+	) {
+		effectiveTarget = new URL(effectiveTarget.toString())
+		effectiveTarget.protocol = 'http:'
+	}
+	const isHttps = effectiveTarget.protocol === 'https:'
+	const canFallbackToPrimary = Boolean(
+		isHttps &&
+			machineObj &&
+			machineObj.id !== 'local' &&
+			retryAttempt === 0 &&
+			!isMtlsRequiredForMachine(machineObj) &&
+			(body !== null || req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS')
+	)
+	const retryOverPrimary = (err) => {
+		const { restartedTunnel } = activateMtlsFallback(
+			machineObj,
+			err?.message || err?.code || 'mTLS handshake failed'
+		)
+		const httpTarget = new URL(effectiveTarget.toString())
+		httpTarget.protocol = 'http:'
+		const runRetry = () => {
+			if (res.writableEnded || res.destroyed || res.headersSent) return
+			if (machineSupervisor && machineObj.id) {
+				const effPort = machineSupervisor.getEffectiveLocalPort(
+					machineObj.id,
+					Number(httpTarget.port) || machineObj.local_port
+				)
+				if (effPort) httpTarget.port = String(effPort)
+			}
+			proxyRequest(req, res, httpTarget, body, machineId, 1)
+		}
+		if (restartedTunnel) {
+			const nextPort = machineSupervisor
+				? machineSupervisor.getEffectiveLocalPort(machineObj.id, machineObj.local_port)
+				: machineObj.local_port
+			waitForPort(nextPort, 1500).then(runRetry, runRetry)
+		} else {
+			runRetry()
+		}
+	}
+
+	const lib = isHttps ? https : http
+	let agent
+	try {
+		agent = isHttps
+			? machineObj
+				? machineHttpsAgent(machineObj)
+				: httpsAgent
+			: httpAgent
+	} catch (agentErr) {
+		if (canFallbackToPrimary && !res.headersSent) {
+			retryOverPrimary(agentErr)
+			return
+		}
+		if (!res.headersSent) sendJson(res, 502, { error: agentErr?.message || 'mTLS configuration error' })
+		return
+	}
 	const headers = machineId
-		? sanitizeRemoteProxyHeaders(req.headers, target.host, { hasBufferedBody: Boolean(body) })
-		: { ...req.headers, host: target.host }
+		? {
+				...sanitizeRemoteProxyHeaders(req.headers, effectiveTarget.host, { hasBufferedBody: Boolean(body) }),
+				'x-lattice-mesh-peer': localIdentity().machine_id
+			}
+		: { ...req.headers, host: effectiveTarget.host }
 	if (body) headers['content-length'] = String(body.length)
-	const streaming = isStreamingProxyPath(target.pathname)
+	const streaming = isStreamingProxyPath(effectiveTarget.pathname)
 	const timeoutMs = streaming ? 300_000 : 15_000
 	let clientAborted = false
 	const canRetryStaleSocket =
 		retryAttempt === 0 && (body !== null || req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS')
-	const preq = lib.request(target, { method: req.method, headers, agent, timeout: timeoutMs }, (pres) => {
+	const preq = lib.request(effectiveTarget, { method: req.method, headers, agent, timeout: timeoutMs }, (pres) => {
 		const resHeaders = { ...pres.headers }
+		// Never let a proxied remote machine plant cookies, override Hub CSP/security headers,
+		// register a service worker, or serve active HTML/SVG/JS on the local Hub origin.
+		if (machineId) {
+			for (const k of Object.keys(resHeaders)) {
+				const kl = k.toLowerCase()
+				if (
+					kl === 'set-cookie' ||
+					kl === 'set-cookie2' ||
+					kl === 'content-security-policy' ||
+					kl === 'content-security-policy-report-only' ||
+					kl === 'x-frame-options' ||
+					kl === 'x-content-type-options' ||
+					kl === 'referrer-policy' ||
+					kl === 'strict-transport-security' ||
+					kl === 'service-worker-allowed' ||
+					kl === 'clear-site-data' ||
+					kl === 'link' ||
+					kl === 'refresh' ||
+					kl === 'location' ||
+					kl.startsWith('access-control-')
+				) {
+					delete resHeaders[k]
+				}
+			}
+			resHeaders['x-content-type-options'] = 'nosniff'
+			resHeaders['x-frame-options'] = 'DENY'
+			resHeaders['referrer-policy'] = 'no-referrer'
+			resHeaders['content-security-policy'] =
+				"sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; frame-ancestors 'none'"
+			const remoteCt = String(resHeaders['content-type'] || '')
+				.split(';')[0]
+				.trim()
+				.toLowerCase()
+			if (
+				remoteCt &&
+				(ACTIVE_ATTACHMENT_MIMES.has(remoteCt) || /(\+xml|html|script|text\/xsl)/i.test(remoteCt))
+			) {
+				resHeaders['content-disposition'] = 'attachment'
+			}
+		}
 		if (streaming) resHeaders['x-accel-buffering'] = 'no'
 		res.writeHead(pres.statusCode || 502, resHeaders)
 		pres.pipe(res)
@@ -627,13 +3154,22 @@ function proxyRequest(req, res, target, body, machineId = null, retryAttempt = 0
 	preq.on('error', (err) => {
 		const code = err?.code || ''
 		if (
+			canFallbackToPrimary &&
+			!clientAborted &&
+			!res.headersSent &&
+			isMtlsFailureError(err, machineObj)
+		) {
+			retryOverPrimary(err)
+			return
+		}
+		if (
 			canRetryStaleSocket &&
 			!clientAborted &&
 			!res.headersSent &&
 			(code === 'ECONNRESET' || code === 'EPIPE' || /socket hang up/i.test(err?.message || ''))
 		) {
 			// Reused keep-alive socket closed by peer — retry once cleanly without flapping machine health
-			proxyRequest(req, res, target, body, machineId, 1)
+			proxyRequest(req, res, effectiveTarget, body, machineId, 1)
 			return
 		}
 		if (!clientAborted && machineId) {
@@ -646,7 +3182,7 @@ function proxyRequest(req, res, target, body, machineId = null, retryAttempt = 0
 	else req.pipe(preq)
 }
 
-function proxyUpgrade(req, socket, head, target, machineId = null) {
+function proxyUpgrade(req, socket, head, target, machineId = null, registerRevoke = null, retryAttempt = 0) {
 	socket.setNoDelay(true)
 	socket.setKeepAlive(true, 15_000)
 	// Fail fast if a remote machine is offline OR its WebSocket upgrades are known-broken,
@@ -666,17 +3202,86 @@ function proxyUpgrade(req, socket, head, target, machineId = null) {
 		}
 	}
 	const isRemotePresence = Boolean(machineId && target.pathname === '/ws/presence')
-	const lib = target.protocol === 'https:' ? https : http
+	const machineObj = machineId ? readTunnels().find((item) => item.id === machineId) || null : null
+	let effectiveTarget = target
+	if (
+		effectiveTarget.protocol === 'https:' &&
+		machineObj &&
+		isMtlsFallbackActive(machineObj)
+	) {
+		effectiveTarget = new URL(effectiveTarget.toString())
+		effectiveTarget.protocol = 'http:'
+	}
+	const isHttps = effectiveTarget.protocol === 'https:'
+	const canFallbackToPrimary = Boolean(
+		isHttps &&
+			machineObj &&
+			machineObj.id !== 'local' &&
+			retryAttempt === 0 &&
+			!isMtlsRequiredForMachine(machineObj)
+	)
+	const retryUpgradeOverPrimary = (err) => {
+		const { restartedTunnel } = activateMtlsFallback(
+			machineObj,
+			err?.message || err?.code || 'mTLS WebSocket handshake failed'
+		)
+		const httpTarget = new URL(effectiveTarget.toString())
+		httpTarget.protocol = 'http:'
+		const runRetry = () => {
+			if (socket.destroyed) return
+			if (machineSupervisor && machineObj.id) {
+				const effPort = machineSupervisor.getEffectiveWebLocalPort(
+					machineObj.id,
+					Number(httpTarget.port) || machineObj.local_port
+				)
+				if (effPort) httpTarget.port = String(effPort)
+			}
+			proxyUpgrade(req, socket, head, httpTarget, machineId, registerRevoke, 1)
+		}
+		if (restartedTunnel) {
+			const nextPort = machineSupervisor
+				? machineSupervisor.getEffectiveWebLocalPort(machineObj.id, machineObj.local_port)
+				: machineObj.local_port
+			waitForPort(nextPort, 1500).then(runRetry, runRetry)
+		} else {
+			runRetry()
+		}
+	}
+	const lib = isHttps ? https : http
 	const headers = machineId
-		? sanitizeRemoteProxyHeaders(req.headers, target.host, { isUpgrade: true })
-		: { ...req.headers, host: target.host }
+		? {
+				...sanitizeRemoteProxyHeaders(req.headers, effectiveTarget.host, { isUpgrade: true }),
+				'x-lattice-mesh-peer': localIdentity().machine_id
+			}
+		: { ...req.headers, host: effectiveTarget.host }
+	let upgradeTlsOpts = {}
+	if (isHttps) {
+		try {
+			upgradeTlsOpts = getMachineTlsClientOptions(machineObj)
+		} catch (tlsErr) {
+			if (canFallbackToPrimary) {
+				retryUpgradeOverPrimary(tlsErr)
+				return
+			}
+			try {
+				if (!socket.destroyed) {
+					socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+				}
+			} catch {
+				/* ignore */
+			}
+			socket.destroy()
+			return
+		}
+	}
 	// Keep remote WS upgrade timeout generous enough for Tailcat DERP paths (5s for presence, 6s for PTY)
 	// while still failing before stalling Chromium's same-origin WS handshake queue.
-	const preq = lib.request(target, {
+	const preq = lib.request(effectiveTarget, {
 		method: 'GET',
 		headers,
 		agent: false,
-		timeout: isRemotePresence ? 5_000 : 6_000
+		timeout: isRemotePresence ? 5_000 : 6_000,
+		...upgradeTlsOpts
 	})
 	preq.setNoDelay(true)
 	let upgraded = false
@@ -708,26 +3313,70 @@ function proxyUpgrade(req, socket, head, target, machineId = null) {
 		remote.setKeepAlive(true, 15_000)
 		remote.setTimeout(0)
 		socket.setTimeout(0)
+		const SAFE_WS_RESP_HEADERS = new Set([
+			'upgrade',
+			'connection',
+			'sec-websocket-accept',
+			'sec-websocket-protocol',
+			'sec-websocket-extensions'
+		])
 		let headText = `HTTP/1.1 ${pres.statusCode} ${pres.statusMessage}\r\n`
 		for (const [key, value] of Object.entries(pres.headers)) {
 			if (value == null) continue
-			for (const item of Array.isArray(value) ? value : [value]) headText += `${key}: ${item}\r\n`
+			const lk = key.toLowerCase()
+			if (machineId && !SAFE_WS_RESP_HEADERS.has(lk)) continue
+			for (const item of Array.isArray(value) ? value : [value]) {
+				const cleanVal = String(item).replace(/[\r\n]/g, '')
+				headText += `${key}: ${cleanVal}\r\n`
+			}
 		}
 		socket.write(`${headText}\r\n`)
 		if (remoteHead.length) socket.write(remoteHead)
 		if (head.length) remote.write(head)
 		remote.pipe(socket)
 		socket.pipe(remote)
-		remote.on('error', () => socket.destroy())
-		socket.on('error', () => remote.destroy())
-		remote.on('close', () => socket.destroy())
-		socket.on('close', () => remote.destroy())
+		let unsubRevoke = null
+		const cleanup = () => {
+			try {
+				unsubRevoke?.()
+			} catch {
+				/* ignore */
+			}
+			unsubRevoke = null
+			if (!remote.destroyed) remote.destroy()
+			if (!socket.destroyed) socket.destroy()
+		}
+		if (typeof registerRevoke === 'function') {
+			unsubRevoke = registerRevoke(() => {
+				try {
+					if (!socket.destroyed) {
+						const body = Buffer.concat([Buffer.from([0x03, 0xf0]), Buffer.from('device_revoked', 'utf8')])
+						const frame = Buffer.allocUnsafe(2 + body.length)
+						frame[0] = 0x88
+						frame[1] = body.length
+						body.copy(frame, 2)
+						socket.write(frame)
+					}
+				} catch {
+					/* ignore */
+				}
+				cleanup()
+			})
+		}
+		remote.on('error', cleanup)
+		socket.on('error', cleanup)
+		remote.on('close', cleanup)
+		socket.on('close', cleanup)
 	})
 	preq.on('response', (pres) => {
 		pres.resume()
 		fail(pres.statusCode || 502, pres.statusMessage || 'Bad Gateway')
 	})
-	preq.on('error', () => {
+	preq.on('error', (err) => {
+		if (!upgraded && canFallbackToPrimary && isMtlsFailureError(err, machineObj)) {
+			retryUpgradeOverPrimary(err)
+			return
+		}
 		fail(502, 'Bad Gateway')
 	})
 	preq.end()
@@ -742,6 +3391,7 @@ function tunnelTarget(id, suffix, query) {
 	const needsWebPort =
 		cleanSuffix.startsWith('api/fs/') ||
 		cleanSuffix.startsWith('api/attachments/') ||
+		cleanSuffix === 'api/policy' ||
 		cleanSuffix === 'api/panes' ||
 		cleanSuffix === 'api/bootstrap' ||
 		cleanSuffix === 'api/rpc' ||
@@ -754,7 +3404,7 @@ function tunnelTarget(id, suffix, query) {
 	const effectivePort = needsWebPort
 		? machineSupervisor.getEffectiveWebLocalPort(id, tunnel.local_port)
 		: machineSupervisor.getEffectiveLocalPort(id, tunnel.local_port)
-	return new URL(`http://127.0.0.1:${effectivePort}${pathName}${queryText}`)
+	return new URL(`${machineBaseUrl(tunnel, effectivePort)}${pathName}${queryText}`)
 }
 
 async function probeLocalDaemonHealth() {
@@ -784,9 +3434,14 @@ async function probeLocalDaemonHealth() {
 /** `lattice tailcat ping` a remote address: is the peer itself online? */
 function pingTailcatPeer(address) {
 	return new Promise((resolve) => {
+		const clean = String(address || '').trim()
+		if (!clean || clean.startsWith('-')) {
+			resolve({ reachable: false, error: 'invalid tailcat address' })
+			return
+		}
 		execFile(
 			resolveLatticeCliBinary(),
-			['tailcat', 'ping', '--timeout-ms', '5000', address],
+			['tailcat', 'ping', '--timeout-ms', '5000', '--', clean],
 			{ timeout: 8000, maxBuffer: 64 * 1024 },
 			(err, stdout) => {
 				if (err) {
@@ -804,7 +3459,7 @@ function pingTailcatPeer(address) {
 	})
 }
 
-function probeWebSocketUpgrade(baseUrl, timeoutMs = 2000) {
+function probeWebSocketUpgrade(baseUrl, timeoutMs = 2000, machine = null) {
 	return new Promise((resolve) => {
 		let parsed
 		try {
@@ -813,11 +3468,23 @@ function probeWebSocketUpgrade(baseUrl, timeoutMs = 2000) {
 			resolve({ ok: false, error: 'Invalid host URL' })
 			return
 		}
-		const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80)
+		const targetPort = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80)
 		const host = parsed.hostname || '127.0.0.1'
+		const isHttps = parsed.protocol === 'https:'
 		let settled = false
 		let buf = ''
-		const sock = net.connect({ host, port })
+		let sock
+		try {
+			if (isHttps) {
+				const tlsOpts = getMachineTlsClientOptions(machine)
+				sock = tls.connect({ host, port: targetPort, ...tlsOpts })
+			} else {
+				sock = net.connect({ host, port: targetPort })
+			}
+		} catch (err) {
+			resolve({ ok: false, error: `WebSocket TLS setup failed: ${err instanceof Error ? err.message : err}` })
+			return
+		}
 		const finish = (ok, error = null) => {
 			if (settled) return
 			settled = true
@@ -837,10 +3504,10 @@ function probeWebSocketUpgrade(baseUrl, timeoutMs = 2000) {
 		}, Math.max(500, Math.min(timeoutMs, 2500)))
 		timer.unref?.()
 		sock.setNoDelay(true)
-		sock.once('connect', () => {
+		sock.once(isHttps ? 'secureConnect' : 'connect', () => {
 			sock.write(
 				`GET /ws/presence HTTP/1.1\r\n` +
-					`Host: ${host}:${port}\r\n` +
+					`Host: ${host}:${targetPort}\r\n` +
 					`Upgrade: websocket\r\n` +
 					`Connection: Upgrade\r\n` +
 					`Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
@@ -870,20 +3537,58 @@ function probeWebSocketUpgrade(baseUrl, timeoutMs = 2000) {
 	})
 }
 
-async function probeBridgeHealth(baseUrl, timeoutMs = 2000) {
+async function probeBridgeHealth(baseUrl, timeoutMs = 2000, machine = null) {
 	if (!baseUrl || baseUrl === 'local://lattice') {
 		return probeLocalDaemonHealth()
 	}
+	let effectiveUrl = baseUrl
+	let resolvedMachine = machine
+	let parsedPort = null
 	try {
-		const res = await pooledHttpJson(new URL('/api/bridge', baseUrl), {
+		const parsed = new URL(baseUrl)
+		parsedPort = parsed.port ? Number(parsed.port) : null
+		if (
+			!resolvedMachine &&
+			(parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+			parsed.port
+		) {
+			resolvedMachine = findMachineByLocalPort(parsed.port)
+		}
+		if (resolvedMachine && parsed.protocol === 'http:' && machineUsesMtls(resolvedMachine) && parsed.port) {
+			effectiveUrl = machineBaseUrl(resolvedMachine, Number(parsed.port))
+		}
+	} catch {
+		/* keep baseUrl */
+	}
+	try {
+		const res = await pooledHttpJson(new URL('/api/bridge', effectiveUrl), {
 			method: 'GET',
-			timeoutMs
+			headers: { 'x-lattice-mesh-peer': localIdentity().machine_id },
+			timeoutMs,
+			machine: resolvedMachine
 		})
 		const daemonOk = Boolean(res.body?.daemon_ok)
 		let wsOk = true
 		let wsError = null
 		if (res.ok && daemonOk) {
-			const wsRes = await probeWebSocketUpgrade(baseUrl, Math.min(timeoutMs, 2200))
+			// Recompute wsBaseUrl after pooledHttpJson in case safe mTLS fallback switched to primary HTTP
+			const wsPort =
+				resolvedMachine && machineSupervisor
+					? machineSupervisor.getEffectiveLocalPort(resolvedMachine.id, parsedPort || resolvedMachine.local_port)
+					: parsedPort
+			const wsBaseUrl = resolvedMachine && wsPort ? machineBaseUrl(resolvedMachine, wsPort) : effectiveUrl
+			let wsRes = await probeWebSocketUpgrade(wsBaseUrl, Math.min(timeoutMs, 2200), resolvedMachine)
+			if (
+				!wsRes.ok &&
+				wsBaseUrl.startsWith('https://') &&
+				resolvedMachine &&
+				!isMtlsRequiredForMachine(resolvedMachine) &&
+				isMtlsFailureError({ message: wsRes.error }, resolvedMachine)
+			) {
+				activateMtlsFallback(resolvedMachine, wsRes.error || 'mTLS WebSocket probe failed')
+				const httpWsUrl = wsBaseUrl.replace(/^https:\/\//i, 'http://')
+				wsRes = await probeWebSocketUpgrade(httpWsUrl, Math.min(timeoutMs, 2200), resolvedMachine)
+			}
 			wsOk = wsRes.ok
 			wsError = wsRes.error
 		}
@@ -893,7 +3598,8 @@ async function probeBridgeHealth(baseUrl, timeoutMs = 2000) {
 			ws_ok: wsOk,
 			ws_error: wsError,
 			latency_ms: res.latencyMs,
-			runtime_dir: res.body?.runtime_dir || null
+			runtime_dir: res.body?.runtime_dir || null,
+			encryption: res.body?.encryption || null
 		}
 	} catch {
 		return {
@@ -902,7 +3608,8 @@ async function probeBridgeHealth(baseUrl, timeoutMs = 2000) {
 			ws_ok: false,
 			ws_error: null,
 			latency_ms: null,
-			runtime_dir: null
+			runtime_dir: null,
+			encryption: null
 		}
 	}
 }
@@ -917,18 +3624,139 @@ function pushInboxMessage(seatId, entry) {
 }
 
 const serverBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
-const devices = createDeviceRegistry()
+const latticeDb = createLatticeDb()
+const devices = createDeviceRegistry({
+	db: latticeDb,
+	allowOpenGate: bindScope === 'loopback' || process.env.LATTICE_ALLOW_OPEN_GATE === '1'
+})
 let presenceRef = null
 const globalSseListeners = new Set()
 
 function emitGlobalSseEvent(ev) {
 	if (!ev || globalSseListeners.size === 0) return
-	for (const fn of Array.from(globalSseListeners)) {
-		try {
-			fn(ev)
-		} catch {
-			globalSseListeners.delete(fn)
+	const scopedDeviceId = ev.kind === 'preferences_updated' && ev.device_id ? String(ev.device_id) : null
+	const preSerialized = `data: ${JSON.stringify(ev)}\n\n`
+	let remoteAllowed = null
+	for (const entry of Array.from(globalSseListeners)) {
+		if (scopedDeviceId && entry.deviceId !== scopedDeviceId) continue
+		if (entry.isRemote) {
+			if (remoteAllowed === null) {
+				remoteAllowed = isSseEventAllowedForRemote(ev, getCachedLocalMeshPolicySync())
+			}
+			if (!remoteAllowed) continue
 		}
+		try {
+			entry.writeRaw ? entry.writeRaw(preSerialized) : entry.write(ev)
+		} catch {
+			globalSseListeners.delete(entry)
+		}
+	}
+}
+
+function isLocalHostAdminRequest(reqAuth, req = null) {
+	if (req && isRemoteMeshRequest(req)) return false
+	return reqAuth?.via === 'local' || reqAuth?.via === 'device'
+}
+
+function requireHostAdmin(reqAuth, res, req = null) {
+	if (isLocalHostAdminRequest(reqAuth, req)) return true
+	sendJson(res, 403, { error: 'Host administrative actions require local host or paired device authentication' })
+	return false
+}
+
+export const HOST_ADMIN_RPC_RE =
+	/^(?:policy\.(?:set|reset|overview)|mesh\.peers|devices\.(?:pair|cancel|rename|revoke)|machines\.(?:add|rename|remove|tailcat\.start|tailcat\.stop)|system\.update\.(?:check|install)|secret\.prompt(?:\..+)?|vault\.(?:set|delete|meta)|adapter\.(?:create|upsert|delete|cursor\.reset|overview)|harness\.(?:upsert|delete)|endpoint\.(?:upsert|delete)|schedule\.(?:upsert|toggle|delete|run_now)|registry\.(?:register|register_examples|delete|clear|set_default|rename)|webhook\.(?:create|upsert|delete|test|overview)|loop\.(?:create|upsert|delete|pause|resume|run_now|overview)|flow\.(?:apply|delete|overview)|queue\.(?:create|delete|purge|pause|resume|dlq\.replay|overview)|msg\.overview|trace\.(?:enable|disable|purge|prune)|eval\.(?:judge\.set|target\.(?:create|upsert|delete|toggle))|orchestrator\.switch_harness|settings\.(?:update|set)|tls\.(?:reload|enable|disable))$/
+
+export function isHostAdminRpc(method, params) {
+	if (typeof method !== 'string') return false
+	const trimmed = method.trim().toLowerCase()
+	if (HOST_ADMIN_RPC_RE.test(trimmed)) return true
+	if (trimmed === 'session.batch' || trimmed === 'batch') {
+		const nested = Array.isArray(params?.ops)
+			? params.ops
+			: Array.isArray(params?.commands)
+				? params.commands
+				: []
+		return nested.some((op) => isHostAdminRpc(op?.method, op?.params))
+	}
+	return false
+}
+
+function sanitizeRpcResultForAuth(method, params, result, canManageHost) {
+	if (canManageHost || !result || typeof result !== 'object') return result
+	const m = typeof method === 'string' ? method.trim().toLowerCase() : ''
+	if (m === 'devices.list') {
+		return { ...result, pairing: { active: Boolean(result.pairing?.active) } }
+	}
+	if ((m === 'session.batch' || m === 'batch') && Array.isArray(result.results)) {
+		const ops = Array.isArray(params?.ops)
+			? params.ops
+			: Array.isArray(params?.commands)
+				? params.commands
+				: []
+		return {
+			...result,
+			results: result.results.map((sub, idx) => {
+				const op = ops[idx]
+				if (!sub || typeof sub !== 'object') return sub
+				if (sub.result !== undefined) {
+					return {
+						...sub,
+						result: sanitizeRpcResultForAuth(op?.method, op?.params, sub.result, canManageHost)
+					}
+				}
+				return sanitizeRpcResultForAuth(op?.method, op?.params, sub, canManageHost)
+			})
+		}
+	}
+	return result
+}
+
+function serializeMachineMtlsFields(item) {
+	const fallbackActive = isMtlsFallbackActive(item)
+	const fb = fallbackActive ? mtlsFallbackState.get(item.id) : null
+	const innerMtls = machineUsesMtls(item)
+	const outerTransport = machineOuterTransport(item)
+	const mtlsRequired = isMtlsRequiredForMachine(item)
+	return {
+		mtls: machineWantsMtls(item),
+		mtls_required: mtlsRequired,
+		mtls_fallback_active: fallbackActive,
+		mtls_fallback_reason: fb?.reason ?? null,
+		mtls_port: item.mtls_port ?? null,
+		mtls_server_name: item.mtls_server_name ?? null,
+		mtls_fingerprint: item.mtls_fingerprint ?? null,
+		mtls_has_custom_certs: Boolean(item.mtls_has_custom_certs),
+		mtls_ca_fingerprint: item.mtls_ca_fingerprint ?? null,
+		mtls_cert_fingerprint: item.mtls_cert_fingerprint ?? null,
+		mtls_cert_subject: item.mtls_cert_subject ?? null,
+		mtls_cert_not_after: item.mtls_cert_not_after ?? null,
+		encryption: buildEncryptionStatus({
+			outerTransport,
+			innerMtls,
+			mtlsRequired,
+			daemonIpcMtls: false,
+			peerFingerprint: item.mtls_fingerprint || null,
+			fallbackActive,
+			fallbackReason: fb?.reason ?? null
+		})
+	}
+}
+
+function serializeLocalMtlsFields() {
+	const meta = getLocalMtlsCertMeta()
+	const fallbackPort = port + 1 <= 65535 ? port + 1 : DEFAULT_MTLS_PORT
+	return {
+		mtls: Boolean(mtlsPolicy.enabled),
+		mtls_required: Boolean(mtlsPolicy.required),
+		mtls_fallback_active: false,
+		mtls_fallback_reason: null,
+		mtls_port: mtlsListenerPort || mtlsPolicy.mtlsPort || fallbackPort,
+		mtls_has_custom_certs: Boolean(meta.has_custom_certs),
+		mtls_ca_fingerprint: meta.ca_fingerprint,
+		mtls_cert_fingerprint: meta.cert_fingerprint,
+		mtls_cert_subject: meta.cert_subject,
+		mtls_cert_not_after: meta.cert_not_after
 	}
 }
 
@@ -962,7 +3790,10 @@ function buildMachinesCatalogPayload() {
 			derp_region: rt?.derp_region ?? null,
 			last_error: rt?.last_error ?? null,
 			retry_in_ms: rt?.retry_in_ms ?? null,
-			last_seen_at: rt?.last_seen_at ?? null
+			last_seen_at: rt?.last_seen_at ?? null,
+			never_auto_remove: Boolean(item.never_auto_remove),
+			disconnected_since: item.disconnected_since ?? null,
+			...serializeMachineMtlsFields(item)
 		}
 	})
 	const localRt = states.local
@@ -978,7 +3809,8 @@ function buildMachinesCatalogPayload() {
 			daemon_ok: localRt ? localRt.daemon_ok : true,
 			latency_ms: localRt?.latency_ms ?? null,
 			last_error: localRt?.last_error ?? null,
-			last_seen_at: localRt?.last_seen_at ?? null
+			last_seen_at: localRt?.last_seen_at ?? null,
+			...serializeLocalMtlsFields()
 		},
 		machines: extra
 	}
@@ -998,8 +3830,30 @@ const usageService = createUsageService({
 	cacheFile: path.join(path.dirname(tunnelFile), 'usage-cache.json'),
 	onUpdate: (report) => presenceRef?.broadcastUsage(report)
 })
+const serverWebDir = path.dirname(fileURLToPath(import.meta.url))
+const clientStaticDir = path.join(serverWebDir, 'build', 'client')
+const staticAssetHandler =
+	!headless && fs.existsSync(clientStaticDir)
+		? createStaticAssetHandler({ rootDir: clientStaticDir, maxEntries: 64 })
+		: null
+const updatesService = createUpdatesService({
+	stateFile: path.join(path.dirname(tunnelFile), 'update-state.json'),
+	webDir: serverWebDir,
+	repoDir: path.resolve(serverWebDir, '..'),
+	resolveCliBinary: resolveLatticeCliBinary,
+	dispatchRpc: (method, params) => {
+		if (!controlBusRef) return Promise.reject(new Error('Daemon control bus unavailable'))
+		return controlBusRef.dispatch(method, params)
+	}
+})
+const alertWebhook = createAlertWebhookDispatcher({
+	webhookFile: path.join(path.dirname(tunnelFile), 'alert-webhook.json')
+})
 const agentStatus = new AgentStatusTracker({
-	onChange: (statuses) => presence.broadcastStatuses(statuses)
+	onChange: (statuses) => {
+		presence.broadcastStatuses(statuses)
+		alertWebhook.onStatusesChanged(statuses)
+	}
 })
 let machineSupervisor = null
 let controlBusRef = null
@@ -1020,7 +3874,9 @@ const presence = createPresenceHub({
 					kills: controlBusRef.getWatchKills()
 				}
 			: { global_enabled: true, watches: [], kills: [] },
+	getSecretPrompts: () => (controlBusRef ? controlBusRef.getSecretPrompts() : []),
 	getUsage: () => usageService.cachedReport(),
+	getRemotePolicy: () => getCachedLocalMeshPolicySync(),
 	onBroadcast: (msg) => {
 		// Mirror all live presence/machine/device/usage/status/dag/watch broadcasts onto SSE `/api/events`
 		// (skip `session_snapshot` since `controlBus.publishSessionChange` already emits it on SSE with `doc`)
@@ -1038,9 +3894,12 @@ machineSupervisor = createMachineSupervisor({
 		// add/rename/remove) so the UI never rebuilds its computers array or flickers on probes!
 		presence.broadcastMachineStates(machines)
 		meshLinks?.sync()
+		sweepOfflineMachinesNow(machines)
 	},
 	hasViewers: () => presence.snapshotViewers().length > 0,
-	pingTailcat: pingTailcatPeer
+	spawnFn: spawnWithSshPqc,
+	pingTailcat: pingTailcatPeer,
+	resolveRemotePort: resolveMachineRemotePort
 })
 const wakeDetector = createWakeDetector({
 	onWake: () => {
@@ -1053,6 +3912,51 @@ onHostTailcatChange(() => {
 	void machineSupervisor.probeMachine('local')
 	broadcastMachinesCatalogNow()
 })
+
+function sweepOfflineMachinesNow(states = null) {
+	try {
+		const list = readTunnels()
+		if (!list || list.length === 0) return { removed: [] }
+		const snap = states || (machineSupervisor ? machineSupervisor.snapshot() : {})
+		const netCfg = readNetworkSettings()
+		const { kept, removed, mutated } = evaluateOfflineMachineCleanup(list, snap, netCfg, Date.now())
+		if (removed.length > 0) {
+			for (const item of removed) {
+				stopTunnel(item.id)
+				console.log(
+					`[machines] auto-removed offline machine "${item.label || item.id}" (offline >= ${netCfg.auto_remove_offline_hours}h)`
+				)
+			}
+		}
+		if (mutated) {
+			writeTunnels(kept)
+			broadcastMachinesCatalogNow()
+		}
+		return { removed: removed.map((r) => ({ id: r.id, label: r.label })) }
+	} catch {
+		return { removed: [] }
+	}
+}
+
+const offlineMachineSweepTimer = setInterval(() => {
+	sweepOfflineMachinesNow()
+}, 5 * 60_000)
+offlineMachineSweepTimer.unref?.()
+
+// Proactive mTLS auto-recovery: every 30s re-probe any optional-mTLS machine currently
+// running in primary-transport fallback mode and upgrade back to mTLS the moment it recovers.
+const mtlsRecoveryTimer = setInterval(() => {
+	if (mtlsFallbackState.size === 0) return
+	const now = Date.now()
+	const list = readTunnels()
+	for (const m of list) {
+		const entry = mtlsFallbackState.get(m.id)
+		if (!entry?.active) continue
+		if (now - entry.lastProbeAt < MTLS_RECOVERY_INTERVAL_MS - 1_000) continue
+		void attemptMtlsRecovery(m)
+	}
+}, MTLS_RECOVERY_INTERVAL_MS)
+mtlsRecoveryTimer.unref?.()
 
 async function addRemoteMachine(payload) {
 	const list = readTunnels()
@@ -1073,7 +3977,26 @@ async function addRemoteMachine(payload) {
 	}
 
 	const mode = rawMode === 'tailcat' || (!rawMode && (payload.tailcat || payload.endpoint)) ? 'tailcat' : 'ssh'
-	const remotePort = Number(payload.remote_port) || defaultRemotePort()
+	const mtlsFields = validateMachineMtlsPatch(payload)
+	const uploadedCerts = validateMtlsCertsInput(payload.mtls_certs)
+	if (uploadedCerts) {
+		validatePeerCertBundle(uploadedCerts)
+	}
+	let remotePort = defaultRemotePort()
+	if (payload.remote_port !== undefined && payload.remote_port !== null && payload.remote_port !== '') {
+		const n = Number(payload.remote_port)
+		if (!Number.isInteger(n) || n < 1 || n > 65535) {
+			const err = new Error('remote_port must be an integer between 1 and 65535')
+			err.status = 400
+			throw err
+		}
+		remotePort = n
+	}
+
+	const cleanMtlsEntries = {}
+	for (const [k, v] of Object.entries(mtlsFields)) {
+		if (v !== undefined) cleanMtlsEntries[k] = v
+	}
 
 	if (mode === 'tailcat') {
 		const tailcatAddr = cleanTailcatTarget(payload.tailcat || payload.endpoint || payload.target || '')
@@ -1089,7 +4012,8 @@ async function addRemoteMachine(payload) {
 			tailcat: tailcatAddr,
 			endpoint: tailcatAddr,
 			remote_port: remotePort,
-			local_port: allocPort(list)
+			local_port: allocPort(list),
+			...cleanMtlsEntries
 		}
 		const preConflict = findHostConflict(allExisting, candidate)
 		if (preConflict) {
@@ -1097,18 +4021,39 @@ async function addRemoteMachine(payload) {
 			err.status = 409
 			throw err
 		}
+		if (uploadedCerts) {
+			const meta = storePeerCertBundle(mtlsPolicy.tlsDir, candidate.id, uploadedCerts)
+			candidate.mtls_has_custom_certs = true
+			candidate.mtls_ca_fingerprint = meta.ca_fingerprint
+			candidate.mtls_cert_fingerprint = meta.cert_fingerprint
+			candidate.mtls_cert_subject = meta.cert_subject
+			candidate.mtls_cert_not_after = meta.cert_not_after
+		}
 		const next = [...list, candidate]
 		writeTunnels(next)
+		broadcastMachinesCatalogNow()
 		await startTunnel(candidate, allExisting)
 		const effectivePort = machineSupervisor.getEffectiveLocalPort(candidate.id, candidate.local_port)
 		if (await waitForPort(effectivePort, 3500)) {
-			const fingerprint = await probeDaemonFingerprint(`http://127.0.0.1:${effectivePort}`, 1500)
+			const fingerprint = await probeDaemonFingerprint(
+				machineBaseUrl(candidate, effectivePort),
+				1500,
+				candidate
+			)
 			if (fingerprint) {
 				candidate.daemon_fingerprint = fingerprint
 				const fpConflict = findHostConflict(allExisting, candidate)
 				if (fpConflict) {
 					stopTunnel(candidate.id)
+					if (uploadedCerts) {
+						try {
+							removePeerCertBundle(mtlsPolicy.tlsDir, candidate.id)
+						} catch {
+							/* ignore */
+						}
+					}
 					writeTunnels(list)
+					broadcastMachinesCatalogNow()
 					const err = new Error(conflictErrorMessage(fpConflict, 'tailcat'))
 					err.status = 409
 					throw err
@@ -1132,7 +4077,8 @@ async function addRemoteMachine(payload) {
 		mode: 'ssh',
 		ssh: sshTarget,
 		remote_port: remotePort,
-		local_port: allocPort(list)
+		local_port: allocPort(list),
+		...cleanMtlsEntries
 	}
 	const preConflict = findHostConflict(allExisting, candidate)
 	if (preConflict) {
@@ -1140,18 +4086,39 @@ async function addRemoteMachine(payload) {
 		err.status = 409
 		throw err
 	}
+	if (uploadedCerts) {
+		const meta = storePeerCertBundle(mtlsPolicy.tlsDir, candidate.id, uploadedCerts)
+		candidate.mtls_has_custom_certs = true
+		candidate.mtls_ca_fingerprint = meta.ca_fingerprint
+		candidate.mtls_cert_fingerprint = meta.cert_fingerprint
+		candidate.mtls_cert_subject = meta.cert_subject
+		candidate.mtls_cert_not_after = meta.cert_not_after
+	}
 	const next = [...list, candidate]
 	writeTunnels(next)
+	broadcastMachinesCatalogNow()
 	await startTunnel(candidate, allExisting)
 	const effectivePort = machineSupervisor.getEffectiveLocalPort(candidate.id, candidate.local_port)
 	if (await waitForPort(effectivePort, 2000)) {
-		const fingerprint = await probeDaemonFingerprint(`http://127.0.0.1:${effectivePort}`, 1000)
+		const fingerprint = await probeDaemonFingerprint(
+			machineBaseUrl(candidate, effectivePort),
+			1000,
+			candidate
+		)
 		if (fingerprint) {
 			candidate.daemon_fingerprint = fingerprint
 			const fpConflict = findHostConflict(allExisting, candidate)
 			if (fpConflict) {
 				stopTunnel(candidate.id)
+				if (uploadedCerts) {
+					try {
+						removePeerCertBundle(mtlsPolicy.tlsDir, candidate.id)
+					} catch {
+						/* ignore */
+					}
+				}
 				writeTunnels(list)
+				broadcastMachinesCatalogNow()
 				const err = new Error(conflictErrorMessage(fpConflict, 'ssh'))
 				err.status = 409
 				throw err
@@ -1190,14 +4157,23 @@ async function forwardViaTunnelOnce(tunnelId, method, params, timeoutMs) {
 	if (!tunnelIsOpen(tunnelId)) throw new Error(`machine ${tunnelId} is not connected`)
 	const target = tunnelTarget(tunnelId, '/api/rpc', '')
 	if (!target) throw new Error(`machine ${tunnelId} has no active tunnel endpoint`)
+	const tunnelMachine = readTunnels().find((item) => item.id === tunnelId) || null
 	const res = await pooledHttpJson(target, {
 		method: 'POST',
+		headers: { 'x-lattice-mesh-peer': localIdentity().machine_id },
 		body: { method, params },
-		timeoutMs: Math.max(1_000, timeoutMs || meshTimeoutFor(method, params))
+		timeoutMs: Math.max(1_000, timeoutMs || meshTimeoutFor(method, params)),
+		machine: tunnelMachine
 	})
 	const body = res.body || {}
 	if (!res.ok || body.error) {
-		throw new Error(body?.error?.message || body?.error || `remote HTTP ${res.status}`)
+		const err = new Error(body?.error?.message || body?.error || `remote HTTP ${res.status}`)
+		if (res.status >= 400) err.status = res.status
+		const code = body?.code || body?.error?.code
+		if (code !== undefined) err.code = code
+		const policyKey = body?.policy_key || body?.error?.data?.policy_key || body?.error?.policy_key
+		if (policyKey) err.policy_key = policyKey
+		throw err
 	}
 	return body.result ?? body
 }
@@ -1230,9 +4206,10 @@ async function forwardViaTunnel(tunnelId, method, params, timeoutMs) {
 }
 
 /** Deliver `method` to a resolved machine (self / tunnel / relay-through-hub). */
-async function meshForward(match, method, params, { timeoutMs } = {}) {
+async function meshForward(match, method, params, { timeoutMs, meshRemote = false, beforeOp = null } = {}) {
 	const deadline = timeoutMs || meshTimeoutFor(method, params)
-	if (match.kind === 'self') return controlBus.dispatch(method, params)
+	if (match.kind === 'self') return controlBus.dispatch(method, params, { meshRemote, beforeOp })
+	assertAllowedRemoteRpcPayload({ method, params }, { isBatchEndpoint: false })
 	if (match.kind === 'tunnel') return forwardViaTunnel(match.id, method, params, deadline)
 	if (match.kind === 'relay') {
 		return relayEndpoint.request(match.via, { to: match.machine_id, method, params }, { timeoutMs: deadline })
@@ -1320,12 +4297,183 @@ function meshAdvertisePeers(remoteId, remoteIdentity) {
 
 /** A remote asked this hub to route a request (`to` = destination machine_id or name). */
 async function meshExecuteRelayed(req) {
+	const method = String(req?.method || '')
 	const params = req?.params && typeof req.params === 'object' ? req.params : {}
-	const hops = Number(params._hops) || 0
-	if (hops > MAX_MESH_HOPS) throw new Error('mesh hop limit exceeded')
+	if (isForbiddenPolicyMutationRpc(method, params)) {
+		const err = new Error(POLICY_MUTATION_FORBIDDEN_ERROR)
+		err.status = 403
+		throw err
+	}
+	assertAllowedRemoteRpcPayload({ method, params }, { isBatchEndpoint: false })
+	const hops = params._hops === undefined ? 0 : Number(params._hops)
+	if (!Number.isInteger(hops) || hops < 0 || hops > MAX_MESH_HOPS) {
+		throw new Error('mesh hop limit exceeded')
+	}
 	const match = matchMachine(req.to, meshDirectory())
 	if (!match) throw new Error(`${localIdentity().name} cannot route to machine ${req.to}`)
-	return meshForward(match, String(req.method || ''), { ...params, _hops: hops + 1 })
+	if (match.kind === 'self') {
+		const policy = await getCachedLocalMeshPolicy()
+		for (const call of collectRpcCallsFromPayload({ method, params }, { isBatchEndpoint: false })) {
+			for (const reqKey of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
+				if (reqKey === 'unknown_rpc' || policy[reqKey] === false) {
+					const payload = meshPolicyBlockedPayload(
+						reqKey,
+						reqKey === 'unknown_rpc'
+							? `Blocked by remote node Mesh RBAC policy (unknown_rpc): method '${call.method}' is not permitted for remote mesh peers.`
+							: null
+					)
+					const err = new Error(payload.error)
+					err.status = 403
+					err.policy_key = reqKey
+					throw err
+				}
+			}
+		}
+		const cleanSelfParams = sanitizeRemoteRpcParams(method, params)
+		return meshForward(
+			match,
+			method,
+			{ ...cleanSelfParams, _hops: hops + 1 },
+			{ meshRemote: true, beforeOp: createRemoteRpcBeforeOp() }
+		)
+	}
+	return meshForward(match, method, { ...params, _hops: hops + 1 })
+}
+
+async function buildMeshPolicyOverview({ nodeFilter = null } = {}) {
+	const self = localIdentity()
+	const localLabel = readLocalMachineLabel()
+	const tasks = [
+		{
+			id: 'local',
+			label: localLabel,
+			name: self.name,
+			machine_id: self.machine_id,
+			kind: 'local',
+			via: null,
+			fetch: async () => {
+				const raw = controlBusRef ? await controlBusRef.dispatch('policy.get', {}) : {}
+				const policy = normalizeMeshRbacPolicy(raw)
+				meshPolicyCache = policy
+				meshPolicyRawEntriesCache = Array.isArray(raw?.entries) ? raw.entries : null
+				meshPolicyCachedAt = Date.now()
+				const entries = buildMeshPolicyEntries(policy, raw?.entries)
+				return { policy, entries }
+			}
+		}
+	]
+
+	const seenMachineIds = new Set([self.machine_id])
+	for (const t of readTunnels()) {
+		const ident = meshLinks?.getIdentity(t.id) || t.mesh_identity || null
+		const mid = ident?.machine_id || null
+		if (mid) seenMachineIds.add(mid)
+		const isOpen = tunnelIsOpen(t.id)
+		tasks.push({
+			id: t.id,
+			label: t.label || ident?.label || ident?.name || t.id,
+			name: ident?.name || machineSlug(t.label) || t.id,
+			machine_id: mid,
+			kind: 'tunnel',
+			via: null,
+			offline: !isOpen,
+			fetch: async () => {
+				if (!isOpen) throw new Error('Node is offline or unreachable')
+				const raw = await forwardViaTunnelOnce(t.id, 'policy.get', {}, 3500)
+				const policy = normalizeMeshRbacPolicy(raw)
+				const entries = buildMeshPolicyEntries(policy, raw?.entries)
+				return { policy, entries }
+			}
+		})
+	}
+
+	for (const p of meshListMachines()) {
+		if (p.kind !== 'relay') continue
+		if (p.machine_id && seenMachineIds.has(p.machine_id)) continue
+		if (p.machine_id) seenMachineIds.add(p.machine_id)
+		const relayId = p.machine_id || p.name
+		tasks.push({
+			id: relayId,
+			label: p.label || p.name || relayId,
+			name: p.name,
+			machine_id: p.machine_id || null,
+			kind: 'relay',
+			via: p.via || null,
+			fetch: async () => {
+				const raw = await meshForward(p, 'policy.get', {}, { timeoutMs: 3500 })
+				const policy = normalizeMeshRbacPolicy(raw)
+				const entries = buildMeshPolicyEntries(policy, raw?.entries)
+				return { policy, entries }
+			}
+		})
+	}
+
+	const selectedTasks = nodeFilter
+		? tasks.filter(
+				(t) =>
+					t.id === nodeFilter ||
+					t.machine_id === nodeFilter ||
+					(t.name && t.name.toLowerCase() === nodeFilter.toLowerCase())
+			)
+		: tasks
+
+	const nodes = await mapWithConcurrency(selectedTasks, 6, async (task) => {
+		if (task.offline) {
+			return {
+				id: task.id,
+				label: task.label,
+				name: task.name,
+				machine_id: task.machine_id,
+				kind: task.kind,
+				via: task.via,
+				online: false,
+				enabled_count: null,
+				total_count: MESH_RBAC_POLICY_KEYS.length,
+				policy: null,
+				entries: [],
+				error: 'Node is offline or unreachable'
+			}
+		}
+		try {
+			const { policy, entries } = await task.fetch()
+			const enabledCount = entries.filter((e) => e.enabled).length
+			return {
+				id: task.id,
+				label: task.label,
+				name: task.name,
+				machine_id: task.machine_id,
+				kind: task.kind,
+				via: task.via,
+				online: true,
+				enabled_count: enabledCount,
+				total_count: entries.length,
+				policy,
+				entries,
+				error: null
+			}
+		} catch (err) {
+			return {
+				id: task.id,
+				label: task.label,
+				name: task.name,
+				machine_id: task.machine_id,
+				kind: task.kind,
+				via: task.via,
+				online: false,
+				enabled_count: null,
+				total_count: MESH_RBAC_POLICY_KEYS.length,
+				policy: null,
+				entries: [],
+				error: err instanceof Error ? err.message : 'Unable to reach node to inspect policies'
+			}
+		}
+	})
+
+	return {
+		ok: true,
+		local_only_mutation: true,
+		nodes
+	}
 }
 
 meshLinks = createMeshLinks({
@@ -1444,9 +4592,10 @@ const controlBus = createControlBus({
 			return { removed }
 		},
 		tailcatStatus: () => getHostTailcatStatus(),
-		tailcatStart: ({ regenerate = false, target_port } = {}) =>
+		tailcatStart: ({ regenerate = false } = {}) =>
 			establishHostTailcat({
-				targetPort: Number(target_port) || port,
+				targetPort: mtlsListenerPort || port,
+				mtlsPort: splitMtlsPort,
 				regenerate: Boolean(regenerate)
 			}),
 		tailcatStop: ({ remove_identity = false } = {}) =>
@@ -1459,8 +4608,12 @@ const controlBus = createControlBus({
 		return meshForward(match, method, params, { timeoutMs })
 	},
 	getBindingsInfo: () => ({
-		web_http: `http://${bindHost}:${port}`,
-		web_sock: webSocketPath || null,
+		web_http: `${mainServerIsMtls ? 'https' : 'http'}://${bindHost}:${port}`,
+		web_mtls: splitMtlsPort ? `https://127.0.0.1:${splitMtlsPort}` : mainServerIsMtls ? `https://${bindHost}:${port}` : null,
+		mtls_enabled: Boolean(mtlsPolicy.enabled),
+		mtls_required: Boolean(mtlsPolicy.required),
+		mtls_port: mtlsListenerPort,
+		web_sock: effectiveWebSocketPath || null,
 		bind_host: bindHost,
 		bind_scope: bindScope
 	}),
@@ -1479,11 +4632,13 @@ const controlBus = createControlBus({
 	}
 })
 controlBusRef = controlBus
-controlBus.startBusSocket()
-if (MESH_ENABLED) {
-	meshLinks.start()
-	const meshSyncTimer = setInterval(() => meshLinks.sync(), 5_000)
-	meshSyncTimer.unref?.()
+if (!noListen) {
+	controlBus.startBusSocket()
+	if (MESH_ENABLED) {
+		meshLinks.start()
+		const meshSyncTimer = setInterval(() => meshLinks.sync(), 5_000)
+		meshSyncTimer.unref?.()
+	}
 }
 
 // Adaptive Event-Driven Status Monitor:
@@ -1575,18 +4730,177 @@ async function pollAgentStatuses({ force = false } = {}) {
 }
 
 function publicOriginForRequest(req) {
+	const trustProxy = process.env.LATTICE_TRUST_PROXY === '1'
+	const rawFwdProto = trustProxy ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() : ''
 	const proto =
-		String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() ||
-		(req.socket?.encrypted ? 'https' : 'http')
-	const host =
-		String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() ||
-		String(req.headers.host || `127.0.0.1:${port}`).trim()
+		rawFwdProto === 'http' || rawFwdProto === 'https'
+			? rawFwdProto
+			: req.socket?.encrypted
+				? 'https'
+				: 'http'
+	const rawFwdHost = trustProxy ? String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() : ''
+	const safeFwdHost = /^[A-Za-z0-9.\-:\[\]]+$/.test(rawFwdHost) ? rawFwdHost : ''
+	const host = safeFwdHost || String(req.headers.host || `127.0.0.1:${port}`).trim()
 	return `${proto}://${host}`
 }
 
-const server = http.createServer(async (req, res) => {
+const WEBHOOK_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+const WEBHOOK_STRIP_HEADERS = new Set([
+	'host',
+	'cookie',
+	'connection',
+	'keep-alive',
+	'transfer-encoding',
+	'upgrade',
+	'proxy-connection',
+	'proxy-authorization',
+	'x-lattice-webhook-proxied'
+])
+
+async function handleInboundWebhookProxy(req, res, url) {
+	const rawSlug = url.pathname.slice('/webhooks/'.length)
+	if (!WEBHOOK_SLUG_RE.test(rawSlug)) {
+		sendJson(res, 404, { error: 'webhook not found' })
+		return
+	}
+	let whRes
+	try {
+		whRes = await controlBus.dispatch('webhook.get', { slug: rawSlug })
+	} catch {
+		sendJson(res, 404, { error: 'webhook not found' })
+		return
+	}
+	const wh = whRes?.webhook && typeof whRes.webhook === 'object' ? whRes.webhook : whRes
+	if (!wh || wh.enabled !== true || wh.expose_via_hub !== true) {
+		sendJson(res, 404, { error: 'webhook not found' })
+		return
+	}
+	let whPort = Number(wh.port || whRes?.port || 0)
+	if (!Number.isInteger(whPort) || whPort < 1 || whPort > 65535) {
+		try {
+			const st = await controlBus.dispatch('webhook.status', {})
+			whPort = Number(st?.port || st?.listen_port || st?.webhook_port || 0)
+		} catch {
+			whPort = 0
+		}
+	}
+	if (!Number.isInteger(whPort) || whPort < 1 || whPort > 65535) {
+		const envPort = Number(process.env.LATTICE_WEBHOOK_PORT || 0)
+		whPort = Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535 ? envPort : 4319
+	}
+	const rawBody = await readBody(req, 2 * 1024 * 1024)
+	const forwardHeaders = {}
+	for (const [k, v] of Object.entries(req.headers || {})) {
+		if (v == null) continue
+		const lower = k.toLowerCase()
+		if (WEBHOOK_STRIP_HEADERS.has(lower)) continue
+		forwardHeaders[k] = v
+	}
+	forwardHeaders.host = `127.0.0.1:${whPort}`
+	forwardHeaders['content-length'] = String(rawBody.length)
+	forwardHeaders['x-lattice-webhook-proxied'] = '1'
+
+	await new Promise((resolve) => {
+		const targetUrl = new URL(`http://127.0.0.1:${whPort}/webhooks/${rawSlug}${url.search || ''}`)
+		const preq = http.request(
+			targetUrl,
+			{
+				method: 'POST',
+				headers: forwardHeaders,
+				agent: httpAgent,
+				timeout: 15_000
+			},
+			(pres) => {
+				const chunks = []
+				let total = 0
+				pres.on('data', (chunk) => {
+					total += chunk.length
+					if (total <= 1024 * 1024) chunks.push(chunk)
+				})
+				pres.on('end', () => {
+					if (!res.headersSent && !res.writableEnded) {
+						const outBody = Buffer.concat(chunks)
+						const ct = pres.headers['content-type'] || 'application/json'
+						res.writeHead(pres.statusCode || 502, {
+							'content-type': ct,
+							'content-length': outBody.length
+						})
+						res.end(outBody)
+					}
+					resolve()
+				})
+				pres.on('error', () => {
+					if (!res.headersSent) sendJson(res, 502, { error: 'webhook receiver error' })
+					resolve()
+				})
+			}
+		)
+		preq.setNoDelay(true)
+		preq.on('timeout', () => preq.destroy(new Error('webhook receiver timed out')))
+		preq.on('error', () => {
+			if (!res.headersSent) sendJson(res, 502, { error: 'webhook receiver unavailable' })
+			resolve()
+		})
+		preq.end(rawBody)
+	})
+}
+
+async function requestHandler(req, res) {
+	applyGlobalSecurityHeaders(res)
+	// Block DNS rebinding attacks before parsing or authenticating any route
+	if (!isAllowedRequestHost(req)) {
+		sendJson(res, 403, { error: 'Invalid Host header', code: 'INVALID_HOST' })
+		return
+	}
 	const url = new URL(req.url || '/', 'http://127.0.0.1')
 	try {
+		// Opt-in inbound webhook proxy (`POST /webhooks/<slug>`) BEFORE `/api/*` device-enrollment gate.
+		// Strictly forwards ONLY when local daemon confirms `enabled === true && expose_via_hub === true`.
+		if (req.method === 'POST' && url.pathname.startsWith('/webhooks/')) {
+			if (isRemoteMeshRequest(req)) {
+				const policy = await getCachedLocalMeshPolicy()
+				if (policy.adapters_expose === false) {
+					sendMeshPolicyBlocked(res, 'adapters_expose')
+					return
+				}
+			}
+			await handleInboundWebhookProxy(req, res, url)
+			return
+		}
+		// Global CSRF guard for ALL mutating /api/* routes (blocks cross-site simple POSTs & Origin spoofing)
+		const isMutatingApi =
+			url.pathname.startsWith('/api/') &&
+			(req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE')
+		if (isMutatingApi) {
+			const hasExplicitDeviceAuth = /^Device\s+\S+/i.test(String(req.headers.authorization || '').trim())
+			if (!hasExplicitDeviceAuth) {
+				const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase()
+				if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+					sendJson(res, 403, { error: 'Cross-site API mutation blocked', code: 'CSRF_BLOCKED' })
+					return
+				}
+				if (req.headers.origin && !isSameOriginHeader(req.headers.origin, req.headers.host)) {
+					sendJson(res, 403, { error: 'Cross-origin API mutation blocked', code: 'CSRF_BLOCKED' })
+					return
+				}
+				// Require application/json on browser JSON API mutations (blocks text/plain, form-urlencoded, empty-CT Blob CSRF)
+				const isBinaryUploadRoute =
+					url.pathname.startsWith('/api/attachments') ||
+					url.pathname.startsWith('/api/fs/upload') ||
+					/^\/api\/machines\/[^/]+\/api\/(attachments|fs\/upload)/.test(url.pathname)
+				const ct = String(req.headers['content-type'] || '').toLowerCase()
+				const contentLen = Number(req.headers['content-length'] || 0)
+				if (
+					!isBinaryUploadRoute &&
+					(req.headers.origin || fetchSite) &&
+					contentLen > 0 &&
+					!ct.startsWith('application/json')
+				) {
+					sendJson(res, 415, { error: 'Content-Type must be application/json', code: 'CSRF_BLOCKED' })
+					return
+				}
+			}
+		}
 		// Fast local liveness check for browser offline verification (works even if lattice daemon is restarting)
 		if (url.pathname === '/api/health' && req.method === 'GET') {
 			sendJson(res, 200, { ok: true, ts: Date.now(), boot_id: serverBootId })
@@ -1612,12 +4926,17 @@ const server = http.createServer(async (req, res) => {
 				const wantsToken =
 					Boolean(payload.return_token) ||
 					/\bapplication\/json\b/i.test(String(req.headers['x-lattice-cli'] || ''))
+				const clientIp =
+					process.env.LATTICE_TRUST_PROXY === '1'
+						? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || ''
+						: req.socket?.remoteAddress || ''
 				const result = devices.redeemPairingCode({
 					code: payload.code,
 					label: payload.label,
 					kind: payload.kind,
 					userAgent: String(req.headers['user-agent'] || ''),
-					confirmImmediately: wantsToken
+					confirmImmediately: wantsToken,
+					clientIp
 				})
 				res.setHeader('set-cookie', devices.buildCookieHeader(result.token, req))
 				res.setHeader('cache-control', 'no-store')
@@ -1656,6 +4975,92 @@ const server = http.createServer(async (req, res) => {
 		) {
 			sendJson(res, 401, { error: 'Device enrollment required', auth: reqAuth })
 			return
+		}
+
+		// Read-only Multi-Node Mesh RBAC policy overview endpoint (`GET /api/policy/overview`)
+		if (url.pathname === '/api/policy/overview') {
+			if (req.method !== 'GET' && req.method !== 'HEAD') {
+				sendJson(res, 403, {
+					ok: false,
+					error: POLICY_MUTATION_FORBIDDEN_ERROR,
+					code: 'POLICY_LOCAL_CLI_ONLY'
+				})
+				return
+			}
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			const nodeFilter = (url.searchParams.get('node') || '').trim() || null
+			const overview = await buildMeshPolicyOverview({ nodeFilter })
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, overview, req)
+			return
+		}
+
+		// Read-only Mesh RBAC policy inspection endpoint (`GET /api/policy`); mutations are ALWAYS 403!
+		if (url.pathname === '/api/policy') {
+			if (req.method !== 'GET' && req.method !== 'HEAD') {
+				sendJson(res, 403, {
+					ok: false,
+					error: POLICY_MUTATION_FORBIDDEN_ERROR,
+					code: 'POLICY_LOCAL_CLI_ONLY'
+				})
+				return
+			}
+			const policy = await getCachedLocalMeshPolicy({ fresh: true })
+			const entries = buildMeshPolicyEntries(policy, meshPolicyRawEntriesCache)
+			res.setHeader('cache-control', 'no-store')
+			sendJson(
+				res,
+				200,
+				{
+					ok: true,
+					local_only_mutation: true,
+					policy,
+					entries,
+					machine: localIdentity()
+				},
+				req
+			)
+			return
+		}
+
+		// Secret prompts are strictly local host-only — ALWAYS 403 for remote mesh peers!
+		if (
+			isRemoteMeshRequest(req) &&
+			(url.pathname === '/api/secret-prompts' || url.pathname.startsWith('/api/secret-prompts/'))
+		) {
+			sendJson(res, 403, {
+				ok: false,
+				error: 'Secret prompts are local host-only and cannot be accessed by remote mesh peers.',
+				code: 'FORBIDDEN_REMOTE_SECRET_PROMPTS'
+			})
+			return
+		}
+
+		// Asymmetric Inbound Remote Mesh RBAC enforcement for HTTP API routes (local user/CLI/browser is NEVER blocked!)
+		if (
+			isRemoteMeshRequest(req) &&
+			url.pathname !== '/api/rpc' &&
+			url.pathname !== '/api/batch' &&
+			!(req.method === 'POST' && url.pathname === '/api/pane/message')
+		) {
+			const normPath = url.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/'
+			const reqMethod = String(req.method || 'GET').trim().toUpperCase()
+			const routeKey = `${reqMethod} ${normPath}`
+			const requiredKey = requiredMeshPolicyForRequest(reqMethod, normPath, null)
+			if (requiredKey) {
+				const policy = await getCachedLocalMeshPolicy()
+				if (policy[requiredKey] === false) {
+					sendMeshPolicyBlocked(res, requiredKey)
+					return
+				}
+			} else if (normPath.startsWith('/api/') && !REMOTE_EXEMPT_HTTP_PATHS.has(routeKey)) {
+				sendMeshPolicyBlocked(
+					res,
+					'unknown_route',
+					`Blocked by remote node Mesh RBAC policy (unknown_route): '${reqMethod} ${normPath}' is not allowed for remote mesh peers.`
+				)
+				return
+			}
 		}
 
 		// --- Remote Linux File Explorer API (`/api/fs/*`) ---
@@ -1888,8 +5293,12 @@ const server = http.createServer(async (req, res) => {
 
 		// Single-RTT fast boot endpoint (auth + stripped session + cached machines + viewers in 1 compressed JSON!)
 		if (url.pathname === '/api/bootstrap' && req.method === 'GET') {
+			const isRemoteBootstrap = isRemoteMeshRequest(req)
+			const remotePolicy = isRemoteBootstrap ? await getCachedLocalMeshPolicy() : null
 			const [sessionDoc, saved] = await Promise.all([
-				controlBus.getUiSession(),
+				isRemoteBootstrap && remotePolicy?.panes_view === false
+					? Promise.resolve({ workspaces: [] })
+					: controlBus.getUiSession(),
 				Promise.resolve(readTunnels())
 			])
 			const states = machineSupervisor.snapshot()
@@ -1915,24 +5324,47 @@ const server = http.createServer(async (req, res) => {
 					derp_region: rt?.derp_region ?? null,
 					last_error: rt?.last_error ?? null,
 					retry_in_ms: rt?.retry_in_ms ?? null,
-					last_seen_at: rt?.last_seen_at ?? null
+					last_seen_at: rt?.last_seen_at ?? null,
+					never_auto_remove: Boolean(item.never_auto_remove),
+					disconnected_since: item.disconnected_since ?? null,
+					...serializeMachineMtlsFields(item)
 				}
 			})
 			const localRt = states.local
+			const hideLoops = isRemoteBootstrap && remotePolicy?.loops_expose === false
+			const hideUsage = isRemoteBootstrap && remotePolicy?.traces_evals_expose === false
+			const bootstrapAuth = isRemoteBootstrap
+				? reqAuth && typeof reqAuth === 'object'
+					? {
+							authenticated: Boolean(reqAuth.authenticated),
+							gate_closed: Boolean(reqAuth.gate_closed),
+							via: reqAuth.via === 'device' ? 'mesh' : reqAuth.via || 'mesh',
+							device: null
+						}
+					: null
+				: reqAuth
 			res.setHeader('cache-control', 'no-store')
 			sendJson(
 				res,
 				200,
 				{
-					auth: reqAuth,
+					auth: bootstrapAuth,
 					boot_id: serverBootId,
 					rev: controlBus.getSessionRev(),
+					device_settings: isRemoteBootstrap
+						? null
+						: latticeDb.getDeviceSettings(reqAuth?.device?.id || (reqAuth?.via === 'open' ? 'open-default' : null)),
+					storage: isRemoteBootstrap ? null : latticeDb.getInfo(),
 					session: sessionDoc,
-					viewers: presence.snapshotViewers(),
-					watches: controlBus.getWatches(),
-					watchKills: controlBus.getWatchKills(),
-					watchesEnabled: controlBus.isWatchesEnabled(),
-					usage: usageService.cachedReport(),
+					viewers:
+						isRemoteBootstrap && remotePolicy?.panes_view === false
+							? []
+							: presence.snapshotViewers(),
+					watches: hideLoops ? [] : controlBus.getWatches(),
+					watchKills: hideLoops ? [] : controlBus.getWatchKills(),
+					watchesEnabled: hideLoops ? false : controlBus.isWatchesEnabled(),
+					secretPrompts: isRemoteBootstrap ? [] : controlBus.getSecretPrompts(),
+					usage: hideUsage ? null : usageService.cachedReport(),
 					machines: {
 						local: {
 							id: 'local',
@@ -1941,9 +5373,10 @@ const server = http.createServer(async (req, res) => {
 							daemon_ok: localRt ? localRt.daemon_ok : true,
 							latency_ms: localRt?.latency_ms ?? null,
 							last_error: localRt?.last_error ?? null,
-							last_seen_at: localRt?.last_seen_at ?? null
+							last_seen_at: localRt?.last_seen_at ?? null,
+							...(isRemoteBootstrap ? {} : serializeLocalMtlsFields())
 						},
-						machines: extra
+						machines: isRemoteBootstrap ? [] : extra
 					}
 				},
 				req
@@ -1951,21 +5384,62 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/devices' && req.method === 'GET') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			const listed = devices.listDevices(reqAuth?.device?.id || null)
 			const enriched = listed.devices.map((d) => ({
 				...d,
 				online_sessions: presence.countSessionsForDevice(d.id)
 			}))
+			const rawPairing = devices.getPairingStatus()
+			const canViewPairingCode = isLocalHostAdminRequest(reqAuth, req)
 			res.setHeader('cache-control', 'no-store')
 			sendJson(res, 200, {
 				gate_closed: listed.gate_closed,
 				gate_closed_at: listed.gate_closed_at,
 				devices: enriched,
-				pairing: devices.getPairingStatus()
+				pairing: canViewPairingCode
+					? rawPairing
+					: { active: Boolean(rawPairing?.active) }
 			})
 			return
 		}
+		if (url.pathname === '/api/devices/enroll-self' && req.method === 'POST') {
+			if (isRemoteMeshRequest(req) || reqAuth?.via !== 'local') {
+				sendJson(res, 403, { error: 'Self-enrollment is only permitted on local host; use a 6-digit pairing code' })
+				return
+			}
+			const raw = await readBody(req)
+			let payload = {}
+			try {
+				payload = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				payload = {}
+			}
+			const result = devices.enrollLocalBrowser({
+				label: payload.label,
+				kind: payload.kind,
+				userAgent: String(req.headers['user-agent'] || '')
+			})
+			// Seed newly registered browser's DB settings with any existing local-host preferences if requested
+			if (payload.copy_local_settings !== false) {
+				const localPrefs = latticeDb.getDeviceSettings('local-host')
+				if (localPrefs?.settings && Object.keys(localPrefs.settings).length > 0) {
+					latticeDb.saveDeviceSettings(result.device.id, localPrefs.settings)
+				}
+			}
+			res.setHeader('set-cookie', devices.buildCookieHeader(result.token, req))
+			res.setHeader('cache-control', 'no-store')
+			broadcastDevicesUpdateNow('enrolled')
+			sendJson(res, 200, { ok: true, device: result.device })
+			return
+		}
 		if (url.pathname === '/api/devices/pair/start' && req.method === 'POST') {
+			if (!isLocalHostAdminRequest(reqAuth, req)) {
+				sendJson(res, 403, {
+					error: 'Only the host computer or an already-paired device may issue pairing codes'
+				})
+				return
+			}
 			try {
 				const started = devices.startPairing()
 				broadcastDevicesUpdateNow('pair_started')
@@ -1983,6 +5457,10 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/devices/pair/cancel' && req.method === 'POST') {
+			if (!isLocalHostAdminRequest(reqAuth, req)) {
+				sendJson(res, 403, { error: 'Only the host computer or a paired device may cancel pairing' })
+				return
+			}
 			const raw = await readBody(req)
 			let payload = {}
 			try {
@@ -1997,6 +5475,10 @@ const server = http.createServer(async (req, res) => {
 		}
 		const devMatch = url.pathname.match(/^\/api\/devices\/([a-f0-9]+)$/)
 		if (devMatch && req.method === 'PATCH') {
+			if (!isLocalHostAdminRequest(reqAuth, req)) {
+				sendJson(res, 403, { error: 'Only the host computer or a paired device may modify devices' })
+				return
+			}
 			const raw = await readBody(req)
 			const payload = JSON.parse(raw.toString('utf8') || '{}')
 			const updated = devices.updateDevice(devMatch[1], payload)
@@ -2009,6 +5491,10 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (devMatch && req.method === 'DELETE') {
+			if (!isLocalHostAdminRequest(reqAuth, req)) {
+				sendJson(res, 403, { error: 'Only the host computer or a paired device may revoke devices' })
+				return
+			}
 			const removed = devices.revokeDevice(devMatch[1])
 			if (!removed) {
 				sendJson(res, 404, { error: 'device not found' })
@@ -2018,7 +5504,47 @@ const server = http.createServer(async (req, res) => {
 			sendJson(res, 200, { revoked: true })
 			return
 		}
+		if (url.pathname === '/api/secret-prompts' && req.method === 'GET') {
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, { prompts: controlBus.getSecretPrompts() }, req)
+			return
+		}
+		if (url.pathname.startsWith('/api/secret-prompts/') && url.pathname.endsWith('/respond') && req.method === 'POST') {
+			res.setHeader('cache-control', 'no-store')
+			const parts = url.pathname.split('/').filter(Boolean)
+			const promptId = parts.length === 4 ? decodeURIComponent(parts[2]) : ''
+			if (!promptId) {
+				sendJson(res, 400, { error: 'missing secret prompt id' }, req)
+				return
+			}
+			let payload = {}
+			try {
+				const raw = await readBody(req)
+				payload = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' }, req)
+				return
+			}
+			const outcome = controlBus.respondSecretPrompt(promptId, {
+				action: payload?.action,
+				secret: payload?.secret,
+				actor: reqAuth?.device?.label || reqAuth?.via || 'local'
+			})
+			if (!outcome.ok) {
+				sendJson(res, outcome.httpStatus || 400, { ok: false, error: outcome.error || 'failed to resolve secret prompt' }, req)
+				return
+			}
+			sendJson(res, 200, { ok: true, status: outcome.status }, req)
+			return
+		}
 		if (url.pathname === '/api/presence' && req.method === 'GET') {
+			if (isRemoteMeshRequest(req)) {
+				const policy = await getCachedLocalMeshPolicy()
+				if (policy.panes_view === false) {
+					sendJson(res, 200, { viewers: [] })
+					return
+				}
+			}
 			sendJson(res, 200, { viewers: presence.snapshotViewers() })
 			return
 		}
@@ -2037,6 +5563,53 @@ const server = http.createServer(async (req, res) => {
 					: await usageService.instantReport()
 			res.setHeader('cache-control', 'no-store')
 			sendJson(res, 200, report, req)
+			return
+		}
+		if (url.pathname === '/api/updates' && req.method === 'GET') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			const snapshot = await updatesService.getStatus()
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, snapshot, req)
+			return
+		}
+		if (url.pathname === '/api/updates/check' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			const snapshot = await updatesService.check({ force: true })
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, snapshot, req)
+			return
+		}
+		if (url.pathname === '/api/updates/ack' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			const raw = await readBody(req)
+			let payload = {}
+			try {
+				payload = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				payload = {}
+			}
+			const snapshot = updatesService.ack({ keys: payload?.keys || null }) || (await updatesService.getStatus())
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, snapshot, req)
+			return
+		}
+		if (url.pathname === '/api/updates/install' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			if (String(req.headers['x-lattice-update'] || '') !== '1') {
+				sendJson(res, 400, { ok: false, error: 'Missing x-lattice-update confirmation header.' }, req)
+				return
+			}
+			const raw = await readBody(req)
+			let payload = {}
+			try {
+				payload = JSON.parse(raw.toString('utf8') || '{}')
+			} catch {
+				payload = {}
+			}
+			const target = String(payload?.target || 'web').trim()
+			const result = await updatesService.install({ target })
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, result.status || (result.ok ? 200 : 409), result, req)
 			return
 		}
 		if (url.pathname === '/api/pane/seen' && req.method === 'POST') {
@@ -2098,6 +5671,19 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
+			const deliver = String(payload.deliver || 'both') // 'pty' | 'inbox' | 'both'
+			const isRemoteMsg = isRemoteMeshRequest(req)
+			if (isRemoteMsg) {
+				const policy = await getCachedLocalMeshPolicy()
+				if (deliver !== 'inbox' && policy.panes_input === false) {
+					sendMeshPolicyBlocked(res, 'panes_input')
+					return
+				}
+				if (deliver !== 'pty' && policy.messaging_expose === false) {
+					sendMeshPolicyBlocked(res, 'messaging_expose')
+					return
+				}
+			}
 			const doc = await controlBus.getEnrichedSession()
 			const resolved = resolvePaneTarget(doc, payload.target || payload.seat_id)
 			if (!resolved) {
@@ -2110,7 +5696,6 @@ const server = http.createServer(async (req, res) => {
 				return
 			}
 			const from = payload.from ? String(payload.from) : null
-			const deliver = String(payload.deliver || 'both') // 'pty' | 'inbox' | 'both'
 			const entry = {
 				id: `msg-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
 				from,
@@ -2126,15 +5711,19 @@ const server = http.createServer(async (req, res) => {
 			let ptyResult = null
 			if (deliver === 'pty' || deliver === 'both') {
 				const wireMsg = from && payload.prefix_from !== false ? `[from ${from}] ${message}` : message
-				const resTell = await controlBus.dispatch('session.pane.tell', {
-					target: resolved.seat_id,
-					message: wireMsg,
-					from: from || 'api',
-					raw: Boolean(payload.raw),
-					submit: payload.submit !== false,
-					expect: payload.expect,
-					if_state: payload.if_state
-				})
+				const resTell = await controlBus.dispatch(
+					'session.pane.tell',
+					{
+						target: resolved.seat_id,
+						message: wireMsg,
+						from: from || 'api',
+						raw: Boolean(payload.raw),
+						submit: payload.submit !== false,
+						expect: payload.expect,
+						if_state: payload.if_state
+					},
+					{ meshRemote: isRemoteMsg }
+				)
 				ptyResult = resTell.delivered
 			}
 			sendJson(res, 200, {
@@ -2151,6 +5740,10 @@ const server = http.createServer(async (req, res) => {
 		if (url.pathname === '/api/pane/inbox' && req.method === 'GET') {
 			const targetParam = url.searchParams.get('target') || url.searchParams.get('seat_id') || ''
 			const clear = url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true'
+			if (clear) {
+				sendJson(res, 405, { error: 'Use DELETE /api/pane/inbox or POST /api/pane/inbox/clear to clear inbox' })
+				return
+			}
 			const doc = await controlBus.getEnrichedSession()
 			const resolved = resolvePaneTarget(doc, targetParam)
 			if (!resolved) {
@@ -2158,13 +5751,27 @@ const server = http.createServer(async (req, res) => {
 				return
 			}
 			const messages = (paneInbox.get(resolved.seat_id) || []).slice()
-			if (clear) paneInbox.delete(resolved.seat_id)
 			sendJson(res, 200, {
 				target: resolved.target,
 				position: resolved.position,
 				seat_id: resolved.seat_id,
 				messages
 			})
+			return
+		}
+		if (
+			(url.pathname === '/api/pane/inbox' && req.method === 'DELETE') ||
+			(url.pathname === '/api/pane/inbox/clear' && req.method === 'POST')
+		) {
+			const targetParam = url.searchParams.get('target') || url.searchParams.get('seat_id') || ''
+			const doc = await controlBus.getEnrichedSession()
+			const resolved = resolvePaneTarget(doc, targetParam)
+			if (!resolved) {
+				sendJson(res, 404, { error: `pane target '${targetParam}' not found` })
+				return
+			}
+			paneInbox.delete(resolved.seat_id)
+			sendJson(res, 200, { ok: true, seat_id: resolved.seat_id, cleared: true })
 			return
 		}
 		// Zero-copy single-shot raw binary streaming upload (`POST /api/attachments/raw`)
@@ -2250,8 +5857,22 @@ const server = http.createServer(async (req, res) => {
 			}
 		}
 		if (url.pathname === '/api/attachments' && req.method === 'POST') {
-			const maxBody = Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 + 1024 * 1024
-			const raw = await readBody(req, maxBody)
+			// Legacy JSON base64 endpoint capped at 16 MiB decoded (~22 MiB JSON) to prevent RAM OOM;
+			// large uploads must stream via /api/attachments/raw or /api/attachments/upload/*.
+			const MAX_LEGACY_JSON_ATTACHMENT_BYTES = 16 * 1024 * 1024
+			const maxBody = Math.ceil(MAX_LEGACY_JSON_ATTACHMENT_BYTES / 3) * 4 + 256 * 1024
+			let raw
+			try {
+				raw = await readBody(req, maxBody)
+			} catch (err) {
+				if (err?.status === 413) {
+					sendJson(res, 413, {
+						error: 'JSON base64 attachment exceeds 16 MiB limit; use /api/attachments/raw or chunked uploads for larger files'
+					})
+					return
+				}
+				throw err
+			}
 			let payload
 			try {
 				payload = JSON.parse(raw.toString('utf8') || '{}')
@@ -2283,6 +5904,20 @@ const server = http.createServer(async (req, res) => {
 			}
 			const stat = fs.statSync(item.path)
 			const total = stat.size
+			const lowerMime = String(item.mime || 'application/octet-stream').split(';')[0].trim().toLowerCase()
+			const isActiveMime =
+				ACTIVE_ATTACHMENT_MIMES.has(lowerMime) ||
+				lowerMime.endsWith('+xml') ||
+				lowerMime.includes('html') ||
+				lowerMime.includes('script') ||
+				lowerMime === 'text/xsl'
+			const safeFilename = path.basename(item.name || item.path || 'attachment').replace(/["\\\r\n]/g, '_')
+			const attachmentSecurityHeaders = {
+				'content-security-policy': "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'",
+				'x-content-type-options': 'nosniff',
+				'cache-control': 'private, no-store',
+				...(isActiveMime ? { 'content-disposition': `attachment; filename="${safeFilename}"` } : {})
+			}
 			const rangeHeader = String(req.headers.range || '')
 			if (rangeHeader.startsWith('bytes=')) {
 				const [sStr, eStr] = rangeHeader.slice(6).split('-')
@@ -2298,8 +5933,7 @@ const server = http.createServer(async (req, res) => {
 					'content-length': end - start + 1,
 					'content-range': `bytes ${start}-${end}/${total}`,
 					'accept-ranges': 'bytes',
-					'cache-control': 'private, no-store',
-					'x-content-type-options': 'nosniff'
+					...attachmentSecurityHeaders
 				})
 				const stream = fs.createReadStream(item.path, { start, end, highWaterMark: 256 * 1024 })
 				res.on('close', () => stream.destroy())
@@ -2314,8 +5948,7 @@ const server = http.createServer(async (req, res) => {
 				'content-type': item.mime,
 				'content-length': total,
 				'accept-ranges': 'bytes',
-				'cache-control': 'private, no-store',
-				'x-content-type-options': 'nosniff'
+				...attachmentSecurityHeaders
 			})
 			const stream = fs.createReadStream(item.path, { highWaterMark: 256 * 1024 })
 			res.on('close', () => stream.destroy())
@@ -2327,6 +5960,7 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/machines' && req.method === 'GET') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			const [upstreamMachines, saved] = await Promise.all([
 				fetchUpstreamMachines(),
 				Promise.resolve(readTunnels())
@@ -2359,7 +5993,10 @@ const server = http.createServer(async (req, res) => {
 					derp_region: rt?.derp_region ?? null,
 					last_error: rt?.last_error ?? null,
 					retry_in_ms: rt?.retry_in_ms ?? null,
-					last_seen_at: rt?.last_seen_at ?? null
+					last_seen_at: rt?.last_seen_at ?? null,
+					never_auto_remove: Boolean(item.never_auto_remove),
+					disconnected_since: item.disconnected_since ?? null,
+					...serializeMachineMtlsFields(item)
 				}
 			})
 			// Never expose an upstream SSH entry if the same host is connected via Tailcat
@@ -2368,24 +6005,31 @@ const server = http.createServer(async (req, res) => {
 			)
 			const localRt = states.local
 			const selfId = localIdentity()
-			sendJson(res, 200, {
-				local: {
-					id: 'local',
-					code: selfId.code,
-					name: selfId.name,
-					machine_id: selfId.machine_id,
-					label: readLocalMachineLabel(),
-					status: localRt?.status || 'connected',
-					daemon_ok: localRt ? localRt.daemon_ok : true,
-					latency_ms: localRt?.latency_ms ?? null,
-					last_error: localRt?.last_error ?? null,
-					last_seen_at: localRt?.last_seen_at ?? null
+			sendJson(
+				res,
+				200,
+				{
+					local: {
+						id: 'local',
+						code: selfId.code,
+						name: selfId.name,
+						machine_id: selfId.machine_id,
+						label: readLocalMachineLabel(),
+						status: localRt?.status || 'connected',
+						daemon_ok: localRt ? localRt.daemon_ok : true,
+						latency_ms: localRt?.latency_ms ?? null,
+						last_error: localRt?.last_error ?? null,
+						last_seen_at: localRt?.last_seen_at ?? null,
+						...serializeLocalMtlsFields()
+					},
+					machines: [...filteredUpstream, ...extra]
 				},
-				machines: [...filteredUpstream, ...extra]
-			})
+				req
+			)
 			return
 		}
 		if (url.pathname === '/api/machines' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			const payload = JSON.parse((await readBody(req)).toString() || '{}')
 			try {
 				const created = await addRemoteMachine(payload)
@@ -2398,6 +6042,7 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/settings/network' && (req.method === 'GET' || req.method === 'PUT')) {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			let saved = readNetworkSettings()
 			if (req.method === 'PUT') {
 				let payload = {}
@@ -2409,6 +6054,7 @@ const server = http.createServer(async (req, res) => {
 				}
 				try {
 					saved = writeNetworkSettings(payload)
+					sweepOfflineMachinesNow()
 				} catch (err) {
 					sendJson(res, err?.status || 500, { error: err?.message || 'failed to save network settings' })
 					return
@@ -2419,20 +6065,50 @@ const server = http.createServer(async (req, res) => {
 		}
 		if (url.pathname === '/api/bridge' && req.method === 'GET') {
 			const health = await probeLocalDaemonHealth()
+			const daemonIpcMtls = detectDaemonIpcMtls()
+			const encryption = buildEncryptionStatus({
+				outerTransport: req.socket?.encrypted ? 'tls-1.3' : bindScope === 'loopback' ? 'local-loopback' : bindScope,
+				innerMtls: Boolean(mtlsPolicy.enabled || req.socket?.encrypted),
+				mtlsRequired: Boolean(mtlsPolicy.required),
+				daemonIpcMtls,
+				socketPqc: req.socket?.encrypted
+					? inspectTlsSocketPqc(req.socket, {
+							pqcRequired: mtlsPolicy.pqcRequired,
+							configuredGroups: mtlsPolicy.pqcGroups
+						})
+					: null
+			})
 			sendJson(res, 200, {
 				ok: health.daemon_ok,
 				protocol: 'lattice.ipc/v1',
-				via: 'direct-uds',
+				via: daemonIpcMtls ? 'mtls-1.3' : 'direct-uds',
+				encryption,
 				...health
 			})
 			return
 		}
+		if (url.pathname === '/api/tls/reload' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			try {
+				const reloaded = reloadTlsContext()
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 200, reloaded)
+			} catch (err) {
+				sendJson(res, 400, {
+					ok: false,
+					error: err instanceof Error ? err.message : 'TLS reload failed'
+				})
+			}
+			return
+		}
 		if (url.pathname === '/api/tailcat/host' && req.method === 'GET') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			const status = await getHostTailcatStatus()
 			sendJson(res, 200, status)
 			return
 		}
 		if (url.pathname === '/api/tailcat/host/connect' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			const raw = await readBody(req)
 			let payload = {}
 			try {
@@ -2443,7 +6119,8 @@ const server = http.createServer(async (req, res) => {
 			}
 			try {
 				const status = await establishHostTailcat({
-					targetPort: Number(payload.targetPort) || port,
+					targetPort: mtlsListenerPort || port,
+					mtlsPort: splitMtlsPort,
 					regenerate: Boolean(payload.regenerate)
 				})
 				sendJson(res, 200, status)
@@ -2455,6 +6132,7 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/tailcat/host/disconnect' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			const raw = await readBody(req)
 			let payload = {}
 			try {
@@ -2469,34 +6147,71 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/events' && req.method === 'GET') {
+			if (globalSseListeners.size >= 128) {
+				sendJson(res, 503, { error: 'Too many concurrent SSE event streams' })
+				return
+			}
+			const isRemoteSse = isRemoteMeshRequest(req)
+			if (isRemoteSse) {
+				await getCachedLocalMeshPolicy()
+			}
 			res.writeHead(200, {
 				'content-type': 'text/event-stream; charset=utf-8',
 				'cache-control': 'no-cache, no-transform',
 				connection: 'keep-alive',
 				'x-accel-buffering': 'no'
 			})
+			const writeRaw = (frame) => {
+				if (!res.writableEnded) res.write(frame)
+			}
 			const writeSse = (ev) => {
 				if (!res.writableEnded) {
 					res.write(`data: ${JSON.stringify(ev)}\n\n`)
 				}
 			}
+			const sseEntry = { write: writeSse, writeRaw, deviceId: reqAuth?.device?.id || null, isRemote: isRemoteSse }
+			const fullMachinesCatalog = buildMachinesCatalogPayload()
 			writeSse({
 				kind: 'connected',
 				boot_id: serverBootId,
 				rev: controlBus.getSessionRev(),
-				machines: buildMachinesCatalogPayload(),
+				machines: isRemoteSse
+					? { local: fullMachinesCatalog.local, machines: [] }
+					: fullMachinesCatalog,
 				ts: Date.now()
 			})
-			const unsubBus = controlBus.subscribeSse((ev) => writeSse({ boot_id: serverBootId, ...ev }))
-			globalSseListeners.add(writeSse)
+			const unsubBus = controlBus.subscribeSse((ev) => {
+				if (isRemoteSse && !isSseEventAllowedForRemote(ev, getCachedLocalMeshPolicySync())) {
+					return
+				}
+				writeSse({ boot_id: serverBootId, ...ev })
+			})
+			globalSseListeners.add(sseEntry)
 			const keepalive = setInterval(() => {
 				if (!res.writableEnded) res.write(': ping\n\n')
 			}, 20000)
-			req.on('close', () => {
+			let closed = false
+			let unsubRevoke = null
+			const closeSse = () => {
+				if (closed) return
+				closed = true
 				clearInterval(keepalive)
 				unsubBus()
-				globalSseListeners.delete(writeSse)
-			})
+				unsubRevoke?.()
+				unsubRevoke = null
+				globalSseListeners.delete(sseEntry)
+				if (!res.writableEnded) {
+					try {
+						res.end()
+					} catch {
+						/* ignore */
+					}
+				}
+			}
+			if (reqAuth?.via === 'device' && reqAuth.device?.id) {
+				unsubRevoke = devices.onRevoke(reqAuth.device.id, closeSse)
+			}
+			req.on('close', closeSse)
 			return
 		}
 		if (url.pathname === '/api/batch' && req.method === 'POST') {
@@ -2508,14 +6223,91 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
-			const ops = Array.isArray(parsed) ? parsed : Array.isArray(parsed.ops) ? parsed.ops : []
-			try {
-				const result = await controlBus.dispatch('session.batch', {
-					ops,
-					stop_on_error: parsed.stop_on_error !== false
+			if (findForbiddenPolicyMutationRpc(parsed, { isBatchEndpoint: true })) {
+				sendJson(res, 403, {
+					ok: false,
+					error: POLICY_MUTATION_FORBIDDEN_ERROR,
+					code: 'POLICY_LOCAL_CLI_ONLY'
 				})
-				sendJson(res, 200, result)
+				return
+			}
+			const ops = Array.isArray(parsed)
+				? parsed
+				: Array.isArray(parsed.ops)
+					? parsed.ops
+					: Array.isArray(parsed.commands)
+						? parsed.commands
+						: []
+			if (ops.length > 64) {
+				sendJson(res, 400, { error: 'batch exceeds maximum of 64 operations' })
+				return
+			}
+			const isRemoteBatch = isRemoteMeshRequest(req)
+			if (isRemoteBatch) {
+				try {
+					assertAllowedRemoteRpcPayload(parsed, { isBatchEndpoint: true })
+				} catch (err) {
+					sendJson(res, err?.status || 403, {
+						ok: false,
+						error: err instanceof Error ? err.message : 'forbidden remote rpc',
+						code: err?.code || 'FORBIDDEN_PROXY_RPC'
+					})
+					return
+				}
+				const policy = await getCachedLocalMeshPolicy()
+				for (const call of collectRpcCallsFromPayload(parsed, { isBatchEndpoint: true })) {
+					for (const requiredKey of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
+						if (requiredKey === 'unknown_rpc' || policy[requiredKey] === false) {
+							sendMeshPolicyBlocked(
+								res,
+								requiredKey,
+								requiredKey === 'unknown_rpc'
+									? `Blocked by remote node Mesh RBAC policy (unknown_rpc): method '${call.method}' is not permitted for remote mesh peers.`
+									: null
+							)
+							return
+						}
+					}
+				}
+			}
+			const canManageHost = isLocalHostAdminRequest(reqAuth, req)
+			if (!canManageHost) {
+				const blocked = ops.find((op) => isHostAdminRpc(op?.method, op?.params))
+				if (blocked) {
+					sendJson(res, 403, { error: `Method '${blocked.method}' requires local host or paired device authentication` })
+					return
+				}
+			}
+			const dispatchOps = isRemoteBatch
+				? ops.map((op) =>
+						op && typeof op === 'object'
+							? { ...op, params: sanitizeRemoteRpcParams(op.method, op.params) }
+							: op
+					)
+				: ops
+			try {
+				const rawBatch = await controlBus.dispatch(
+					'session.batch',
+					{
+						ops: dispatchOps,
+						stop_on_error: parsed.stop_on_error !== false
+					},
+					isRemoteBatch
+						? { meshRemote: true, beforeOp: createRemoteRpcBeforeOp() }
+						: {}
+				)
+				const result = sanitizeRpcResultForAuth('session.batch', { ops: dispatchOps }, rawBatch, canManageHost)
+				sendJson(res, 200, result, req)
 			} catch (err) {
+				if (err?.status === 403) {
+					sendJson(res, 403, {
+						ok: false,
+						error: err instanceof Error ? err.message : 'forbidden',
+						...(err.policy_key ? { policy_key: err.policy_key } : {}),
+						...(err.code ? { code: err.code } : {})
+					})
+					return
+				}
 				sendJson(res, 400, { error: err instanceof Error ? err.message : 'batch failed' })
 			}
 			return
@@ -2532,26 +6324,31 @@ const server = http.createServer(async (req, res) => {
 			sendJson(res, 200, sampleHostMetrics())
 			return
 		}
-		if (url.pathname === '/api/preferences' && (req.method === 'GET' || req.method === 'PUT')) {
-			const prefsFile = path.join(path.dirname(tunnelFile), 'preferences.json')
-			const readPrefs = () => {
-				try {
-					const raw = JSON.parse(fs.readFileSync(prefsFile, 'utf8'))
-					return {
-						revision: Number(raw?.revision) || 0,
-						preferences: raw?.preferences && typeof raw.preferences === 'object' ? raw.preferences : {}
-					}
-				} catch {
-					return { revision: 0, preferences: {} }
-				}
+		if (
+			(url.pathname === '/api/device/settings' || url.pathname === '/api/preferences') &&
+			(req.method === 'GET' || req.method === 'PUT')
+		) {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			const deviceId = reqAuth?.device?.id || (reqAuth?.via === 'open' ? 'open-default' : null)
+			if (!deviceId) {
+				sendJson(res, 401, { error: 'Device registration required to persist settings' })
+				return
 			}
 			if (req.method === 'GET') {
-				sendJson(res, 200, readPrefs())
+				const cur = latticeDb.getDeviceSettings(deviceId)
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 200, {
+					device_id: cur.device_id,
+					revision: cur.revision,
+					settings: cur.settings,
+					preferences: cur.settings,
+					updated_at: cur.updated_at
+				})
 				return
 			}
 			const raw = await readBody(req)
-			if (raw.length > 64 * 1024) {
-				sendJson(res, 413, { error: 'preferences payload exceeds 64 KiB' })
+			if (raw.length > 128 * 1024) {
+				sendJson(res, 413, { error: 'device settings payload exceeds 128 KiB' })
 				return
 			}
 			let payload = {}
@@ -2561,41 +6358,46 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
-			const cur = readPrefs()
-			const incoming = payload?.preferences && typeof payload.preferences === 'object' ? payload.preferences : {}
-			const next = {
-				revision: cur.revision + 1,
-				preferences: { ...cur.preferences, ...incoming },
-				updated_at: new Date().toISOString()
-			}
+			const incoming =
+				payload?.settings && typeof payload.settings === 'object'
+					? payload.settings
+					: payload?.preferences && typeof payload.preferences === 'object'
+						? payload.preferences
+						: {}
 			try {
-				fs.mkdirSync(path.dirname(prefsFile), { recursive: true, mode: 0o700 })
-				fs.writeFileSync(prefsFile, JSON.stringify(next, null, 2), { mode: 0o600 })
-				emitGlobalSseEvent({ kind: 'preferences_updated', revision: next.revision, preferences: next.preferences })
+				const saved = latticeDb.saveDeviceSettings(deviceId, incoming, {
+					replace: Boolean(payload?.replace)
+				})
+				// Scoped strictly to this device_id so other registered browsers/users are NEVER overwritten
+				emitGlobalSseEvent({
+					kind: 'preferences_updated',
+					device_id: deviceId,
+					revision: saved.revision,
+					settings: saved.settings,
+					preferences: saved.settings
+				})
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 200, {
+					device_id: saved.device_id,
+					revision: saved.revision,
+					settings: saved.settings,
+					preferences: saved.settings,
+					updated_at: saved.updated_at
+				})
 			} catch (err) {
-				sendJson(res, 500, { error: err instanceof Error ? err.message : 'failed to save preferences' })
-				return
+				sendJson(res, 500, { error: err instanceof Error ? err.message : 'failed to save device settings' })
 			}
-			sendJson(res, 200, next)
 			return
 		}
 		if (url.pathname === '/api/alerts/webhook' && (req.method === 'GET' || req.method === 'PUT')) {
-			const webhookFile = path.join(path.dirname(tunnelFile), 'alert-webhook.json')
-			const readWh = () => {
-				try {
-					const raw = JSON.parse(fs.readFileSync(webhookFile, 'utf8'))
-					return raw && typeof raw === 'object' ? raw : { kind: 'off' }
-				} catch {
-					return { kind: 'off' }
-				}
-			}
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			if (req.method === 'GET') {
-				const cur = readWh()
+				const cur = alertWebhook.readConfig()
 				sendJson(res, 200, {
 					kind: cur.kind || 'off',
 					configured: Boolean(cur.url || cur.token),
 					chat_id: cur.chat_id || '',
-					events: cur.events || { input: true, permission: true, done: 'long', error: false },
+					events: cur.events,
 					include_link: cur.include_link !== false,
 					last_error: cur.last_error || null,
 					last_sent_at: cur.last_sent_at || null
@@ -2609,19 +6411,36 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
-			const prev = readWh()
-			const next = {
-				kind: ['off', 'ntfy', 'slack', 'discord', 'telegram', 'json'].includes(payload.kind) ? payload.kind : 'off',
-				url: typeof payload.url === 'string' && payload.url.trim() ? payload.url.trim() : payload.clear_url ? '' : prev.url || '',
-				token: typeof payload.token === 'string' && payload.token.trim() ? payload.token.trim() : payload.clear_url ? '' : prev.token || '',
+			const prev = alertWebhook.readConfig()
+			const next = normalizeWebhookConfig({
+				kind: payload.kind,
+				url:
+					typeof payload.url === 'string' && payload.url.trim()
+						? payload.url.trim()
+						: payload.clear_url
+							? ''
+							: prev.url || '',
+				token:
+					typeof payload.token === 'string' && payload.token.trim()
+						? payload.token.trim()
+						: payload.clear_url
+							? ''
+							: prev.token || '',
 				chat_id: typeof payload.chat_id === 'string' ? payload.chat_id.trim() : prev.chat_id || '',
-				events: payload.events && typeof payload.events === 'object' ? payload.events : prev.events || { input: true, permission: true, done: 'long', error: false },
+				events: payload.events && typeof payload.events === 'object' ? payload.events : prev.events,
 				include_link: payload.include_link !== false,
 				last_error: null,
 				last_sent_at: prev.last_sent_at || null
+			})
+			if (next.kind !== 'off' && next.kind !== 'telegram' && next.url) {
+				try {
+					await assertSafeWebhookUrl(next.url, { resolveDns: false })
+				} catch (err) {
+					sendJson(res, 400, { error: err instanceof Error ? err.message : 'Invalid webhook URL' })
+					return
+				}
 			}
-			fs.mkdirSync(path.dirname(webhookFile), { recursive: true, mode: 0o700 })
-			fs.writeFileSync(webhookFile, JSON.stringify(next, null, 2), { mode: 0o600 })
+			alertWebhook.writeConfig(next)
 			sendJson(res, 200, {
 				ok: true,
 				kind: next.kind,
@@ -2633,50 +6452,26 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (url.pathname === '/api/alerts/webhook/test' && req.method === 'POST') {
-			const webhookFile = path.join(path.dirname(tunnelFile), 'alert-webhook.json')
-			let cur = { kind: 'off' }
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			try {
-				cur = JSON.parse(fs.readFileSync(webhookFile, 'utf8'))
-			} catch {
-				/* ignore */
-			}
-			if (!cur.kind || cur.kind === 'off' || (!cur.url && !cur.token)) {
-				sendJson(res, 400, { error: 'No webhook destination configured' })
-				return
-			}
-			try {
-				const targetUrl =
-					cur.kind === 'telegram'
-						? `https://api.telegram.org/bot${encodeURIComponent(cur.token)}/sendMessage`
-						: cur.url
-				const body =
-					cur.kind === 'slack'
-						? JSON.stringify({ text: 'Lattice test alert: webhook connected.' })
-						: cur.kind === 'discord'
-							? JSON.stringify({ content: 'Lattice test alert: webhook connected.' })
-							: cur.kind === 'telegram'
-								? JSON.stringify({ chat_id: cur.chat_id, text: 'Lattice test alert: webhook connected.' })
-								: cur.kind === 'ntfy'
-									? 'Lattice test alert: webhook connected.'
-									: JSON.stringify({ event: 'test', source: 'lattice', message: 'Lattice test alert', ts: new Date().toISOString() })
-				const headers = cur.kind === 'ntfy' ? { Title: 'Lattice' } : { 'content-type': 'application/json' }
-				const r = await fetch(targetUrl, { method: 'POST', headers, body, signal: AbortSignal.timeout(8000) })
-				if (!r.ok) throw new Error(`HTTP ${r.status}`)
-				cur.last_sent_at = new Date().toISOString()
-				cur.last_error = null
-				fs.writeFileSync(webhookFile, JSON.stringify(cur, null, 2), { mode: 0o600 })
-				sendJson(res, 200, { ok: true, sent_at: cur.last_sent_at })
+				const out = await alertWebhook.sendNow(
+					{
+						kind: 'test',
+						title: 'Lattice test alert',
+						text: 'Lattice test alert: webhook connected.'
+					},
+					{ bypassFilter: true }
+				)
+				sendJson(res, 200, { ok: true, sent_at: out.sent_at })
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err)
-				cur.last_error = msg
-				try {
-					fs.writeFileSync(webhookFile, JSON.stringify(cur, null, 2), { mode: 0o600 })
-				} catch {}
-				sendJson(res, 502, { error: `Webhook delivery failed: ${msg}` })
+				const status = /No webhook destination/i.test(msg) ? 400 : 502
+				sendJson(res, status, { error: status === 400 ? msg : `Webhook delivery failed: ${msg}` })
 			}
 			return
 		}
 		if (url.pathname === '/api/mesh' && req.method === 'GET') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			sendJson(res, 200, {
 				enabled: MESH_ENABLED,
 				self: localIdentity(),
@@ -2686,9 +6481,39 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if ((url.pathname === '/api/mesh/poll' || url.pathname === '/api/mesh/result') && req.method === 'POST') {
-			// Only a hub reaching this host through its own SSH/Tailcat forward (loopback, no proxy
-			// headers) may take relay work; paired browser devices never can.
-			if (!MESH_ENABLED || reqAuth?.via !== 'local') {
+			// Extract a verified transport identity for relay hub ownership:
+			// 1. Authorized mTLS client cert -> `cert:<fingerprint256>`
+			// 2. Loopback Tailcat/SSH hub link -> `peer:<x-lattice-mesh-peer>:<remoteAddr>` (+ bound session token)
+			const extractRelayCaller = (bodyPayload = null) => {
+				const sock = req.socket
+				const sessionToken =
+					String(req.headers['x-lattice-mesh-session'] || bodyPayload?.session_token || '')
+						.trim()
+						.slice(0, 128) || null
+				if (sock?.encrypted && sock.authorized === true) {
+					try {
+						const peerCert = typeof sock.getPeerCertificate === 'function' ? sock.getPeerCertificate() : null
+						const fp = typeof peerCert?.fingerprint256 === 'string' ? peerCert.fingerprint256.trim() : ''
+						if (fp) {
+							return { owner: `cert:${fp}`, isMtls: true, peerHeader: null, sessionToken }
+						}
+					} catch {
+						/* ignore */
+					}
+				}
+				if (reqAuth?.via !== 'local') return null
+				const peerHeader = String(req.headers['x-lattice-mesh-peer'] || '').trim().slice(0, 128)
+				const remoteAddr = String(sock?.remoteAddress || 'loopback').trim()
+				if (peerHeader) {
+					return { owner: `peer:${peerHeader}:${remoteAddr}`, isMtls: false, peerHeader, sessionToken }
+				}
+				if (sessionToken) {
+					return { owner: `token:${remoteAddr}`, isMtls: false, peerHeader: null, sessionToken }
+				}
+				return null
+			}
+			const preCaller = extractRelayCaller()
+			if (!MESH_ENABLED || (!preCaller?.isMtls && reqAuth?.via !== 'local')) {
 				sendJson(res, 403, { error: 'mesh relay is only available to a loopback hub link' })
 				return
 			}
@@ -2699,15 +6524,73 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
-			if (url.pathname === '/api/mesh/result') {
-				sendJson(res, 200, { ok: relayEndpoint.result(payload) })
+			const callerInfo = extractRelayCaller(payload)
+			if (!callerInfo) {
+				sendJson(res, 403, {
+					ok: false,
+					error: 'mesh relay requires an authenticated peer identity',
+					code: 'FORBIDDEN_UNAUTHENTICATED_RELAY'
+				})
 				return
+			}
+			const requireSessionToken = !callerInfo.isMtls
+			if (url.pathname === '/api/mesh/result') {
+				try {
+					const ok = relayEndpoint.result(payload, {
+						owner: callerInfo.owner,
+						sessionToken: callerInfo.sessionToken,
+						requireSessionToken,
+						throwOnUnauthorized: true
+					})
+					sendJson(res, 200, { ok })
+				} catch (err) {
+					if (err?.status === 403) {
+						sendJson(res, 403, {
+							ok: false,
+							error: err instanceof Error ? err.message : 'forbidden mesh result',
+							code: err?.code || 'FORBIDDEN_RESULT_OWNER'
+						})
+						return
+					}
+					sendJson(res, 400, { error: err instanceof Error ? err.message : 'bad result' })
+				}
+				return
+			}
+			const claimedHubId = String(payload?.hub?.machine_id || '').trim().slice(0, 128)
+			if (!callerInfo.isMtls && callerInfo.peerHeader && claimedHubId && callerInfo.peerHeader !== claimedHubId) {
+				sendJson(res, 403, {
+					ok: false,
+					error: 'mesh poll hub.machine_id does not match peer identity',
+					code: 'FORBIDDEN_HUB_IDENTITY_MISMATCH'
+				})
+				return
+			}
+			const reservedMachineIds = new Set()
+			const selfMid = localIdentity()?.machine_id
+			if (selfMid) reservedMachineIds.add(selfMid)
+			for (const t of meshTunnelDirectory()) {
+				const mid = t.identity?.machine_id
+				if (mid && tunnelIsOpen(t.id)) reservedMachineIds.add(mid)
 			}
 			let requests
 			try {
 				const waitMs = Math.min(30_000, Math.max(1_000, Number(payload.timeout_ms) || 25_000))
-				requests = await relayEndpoint.poll(payload, { timeoutMs: waitMs })
+				requests = await relayEndpoint.poll(payload, {
+					timeoutMs: waitMs,
+					owner: callerInfo.owner,
+					sessionToken: callerInfo.sessionToken,
+					requireSessionToken,
+					reservedMachineIds
+				})
 			} catch (err) {
+				if (err?.status === 403) {
+					sendJson(res, 403, {
+						ok: false,
+						error: err instanceof Error ? err.message : 'forbidden mesh poll',
+						code: err?.code || 'FORBIDDEN_HUB_TAKEOVER'
+					})
+					return
+				}
 				sendJson(res, 400, { error: err instanceof Error ? err.message : 'bad poll' })
 				return
 			}
@@ -2715,7 +6598,12 @@ const server = http.createServer(async (req, res) => {
 				relayEndpoint.requeue(payload?.hub?.machine_id, requests)
 				return
 			}
-			sendJson(res, 200, { self: localIdentity(), requests })
+			const boundSessionToken = relayEndpoint.getSessionToken(claimedHubId)
+			sendJson(res, 200, {
+				self: localIdentity(),
+				requests,
+				...(boundSessionToken ? { session_token: boundSessionToken } : {})
+			})
 			return
 		}
 		if (url.pathname === '/api/rpc' && req.method === 'POST') {
@@ -2727,15 +6615,116 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 400, { error: 'expected json body' })
 				return
 			}
+			// Hard unconditional block: policy.set / policy.reset are local CLI-only even from localhost browsers!
+			if (findForbiddenPolicyMutationRpc(parsed, { isBatchEndpoint: false })) {
+				sendJson(res, 403, {
+					ok: false,
+					error: POLICY_MUTATION_FORBIDDEN_ERROR,
+					code: 'POLICY_LOCAL_CLI_ONLY'
+				})
+				return
+			}
+			const canManageDevices = isLocalHostAdminRequest(reqAuth, req)
+			const targetMachine = (url.searchParams.get('machine') || '').trim()
+			if (
+				isRemoteMeshRequest(req) &&
+				targetMachine &&
+				!LOCAL_MACHINE_ALIASES.has(targetMachine.toLowerCase())
+			) {
+				sendJson(res, 403, {
+					ok: false,
+					error: 'Remote peers cannot pivot via ?machine=',
+					code: 'FORBIDDEN_REMOTE_PIVOT'
+				})
+				return
+			}
+			let remoteMatch = null
+			if (targetMachine && !LOCAL_MACHINE_ALIASES.has(targetMachine.toLowerCase())) {
+				if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(targetMachine)) {
+					sendJson(res, 400, { error: 'invalid machine identifier' })
+					return
+				}
+				const matched = matchMachine(targetMachine, meshDirectory())
+				if (!matched) {
+					sendJson(res, 404, { error: `unknown machine: ${targetMachine}` })
+					return
+				}
+				if (matched.kind !== 'self') {
+					remoteMatch = matched
+					try {
+						assertAllowedRemoteRpcPayload(parsed, { isBatchEndpoint: false })
+					} catch (err) {
+						sendJson(res, err?.status || 403, {
+							ok: false,
+							error: err instanceof Error ? err.message : 'forbidden remote rpc',
+							code: err?.code || 'FORBIDDEN_PROXY_RPC'
+						})
+						return
+					}
+				}
+			}
+			// Asymmetric Inbound Remote Mesh RBAC enforcement when targeting this node from a remote peer
+			const isInboundRemoteSelfRpc = !remoteMatch && isRemoteMeshRequest(req)
+			if (isInboundRemoteSelfRpc) {
+				try {
+					assertAllowedRemoteRpcPayload(parsed, { isBatchEndpoint: false })
+				} catch (err) {
+					sendJson(res, err?.status || 403, {
+						ok: false,
+						error: err instanceof Error ? err.message : 'forbidden remote rpc',
+						code: err?.code || 'FORBIDDEN_PROXY_RPC'
+					})
+					return
+				}
+				const policy = await getCachedLocalMeshPolicy()
+				for (const call of collectRpcCallsFromPayload(parsed, { isBatchEndpoint: false })) {
+					for (const requiredKey of requiredMeshPolicyKeysForRpc(call.method, call.params)) {
+						if (requiredKey === 'unknown_rpc' || policy[requiredKey] === false) {
+							sendMeshPolicyBlocked(
+								res,
+								requiredKey,
+								requiredKey === 'unknown_rpc'
+									? `Blocked by remote node Mesh RBAC policy (unknown_rpc): method '${call.method}' is not permitted for remote mesh peers.`
+									: null
+							)
+							return
+						}
+					}
+				}
+			}
+			const remoteDispatchOpts = isInboundRemoteSelfRpc
+				? { meshRemote: true, beforeOp: createRemoteRpcBeforeOp() }
+				: {}
 			if (Array.isArray(parsed)) {
-				const out = []
-				for (const item of parsed) {
+				if (parsed.length > 64) {
+					sendJson(res, 400, { error: 'JSON-RPC batch exceeds maximum of 64 operations' })
+					return
+				}
+				if (!canManageDevices) {
+					if (parsed.some((item) => isHostAdminRpc(item?.method, item?.params))) {
+						sendJson(res, 403, { error: 'Host administrative RPCs require local host or paired device authentication' })
+						return
+					}
+				}
+				const executeBatchItem = async (item) => {
 					const id = item?.id ?? 1
 					try {
-						const result = await controlBus.dispatch(item?.method, item?.params || {})
-						out.push({ jsonrpc: '2.0', id, result })
+						const dispatchParams = remoteMatch
+							? { ...stripCallerHints(item?.params || {}), _machine: targetMachine }
+							: isInboundRemoteSelfRpc
+								? sanitizeRemoteRpcParams(item?.method, item?.params)
+								: item?.params || {}
+						const dispatched = await controlBus.dispatch(item?.method, dispatchParams, remoteDispatchOpts)
+						const result = sanitizeRpcResultForAuth(
+							item?.method,
+							item?.params,
+							dispatched,
+							canManageDevices
+						)
+						return { jsonrpc: '2.0', id, result }
 					} catch (err) {
-						out.push({
+						if (err?.status === 403) throw err
+						return {
 							jsonrpc: '2.0',
 							id,
 							error: {
@@ -2744,20 +6733,68 @@ const server = http.createServer(async (req, res) => {
 								viewers: err?.viewers,
 								message: err instanceof Error ? err.message : 'rpc error'
 							}
-						})
+						}
 					}
 				}
-				sendJson(res, 200, out)
+				const allReadOnly =
+					parsed.length > 1 &&
+					parsed.every((item) => READ_ONLY_BATCH_RPC_METHODS.has(String(item?.method || '').trim().toLowerCase()))
+				let out
+				try {
+					if (allReadOnly) {
+						out = await mapWithConcurrency(parsed, 8, (item) => executeBatchItem(item))
+					} else {
+						out = []
+						for (const item of parsed) {
+							out.push(await executeBatchItem(item))
+						}
+					}
+				} catch (err) {
+					if (err?.status === 403) {
+						sendJson(res, 403, {
+							ok: false,
+							error: err instanceof Error ? err.message : 'forbidden',
+							...(err.policy_key ? { policy_key: err.policy_key } : {}),
+							...(err.code ? { code: err.code } : {})
+						})
+						return
+					}
+					throw err
+				}
+				sendJson(res, 200, out, req)
+				return
+			}
+			if (!canManageDevices && isHostAdminRpc(parsed.method, parsed.params)) {
+				sendJson(res, 403, { error: 'Host administrative RPCs require local host or paired device authentication' })
 				return
 			}
 			try {
-				const rawResult = await controlBus.dispatch(parsed.method, parsed.params || {})
+				const dispatchParams = remoteMatch
+					? { ...stripCallerHints(parsed.params || {}), _machine: targetMachine }
+					: isInboundRemoteSelfRpc
+						? sanitizeRemoteRpcParams(parsed.method, parsed.params)
+						: parsed.params || {}
+				const rawResult = sanitizeRpcResultForAuth(
+					parsed.method,
+					parsed.params,
+					await controlBus.dispatch(parsed.method, dispatchParams, remoteDispatchOpts),
+					canManageDevices
+				)
 				const result =
 					parsed.method === 'session.get' && parsed.params?.include_screens !== true
 						? controlBus.stripScreensForUi(rawResult)
 						: rawResult
 				sendJson(res, 200, { jsonrpc: '2.0', id: parsed.id ?? 1, result }, req)
 			} catch (err) {
+				if (err?.status === 403) {
+					sendJson(res, 403, {
+						ok: false,
+						error: err instanceof Error ? err.message : 'forbidden',
+						...(err.policy_key ? { policy_key: err.policy_key } : {}),
+						...(err.code ? { code: err.code } : {})
+					})
+					return
+				}
 				const isConflict = err?.code === 'VIEWER_CONFLICT' || err?.status === 409
 				sendJson(res, isConflict ? 409 : 400, {
 					jsonrpc: '2.0',
@@ -2782,36 +6819,556 @@ const server = http.createServer(async (req, res) => {
 			const browserVia = isLoopbackHost || !forwardedHost
 				? 'direct host (loopback)'
 				: `via ${forwardedHost}`
-			sendJson(res, 200, {
-				id: 'local',
-				label: readLocalMachineLabel(),
-				mode: hostTailcat.connected ? 'tailcat' : 'local',
-				connected_via: hostTailcat.connected && hostTailcat.address
-					? `Direct Lattice daemon + Tailcat (${hostTailcat.address.slice(0, 18)}…)`
-					: 'Direct Lattice daemon (control.sock / pty.sock)',
-				browser_via: browserVia,
-				endpoint: hostTailcat.address || forwardedHost || `127.0.0.1:${port}`,
-				tunnel_open: health.reachable,
-				host_tailcat: hostTailcat,
-				...health
+			const daemonIpcMtls = detectDaemonIpcMtls()
+			const encryption = buildEncryptionStatus({
+				outerTransport: hostTailcat.connected ? 'tailcat-wireguard' : 'local-loopback',
+				innerMtls: Boolean(mtlsPolicy.enabled),
+				mtlsRequired: Boolean(mtlsPolicy.required),
+				daemonIpcMtls,
+				socketPqc: req.socket?.encrypted
+					? inspectTlsSocketPqc(req.socket, {
+							pqcRequired: mtlsPolicy.pqcRequired,
+							configuredGroups: mtlsPolicy.pqcGroups
+						})
+					: null
 			})
+			sendJson(
+				res,
+				200,
+				{
+					id: 'local',
+					label: readLocalMachineLabel(),
+					mode: hostTailcat.connected ? 'tailcat' : 'local',
+					connected_via: hostTailcat.connected && hostTailcat.address
+						? `Direct Lattice daemon + Tailcat (${hostTailcat.address.slice(0, 18)}…)`
+						: 'Direct Lattice daemon (control.sock / pty.sock)',
+					browser_via: browserVia,
+					endpoint: hostTailcat.address || forwardedHost || `127.0.0.1:${port}`,
+					tunnel_open: health.reachable,
+					host_tailcat: hostTailcat,
+					...serializeLocalMtlsFields(),
+					encryption,
+					...health
+				},
+				req
+			)
 			return
 		}
 		if (url.pathname === '/api/machines/local' && req.method === 'PATCH') {
-			const payload = JSON.parse((await readBody(req)).toString() || '{}')
-			const newLabel = String(payload.label || '').trim().slice(0, 80)
-			if (!newLabel) {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			let payload = {}
+			try {
+				payload = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			const hasLabel = payload.label !== undefined
+			const hasMtlsMutation =
+				payload.mtls !== undefined ||
+				payload.mtls_port !== undefined ||
+				payload.mtls_certs !== undefined ||
+				payload.mtls_clear_certs === true
+			if (!hasLabel && !hasMtlsMutation) {
 				sendJson(res, 400, { error: 'label is required' })
 				return
 			}
-			const saved = writeLocalMachineLabel(newLabel)
-			sendJson(res, 200, { id: 'local', label: saved })
+			let savedLabel = readLocalMachineLabel()
+			if (hasLabel) {
+				const newLabel = String(payload.label || '').trim().slice(0, 80)
+				if (!newLabel) {
+					sendJson(res, 400, { error: 'label is required' })
+					return
+				}
+				savedLabel = writeLocalMachineLabel(newLabel)
+			}
+			let deferStopMtlsListener = false
+			try {
+				if (hasMtlsMutation) {
+					if (payload.mtls === false && mtlsPolicy.required) {
+						sendJson(res, 403, { error: 'mTLS is required by host policy and cannot be turned off' })
+						return
+					}
+					let requestedPort = undefined
+					if (payload.mtls_port !== undefined && payload.mtls_port !== null && payload.mtls_port !== '') {
+						if (!isValidMtlsPort(payload.mtls_port, port)) {
+							sendJson(res, 400, {
+								error: `mtls_port must be an integer between 1024 and 65535, not 22, and must not equal listen port (${port})`
+							})
+							return
+						}
+						requestedPort = Number(payload.mtls_port)
+					}
+					const uploadedCerts = validateMtlsCertsInput(payload.mtls_certs)
+					if (uploadedCerts) {
+						storePeerCertBundle(mtlsPolicy.tlsDir, 'local', uploadedCerts)
+						const curLocal = readLocalMachineFile()
+						writeLocalMachineFile({ ...curLocal, mtls_has_custom_certs: true })
+					} else if (payload.mtls_clear_certs === true) {
+						const curLocal = readLocalMachineFile()
+						if (curLocal.mtls_has_custom_certs) {
+							delete curLocal.mtls_has_custom_certs
+							writeLocalMachineFile(curLocal)
+						}
+					}
+
+					const wantEnabled =
+						payload.mtls !== undefined ? Boolean(payload.mtls) : Boolean(mtlsPolicy.enabled)
+					const netPatch = {}
+					if (payload.mtls !== undefined) netPatch.mtls_enabled = wantEnabled
+					if (requestedPort !== undefined) netPatch.mtls_port = requestedPort
+					else if (payload.mtls_port === null || payload.mtls_port === '') netPatch.mtls_port = null
+
+					if (wantEnabled) {
+						await startLiveMtlsListener(requestedPort)
+					} else if (mtlsPolicy.enabled || mtlsServer) {
+						if (req._latticeMtlsListener === true) {
+							// Request arrived ON mtlsServer: update policy/settings/discovery immediately,
+							// write the 200 JSON response FIRST, and shut down mtlsServer after the response
+							// finishes flushing (so the TLS client never gets UnexpectedEof!).
+							if (mtlsPolicy.required) {
+								const err = new Error('mTLS is required by host policy and cannot be turned off')
+								err.status = 403
+								throw err
+							}
+							if (mainServerIsMtls) {
+								const err = new Error(
+									'Cannot disable mTLS live while main web server is bound in strict mTLS mode'
+								)
+								err.status = 400
+								throw err
+							}
+							mtlsPolicy.enabled = false
+							splitMtlsPort = null
+							mtlsListenerPort = null
+							try {
+								updateMtlsDiscoveryWebPort(defaultRuntimeDir(), null)
+							} catch {
+								/* non-fatal discovery update */
+							}
+							deferStopMtlsListener = true
+						} else {
+							await stopLiveMtlsListener()
+						}
+					} else if (uploadedCerts && activeTlsMaterial) {
+						reloadTlsContext()
+					}
+					if (Object.keys(netPatch).length > 0) {
+						writeNetworkSettings(netPatch)
+					}
+					broadcastMachinesCatalogNow()
+				}
+			} catch (err) {
+				sendJson(res, err?.status || 400, {
+					error: err instanceof Error ? err.message : 'failed to update local mTLS configuration'
+				})
+				return
+			}
+			res.setHeader('cache-control', 'no-store')
+			if (deferStopMtlsListener) {
+				res.setHeader('connection', 'close')
+				let stopped = false
+				const doStop = () => {
+					if (stopped) return
+					stopped = true
+					clearTimeout(safetyTimer)
+					void stopLiveMtlsListener().catch(() => {})
+				}
+				const safetyTimer = setTimeout(doStop, 250)
+				safetyTimer.unref?.()
+				res.once('finish', () => {
+					const flushTimer = setTimeout(doStop, 20)
+					flushTimer.unref?.()
+				})
+				res.once('close', doStop)
+			}
+			sendJson(res, 200, {
+				id: 'local',
+				label: savedLabel,
+				...serializeLocalMtlsFields()
+			})
+			return
+		}
+		const handleTestMtlsRoute = async (routeMachineId = null) => {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			let payload = {}
+			try {
+				payload = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { ok: false, stage: 'certs', certs_valid: false, handshake_ok: false, bridge_ok: false, error: 'expected json body' })
+				return
+			}
+			const targetMachineId =
+				routeMachineId ||
+				(typeof payload.machine_id === 'string' && payload.machine_id.trim() ? payload.machine_id.trim() : null)
+			const savedMachineForTest =
+				targetMachineId && targetMachineId !== 'local'
+					? readTunnels().find((item) => item.id === targetMachineId) || null
+					: null
+
+			const decorateTestResult = async (baseResult, probedPortHint = null) => {
+				const targetObj =
+					targetMachineId === 'local'
+						? { id: 'local', mtls_required: Boolean(mtlsPolicy.required) }
+						: savedMachineForTest
+				let fallbackTransport = 'local-loopback'
+				if (targetMachineId === 'local') {
+					try {
+						const htc = await getHostTailcatStatus()
+						fallbackTransport = htc?.connected ? 'tailcat-wireguard' : 'local-loopback'
+					} catch {
+						fallbackTransport = 'local-loopback'
+					}
+				} else if (savedMachineForTest) {
+					fallbackTransport = machineOuterTransport(savedMachineForTest)
+				}
+				const required = isMtlsRequiredForMachine(targetObj)
+				if (baseResult.ok) {
+					if (savedMachineForTest && mtlsFallbackState.get(savedMachineForTest.id)?.active) {
+						clearMtlsFallback(savedMachineForTest.id)
+						const wantPort = resolveMachineRemotePort(savedMachineForTest)
+						if (
+							machineSupervisor?.hasActiveTunnel?.(savedMachineForTest.id) &&
+							machineSupervisor.getActiveRemotePort?.(savedMachineForTest.id) !== wantPort
+						) {
+							void machineSupervisor.startTunnel(savedMachineForTest)
+						}
+					}
+					return {
+						...baseResult,
+						primary_transport_ok: true,
+						fallback_available: !required,
+						fallback_active: false,
+						fallback_transport: fallbackTransport
+					}
+				}
+				if (required) {
+					return {
+						...baseResult,
+						primary_transport_ok: false,
+						fallback_available: false,
+						fallback_active: false,
+						fallback_transport: fallbackTransport
+					}
+				}
+				if (savedMachineForTest && machineWantsMtls(savedMachineForTest)) {
+					const { restartedTunnel } = activateMtlsFallback(
+						savedMachineForTest,
+						baseResult.error || 'mTLS test failed'
+					)
+					if (restartedTunnel) {
+						const nextPort = machineSupervisor.getEffectiveLocalPort(
+							savedMachineForTest.id,
+							savedMachineForTest.local_port
+						)
+						await waitForPort(nextPort, 2500).catch(() => {})
+						await new Promise((r) => setTimeout(r, 400))
+					}
+				}
+				let primaryOk = false
+				let primaryPort = null
+				if (targetMachineId === 'local') {
+					if (!mainServerIsMtls) primaryPort = port
+				} else if (savedMachineForTest) {
+					primaryPort = machineSupervisor.getEffectiveLocalPort(
+						savedMachineForTest.id,
+						savedMachineForTest.local_port
+					)
+				} else if (probedPortHint) {
+					primaryPort = probedPortHint
+				}
+				if (primaryPort) {
+					try {
+						const primaryRes = await pooledHttpJson(
+							new URL('/api/bridge', `http://127.0.0.1:${primaryPort}`),
+							{
+								method: 'GET',
+								headers: { 'x-lattice-mesh-peer': localIdentity().machine_id },
+								agent: httpAgent,
+								timeoutMs: 2500,
+								_mtlsFallbackTried: true
+							}
+						)
+						primaryOk = Boolean(primaryRes.ok)
+					} catch {
+						primaryOk = false
+					}
+				}
+				return {
+					...baseResult,
+					primary_transport_ok: primaryOk,
+					fallback_available: true,
+					fallback_active: Boolean(targetObj && isMtlsFallbackActive(targetObj)),
+					fallback_transport: fallbackTransport
+				}
+			}
+
+			// 1. Resolve & validate certificate material (in-memory if uploaded, otherwise saved peer or host PKI)
+			const rawCa = typeof payload.ca_pem === 'string' ? payload.ca_pem : ''
+			const rawCert = typeof payload.cert_pem === 'string' ? payload.cert_pem : ''
+			const rawKey = typeof payload.key_pem === 'string' ? payload.key_pem : ''
+			const inlineCount = [rawCa, rawCert, rawKey].filter((v) => v.trim().length > 0).length
+
+			let material = null
+			if (inlineCount > 0 && inlineCount < 3) {
+				sendJson(res, 400, {
+					ok: false,
+					stage: 'certs',
+					certs_valid: false,
+					handshake_ok: false,
+					bridge_ok: false,
+					error: 'All three PEM files (CA certificate, client certificate, and client private key) are required to test custom certificates.'
+				})
+				return
+			}
+			if (inlineCount === 3) {
+				try {
+					const meta = validatePeerCertBundle({ ca_pem: rawCa, cert_pem: rawCert, key_pem: rawKey })
+					material = {
+						ca: Buffer.from(rawCa, 'utf8'),
+						cert: Buffer.from(rawCert, 'utf8'),
+						key: Buffer.from(rawKey, 'utf8'),
+						caFingerprintSha256: meta.ca_fingerprint,
+						certFingerprintSha256: meta.cert_fingerprint,
+						certNotAfter: meta.cert_not_after,
+						subjectCN: meta.cert_subject,
+						usingCustomCerts: true
+					}
+				} catch (err) {
+					res.setHeader('cache-control', 'no-store')
+					sendJson(
+						res,
+						200,
+						await decorateTestResult({
+							ok: false,
+							stage: 'certs',
+							certs_valid: false,
+							handshake_ok: false,
+							bridge_ok: false,
+							target: null,
+							protocol: null,
+							cipher: null,
+							key_exchange: null,
+							pqc: false,
+							latency_ms: 0,
+							peer_subject: null,
+							peer_fingerprint: null,
+							peer_not_after: null,
+							client_subject: null,
+							client_fingerprint: null,
+							ca_fingerprint: null,
+							using_custom_certs: true,
+							error: err instanceof Error ? err.message : 'invalid certificate bundle'
+						})
+					)
+					return
+				}
+			} else {
+				try {
+					if (payload.use_host_certs === true || !targetMachineId || targetMachineId === 'local') {
+						const hostMat = loadTlsMaterial({ tlsDir: mtlsPolicy.tlsDir, role: 'ui' })
+						material = { ...hostMat, usingCustomCerts: false }
+					} else {
+						material = loadPeerTlsMaterial({
+							tlsDir: mtlsPolicy.tlsDir,
+							machineId: targetMachineId,
+							fallbackRole: 'ui'
+						})
+					}
+				} catch (err) {
+					res.setHeader('cache-control', 'no-store')
+					sendJson(
+						res,
+						200,
+						await decorateTestResult({
+							ok: false,
+							stage: 'certs',
+							certs_valid: false,
+							handshake_ok: false,
+							bridge_ok: false,
+							target: null,
+							protocol: null,
+							cipher: null,
+							key_exchange: null,
+							pqc: false,
+							latency_ms: 0,
+							peer_subject: null,
+							peer_fingerprint: null,
+							peer_not_after: null,
+							client_subject: null,
+							client_fingerprint: null,
+							ca_fingerprint: null,
+							using_custom_certs: false,
+							error: err instanceof Error ? err.message : 'mTLS certificates not found on host'
+						})
+					)
+					return
+				}
+			}
+
+			// 2. Resolve target host, port, SAN serverName, and optional SHA-256 fingerprint pin
+			let targetHost = '127.0.0.1'
+			if (payload.host !== undefined && payload.host !== null && String(payload.host).trim() !== '') {
+				const candidateHost = String(payload.host).trim()
+				if (!isSafeTestMtlsHost(candidateHost)) {
+					sendJson(res, 400, {
+						ok: false,
+						stage: 'connect',
+						certs_valid: true,
+						handshake_ok: false,
+						bridge_ok: false,
+						error: 'Refused unsafe or link-local/metadata target host for mTLS test'
+					})
+					return
+				}
+				targetHost = candidateHost.startsWith('[') && candidateHost.endsWith(']')
+					? candidateHost.slice(1, -1)
+					: candidateHost
+			}
+
+			let explicitPort = null
+			if (payload.port !== undefined && payload.port !== null && payload.port !== '') {
+				const n = Number(payload.port)
+				if (!Number.isInteger(n) || n < 1 || n > 65535) {
+					sendJson(res, 400, {
+						ok: false,
+						stage: 'connect',
+						certs_valid: true,
+						handshake_ok: false,
+						bridge_ok: false,
+						error: 'port must be an integer between 1 and 65535'
+					})
+					return
+				}
+				explicitPort = n
+			}
+
+			let targetPort = explicitPort
+			let serverName =
+				typeof payload.server_name === 'string' && payload.server_name.trim()
+					? payload.server_name.trim()
+					: 'localhost'
+			let fingerprint =
+				typeof payload.fingerprint === 'string' && payload.fingerprint.trim()
+					? payload.fingerprint.trim()
+					: null
+			let probeBridge = payload.probe_bridge !== false
+
+			if (targetMachineId === 'local') {
+				if (!targetPort) {
+					if (mtlsListenerPort && (mtlsServer?.listening || mainServerIsMtls)) {
+						targetPort = mtlsListenerPort
+					} else {
+						const disc = readMtlsDiscovery(defaultRuntimeDir())
+						if (disc?.web_mtls_port) {
+							targetPort = Number(disc.web_mtls_port)
+						} else if (disc?.control_tls_port) {
+							targetPort = Number(disc.control_tls_port)
+							probeBridge = false
+						}
+					}
+				}
+				if (!targetPort) {
+					res.setHeader('cache-control', 'no-store')
+					sendJson(
+						res,
+						200,
+						await decorateTestResult({
+							ok: false,
+							stage: 'connect',
+							certs_valid: true,
+							handshake_ok: false,
+							bridge_ok: false,
+							target: null,
+							protocol: null,
+							cipher: null,
+							key_exchange: null,
+							pqc: false,
+							latency_ms: 0,
+							peer_subject: null,
+							peer_fingerprint: null,
+							peer_not_after: null,
+							client_subject: material.subjectCN ?? null,
+							client_fingerprint: material.certFingerprintSha256 ?? null,
+							ca_fingerprint: material.caFingerprintSha256 ?? null,
+							using_custom_certs: Boolean(material.usingCustomCerts),
+							error: 'Local mTLS listener is currently off — toggle mTLS ON first (or specify a port to test).'
+						})
+					)
+					return
+				}
+			} else if (targetMachineId) {
+				const saved = readTunnels().find((item) => item.id === targetMachineId)
+				if (!saved) {
+					sendJson(res, 404, { ok: false, error: 'machine not found' })
+					return
+				}
+				if (!targetPort) {
+					targetPort = machineSupervisor.getEffectiveLocalPort(saved.id, saved.local_port)
+				}
+				if (!payload.server_name && saved.mtls_server_name) {
+					serverName = saved.mtls_server_name
+				}
+				if (payload.fingerprint === undefined && saved.mtls_fingerprint) {
+					fingerprint = saved.mtls_fingerprint
+				}
+			} else if (!targetPort) {
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 200, {
+					ok: false,
+					stage: 'connect',
+					certs_valid: true,
+					handshake_ok: false,
+					bridge_ok: false,
+					target: null,
+					protocol: null,
+					cipher: null,
+					key_exchange: null,
+					pqc: false,
+					latency_ms: 0,
+					peer_subject: null,
+					peer_fingerprint: null,
+					peer_not_after: null,
+					client_subject: material.subjectCN ?? null,
+					client_fingerprint: material.certFingerprintSha256 ?? null,
+					ca_fingerprint: material.caFingerprintSha256 ?? null,
+					using_custom_certs: Boolean(material.usingCustomCerts),
+					error: 'Certificates validated locally, but no active tunnel or target port is connected yet. Connect the computer first (or specify a reachable local mTLS port) to test the live handshake.'
+				})
+				return
+			}
+
+			const result = await testMtlsHandshake({
+				host: targetHost,
+				port: targetPort,
+				serverName,
+				fingerprint,
+				material,
+				pqcRequired: Boolean(mtlsPolicy.pqcRequired),
+				probeBridge,
+				timeoutMs: 5000
+			})
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, await decorateTestResult(result, targetPort))
+		}
+		if (url.pathname === '/api/machines/test-mtls' && req.method === 'POST') {
+			await handleTestMtlsRoute(null)
 			return
 		}
 		const machine = url.pathname.match(/^\/api\/machines\/([^/]+)(\/.*)?$/)
+		if (machine && req.method === 'POST' && machine[2] === '/test-mtls') {
+			await handleTestMtlsRoute(machine[1])
+			return
+		}
 		if (machine && req.method === 'POST' && machine[2] === '/reconnect') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			try {
-				if (machine[1] === 'local') onHostTailcatWake()
+				if (machine[1] === 'local') {
+					onHostTailcatWake()
+				} else if (mtlsFallbackState.get(machine[1])?.active) {
+					// Clear fallback on manual reconnect so mTLS auto-recovery is retried cleanly
+					clearMtlsFallback(machine[1])
+				}
 				const state = await machineSupervisor.retryNow(machine[1])
 				sendJson(res, 200, state)
 			} catch (err) {
@@ -2820,38 +7377,68 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (machine && req.method === 'GET' && machine[2] === '/status') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			const id = machine[1]
 			const saved = readTunnels().find((item) => item.id === id)
 			if (saved) {
 				const mode = machineMode(saved)
 				const effectivePort = machineSupervisor.getEffectiveLocalPort(saved.id, saved.local_port)
-				const targetUrl = `http://127.0.0.1:${effectivePort}`
-				const health = await probeBridgeHealth(targetUrl, mode === 'tailcat' ? 4000 : 1500)
+				const targetUrl = machineBaseUrl(saved, effectivePort)
+				const health = await probeBridgeHealth(targetUrl, mode === 'tailcat' ? 4000 : 1500, saved)
 				const tailcatAddr = saved.tailcat || saved.endpoint || null
-				sendJson(res, 200, {
-					id: saved.id,
-					label: saved.label,
-					mode,
-					ssh: saved.ssh || null,
-					tailcat: mode === 'tailcat' ? tailcatAddr : null,
-					endpoint: tailcatAddr,
-					local_port: effectivePort || saved.local_port || null,
-					remote_port: saved.remote_port || DEFAULT_LATTICE_PORT,
-					connected_via:
-						mode === 'tailcat'
-							? `via tailcat (${tailcatAddr})`
-							: `via ssh (${saved.ssh})`,
-					tunnel_open: await portOpen(effectivePort),
-					...health
+				const usesMtls = machineUsesMtls(saved)
+				const fallbackActive = isMtlsFallbackActive(saved)
+				const fb = fallbackActive ? mtlsFallbackState.get(saved.id) : null
+				const encryption = buildEncryptionStatus({
+					outerTransport: mode === 'tailcat' ? 'tailcat-wireguard' : 'ssh-tunnel',
+					innerMtls: usesMtls,
+					mtlsRequired: isMtlsRequiredForMachine(saved),
+					daemonIpcMtls: Boolean(health.encryption?.daemon_ipc_mtls),
+					remoteEncryption: health.encryption || null,
+					peerFingerprint: saved.mtls_fingerprint || null,
+					fallbackActive,
+					fallbackReason: fb?.reason ?? null
 				})
+				sendJson(
+					res,
+					200,
+					{
+						id: saved.id,
+						label: saved.label,
+						mode,
+						ssh: saved.ssh || null,
+						tailcat: mode === 'tailcat' ? tailcatAddr : null,
+						endpoint: tailcatAddr,
+						local_port: effectivePort || saved.local_port || null,
+						remote_port: resolveMachineRemotePort(saved),
+						...serializeMachineMtlsFields(saved),
+						connected_via:
+							mode === 'tailcat'
+								? `via tailcat (${tailcatAddr})`
+								: `via ssh (${saved.ssh})`,
+						never_auto_remove: Boolean(saved.never_auto_remove),
+						disconnected_since: saved.disconnected_since ?? null,
+						tunnel_open: await portOpen(effectivePort),
+						...health,
+						encryption
+					},
+					req
+				)
 				return
 			}
 			sendJson(res, 404, { error: 'machine not found' })
 			return
 		}
 		if (machine && req.method === 'PATCH' && !machine[2]) {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			const id = machine[1]
-			const payload = JSON.parse((await readBody(req)).toString() || '{}')
+			let payload = {}
+			try {
+				payload = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
 			const list = readTunnels()
 			const idx = list.findIndex((item) => item.id === id)
 			if (idx === -1) {
@@ -2860,6 +7447,9 @@ const server = http.createServer(async (req, res) => {
 			}
 			const existing = list[idx]
 			const updated = { ...existing }
+			const prevUsesMtls = machineUsesMtls(existing)
+			const prevEffectiveRemotePort = resolveMachineRemotePort(existing)
+
 			if (payload.label !== undefined) {
 				const newLabel = String(payload.label || '').trim().slice(0, 80)
 				if (!newLabel) {
@@ -2894,6 +7484,9 @@ const server = http.createServer(async (req, res) => {
 					restartTunnel = true
 				}
 			}
+			if (payload.never_auto_remove !== undefined) {
+				updated.never_auto_remove = Boolean(payload.never_auto_remove)
+			}
 			if (payload.remote_port !== undefined) {
 				const nextPort = Number(payload.remote_port)
 				if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
@@ -2905,6 +7498,29 @@ const server = http.createServer(async (req, res) => {
 					restartTunnel = true
 				}
 			}
+			let mtlsChanged = false
+			let uploadedCerts = null
+			try {
+				const mtlsPatch = validateMachineMtlsPatch(payload, existing)
+				for (const [k, v] of Object.entries(mtlsPatch)) {
+					if (v === undefined) {
+						if (k in updated) mtlsChanged = true
+						delete updated[k]
+					} else {
+						if (updated[k] !== v) mtlsChanged = true
+						updated[k] = v
+					}
+				}
+				uploadedCerts = validateMtlsCertsInput(payload.mtls_certs)
+				if (uploadedCerts) {
+					validatePeerCertBundle(uploadedCerts)
+				}
+			} catch (err) {
+				sendJson(res, err?.status || 400, {
+					error: err instanceof Error ? err.message : 'invalid mTLS machine settings'
+				})
+				return
+			}
 			const upstream = await fetchUpstreamMachines()
 			const others = [...list.filter((item) => item.id !== id), ...upstream.filter((item) => item.id !== id)]
 			const conflict = findHostConflict(others, updated)
@@ -2912,21 +7528,71 @@ const server = http.createServer(async (req, res) => {
 				sendJson(res, 409, { error: conflictErrorMessage(conflict, mode) })
 				return
 			}
+			try {
+				if (uploadedCerts) {
+					const meta = storePeerCertBundle(mtlsPolicy.tlsDir, id, uploadedCerts)
+					updated.mtls_has_custom_certs = true
+					updated.mtls_ca_fingerprint = meta.ca_fingerprint
+					updated.mtls_cert_fingerprint = meta.cert_fingerprint
+					updated.mtls_cert_subject = meta.cert_subject
+					updated.mtls_cert_not_after = meta.cert_not_after
+					mtlsChanged = true
+				} else if (payload.mtls_clear_certs === true) {
+					removePeerCertBundle(mtlsPolicy.tlsDir, id)
+					delete updated.mtls_has_custom_certs
+					delete updated.mtls_ca_fingerprint
+					delete updated.mtls_cert_fingerprint
+					delete updated.mtls_cert_subject
+					delete updated.mtls_cert_not_after
+					mtlsChanged = true
+				}
+			} catch (err) {
+				sendJson(res, err?.status || 400, {
+					error: err instanceof Error ? err.message : 'failed to update mTLS certificates'
+				})
+				return
+			}
+
+			if (mtlsChanged || mtlsFallbackState.get(id)?.active) {
+				clearMtlsFallback(id)
+			}
+			const nextUsesMtls = machineUsesMtls(updated)
+			const nextEffectiveRemotePort = resolveMachineRemotePort(updated)
+			if (prevUsesMtls !== nextUsesMtls || prevEffectiveRemotePort !== nextEffectiveRemotePort) {
+				restartTunnel = true
+				mtlsChanged = true
+			}
+			if (mtlsChanged) {
+				invalidatePeerHttpsAgents(id)
+			}
+
 			list[idx] = updated
 			writeTunnels(list)
+			broadcastMachinesCatalogNow()
 			if (restartTunnel) {
 				stopTunnel(id)
 				void startTunnel(updated, others)
+			} else if (mtlsChanged) {
+				void machineSupervisor.probeMachine(id)
 			}
-			sendJson(res, 200, updated)
+			sendJson(res, 200, { ...updated, ...serializeMachineMtlsFields(updated) })
 			return
 		}
 		if (machine && req.method === 'DELETE' && !machine[2]) {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			const list = readTunnels()
 			const next = list.filter((item) => item.id !== machine[1])
 			if (next.length !== list.length) {
 				stopTunnel(machine[1])
+				clearMtlsFallback(machine[1])
+				invalidatePeerHttpsAgents(machine[1])
+				try {
+					removePeerCertBundle(mtlsPolicy.tlsDir, machine[1])
+				} catch {
+					/* ignore cleanup error */
+				}
 				writeTunnels(next)
+				broadcastMachinesCatalogNow()
 				sendJson(res, 200, { removed: true })
 				return
 			}
@@ -2934,9 +7600,57 @@ const server = http.createServer(async (req, res) => {
 			return
 		}
 		if (machine) {
+			const subPath = (machine[2] || '').replace(/^\//, '')
+			const normSub = normalizeRemoteProxyPath(subPath)
+			if (!normSub || isBlockedRemoteProxyPath(subPath)) {
+				sendJson(res, 403, { error: 'Host-only administrative route cannot be proxied remotely', code: 'FORBIDDEN_PROXY_PATH' })
+				return
+			}
+			const normLower = normSub.replace(/\/+$/, '').toLowerCase()
+			if (normLower === '/api/policy' && req.method !== 'GET' && req.method !== 'HEAD') {
+				sendJson(res, 403, {
+					ok: false,
+					error: POLICY_MUTATION_FORBIDDEN_ERROR,
+					code: 'POLICY_LOCAL_CLI_ONLY'
+				})
+				return
+			}
+			// Inspect proxied `/api/rpc` AND `/api/batch` payloads (including nested `session.batch` ops!)
+			if (req.method === 'POST' && (normLower === '/api/rpc' || normLower === '/api/batch')) {
+				const rawBody = await readBody(req)
+				let rpcBody = null
+				try {
+					rpcBody = JSON.parse(rawBody.toString('utf8') || '{}')
+				} catch {
+					sendJson(res, 400, { error: 'expected json body' })
+					return
+				}
+				if (findForbiddenPolicyMutationRpc(rpcBody, { isBatchEndpoint: normLower === '/api/batch' })) {
+					sendJson(res, 403, {
+						ok: false,
+						error: POLICY_MUTATION_FORBIDDEN_ERROR,
+						code: 'POLICY_LOCAL_CLI_ONLY'
+					})
+					return
+				}
+				try {
+					assertAllowedRemoteRpcPayload(rpcBody, { isBatchEndpoint: normLower === '/api/batch' })
+				} catch (err) {
+					sendJson(res, err?.status || 403, {
+						error: err instanceof Error ? err.message : 'forbidden remote rpc',
+						code: err?.code || 'FORBIDDEN_PROXY_RPC'
+					})
+					return
+				}
+				const target = tunnelTarget(machine[1], subPath, url.search.slice(1))
+				if (target) {
+					proxyRequest(req, res, target, rawBody, machine[1])
+					return
+				}
+			}
 			const target = tunnelTarget(
 				machine[1],
-				(machine[2] || '').replace(/^\//, ''),
+				subPath,
 				url.search.slice(1)
 			)
 			if (target) {
@@ -2963,6 +7677,9 @@ const server = http.createServer(async (req, res) => {
 		if (!res.headersSent) sendJson(res, 500, { error: 'ui proxy failed' })
 		return
 	}
+	if (staticAssetHandler && staticAssetHandler.serve(req, res, url.pathname)) {
+		return
+	}
 	if (
 		req.method === 'GET' &&
 		(url.pathname.startsWith('/brand/') ||
@@ -2973,13 +7690,36 @@ const server = http.createServer(async (req, res) => {
 		res.setHeader('cache-control', 'public, max-age=604800, stale-while-revalidate=86400')
 	}
 	handler(req, res, () => sendJson(res, 404, { error: 'not found' }))
-})
+}
+
+const server = mainServerIsMtls
+	? https.createServer(
+			buildMtlsServerOptions({ material: activeTlsMaterial, policy: mtlsPolicy }),
+			requestHandler
+		)
+	: http.createServer(requestHandler)
+serverRef = server
 
 server.on('connection', (socket) => {
 	socket.setNoDelay(true)
 })
+if (mainServerIsMtls) {
+	server.on('tlsClientError', () => {})
+}
 
-server.on('upgrade', async (req, socket, head) => {
+async function upgradeHandler(req, socket, head) {
+	// Block DNS rebinding & Cross-Site WebSocket Hijacking (CSWSH) BEFORE authenticating
+	if (!isAllowedRequestHost(req)) {
+		socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+		socket.destroy()
+		return
+	}
+	const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase()
+	if (fetchSite === 'cross-site' || (req.headers.origin && !isSameOriginHeader(req.headers.origin, req.headers.host))) {
+		socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+		socket.destroy()
+		return
+	}
 	const url = new URL(req.url || '/', 'http://127.0.0.1')
 	const auth = devices.authenticateRequest(req)
 	if (!auth.authenticated) {
@@ -2988,19 +7728,44 @@ server.on('upgrade', async (req, socket, head) => {
 		return
 	}
 	if (url.pathname === '/ws/presence') {
-		presence.handleUpgrade(req, socket, head, auth)
+		const isRemotePresence = isRemoteMeshRequest(req)
+		if (isRemotePresence) {
+			await getCachedLocalMeshPolicy()
+		}
+		presence.handleUpgrade(req, socket, head, auth, { isRemote: isRemotePresence })
 		scheduleStatusMonitor(150)
 		return
 	}
 	const machine = url.pathname.match(/^\/api\/machines\/([^/]+)\/(ws(?:\/(?:raw|presence))?)$/)
 	if (machine) {
+		if (!isLocalHostAdminRequest(auth, req)) {
+			socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+			socket.destroy()
+			return
+		}
 		const target = tunnelTarget(machine[1], machine[2], url.search.slice(1))
 		if (target) {
-			proxyUpgrade(req, socket, head, target, machine[1])
+			const registerRevoke =
+				auth.via === 'device' && auth.device?.id
+					? (fn) => devices.onRevoke(auth.device.id, fn)
+					: null
+			proxyUpgrade(req, socket, head, target, machine[1], registerRevoke)
 			return
 		}
 	}
 	if (url.pathname === '/ws') {
+		const isRemoteWs = isRemoteMeshRequest(req)
+		if (isRemoteWs) {
+			const policy = await getCachedLocalMeshPolicy()
+			if (policy.panes_view === false) {
+				const body = JSON.stringify(meshPolicyBlockedPayload('panes_view'))
+				socket.write(
+					`HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+				)
+				socket.destroy()
+				return
+			}
+		}
 		let seatId = url.searchParams.get('seat_id') || ''
 		const targetParam = url.searchParams.get('target') || ''
 		if (!seatId && targetParam) {
@@ -3008,10 +7773,30 @@ server.on('upgrade', async (req, socket, head) => {
 			const resolved = resolvePaneTarget(doc, targetParam)
 			seatId = resolved?.seat_id || targetParam
 		}
-		handleScreenStateWs(req, socket, head, { seatId })
+		handleScreenStateWs(req, socket, head, {
+			seatId,
+			isInputAllowed: isRemoteWs ? () => getCachedLocalMeshPolicySync().panes_input !== false : null,
+			isViewAllowed: isRemoteWs ? () => getCachedLocalMeshPolicySync().panes_view !== false : null,
+			registerRevoke:
+				auth.via === 'device' && auth.device?.id
+					? (fn) => devices.onRevoke(auth.device.id, fn)
+					: null
+		})
 		return
 	}
 	if (url.pathname === '/ws/raw') {
+		const isRemoteWs = isRemoteMeshRequest(req)
+		if (isRemoteWs) {
+			const policy = await getCachedLocalMeshPolicy()
+			if (policy.panes_view === false) {
+				const body = JSON.stringify(meshPolicyBlockedPayload('panes_view'))
+				socket.write(
+					`HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+				)
+				socket.destroy()
+				return
+			}
+		}
 		let seatId = url.searchParams.get('seat_id') || ''
 		const targetParam = url.searchParams.get('target') || ''
 		if (!seatId && targetParam) {
@@ -3029,6 +7814,8 @@ server.on('upgrade', async (req, socket, head) => {
 			rows,
 			observe,
 			binary,
+			isInputAllowed: isRemoteWs ? () => getCachedLocalMeshPolicySync().panes_input !== false : null,
+			isViewAllowed: isRemoteWs ? () => getCachedLocalMeshPolicySync().panes_view !== false : null,
 			detectLiveProgram: async (sid, forceScreen = false) => {
 				const fast = detectLiveSeatProgramFast(sid)
 				if (fast && fast.live_program && fast.live_program !== 'sh') return fast.live_program
@@ -3072,32 +7859,78 @@ server.on('upgrade', async (req, socket, head) => {
 	}
 	socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
 	socket.destroy()
-})
+}
 
-machineSupervisor.startMonitor()
-wakeDetector.start()
-if (process.env.LATTICE_SKIP_USAGE_POLLER !== '1') {
-	usageService.startBackgroundPoller({ intervalMs: 30_000, initialDelayMs: 250 })
+server.on('upgrade', upgradeHandler)
+
+if (splitMtlsPort) {
+	mtlsServer = https.createServer(
+		buildMtlsServerOptions({ material: activeTlsMaterial, policy: mtlsPolicy }),
+		(req, res) => {
+			req._latticeMtlsListener = true
+			return requestHandler(req, res)
+		}
+	)
+	mtlsServer.on('connection', (socket) => {
+		socket.setNoDelay(true)
+	})
+	mtlsServer.on('tlsClientError', () => {})
+	mtlsServer.on('upgrade', (req, socket, head) => {
+		req._latticeMtlsListener = true
+		return upgradeHandler(req, socket, head)
+	})
+	mtlsServer.keepAliveTimeout = 65_000
+	mtlsServer.headersTimeout = 70_000
+	mtlsServer.requestTimeout = 0
+}
+
+if (!noListen) {
+	machineSupervisor.startMonitor()
+	wakeDetector.start()
+	if (process.env.LATTICE_SKIP_USAGE_POLLER !== '1') {
+		usageService.startBackgroundPoller({ intervalMs: 30_000, initialDelayMs: 250 })
+		updatesService.startBackgroundWarmup()
+	}
 }
 
 let webUdsServer = null
-if (webSocketPath) {
-	try {
-		fs.mkdirSync(path.dirname(webSocketPath), { recursive: true, mode: 0o700 })
-		fs.unlinkSync(webSocketPath)
-	} catch {
-		/* ignore */
-	}
-	webUdsServer = http.createServer((req, res) => server.emit('request', req, res))
-	webUdsServer.on('upgrade', (req, socket, head) => server.emit('upgrade', req, socket, head))
-	webUdsServer.listen(webSocketPath, () => {
+if (!noListen) {
+	if (mtlsPolicy.required) {
+		// MEDIUM-4: Skip binding plaintext web.sock when mTLS is required and unlink any stale socket
+		const staleWebSocks = new Set(
+			[webSocketPath, path.join(defaultRuntimeDir(), 'web.sock')].filter(Boolean)
+		)
+		for (const stalePath of staleWebSocks) {
+			try {
+				fs.unlinkSync(stalePath)
+			} catch {
+				/* ignore */
+			}
+		}
+	} else if (webSocketPath) {
 		try {
-			fs.chmodSync(webSocketPath, 0o600)
+			fs.mkdirSync(path.dirname(webSocketPath), { recursive: true, mode: 0o700 })
+			fs.unlinkSync(webSocketPath)
 		} catch {
 			/* ignore */
 		}
-	})
-	webUdsServer.on('error', () => {})
+		webUdsServer = http.createServer((req, res) => {
+			req._latticeWebSock = true
+			server.emit('request', req, res)
+		})
+		webUdsServer.on('upgrade', (req, socket, head) => {
+			req._latticeWebSock = true
+			server.emit('upgrade', req, socket, head)
+		})
+		webUdsServer.listen(webSocketPath, () => {
+			try {
+				fs.chmodSync(webSocketPath, 0o600)
+			} catch {
+				/* ignore */
+			}
+		})
+		webUdsServer.on('error', () => {})
+	}
 }
 
 const shutdownAll = () => {
@@ -3112,25 +7945,39 @@ const shutdownAll = () => {
 	relayEndpoint.shutdown()
 	void disconnectHostTailcat({ removeIdentity: false })
 	controlBus.shutdown()
+	if (mainServerIsMtls || splitMtlsPort) {
+		try {
+			updateMtlsDiscoveryWebPort(defaultRuntimeDir(), null)
+		} catch {
+			/* ignore shutdown cleanup error */
+		}
+	}
 	try {
 		webUdsServer?.close()
 	} catch {
 		/* ignore */
 	}
+	try {
+		mtlsServer?.close()
+	} catch {
+		/* ignore */
+	}
 }
-process.on('SIGINT', () => {
-	shutdownAll()
-	process.exit(0)
-})
-process.on('SIGTERM', () => {
-	shutdownAll()
-	process.exit(0)
-})
-process.on('exit', () => {
-	machineSupervisor.stopAll()
-})
+if (!noListen) {
+	process.on('SIGINT', () => {
+		shutdownAll()
+		process.exit(0)
+	})
+	process.on('SIGTERM', () => {
+		shutdownAll()
+		process.exit(0)
+	})
+	process.on('exit', () => {
+		machineSupervisor.stopAll()
+	})
+}
 
-const daemon = await ensureLocalDaemon()
+const daemon = noListen ? { started: false, skipped: true, timedOut: false } : await ensureLocalDaemon()
 if (daemon.timedOut) {
 	console.warn('lattice: continuing without a live daemon; RPCs will retry')
 }
@@ -3220,19 +8067,52 @@ function sampleHostMetrics() {
 	return cachedMetrics
 }
 
-process.on('uncaughtException', (err) => {
-	console.error('[lattice-ui] uncaughtException (kept alive):', err?.stack || err)
-})
-process.on('unhandledRejection', (err) => {
-	console.error('[lattice-ui] unhandledRejection (kept alive):', err)
-})
+if (!noListen) {
+	process.on('uncaughtException', (err) => {
+		console.error('[lattice-ui] uncaughtException (kept alive):', err?.stack || err)
+	})
+	process.on('unhandledRejection', (err) => {
+		console.error('[lattice-ui] unhandledRejection (kept alive):', err)
+	})
 
-server.keepAliveTimeout = 65_000
-server.headersTimeout = 70_000
-server.requestTimeout = 0
+	server.keepAliveTimeout = 65_000
+	server.headersTimeout = 70_000
+	server.requestTimeout = 0
 
-server.listen(port, bindHost, () => {
-	console.log(
-		`lattice ui http://${bindHost}:${port} (scope=${bindScope}${webSocketPath ? `, uds=${webSocketPath}` : ''}${daemon.started ? ', daemon=started' : daemon.skipped ? ', daemon=systemd' : ', daemon=up'})`
-	)
-})
+	server.listen(port, bindHost, () => {
+		const addr = server.address()
+		const actualBoundPort = typeof addr === 'object' && addr ? addr.port : port
+		if (mainServerIsMtls) {
+			try {
+				updateMtlsDiscoveryWebPort(defaultRuntimeDir(), actualBoundPort)
+			} catch (err) {
+				console.warn(
+					`[lattice-ui] failed to advertise web_mtls_port in mtls.json: ${err?.message || err}`
+				)
+			}
+		}
+		const scheme = mainServerIsMtls ? 'https' : 'http'
+		const mtlsTag = mainServerIsMtls
+			? ', mtls=1.3'
+			: splitMtlsPort
+				? `, mtls=127.0.0.1:${splitMtlsPort}`
+				: ''
+		console.log(
+			`lattice ui ${scheme}://${bindHost}:${actualBoundPort} (scope=${bindScope}${mtlsTag}${effectiveWebSocketPath ? `, uds=${effectiveWebSocketPath}` : ''}${daemon.started ? ', daemon=started' : daemon.skipped ? ', daemon=systemd' : ', daemon=up'})`
+		)
+	})
+	if (mtlsServer && splitMtlsPort) {
+		mtlsServer.listen(splitMtlsPort, '127.0.0.1', () => {
+			const addr = mtlsServer.address()
+			const actualBoundPort = typeof addr === 'object' && addr ? addr.port : splitMtlsPort
+			try {
+				updateMtlsDiscoveryWebPort(defaultRuntimeDir(), actualBoundPort)
+			} catch (err) {
+				console.warn(
+					`[lattice-ui] failed to advertise web_mtls_port in mtls.json: ${err?.message || err}`
+				)
+			}
+			console.log(`lattice mtls tunnel listener https://127.0.0.1:${actualBoundPort} (TLSv1.3 mTLS)`)
+		})
+	}
+}

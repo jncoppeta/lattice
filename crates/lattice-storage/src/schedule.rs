@@ -1,5 +1,5 @@
+use fjall::Keyspace;
 use lattice_core::utc::UtcDateTime;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -151,10 +151,16 @@ fn parse_field(field: &str, min: usize, max: usize) -> Result<Vec<bool>, String>
                 (v, v)
             }
         };
+        if step > max {
+            return Err(format!("cron step '{step}' exceeds field maximum {max}"));
+        }
         let mut cur = start;
         while cur <= end {
             mask[cur] = true;
-            cur += step;
+            cur = cur.saturating_add(step);
+            if cur == usize::MAX {
+                break;
+            }
         }
     }
     if !mask.iter().any(|&b| b) {
@@ -184,28 +190,20 @@ fn now_rfc3339() -> String {
     UtcDateTime::now().to_rfc3339()
 }
 
-fn row_to_schedule(r: &rusqlite::Row<'_>) -> rusqlite::Result<CronSchedule> {
-    let inputs_str: String = r.get(6)?;
-    let inputs: Value = serde_json::from_str(&inputs_str).unwrap_or_else(|_| serde_json::json!({}));
-    Ok(CronSchedule {
-        schedule_id: r.get(0)?,
-        name: r.get(1)?,
-        bundle_id: r.get(2)?,
-        bundle_version: r.get(3)?,
-        cron_expr: r.get(4)?,
-        enabled: r.get::<_, i64>(5)? != 0,
-        inputs,
-        harness_override: r.get(7)?,
-        last_run_at: r.get(8)?,
-        last_run_id: r.get(9)?,
-        next_run_at: r.get(10)?,
-        created_at: r.get(11)?,
-        updated_at: r.get(12)?,
-    })
+fn read_schedule(ks: &Keyspace, schedule_id: &str) -> Result<Option<CronSchedule>, StorageError> {
+    match ks.get(schedule_id)? {
+        Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        None => Ok(None),
+    }
 }
 
-pub fn upsert_schedule_conn(
-    conn: &Connection,
+fn write_schedule(ks: &Keyspace, sch: &CronSchedule) -> Result<(), StorageError> {
+    ks.insert(&sch.schedule_id, serde_json::to_vec(sch)?)?;
+    Ok(())
+}
+
+pub fn upsert_schedule_ks(
+    ks: &Keyspace,
     mut input: CronScheduleInput,
 ) -> Result<CronSchedule, StorageError> {
     input.name = input.name.trim().to_string();
@@ -217,162 +215,149 @@ pub fn upsert_schedule_conn(
         ));
     }
     let parsed = ParsedCron::parse(&input.cron_expr).map_err(StorageError::Conflict)?;
-    let next_run = parsed
-        .next_after(UtcDateTime::now())
-        .map(rfc3339_secs);
+    let next_run = parsed.next_after(UtcDateTime::now()).map(rfc3339_secs);
     let inputs_val = if input.inputs.is_object() {
         input.inputs
     } else {
         serde_json::json!({})
     };
-    let inputs_json = serde_json::to_string(&inputs_val)?;
     let ts = now_rfc3339();
-
     let sid = input
         .schedule_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("sch_{}", Uuid::now_v7().simple()));
 
-    let exists: Option<String> = conn
-        .query_row(
-            "SELECT schedule_id FROM cron_schedules WHERE schedule_id = ?1",
-            params![sid],
-            |r| r.get(0),
-        )
-        .optional()?;
-
-    if exists.is_some() {
-        conn.execute(
-            "UPDATE cron_schedules
-             SET name = ?2, bundle_id = ?3, bundle_version = ?4, cron_expr = ?5,
-                 enabled = ?6, inputs_json = ?7, harness_override = ?8,
-                 next_run_at = ?9, updated_at = ?10
-             WHERE schedule_id = ?1",
-            params![
-                sid,
-                input.name,
-                input.bundle_id,
-                input.bundle_version,
-                input.cron_expr,
-                if input.enabled { 1i64 } else { 0i64 },
-                inputs_json,
-                input.harness_override,
-                next_run,
-                ts,
-            ],
-        )?;
+    let sch = if let Some(mut cur) = read_schedule(ks, &sid)? {
+        cur.name = input.name;
+        cur.bundle_id = input.bundle_id;
+        cur.bundle_version = input.bundle_version;
+        cur.cron_expr = input.cron_expr;
+        cur.enabled = input.enabled;
+        cur.inputs = inputs_val;
+        cur.harness_override = input.harness_override;
+        cur.next_run_at = next_run;
+        cur.updated_at = ts;
+        cur
     } else {
-        conn.execute(
-            "INSERT INTO cron_schedules
-             (schedule_id, name, bundle_id, bundle_version, cron_expr, enabled, inputs_json,
-              harness_override, last_run_at, last_run_id, next_run_at, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,?9,?10,?10)",
-            params![
-                sid,
-                input.name,
-                input.bundle_id,
-                input.bundle_version,
-                input.cron_expr,
-                if input.enabled { 1i64 } else { 0i64 },
-                inputs_json,
-                input.harness_override,
-                next_run,
-                ts,
-            ],
-        )?;
+        CronSchedule {
+            schedule_id: sid.clone(),
+            name: input.name,
+            bundle_id: input.bundle_id,
+            bundle_version: input.bundle_version,
+            cron_expr: input.cron_expr,
+            enabled: input.enabled,
+            inputs: inputs_val,
+            harness_override: input.harness_override,
+            last_run_at: None,
+            last_run_id: None,
+            next_run_at: next_run,
+            created_at: ts.clone(),
+            updated_at: ts,
+        }
+    };
+    write_schedule(ks, &sch)?;
+    Ok(sch)
+}
+
+pub fn get_schedule_ks(ks: &Keyspace, schedule_id: &str) -> Result<CronSchedule, StorageError> {
+    read_schedule(ks, schedule_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("schedule '{schedule_id}'")))
+}
+
+pub fn list_schedules_ks(ks: &Keyspace) -> Result<Vec<CronSchedule>, StorageError> {
+    let mut out = Vec::new();
+    for guard in ks.iter() {
+        let val = guard.value()?;
+        if let Ok(sch) = serde_json::from_slice::<CronSchedule>(&val) {
+            out.push(sch);
+        }
     }
-    get_schedule_conn(conn, &sid)
+    out.sort_by(|a, b| {
+        b.enabled
+            .cmp(&a.enabled)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+    Ok(out)
 }
 
-pub fn get_schedule_conn(conn: &Connection, schedule_id: &str) -> Result<CronSchedule, StorageError> {
-    conn.query_row(
-        "SELECT schedule_id, name, bundle_id, bundle_version, cron_expr, enabled, inputs_json,
-                harness_override, last_run_at, last_run_id, next_run_at, created_at, updated_at
-         FROM cron_schedules WHERE schedule_id = ?1",
-        params![schedule_id],
-        row_to_schedule,
-    )
-    .optional()?
-    .ok_or_else(|| StorageError::NotFound(format!("schedule '{schedule_id}'")))
-}
-
-pub fn list_schedules_conn(conn: &Connection) -> Result<Vec<CronSchedule>, StorageError> {
-    let mut stmt = conn.prepare(
-        "SELECT schedule_id, name, bundle_id, bundle_version, cron_expr, enabled, inputs_json,
-                harness_override, last_run_at, last_run_id, next_run_at, created_at, updated_at
-         FROM cron_schedules ORDER BY enabled DESC, created_at DESC",
-    )?;
-    let rows = stmt.query_map([], row_to_schedule)?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
-}
-
-pub fn set_schedule_enabled_conn(
-    conn: &Connection,
+pub fn set_schedule_enabled_ks(
+    ks: &Keyspace,
     schedule_id: &str,
     enabled: bool,
 ) -> Result<CronSchedule, StorageError> {
-    let cur = get_schedule_conn(conn, schedule_id)?;
-    let next_run = if enabled {
-        ParsedCron::parse(&cur.cron_expr)
+    let mut cur = get_schedule_ks(ks, schedule_id)?;
+    if enabled {
+        cur.next_run_at = ParsedCron::parse(&cur.cron_expr)
             .ok()
             .and_then(|p| p.next_after(UtcDateTime::now()))
-            .map(rfc3339_secs)
-    } else {
-        cur.next_run_at
-    };
-    conn.execute(
-        "UPDATE cron_schedules SET enabled = ?2, next_run_at = ?3, updated_at = ?4 WHERE schedule_id = ?1",
-        params![
-            schedule_id,
-            if enabled { 1i64 } else { 0i64 },
-            next_run,
-            now_rfc3339(),
-        ],
-    )?;
-    get_schedule_conn(conn, schedule_id)
+            .map(rfc3339_secs);
+    }
+    cur.enabled = enabled;
+    cur.updated_at = now_rfc3339();
+    write_schedule(ks, &cur)?;
+    Ok(cur)
 }
 
-pub fn delete_schedule_conn(conn: &Connection, schedule_id: &str) -> Result<bool, StorageError> {
-    let changed = conn.execute(
-        "DELETE FROM cron_schedules WHERE schedule_id = ?1",
-        params![schedule_id],
-    )?;
-    Ok(changed > 0)
+pub fn delete_schedule_ks(ks: &Keyspace, schedule_id: &str) -> Result<bool, StorageError> {
+    if !ks.contains_key(schedule_id)? {
+        return Ok(false);
+    }
+    ks.remove(schedule_id)?;
+    Ok(true)
 }
 
-pub fn list_due_schedules_conn(
-    conn: &Connection,
+pub fn list_due_schedules_ks(
+    ks: &Keyspace,
     now: UtcDateTime,
 ) -> Result<Vec<CronSchedule>, StorageError> {
     let now_s = rfc3339_secs(now);
-    let mut stmt = conn.prepare(
-        "SELECT schedule_id, name, bundle_id, bundle_version, cron_expr, enabled, inputs_json,
-                harness_override, last_run_at, last_run_id, next_run_at, created_at, updated_at
-         FROM cron_schedules
-         WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1
-         ORDER BY next_run_at ASC",
-    )?;
-    let rows = stmt.query_map(params![now_s], row_to_schedule)?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut out = Vec::new();
+    for guard in ks.iter() {
+        let val = guard.value()?;
+        if let Ok(sch) = serde_json::from_slice::<CronSchedule>(&val)
+            && sch.enabled
+            && sch.next_run_at.as_deref().is_some_and(|n| n <= now_s.as_str())
+        {
+            out.push(sch);
+        }
+    }
+    out.sort_by(|a, b| a.next_run_at.cmp(&b.next_run_at));
+    Ok(out)
 }
 
-pub fn mark_schedule_triggered_conn(
-    conn: &Connection,
+pub fn mark_schedule_triggered_ks(
+    ks: &Keyspace,
     schedule_id: &str,
     run_id: &str,
     now: UtcDateTime,
 ) -> Result<(), StorageError> {
-    let cur = get_schedule_conn(conn, schedule_id)?;
+    let mut cur = get_schedule_ks(ks, schedule_id)?;
     let next_run = ParsedCron::parse(&cur.cron_expr)
         .ok()
         .and_then(|p| p.next_after(now))
         .map(rfc3339_secs);
     let now_s = rfc3339_secs(now);
-    conn.execute(
-        "UPDATE cron_schedules
-         SET last_run_at = ?2, last_run_id = ?3, next_run_at = ?4, updated_at = ?2
-         WHERE schedule_id = ?1",
-        params![schedule_id, now_s, run_id, next_run],
-    )?;
+    cur.last_run_at = Some(now_s.clone());
+    cur.last_run_id = Some(run_id.to_string());
+    cur.next_run_at = next_run;
+    cur.updated_at = now_s;
+    write_schedule(ks, &cur)?;
+    Ok(())
+}
+
+/// Advances `next_run_at` to the next cron slot without changing `last_run_id`
+/// (prevents overlapping spawns or hot-loop retries on failed bundle starts).
+pub fn advance_schedule_next_run_ks(
+    ks: &Keyspace,
+    schedule_id: &str,
+    now: UtcDateTime,
+) -> Result<(), StorageError> {
+    let mut cur = get_schedule_ks(ks, schedule_id)?;
+    cur.next_run_at = ParsedCron::parse(&cur.cron_expr)
+        .ok()
+        .and_then(|p| p.next_after(now))
+        .map(rfc3339_secs);
+    cur.updated_at = rfc3339_secs(now);
+    write_schedule(ks, &cur)?;
     Ok(())
 }

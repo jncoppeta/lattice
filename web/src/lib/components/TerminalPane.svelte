@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { ArrowDown } from 'lucide-svelte';
 	import type { Pane } from '$lib/types';
 	import { lattice } from '$lib/state/lattice.svelte';
 	import { latticeSettings } from '$lib/state/settings.svelte';
@@ -55,6 +56,7 @@
 		type MobileImeGuardController
 	} from '$lib/terminal/android-ime';
 	import { ResilientWebSocket, type WsConnState } from '$lib/net/ws-resilience';
+	import { matchAppShortcut } from '$lib/shortcuts';
 
 	export interface TerminalPaneApi {
 		copySelection: () => Promise<boolean>;
@@ -63,6 +65,7 @@
 		focus: () => void;
 		getVisibleText: () => string;
 		sendRawInput: (data: string) => void;
+		scrollPages?: (delta: number) => void;
 		retryNow: () => void;
 	}
 
@@ -163,37 +166,113 @@
 	let pasteFromBarFn: (() => Promise<void>) | null = null;
 	let visibleRef = $derived(visible);
 	let focusedRef = $derived(focused);
-	let syncRendererFn: (() => void) | null = null;
+	let syncRendererFn: ((rebuildAtlas?: boolean) => void) | null = null;
 	let setFontFamilyFn: ((family: string) => void) | null = null;
+	let setScrollbackFn: ((lines: number) => void) | null = null;
+	let setWheelSpeedFn: ((speed: number) => void) | null = null;
+	let jumpToBottomFn: (() => void) | null = null;
+	let scrolledUp = $state(false);
+	let lastJumpTouchAt = 0;
 
+	/**
+	 * Ovis-faithful touchstart claim: prevents the tap from falling through onto the terminal
+	 * canvas behind the button once it hides, while leaving touchend unhandled so Chrome on
+	 * Android does not spuriously pop the soft keyboard back up.
+	 */
+	function claimJumpTouchStart(node: HTMLButtonElement) {
+		const claim = (event: TouchEvent) => {
+			if (event.cancelable) event.preventDefault();
+		};
+		node.addEventListener('touchstart', claim, { passive: false });
+		return () => node.removeEventListener('touchstart', claim);
+	}
+
+	function handleJumpToBottom(source: 'touch' | 'click') {
+		const now = Date.now();
+		if (source === 'click' && now - lastJumpTouchAt < 350) return;
+		if (source === 'touch') lastJumpTouchAt = now;
+		jumpToBottomFn?.();
+	}
+
+	let lineInputText = $state('');
+	let lineHistory = $state<string[]>([]);
+	let lineHistoryIdx = $state(-1);
+
+	function submitLineInput(e?: Event) {
+		e?.preventDefault();
+		const text = lineInputText;
+		if (text.trim()) {
+			lineHistory = [text, ...lineHistory.filter((h) => h !== text)].slice(0, 50);
+		}
+		lineHistoryIdx = -1;
+		lineInputText = '';
+		sendRawInputFn?.(`${text}\r`);
+	}
+
+	function handleLineInputKeydown(e: KeyboardEvent) {
+		if (e.key === 'Enter' && !e.shiftKey) {
+			e.preventDefault();
+			submitLineInput();
+		} else if (e.key === 'ArrowUp' && lineHistory.length > 0) {
+			e.preventDefault();
+			const next = Math.min(lineHistory.length - 1, lineHistoryIdx + 1);
+			lineHistoryIdx = next;
+			lineInputText = lineHistory[next] ?? '';
+		} else if (e.key === 'ArrowDown' && lineHistoryIdx >= 0) {
+			e.preventDefault();
+			const next = lineHistoryIdx - 1;
+			lineHistoryIdx = next;
+			lineInputText = next >= 0 ? (lineHistory[next] ?? '') : '';
+		}
+	}
+
+	function sendQuickReply(reply: string) {
+		if (!reply) return;
+		sendRawInputFn?.(`${reply}\r`);
+		focusFn?.();
+	}
+
+	let prevVisible = false;
 	$effect(() => {
 		const isVis = visible;
-		const isFoc = focused;
-		const shouldFocus = isVis && isFoc && !lattice.isMobile;
-		// Keep WebGL2 renderer warm synchronously on show (never wait a frame and never flash!)
-		if (isVis) {
-			syncRendererFn?.();
+		const becameVisible = isVis && !prevVisible;
+		prevVisible = isVis;
+		if (becameVisible) {
+			// Rebuild WebGL2 texture atlas ONLY on false -> true visibility transitions
+			// (never when `focused` toggles while already visible or on sibling pane splits!).
+			syncRendererFn?.(true);
+		} else if (isVis) {
+			syncRendererFn?.(false);
 		}
-		if (setObservingFn || shouldFocus) {
-			// Run post-paint so switching tabs commits on the VERY FIRST animation frame with
-			// zero synchronous layout/focus/WS blocking!
-			requestAnimationFrame(() => {
-				setObservingFn?.(!isVis);
-				if (shouldFocus && visibleRef && focused && !lattice.isMobile) {
-					focusFn?.();
-				}
-			});
+		// Call directly without an outer requestAnimationFrame (updateObservingState already defers
+		// its post-paint refresh/layout into a single rAF, avoiding double-rAF ~16.7ms lag on tab switch!).
+		setObservingFn?.(!isVis);
+	});
+
+	$effect(() => {
+		if (visible && focused && !lattice.isMobile) {
+			focusFn?.();
 		}
 	});
 
 	$effect(() => {
 		const _mode = latticeSettings.data.terminalRenderer;
-		syncRendererFn?.();
+		syncRendererFn?.(false);
 	});
 
 	$effect(() => {
 		const fam = latticeSettings.data.terminalFontFamily;
 		if (fam) setFontFamilyFn?.(fam);
+	});
+
+	$effect(() => {
+		const mb = latticeSettings.data.terminalScrollbackMb || 10;
+		setScrollbackFn?.(Math.max(1000, mb * 1000));
+	});
+
+	$effect(() => {
+		const speed = Math.max(1, Math.min(10, Number(latticeSettings.data.terminalWheelSpeed) || 1));
+		setWheelSpeedFn?.(speed);
 	});
 
 	$effect(() => {
@@ -382,6 +461,7 @@
 
 		const sendInput = (data: string) => {
 			if (!data) return;
+			if (paneEnded) return;
 			// Never silently drop user typing while genuinely disconnected;
 			// handle Backspace cleanly and strip control chars so heldDraft never shows ▯ boxes.
 			if (!wsClient?.isOpen) {
@@ -563,6 +643,15 @@
 
 		const pasteTextIntoTerminal = (text: string) => {
 			if (!term || !text) return;
+			const lineCount = text.split('\n').length;
+			if (
+				latticeSettings.data.composerAttachLongPaste &&
+				(text.length > 1500 || lineCount > 25)
+			) {
+				const file = new File([text], `paste-${Date.now()}.txt`, { type: 'text/plain' });
+				void attachFiles([file]);
+				return;
+			}
 			sendInput(prepareTerminalPaste(text, term.modes.bracketedPasteMode));
 			term.focus();
 			lattice.showToast('Pasted');
@@ -733,6 +822,9 @@
 					if (disposed || !term) return;
 					connected = true;
 					paneEnded = false;
+					autoRespawning = false;
+					autoRespawnFailed = false;
+					clearAutoRespawnTimer();
 					if (reconnected) {
 						hasReceivedInit = false;
 						initWatchdogRetries = 0;
@@ -838,8 +930,10 @@
 							lattice.updatePaneOscStatus(pane.id, msg.status);
 						} else if (msg.type === 'eof') {
 							paneEnded = true;
+							heldDraft = '';
 							wsClient?.dispose();
 							wsClient = null;
+							scheduleAutoRespawn();
 						} else if (msg.type === 'error' && msg.message) {
 							lattice.showToast(String(msg.message));
 						}
@@ -850,7 +944,11 @@
 				onClose: ({ permanent }) => {
 					if (disposed) return;
 					connected = false;
-					if (permanent) paneEnded = true;
+					if (permanent) {
+						paneEnded = true;
+						heldDraft = '';
+						scheduleAutoRespawn();
+					}
 				}
 			});
 			wsClient.connect();
@@ -869,7 +967,8 @@
 				lineHeight: 1.2,
 				cursorBlink: true,
 				cursorStyle: 'block',
-				scrollback: 10000,
+				scrollback: Math.max(1000, (latticeSettings.data.terminalScrollbackMb || 10) * 1000),
+				scrollSensitivity: Math.max(1, Math.min(10, Number(latticeSettings.data.terminalWheelSpeed) || 1)),
 				allowProposedApi: true,
 				macOptionClickForcesSelection: true,
 				rightClickSelectsWord: false,
@@ -879,7 +978,12 @@
 
 			fitAddon = new FitAddon();
 			term.loadAddon(fitAddon);
-			term.loadAddon(new WebLinksAddon());
+			term.loadAddon(
+				new WebLinksAddon((_event, uri) => {
+					const target = latticeSettings.data.reuseExternalLinkTab ? 'lattice-external-link' : '_blank';
+					window.open(uri, target, 'noopener,noreferrer');
+				})
+			);
 			term.open(host);
 
 			// GPU WebGL2 renderer backed by a shared LRU warm pool (max 8 contexts):
@@ -897,7 +1001,7 @@
 					webglAddon = null;
 				}
 			};
-			const syncWebglRenderer = () => {
+			const syncWebglRenderer = (rebuildAtlas = false) => {
 				if (disposed || !term) return;
 				const pref = latticeSettings.data.terminalRenderer;
 				if (pref === 'dom' || webglFailed) {
@@ -907,13 +1011,16 @@
 				if (webglAddon) {
 					if (visibleRef) {
 						touchWebglContext(poolId);
-						// Guard against Chromium/WebGL2 texture atlas desync after returning from a
-						// `visibility: hidden` tab layer: rebuild atlas cleanly without recreating canvas.
-						try {
-							webglAddon.clearTextureAtlas();
-							if (term.rows > 0) term.refresh(0, term.rows - 1);
-						} catch {
-							/* ignore */
+						// Guard against Chromium/WebGL2 texture atlas desync ONLY when returning from a
+						// hidden tab layer or theme change (`rebuildAtlas === true`), never on routine
+						// focus clicks or sibling pane splits/closes.
+						if (rebuildAtlas) {
+							try {
+								webglAddon.clearTextureAtlas();
+								if (term.rows > 0) term.refresh(0, term.rows - 1);
+							} catch {
+								/* ignore */
+							}
 						}
 					}
 					return;
@@ -948,7 +1055,15 @@
 				term.clearTextureAtlas?.();
 				scheduleFitDebounced(30);
 			};
-			syncWebglRenderer();
+			setScrollbackFn = (lines: number) => {
+				if (!term || disposed) return;
+				term.options.scrollback = lines;
+			};
+			setWheelSpeedFn = (speed: number) => {
+				if (!term || disposed) return;
+				term.options.scrollSensitivity = speed;
+			};
+			syncWebglRenderer(false);
 
 			outputCoalescer = new SyncOutputCoalescer({
 				onFlush: (data) => {
@@ -959,20 +1074,14 @@
 			});
 
 			// OSC 52 handler so panel-aware TUIs (OpenCode, Codex) write clean panel-bounded selections directly to clipboard
-			// Restores screen-verified blank paragraph breaks when TUIs like OpenCode collapse `\n\n` to `\n`.
+			// Only fulfills active user selection gestures via `mouseSelection.fulfillOsc52` (blocks unsolicited paste-jacking).
 			term.parser.registerOscHandler(52, (payload) => {
 				if (isReplaying || !latticeSettings.data.paneClipboard) return true;
 				const decoded = decodeOsc52Payload(payload);
-				if (decoded) {
+				if (decoded && mouseSelection) {
 					const restored = restoreParagraphBreaks(decoded, getVisibleLines());
 					lastAutoCopied = restored;
-					if (mouseSelection) {
-						void mouseSelection.fulfillOsc52(restored);
-					} else {
-						void copyToClipboard(restored).then((ok) => {
-							if (ok) lattice.showToast('Copied');
-						});
-					}
+					void mouseSelection.fulfillOsc52(restored);
 				}
 				return true;
 			});
@@ -989,6 +1098,7 @@
 			// Highlight-to-copy + direct PTY click forwarding
 			mouseSelection = attachTuiMouseSelection(host, term, {
 				getProgram: () => pane.agent,
+				codexNativeDrag: () => latticeSettings.data.codexDrag,
 				sendInput,
 				autoCopy: true,
 				onCopyFeedback: (ok, text) => {
@@ -999,12 +1109,76 @@
 				}
 			});
 
+			let remoteScrollUpSteps = 0;
+			let remoteScrollRoute: 'mouse-wheel' | 'alt-keys' = 'mouse-wheel';
+
+			const syncScrollPosition = () => {
+				if (!term || disposed) return;
+				const buf = term.buffer.active;
+				if (buf.type === 'normal' && buf.baseY > 0) {
+					remoteScrollUpSteps = 0;
+				}
+				const localRowsAbove = Math.max(0, buf.baseY - buf.viewportY);
+				const nextScrolledUp = localRowsAbove > 0 || remoteScrollUpSteps > 0;
+				if (scrolledUp !== nextScrolledUp) {
+					scrolledUp = nextScrolledUp;
+				}
+			};
+
+			const scrollDisp = term.onScroll(syncScrollPosition);
+			const renderScrollDisp = term.onRender(syncScrollPosition);
+			const writeScrollDisp = term.onWriteParsed(syncScrollPosition);
+			const resizeScrollDisp = term.onResize(syncScrollPosition);
+			const dataResetDisp = term.onData((data) => {
+				// Typing or submitting returns a live TUI session to the bottom; clear stale remote scroll state
+				if (remoteScrollUpSteps > 0 && !data.startsWith('\x1b[<64;') && !data.startsWith('\x1b[<65;')) {
+					remoteScrollUpSteps = 0;
+					syncScrollPosition();
+				}
+			});
+
+			jumpToBottomFn = () => {
+				if (!term || disposed) return;
+				touchScroll?.cancel();
+				const buf = term.buffer.active;
+				if (buf.viewportY < buf.baseY) {
+					term.scrollToBottom();
+				}
+				if (remoteScrollUpSteps > 0) {
+					const steps = Math.min(48, Math.max(6, remoteScrollUpSteps + 4));
+					const col = Math.max(0, Math.floor(term.cols / 2));
+					const row = Math.max(0, Math.floor(term.rows / 2));
+					if (remoteScrollRoute === 'mouse-wheel') {
+						sendInput(encodeSgrWheel(col, row, 1).repeat(steps));
+					} else {
+						const appCursor = term.modes.applicationCursorKeysMode;
+						const seq = appCursor ? '\x1bOB' : '\x1b[B';
+						sendInput(seq.repeat(Math.min(32, steps)));
+					}
+					remoteScrollUpSteps = 0;
+				}
+				scrolledUp = false;
+			};
+
 			// Native zero-latency mobile touch scrolling (normal scrollback + SGR 1006 TUI wheel + inertial momentum fling)
 			// Active in BOTH Terminal mode and Chat mode so scrolling feels 100% native everywhere.
 			touchScroll = attachTerminalTouchScroll(host, term, {
 				sendInput,
 				isActive: () => !disposed && isEffectivelyVisible(),
-				getProgram: () => pane.agent
+				getProgram: () => pane.agent,
+				onScrollSteps: (route, steps) => {
+					if (route === 'buffer') {
+						syncScrollPosition();
+						return;
+					}
+					remoteScrollRoute = route;
+					if (steps < 0) {
+						remoteScrollUpSteps = Math.min(200, remoteScrollUpSteps + Math.abs(steps));
+					} else if (steps > 0) {
+						remoteScrollUpSteps = Math.max(0, remoteScrollUpSteps - steps);
+					}
+					syncScrollPosition();
+				}
 			});
 
 			// Desktop wheel parity: if reattached to a running coding TUI whose mouse mode wasn't re-emitted yet
@@ -1029,7 +1203,9 @@
 							0,
 							Math.min(term.rows - 1, Math.floor(((ev.clientY - rect.top) / Math.max(1, rect.height)) * term.rows))
 						);
-						sendInput(encodeSgrWheel(col, row, dir as -1 | 1));
+						const steps = Math.max(1, Math.min(6, Math.round(Number(latticeSettings.data.terminalWheelSpeed) || 1)));
+						const seq = encodeSgrWheel(col, row, dir as -1 | 1);
+						sendInput(steps > 1 ? seq.repeat(steps) : seq);
 						ev.preventDefault();
 						return false;
 					}
@@ -1041,8 +1217,8 @@
 				const key = event.key.toLowerCase();
 				const mod = event.ctrlKey || event.metaKey;
 
-				// Keep global Command Palette shortcut working
-				if (mod && !event.altKey && (key === 'k' || event.key === '.')) {
+				// Yield any matched Lattice app shortcut to the window capture handler
+				if (matchAppShortcut(event, latticeSettings.data.shortcutOverrides)) {
 					return false;
 				}
 
@@ -1118,11 +1294,27 @@
 				sendInput(data);
 			});
 
+			let lastTouchTap = { at: 0, x: 0, y: 0 };
 			const onHostPointerDown = (ev: PointerEvent) => {
 				if (!term || !isEffectivelyVisible()) return;
 				// Touch scrolling and right-clicks must never steal PTY geometry from another active user;
 				// mobile users claim geometry automatically on real keyboard `input`.
-				if (ev.pointerType === 'touch') return;
+				if (ev.pointerType === 'touch') {
+					if (latticeSettings.data.terminalKeyboardOnRequest && !softKeyboardOpen && term.textarea) {
+						term.textarea.setAttribute('inputmode', 'none');
+					}
+					if (latticeSettings.data.terminalDoubleTapPaste) {
+						const now = Date.now();
+						const dist = Math.hypot(ev.clientX - lastTouchTap.x, ev.clientY - lastTouchTap.y);
+						if (now - lastTouchTap.at < 320 && dist < 28) {
+							lastTouchTap = { at: 0, x: 0, y: 0 };
+							void pasteFromClipboard();
+						} else {
+							lastTouchTap = { at: now, x: ev.clientX, y: ev.clientY };
+						}
+					}
+					return;
+				}
 				if (ev.pointerType === 'mouse' && ev.button !== 0) return;
 				const grid = measureProposedGrid(host.clientWidth, host.clientHeight);
 				const c = grid?.cols || lastSentSize.cols || term.cols;
@@ -1212,7 +1404,7 @@
 				}
 			});
 
-			const updateObservingState = (observing: boolean) => {
+			const updateObservingState = (observing: boolean, notifySocket = true) => {
 				const effectiveObs =
 					observing || (typeof document !== 'undefined' && document.visibilityState !== 'visible');
 				if (term) {
@@ -1274,7 +1466,9 @@
 				if (effectiveObs) {
 					touchScroll?.cancel();
 				}
-				wsClient?.notifyVisibility(!effectiveObs);
+				if (notifySocket) {
+					wsClient?.notifyVisibility(!effectiveObs);
+				}
 				if (lastObservingSent === effectiveObs) return;
 				if (!wsClient?.isOpen) return;
 				if (effectiveObs) {
@@ -1304,31 +1498,66 @@
 				}
 				return true;
 			};
+			let appliedThemeMode: 'dark' | 'light' | null = null;
+			let appliedPaletteKey: string | null = null;
 			const recoverVisibleSurface = (forceResync: boolean) => {
 				if (!term || disposed || !visibleRef) return;
-				setThemeFn?.(useDarkTerminalRef ? 'dark' : 'light');
-				lastFittedHost = { w: 0, h: 0 };
-				lastReassertKey = '';
-				const grid = measureProposedGrid(host.clientWidth, host.clientHeight);
-				const c = grid?.cols || lastSentSize.cols || term.cols;
-				const r = grid?.rows || lastSentSize.rows || term.rows;
-				if (grid) {
-					lastFittedHost = { w: host.clientWidth, h: host.clientHeight };
-					lastSentSize = { cols: c, rows: r };
+				const wantMode = useDarkTerminalRef ? 'dark' : 'light';
+				const pal = latticeSettings.activePalette;
+				const wantPaletteKey = `${pal.id}:${pal.termBg || ''}:${pal.termFg || ''}`;
+				const themeChanged = appliedThemeMode !== wantMode || appliedPaletteKey !== wantPaletteKey;
+				if (themeChanged) {
+					setThemeFn?.(wantMode);
 				}
+				const hostW = host.clientWidth;
+				const hostH = host.clientHeight;
+				const hostChanged = hostW !== lastFittedHost.w || hostH !== lastFittedHost.h;
+				const prevCols = lastSentSize.cols || term.cols;
+				const prevRows = lastSentSize.rows || term.rows;
+				let c = prevCols;
+				let r = prevRows;
+				if (hostW >= 40 && hostH >= 40 && (hostChanged || forceResync || lastSentSize.cols === 0)) {
+					const grid = measureProposedGrid(hostW, hostH);
+					if (grid) {
+						c = grid.cols;
+						r = grid.rows;
+						lastFittedHost = { w: hostW, h: hostH };
+					}
+				}
+				const dimsChanged = c !== prevCols || r !== prevRows;
+				if (dimsChanged) {
+					lastSentSize = { cols: c, rows: r };
+					lastReassertKey = '';
+				}
+				outputCoalescer?.flushNow();
 				if (wsClient?.isOpen) {
-					lastObservingSent = false;
 					if (forceResync) {
+						lastObservingSent = false;
 						sendJson({ type: 'resync', cols: c, rows: r });
 					} else {
-						sendJson({ type: 'observe', observing: false, cols: c, rows: r });
-						sendJson({ type: 'resize', cols: c, rows: r, active: true });
+						if (lastObservingSent !== false) {
+							if (sendJson({ type: 'observe', observing: false, cols: c, rows: r })) {
+								lastObservingSent = false;
+							}
+						}
+						// Only send `resize` (which triggers remote PTY SIGWINCH redraw!) when geometry actually changed!
+						if (dimsChanged) {
+							sendJson({ type: 'resize', cols: c, rows: r, active: true });
+						}
 					}
-				} else {
+				} else if (dimsChanged || forceResync) {
 					fitNow(true);
 				}
-				term.clearTextureAtlas?.();
-				if (term.rows > 0) term.refresh(0, term.rows - 1);
+				// Never destroy the WebGL texture atlas on routine tab returns (causes black redraw flash!).
+				// Only refresh rows when content changed while hidden, geometry changed, or forceResync ran.
+				if (!themeChanged && (dirtyWhileHidden || dimsChanged || forceResync || !renderedVisibleOnce)) {
+					dirtyWhileHidden = false;
+					if (forceResync) term.clearTextureAtlas?.();
+					if (term.rows > 0) {
+						term.refresh(0, term.rows - 1);
+						renderedVisibleOnce = true;
+					}
+				}
 				if (shouldAutoFocusDesktop()) {
 					focusFn?.();
 				}
@@ -1337,27 +1566,33 @@
 				const isHidden = document.visibilityState !== 'visible';
 				if (isHidden) {
 					docHiddenAt = Date.now();
-					updateObservingState(true);
+					// ResilientWebSocket already listens to document visibilitychange; avoid double notifyVisibility().
+					updateObservingState(true, false);
 					return;
 				}
 				const awayMs = docHiddenAt > 0 ? Date.now() - docHiddenAt : 0;
 				docHiddenAt = 0;
-				updateObservingState(!visibleRef);
-				if (visibleRef) {
-					// Immediately clear observing mode synchronously so the very first keystroke on return is never dropped
-					if (wsClient?.isOpen && lastObservingSent !== false) {
-						const c = lastSentSize.cols || term?.cols || 120;
-						const r = lastSentSize.rows || term?.rows || 36;
-						if (sendJson({ type: 'observe', observing: false, cols: c, rows: r })) {
-							lastObservingSent = false;
-						}
-					}
-					// Avoid full-screen resync wipes (`\x1b[?1049l\x1b[2J`) on brief tab switches while WS stayed open!
-					requestAnimationFrame(() => recoverVisibleSurface(!wsClient?.isOpen && awayMs >= 120));
+				if (!visibleRef) {
+					updateObservingState(true, false);
+					return;
 				}
+				if (term && !term.options.cursorBlink) {
+					term.options.cursorBlink = true;
+				}
+				// Immediately clear observing mode synchronously ONCE so the very first keystroke is never dropped
+				if (wsClient?.isOpen && lastObservingSent !== false) {
+					const c = lastSentSize.cols || term?.cols || 120;
+					const r = lastSentSize.rows || term?.rows || 36;
+					if (sendJson({ type: 'observe', observing: false, cols: c, rows: r })) {
+						lastObservingSent = false;
+					}
+				}
+				// Avoid full-screen resync wipes & redundant observe/resize frames while WS stayed open!
+				requestAnimationFrame(() => recoverVisibleSurface(!wsClient?.isOpen && awayMs >= 120));
 			};
-			const onPageShow = () => {
-				if (document.visibilityState === 'visible' && visibleRef) {
+			const onPageShow = (ev: PageTransitionEvent) => {
+				// Only force full resync on actual bfcache restore (`ev.persisted === true`), not initial pageshow!
+				if (ev.persisted && document.visibilityState === 'visible' && visibleRef) {
 					requestAnimationFrame(() => recoverVisibleSurface(true));
 				}
 			};
@@ -1387,12 +1622,14 @@
 					fitNow(true);
 				}
 			};
-			let appliedThemeMode: 'dark' | 'light' | null = null;
 			setThemeFn = (mode: 'dark' | 'light') => {
 				if (!term || disposed) return;
+				const pal = latticeSettings.activePalette;
+				const paletteKey = `${pal.id}:${pal.termBg || ''}:${pal.termFg || ''}`;
+				if (appliedThemeMode === mode && appliedPaletteKey === paletteKey) return;
 				const changed = appliedThemeMode !== null && appliedThemeMode !== mode;
 				appliedThemeMode = mode;
-				const pal = latticeSettings.activePalette;
+				appliedPaletteKey = paletteKey;
 				const base = mode === 'light' ? XTERM_LIGHT_THEME : XTERM_DARK_THEME;
 				const next = {
 					...base,
@@ -1417,11 +1654,6 @@
 				}
 				if (term.rows > 0) {
 					term.refresh(0, term.rows - 1);
-					requestAnimationFrame(() => {
-						if (term && !disposed && term.rows > 0) {
-							term.refresh(0, term.rows - 1);
-						}
-					});
 				}
 			};
 			// Sync initial theme immediately after xterm mounts (covers toggles that happened while bundle was loading)
@@ -1490,11 +1722,17 @@
 				focus: () => term?.focus(),
 				getVisibleText,
 				sendRawInput: sendInput,
+				scrollPages: (delta: number) => term?.scrollPages(delta),
 				retryNow: () => {
-					if (paneEnded) {
+					if (paneEnded || !wsClient) {
+						paneEnded = false;
+						heldDraft = '';
 						connectSocket();
 					} else {
-						wsClient?.retryNow();
+						if (!latticeSettings.data.restoreLostScreen) {
+							term?.reset();
+						}
+						wsClient.retryNow();
 					}
 				}
 			});
@@ -1520,6 +1758,15 @@
 				disposeWebgl();
 				syncRendererFn = null;
 				setFontFamilyFn = null;
+				setScrollbackFn = null;
+				setWheelSpeedFn = null;
+				jumpToBottomFn = null;
+				scrolledUp = false;
+				scrollDisp.dispose();
+				renderScrollDisp.dispose();
+				writeScrollDisp.dispose();
+				resizeScrollDisp.dispose();
+				dataResetDisp.dispose();
 				host.removeEventListener('pointerdown', onHostPointerDown);
 				document.removeEventListener('visibilitychange', onDocVisibilityChange);
 				window.removeEventListener('pageshow', onPageShow);
@@ -1540,6 +1787,7 @@
 			extraCleanup = null;
 			setObservingFn = null;
 			setFontSizeFn = null;
+			setThemeFn = null;
 			syncMouseModesFn = null;
 			focusFn = null;
 			blurFn = null;
@@ -1556,6 +1804,7 @@
 			touchScroll?.dispose();
 			touchScroll = null;
 			host.removeEventListener('paste', onPaste, { capture: true });
+			clearAutoRespawnTimer();
 			host.removeEventListener('dragover', onDragOver);
 			host.removeEventListener('dragleave', onDragLeave);
 			host.removeEventListener('drop', onDrop);
@@ -1563,6 +1812,13 @@
 		};
 	}
 	let respawning = $state(false);
+	let autoRespawning = $state(false);
+	let autoRespawnFailed = $state(false);
+	let autoRespawnTimer: ReturnType<typeof setTimeout> | null = null;
+	let autoRespawnHistory: number[] = [];
+	const AUTO_RESPAWN_WINDOW_MS = 30_000;
+	const AUTO_RESPAWN_MAX_IN_WINDOW = 3;
+
 	let paneComputer = $derived(lattice.computerById(lattice.parsePaneKey(pane.id).computerId));
 	let remoteWsBlocked = $derived(
 		Boolean(
@@ -1572,13 +1828,74 @@
 		)
 	);
 
+	function clearAutoRespawnTimer() {
+		if (autoRespawnTimer) {
+			clearTimeout(autoRespawnTimer);
+			autoRespawnTimer = null;
+		}
+	}
+
+	function scheduleAutoRespawn() {
+		if (autoRespawning || respawning || remoteWsBlocked) return;
+		if (!visible) return;
+		const now = Date.now();
+		autoRespawnHistory = autoRespawnHistory.filter((ts) => now - ts < AUTO_RESPAWN_WINDOW_MS);
+		if (autoRespawnHistory.length >= AUTO_RESPAWN_MAX_IN_WINDOW) {
+			autoRespawnFailed = true;
+			return;
+		}
+		autoRespawning = true;
+		autoRespawnFailed = false;
+		clearAutoRespawnTimer();
+		autoRespawnTimer = setTimeout(() => {
+			autoRespawnTimer = null;
+			void runAutoRespawn();
+		}, 180);
+	}
+
+	async function runAutoRespawn() {
+		if (respawning || remoteWsBlocked || !lattice.hasPane(pane.id)) {
+			autoRespawning = false;
+			return;
+		}
+		autoRespawnHistory = [...autoRespawnHistory, Date.now()];
+		try {
+			const ok = await lattice.respawnPane(pane.id, { auto: true });
+			if (ok) {
+				paneEnded = false;
+				autoRespawnFailed = false;
+			} else {
+				autoRespawnFailed = true;
+			}
+		} catch {
+			autoRespawnFailed = true;
+		} finally {
+			autoRespawning = false;
+		}
+	}
+
+	// If a background tab's shell exited while hidden, auto-restart it seamlessly the moment it becomes visible.
+	$effect(() => {
+		if (visible && paneEnded && !autoRespawning && !autoRespawnFailed && !remoteWsBlocked) {
+			scheduleAutoRespawn();
+		}
+		return () => {
+			if (!visible) clearAutoRespawnTimer();
+		};
+	});
+
 	async function handleRespawnShell() {
 		if (respawning) return;
+		clearAutoRespawnTimer();
 		respawning = true;
+		autoRespawning = false;
+		autoRespawnFailed = false;
+		autoRespawnHistory = [];
 		try {
 			await lattice.respawnPane(pane.id);
 			paneEnded = false;
 		} catch (err) {
+			autoRespawnFailed = true;
 			lattice.showToast(err instanceof Error ? err.message : 'Failed to restart shell');
 		} finally {
 			respawning = false;
@@ -1598,14 +1915,14 @@
 	data-terminal-ws-state={wsState}
 	data-last-copied={lastAutoCopied}
 >
-	{#if paneEnded}
+	{#if paneEnded && !autoRespawning && autoRespawnFailed}
 		<div
 			data-pane-ended-bar
 			class="mb-1 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] {lattice.theme === 'light'
 				? 'border-border-strong bg-elevated text-ink'
 				: 'border-border-strong bg-elevated text-ink'}"
 		>
-			<span class="truncate text-ink-muted">Shell process exited — session is no longer running.</span>
+			<span class="truncate text-ink-muted">Shell process exited — auto-restart paused.</span>
 			<button
 				type="button"
 				disabled={respawning}
@@ -1697,6 +2014,36 @@
 			aria-label="Interactive terminal"
 		></div>
 
+		{#if scrolledUp && visible && !pasteSheetOpen && selectOverlayText === null}
+			<button
+				type="button"
+				{@attach claimJumpTouchStart}
+				data-terminal-jump-bottom
+				aria-label="Jump to bottom"
+				title="Jump to bottom"
+				onpointerdown={(e) => e.preventDefault()}
+				ontouchend={(e) => {
+					const touch = e.changedTouches[0];
+					if (touch) {
+						const rect = e.currentTarget.getBoundingClientRect();
+						if (
+							touch.clientX < rect.left ||
+							touch.clientX > rect.right ||
+							touch.clientY < rect.top ||
+							touch.clientY > rect.bottom
+						) {
+							return;
+						}
+					}
+					handleJumpToBottom('touch');
+				}}
+				onclick={() => handleJumpToBottom('click')}
+				class="lattice-jump-bottom absolute right-2.5 bottom-2.5 z-20 flex h-11 w-11 touch-manipulation items-center justify-center rounded-full backdrop-blur-md transition-transform active:scale-95 md:h-9 md:w-9"
+			>
+				<ArrowDown class="h-[18px] w-[18px]" strokeWidth={2.25} aria-hidden="true" />
+			</button>
+		{/if}
+
 		{#if draggingFiles}
 			<div
 				class="pointer-events-none absolute inset-3 z-20 flex items-center justify-center rounded-xl border border-dashed border-ink-muted/60 bg-canvas/85 backdrop-blur-xs"
@@ -1778,7 +2125,48 @@
 		{/if}
 	</div>
 
-	{#if lattice.isMobile && visible && focused}
+	{#if latticeSettings.data.showQuickReplies && latticeSettings.data.quickReplies.length > 0 && visible && focused}
+		<div
+			data-quick-replies-bar
+			class="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-border-subtle bg-panel/85 px-2.5 py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+		>
+			{#each latticeSettings.data.quickReplies as reply, idx (idx)}
+				<button
+					type="button"
+					onclick={() => sendQuickReply(reply)}
+					data-quick-reply-chip={reply}
+					class="shrink-0 rounded-full border border-border-strong bg-canvas px-2.5 py-0.5 text-[11px] font-medium text-ink-muted transition-colors hover:border-ink-muted hover:bg-hover hover:text-ink"
+				>
+					{reply}
+				</button>
+			{/each}
+		</div>
+	{/if}
+
+	{#if latticeSettings.data.terminalInputMode === 'line' && visible && focused}
+		<form
+			onsubmit={submitLineInput}
+			data-terminal-line-input
+			class="flex shrink-0 items-center gap-1.5 border-t border-border-subtle bg-panel/95 px-2.5 py-1.5"
+		>
+			<input
+				type="text"
+				bind:value={lineInputText}
+				onkeydown={handleLineInputKeydown}
+				placeholder="Type command or message… (Enter to send, ↑/↓ history)"
+				data-terminal-line-field
+				class="h-8 min-w-0 flex-1 rounded-md border border-border-strong bg-canvas px-2.5 font-mono text-xs text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
+			/>
+			<button
+				type="submit"
+				class="h-8 shrink-0 rounded-md border border-border-strong bg-elevated px-3 text-xs font-medium text-ink hover:bg-hover"
+			>
+				Send
+			</button>
+		</form>
+	{/if}
+
+	{#if lattice.isMobile && visible && focused && !latticeSettings.data.terminalFoldKeyBar}
 		<MobileKeyBar
 			latch={modifierLatch}
 			keyboardOpen={softKeyboardOpen}

@@ -8,6 +8,7 @@
 		PowerOff,
 		RefreshCw,
 		Server,
+		ShieldCheck,
 		Trash2,
 		X
 	} from 'lucide-svelte';
@@ -15,9 +16,25 @@
 	import { DEFAULT_LATTICE_PORT } from '$lib/ports';
 	import { copyToClipboard } from '$lib/terminal/clipboard';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import MtlsConnectionSection from './MtlsConnectionSection.svelte';
+
+	interface MachinePolicySummary {
+		online: boolean;
+		enabledCount: number | null;
+		totalCount: number;
+		disabledLabels: string[];
+	}
 
 	let status = $state<ComputerStatus | null>(null);
 	let hostTailcat = $state<HostTailcatStatus | null>(null);
+	let policySummary = $state<MachinePolicySummary | null>(null);
+	let policySummaryLoading = $state(false);
+	let policySummarySeq = 0;
+	let policyOffCount = $derived(
+		policySummary && policySummary.online && policySummary.enabledCount != null
+			? Math.max(0, policySummary.totalCount - policySummary.enabledCount)
+			: 0
+	);
 	let loading = $state(false);
 	let error = $state('');
 	let editing = $state(false);
@@ -25,8 +42,154 @@
 	let editLabel = $state('');
 	let editTarget = $state('');
 	let busyAction = $state(false);
+	let mtlsSaving = $state(false);
 	let handshakeBusy = $state(false);
 	let handshakeError = $state('');
+
+	let mtlsEnabled = $state(false);
+	let mtlsPort = $state('');
+	let mtlsServerName = $state('');
+	let mtlsFingerprint = $state('');
+	let mtlsCaPem = $state('');
+	let mtlsCertPem = $state('');
+	let mtlsKeyPem = $state('');
+	let mtlsClearCerts = $state(false);
+	let mtlsTouched = $state(false);
+
+	let savedMtlsEnabled = $derived(
+		Boolean(status?.mtls ?? lattice.managingComputer?.mtls ?? false)
+	);
+	let savedMtlsRequired = $derived(
+		Boolean(status?.mtls_required ?? lattice.managingComputer?.mtlsRequired ?? false)
+	);
+	let savedMtlsFallbackActive = $derived(
+		Boolean(
+			status?.mtls_fallback_active ??
+				status?.encryption?.fallback_active ??
+				lattice.managingComputer?.mtlsFallbackActive ??
+				false
+		)
+	);
+	let savedMtlsFallbackReason = $derived(
+		status?.mtls_fallback_reason ??
+			status?.encryption?.fallback_reason ??
+			lattice.managingComputer?.mtlsFallbackReason ??
+			null
+	);
+	let savedMtlsPort = $derived(
+		status?.mtls_port ?? lattice.managingComputer?.mtlsPort ?? null
+	);
+	let savedMtlsServerName = $derived(
+		status?.mtls_server_name ?? lattice.managingComputer?.mtlsServerName ?? ''
+	);
+	let savedMtlsFingerprint = $derived(
+		status?.mtls_fingerprint ?? lattice.managingComputer?.mtlsFingerprint ?? ''
+	);
+	let savedHasCustomCerts = $derived(
+		Boolean(status?.mtls_has_custom_certs ?? lattice.managingComputer?.mtlsHasCustomCerts ?? false)
+	);
+	let savedCaFingerprint = $derived(
+		status?.mtls_ca_fingerprint ?? lattice.managingComputer?.mtlsCaFingerprint ?? null
+	);
+	let savedCertFingerprint = $derived(
+		status?.mtls_cert_fingerprint ?? lattice.managingComputer?.mtlsCertFingerprint ?? null
+	);
+	let savedCertSubject = $derived(
+		status?.mtls_cert_subject ?? lattice.managingComputer?.mtlsCertSubject ?? null
+	);
+	let savedCertNotAfter = $derived(
+		status?.mtls_cert_not_after ?? lattice.managingComputer?.mtlsCertNotAfter ?? null
+	);
+	let mtlsUploadedCount = $derived(
+		[mtlsCaPem, mtlsCertPem, mtlsKeyPem].filter((v) => v.trim().length > 0).length
+	);
+	let mtlsDirty = $derived.by(() => {
+		const comp = lattice.managingComputer;
+		if (!comp) return false;
+		if (mtlsEnabled !== savedMtlsEnabled) return true;
+		if (mtlsUploadedCount > 0 || mtlsClearCerts) return true;
+		const savedPortStr = savedMtlsPort != null ? String(savedMtlsPort) : '';
+		if (mtlsPort.trim() !== savedPortStr) return true;
+		if (!comp.isLocal) {
+			if (mtlsServerName.trim() !== (savedMtlsServerName || '')) return true;
+			if (mtlsFingerprint.trim() !== (savedMtlsFingerprint || '')) return true;
+		}
+		return false;
+	});
+
+	function syncMtlsDraftFromSource(src: {
+		mtls?: boolean;
+		mtls_port?: number | null;
+		mtls_server_name?: string | null;
+		mtls_fingerprint?: string | null;
+	}) {
+		mtlsEnabled = Boolean(src.mtls);
+		mtlsPort = src.mtls_port != null ? String(src.mtls_port) : '';
+		mtlsServerName = src.mtls_server_name ?? '';
+		mtlsFingerprint = src.mtls_fingerprint ?? '';
+		mtlsCaPem = '';
+		mtlsCertPem = '';
+		mtlsKeyPem = '';
+		mtlsClearCerts = false;
+		mtlsTouched = false;
+	}
+
+	async function loadPolicySummary(computerId: string) {
+		const seq = ++policySummarySeq;
+		const nodeId = computerId === 'local' ? 'local' : computerId;
+		policySummaryLoading = true;
+		try {
+			const res = await fetch(`/api/policy/overview?node=${encodeURIComponent(nodeId)}`, {
+				cache: 'no-store'
+			});
+			const body = (await res.json().catch(() => ({}))) as {
+				nodes?: Array<{
+					id: string;
+					online: boolean;
+					enabled_count: number | null;
+					total_count: number;
+					entries?: Array<{ key?: string; label?: string; enabled?: boolean }>;
+				}>;
+			};
+			if (seq !== policySummarySeq) return;
+			const node = Array.isArray(body.nodes)
+				? body.nodes.find((n) => n.id === nodeId) ?? body.nodes[0] ?? null
+				: null;
+			if (!res.ok || !node) {
+				policySummary = null;
+				return;
+			}
+			const disabledLabels = Array.isArray(node.entries)
+				? node.entries
+						.filter((e) => e && e.enabled === false)
+						.map((e) => String(e.label || e.key || ''))
+						.filter(Boolean)
+				: [];
+			policySummary = {
+				online: Boolean(node.online),
+				enabledCount: typeof node.enabled_count === 'number' ? node.enabled_count : null,
+				totalCount: typeof node.total_count === 'number' ? node.total_count : 12,
+				disabledLabels
+			};
+		} catch {
+			if (seq === policySummarySeq) policySummary = null;
+		} finally {
+			if (seq === policySummarySeq) policySummaryLoading = false;
+		}
+	}
+
+	function openPoliciesForComputer(computerId: string, isLocal: boolean) {
+		const nodeId = isLocal ? 'local' : computerId;
+		try {
+			if (typeof sessionStorage !== 'undefined') {
+				sessionStorage.setItem('lattice:mesh-policy-node', nodeId);
+			}
+		} catch {
+			/* ignore storage errors */
+		}
+		lattice.closeMachineModal();
+		lattice.openSettings('mesh-policies');
+	}
 
 	async function loadStatus(computerId: string) {
 		loading = true;
@@ -36,6 +199,9 @@
 			status = res;
 			if (computerId === 'local' && res.host_tailcat) {
 				hostTailcat = res.host_tailcat;
+			}
+			if (!mtlsTouched) {
+				syncMtlsDraftFromSource(res);
 			}
 		} catch (err) {
 			status = null;
@@ -54,8 +220,86 @@
 		editTarget = comp.tunnelId;
 		status = null;
 		hostTailcat = null;
+		policySummary = null;
 		handshakeError = '';
+		syncMtlsDraftFromSource({
+			mtls: comp.mtls,
+			mtls_port: comp.mtlsPort ?? null,
+			mtls_server_name: comp.mtlsServerName ?? null,
+			mtls_fingerprint: comp.mtlsFingerprint ?? null
+		});
 		void loadStatus(comp.id);
+		void loadPolicySummary(comp.isLocal ? 'local' : comp.id);
+	}
+
+	async function handleMtlsToggle(next: boolean) {
+		const comp = lattice.managingComputer;
+		if (!comp) return;
+		mtlsTouched = true;
+		// When turning OFF a machine that previously had mTLS enabled, persist immediately
+		// so the toggle behaves cleanly as a direct on/off control.
+		if (!next && savedMtlsEnabled) {
+			mtlsSaving = true;
+			try {
+				await lattice.updateComputerConnection(comp.id, { mtls: false });
+				mtlsTouched = false;
+				await loadStatus(comp.id);
+			} catch (err) {
+				mtlsEnabled = true;
+				lattice.showToast(err instanceof Error ? err.message : 'Could not disable mTLS');
+			} finally {
+				mtlsSaving = false;
+			}
+		}
+	}
+
+	async function handleSaveMtls() {
+		const comp = lattice.managingComputer;
+		if (!comp || mtlsSaving) return;
+		if (mtlsUploadedCount > 0 && mtlsUploadedCount < 3) {
+			lattice.showToast('Upload all 3 PEM files (CA, client cert, client key) or clear partial files');
+			return;
+		}
+		const trimmedPort = mtlsPort.trim();
+		const parsedPort = trimmedPort ? Number(trimmedPort) : null;
+		if (
+			trimmedPort &&
+			(!Number.isInteger(parsedPort) || (parsedPort as number) < 1024 || (parsedPort as number) > 65535 || parsedPort === 22)
+		) {
+			lattice.showToast('mTLS port must be between 1024 and 65535 (not 22)');
+			return;
+		}
+		mtlsSaving = true;
+		try {
+			const patch: Parameters<typeof lattice.updateComputerConnection>[1] = {
+				mtls: mtlsEnabled,
+				mtls_port: parsedPort
+			};
+			if (!comp.isLocal) {
+				patch.mtls_server_name = mtlsServerName.trim() || null;
+				patch.mtls_fingerprint = mtlsFingerprint.trim() || null;
+			}
+			if (mtlsUploadedCount === 3) {
+				patch.mtls_certs = {
+					ca_pem: mtlsCaPem,
+					cert_pem: mtlsCertPem,
+					key_pem: mtlsKeyPem
+				};
+			} else if (mtlsClearCerts) {
+				patch.mtls_clear_certs = true;
+			}
+			await lattice.updateComputerConnection(comp.id, patch);
+			mtlsTouched = false;
+			mtlsCaPem = '';
+			mtlsCertPem = '';
+			mtlsKeyPem = '';
+			mtlsClearCerts = false;
+			await loadStatus(comp.id);
+		} catch (err) {
+			lattice.showToast(err instanceof Error ? err.message : 'Could not save mTLS settings');
+		} finally {
+			mtlsSaving = false;
+		}
 	}
 
 	function focusNameInput(el: HTMLInputElement) {
@@ -189,7 +433,7 @@
 			data-modal-backdrop
 			class="fixed inset-0 bg-black/70"
 		></button>
-		<div class="relative z-10 w-full max-w-md rounded-lg border border-border-strong bg-panel shadow-2xl">
+		<div class="relative z-10 max-h-[90vh] w-full max-w-md overflow-y-auto rounded-lg border border-border-strong bg-panel shadow-2xl">
 			<div class="flex items-center justify-between gap-2 border-b border-border-subtle px-4 py-3">
 				<div class="flex min-w-0 flex-1 items-center gap-2">
 					{#if comp.isLocal}
@@ -293,8 +537,39 @@
 
 					<div class="flex items-center justify-between gap-2">
 						<span class="text-ink-dim">Method</span>
-						<span class="font-mono text-ink-muted">{hoverVia}</span>
+						<div class="flex items-center gap-1.5">
+							<span class="font-mono text-ink-muted">{hoverVia}</span>
+							{#if savedMtlsFallbackActive}
+								<span
+									data-machine-mtls-fallback-badge
+									title={savedMtlsFallbackReason
+										? `mTLS handshake failed (${savedMtlsFallbackReason}); running safely over primary ${comp.mode === 'ssh' ? 'SSH' : 'Tailcat'} transport`
+										: `mTLS handshake failed; running safely over primary ${comp.mode === 'ssh' ? 'SSH' : 'Tailcat'} transport`}
+									class="inline-flex items-center gap-1 rounded border border-status-warn/50 bg-status-warn/15 px-1.5 py-0.2 font-mono text-[10px] font-medium text-status-warn"
+								>
+									mTLS fallback · primary only
+								</span>
+							{/if}
+						</div>
 					</div>
+
+					{#if savedMtlsFallbackActive}
+						<div
+							data-machine-mtls-fallback-banner
+							class="rounded border border-status-warn/40 bg-status-warn/10 px-2.5 py-2 text-[11px] leading-relaxed text-ink"
+							role="status"
+						>
+							<div class="font-medium text-status-warn">mTLS fallback · primary only</div>
+							<p class="mt-0.5 text-[10.5px] text-ink-muted">
+								Primary {comp.mode === 'ssh' ? 'SSH tunnel' : 'Tailcat WireGuard'} transport is active so communication is uninterrupted.
+								{#if savedMtlsFallbackReason}
+									<span class="mt-0.5 block font-mono text-[10px] text-ink-dim">
+										TLS reason: {savedMtlsFallbackReason}
+									</span>
+								{/if}
+							</p>
+						</div>
+					{/if}
 
 					{#if status?.local_port}
 						<div class="flex items-center justify-between gap-2">
@@ -323,6 +598,59 @@
 						</div>
 					{/if}
 
+					{#if !comp.isLocal}
+						<div class="h-px bg-border-subtle"></div>
+						<div class="flex items-center justify-between gap-3">
+							<div class="min-w-0">
+								<div class="text-xs font-medium text-ink">Keep permanently (never auto-remove)</div>
+								<div class="text-[10.5px] text-ink-dim">
+									{#if comp.neverAutoRemove}
+										Protected — stays tracked even if powered off for weeks.
+									{:else if lattice.networkSettings?.auto_remove_offline_enabled === false}
+										Global auto-cleanup is currently disabled.
+									{:else}
+										Auto-removes after {lattice.networkSettings?.auto_remove_offline_hours ?? 96}h offline.
+									{/if}
+								</div>
+							</div>
+							<button
+								type="button"
+								role="switch"
+								aria-checked={Boolean(comp.neverAutoRemove)}
+								aria-label="Keep permanently (never auto-remove)"
+								disabled={busyAction}
+								data-machine-never-remove-toggle
+								onclick={async () => {
+									if (busyAction) return;
+									busyAction = true;
+									try {
+										const next = !comp.neverAutoRemove;
+										await lattice.updateComputerConnection(comp.id, { never_auto_remove: next });
+										lattice.showToast(
+											next
+												? `${comp.label} pinned (never auto-removed)`
+												: `${comp.label} uses global offline auto-remove`
+										);
+										await loadStatus(comp.id);
+									} catch (err) {
+										lattice.showToast(err instanceof Error ? err.message : 'could not update machine');
+									} finally {
+										busyAction = false;
+									}
+								}}
+								class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 {comp.neverAutoRemove
+									? 'border-ink bg-ink'
+									: 'border-border-strong bg-panel'}"
+							>
+								<span
+									class="inline-block h-3.5 w-3.5 rounded-full transition-transform {comp.neverAutoRemove
+										? 'translate-x-4 bg-canvas'
+										: 'translate-x-0.5 bg-ink-dim'}"
+								></span>
+							</button>
+						</div>
+					{/if}
+
 					<div class="h-px bg-border-subtle"></div>
 
 					<div class="flex items-center justify-between gap-2">
@@ -339,29 +667,29 @@
 									Checking…
 								</span>
 							{:else if error}
-								<span class="font-mono text-[11px] text-red-400">{error}</span>
+								<span class="font-mono text-[11px] text-status-err">{error}</span>
 							{:else if status?.reachable && status?.daemon_ok}
 								<span
-									class="flex items-center gap-1.5 font-mono text-[11px] text-emerald-400"
+									class="flex items-center gap-1.5 font-mono text-[11px] text-status-ok"
 									data-machine-live-status="connected"
 								>
-									<span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+									<span class="h-1.5 w-1.5 rounded-full bg-status-ok"></span>
 									Connected{status.latency_ms != null ? ` · ${status.latency_ms}ms` : ''}
 								</span>
 							{:else if status?.reachable}
 								<span
-									class="flex items-center gap-1.5 font-mono text-[11px] text-amber-300"
+									class="flex items-center gap-1.5 font-mono text-[11px] text-status-warn"
 									data-machine-live-status="daemon-offline"
 								>
-									<span class="h-1.5 w-1.5 rounded-full bg-amber-300"></span>
+									<span class="h-1.5 w-1.5 rounded-full bg-status-warn"></span>
 									Bridge up · daemon offline
 								</span>
 							{:else}
 								<span
-									class="flex items-center gap-1.5 font-mono text-[11px] text-red-400"
+									class="flex items-center gap-1.5 font-mono text-[11px] text-status-err"
 									data-machine-live-status="offline"
 								>
-									<span class="h-1.5 w-1.5 rounded-full bg-red-400"></span>
+									<span class="h-1.5 w-1.5 rounded-full bg-status-err"></span>
 									Unreachable
 								</span>
 							{/if}
@@ -371,6 +699,7 @@
 								onclick={async () => {
 									await lattice.reconnectMachine(comp.id);
 									await loadStatus(comp.id);
+									await loadPolicySummary(comp.isLocal ? 'local' : comp.id);
 								}}
 								disabled={loading || handshakeBusy}
 								data-machine-reconnect
@@ -383,10 +712,106 @@
 							</button>
 						</div>
 					</div>
+
+					<div class="h-px bg-border-subtle"></div>
+
+					<!-- Read-only Mesh RBAC policy summary & jump to inspector -->
+					<div class="flex items-center justify-between gap-2">
+						<div class="flex min-w-0 items-center gap-1.5">
+							<ShieldCheck class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
+							<span class="text-ink-dim">Mesh policies</span>
+							{#if policySummaryLoading && !policySummary}
+								<span class="font-mono text-[10.5px] text-ink-dim">Checking…</span>
+							{:else if policySummary && policySummary.online && policySummary.enabledCount != null}
+								<span
+									data-machine-policy-badge
+									title={policyOffCount > 0 && policySummary.disabledLabels.length > 0
+										? `Disabled on ${comp.label}: ${policySummary.disabledLabels.join(', ')}`
+										: `All ${policySummary.totalCount} remote mesh features enabled`}
+									class="rounded border px-1.5 py-0.2 font-mono text-[10px] font-medium {policyOffCount > 0
+										? 'border-status-warn/50 bg-status-warn/15 text-status-warn'
+										: 'border-border-subtle bg-panel text-ink-muted'}"
+								>
+									{policyOffCount > 0
+										? `${policyOffCount} OFF`
+										: `${policySummary.enabledCount}/${policySummary.totalCount} ON`}
+								</span>
+							{:else}
+								<span data-machine-policy-badge class="font-mono text-[10.5px] text-ink-dim">
+									Unavailable
+								</span>
+							{/if}
+						</div>
+						<button
+							type="button"
+							onclick={() => openPoliciesForComputer(comp.id, comp.isLocal)}
+							data-machine-view-policies
+							class="flex h-6 shrink-0 items-center gap-1 rounded border border-border-subtle bg-panel px-2 text-[10.5px] text-ink-muted hover:bg-hover hover:text-ink"
+						>
+							<span>View Mesh Policies</span>
+						</button>
+					</div>
+				</div>
+
+				<!-- Per-machine / local host mTLS toggle, cert uploads & live handshake test -->
+				<div class="flex flex-col gap-2">
+					<MtlsConnectionSection
+						bind:enabled={mtlsEnabled}
+						bind:mtlsPort
+						bind:serverName={mtlsServerName}
+						bind:fingerprint={mtlsFingerprint}
+						bind:caPem={mtlsCaPem}
+						bind:certPem={mtlsCertPem}
+						bind:keyPem={mtlsKeyPem}
+						bind:clearCerts={mtlsClearCerts}
+						hasSavedCustomCerts={savedHasCustomCerts}
+						savedCaFingerprint={savedCaFingerprint}
+						savedCertFingerprint={savedCertFingerprint}
+						savedCertSubject={savedCertSubject}
+						savedCertNotAfter={savedCertNotAfter}
+						machineId={comp.isLocal ? 'local' : comp.id}
+						isLocal={comp.isLocal}
+						required={savedMtlsRequired}
+						disabled={busyAction || mtlsSaving}
+						onToggle={handleMtlsToggle}
+					/>
+					{#if mtlsEnabled && mtlsDirty}
+						<div class="flex items-center justify-end gap-2">
+							<button
+								type="button"
+								disabled={mtlsSaving}
+								onclick={() =>
+									syncMtlsDraftFromSource({
+										mtls: savedMtlsEnabled,
+										mtls_port: savedMtlsPort,
+										mtls_server_name: savedMtlsServerName,
+										mtls_fingerprint: savedMtlsFingerprint
+									})}
+								class="h-7 rounded border border-border-subtle px-2.5 text-xs text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-40"
+							>
+								Reset
+							</button>
+							<button
+								type="button"
+								disabled={mtlsSaving || (mtlsUploadedCount > 0 && mtlsUploadedCount < 3)}
+								data-mtls-save-btn
+								onclick={() => void handleSaveMtls()}
+								class="inline-flex h-7 items-center gap-1 rounded border border-border-strong bg-elevated px-3 text-xs font-medium text-ink hover:bg-hover disabled:opacity-40"
+							>
+								{#if mtlsSaving}
+									<Loader2 class="h-3 w-3 animate-spin" />
+									<span>Saving…</span>
+								{:else}
+									<Check class="h-3.5 w-3.5" />
+									<span>Save mTLS</span>
+								{/if}
+							</button>
+						</div>
+					{/if}
 				</div>
 
 				{#if handshakeError}
-					<p class="rounded bg-red-500/10 px-2.5 py-2 text-[11px] text-red-300" role="alert">
+					<p class="rounded border border-status-err/35 bg-status-err/12 px-2.5 py-2 text-[11px] text-status-err" role="alert">
 						{handshakeError}
 					</p>
 				{/if}
@@ -463,7 +888,7 @@
 								type="button"
 								onclick={handleRemove}
 								disabled={busyAction}
-								class="flex h-8 items-center gap-1.5 rounded border border-red-500/30 bg-red-500/10 px-2.5 text-xs text-red-300 hover:bg-red-500/20 disabled:opacity-40"
+								class="flex h-8 items-center gap-1.5 rounded border border-status-err/40 bg-status-err/12 px-2.5 text-xs text-status-err hover:bg-status-err/20 disabled:opacity-40"
 								data-machine-remove
 							>
 								<Trash2 class="h-3 w-3" />
@@ -490,7 +915,7 @@
 									disabled={handshakeBusy}
 									onclick={() => void handleDisconnectTailcat()}
 									data-tailcat-stop
-									class="flex h-8 items-center gap-1.5 rounded border border-red-500/30 bg-red-500/10 px-2.5 text-xs text-red-400 hover:bg-red-500/20 disabled:opacity-40"
+									class="flex h-8 items-center gap-1.5 rounded border border-status-err/40 bg-status-err/12 px-2.5 text-xs text-status-err hover:bg-status-err/20 disabled:opacity-40"
 								>
 									<PowerOff class="h-3 w-3" />
 									Disconnect

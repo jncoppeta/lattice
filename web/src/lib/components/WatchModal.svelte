@@ -143,10 +143,10 @@
 
 	function statusDotClass(w: WatchRecord): string {
 		if (w.status === 'running') {
-			return lattice.watchesGlobalEnabled ? 'bg-emerald-500' : 'bg-ink-dim';
+			return lattice.watchesGlobalEnabled ? 'bg-status-ok' : 'bg-ink-dim';
 		}
 		if (w.status === 'paused') return 'bg-ink-muted';
-		if (w.status === 'expired') return 'bg-red-500';
+		if (w.status === 'expired') return 'bg-status-err';
 		return 'bg-border-strong';
 	}
 </script>
@@ -182,7 +182,7 @@
 					onclick={() => void lattice.setWatchesGlobal(!lattice.watchesGlobalEnabled)}
 					data-watch-global-toggle
 					class="inline-flex h-7 items-center gap-1.5 rounded border px-2 text-[11px] font-medium transition-colors {lattice.watchesGlobalEnabled
-						? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/15'
+						? 'border-status-ok/40 bg-status-ok/12 text-status-ok hover:bg-status-ok/18'
 						: 'border-border-strong bg-elevated text-ink-muted hover:text-ink'}"
 					title="Master switch for all timed loops"
 				>
@@ -234,7 +234,7 @@
 						void lattice.removeAllWatches();
 					}}
 					data-watch-delete-all
-					class="inline-flex h-6 items-center gap-1 rounded border border-border-strong bg-elevated px-2 text-[11px] font-medium text-ink-muted transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-400"
+					class="inline-flex h-6 items-center gap-1 rounded border border-border-strong bg-elevated px-2 text-[11px] font-medium text-ink-muted transition-colors hover:border-status-err/45 hover:bg-status-err/12 hover:text-status-err"
 					title="Delete all timed watches and loops"
 				>
 					<Trash2 class="h-3 w-3" />
@@ -293,7 +293,7 @@
 											onclick={() => void lattice.toggleWatch(w.id)}
 											data-watch-toggle={w.id}
 											class="inline-flex h-6 items-center gap-1 rounded border px-2 text-[10.5px] font-medium transition-colors {w.status === 'running'
-												? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/15'
+												? 'border-status-ok/40 bg-status-ok/12 text-status-ok hover:bg-status-ok/18'
 												: 'border-border-strong bg-elevated text-ink-muted hover:text-ink'}"
 											title={w.status === 'running' ? 'Turn loop OFF (pause)' : 'Turn loop ON'}
 										>
@@ -330,7 +330,7 @@
 											<button
 												type="button"
 												onclick={() => void lattice.stopWatch(w.id)}
-												class="flex h-6 w-6 items-center justify-center rounded border border-border-subtle text-ink-dim hover:bg-hover hover:text-red-400"
+												class="flex h-6 w-6 items-center justify-center rounded border border-border-subtle text-ink-dim hover:bg-hover hover:text-status-err"
 												title="Stop watch"
 											>
 												<Square class="h-3 w-3" />
@@ -339,7 +339,7 @@
 											<button
 												type="button"
 												onclick={() => void lattice.removeWatch(w.id)}
-												class="flex h-6 w-6 items-center justify-center rounded border border-border-subtle text-ink-dim hover:bg-hover hover:text-red-400"
+												class="flex h-6 w-6 items-center justify-center rounded border border-border-subtle text-ink-dim hover:bg-hover hover:text-status-err"
 												title="Remove entry"
 											>
 												<Trash2 class="h-3 w-3" />
@@ -533,7 +533,7 @@
 					</div>
 
 					{#if errText}
-						<div class="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-400">
+						<div class="rounded border border-status-err/40 bg-status-err/12 px-2.5 py-1.5 text-xs text-status-err">
 							{errText}
 						</div>
 					{/if}

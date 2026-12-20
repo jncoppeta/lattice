@@ -119,3 +119,65 @@ export function isBlockedByTailcat(allMachines, sshMachine) {
 	);
 	return findHostConflict(tailcats, sshMachine) !== null;
 }
+
+/**
+ * Pure evaluator for automatic cleanup of long-disconnected remote machines.
+ *
+ * Rules:
+ *  - Default policy: enabled = true, threshold = 96 hours (4 days).
+ *  - Connected machines always clear `disconnected_since` back to null.
+ *  - Machines with `never_auto_remove === true` are ALWAYS preserved (e.g. a laptop powered off for a week).
+ *  - When `auto_remove_offline_enabled === false`, no machines are ever removed.
+ *  - Otherwise, any machine disconnected for >= `auto_remove_offline_hours * 3_600_000` ms is returned in `removed`.
+ */
+export function evaluateOfflineMachineCleanup(
+	machines,
+	runtimeStates = {},
+	{ auto_remove_offline_enabled = true, auto_remove_offline_hours = 96 } = {},
+	nowMs = Date.now()
+) {
+	const enabled = Boolean(auto_remove_offline_enabled)
+	const hours = Number(auto_remove_offline_hours)
+	const cutoffMs = enabled && Number.isFinite(hours) && hours > 0 ? hours * 3_600_000 : null
+	const kept = []
+	const removed = []
+	let mutated = false
+
+	for (const item of machines || []) {
+		if (!item || !item.id) continue
+		const rt = runtimeStates[item.id]
+		const status = rt?.status || 'reconnecting'
+		const isConnected = status === 'connected'
+		let nextItem = item
+
+		if (isConnected) {
+			if (item.disconnected_since) {
+				nextItem = { ...item, disconnected_since: null }
+				mutated = true
+			}
+			kept.push(nextItem)
+			continue
+		}
+
+		// Disconnected (`offline`, `reconnecting`, or `degraded` with no live link)
+		let disconnectedSince = Number(item.disconnected_since)
+		if (!Number.isFinite(disconnectedSince) || disconnectedSince <= 0) {
+			// Seed from last_seen_at if available, otherwise start the clock now so newly upgraded
+			// or freshly added offline machines never vanish unexpectedly on first boot.
+			const rtSeen = Number(rt?.last_seen_at)
+			disconnectedSince = Number.isFinite(rtSeen) && rtSeen > 0 ? rtSeen : nowMs
+			nextItem = { ...item, disconnected_since: disconnectedSince }
+			mutated = true
+		}
+
+		const pinned = Boolean(nextItem.never_auto_remove)
+		if (!pinned && cutoffMs !== null && nowMs - disconnectedSince >= cutoffMs) {
+			removed.push(nextItem)
+			mutated = true
+			continue
+		}
+		kept.push(nextItem)
+	}
+
+	return { kept, removed, mutated }
+}

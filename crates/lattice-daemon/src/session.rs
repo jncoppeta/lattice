@@ -5,10 +5,12 @@
 //! respawned in its saved working directory and its last screen is painted back
 //! into the terminal emulator.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,29 +69,102 @@ impl SessionDoc {
     }
 }
 
+#[derive(Clone)]
+struct CachedSession {
+    mtime: Option<SystemTime>,
+    len: u64,
+    ino: u64,
+    doc: SessionDoc,
+}
+
+fn session_cache() -> &'static Mutex<HashMap<PathBuf, CachedSession>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_captured_output_ms() -> &'static Mutex<HashMap<(PathBuf, String), i64>> {
+    static MAP: OnceLock<Mutex<HashMap<(PathBuf, String), i64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn session_path(data_dir: &Path) -> PathBuf {
     data_dir.join("session.json")
 }
 
 pub fn load(data_dir: &Path) -> SessionDoc {
     let path = session_path(data_dir);
+    let Ok(meta) = fs::metadata(&path) else {
+        if let Ok(mut guard) = session_cache().lock() {
+            guard.remove(&path);
+        }
+        return SessionDoc::empty();
+    };
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    let ino = meta.ino();
+    if mtime.is_some()
+        && let Ok(guard) = session_cache().lock()
+        && let Some(cached) = guard.get(&path)
+        && cached.mtime == mtime
+        && cached.len == len
+        && cached.ino == ino
+    {
+        return cached.doc.clone();
+    }
     let Ok(text) = fs::read_to_string(&path) else {
         return SessionDoc::empty();
     };
-    serde_json::from_str(&text).unwrap_or_else(|_| SessionDoc::empty())
+    let doc: SessionDoc = serde_json::from_str(&text).unwrap_or_else(|_| SessionDoc::empty());
+    if let Ok(mut guard) = session_cache().lock() {
+        guard.insert(
+            path,
+            CachedSession {
+                mtime,
+                len,
+                ino,
+                doc: doc.clone(),
+            },
+        );
+    }
+    doc
 }
 
-pub fn save(data_dir: &Path, doc: &SessionDoc) {
+fn save_internal(data_dir: &Path, doc: &SessionDoc, sync_disk: bool) {
+    use std::os::unix::fs::OpenOptionsExt;
     let _ = fs::create_dir_all(data_dir);
     let path = session_path(data_dir);
     let text = serde_json::to_string_pretty(doc).unwrap_or_else(|_| "{}".into());
-    let tmp = path.with_extension("json.tmp");
-    if let Ok(mut file) = fs::File::create(&tmp) {
+    let tmp = data_dir.join(format!(".session.json.tmp.{}", uuid::Uuid::new_v4().simple()));
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+    {
         let _ = file.write_all(text.as_bytes());
-        let _ = file.sync_all();
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        if sync_disk {
+            let _ = file.sync_all();
+        }
         let _ = fs::rename(&tmp, &path);
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        if let Ok(meta) = fs::metadata(&path)
+            && let Ok(mut guard) = session_cache().lock()
+        {
+            guard.insert(
+                path,
+                CachedSession {
+                    mtime: meta.modified().ok(),
+                    len: meta.len(),
+                    ino: meta.ino(),
+                    doc: doc.clone(),
+                },
+            );
+        }
     }
+}
+
+pub fn save(data_dir: &Path, doc: &SessionDoc) {
+    save_internal(data_dir, doc, true);
 }
 
 fn mix64(mut x: u64) -> u64 {
@@ -232,10 +307,20 @@ pub fn open_workspace(data_dir: &Path, pty: &PtyManager, name: &str, cwd: &str) 
         active_tab: 0,
         tabs: vec![tab],
     };
-    spawn_new_panes(pty, &workspace.tabs);
+    let tab_id = workspace.tabs.first().map(|t| t.id.clone());
+    let first_pane = workspace.tabs.first().and_then(|t| t.panes.first());
+    let pane_id = first_pane.map(|p| p.id.clone());
+    let seat_id = first_pane.map(|p| p.seat_id.clone());
+    let pid = spawn_new_panes(pty, &workspace.tabs);
     doc.workspaces.push(workspace);
     save(data_dir, &doc);
-    json!({"workspace_id": id})
+    json!({
+        "workspace_id": id,
+        "tab_id": tab_id,
+        "pane_id": pane_id,
+        "seat_id": seat_id,
+        "pid": pid,
+    })
 }
 
 pub fn open_tab(
@@ -272,11 +357,18 @@ pub fn open_tab(
     }
     let tab_id = tab.id.clone();
     let panes = tab.panes.clone();
+    let pane_id = panes.first().map(|p| p.id.clone());
+    let seat_id = panes.first().map(|p| p.seat_id.clone());
     workspace.tabs.push(tab);
     workspace.active_tab = workspace.tabs.len() - 1;
-    spawn_panes(pty, &panes);
+    let pid = spawn_panes(pty, &panes);
     save(data_dir, &doc);
-    Ok(json!({"tab_id": tab_id}))
+    Ok(json!({
+        "tab_id": tab_id,
+        "pane_id": pane_id,
+        "seat_id": seat_id,
+        "pid": pid,
+    }))
 }
 
 pub fn open_pane(
@@ -311,11 +403,11 @@ pub fn open_pane(
     );
     let seat_id = pane.seat_id.clone();
     let pane_id = pane.id.clone();
-    spawn_panes(pty, &[pane.clone()]);
+    let pid = spawn_panes(pty, &[pane.clone()]);
     tab.panes.push(pane);
     tab.focused = tab.panes.len() - 1;
     save(data_dir, &doc);
-    Ok(json!({"pane_id": pane_id, "seat_id": seat_id}))
+    Ok(json!({"pane_id": pane_id, "seat_id": seat_id, "pid": pid}))
 }
 
 /// Respawns a dead/exited pane's PTY in-place while preserving its immutable `pane_id` and `seat_id`.
@@ -361,13 +453,35 @@ pub fn respawn_pane(data_dir: &Path, pty: &PtyManager, target: &str) -> Result<V
 
 pub fn capture(data_dir: &Path, pty: &PtyManager) {
     let mut doc = load(data_dir);
+    let dir_key = data_dir.to_path_buf();
+    let prev_map: HashMap<String, i64> = last_captured_output_ms()
+        .lock()
+        .map(|guard| {
+            guard
+                .iter()
+                .filter(|((d, _), _)| d == &dir_key)
+                .map(|((_, seat), &ts)| (seat.clone(), ts))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut active_seats: HashSet<String> = HashSet::new();
+    let mut updated_output_ms: Vec<(String, i64)> = Vec::new();
     let mut changed = false;
     for workspace in &mut doc.workspaces {
         for tab in &mut workspace.tabs {
             for pane in &mut tab.panes {
+                active_seats.insert(pane.seat_id.clone());
+                let Some(cur_output_ms) = pty.last_output_epoch_ms(&pane.seat_id) else {
+                    continue;
+                };
+                if prev_map.get(&pane.seat_id).copied() == Some(cur_output_ms) {
+                    continue;
+                }
                 let Ok((snap, _)) = pty.snapshot(&pane.seat_id) else {
                     continue;
                 };
+                updated_output_ms.push((pane.seat_id.clone(), cur_output_ms));
                 let mut screen: Vec<String> = snap
                     .grid
                     .iter()
@@ -383,8 +497,14 @@ pub fn capture(data_dir: &Path, pty: &PtyManager) {
             }
         }
     }
+    if let Ok(mut guard) = last_captured_output_ms().lock() {
+        for (seat_id, ts) in updated_output_ms {
+            guard.insert((dir_key.clone(), seat_id), ts);
+        }
+        guard.retain(|(d, seat), _| d != &dir_key || active_seats.contains(seat));
+    }
     if changed {
-        save(data_dir, &doc);
+        save_internal(data_dir, &doc, false);
     }
 }
 
@@ -493,16 +613,22 @@ fn all_seat_ids(doc: &SessionDoc) -> Vec<String> {
         .collect()
 }
 
-fn spawn_new_panes(pty: &PtyManager, tabs: &[Tab]) {
+fn spawn_new_panes(pty: &PtyManager, tabs: &[Tab]) -> Option<u32> {
+    let mut first_pid = None;
     for tab in tabs {
-        spawn_panes(pty, &tab.panes);
+        let pid = spawn_panes(pty, &tab.panes);
+        if first_pid.is_none() {
+            first_pid = pid;
+        }
     }
+    first_pid
 }
 
-fn spawn_panes(pty: &PtyManager, panes: &[Pane]) {
+fn spawn_panes(pty: &PtyManager, panes: &[Pane]) -> Option<u32> {
     let runtime_dir = lattice_ipc::default_runtime_dir();
     let bus_sock = runtime_dir.join("bus.sock");
     let ctrl_sock = runtime_dir.join("control.sock");
+    let mut first_pid = None;
     for pane in panes {
         let mut env = std::collections::HashMap::new();
         env.insert("LATTICE_ENV".to_string(), "1".to_string());
@@ -521,10 +647,16 @@ fn spawn_panes(pty: &PtyManager, panes: &[Pane]) {
             env,
             env_remove: Vec::new(),
         };
-        if pty.spawn(spec).is_ok() && !pane.screen.is_empty() {
-            pty.replay_history(&pane.seat_id, &pane.screen.join("\n"));
+        if let Ok(pid) = pty.spawn(spec) {
+            if first_pid.is_none() {
+                first_pid = pid;
+            }
+            if !pane.screen.is_empty() {
+                pty.replay_history(&pane.seat_id, &pane.screen.join("\n"));
+            }
         }
     }
+    first_pid
 }
 
 pub fn to_json(doc: &SessionDoc) -> Value {
@@ -1481,6 +1613,61 @@ mod tests {
         let final_doc = load(&tmp);
         assert_eq!(final_doc.workspaces.len(), 1);
         assert_eq!(final_doc.workspaces[0].id, new_ws);
+
+        pty.kill_all();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn open_returns_pid_and_cache_plus_capture_skip_unchanged_panes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lattice-session-perf-opt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pty = PtyManager::new();
+
+        // 1) open_workspace, open_tab, open_pane all return integer pid (> 1)
+        let ws_res = open_workspace(&tmp, &pty, "perf-ws", &tmp.display().to_string());
+        let ws_id = ws_res["workspace_id"].as_str().unwrap().to_string();
+        assert!(ws_res["pid"].as_u64().is_some_and(|pid| pid > 1));
+
+        let tab_res = open_tab(&tmp, &pty, &ws_id, "perf-tab", "sh").unwrap();
+        let tab_id = tab_res["tab_id"].as_str().unwrap().to_string();
+        assert!(tab_res["pid"].as_u64().is_some_and(|pid| pid > 1));
+
+        let pane_res = open_pane(&tmp, &pty, &ws_id, &tab_id, &tmp.display().to_string(), "sh").unwrap();
+        let seat_id = pane_res["seat_id"].as_str().unwrap().to_string();
+        assert!(pane_res["pid"].as_u64().is_some_and(|pid| pid > 1));
+
+        // 2) RAM mtime cache serves identical SessionDoc and invalidates on disk rewrite
+        let doc1 = load(&tmp);
+        let doc2 = load(&tmp);
+        assert_eq!(doc1.workspaces.len(), doc2.workspaces.len());
+        assert_eq!(doc1.workspaces[0].id, ws_id);
+
+        // 3) capture() updates screen when virtual output advances last_output_epoch_ms,
+        // and skips snapshotting/saving when output timestamp hasn't changed.
+        pty.ensure_virtual_screen(&seat_id, 80, 24);
+        pty.feed_virtual(&seat_id, b"hello perf world\r\n");
+        capture(&tmp, &pty);
+        let after_first = load(&tmp);
+        let first_screen = after_first
+            .workspaces
+            .iter()
+            .flat_map(|w| w.tabs.iter())
+            .flat_map(|t| t.panes.iter())
+            .find(|p| p.seat_id == seat_id)
+            .unwrap()
+            .screen
+            .clone();
+        assert!(first_screen.iter().any(|l| l.contains("hello perf world")));
+
+        let mtime_before = fs::metadata(session_path(&tmp)).unwrap().modified().unwrap();
+        capture(&tmp, &pty);
+        let mtime_after = fs::metadata(session_path(&tmp)).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after);
 
         pty.kill_all();
         let _ = fs::remove_dir_all(&tmp);

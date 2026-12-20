@@ -15,10 +15,12 @@ lattice-core.workspace = true
 lattice-ipc.workspace = true
 libc.workspace = true
 portable-pty.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 vtmux-ghostty-vt = { workspace = true, optional = true }
 
 [dev-dependencies]

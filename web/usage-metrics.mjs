@@ -89,6 +89,13 @@ export const PROVIDER_CATALOG = [
 		installDirs: ['~/.local/bin']
 	},
 	{
+		id: 'gemini',
+		name: 'Gemini CLI',
+		harness: 'gemini',
+		binaries: ['gemini'],
+		installDirs: ['~/.local/bin', '~/.npm-global/bin']
+	},
+	{
 		id: 'cursor',
 		name: 'Cursor',
 		harness: 'cursor',
@@ -357,16 +364,35 @@ const SEVEN_DAYS = 7 * 86400
 
 function claudeAccount(configPath) {
 	const oauth = record(record(parseJson(readTextCapped(configPath))).oauthAccount)
-	const id = text(oauth.accountUuid)
-	return id ? { id, label: text(oauth.emailAddress) } : null
+	const id = text(oauth.accountUuid) ?? text(oauth.organizationUuid) ?? text(oauth.emailAddress)
+	const label = text(oauth.emailAddress) ?? text(oauth.organizationName)
+	return id ? { id, label } : null
 }
 
 function claudeSignIn(source) {
 	const oauth = record(record(parseJson(source)).claudeAiOauth)
 	const token = text(oauth.accessToken)
 	return token
-		? { token, expiresAt: num(oauth.expiresAt), plan: text(oauth.subscriptionType) }
+		? { authKind: 'oauth', token, expiresAt: num(oauth.expiresAt), plan: text(oauth.subscriptionType) }
 		: null
+}
+
+function claudeApiKeySignIn(configPath, envKey) {
+	const cfg = record(parseJson(readTextCapped(configPath)))
+	const oauth = record(cfg.oauthAccount)
+	const key = text(cfg.primaryApiKey) ?? text(envKey)
+	if (!key) return null
+	const billing = text(oauth.billingType)
+	const plan = billing ? `API · ${billing}` : 'API'
+	const id = text(oauth.accountUuid) ?? text(oauth.organizationUuid) ?? text(oauth.emailAddress) ?? 'api-key'
+	const label = text(oauth.emailAddress) ?? text(oauth.organizationName) ?? 'API key'
+	return {
+		authKind: 'api_key',
+		token: `api-key:${createHash('sha256').update(key).digest('hex').slice(0, 16)}`,
+		expiresAt: null,
+		plan,
+		account: { id, label }
+	}
 }
 
 function claudeWindow(value, kind, scope, seconds) {
@@ -431,11 +457,21 @@ const claudeProvider = {
 			const file = claudeSignIn(readTextCapped(join(h.dir, '.credentials.json')))
 			if (file) {
 				out.push({ ...file, account: file.account ?? account, source: h.source })
+			} else {
+				const apiSignIn = claudeApiKeySignIn(h.config, h.source === 'default' ? ctx.env.ANTHROPIC_API_KEY : null)
+				if (apiSignIn) {
+					out.push({ ...apiSignIn, source: `${h.source}:api` })
+				}
 			}
 		}
 		return out
 	},
 	async read(ctx, signIn) {
+		// Console / API-key billing (`primaryApiKey` or `ANTHROPIC_API_KEY`) does not have
+		// Claude.ai OAuth 5h/7d subscription quota windows; surface it as signed in cleanly.
+		if (signIn.authKind === 'api_key') {
+			return { plan: signIn.plan ?? 'API', windows: [], credits: null }
+		}
 		const body = await requestJson(ctx, 'https://api.anthropic.com/api/oauth/usage', {
 			headers: {
 				authorization: `Bearer ${signIn.token}`,
@@ -809,10 +845,21 @@ const grokProvider = {
 			if (!token) continue
 			const apiOrigin = text(entry.api_origin)
 			const oidcIssuer = text(entry.oidc_issuer)
+			let safeApiOrigin = null
+			if (apiOrigin) {
+				try {
+					const u = new URL(apiOrigin)
+					if (u.protocol === 'https:' && (u.hostname === 'cursor.sh' || u.hostname.endsWith('.cursor.sh'))) {
+						safeApiOrigin = u.origin
+					}
+				} catch {
+					/* ignore malformed api_origin */
+				}
+			}
 			const isUnified =
 				source === 'cursor::session' ||
-				Boolean(apiOrigin && /cursor\.sh/i.test(apiOrigin)) ||
-				Boolean(oidcIssuer && /cursor\.com/i.test(oidcIssuer))
+				Boolean(safeApiOrigin) ||
+				Boolean(oidcIssuer && /^https:\/\/([a-z0-9-]+\.)*cursor\.com(\/|$)/i.test(oidcIssuer))
 			const id = text(entry.user_id) ?? text(entry.principal_id) ?? text(jwtClaims(token).sub)
 			const expiresAt = epochMs(entry.expires_at ?? entry.expires) ?? (isUnified ? jwtExpiry(token) : null)
 			const createdAt = epochMs(entry.create_time) ?? 0
@@ -822,7 +869,7 @@ const grokProvider = {
 				expiresAt,
 				createdAt,
 				grokMode: isUnified ? 'unified' : 'xai',
-				apiOrigin: isUnified ? (apiOrigin || 'https://api2.cursor.sh').replace(/\/+$/, '') : null,
+				apiOrigin: isUnified ? (safeApiOrigin || 'https://api2.cursor.sh').replace(/\/+$/, '') : null,
 				account: id ? { id, label: text(entry.email) } : null
 			})
 		}
@@ -1609,7 +1656,9 @@ export function createUsageService({
 				return [
 					fileStamp(join(ctx.home, '.claude', '.credentials.json')),
 					fileStamp(join(ctx.home, '.claude.json')),
-					cfgDir ? fileStamp(join(cfgDir, '.credentials.json')) : ''
+					cfgDir ? fileStamp(join(cfgDir, '.credentials.json')) : '',
+					cfgDir ? fileStamp(join(cfgDir, '.claude.json')) : '',
+					ctx.env.ANTHROPIC_API_KEY ? 'env:api_key' : ''
 				].join('|')
 			}
 			case 'codex':

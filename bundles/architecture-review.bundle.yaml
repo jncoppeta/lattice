@@ -74,8 +74,8 @@ escalation_policy:
 roles:
   framer:
     description: Establishes a neutral decision frame, constraints, criteria, word/fetch budgets, and recon scope.
-    harness: CPE
-    model: gcp.gemini-4-neon
+    harness: auto
+    model: auto
     reasoning_effort: high
     instructions: |
       Read root AGENTS.md and accepted project architecture documents in the repository.
@@ -98,8 +98,8 @@ roles:
 
   researcher_local:
     description: Fast independent researcher auditing current repository contracts, constraints, and counterevidence.
-    harness: CPE
-    model: gcp.gemini-4-hydrogen
+    harness: auto
+    model: auto
     reasoning_effort: low
     instructions: |
       Inspect ONLY the current system, local contracts, accepted ADRs, implementation constraints,
@@ -118,8 +118,8 @@ roles:
 
   researcher_standards:
     description: Fast independent researcher checking primary public standards, product conventions, and limits.
-    harness: CPE
-    model: aws.us.openai.gpt-6.2-sol
+    harness: auto
+    model: auto
     reasoning_effort: low
     instructions: |
       Research primary public standards, specifications, and product documentation relevant to the
@@ -138,8 +138,8 @@ roles:
 
   researcher_alternatives:
     description: Fast independent researcher analyzing alternative designs, simplicity, failure modes, and trade-offs.
-    harness: CPE
-    model: gcp.gemini-4-argon
+    harness: auto
+    model: auto
     reasoning_effort: low
     instructions: |
       Analyze alternative designs (including minimal change or deferral where credible), simplicity,
@@ -156,8 +156,8 @@ roles:
 
   extra_researcher:
     description: Fast on-demand independent researcher for scaling recon from 3 to 5 parallel workers on large decisions.
-    harness: CPE
-    model: gcp.gemini-4-hydrogen
+    harness: auto
+    model: auto
     reasoning_effort: low
     instructions: |
       Execute the assigned independent, read-only architectural research slice thoroughly and neutrally.
@@ -173,8 +173,8 @@ roles:
 
   synthesizer:
     description: Synthesizes all independent research reports (3-5) into options, decision delta, and evidence ledger.
-    harness: CPE
-    model: gcp.gemini-4-neon
+    harness: auto
+    model: auto
     reasoning_effort: high
     delegates:
       extra_researcher:
@@ -202,8 +202,8 @@ roles:
 
   red_team:
     description: Independent high-reasoning adversarial critic challenging the synthesis with falsifiable objections.
-    harness: codex
-    model: gpt-6.2-astra
+    harness: auto
+    model: auto
     reasoning_effort: high
     instructions: |
       You are a fresh adversarial critic reviewing the frame, raw research reports, and synthesis.
@@ -224,8 +224,8 @@ roles:
 
   blue_team:
     description: Independent high-reasoning responder issuing explicit dispositions for every red-team objection.
-    harness: CPE
-    model: gcp.gemini-4-neon
+    harness: auto
+    model: auto
     reasoning_effort: high
     instructions: |
       You are a fresh responder addressing every numbered Red Team objection one-to-one.
@@ -244,8 +244,8 @@ roles:
 
   judge:
     description: Fresh neutral adjudicator weighing all reports, objections, and criteria without coordinator bias.
-    harness: codex
-    model: gpt-6.2-astra
+    harness: auto
+    model: auto
     reasoning_effort: high
     instructions: |
       You are a fresh, strictly neutral Judge. Evaluate all reports (frame, research, synthesis,
@@ -270,8 +270,8 @@ roles:
 
   lead:
     description: Audits pivotal claims, report/source budgets, and presents one concise human decision brief.
-    harness: CPE
-    model: gcp.gemini-4-neon
+    harness: auto
+    model: auto
     reasoning_effort: high
     instructions: |
       Audit the source reasoning, pivotal claim citations, stable evidence-ID/path map, actual model

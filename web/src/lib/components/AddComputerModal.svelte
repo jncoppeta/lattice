@@ -2,12 +2,20 @@
 	import { Link2, X } from 'lucide-svelte';
 	import { lattice } from '$lib/state/lattice.svelte';
 	import { DEFAULT_LATTICE_PORT } from '$lib/ports';
+	import MtlsConnectionSection from './MtlsConnectionSection.svelte';
 
 	let mode = $state<'ssh' | 'tailcat'>('ssh');
 	let label = $state('');
 	let target = $state('');
 	let defaultRemotePort = $derived(lattice.networkSettings?.default_remote_port ?? DEFAULT_LATTICE_PORT);
 	let remotePortInput = $state('');
+	let mtlsEnabled = $state(false);
+	let mtlsPort = $state('');
+	let mtlsServerName = $state('');
+	let mtlsFingerprint = $state('');
+	let mtlsCaPem = $state('');
+	let mtlsCertPem = $state('');
+	let mtlsKeyPem = $state('');
 	let busy = $state(false);
 
 	let parsedPort = $derived.by(() => {
@@ -46,12 +54,42 @@
 	async function handleSubmit(e: Event) {
 		e.preventDefault();
 		if (!label.trim() || !target.trim() || !portValid || busy || conflict) return;
+		const uploadedCount = [mtlsCaPem, mtlsCertPem, mtlsKeyPem].filter((v) => v.trim().length > 0).length;
+		if (mtlsEnabled && uploadedCount > 0 && uploadedCount < 3) {
+			lattice.showToast('Upload all 3 PEM files (CA, client cert, client key) or clear partial uploads');
+			return;
+		}
+		const parsedMtlsPort = mtlsPort.trim() ? Number(mtlsPort.trim()) : null;
+		if (
+			mtlsEnabled &&
+			mtlsPort.trim() &&
+			(!Number.isInteger(parsedMtlsPort) || (parsedMtlsPort as number) < 1024 || (parsedMtlsPort as number) > 65535 || parsedMtlsPort === 22)
+		) {
+			lattice.showToast('mTLS port must be between 1024 and 65535 (not 22)');
+			return;
+		}
 		busy = true;
 		try {
-			await lattice.addComputer(mode, label, target, parsedPort);
+			await lattice.addComputer(mode, label, target, parsedPort, {
+				mtls: mtlsEnabled,
+				mtls_port: mtlsEnabled ? parsedMtlsPort : null,
+				mtls_server_name: mtlsEnabled && mtlsServerName.trim() ? mtlsServerName.trim() : null,
+				mtls_fingerprint: mtlsEnabled && mtlsFingerprint.trim() ? mtlsFingerprint.trim() : null,
+				mtls_certs:
+					mtlsEnabled && uploadedCount === 3
+						? { ca_pem: mtlsCaPem, cert_pem: mtlsCertPem, key_pem: mtlsKeyPem }
+						: null
+			});
 			label = '';
 			target = '';
 			remotePortInput = '';
+			mtlsEnabled = false;
+			mtlsPort = '';
+			mtlsServerName = '';
+			mtlsFingerprint = '';
+			mtlsCaPem = '';
+			mtlsCertPem = '';
+			mtlsKeyPem = '';
 		} catch (err) {
 			lattice.showToast(err instanceof Error ? err.message : 'could not add computer');
 		} finally {
@@ -76,7 +114,7 @@
 			data-modal-backdrop
 			class="fixed inset-0 bg-black/70"
 		></button>
-		<div class="relative z-10 w-full max-w-md rounded-lg border border-border-strong bg-panel shadow-2xl">
+		<div class="relative z-10 max-h-[90vh] w-full max-w-md overflow-y-auto rounded-lg border border-border-strong bg-panel shadow-2xl">
 			<div class="flex items-center justify-between border-b border-border-subtle px-4 py-3">
 				<div class="flex items-center gap-2">
 					<Link2 class="h-4 w-4 text-ink-muted" />
@@ -176,11 +214,22 @@
 					</p>
 				</div>
 
+				<MtlsConnectionSection
+					bind:enabled={mtlsEnabled}
+					bind:mtlsPort
+					bind:serverName={mtlsServerName}
+					bind:fingerprint={mtlsFingerprint}
+					bind:caPem={mtlsCaPem}
+					bind:certPem={mtlsCertPem}
+					bind:keyPem={mtlsKeyPem}
+					machineId={null}
+					isLocal={false}
+					disabled={busy}
+				/>
+
 				{#if conflictMessage}
 					<p
-						class="rounded px-2.5 py-2 text-[11px] leading-relaxed {lattice.theme === 'light'
-							? 'bg-amber-50 text-amber-800'
-							: 'bg-white/[0.04] text-amber-300/90'}"
+						class="rounded border border-status-warn/35 bg-status-warn/10 px-2.5 py-2 text-[11px] leading-relaxed text-status-warn"
 						role="alert"
 					>
 						{conflictMessage}

@@ -14,5 +14,47 @@ export default defineConfig({
 	build: {
 		target: 'es2022',
 		cssMinify: true
+	},
+	environments: {
+		client: {
+			build: {
+				rolldownOptions: {
+					output: {
+						codeSplitting: {
+							groups: [
+								{
+									name: 'xterm',
+									test: /[\\/]node_modules[\\/]@xterm[\\/]/,
+									priority: 30
+								},
+								{
+									name: 'shared-core',
+									test: (id) => {
+										if (id.includes('/node_modules/@sveltejs/kit/')) return false;
+										if (id.includes('/node_modules/svelte/')) return true;
+										if (id.includes('/node_modules/lucide-svelte/')) return true;
+										if (id.includes('/src/lib/state/')) return true;
+										if (id.includes('/src/lib/terminal/')) return true;
+										if (id.includes('/src/lib/explorer/')) return true;
+										if (
+											id.includes('/src/lib/ports') ||
+											id.includes('/src/lib/shortcuts') ||
+											id.includes('/src/lib/usage-format') ||
+											id.includes('/src/lib/components/menus') ||
+											id.includes('/src/lib/components/HarnessIcon')
+										) {
+											return true;
+										}
+										return false;
+									},
+									minShareCount: 2,
+									priority: 20
+								}
+							]
+						}
+					}
+				}
+			}
+		}
 	}
 });

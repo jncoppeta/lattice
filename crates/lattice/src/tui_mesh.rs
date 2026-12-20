@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use lattice_core::terminal::{ScreenSnapshot, TerminalCell, TerminalColor};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc};
 
@@ -65,7 +66,156 @@ pub fn slugify_machine(raw: &str) -> String {
     }
 }
 
+struct BusConn {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+    next_id: u64,
+}
+
+/// Lightweight persistent `bus.sock` client with automatic same-user peer verification
+/// (`verify_same_user_peer`) on connect and transparent 1-retry reconnect on stale EOF.
+pub struct BusClient {
+    sock_path: PathBuf,
+    conn: Option<BusConn>,
+}
+
+impl BusClient {
+    pub fn new(runtime_dir: &Path) -> Self {
+        Self {
+            sock_path: runtime_dir.join("bus.sock"),
+            conn: None,
+        }
+    }
+
+    async fn connect_verified(sock_path: &Path, timeout: Duration) -> Result<BusConn, String> {
+        let connect_timeout = timeout.min(Duration::from_millis(400));
+        let stream = tokio::time::timeout(connect_timeout, UnixStream::connect(sock_path))
+            .await
+            .map_err(|_| "bus.sock connect timeout".to_string())?
+            .map_err(|e| format!("bus.sock connect failed: {e}"))?;
+        lattice_ipc::verify_same_user_peer(&stream)
+            .map_err(|e| format!("bus.sock peer verification failed: {e}"))?;
+        let (rd, wr) = stream.into_split();
+        Ok(BusConn {
+            reader: BufReader::new(rd),
+            writer: wr,
+            next_id: 1,
+        })
+    }
+
+    async fn exchange(
+        conn: &mut BusConn,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Result<Value, String>, String> {
+        let id = conn.next_id;
+        conn.next_id = conn.next_id.wrapping_add(1);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut line_out = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        line_out.push('\n');
+
+        let io_res = tokio::time::timeout(timeout, async {
+            conn.writer.write_all(line_out.as_bytes()).await?;
+            conn.writer.flush().await?;
+            let mut raw_buf = Vec::new();
+            let n = (&mut conn.reader)
+                .take(lattice_ipc::MAX_JSONRPC_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut raw_buf)
+                .await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("bus.sock EOF: {method}"),
+                ));
+            }
+            if raw_buf.len() > lattice_ipc::MAX_JSONRPC_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("bus.sock response exceeded max line size: {method}"),
+                ));
+            }
+            String::from_utf8(raw_buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })
+        .await;
+
+        let line = match io_res {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => return Err(format!("bus.sock io failed: {e}")),
+            Err(_) => return Err(format!("bus.sock timeout: {method}")),
+        };
+
+        let val: Value =
+            serde_json::from_str(&line).map_err(|e| format!("bus.sock invalid json: {e}"))?;
+        if let Some(err) = val.get("error") {
+            let msg = err["message"]
+                .as_str()
+                .unwrap_or("bus.sock rpc error")
+                .to_string();
+            return Ok(Err(msg));
+        }
+        Ok(Ok(val.get("result").cloned().unwrap_or(Value::Null)))
+    }
+
+    pub async fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        for attempt in 0..2 {
+            let reused = self.conn.is_some();
+            if self.conn.is_none() {
+                self.conn = Some(Self::connect_verified(&self.sock_path, timeout).await?);
+            }
+            let conn = self.conn.as_mut().unwrap();
+            match Self::exchange(conn, method, &params, timeout).await {
+                Ok(rpc_res) => return rpc_res,
+                Err(io_err) => {
+                    self.conn = None;
+                    if reused && attempt == 0 {
+                        continue;
+                    }
+                    return Err(io_err);
+                }
+            }
+        }
+        Err(format!("bus.sock rpc failed: {method}"))
+    }
+}
+
+const MAX_POOLED_BUS_CONNS_PER_DIR: usize = 8;
+const MAX_POOLED_BUS_DIRS: usize = 8;
+static BUS_CONN_POOL: OnceLock<Mutex<HashMap<PathBuf, Vec<BusConn>>>> = OnceLock::new();
+
+fn pop_pooled_bus_conn(sock_path: &Path) -> Option<BusConn> {
+    let pool = BUS_CONN_POOL.get()?;
+    pool.lock().ok()?.get_mut(sock_path)?.pop()
+}
+
+fn push_pooled_bus_conn(sock_path: PathBuf, conn: BusConn) {
+    let pool = BUS_CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() >= MAX_POOLED_BUS_DIRS && !guard.contains_key(&sock_path) {
+            guard.clear();
+        }
+        let list = guard.entry(sock_path).or_default();
+        if list.len() < MAX_POOLED_BUS_CONNS_PER_DIR {
+            list.push(conn);
+        }
+    }
+}
+
 /// Call any JSON-RPC method on Lattice's high-speed `bus.sock`.
+/// Reuses verified persistent `UnixStream` connections from a bounded pool (with transparent
+/// 1-retry reconnect on stale EOF) so concurrent `tokio::join!` / `JoinSet` calls run in
+/// parallel without per-call connect/accept churn.
 /// Supports `_machine` forwarding to ANY connected SSH, Tailcat, or mesh peer.
 pub async fn bus_rpc_call(
     runtime_dir: &Path,
@@ -74,43 +224,31 @@ pub async fn bus_rpc_call(
     timeout: Duration,
 ) -> Result<Value, String> {
     let sock = runtime_dir.join("bus.sock");
-    let stream = tokio::time::timeout(Duration::from_millis(400), UnixStream::connect(&sock))
-        .await
-        .map_err(|_| "bus.sock connect timeout".to_string())?
-        .map_err(|e| format!("bus.sock connect failed: {e}"))?;
-    let (rd, mut wr) = stream.into_split();
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    });
-    let mut line_out = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    line_out.push('\n');
-    wr.write_all(line_out.as_bytes())
-        .await
-        .map_err(|e| format!("bus.sock write failed: {e}"))?;
-    wr.flush()
-        .await
-        .map_err(|e| format!("bus.sock flush failed: {e}"))?;
-
-    let mut lines = BufReader::new(rd).lines();
-    let line = tokio::time::timeout(timeout, lines.next_line())
-        .await
-        .map_err(|_| format!("bus.sock timeout: {method}"))?
-        .map_err(|e| format!("bus.sock read failed: {e}"))?
-        .ok_or_else(|| format!("bus.sock EOF: {method}"))?;
-
-    let val: Value =
-        serde_json::from_str(&line).map_err(|e| format!("bus.sock invalid json: {e}"))?;
-    if let Some(err) = val.get("error") {
-        let msg = err["message"]
-            .as_str()
-            .unwrap_or("bus.sock rpc error")
-            .to_string();
-        return Err(msg);
+    for attempt in 0..2 {
+        let pooled = if attempt == 0 {
+            pop_pooled_bus_conn(&sock)
+        } else {
+            None
+        };
+        let reused = pooled.is_some();
+        let mut conn = match pooled {
+            Some(c) => c,
+            None => BusClient::connect_verified(&sock, timeout).await?,
+        };
+        match BusClient::exchange(&mut conn, method, &params, timeout).await {
+            Ok(rpc_res) => {
+                push_pooled_bus_conn(sock, conn);
+                return rpc_res;
+            }
+            Err(io_err) => {
+                if reused && attempt == 0 {
+                    continue;
+                }
+                return Err(io_err);
+            }
+        }
     }
-    Ok(val.get("result").cloned().unwrap_or(Value::Null))
+    Err(format!("bus.sock rpc failed: {method}"))
 }
 
 /// Discover ALL machines reachable by this host (`local` + direct SSH/Tailcat tunnels + relayed mesh peers).
@@ -545,80 +683,8 @@ pub fn spawn_remote_pane_worker(
 
     let key = pane_key(&machine_id, &seat_id);
 
-struct PersistentBusConn {
-    sock_path: PathBuf,
-    conn: Option<(
-        tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
-        tokio::net::unix::OwnedWriteHalf,
-    )>,
-    next_id: u64,
-}
-
-impl PersistentBusConn {
-    fn new(runtime_dir: &Path) -> Self {
-        Self {
-            sock_path: runtime_dir.join("bus.sock"),
-            conn: None,
-            next_id: 1,
-        }
-    }
-
-    async fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        for attempt in 0..2 {
-            if self.conn.is_none() {
-                let stream = tokio::time::timeout(timeout, UnixStream::connect(&self.sock_path))
-                    .await
-                    .map_err(|_| "bus connect timeout".to_string())?
-                    .map_err(|e| e.to_string())?;
-                let (rd, wr) = stream.into_split();
-                self.conn = Some((BufReader::new(rd).lines(), wr));
-            }
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1);
-            let req = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            });
-            let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-            line.push('\n');
-
-            let (lines, wr) = self.conn.as_mut().unwrap();
-            let io_res: Result<Result<Option<String>, std::io::Error>, _> =
-                tokio::time::timeout(timeout, async {
-                    wr.write_all(line.as_bytes()).await?;
-                    wr.flush().await?;
-                    lines.next_line().await
-                })
-                .await;
-
-            match io_res {
-                Ok(Ok(Some(resp_line))) => {
-                    let v: Value =
-                        serde_json::from_str(&resp_line).map_err(|e| e.to_string())?;
-                    if let Some(err) = v.get("error") {
-                        return Err(err["message"]
-                            .as_str()
-                            .unwrap_or("bus rpc error")
-                            .to_string());
-                    }
-                    return Ok(v.get("result").cloned().unwrap_or(Value::Null));
-                }
-                _ => {
-                    self.conn = None;
-                    if attempt == 1 {
-                        return Err("bus rpc failed".to_string());
-                    }
-                }
-            }
-        }
-        Err("bus rpc failed".to_string())
-    }
-}
-
     let handle = tokio::spawn(async move {
-        let mut bus = PersistentBusConn::new(&runtime_dir);
+        let mut bus = BusClient::new(&runtime_dir);
         let mut cur_size = (initial_size.0.max(20), initial_size.1.max(4));
         let mut last_lines: Vec<String> = Vec::new();
         let mut last_activity = Instant::now();

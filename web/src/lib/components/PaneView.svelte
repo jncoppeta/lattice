@@ -1,11 +1,13 @@
 <script lang="ts">
 	import {
+		Activity,
 		ClipboardPaste,
 		Folder,
 		FolderOpen,
 		GitFork,
 		GripVertical,
 		Laptop,
+		Lock,
 		Menu,
 		Minimize2,
 		MoreHorizontal,
@@ -21,21 +23,22 @@
 	import type { Component } from 'svelte';
 	import HarnessIcon from '$lib/components/HarnessIcon.svelte';
 	import { openPaneMenu } from '$lib/components/menus';
+	import PaneDagView from '$lib/components/PaneDagView.svelte';
 	import TerminalPane, { type TerminalPaneApi } from '$lib/components/TerminalPane.svelte';
 	import { prefetchFsDir } from '$lib/explorer/fs-client';
 	import { explorerStore } from '$lib/state/explorer.svelte';
+	import { latticeSettings } from '$lib/state/settings.svelte';
 	import { formatTerminalAttachmentPaths } from '$lib/terminal/clipboard';
 	import type { Pane, Tab, WorkspaceItem } from '$lib/types';
 	import { lattice } from '$lib/state/lattice.svelte';
 
-	// Code-split heavy optional overlays so initial page load & parse stay razor-thin
-	// while hover-prewarming keeps first-click open latency at 0ms!
-	type FileExplorerComponent = Component<any>;
-	type PaneDagViewComponent = Component<any>;
-	let FileExplorerCmp = $state<FileExplorerComponent | null>(null);
-	let PaneDagViewCmp = $state<PaneDagViewComponent | null>(null);
+	// Code-split File Explorer & TraceViewer; PaneDagView is statically imported so clicking the DAG icon
+	// opens in 0ms and NEVER renders blank after a rebuild.
+	type LazyPanelComponent = Component<any>;
+	let FileExplorerCmp = $state<LazyPanelComponent | null>(null);
 	let explorerLoader: Promise<void> | null = null;
-	let dagLoader: Promise<void> | null = null;
+	let TraceViewerCmp = $state<LazyPanelComponent | null>(null);
+	let traceLoader: Promise<void> | null = null;
 
 	function ensureFileExplorerLoaded() {
 		if (FileExplorerCmp || explorerLoader) return;
@@ -44,10 +47,10 @@
 		});
 	}
 
-	function ensurePaneDagLoaded() {
-		if (PaneDagViewCmp || dagLoader) return;
-		dagLoader = import('$lib/components/PaneDagView.svelte').then((mod) => {
-			PaneDagViewCmp = mod.default;
+	function ensureTraceViewerLoaded() {
+		if (TraceViewerCmp || traceLoader) return;
+		traceLoader = import('$lib/components/TraceViewer.svelte').then((mod) => {
+			TraceViewerCmp = mod.default;
 		});
 	}
 
@@ -84,7 +87,27 @@
 	let explorerOpen = $derived(explorerStore.isOpen(pane.id));
 	let explorerEverOpened = $state(false);
 	let dagOpen = $state(false);
+	let traceOpen = $state(false);
 	let paneWidth = $state(800);
+	let prevDagPaneId = '';
+	let prevDagNodeCount: number | null = null;
+
+	// Automatically flip to the live DAG viewer when a DAG is newly loaded or created by an agent (0 -> >0 nodes)
+	$effect(() => {
+		const pid = pane.id;
+		const count = lattice.paneDags[pid]?.nodes?.length ?? 0;
+		if (pid !== prevDagPaneId) {
+			prevDagPaneId = pid;
+			prevDagNodeCount = count;
+			return;
+		}
+		if (prevDagNodeCount === 0 && count > 0) {
+			if (explorerOpen) explorerStore.close(pid);
+			if (traceOpen) traceOpen = false;
+			dagOpen = true;
+		}
+		prevDagNodeCount = count;
+	});
 
 	function trackPaneHeaderWidth(el: HTMLElement) {
 		const update = () => {
@@ -105,22 +128,32 @@
 	let ultraCompactHeader = $derived(!lattice.isMobile && paneWidth < 210);
 
 	function toggleDagOverlay() {
-		ensurePaneDagLoaded();
 		const willOpen = !dagOpen;
-		if (willOpen && explorerOpen) {
-			explorerStore.close(pane.id);
+		if (willOpen) {
+			if (explorerOpen) explorerStore.close(pane.id);
+			if (traceOpen) traceOpen = false;
 		}
 		dagOpen = willOpen;
 		if (dagOpen) {
-			if (!lattice.paneDags[pane.id]) void lattice.refreshPaneDag(pane.id);
-			if (lattice.dagTemplates.length === 0) void lattice.fetchDagTemplates();
+			void lattice.refreshPaneDag(pane.id);
 		}
+	}
+
+	function toggleTraceOverlay() {
+		const willOpen = !traceOpen;
+		if (willOpen) {
+			ensureTraceViewerLoaded();
+			if (dagOpen) dagOpen = false;
+			if (explorerOpen) explorerStore.close(pane.id);
+		}
+		traceOpen = willOpen;
 	}
 
 	function toggleExplorerOverlay() {
 		const willOpen = !explorerStore.isOpen(pane.id);
-		if (willOpen && dagOpen) {
-			dagOpen = false;
+		if (willOpen) {
+			if (dagOpen) dagOpen = false;
+			if (traceOpen) traceOpen = false;
 		}
 		explorerStore.toggle(pane.id);
 	}
@@ -129,12 +162,6 @@
 		if (explorerOpen) {
 			ensureFileExplorerLoaded();
 			if (!explorerEverOpened) explorerEverOpened = true;
-		}
-	});
-
-	$effect(() => {
-		if (dagOpen) {
-			ensurePaneDagLoaded();
 		}
 	});
 
@@ -160,6 +187,11 @@
 	let paneIdx = $derived(ownerTab.panes.findIndex((p) => p.id === pane.id));
 
 	let paneTarget = $derived(`${ownerWs.code}:${ownerTab.code}:${pane.code}`);
+	let paneSeatAddr = $derived.by(() => {
+		const prefix =
+			ownerHost?.code || ownerHost?.name || lattice.hostMetrics[ownerWs.computerId]?.host;
+		return prefix ? `${prefix}:${paneTarget}` : pane.seat || paneTarget;
+	});
 
 	function bindFileInput(el: HTMLInputElement) {
 		fileInputEl = el;
@@ -199,7 +231,9 @@
 			onToggleExplorer: toggleExplorerOverlay,
 			explorerOpen,
 			onToggleDag: toggleDagOverlay,
-			dagOpen
+			dagOpen,
+			onToggleTrace: toggleTraceOverlay,
+			traceOpen
 		});
 	}
 
@@ -426,17 +460,19 @@
 				</button>
 			{/if}
 
-			{#if !lattice.activeComputer.isLocal}
+			{#if latticeSettings.isPaneLocked(pane.id)}
 				<button
 					type="button"
 					onclick={(e) => {
 						e.stopPropagation();
-						lattice.useLocalComputer();
+						latticeSettings.togglePaneLock(pane.id);
+						lattice.showToast('Unlocked pane');
 					}}
-					data-use-local-btn
-					class="hidden shrink-0 rounded border border-border-strong/75 bg-elevated px-2 py-0.5 text-[11px] font-medium text-ink-muted transition-colors hover:bg-hover hover:text-ink sm:inline-flex"
+					data-pane-locked-badge
+					class="flex h-6 shrink-0 items-center gap-1 rounded border border-border-strong bg-elevated px-1.5 text-[10px] text-ink-muted hover:text-ink"
+					title="Pane is locked against accidental close — click to unlock"
 				>
-					Use local
+					<Lock class="h-3 w-3 shrink-0" />
 				</button>
 			{/if}
 
@@ -449,7 +485,7 @@
 					}}
 					data-pane-watch-pill
 					class="flex h-6 shrink-0 items-center gap-1 rounded border px-1.5 font-mono text-[10px] transition-colors {hasRunningWatch && lattice.watchesGlobalEnabled
-						? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/15'
+						? 'border-status-ok/40 bg-status-ok/12 text-status-ok hover:bg-status-ok/18'
 						: 'border-border-subtle bg-elevated text-ink-muted hover:text-ink'}"
 					title="{paneWatches.length} timed watch(es) on this pane — click to manage or toggle ON/OFF"
 				>
@@ -471,8 +507,6 @@
 			{#if !compactHeader}
 				<button
 					type="button"
-					onpointerenter={ensurePaneDagLoaded}
-					onfocus={ensurePaneDagLoaded}
 					onclick={(e) => {
 						e.stopPropagation();
 						toggleDagOverlay();
@@ -486,6 +520,23 @@
 					aria-label={dagOpen ? 'Close DAG graph' : 'Open DAG graph'}
 				>
 					<GitFork class="h-4 w-4 shrink-0" />
+				</button>
+
+				<button
+					type="button"
+					onclick={(e) => {
+						e.stopPropagation();
+						toggleTraceOverlay();
+					}}
+					data-pane-trace-toggle={pane.id}
+					aria-pressed={traceOpen}
+					class="flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors {traceOpen
+						? 'bg-elevated text-ink ring-1 ring-inset ring-border-strong'
+						: 'text-ink-dim hover:bg-hover hover:text-ink'}"
+					title={traceOpen ? 'Close session traces' : 'Session traces'}
+					aria-label={traceOpen ? 'Close session traces' : 'Open session traces'}
+				>
+					<Activity class="h-4 w-4 shrink-0" />
 				</button>
 
 				<button
@@ -609,6 +660,8 @@
 							explorerOpen,
 							onToggleDag: toggleDagOverlay,
 							dagOpen,
+							onToggleTrace: toggleTraceOverlay,
+							traceOpen,
 							sourceId: toggleId
 						}
 					);
@@ -658,7 +711,7 @@
 					class="flex shrink-0 items-center justify-center rounded transition-colors {ultraCompactHeader
 						? 'h-6 w-6'
 						: 'h-7 w-7'} {otherPaneViewers.length > 0
-						? 'text-rose-400/80 hover:bg-rose-500/15 hover:text-rose-400'
+						? 'text-status-err hover:bg-status-err/15'
 						: 'text-ink-dim hover:bg-hover hover:text-ink'}"
 					title={otherPaneViewers.length > 0
 						? `Force close (${otherPaneViewers.length + 1} viewers)`
@@ -684,12 +737,30 @@
 				<TerminalPane
 					{pane}
 					computerId={ownerWs.computerId}
-					visible={layerActive && !explorerOpen && !dagOpen}
-					focused={focused && layerActive && !explorerOpen && !dagOpen}
+					visible={layerActive && !explorerOpen && !dagOpen && !traceOpen}
+					focused={focused && layerActive && !explorerOpen && !dagOpen && !traceOpen}
 					onAttachClick={() => fileInputEl?.click()}
 					onReadyApi={(api) => {
 						terminalApi = api;
-						lattice.registerTerminalApi(pane.id, api);
+						lattice.registerTerminalApi(
+							pane.id,
+							api
+								? {
+										...api,
+										cycleLens: () => {
+											if (!dagOpen && !traceOpen && !explorerOpen) {
+												toggleDagOverlay();
+											} else if (dagOpen) {
+												toggleTraceOverlay();
+											} else if (traceOpen) {
+												toggleExplorerOverlay();
+											} else {
+												explorerStore.close(pane.id);
+											}
+										}
+									}
+								: null
+						);
 					}}
 				/>
 			</div>
@@ -700,15 +771,40 @@
 					data-pane-dag-full
 					data-pane-dag-mobile-full={lattice.isMobile ? '' : undefined}
 				>
-					{#if PaneDagViewCmp}
-						<PaneDagViewCmp
-							seatId={pane.id}
+					<PaneDagView
+						seatId={pane.id}
+						paneLabel={pane.name || ownerTab.title}
+						onClose={() => {
+							dagOpen = false;
+							if (!lattice.isMobile) {
+								requestAnimationFrame(() => terminalApi?.focus());
+							}
+						}}
+					/>
+				</div>
+			{/if}
+
+			{#if traceOpen}
+				<div
+					class="absolute inset-0 z-20 flex min-h-0 flex-col overflow-hidden bg-canvas"
+					data-pane-trace-full
+				>
+					{#if TraceViewerCmp}
+						<TraceViewerCmp
+							mode="pane"
+							computerId={ownerWs.computerId}
+							seatId={pane.seat || pane.id}
+							seatAliases={[pane.seat, pane.id, pane.code, paneTarget, paneSeatAddr].filter(Boolean) as string[]}
 							paneLabel={pane.name || ownerTab.title}
 							onClose={() => {
-								dagOpen = false;
+								traceOpen = false;
 								if (!lattice.isMobile) {
 									requestAnimationFrame(() => terminalApi?.focus());
 								}
+							}}
+							onOpenGlobal={() => {
+								traceOpen = false;
+								lattice.openTraceModal();
 							}}
 						/>
 					{/if}

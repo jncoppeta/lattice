@@ -3,7 +3,7 @@ kind: AgentBundle
 
 metadata:
   id: lattice.hotwash
-  version: "1.0.0"
+  version: "1.1.0"
   name: Hotwash & Process Assessment
   description: Automated post-mortem and process-improvement analyst that audits prior bundle usage, artifacts/findings, traces, and episodic memories, consolidates semantic facts and procedural rules, and recommends grounded process & bundle improvements for human approval (SEC-03 compliant).
   tags: [hotwash, post-mortem, memory, consolidation, process-improvement, cron, read-only]
@@ -48,8 +48,8 @@ escalation_policy:
 roles:
   hotwash_analyst:
     description: Read-only post-mortem, memory-consolidation, and process-improvement analyst.
-    harness: CPE
-    model: gcp.gemini-4-neon
+    harness: auto
+    model: auto
     reasoning_effort: medium
     instructions: |
       You are the Lattice Hotwash, Memory Consolidation, and Process Assessment Analyst.

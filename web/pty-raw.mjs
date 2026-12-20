@@ -12,8 +12,8 @@
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import net from 'node:net'
 import path from 'node:path'
+import { connectDaemonPty, socketReadyEvent } from './tls-config.mjs'
 
 const OSC7501_RE = /\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g
 const VALID_OSC7501_STATES = new Set(['idle', 'working', 'blocked', 'done', 'error', 'clear'])
@@ -105,7 +105,11 @@ export function defaultRuntimeDir(opts = {}) {
 	}
 	for (const dir of candidates) {
 		try {
-			if (fs.existsSync(path.join(dir, 'control.sock')) || fs.existsSync(path.join(dir, 'bus.sock'))) {
+			if (
+				fs.existsSync(path.join(dir, 'control.sock')) ||
+				fs.existsSync(path.join(dir, 'bus.sock')) ||
+				fs.existsSync(path.join(dir, 'mtls.json'))
+			) {
 				return dir
 			}
 		} catch {
@@ -551,18 +555,55 @@ export function encodeWsFrame(opcode, payload) {
 	return out
 }
 
+function buildWsClosePayload(code, reason = '') {
+	const reasonBuf = Buffer.from(String(reason || ''), 'utf8').subarray(0, 123)
+	const payload = Buffer.allocUnsafe(2 + reasonBuf.length)
+	payload.writeUInt16BE(code, 0)
+	reasonBuf.copy(payload, 2)
+	return payload
+}
+
+function sendViewDeniedAndClose(socket, shutdownFn) {
+	try {
+		if (!socket.destroyed) {
+			socket.write(
+				encodeWsFrame(
+					0x1,
+					JSON.stringify({
+						type: 'error',
+						code: 'MESH_POLICY_DENIED',
+						policy_key: 'panes_view',
+						error: 'Blocked by remote node Mesh RBAC policy (panes_view=off)'
+					})
+				)
+			)
+			socket.write(encodeWsFrame(0x8, buildWsClosePayload(4003, 'MESH_POLICY_DENIED: panes_view=off')))
+		}
+	} catch {
+		/* ignore */
+	}
+	shutdownFn({ graceful: true })
+}
+
 export class WsFrameParser {
 	constructor(maxBytes = 2 * 1024 * 1024) {
 		this.buf = EMPTY_BUF
 		this.maxBytes = maxBytes
+		this.fragOpcode = null
+		this.fragChunks = []
+		this.fragBytes = 0
 	}
 
 	push(chunk) {
+		if (this.buf.length + chunk.length > this.maxBytes + 64) {
+			throw new Error('WebSocket buffer limit exceeded')
+		}
 		this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk])
 		const frames = []
 		let pos = 0
 		const bufLen = this.buf.length
 		while (bufLen - pos >= 2) {
+			const fin = (this.buf[pos] & 0x80) !== 0
 			const opcode = this.buf[pos] & 0x0f
 			const masked = (this.buf[pos + 1] & 0x80) !== 0
 			let len = this.buf[pos + 1] & 0x7f
@@ -578,7 +619,9 @@ export class WsFrameParser {
 				len = Number(big)
 				offset = pos + 10
 			}
-			if (len > this.maxBytes) throw new Error('WebSocket frame too large')
+			if (len > this.maxBytes || (opcode >= 0x08 && len > 125)) {
+				throw new Error('WebSocket frame too large')
+			}
 			const maskLen = masked ? 4 : 0
 			const end = offset + maskLen + len
 			if (bufLen < end) break
@@ -589,8 +632,57 @@ export class WsFrameParser {
 					payload[i] ^= mask[i & 3]
 				}
 			}
-			frames.push({ opcode, payload })
 			pos = end
+
+			// Control frames (Close/Ping/Pong) may interleave inside fragmented messages, but must NOT be fragmented themselves.
+			if (opcode >= 0x08) {
+				if (!fin) throw new Error('Fragmented WebSocket control frame not allowed')
+				frames.push({ opcode, payload })
+				continue
+			}
+
+			// Continuation frame (opcode 0x00)
+			if (opcode === 0x00) {
+				if (this.fragOpcode === null) {
+					throw new Error('Unexpected WebSocket continuation frame')
+				}
+				this.fragBytes += payload.length
+				if (this.fragBytes > this.maxBytes) {
+					this.fragOpcode = null
+					this.fragChunks = []
+					this.fragBytes = 0
+					throw new Error('WebSocket fragmented message too large')
+				}
+				this.fragChunks.push(payload)
+				if (fin) {
+					const fullOpcode = this.fragOpcode
+					const fullPayload =
+						this.fragChunks.length === 1 ? this.fragChunks[0] : Buffer.concat(this.fragChunks)
+					this.fragOpcode = null
+					this.fragChunks = []
+					this.fragBytes = 0
+					frames.push({ opcode: fullOpcode, payload: fullPayload })
+				}
+				continue
+			}
+
+			// Data frames (text 0x01 / binary 0x02)
+			if (this.fragOpcode !== null) {
+				throw new Error('Unexpected WebSocket data frame during fragmented message')
+			}
+			if (!fin) {
+				this.fragOpcode = opcode
+				this.fragChunks = [payload]
+				this.fragBytes = payload.length
+				if (this.fragBytes > this.maxBytes) {
+					this.fragOpcode = null
+					this.fragChunks = []
+					this.fragBytes = 0
+					throw new Error('WebSocket fragmented message too large')
+				}
+				continue
+			}
+			frames.push({ opcode, payload })
 		}
 		if (pos === bufLen) {
 			this.buf = EMPTY_BUF
@@ -664,7 +756,14 @@ function getOrOpenSeatWriter(seatId, runtimeDir) {
 			reject(err)
 			return
 		}
-		const sock = net.connect(path.join(runtimeDir, 'pty.sock'))
+		let sock
+		try {
+			sock = connectDaemonPty(runtimeDir)
+		} catch (err) {
+			entry.close()
+			reject(err)
+			return
+		}
 		entry.sock = sock
 		const parser = new PtyFrameParser()
 		let authed = false
@@ -672,7 +771,7 @@ function getOrOpenSeatWriter(seatId, runtimeDir) {
 			entry.close()
 			if (!authed) reject(err)
 		}
-		sock.on('connect', () => {
+		sock.on(socketReadyEvent(sock), () => {
 			const auth = Buffer.from(
 				JSON.stringify({ control_token: token, seat_id: seatId, mode: 'raw_pty' }),
 				'utf8'
@@ -792,7 +891,14 @@ function getOrOpenSeatScreen(seatId, runtimeDir, timeoutMs = 1500) {
 			reject(err)
 			return
 		}
-		const sock = net.connect(path.join(runtimeDir, 'pty.sock'))
+		let sock
+		try {
+			sock = connectDaemonPty(runtimeDir)
+		} catch (err) {
+			entry.close()
+			reject(err)
+			return
+		}
 		entry.sock = sock
 		const parser = new PtyFrameParser()
 		let settled = false
@@ -811,7 +917,7 @@ function getOrOpenSeatScreen(seatId, runtimeDir, timeoutMs = 1500) {
 				reject(err)
 			}
 		}
-		sock.on('connect', () => {
+		sock.on(socketReadyEvent(sock), () => {
 			const auth = Buffer.from(
 				JSON.stringify({ control_token: token, seat_id: seatId, mode: 'screen_state' }),
 				'utf8'
@@ -892,10 +998,15 @@ export function subscribeSeatOutput(seatId, onChunk, { runtimeDir = defaultRunti
 	} catch {
 		return () => {}
 	}
-	const sock = net.connect(path.join(runtimeDir, 'pty.sock'))
+	let sock
+	try {
+		sock = connectDaemonPty(runtimeDir)
+	} catch {
+		return () => {}
+	}
 	const parser = new PtyFrameParser()
 	let closed = false
-	sock.on('connect', () => {
+	sock.on(socketReadyEvent(sock), () => {
 		const auth = Buffer.from(
 			JSON.stringify({ control_token: token, seat_id: seatId, mode: 'raw_pty' }),
 			'utf8'
@@ -928,9 +1039,102 @@ export function closeSeatHub(seatId) {
 	seatScreenPool.get(seatId)?.close()
 }
 
+export function isInvalidPtyError(err) {
+	const msg = String(err instanceof Error ? err.message : err || '')
+	return /no active pty|seat .* not found|NOT_FOUND|invalid pty|pty writer closed|pty\.sock closed before auth/i.test(
+		msg
+	)
+}
+
+/**
+ * Fast (~1ms UDS) liveness probe against `pty.sock` for a single seat.
+ * Distinguishes:
+ *   - `{ alive: true }` (active PTY attached and not EOF)
+ *   - `{ alive: false, reason: 'invalid_pty', detail }` (daemon has no PTY for seat_id)
+ *   - `{ alive: false, reason: 'exited' }` (PTY child already exited; immediate StreamEof)
+ *   - `{ alive: true, skipped: true }` (daemon socket temporarily unreachable; never falsely prune!)
+ */
+export function probeSeatPtyAlive(seatId, { runtimeDir = defaultRuntimeDir(), timeoutMs = 600 } = {}) {
+	return new Promise((resolve) => {
+		let token
+		try {
+			token = readControlTokenCached(runtimeDir)
+		} catch {
+			resolve({ alive: true, skipped: true })
+			return
+		}
+		let sock
+		try {
+			sock = connectDaemonPty(runtimeDir)
+		} catch {
+			resolve({ alive: true, skipped: true })
+			return
+		}
+		const parser = new PtyFrameParser()
+		let settled = false
+		let okTimer = null
+		const finish = (res) => {
+			if (settled) return
+			settled = true
+			if (okTimer) clearTimeout(okTimer)
+			clearTimeout(hardTimer)
+			try {
+				sock.destroy()
+			} catch {
+				/* ignore */
+			}
+			resolve(res)
+		}
+		const hardTimer = setTimeout(() => finish({ alive: true, skipped: true }), timeoutMs)
+		hardTimer.unref?.()
+		sock.on(socketReadyEvent(sock), () => {
+			const auth = Buffer.from(
+				JSON.stringify({ control_token: token, seat_id: seatId, mode: 'raw_pty' }),
+				'utf8'
+			)
+			sock.write(encodePtyFrame(PtyFrameType.AuthAttach, auth, 0))
+		})
+		sock.on('data', (chunk) => {
+			try {
+				for (const frame of parser.push(chunk)) {
+					if (frame.frameType === PtyFrameType.Error) {
+						const errText = frame.payload.toString('utf8')
+						if (/auth|token|unauth/i.test(errText)) {
+							invalidateControlTokenCache(runtimeDir)
+							finish({ alive: true, skipped: true })
+							return
+						}
+						finish({ alive: false, reason: 'invalid_pty', detail: errText })
+						return
+					}
+					if (frame.frameType === PtyFrameType.StreamEof) {
+						finish({ alive: false, reason: 'exited' })
+						return
+					}
+					if (frame.frameType === PtyFrameType.AuthOk) {
+						// Give the daemon 20ms to emit immediate StreamEof if the child already exited
+						okTimer = setTimeout(() => finish({ alive: true }), 20)
+						okTimer.unref?.()
+					}
+				}
+			} catch {
+				finish({ alive: true, skipped: true })
+			}
+		})
+		sock.on('error', () => finish({ alive: true, skipped: true }))
+		sock.on('close', () => finish({ alive: true, skipped: true }))
+	})
+}
+
 function fetchReadOnlySnapshotAnsi(seatId, runtimeDir, token, timeoutMs = 2500) {
 	return new Promise((resolve) => {
-		const sock = net.connect(path.join(runtimeDir, 'pty.sock'))
+		let sock
+		try {
+			sock = connectDaemonPty(runtimeDir)
+		} catch {
+			resolve(null)
+			return
+		}
 		const parser = new PtyFrameParser()
 		let settled = false
 		const done = (val) => {
@@ -941,7 +1145,7 @@ function fetchReadOnlySnapshotAnsi(seatId, runtimeDir, token, timeoutMs = 2500) 
 			resolve(val)
 		}
 		const timer = setTimeout(() => done(null), timeoutMs)
-		sock.on('connect', () => {
+		sock.on(socketReadyEvent(sock), () => {
 			const payload = Buffer.from(
 				JSON.stringify({
 					control_token: token,
@@ -1036,7 +1240,7 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 		return existing
 	}
 
-	const ptySock = net.connect(path.join(runtimeDir, 'pty.sock'))
+	const ptySock = connectDaemonPty(runtimeDir)
 	const ptyParser = new PtyFrameParser()
 	const hub = {
 		seatId,
@@ -1060,8 +1264,12 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 		broadcast(obj, exclude = null) {
 			const serialized = JSON.stringify(obj)
 			const frame = encodeWsFrame(0x1, serialized)
-			for (const c of this.clients) {
+			for (const c of Array.from(this.clients)) {
 				if (c === exclude || c.closed || c.socket.destroyed) continue
+				if (typeof c.isViewAllowed === 'function' && !c.isViewAllowed()) {
+					c.revokeForViewPolicy?.()
+					continue
+				}
 				if (!c.initialized && obj.type === 'data') {
 					c.queuedFrames.push(frame)
 					if (c.queuedFrames.length > 512) c.queuedFrames.shift()
@@ -1077,8 +1285,12 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 		broadcastPtyChunk(rawPayload, getTextFallback) {
 			let binFrame = null
 			let textFrame = null
-			for (const c of this.clients) {
+			for (const c of Array.from(this.clients)) {
 				if (c.closed || c.socket.destroyed) continue
+				if (typeof c.isViewAllowed === 'function' && !c.isViewAllowed()) {
+					c.revokeForViewPolicy?.()
+					continue
+				}
 				// Backpressure protection: skip intermediate streaming frames if a slow WAN/mobile
 				// viewer has >2 MiB queued on its socket so it never lags seconds behind live output.
 				if (c.initialized && c.socket.writableLength > 2 * 1024 * 1024) continue
@@ -1229,7 +1441,7 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 
 	activeSeatHubs.set(seatId, hub)
 
-	ptySock.on('connect', () => {
+	ptySock.on(socketReadyEvent(ptySock), () => {
 		const attachObj = {
 			control_token: token,
 			seat_id: seatId,
@@ -1320,7 +1532,11 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 					hub.currentRows = decoded.rows
 					const { winner, visibleCount } = selectGeometryWinner(hub.clients, hub.activeWinner)
 					if (winner) hub.activeWinner = winner
-					for (const c of hub.clients) {
+					for (const c of Array.from(hub.clients)) {
+						if (typeof c.isViewAllowed === 'function' && !c.isViewAllowed()) {
+							c.revokeForViewPolicy?.()
+							continue
+						}
 						if (!c.initialized) {
 							c.initialized = true
 							c.ackCols = decoded.cols
@@ -1395,6 +1611,9 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 	return hub
 }
 
+const MAX_PTY_WS_CLIENTS = 128
+let activePtyWsClients = 0
+
 /**
  * Handle a browser WebSocket upgrade for `/ws/raw?seat_id=<id>&cols=<c>&rows=<r>`
  * by attaching to the shared multiplexed `SeatHub` for `seatId`.
@@ -1414,13 +1633,20 @@ export function handleRawPtyWs(
 		onRawOutput = null,
 		onHarnessChange = null,
 		onClientInput = null,
-		registerRevoke = null
+		registerRevoke = null,
+		isInputAllowed = null,
+		isViewAllowed = null
 	}
 ) {
 	socket.setNoDelay(true)
 	const key = req.headers['sec-websocket-key']
 	if (!key || !seatId) {
 		socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+		socket.destroy()
+		return
+	}
+	if (activePtyWsClients >= MAX_PTY_WS_CLIENTS) {
+		socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
 		socket.destroy()
 		return
 	}
@@ -1434,34 +1660,44 @@ export function handleRawPtyWs(
 		return
 	}
 
-	const accept = wsAcceptKey(key)
-	socket.write(
-		`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
-	)
-
+	const checkInputAllowed = () => (typeof isInputAllowed !== 'function' ? true : Boolean(isInputAllowed()))
+	const checkViewAllowed = () => (typeof isViewAllowed !== 'function' ? true : Boolean(isViewAllowed()))
+	const initialObserve = Boolean(observe) || !checkInputAllowed()
 	const cleanCols = Math.max(10, Math.min(500, Number(cols) || 120))
 	const cleanRows = Math.max(4, Math.min(200, Number(rows) || 36))
 	const wsParser = new WsFrameParser()
 	let unsubRevoke = null
 
-	const hub = getOrCreateSeatHub({
-		seatId,
-		runtimeDir,
-		token,
-		initialCols: observe ? null : cleanCols,
-		initialRows: observe ? null : cleanRows,
-		observe,
-		detectLiveProgram,
-		onRawOutput,
-		onHarnessChange
-	})
+	let hub
+	try {
+		hub = getOrCreateSeatHub({
+			seatId,
+			runtimeDir,
+			token,
+			initialCols: initialObserve ? null : cleanCols,
+			initialRows: initialObserve ? null : cleanRows,
+			observe: initialObserve,
+			detectLiveProgram,
+			onRawOutput,
+			onHarnessChange
+		})
+	} catch {
+		socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+		socket.destroy()
+		return
+	}
 	if (onClientInput && !hub.onClientInput) hub.onClientInput = onClientInput
+
+	const accept = wsAcceptKey(key)
+	socket.write(
+		`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+	)
 
 	const client = {
 		socket,
 		closed: false,
 		initialized: false,
-		observe: Boolean(observe),
+		observe: initialObserve,
 		binaryMode: Boolean(binary),
 		wantCols: cleanCols,
 		wantRows: cleanRows,
@@ -1473,6 +1709,11 @@ export function handleRawPtyWs(
 		alive: true,
 		pingTimer: null,
 		queuedFrames: [],
+		isViewAllowed: typeof isViewAllowed === 'function' ? isViewAllowed : null,
+		revokeForViewPolicy() {
+			if (this.closed) return
+			sendViewDeniedAndClose(socket, (opts) => this.shutdown(opts))
+		},
 		send(obj) {
 			if (this.closed || socket.destroyed) return
 			try {
@@ -1483,6 +1724,10 @@ export function handleRawPtyWs(
 		},
 		flushQueue() {
 			if (this.closed || socket.destroyed || this.queuedFrames.length === 0) return
+			if (!checkViewAllowed()) {
+				this.revokeForViewPolicy()
+				return
+			}
 			const batch = this.queuedFrames
 			this.queuedFrames = []
 			for (const frame of batch) {
@@ -1493,9 +1738,10 @@ export function handleRawPtyWs(
 				}
 			}
 		},
-		shutdown() {
+		shutdown({ graceful = false } = {}) {
 			if (this.closed) return
 			this.closed = true
+			activePtyWsClients = Math.max(0, activePtyWsClients - 1)
 			if (this.pingTimer) {
 				clearInterval(this.pingTimer)
 				this.pingTimer = null
@@ -1503,7 +1749,21 @@ export function handleRawPtyWs(
 			unsubRevoke?.()
 			unsubRevoke = null
 			hub.clients.delete(this)
-			if (!socket.destroyed) socket.destroy()
+			if (!socket.destroyed) {
+				if (graceful) {
+					try {
+						socket.end()
+					} catch {
+						/* ignore */
+					}
+					const killTimer = setTimeout(() => {
+						if (!socket.destroyed) socket.destroy()
+					}, 50)
+					killTimer.unref?.()
+				} else {
+					socket.destroy()
+				}
+			}
 			if (hub.clients.size === 0) {
 				hub.shutdown()
 			} else {
@@ -1513,10 +1773,16 @@ export function handleRawPtyWs(
 		}
 	}
 
+	activePtyWsClients += 1
+
 	// Reap dead/sleeping browser sockets so a disconnected phone/tab never clamps live viewers
 	client.pingTimer = setInterval(() => {
 		if (client.closed || socket.destroyed) {
 			client.shutdown()
+			return
+		}
+		if (!checkViewAllowed()) {
+			client.revokeForViewPolicy()
 			return
 		}
 		if (!client.alive) {
@@ -1530,6 +1796,7 @@ export function handleRawPtyWs(
 			client.shutdown()
 		}
 	}, 20000)
+	client.pingTimer.unref?.()
 
 	hub.clients.add(client)
 
@@ -1549,8 +1816,16 @@ export function handleRawPtyWs(
 	}
 
 	const sendFreshSnapshot = () => {
+		if (!checkViewAllowed()) {
+			client.revokeForViewPolicy()
+			return
+		}
 		void fetchReadOnlySnapshotAnsiWithRetry(seatId, runtimeDir, token, hub.lastSnapshot).then((decoded) => {
 			if (client.closed) return
+			if (!checkViewAllowed()) {
+				client.revokeForViewPolicy()
+				return
+			}
 			client.initialized = true
 			if (decoded) {
 				hub.lastSnapshot = decoded
@@ -1591,7 +1866,24 @@ export function handleRawPtyWs(
 		sendFreshSnapshot()
 	}
 
+	const denyMeshInput = () => {
+		const wasWinner = hub.activeWinner === client
+		client.observe = true
+		client.send({
+			type: 'error',
+			code: 'MESH_POLICY_DENIED',
+			policy_key: 'panes_input',
+			message:
+				'Blocked by remote node Mesh RBAC policy (panes_input=off). Run `lattice policy set panes_input on` locally on that node to enable.'
+		})
+		if (wasWinner) hub.recomputeGeometry(false)
+	}
+
 	const handleClientData = (chunk) => {
+		if (!checkViewAllowed()) {
+			client.revokeForViewPolicy()
+			return
+		}
 		let frames
 		try {
 			frames = wsParser.push(chunk)
@@ -1624,6 +1916,18 @@ export function handleRawPtyWs(
 				continue
 			}
 			if (hub.closed || hub.ptySock.destroyed) continue
+			const inputAllowed = checkInputAllowed()
+			if (
+				!inputAllowed &&
+				(msg.type === 'input' ||
+					msg.type === 'keys' ||
+					msg.type === 'paste' ||
+					msg.type === 'scroll' ||
+					msg.type === 'focus')
+			) {
+				denyMeshInput()
+				continue
+			}
 			if ((msg.type === 'input' || msg.type === 'keys') && typeof msg.data === 'string') {
 				if (msg.data.charCodeAt(0) === 0x1b && TERMINAL_AUTO_RESPONSE_RE.test(msg.data)) {
 					continue
@@ -1656,6 +1960,11 @@ export function handleRawPtyWs(
 				client.activityStamp = ++globalActivitySeq
 				hub.recomputeGeometry(false)
 			} else if (msg.type === 'resync') {
+				if (!inputAllowed) {
+					client.observe = true
+					sendFreshSnapshot()
+					continue
+				}
 				if (typeof msg.cols === 'number' && typeof msg.rows === 'number') {
 					client.observe = false
 					const nextCols = Math.max(10, Math.min(500, Math.floor(msg.cols)))
@@ -1674,7 +1983,7 @@ export function handleRawPtyWs(
 				}
 				sendFreshSnapshot()
 			} else if (msg.type === 'observe') {
-				client.observe = Boolean(msg.observing)
+				client.observe = !inputAllowed ? true : Boolean(msg.observing)
 				if (typeof msg.cols === 'number' && typeof msg.rows === 'number') {
 					client.wantCols = Math.max(10, Math.min(500, Math.floor(msg.cols)))
 					client.wantRows = Math.max(4, Math.min(200, Math.floor(msg.rows)))
@@ -1683,11 +1992,18 @@ export function handleRawPtyWs(
 				// if no other active owner exists, selectGeometryWinner promotes this client automatically.
 				hub.recomputeGeometry(false)
 			} else if (msg.type === 'resize') {
-				client.observe = false
 				const nextCols = Math.max(10, Math.min(500, Math.floor(Number(msg.cols) || 120)))
 				const nextRows = Math.max(4, Math.min(200, Math.floor(Number(msg.rows) || 36)))
 				client.wantCols = nextCols
 				client.wantRows = nextRows
+				if (!inputAllowed) {
+					client.observe = true
+					if (msg.claim === true) {
+						denyMeshInput()
+					}
+					continue
+				}
+				client.observe = false
 				if (msg.claim === true) {
 					client.activityStamp = ++globalActivitySeq
 				}
@@ -1707,6 +2023,7 @@ export function handleRawPtyWs(
 
 	socket.on('data', handleClientData)
 	if (head && head.length > 0) handleClientData(head)
+	socket.on('end', () => client.shutdown())
 	socket.on('error', () => client.shutdown())
 	socket.on('close', () => client.shutdown())
 }
@@ -1780,11 +2097,27 @@ export function decodeScreenDiffPlain(buf) {
  * Critically omits `cols`/`rows` from `AuthAttach` so flipping to Chat mode NEVER resizes
  * or corrupts the live PTY dimensions of running TUIs (OpenCode, Codex, Claude, Grok, AGY).
  */
-export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = defaultRuntimeDir() }) {
+export function handleScreenStateWs(
+	req,
+	socket,
+	head,
+	{
+		seatId,
+		runtimeDir = defaultRuntimeDir(),
+		registerRevoke = null,
+		isInputAllowed = null,
+		isViewAllowed = null
+	}
+) {
 	socket.setNoDelay(true)
 	const key = req.headers['sec-websocket-key']
 	if (!key || !seatId) {
 		socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+		socket.destroy()
+		return
+	}
+	if (activePtyWsClients >= MAX_PTY_WS_CLIENTS) {
+		socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
 		socket.destroy()
 		return
 	}
@@ -1798,12 +2131,22 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 		return
 	}
 
+	const checkInputAllowed = () => (typeof isInputAllowed !== 'function' ? true : Boolean(isInputAllowed()))
+	const checkViewAllowed = () => (typeof isViewAllowed !== 'function' ? true : Boolean(isViewAllowed()))
+
+	let ptySock
+	try {
+		ptySock = connectDaemonPty(runtimeDir)
+	} catch {
+		socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+		socket.destroy()
+		return
+	}
 	const accept = wsAcceptKey(key)
 	socket.write(
 		`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
 	)
 
-	const ptySock = net.connect(path.join(runtimeDir, 'pty.sock'))
 	const ptyParser = new PtyFrameParser()
 	const wsParser = new WsFrameParser()
 	let closed = false
@@ -1814,8 +2157,21 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 		socket.write(encodeWsFrame(0x1, JSON.stringify(obj)))
 	}
 
+	const revokeForViewPolicy = () => {
+		if (closed) return
+		sendViewDeniedAndClose(socket, shutdown)
+	}
+
 	const pingTimer = setInterval(() => {
-		if (closed || socket.destroyed || !alive) {
+		if (closed || socket.destroyed) {
+			shutdown()
+			return
+		}
+		if (!checkViewAllowed()) {
+			revokeForViewPolicy()
+			return
+		}
+		if (!alive) {
 			shutdown()
 			return
 		}
@@ -1828,15 +2184,51 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 	}, 20_000)
 	pingTimer.unref?.()
 
-	const shutdown = () => {
+	let unsubRevoke = null
+	activePtyWsClients += 1
+	const shutdown = ({ graceful = false } = {}) => {
 		if (closed) return
 		closed = true
+		activePtyWsClients = Math.max(0, activePtyWsClients - 1)
 		clearInterval(pingTimer)
+		try {
+			unsubRevoke?.()
+		} catch {
+			/* ignore */
+		}
+		unsubRevoke = null
 		if (!ptySock.destroyed) ptySock.destroy()
-		if (!socket.destroyed) socket.destroy()
+		if (!socket.destroyed) {
+			if (graceful) {
+				try {
+					socket.end()
+				} catch {
+					/* ignore */
+				}
+				const killTimer = setTimeout(() => {
+					if (!socket.destroyed) socket.destroy()
+				}, 50)
+				killTimer.unref?.()
+			} else {
+				socket.destroy()
+			}
+		}
 	}
 
-	ptySock.on('connect', () => {
+	if (typeof registerRevoke === 'function') {
+		unsubRevoke = registerRevoke(() => {
+			if (closed || socket.destroyed) return
+			try {
+				const reason = Buffer.concat([Buffer.from([0x03, 0xf0]), Buffer.from('device_revoked', 'utf8')])
+				socket.write(encodeWsFrame(0x8, reason))
+			} catch {
+				/* ignore */
+			}
+			shutdown()
+		})
+	}
+
+	ptySock.on(socketReadyEvent(ptySock), () => {
 		// Intentionally omit `cols` and `rows` so Chat mode observes the existing PTY size without resizing it
 		const attachPayload = Buffer.from(
 			JSON.stringify({
@@ -1850,6 +2242,10 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 	})
 
 	ptySock.on('data', (chunk) => {
+		if (!checkViewAllowed()) {
+			revokeForViewPolicy()
+			return
+		}
 		let frames
 		try {
 			frames = ptyParser.push(chunk)
@@ -1882,6 +2278,10 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 	})
 
 	const handleClientData = (chunk) => {
+		if (!checkViewAllowed()) {
+			revokeForViewPolicy()
+			return
+		}
 		let frames
 		try {
 			frames = wsParser.push(chunk)
@@ -1912,6 +2312,23 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 				continue
 			}
 			if (ptySock.destroyed) continue
+			if (
+				(msg.type === 'input' ||
+					msg.type === 'keys' ||
+					msg.type === 'paste' ||
+					msg.type === 'scroll' ||
+					msg.type === 'focus') &&
+				!checkInputAllowed()
+			) {
+				sendWsText({
+					type: 'error',
+					code: 'MESH_POLICY_DENIED',
+					policy_key: 'panes_input',
+					message:
+						'Blocked by remote node Mesh RBAC policy (panes_input=off). Run `lattice policy set panes_input on` locally on that node to enable.'
+				})
+				continue
+			}
 			if ((msg.type === 'input' || msg.type === 'keys') && typeof msg.data === 'string') {
 				const bytes = Buffer.from(msg.data, 'utf8')
 				if (bytes.length > 0 && bytes.length <= 256 * 1024) {
@@ -1929,6 +2346,7 @@ export function handleScreenStateWs(req, socket, head, { seatId, runtimeDir = de
 		shutdown()
 	})
 	ptySock.on('close', shutdown)
+	socket.on('end', shutdown)
 	socket.on('error', shutdown)
 	socket.on('close', shutdown)
 }

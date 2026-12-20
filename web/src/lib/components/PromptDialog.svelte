@@ -99,7 +99,7 @@
 						disabled={(!isConfirm && !dialog.allowEmpty && !draft.trim()) || busy}
 						data-prompt-confirm
 						class="h-8 rounded border px-3.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40 {dialog.danger
-							? 'border-rose-500/60 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30'
+							? 'border-status-err/55 bg-status-err/15 text-status-err hover:bg-status-err/25'
 							: 'border-border-strong bg-elevated text-ink hover:bg-hover'}"
 					>
 						{dialog.confirmLabel || (isConfirm ? 'Confirm' : 'Save')}

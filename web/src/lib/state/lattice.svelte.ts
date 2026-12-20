@@ -8,12 +8,15 @@ import type {
 	EnrolledDevice,
 	HarnessKind,
 	HostTailcatStatus,
+	MtlsCertUploadPayload,
+	MtlsTestResult,
 	PairingCodeState,
 	Pane,
 	PaneKind,
 	PaneLayout,
 	PresenceViewer,
 	PromptDialogState,
+	SecretPromptItem,
 	ServerAgentStatus,
 	SplitDirection,
 	SplitNode,
@@ -46,6 +49,20 @@ import {
 	type AgentNotification,
 	type AgentNotificationKind
 } from '$lib/terminal/notifications';
+import {
+	evaluateOfflineWorkspaceVisibility,
+	OFFLINE_WORKSPACE_GRACE_MS,
+	resolveDisconnectedSince,
+	type OfflineWorkspaceNotice
+} from '$lib/offline-workspaces';
+import { buildAgentLaunchArgs } from '$lib/agent-launch';
+import type {
+	MetricsSummaryResult,
+	TraceListResult,
+	TracePruneResult,
+	TraceSettingsPatch,
+	TraceStatusResult
+} from '$lib/traces';
 
 export interface HarnessPreset {
 	harness: HarnessKind;
@@ -284,8 +301,13 @@ export class LatticeStore {
 	);
 	activeComputerId = $state(this.initialBootCache?.activeComputerId || 'local');
 	computerDisconnectedSince = $state<Record<string, number>>({});
+	hiddenOfflineComputerIds = $state<string[]>([]);
+	offlineWorkspaceNotices = $state<OfflineWorkspaceNotice[]>([]);
 	disconnectClockMs = $state(Date.now());
 	private disconnectClockTimer: ReturnType<typeof setInterval> | null = null;
+	private disconnectClockStepMs = 0;
+	private dismissedOfflineNoticeKeys = new Set<string>();
+	private offlineNoticeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private bootCacheTimer: ReturnType<typeof setTimeout> | null = null;
 	sidebarOpen = $state(typeof window === 'undefined' ? true : window.innerWidth > 768);
 	sidebarWidth = $state(
@@ -338,6 +360,7 @@ export class LatticeStore {
 	private hostMetricsTimer: ReturnType<typeof setInterval> | null = null;
 	networkSettings = $state<NetworkSettings | null>(null);
 	authState = $state<AuthMeState | null>(null);
+	storageInfo = $state<import('$lib/types').WebStorageInfo | null>(null);
 	pairingRequired = $state(false);
 	enrolledDevices = $state<EnrolledDevice[]>([]);
 	pairingCode = $state<PairingCodeState | null>(null);
@@ -360,8 +383,10 @@ export class LatticeStore {
 	usageErrorByComputer = $state<Record<string, string | null>>({});
 	watchModalOpen = $state(false);
 	watchModalTargetSeatId = $state<string | null>(null);
+	traceModalOpen = $state(false);
 	contextMenu = $state<ContextMenuState | null>(null);
 	promptDialog = $state<PromptDialogState | null>(null);
+	secretPromptsByComputer = $state<Record<string, SecretPromptItem[]>>({});
 	toast = $state<ToastItem | null>(null);
 	agentNotifications = $state<AgentNotification[]>([]);
 	mountedTabKeys = $state<string[]>([]);
@@ -400,9 +425,13 @@ export class LatticeStore {
 			sendRawInput: (data: string) => void;
 			getVisibleText: () => string;
 			focus: () => void;
+			scrollPages?: (delta: number) => void;
+			cycleLens?: () => void;
 			retryNow?: () => void;
 		}
 	>();
+	agentActivitySeq = $state<Record<string, number>>({});
+	private activityCounter = 0;
 	private seq = 0;
 	private refreshing = false;
 
@@ -483,6 +512,7 @@ export class LatticeStore {
 
 	constructor() {
 		if (typeof window !== 'undefined') {
+			this.loadDismissedOfflineNoticeKeys();
 			// Seed per-machine workspace map from cached reload skeleton so bootstrap reconciles in-place
 			if (this.initialBootCache?.workspaces?.length) {
 				for (const ws of this.workspaces) {
@@ -492,9 +522,217 @@ export class LatticeStore {
 					else this.machineWorkspaces.set(ws.computerId, [ws]);
 				}
 			}
+			this.syncDisconnectGraceClock();
 			void this.connect();
 			this.startHostMetricsPoller();
 		}
+	}
+
+	private loadDismissedOfflineNoticeKeys() {
+		if (typeof window === 'undefined') return;
+		try {
+			const raw = window.sessionStorage.getItem('lattice:dismissed-offline-notices');
+			if (!raw) return;
+			const parsed = JSON.parse(raw);
+			if (Array.isArray(parsed)) {
+				for (const key of parsed) {
+					if (typeof key === 'string' && key) this.dismissedOfflineNoticeKeys.add(key);
+				}
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+
+	private saveDismissedOfflineNoticeKeys() {
+		if (typeof window === 'undefined') return;
+		try {
+			window.sessionStorage.setItem(
+				'lattice:dismissed-offline-notices',
+				JSON.stringify(Array.from(this.dismissedOfflineNoticeKeys).slice(-64))
+			);
+		} catch {
+			/* ignore */
+		}
+	}
+
+	isComputerWorkspacesHidden(computerId: string): boolean {
+		return Boolean(computerId && computerId !== 'local' && this.hiddenOfflineComputerIds.includes(computerId));
+	}
+
+	dismissOfflineWorkspaceNotice(noticeId: string) {
+		const target = this.offlineWorkspaceNotices.find((n) => n.id === noticeId);
+		if (target && target.kind === 'hidden') {
+			const key = `${target.computerId}:${target.disconnectedSince ?? 0}`;
+			this.dismissedOfflineNoticeKeys.add(key);
+			this.saveDismissedOfflineNoticeKeys();
+		}
+		const timer = this.offlineNoticeTimers.get(noticeId);
+		if (timer) {
+			clearTimeout(timer);
+			this.offlineNoticeTimers.delete(noticeId);
+		}
+		this.offlineWorkspaceNotices = this.offlineWorkspaceNotices.filter((n) => n.id !== noticeId);
+	}
+
+	private pushOfflineWorkspaceNotice(notice: OfflineWorkspaceNotice, autoDismissMs = 0) {
+		// Replace any existing notice for the same computer so we never duplicate pills per machine
+		const existingForComp = this.offlineWorkspaceNotices.filter((n) => n.computerId === notice.computerId);
+		for (const old of existingForComp) {
+			const t = this.offlineNoticeTimers.get(old.id);
+			if (t) {
+				clearTimeout(t);
+				this.offlineNoticeTimers.delete(old.id);
+			}
+		}
+		const filtered = this.offlineWorkspaceNotices.filter((n) => n.computerId !== notice.computerId);
+		this.offlineWorkspaceNotices = [notice, ...filtered].slice(0, 4);
+		if (autoDismissMs > 0 && typeof window !== 'undefined') {
+			const timer = setTimeout(() => {
+				this.offlineNoticeTimers.delete(notice.id);
+				this.offlineWorkspaceNotices = this.offlineWorkspaceNotices.filter((n) => n.id !== notice.id);
+			}, autoDismissMs);
+			this.offlineNoticeTimers.set(notice.id, timer);
+		}
+	}
+
+	private enforceOfflineWorkspaceGrace(now = Date.now()): { anyPendingExpiry: boolean } {
+		const prevHidden = new Set(this.hiddenOfflineComputerIds);
+		const nextHidden: string[] = [];
+		let anyPendingExpiry = false;
+		let workspacesEvicted = false;
+		const newlyRestoredIds: string[] = [];
+		const activeComputerIds = new Set(this.computers.map((c) => c.id));
+
+		for (const comp of this.computers) {
+			if (comp.isLocal) continue;
+			const ev = evaluateOfflineWorkspaceVisibility(
+				comp,
+				this.computerDisconnectedSince[comp.id],
+				now,
+				OFFLINE_WORKSPACE_GRACE_MS
+			);
+
+			if (!ev.disconnected) {
+				// Machine is back online: clear hidden state, clear stale dismissed keys, and trigger rediscovery
+				let clearedDismissed = false;
+				for (const key of Array.from(this.dismissedOfflineNoticeKeys)) {
+					if (key.startsWith(`${comp.id}:`)) {
+						this.dismissedOfflineNoticeKeys.delete(key);
+						clearedDismissed = true;
+					}
+				}
+				if (clearedDismissed) this.saveDismissedOfflineNoticeKeys();
+
+				if (prevHidden.has(comp.id)) {
+					newlyRestoredIds.push(comp.id);
+					this.pushOfflineWorkspaceNotice(
+						{
+							id: `offline-ws-restored:${comp.id}:${now}`,
+							computerId: comp.id,
+							label: comp.label,
+							kind: 'restored',
+							hiddenCount: 0,
+							disconnectedSince: null,
+							createdAt: now
+						},
+						4_500
+					);
+				} else if (
+					this.offlineWorkspaceNotices.some((n) => n.computerId === comp.id && n.kind === 'hidden')
+				) {
+					this.offlineWorkspaceNotices = this.offlineWorkspaceNotices.filter(
+						(n) => !(n.computerId === comp.id && n.kind === 'hidden')
+					);
+				}
+				continue;
+			}
+
+			if (!ev.hidden) {
+				anyPendingExpiry = true;
+				continue;
+			}
+
+			// Machine has been continuously disconnected >= 10 minutes: hide/evict its workspaces
+			nextHidden.push(comp.id);
+			const cachedList = this.machineWorkspaces.get(comp.id);
+			const visibleCount =
+				cachedList?.length ??
+				this.workspaces.filter((w) => w.id !== 'pending' && w.computerId === comp.id).length;
+
+			if (this.machineWorkspaces.delete(comp.id)) {
+				workspacesEvicted = true;
+			}
+			if (this.workspaces.some((w) => w.computerId === comp.id)) {
+				workspacesEvicted = true;
+			}
+			this.machineSessionRevs.delete(comp.id);
+			const existingPresence = this.remotePresenceClients.get(comp.id);
+			if (existingPresence) {
+				existingPresence.dispose();
+				this.remotePresenceClients.delete(comp.id);
+			}
+
+			// Remove stale per-machine DAG entries while offline (rediscovered on reconnect)
+			let dagMutated = false;
+			const nextDags: Record<string, TaskDag> = {};
+			for (const [k, v] of Object.entries(this.paneDags)) {
+				if (k.startsWith(`${comp.id}/`)) {
+					dagMutated = true;
+					continue;
+				}
+				nextDags[k] = v;
+			}
+			if (dagMutated) this.paneDags = nextDags;
+
+			const since = ev.disconnectedSince ?? now;
+			const episodeKey = `${comp.id}:${since}`;
+			const alreadyNotified = this.offlineWorkspaceNotices.some(
+				(n) => n.computerId === comp.id && n.kind === 'hidden'
+			);
+			if (!prevHidden.has(comp.id) || (!alreadyNotified && !this.dismissedOfflineNoticeKeys.has(episodeKey))) {
+				if (!this.dismissedOfflineNoticeKeys.has(episodeKey)) {
+					this.pushOfflineWorkspaceNotice({
+						id: `offline-ws-hidden:${episodeKey}`,
+						computerId: comp.id,
+						label: comp.label,
+						kind: 'hidden',
+						hiddenCount: visibleCount,
+						disconnectedSince: since,
+						createdAt: now
+					});
+				}
+			}
+		}
+
+		// Drop notices for removed machines
+		if (this.offlineWorkspaceNotices.some((n) => !activeComputerIds.has(n.computerId))) {
+			this.offlineWorkspaceNotices = this.offlineWorkspaceNotices.filter((n) =>
+				activeComputerIds.has(n.computerId)
+			);
+		}
+
+		const hiddenChanged =
+			nextHidden.length !== this.hiddenOfflineComputerIds.length ||
+			nextHidden.some((id, idx) => id !== this.hiddenOfflineComputerIds[idx]);
+		if (hiddenChanged) {
+			this.hiddenOfflineComputerIds = nextHidden;
+		}
+
+		if (workspacesEvicted) {
+			this.rebuildMergedWorkspaces(null);
+			this.pruneMountedTabs();
+		}
+
+		if (newlyRestoredIds.length > 0 && this.bootstrapped) {
+			for (const cid of newlyRestoredIds) {
+				this.machineSessionRevs.set(cid, -1);
+				this.connectRemotePresence(cid, true);
+				void this.refreshMachine(cid, { silent: true });
+			}
+		}
+
+		return { anyPendingExpiry };
 	}
 
 	private scheduleBootCacheSave() {
@@ -523,19 +761,24 @@ export class LatticeStore {
 
 	private syncDisconnectGraceClock() {
 		const now = Date.now();
-		let anyTransitional = false;
+		let anyFastGrace = false;
 		const nextMap: Record<string, number> = { ...this.computerDisconnectedSince };
 		let mapChanged = false;
 		const seen = new Set<string>();
 		for (const c of this.computers) {
 			seen.add(c.id);
 			const st = c.status ?? 'connected';
-			if (st === 'reconnecting' || st === 'degraded' || st === 'offline') {
-				if (!nextMap[c.id]) {
-					nextMap[c.id] = now;
+			const isDown =
+				st === 'reconnecting' || st === 'degraded' || st === 'offline' || (!c.isLocal && c.wsOk === false);
+			if (isDown) {
+				const resolved = c.isLocal ? (nextMap[c.id] ?? now) : (resolveDisconnectedSince(c, nextMap[c.id], now) ?? now);
+				if (nextMap[c.id] !== resolved) {
+					nextMap[c.id] = resolved;
 					mapChanged = true;
 				}
-				if (st === 'reconnecting' || st === 'degraded') anyTransitional = true;
+				if ((st === 'reconnecting' || st === 'degraded') && now - resolved < 15_000) {
+					anyFastGrace = true;
+				}
 			} else if (nextMap[c.id]) {
 				delete nextMap[c.id];
 				mapChanged = true;
@@ -548,14 +791,31 @@ export class LatticeStore {
 			}
 		}
 		if (mapChanged) this.computerDisconnectedSince = nextMap;
-		if (anyTransitional && !this.disconnectClockTimer && typeof window !== 'undefined') {
-			this.disconnectClockMs = now;
-			this.disconnectClockTimer = setInterval(() => {
-				this.disconnectClockMs = Date.now();
-			}, 450);
-		} else if (!anyTransitional && this.disconnectClockTimer) {
+		const { anyPendingExpiry } = this.enforceOfflineWorkspaceGrace(now);
+		const desiredStep = anyFastGrace ? 450 : anyPendingExpiry ? 5_000 : 0;
+		if (desiredStep > 0 && typeof window !== 'undefined') {
+			if (!this.disconnectClockTimer || this.disconnectClockStepMs !== desiredStep) {
+				if (this.disconnectClockTimer) clearInterval(this.disconnectClockTimer);
+				this.disconnectClockMs = now;
+				this.disconnectClockStepMs = desiredStep;
+				this.disconnectClockTimer = setInterval(() => {
+					const tickNow = Date.now();
+					this.disconnectClockMs = tickNow;
+					const { anyPendingExpiry: stillPending } = this.enforceOfflineWorkspaceGrace(tickNow);
+					if (!stillPending && this.disconnectClockStepMs >= 5_000 && this.disconnectClockTimer) {
+						clearInterval(this.disconnectClockTimer);
+						this.disconnectClockTimer = null;
+						this.disconnectClockStepMs = 0;
+					} else if (this.disconnectClockStepMs < 5_000) {
+						// Re-evaluate cadence once initial 15s fast grace passes
+						this.syncDisconnectGraceClock();
+					}
+				}, desiredStep);
+			}
+		} else if (this.disconnectClockTimer) {
 			clearInterval(this.disconnectClockTimer);
 			this.disconnectClockTimer = null;
+			this.disconnectClockStepMs = 0;
 		}
 	}
 
@@ -581,49 +841,76 @@ export class LatticeStore {
 		return prefix ? `${prefix}:${code}` : code;
 	});
 
-	async refreshActiveHostMetrics() {
+	private hostMetricsFetchedAt = new Map<string, number>();
+	private hostMetricsInflight = new Map<string, Promise<void>>();
+
+	async refreshActiveHostMetrics(force = false) {
 		if (typeof window === 'undefined' || this.pairingRequired) return;
-		if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+		if (typeof document !== 'undefined' && (document.hidden || document.visibilityState !== 'visible')) return;
 		if (!latticeSettings.data.pcLoadInFooter) return;
 		const cid = this.activeWorkspace?.computerId || this.activeComputerId || 'local';
 		const comp = this.computerById(cid);
 		if (comp && !comp.isLocal && comp.status !== 'connected') return;
-		try {
-			const res = await fetch(`${this.apiPrefixFor(cid)}api/system/metrics`);
-			if (!res.ok) return;
-			const body = await res.json();
-			const prev = this.hostMetrics[cid];
-			if (
-				prev &&
-				prev.host === body.host &&
-				prev.cpu_percent === body.cpu_percent &&
-				prev.memory_percent === body.memory_percent &&
-				prev.disk_percent === body.disk_percent
-			) {
-				return;
-			}
-			this.hostMetrics = {
-				...this.hostMetrics,
-				[cid]: {
-					host: String(body.host || comp?.name || comp?.label || 'local'),
-					label: body.label,
-					cpu_percent: typeof body.cpu_percent === 'number' ? body.cpu_percent : null,
-					memory_percent: typeof body.memory_percent === 'number' ? body.memory_percent : null,
-					disk_percent: typeof body.disk_percent === 'number' ? body.disk_percent : null
-				}
-			};
-			this.scheduleBootCacheSave();
-		} catch {
-			/* silent */
+		const now = Date.now();
+		if (!force) {
+			const last = this.hostMetricsFetchedAt.get(cid) ?? 0;
+			if (last > 0 && now - last < 8_000) return;
 		}
+		if (this.hostMetricsInflight.has(cid)) return;
+		const req = (async () => {
+			try {
+				const res = await fetch(`${this.apiPrefixFor(cid)}api/system/metrics`);
+				if (!res.ok) return;
+				this.hostMetricsFetchedAt.set(cid, Date.now());
+				const body = await res.json();
+				const prev = this.hostMetrics[cid];
+				if (
+					prev &&
+					prev.host === body.host &&
+					prev.cpu_percent === body.cpu_percent &&
+					prev.memory_percent === body.memory_percent &&
+					prev.disk_percent === body.disk_percent
+				) {
+					return;
+				}
+				this.hostMetrics = {
+					...this.hostMetrics,
+					[cid]: {
+						host: String(body.host || comp?.name || comp?.label || 'local'),
+						label: body.label,
+						cpu_percent: typeof body.cpu_percent === 'number' ? body.cpu_percent : null,
+						memory_percent: typeof body.memory_percent === 'number' ? body.memory_percent : null,
+						disk_percent: typeof body.disk_percent === 'number' ? body.disk_percent : null
+					}
+				};
+				this.scheduleBootCacheSave();
+			} catch {
+				/* silent */
+			} finally {
+				this.hostMetricsInflight.delete(cid);
+			}
+		})();
+		this.hostMetricsInflight.set(cid, req);
+		return req;
 	}
 
 	private startHostMetricsPoller() {
 		if (typeof window === 'undefined' || this.hostMetricsTimer) return;
-		void this.refreshActiveHostMetrics();
-		this.hostMetricsTimer = setInterval(() => {
+		const cid = this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		const hasBootCachedMetrics = Boolean(this.hostMetrics[cid]);
+		if (hasBootCachedMetrics) {
+			setTimeout(() => {
+				void this.refreshActiveHostMetrics();
+			}, 1500);
+		} else {
 			void this.refreshActiveHostMetrics();
-		}, 4_000);
+		}
+		this.hostMetricsTimer = setInterval(() => {
+			if (typeof document !== 'undefined' && (document.hidden || document.visibilityState !== 'visible')) {
+				return;
+			}
+			void this.refreshActiveHostMetrics();
+		}, 10_000);
 	}
 
 	private nextId(prefix: string): string {
@@ -748,8 +1035,12 @@ export class LatticeStore {
 						this.applyComputersPayload(msg.catalog);
 					} else if (msg.kind === 'machine_states' && msg.machines) {
 						this.applyServerMachineStates(msg.machines);
-					} else if (msg.kind === 'preferences_updated' && msg.preferences) {
-						latticeSettings.applyRemotePreferences(msg.preferences, msg.revision);
+					} else if (msg.kind === 'preferences_updated' && (msg.settings || msg.preferences)) {
+						latticeSettings.applyRemotePreferences(
+							msg.settings || msg.preferences,
+							msg.revision,
+							msg.device_id
+						);
 					} else if (msg.kind === 'devices_update') {
 						if (this.devicesModalOpen) void this.loadEnrolledDevices();
 					} else if (msg.kind === 'usage_update' && msg.usage && Array.isArray(msg.usage.providers)) {
@@ -880,11 +1171,18 @@ export class LatticeStore {
 					auth?: AuthMeState;
 					boot_id?: string;
 					rev?: number;
+					device_settings?: {
+						device_id?: string | null;
+						revision?: number;
+						settings?: Record<string, unknown>;
+					};
+					storage?: import('$lib/types').WebStorageInfo;
 					session?: SessionDoc;
 					viewers?: PresenceViewer[];
 					watches?: WatchRecord[];
 					watchKills?: WatchKillRecord[];
 					watchesEnabled?: boolean;
+					secretPrompts?: SecretPromptItem[];
 					usage?: UsageReport;
 					machines?: { local?: { label?: string }; machines?: Array<Record<string, unknown>> };
 				};
@@ -892,6 +1190,13 @@ export class LatticeStore {
 					this.authState = boot.auth;
 					this.pairingRequired = Boolean(boot.auth.pairing_required && !boot.auth.authenticated);
 					if (this.pairingRequired) return;
+				}
+				if (boot.storage) {
+					this.storageInfo = boot.storage;
+				}
+				if (boot.device_settings) {
+					latticeSettings.hydrateFromServer(boot.device_settings);
+					this.terminalFontSize = latticeSettings.data.terminalFontSize;
 				}
 				if (boot.boot_id) {
 					this.noteMachineBootId('local', boot.boot_id);
@@ -915,6 +1220,9 @@ export class LatticeStore {
 				if (typeof boot.watchesEnabled === 'boolean') {
 					this.watchesGlobalEnabled = boot.watchesEnabled;
 				}
+				if (Array.isArray(boot.secretPrompts)) {
+					this.applySecretPrompts('local', boot.secretPrompts);
+				}
 				if (boot.usage && Array.isArray(boot.usage.providers)) {
 					this.applyUsageReport('local', boot.usage);
 				}
@@ -932,10 +1240,12 @@ export class LatticeStore {
 				} catch {}
 				return;
 			}
+			await latticeSettings.pullDeviceSettings(true);
+			this.terminalFontSize = latticeSettings.data.terminalFontSize;
 			await this.loadComputers();
 			await this.refresh();
-		} else {
-			// Background-refresh upstream machines silently after paint
+		} else if (this.computers.length === 0) {
+			// Only fetch /api/machines if /api/bootstrap did not already provide the catalog!
 			void this.loadComputers();
 		}
 
@@ -1031,6 +1341,9 @@ export class LatticeStore {
 								this.watchesGlobalEnabled = msg.watches.global_enabled;
 							}
 						}
+						if (Array.isArray(msg.secretPrompts)) {
+							this.applySecretPrompts('local', msg.secretPrompts);
+						}
 						if (msg.usage && Array.isArray(msg.usage.providers)) {
 							this.applyUsageReport('local', msg.usage as UsageReport);
 						}
@@ -1049,6 +1362,8 @@ export class LatticeStore {
 						if (typeof msg.global_enabled === 'boolean') {
 							this.watchesGlobalEnabled = msg.global_enabled;
 						}
+					} else if (msg.type === 'secret_prompts_update') {
+						this.applySecretPrompts('local', Array.isArray(msg.prompts) ? msg.prompts : []);
 					} else if (msg.type === 'presence' && Array.isArray(msg.viewers)) {
 						this.viewers = msg.viewers;
 					} else if (msg.type === 'pane_dag_update' && msg.seat_id) {
@@ -1195,6 +1510,11 @@ export class LatticeStore {
 						if (msg.usage && Array.isArray(msg.usage.providers)) {
 							this.applyUsageReport(computerId, msg.usage as UsageReport);
 						}
+						if (Array.isArray(msg.secretPrompts)) {
+							this.applySecretPrompts(computerId, msg.secretPrompts);
+						}
+					} else if (msg.type === 'secret_prompts_update') {
+						this.applySecretPrompts(computerId, Array.isArray(msg.prompts) ? msg.prompts : []);
 					} else if (msg.type === 'usage_update' && msg.usage && Array.isArray(msg.usage.providers)) {
 						this.applyUsageReport(computerId, msg.usage as UsageReport);
 					} else if (msg.type === 'pane_dag_update' && msg.seat_id) {
@@ -1229,6 +1549,65 @@ export class LatticeStore {
 		});
 		this.remotePresenceClients.set(computerId, client);
 		client.connect();
+	}
+
+	applySecretPrompts(computerId: string, prompts: SecretPromptItem[]) {
+		const cid = computerId || 'local';
+		const normalized = (Array.isArray(prompts) ? prompts : []).map((p) => ({
+			...p,
+			computerId: cid
+		}));
+		this.secretPromptsByComputer = {
+			...this.secretPromptsByComputer,
+			[cid]: normalized
+		};
+	}
+
+	get secretPrompts(): SecretPromptItem[] {
+		const out: SecretPromptItem[] = [];
+		for (const list of Object.values(this.secretPromptsByComputer)) {
+			if (Array.isArray(list)) out.push(...list);
+		}
+		out.sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+		return out;
+	}
+
+	async respondSecretPrompt(
+		prompt: SecretPromptItem,
+		action: 'submit' | 'cancel',
+		secret?: string
+	): Promise<{ ok: boolean; status?: string; error?: string }> {
+		const cid = prompt.computerId || 'local';
+		const prefix = this.apiPrefixFor(cid);
+		const url = `${prefix}api/secret-prompts/${encodeURIComponent(prompt.id)}/respond`;
+		const body = action === 'submit' ? { action: 'submit', secret: secret ?? '' } : { action: 'cancel' };
+		const res = await fetch(url, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			cache: 'no-store',
+			body: JSON.stringify(body)
+		});
+		const data = (await res.json().catch(() => ({}))) as {
+			ok?: boolean;
+			status?: string;
+			error?: string;
+		};
+		if (!res.ok || !data.ok) {
+			if (res.status === 404) {
+				const cur = this.secretPromptsByComputer[cid] || [];
+				this.applySecretPrompts(
+					cid,
+					cur.filter((p) => p.id !== prompt.id)
+				);
+			}
+			return { ok: false, error: data.error || `HTTP ${res.status}` };
+		}
+		const cur = this.secretPromptsByComputer[cid] || [];
+		this.applySecretPrompts(
+			cid,
+			cur.filter((p) => p.id !== prompt.id)
+		);
+		return { ok: true, status: data.status };
 	}
 
 	applyUsageReport(computerId: string, report: UsageReport) {
@@ -1281,15 +1660,129 @@ export class LatticeStore {
 		}
 	}
 
-	async fetchDagTemplates() {
+	async refreshAllConnectedUsage(forceRefresh = false): Promise<void> {
+		const hosts = this.computers.filter((c) => c.isLocal || c.status === 'connected');
+		const ids = hosts.length > 0 ? hosts.map((h) => h.id) : ['local'];
+		await Promise.allSettled(ids.map((id) => this.refreshUsage(id, forceRefresh)));
+	}
+
+	async fetchDagTemplates(paneKey?: string) {
+		const res = await this.searchDagTemplates(paneKey || 'local', { limit: 10, offset: 0 });
+		this.dagTemplates = res.templates;
+		return res;
+	}
+
+	async searchDagTemplates(
+		paneKey: string,
+		opts: { query?: string; limit?: number; offset?: number; tag?: string; refresh?: boolean } = {}
+	): Promise<{
+		templates: DagTemplateSummary[];
+		total: number;
+		library_total: number;
+		offset: number;
+		limit: number;
+		has_more: boolean;
+		query: string;
+		templates_dir?: string;
+		took_ms?: number;
+	}> {
+		const { computerId } = this.parsePaneKey(paneKey);
+		const limit = Math.max(1, Math.min(100, opts.limit ?? 10));
+		const offset = Math.max(0, opts.offset ?? 0);
+		const query = (opts.query ?? '').trim();
 		try {
-			const res = await this.rpc('dag.templates', {});
-			if (Array.isArray(res?.templates)) {
-				this.dagTemplates = res.templates;
+			const res = await this.rpcFor(computerId, 'dag.templates', {
+				query,
+				limit,
+				offset,
+				...(opts.tag ? { tag: opts.tag } : {}),
+				...(opts.refresh ? { refresh: true } : {})
+			});
+			const list: DagTemplateSummary[] = Array.isArray(res?.templates) ? res.templates : [];
+			// Backwards-compatible client-side cap if a remote host runs an older daemon returning an unpaginated list
+			if (typeof res?.total !== 'number') {
+				const qLower = query.toLowerCase();
+				const filtered = qLower
+					? list.filter(
+							(t) =>
+								t.id.toLowerCase().includes(qLower) ||
+								(t.title || '').toLowerCase().includes(qLower) ||
+								(t.description || '').toLowerCase().includes(qLower) ||
+								(t.tags || []).some((tg) => tg.toLowerCase().includes(qLower))
+						)
+					: list;
+				const sliced = filtered.slice(offset, offset + limit);
+				return {
+					templates: sliced,
+					total: filtered.length,
+					library_total: list.length,
+					offset,
+					limit,
+					has_more: offset + sliced.length < filtered.length,
+					query
+				};
 			}
+			return {
+				templates: list,
+				total: res.total,
+				library_total: typeof res.library_total === 'number' ? res.library_total : res.total,
+				offset: typeof res.offset === 'number' ? res.offset : offset,
+				limit: typeof res.limit === 'number' ? res.limit : limit,
+				has_more: Boolean(res.has_more),
+				query: typeof res.query === 'string' ? res.query : query,
+				templates_dir: typeof res.templates_dir === 'string' ? res.templates_dir : '',
+				took_ms: typeof res.took_ms === 'number' ? res.took_ms : undefined
+			};
 		} catch {
-			/* ignore */
+			return {
+				templates: [],
+				total: 0,
+				library_total: 0,
+				offset,
+				limit,
+				has_more: false,
+				query
+			};
 		}
+	}
+
+	async importPaneDag(
+		paneKey: string,
+		payload: {
+			raw: string;
+			filename?: string;
+			title?: string;
+			description?: string;
+			tags?: string[];
+			save_as?: string;
+			load?: boolean;
+			merge?: boolean;
+		}
+	) {
+		const { computerId, seatId } = this.parsePaneKey(paneKey);
+		return await this.rpcFor(computerId, 'dag.import', {
+			target: seatId,
+			raw: payload.raw,
+			filename: payload.filename || '',
+			title: payload.title || '',
+			description: payload.description || '',
+			tags: payload.tags || [],
+			save_as: payload.save_as || '',
+			load: payload.load !== false,
+			merge: Boolean(payload.merge)
+		});
+	}
+
+	async deleteDagTemplate(paneKey: string, templateId: string) {
+		const { computerId } = this.parsePaneKey(paneKey);
+		return await this.rpcFor(computerId, 'dag.delete_template', { template: templateId });
+	}
+
+	computerLabelForPane(paneKey: string): string {
+		const { computerId } = this.parsePaneKey(paneKey);
+		if (computerId === 'local') return 'This computer';
+		const m = this.machines.find((item) => item.id === computerId);
+		return m?.label || computerId;
 	}
 
 	async loadDagTemplate(paneKey: string, templateId: string) {
@@ -1369,6 +1862,7 @@ export class LatticeStore {
 				last_error?: string | null;
 				retry_in_ms?: number | null;
 				last_seen_at?: number | null;
+				disconnected_since?: number | null;
 			}
 		>
 	) {
@@ -1391,6 +1885,11 @@ export class LatticeStore {
 			comp.retryInMs = st.retry_in_ms ?? null;
 			comp.retryDeadlineAt = st.retry_in_ms != null ? now + st.retry_in_ms : null;
 			if (st.last_seen_at) comp.lastSeenAt = st.last_seen_at;
+			if (st.disconnected_since !== undefined) {
+				comp.disconnectedSince = st.disconnected_since;
+			} else if (!comp.isLocal && st.status === 'connected' && st.ws_ok !== false) {
+				comp.disconnectedSince = null;
+			}
 			if (!comp.isLocal && st.status === 'connected' && st.ws_ok !== false && prevStatus !== 'connected') {
 				newlyConnectedRemotes.push(comp.id);
 				if (comp.id === this.activeComputerId) {
@@ -1466,12 +1965,42 @@ export class LatticeStore {
 		}
 	}
 
-	async respawnPane(paneKey: string) {
-		const { computerId, seatId } = this.parsePaneKey(paneKey);
-		await this.rpcFor(computerId, 'pane.respawn', { target: seatId });
-		await this.refreshMachine(computerId, { silent: true });
-		const api = this.terminalApis.get(paneKey);
-		api?.retryNow?.();
+	private inflightRespawns = new Map<string, Promise<boolean>>();
+
+	hasPane(paneKey: string): boolean {
+		for (const ws of this.workspaces) {
+			for (const tab of ws.tabs) {
+				if (tab.panes.some((p) => p.id === paneKey)) return true;
+			}
+		}
+		return false;
+	}
+
+	async respawnPane(paneKey: string, opts: { auto?: boolean } = {}): Promise<boolean> {
+		const existing = this.inflightRespawns.get(paneKey);
+		if (existing) return await existing;
+
+		const run = (async () => {
+			if (opts.auto && !this.hasPane(paneKey)) return false;
+			const { computerId, seatId } = this.parsePaneKey(paneKey);
+			await this.rpcFor(computerId, 'pane.respawn', {
+				target: seatId,
+				...(opts.auto ? { auto: true } : {})
+			});
+			await this.refreshMachine(computerId, { silent: true });
+			const api = this.terminalApis.get(paneKey);
+			api?.retryNow?.();
+			return true;
+		})();
+
+		this.inflightRespawns.set(paneKey, run);
+		try {
+			return await run;
+		} finally {
+			if (this.inflightRespawns.get(paneKey) === run) {
+				this.inflightRespawns.delete(paneKey);
+			}
+		}
 	}
 
 	async retryActiveConnection() {
@@ -1484,11 +2013,25 @@ export class LatticeStore {
 
 	publishPresenceView(force = false) {
 		if (!this.presenceClient?.isOpen) return;
+		const active = typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+		if (this.traceModalOpen) {
+			const key = `traces|||${active ? 1 : 0}`;
+			if (!force && key === this.lastPublishedPresenceKey) return;
+			this.lastPublishedPresenceKey = key;
+			this.presenceClient.sendJson({
+				type: 'view',
+				workspaceId: '',
+				tabId: '',
+				paneId: '',
+				target: 'traces',
+				active
+			});
+			return;
+		}
 		const workspace = this.activeWorkspace;
 		const tab = this.activeTab;
 		const pane = this.activePane;
 		if (!workspace || workspace.id === 'pending') return;
-		const active = typeof document === 'undefined' ? true : document.visibilityState === 'visible';
 		const key = `${workspace.id}|${tab.id}|${pane.id}|${active ? 1 : 0}`;
 		if (!force && key === this.lastPublishedPresenceKey) return;
 		this.lastPublishedPresenceKey = key;
@@ -1591,6 +2134,7 @@ export class LatticeStore {
 			(v) =>
 				v.workspaceId === workspaceId &&
 				v.tabId === tabId &&
+				!(this.traceModalOpen && v.sessionId === myId) &&
 				(includeSelf || v.sessionId !== myId)
 		);
 	}
@@ -1626,6 +2170,29 @@ export class LatticeStore {
 		return null;
 	}
 
+	private shouldEmitAlert(
+		notif: AgentNotification,
+		computerId: string,
+		subtype?: string
+	): boolean {
+		const s = latticeSettings.data;
+		if (!s.alertsOn) return false;
+		if (s.alertPcsOff?.includes(computerId)) return false;
+		if (notif.kind === 'blocked') {
+			return subtype === 'permission' ? Boolean(s.alertPermission) : Boolean(s.alertInput);
+		}
+		if (notif.kind === 'error') {
+			return Boolean(s.alertError);
+		}
+		if (notif.kind === 'done') {
+			if (s.alertDone === 'off') return false;
+			if (s.alertDone === 'always') return true;
+			// 'long': notify when turn lasted >= 60s (or duration unknown from push)
+			return notif.durationMs === null || notif.durationMs >= 60_000;
+		}
+		return true;
+	}
+
 	private handleNotificationTransition(
 		seatId: string,
 		nextState: 'idle' | 'working' | 'blocked' | 'done' | 'error',
@@ -1637,6 +2204,7 @@ export class LatticeStore {
 		}
 		const loc = this.findPaneLocation(seatId);
 		if (!loc) return;
+		this.agentActivitySeq = { ...this.agentActivitySeq, [seatId]: ++this.activityCounter };
 		const isActivePane =
 			this.activeWorkspaceId === loc.ws.id &&
 			this.activeTab.id === loc.tab.id &&
@@ -1661,14 +2229,32 @@ export class LatticeStore {
 				(n) => !(n.seatId === res.dismissBlockedSeatId && n.kind === 'blocked')
 			);
 		}
-		if (res.emit) {
+		if (res.emit && this.shouldEmitAlert(res.emit, loc.ws.computerId || 'local', opts.kind)) {
 			this.pushAgentNotification(res.emit);
 		}
 	}
 
 	pushAgentNotification(notif: AgentNotification) {
+		if (!latticeSettings.data.alertsOn) return;
 		this.agentNotifications = upsertNotification(this.agentNotifications, notif);
-		playAgentChime(notif.kind, `${notif.seatId}:${notif.kind}`);
+		if (latticeSettings.data.alertSound) {
+			playAgentChime(notif.kind, `${notif.seatId}:${notif.kind}`);
+		}
+		if (
+			typeof Notification !== 'undefined' &&
+			Notification.permission === 'granted' &&
+			typeof document !== 'undefined' &&
+			document.visibilityState !== 'visible'
+		) {
+			try {
+				new Notification(`${notif.tabTitle} · ${notif.headline}`, {
+					body: notif.detail,
+					tag: `lattice:${notif.seatId}`
+				});
+			} catch {
+				/* ignore */
+			}
+		}
 	}
 
 	receivePushedNotification(raw: Record<string, unknown>, computerId = 'local') {
@@ -1789,7 +2375,12 @@ export class LatticeStore {
 		return this.networkSettings;
 	}
 
-	async saveNetworkSettings(patch: { listen_port?: number; default_remote_port?: number }) {
+	async saveNetworkSettings(patch: {
+		listen_port?: number;
+		default_remote_port?: number;
+		auto_remove_offline_enabled?: boolean;
+		auto_remove_offline_hours?: number;
+	}) {
 		const res = await fetch('/api/settings/network', {
 			method: 'PUT',
 			headers: { 'content-type': 'application/json' },
@@ -1829,6 +2420,97 @@ export class LatticeStore {
 
 	closeWatchModal() {
 		this.watchModalOpen = false;
+	}
+
+	openTraceModal() {
+		this.traceModalOpen = true;
+		this.publishPresenceView(true);
+	}
+
+	closeTraceModal() {
+		this.traceModalOpen = false;
+		this.publishPresenceView(true);
+	}
+
+	toggleTraceView() {
+		this.traceModalOpen = !this.traceModalOpen;
+		this.publishPresenceView(true);
+	}
+
+	async fetchTraceList(
+		params: {
+			run_id?: string;
+			bundle_id?: string;
+			harness?: string;
+			seat_id?: string;
+			trace_id?: string;
+			kind?: string;
+			status?: string;
+			query?: string;
+			limit?: number;
+		} = {},
+		computerId?: string
+	): Promise<TraceListResult> {
+		const cid = computerId || this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		return (await this.rpcFor(cid, 'trace.list', params)) as TraceListResult;
+	}
+
+	async fetchTraceStatus(computerId?: string): Promise<TraceStatusResult> {
+		const cid = computerId || this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		return (await this.rpcFor(cid, 'trace.status', {})) as TraceStatusResult;
+	}
+
+	async pruneTraces(
+		params: { retention_days?: number; max_spans?: number; all?: boolean } = {},
+		computerId?: string
+	): Promise<TracePruneResult> {
+		const cid = computerId || this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		return (await this.rpcFor(cid, 'trace.prune', params)) as TracePruneResult;
+	}
+
+	async fetchMetricsSummary(
+		params: { run_id?: string; bundle_id?: string; harness?: string } = {},
+		computerId?: string
+	): Promise<MetricsSummaryResult> {
+		const cid = computerId || this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		return (await this.rpcFor(cid, 'metrics.summary', params)) as MetricsSummaryResult;
+	}
+
+	async updateTraceSettings(
+		patch: TraceSettingsPatch,
+		computerId?: string
+	): Promise<Record<string, unknown>> {
+		const cid = computerId || this.activeWorkspace?.computerId || this.activeComputerId || 'local';
+		return (await this.rpcFor(cid, 'settings.update', patch as Record<string, unknown>)) as Record<
+			string,
+			unknown
+		>;
+	}
+
+	jumpToSeatAddress(seatId: string): boolean {
+		const target = String(seatId || '').trim();
+		if (!target) return false;
+		for (const ws of this.workspaces) {
+			if (ws.id === 'pending') continue;
+			const comp = this.computerById(ws.computerId);
+			const prefix = comp?.code || comp?.name || '';
+			for (const tab of ws.tabs) {
+				for (const pane of tab.panes) {
+					const shortAddr = `${ws.code}:${tab.code}:${pane.code}`;
+					const fullAddr = prefix ? `${prefix}:${shortAddr}` : shortAddr;
+					if (
+						pane.id === target ||
+						pane.seat === target ||
+						shortAddr === target ||
+						fullAddr === target
+					) {
+						this.focusPane(ws.id, tab.id, pane.id);
+						return true;
+					}
+				}
+			}
+		}
+		return false;
 	}
 
 	async refreshWatches() {
@@ -1946,6 +2628,9 @@ export class LatticeStore {
 		this.pairingRequired = false;
 		// Confirm cookie immediately via /api/auth/me (Ovis unconfirmed first-pair confirmation)
 		await this.checkAuth();
+		// Hydrate THIS newly registered device's settings from SQLite DB
+		await latticeSettings.pullDeviceSettings(true);
+		this.terminalFontSize = latticeSettings.data.terminalFontSize;
 		this.showToast(`Enrolled ${body.device?.label || 'device'}`);
 		// Reconnect presence with enrolled device color & load workspaces
 		if (this.presenceClient) {
@@ -1958,6 +2643,22 @@ export class LatticeStore {
 		this.connectPresence();
 		this.syncRemoteMachines();
 		this.ensureFallbackRefreshLoop();
+		return body.device as EnrolledDevice;
+	}
+
+	async enrollLocalBrowser(label?: string) {
+		const res = await fetch('/api/devices/enroll-self', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ label })
+		});
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) throw new Error(body.error || res.statusText);
+		await this.checkAuth();
+		await latticeSettings.pullDeviceSettings(true);
+		this.terminalFontSize = latticeSettings.data.terminalFontSize;
+		await this.loadEnrolledDevices();
+		this.showToast(`Registered ${body.device?.label || 'this browser'}`);
 		return body.device as EnrolledDevice;
 	}
 
@@ -1974,11 +2675,23 @@ export class LatticeStore {
 	}
 
 	async revokeEnrolledDevice(id: string) {
+		const revokingSelf = this.authState?.device?.id === id;
 		const res = await fetch(`/api/devices/${encodeURIComponent(id)}`, {
 			method: 'DELETE'
 		});
 		const body = await res.json().catch(() => ({}));
 		if (!res.ok) throw new Error(body.error || res.statusText);
+		if (revokingSelf) {
+			this.devicesModalOpen = false;
+			this.settingsModalOpen = false;
+			if (this.presenceClient) {
+				this.presenceClient.dispose();
+				this.presenceClient = null;
+			}
+			latticeSettings.resetForUnauthenticated();
+			await this.checkAuth();
+			return;
+		}
 		await this.loadEnrolledDevices();
 		this.showToast('Revoked device');
 	}
@@ -1986,6 +2699,7 @@ export class LatticeStore {
 	private applyComputersPayload(body: {
 		local?: {
 			label?: string;
+			code?: string;
 			name?: string;
 			machine_id?: string | null;
 			status?: 'connected' | 'reconnecting' | 'degraded' | 'offline';
@@ -1997,6 +2711,14 @@ export class LatticeStore {
 			derp_region?: string | null;
 			last_error?: string | null;
 			last_seen_at?: number | null;
+			mtls?: boolean;
+			mtls_required?: boolean;
+			mtls_port?: number | null;
+			mtls_has_custom_certs?: boolean;
+			mtls_ca_fingerprint?: string | null;
+			mtls_cert_fingerprint?: string | null;
+			mtls_cert_subject?: string | null;
+			mtls_cert_not_after?: string | null;
 		};
 		machines?: Array<Record<string, unknown>>;
 	}) {
@@ -2023,6 +2745,20 @@ export class LatticeStore {
 			last_error?: string | null;
 			retry_in_ms?: number | null;
 			last_seen_at?: number | null;
+			never_auto_remove?: boolean;
+			disconnected_since?: number | null;
+			mtls?: boolean;
+			mtls_required?: boolean;
+			mtls_fallback_active?: boolean;
+			mtls_fallback_reason?: string | null;
+			mtls_port?: number | null;
+			mtls_server_name?: string | null;
+			mtls_fingerprint?: string | null;
+			mtls_has_custom_certs?: boolean;
+			mtls_ca_fingerprint?: string | null;
+			mtls_cert_fingerprint?: string | null;
+			mtls_cert_subject?: string | null;
+			mtls_cert_not_after?: string | null;
 		}>).map((machine) => ({
 			id: machine.id,
 			label: machine.label,
@@ -2047,7 +2783,21 @@ export class LatticeStore {
 			lastError: machine.last_error ?? null,
 			retryInMs: machine.retry_in_ms ?? null,
 			retryDeadlineAt: machine.retry_in_ms != null ? now + machine.retry_in_ms : null,
-			lastSeenAt: machine.last_seen_at ?? null
+			lastSeenAt: machine.last_seen_at ?? null,
+			neverAutoRemove: Boolean(machine.never_auto_remove),
+			disconnectedSince: machine.disconnected_since ?? null,
+			mtls: Boolean(machine.mtls),
+			mtlsRequired: Boolean(machine.mtls_required),
+			mtlsFallbackActive: Boolean(machine.mtls_fallback_active),
+			mtlsFallbackReason: machine.mtls_fallback_reason ?? null,
+			mtlsPort: machine.mtls_port ?? null,
+			mtlsServerName: machine.mtls_server_name ?? null,
+			mtlsFingerprint: machine.mtls_fingerprint ?? null,
+			mtlsHasCustomCerts: Boolean(machine.mtls_has_custom_certs),
+			mtlsCaFingerprint: machine.mtls_ca_fingerprint ?? null,
+			mtlsCertFingerprint: machine.mtls_cert_fingerprint ?? null,
+			mtlsCertSubject: machine.mtls_cert_subject ?? null,
+			mtlsCertNotAfter: machine.mtls_cert_not_after ?? null
 		}));
 		const host = typeof window !== 'undefined' ? window.location.host : '';
 		const isLoopback = !host || /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host);
@@ -2071,7 +2821,15 @@ export class LatticeStore {
 				wsOk: true,
 				latencyMs: body.local?.latency_ms ?? null,
 				lastError: body.local?.last_error ?? null,
-				lastSeenAt: body.local?.last_seen_at ?? null
+				lastSeenAt: body.local?.last_seen_at ?? null,
+				mtls: Boolean(body.local?.mtls),
+				mtlsRequired: Boolean(body.local?.mtls_required),
+				mtlsPort: body.local?.mtls_port ?? null,
+				mtlsHasCustomCerts: Boolean(body.local?.mtls_has_custom_certs),
+				mtlsCaFingerprint: body.local?.mtls_ca_fingerprint ?? null,
+				mtlsCertFingerprint: body.local?.mtls_cert_fingerprint ?? null,
+				mtlsCertSubject: body.local?.mtls_cert_subject ?? null,
+				mtlsCertNotAfter: body.local?.mtls_cert_not_after ?? null
 			},
 			...remote
 		];
@@ -2106,6 +2864,20 @@ export class LatticeStore {
 				if (cur.retryInMs !== nxt.retryInMs) cur.retryInMs = nxt.retryInMs;
 				if (cur.retryDeadlineAt !== nxt.retryDeadlineAt) cur.retryDeadlineAt = nxt.retryDeadlineAt;
 				if (cur.lastSeenAt !== nxt.lastSeenAt) cur.lastSeenAt = nxt.lastSeenAt;
+				if (cur.neverAutoRemove !== nxt.neverAutoRemove) cur.neverAutoRemove = nxt.neverAutoRemove;
+				if (cur.disconnectedSince !== nxt.disconnectedSince) cur.disconnectedSince = nxt.disconnectedSince;
+				if (cur.mtls !== nxt.mtls) cur.mtls = nxt.mtls;
+				if (cur.mtlsRequired !== nxt.mtlsRequired) cur.mtlsRequired = nxt.mtlsRequired;
+				if (cur.mtlsFallbackActive !== nxt.mtlsFallbackActive) cur.mtlsFallbackActive = nxt.mtlsFallbackActive;
+				if (cur.mtlsFallbackReason !== nxt.mtlsFallbackReason) cur.mtlsFallbackReason = nxt.mtlsFallbackReason;
+				if (cur.mtlsPort !== nxt.mtlsPort) cur.mtlsPort = nxt.mtlsPort;
+				if (cur.mtlsServerName !== nxt.mtlsServerName) cur.mtlsServerName = nxt.mtlsServerName;
+				if (cur.mtlsFingerprint !== nxt.mtlsFingerprint) cur.mtlsFingerprint = nxt.mtlsFingerprint;
+				if (cur.mtlsHasCustomCerts !== nxt.mtlsHasCustomCerts) cur.mtlsHasCustomCerts = nxt.mtlsHasCustomCerts;
+				if (cur.mtlsCaFingerprint !== nxt.mtlsCaFingerprint) cur.mtlsCaFingerprint = nxt.mtlsCaFingerprint;
+				if (cur.mtlsCertFingerprint !== nxt.mtlsCertFingerprint) cur.mtlsCertFingerprint = nxt.mtlsCertFingerprint;
+				if (cur.mtlsCertSubject !== nxt.mtlsCertSubject) cur.mtlsCertSubject = nxt.mtlsCertSubject;
+				if (cur.mtlsCertNotAfter !== nxt.mtlsCertNotAfter) cur.mtlsCertNotAfter = nxt.mtlsCertNotAfter;
 			}
 		} else {
 			this.computers = nextList;
@@ -2237,6 +3009,7 @@ export class LatticeStore {
 		explicitFocus: { workspaceId?: string; tabId?: string; paneId?: string } | null
 	) {
 		const cid = computerId || 'local';
+		if (cid !== 'local' && this.isComputerWorkspacesHidden(cid)) return;
 		const incoming: SessionWorkspace[] = doc?.workspaces || [];
 		if (incoming.length === 0) return;
 		if (cid === 'local' && typeof doc?.ui?.sidebar_width === 'number' && Number.isFinite(doc.ui.sidebar_width)) {
@@ -2275,11 +3048,12 @@ export class LatticeStore {
 		const seenCids = new Set<string>();
 		for (const comp of this.computers) {
 			seenCids.add(comp.id);
+			if (!comp.isLocal && this.isComputerWorkspacesHidden(comp.id)) continue;
 			const list = this.machineWorkspaces.get(comp.id);
 			if (list && list.length > 0) merged.push(...list);
 		}
 		for (const [cid, list] of this.machineWorkspaces.entries()) {
-			if (!seenCids.has(cid) && list.length > 0) merged.push(...list);
+			if (!seenCids.has(cid) && !this.isComputerWorkspacesHidden(cid) && list.length > 0) merged.push(...list);
 		}
 		if (merged.length === 0) return;
 		const sameWsOrder =
@@ -2602,9 +3376,28 @@ export class LatticeStore {
 		}
 	}
 
+	private isConstrainedNetwork(): boolean {
+		if (typeof navigator === 'undefined') return false;
+		const conn = (
+			navigator as unknown as {
+				connection?: { effectiveType?: string; saveData?: boolean };
+			}
+		).connection;
+		if (!conn) return false;
+		if (conn.saveData) return true;
+		return (
+			conn.effectiveType === 'slow-2g' ||
+			conn.effectiveType === '2g' ||
+			conn.effectiveType === '3g'
+		);
+	}
+
 	private schedulePrewarmOtherWorkspaces() {
 		if (this.prewarmScheduled || typeof window === 'undefined') return;
 		this.prewarmScheduled = true;
+		// On Slow 4G / 3G / 2G / Save-Data networks, avoid eagerly pre-warming off-screen
+		// background tab WebSockets until the user explicitly selects that workspace.
+		if (this.isConstrainedNetwork()) return;
 		// Ovis-style lean cache: pre-warm ONLY the active tab of the first other workspace
 		// once initial load settles so switching workspaces is instant without flooding DOM nodes.
 		const runPrewarm = () => {
@@ -2715,12 +3508,8 @@ export class LatticeStore {
 	setTerminalFontSize(size: number) {
 		const clamped = Math.round(Math.max(8, Math.min(22, size)) * 2) / 2;
 		this.terminalFontSize = clamped;
-		if (typeof window !== 'undefined') {
-			try {
-				window.localStorage.setItem('lattice:terminalFontSize', String(clamped));
-			} catch {
-				/* ignore */
-			}
+		if (latticeSettings.data.terminalFontSize !== clamped) {
+			latticeSettings.update('terminalFontSize', clamped);
 		}
 	}
 
@@ -2744,13 +3533,6 @@ export class LatticeStore {
 			document.documentElement.classList.toggle('dark', mode === 'dark');
 			const meta = document.querySelector('meta[name="theme-color"]:not([media])') as HTMLMetaElement | null;
 			if (meta) meta.content = mode === 'light' ? '#FFFFFF' : '#000000';
-		}
-		if (typeof localStorage !== 'undefined') {
-			try {
-				localStorage.setItem('lattice.theme', mode);
-			} catch {
-				/* ignore */
-			}
 		}
 	}
 
@@ -3011,6 +3793,7 @@ export class LatticeStore {
 		if (!targetWs || targetWs.id === 'pending') return;
 		const cid = targetWs.computerId || 'local';
 		const program = programOverride || (kind === 'shell' ? 'sh' : this.preferred.program);
+		const launchArgs = buildAgentLaunchArgs(program, latticeSettings.data);
 		const preset = HARNESS_PRESETS.find((p) => p.program === program);
 		const name = customTitle?.trim() || (preset ? preset.label : kind === 'shell' ? 'shell' : program);
 		try {
@@ -3018,7 +3801,8 @@ export class LatticeStore {
 			const created = (await this.rpcFor(cid, 'session.tab.open', {
 				workspace_id: targetWs.rawId,
 				name,
-				program
+				program,
+				...(launchArgs.length > 0 ? { args: launchArgs } : {})
 			})) as { tab_id?: string };
 			await this.syncAfterMutation(prevRev, cid);
 			if (created.tab_id) {
@@ -3307,6 +4091,7 @@ export class LatticeStore {
 		const cid = ws.computerId || 'local';
 		const paneKind = kind ?? 'shell';
 		const program = programOverride || (paneKind === 'shell' ? 'sh' : this.preferred.program);
+		const launchArgs = buildAgentLaunchArgs(program, latticeSettings.data);
 		const direction: SplitDirection =
 			directionOrLayout === 'split-v' || directionOrLayout === 'down'
 				? 'down'
@@ -3322,7 +4107,8 @@ export class LatticeStore {
 				tab_id: tab.id,
 				...(anchorPane ? { target: anchorPane.seat || this.parsePaneKey(anchorPane.id).seatId } : {}),
 				direction,
-				program
+				program,
+				...(launchArgs.length > 0 ? { args: launchArgs } : {})
 			})) as { seat_id?: string };
 			await this.syncAfterMutation(prevRev, cid);
 			if (created.seat_id) {
@@ -3429,6 +4215,10 @@ export class LatticeStore {
 			})();
 		const cid = loc?.ws.computerId || this.parsePaneKey(target).computerId;
 		const rpcTarget = loc?.pane.seat || this.parsePaneKey(target).seatId;
+		if (!opts.force && latticeSettings.isPaneLocked(loc?.pane.id || target)) {
+			this.showToast('Pane is locked — unlock it from the pane menu to close');
+			return;
+		}
 		const lockKey = `pane:${cid}:${rpcTarget}`;
 		if (this.closingTargets.has(lockKey)) return;
 		const wasViewing = loc
@@ -3555,22 +4345,41 @@ export class LatticeStore {
 		modeOrOpts:
 			| 'ssh'
 			| 'tailcat'
-			| { mode: 'ssh' | 'tailcat'; label: string; tailcat?: string; ssh?: string; remotePort?: number },
+			| {
+					mode: 'ssh' | 'tailcat';
+					label: string;
+					tailcat?: string;
+					ssh?: string;
+					remotePort?: number;
+					mtls?: boolean;
+					mtls_port?: number | null;
+					mtls_server_name?: string | null;
+					mtls_fingerprint?: string | null;
+					mtls_certs?: MtlsCertUploadPayload | null;
+			  },
 		labelArg?: string,
 		targetArg?: string,
-		remotePortArg = DEFAULT_LATTICE_PORT
+		remotePortArg = DEFAULT_LATTICE_PORT,
+		mtlsArg?: {
+			mtls?: boolean;
+			mtls_port?: number | null;
+			mtls_server_name?: string | null;
+			mtls_fingerprint?: string | null;
+			mtls_certs?: MtlsCertUploadPayload | null;
+		}
 	) {
-		const mode: 'ssh' | 'tailcat' =
-			typeof modeOrOpts === 'object' ? modeOrOpts.mode : modeOrOpts;
-		const cleanLabel = String(typeof modeOrOpts === 'object' ? modeOrOpts.label : labelArg ?? '').trim();
+		const isObj = typeof modeOrOpts === 'object';
+		const mode: 'ssh' | 'tailcat' = isObj ? modeOrOpts.mode : modeOrOpts;
+		const cleanLabel = String(isObj ? modeOrOpts.label : labelArg ?? '').trim();
 		const cleanTarget = String(
-			typeof modeOrOpts === 'object'
-				? (mode === 'tailcat' ? modeOrOpts.tailcat : modeOrOpts.ssh) ?? ''
-				: targetArg ?? ''
+			isObj ? (mode === 'tailcat' ? modeOrOpts.tailcat : modeOrOpts.ssh) ?? '' : targetArg ?? ''
 		).trim();
-		const remotePort =
-			typeof modeOrOpts === 'object' ? (modeOrOpts.remotePort ?? DEFAULT_LATTICE_PORT) : remotePortArg;
-		const portNum = Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535 ? remotePort : DEFAULT_LATTICE_PORT;
+		const remotePort = isObj ? (modeOrOpts.remotePort ?? DEFAULT_LATTICE_PORT) : remotePortArg;
+		const mtlsOpts = isObj ? modeOrOpts : mtlsArg;
+		const portNum =
+			Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535
+				? remotePort
+				: DEFAULT_LATTICE_PORT;
 		if (!cleanLabel || !cleanTarget) throw new Error('Label and target address are required');
 		const conflict = this.findComputerConflict(mode, cleanLabel, cleanTarget, portNum);
 		if (conflict) {
@@ -3582,10 +4391,25 @@ export class LatticeStore {
 					: `Host "${conflict.label}" is already connected via ${existingMethod}.`
 			);
 		}
-		const body =
+		const body: Record<string, unknown> =
 			mode === 'ssh'
 				? { mode, label: cleanLabel, ssh: cleanTarget, remote_port: portNum }
 				: { mode, label: cleanLabel, tailcat: cleanTarget, remote_port: portNum };
+		if (mtlsOpts?.mtls !== undefined) body.mtls = Boolean(mtlsOpts.mtls);
+		if (mtlsOpts?.mtls) {
+			if (mtlsOpts.mtls_port !== undefined && mtlsOpts.mtls_port !== null) {
+				body.mtls_port = mtlsOpts.mtls_port;
+			}
+			if (mtlsOpts.mtls_server_name && mtlsOpts.mtls_server_name.trim()) {
+				body.mtls_server_name = mtlsOpts.mtls_server_name.trim();
+			}
+			if (mtlsOpts.mtls_fingerprint && mtlsOpts.mtls_fingerprint.trim()) {
+				body.mtls_fingerprint = mtlsOpts.mtls_fingerprint.trim();
+			}
+			if (mtlsOpts.mtls_certs) {
+				body.mtls_certs = mtlsOpts.mtls_certs;
+			}
+		}
 		const res = await fetch('/api/machines', {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
@@ -3609,10 +4433,29 @@ export class LatticeStore {
 
 	async updateComputerConnection(
 		computerId: string,
-		patch: { label?: string; tailcat?: string; endpoint?: string; ssh?: string }
+		patch: {
+			label?: string;
+			tailcat?: string;
+			endpoint?: string;
+			ssh?: string;
+			never_auto_remove?: boolean;
+			mtls?: boolean;
+			mtls_port?: number | null;
+			mtls_server_name?: string | null;
+			mtls_fingerprint?: string | null;
+			mtls_certs?: MtlsCertUploadPayload | null;
+			mtls_clear_certs?: boolean;
+		}
 	) {
 		const isLocal = computerId === 'local';
-		const payload = isLocal ? { label: patch.label } : patch;
+		const payload: Record<string, unknown> = isLocal ? {} : { ...patch };
+		if (isLocal) {
+			if (patch.label !== undefined) payload.label = patch.label;
+			if (patch.mtls !== undefined) payload.mtls = patch.mtls;
+			if (patch.mtls_port !== undefined) payload.mtls_port = patch.mtls_port;
+			if (patch.mtls_certs !== undefined) payload.mtls_certs = patch.mtls_certs;
+			if (patch.mtls_clear_certs !== undefined) payload.mtls_clear_certs = patch.mtls_clear_certs;
+		}
 		const res = await fetch(`/api/machines/${encodeURIComponent(computerId)}`, {
 			method: 'PATCH',
 			headers: { 'content-type': 'application/json' },
@@ -3621,9 +4464,84 @@ export class LatticeStore {
 		const body = await res.json().catch(() => ({}));
 		if (!res.ok) throw new Error(body.error || res.statusText);
 		await this.loadComputers();
-		this.showToast(
-			isLocal || (!patch.tailcat && !patch.endpoint && !patch.ssh) ? 'Renamed machine' : 'Updated connection'
-		);
+		const hasMtlsUpdate =
+			patch.mtls !== undefined ||
+			patch.mtls_port !== undefined ||
+			patch.mtls_server_name !== undefined ||
+			patch.mtls_fingerprint !== undefined ||
+			patch.mtls_certs !== undefined ||
+			patch.mtls_clear_certs !== undefined;
+		if (hasMtlsUpdate && !patch.tailcat && !patch.endpoint && !patch.ssh && patch.label === undefined) {
+			this.showToast(
+				patch.mtls === true
+					? 'mTLS enabled'
+					: patch.mtls === false
+						? 'mTLS disabled'
+						: 'Updated mTLS settings'
+			);
+		} else if (!patch.tailcat && !patch.endpoint && !patch.ssh && !hasMtlsUpdate && patch.label !== undefined) {
+			this.showToast('Renamed machine');
+		} else {
+			this.showToast('Updated connection');
+		}
+	}
+
+	async testMachineMtls(
+		machineId: string | null,
+		opts?: {
+			host?: string;
+			port?: number | null;
+			server_name?: string | null;
+			fingerprint?: string | null;
+			ca_pem?: string;
+			cert_pem?: string;
+			key_pem?: string;
+			use_host_certs?: boolean;
+		}
+	): Promise<MtlsTestResult> {
+		const endpoint = machineId
+			? `/api/machines/${encodeURIComponent(machineId)}/test-mtls`
+			: '/api/machines/test-mtls';
+		const body: Record<string, unknown> = {};
+		if (opts?.host) body.host = opts.host;
+		if (opts?.port !== undefined && opts?.port !== null) body.port = opts.port;
+		if (opts?.server_name) body.server_name = opts.server_name;
+		if (opts?.fingerprint) body.fingerprint = opts.fingerprint;
+		if (opts?.ca_pem) body.ca_pem = opts.ca_pem;
+		if (opts?.cert_pem) body.cert_pem = opts.cert_pem;
+		if (opts?.key_pem) body.key_pem = opts.key_pem;
+		if (opts?.use_host_certs) body.use_host_certs = true;
+
+		const res = await fetch(endpoint, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify(body)
+		});
+		const parsed = (await res.json().catch(() => ({}))) as Partial<MtlsTestResult> & { error?: string };
+		if (!res.ok) {
+			return {
+				ok: false,
+				stage: parsed.stage ?? 'certs',
+				certs_valid: Boolean(parsed.certs_valid),
+				handshake_ok: false,
+				bridge_ok: false,
+				target: parsed.target ?? null,
+				protocol: null,
+				cipher: null,
+				key_exchange: null,
+				pqc: false,
+				latency_ms: null,
+				peer_subject: null,
+				peer_fingerprint: null,
+				peer_not_after: null,
+				client_subject: null,
+				client_fingerprint: null,
+				ca_fingerprint: null,
+				using_custom_certs: false,
+				error: parsed.error || res.statusText || 'mTLS test request failed'
+			};
+		}
+		return parsed as MtlsTestResult;
 	}
 
 	async getHostTailcat(): Promise<HostTailcatStatus> {
@@ -3701,12 +4619,56 @@ export class LatticeStore {
 		void this.createTab(kind, agentName, programOverride);
 	}
 
+	focusRelativePane(delta: number) {
+		const ws = this.activeWorkspace;
+		const tab = this.activeTab;
+		if (!ws || !tab || tab.panes.length <= 1) return;
+		const curIdx = Math.max(0, tab.panes.findIndex((p) => p.id === tab.activePaneId));
+		const nextIdx = (curIdx + delta + tab.panes.length) % tab.panes.length;
+		const nextPane = tab.panes[nextIdx];
+		if (nextPane) this.focusPane(ws.id, tab.id, nextPane.id);
+	}
+
+	selectRelativeTab(delta: number) {
+		const ws = this.activeWorkspace;
+		if (!ws || ws.tabs.length <= 1) return;
+		const curIdx = Math.max(0, ws.tabs.findIndex((t) => t.id === ws.activeTabId));
+		const nextIdx = (curIdx + delta + ws.tabs.length) % ws.tabs.length;
+		const nextTab = ws.tabs[nextIdx];
+		if (nextTab) this.selectTab(ws.id, nextTab.id);
+	}
+
+	toggleZoomActivePane() {
+		const ws = this.activeWorkspace;
+		const tab = this.activeTab;
+		const pane = this.activePane;
+		if (!ws || !tab || !pane) return;
+		this.setZoomedPane(ws.id, tab.id, tab.zoomedPane === pane.id ? null : pane.id);
+	}
+
+	focusActiveTerminal() {
+		const pane = this.activePane;
+		if (pane) this.terminalApis.get(pane.id)?.focus();
+	}
+
+	scrollActiveTerminalPages(delta: number) {
+		const pane = this.activePane;
+		if (pane) this.terminalApis.get(pane.id)?.scrollPages?.(delta);
+	}
+
+	cycleActivePaneLens() {
+		const pane = this.activePane;
+		if (pane) this.terminalApis.get(pane.id)?.cycleLens?.();
+	}
+
 	registerTerminalApi(
 		seatId: string,
 		api: {
 			sendRawInput: (data: string) => void;
 			getVisibleText: () => string;
 			focus: () => void;
+			scrollPages?: (delta: number) => void;
+			cycleLens?: () => void;
 			retryNow?: () => void;
 		} | null
 	) {

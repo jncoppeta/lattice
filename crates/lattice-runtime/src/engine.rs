@@ -1513,15 +1513,69 @@ impl ExecutionEngine {
             attempt += 1;
             tries_this_visit += 1;
 
-            // Choose harness: explicit Seat swap wins > harness_override > role default
-            let (effective_harness, resume_session_id, mailbox_notes, swap_packet_note) = {
+            // Choose harness: explicit Seat swap wins > harness_override > role harness (resolving `auto`/`default`)
+            let (effective_harness, effective_model_opt, resume_session_id, mailbox_notes, swap_packet_note) = {
                 let mut st = self.store.lock().unwrap();
+                let settings = st.load_settings().unwrap_or_else(|_| json!({}));
+                let is_auto = |s: &str| {
+                    let t = s.trim();
+                    t.is_empty() || t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("default")
+                };
                 let seat = st.get_seat(&seat_id)?;
                 let swapped_h = seat["current_harness"].as_str().map(String::from);
-                let role_h = role_def["harness"].as_str().unwrap_or("codex").to_string();
+                let role_h_raw = role_def["harness"].as_str().unwrap_or("auto").trim();
+                let resolved_role_h = if !is_auto(role_h_raw) {
+                    role_h_raw.to_string()
+                } else {
+                    let hw_h = if bundle_id == "lattice.hotwash" {
+                        let hh = st.hotwash_harness();
+                        if !is_auto(&hh) { Some(hh) } else { None }
+                    } else {
+                        None
+                    };
+                    hw_h.or_else(|| {
+                        settings["worker_harness_override"]
+                            .as_str()
+                            .filter(|s| !is_auto(s))
+                            .map(String::from)
+                    })
+                    .or_else(|| {
+                        settings["worker_harness"]
+                            .as_str()
+                            .filter(|s| !is_auto(s))
+                            .map(String::from)
+                    })
+                    .or_else(|| {
+                        settings["orchestrator_harness"]
+                            .as_str()
+                            .filter(|s| !is_auto(s))
+                            .map(String::from)
+                    })
+                    .unwrap_or_else(lattice_adapters::default_installed_orchestrator_harness)
+                };
                 let eff = swapped_h.unwrap_or_else(|| {
-                    harness_override.map(String::from).unwrap_or(role_h)
+                    harness_override
+                        .filter(|s| !is_auto(s))
+                        .map(String::from)
+                        .unwrap_or(resolved_role_h)
                 });
+
+                let role_m_raw = role_def["model"].as_str().unwrap_or("auto").trim();
+                let eff_model = if bundle_id == "lattice.hotwash" {
+                    let hm = st.hotwash_model();
+                    if !is_auto(&hm) {
+                        Some(hm)
+                    } else if !is_auto(role_m_raw) {
+                        Some(role_m_raw.to_string())
+                    } else {
+                        None
+                    }
+                } else if !is_auto(role_m_raw) {
+                    Some(role_m_raw.to_string())
+                } else {
+                    None
+                };
+
                 let native_sid = st.get_latest_native_session(&seat_id)?;
 
                 // Drain unacked durable mailbox responses (e.g. escalation answers, AT-06)
@@ -1553,7 +1607,7 @@ impl ExecutionEngine {
                     })
                     .map(|t| format!("SwapHandoffPacket:\n{}", t["structured"]));
 
-                (eff, native_sid, notes, swap_note)
+                (eff, eff_model, native_sid, notes, swap_note)
             };
 
             let seat_token = format!("st_{}", Uuid::now_v7().simple());
@@ -1738,6 +1792,15 @@ impl ExecutionEngine {
                     .resolve_harness(&effective_harness)
                     .ok()
             };
+            // When model is `auto` (None) and the resolved profile doesn't pin one, auto-pick
+            // the profile's discovered default model if available (or let the CLI use its native default).
+            let final_model = effective_model_opt.or_else(|| {
+                resolved_harness.as_ref().and_then(|rh| {
+                    let cat = lattice_adapters::discover_catalog_for_profile(rh);
+                    cat.default_model
+                        .filter(|m| !m.is_empty() && m != "default" && m != "auto")
+                })
+            });
             let inv = AdapterInvocation {
                 run_id: run_id.to_string(),
                 step_id: step_id.to_string(),
@@ -1745,7 +1808,7 @@ impl ExecutionEngine {
                 seat_id: seat_id.clone(),
                 instance_id: instance_id.clone(),
                 harness: effective_harness.clone(),
-                model: role_def["model"].as_str().map(String::from),
+                model: final_model,
                 reasoning_effort: role_def["reasoning_effort"].as_str().map(String::from),
                 prompt,
                 cwd: cwd.clone(),
@@ -2603,28 +2666,62 @@ impl ExecutionEngine {
                 }
                 match spec["type"].as_str().unwrap_or("string") {
                     "artifact_ref" => {
+                        const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
                         let file_name = if branch_id.is_empty() {
                             format!("{step_id}-{out_name}.md")
                         } else {
                             format!("{step_id}-{branch_id}-{out_name}.md")
                         };
+                        let safe_file_name = !file_name.is_empty()
+                            && !file_name.contains('/')
+                            && !file_name.contains('\\')
+                            && !file_name.contains("..")
+                            && !file_name.bytes().any(|b| b < 0x20 || b == 0x7f);
+                        let read_safe_artifact = |p: &Path| -> Option<Vec<u8>> {
+                            use std::io::Read;
+                            use std::os::unix::fs::OpenOptionsExt;
+                            let meta = fs::symlink_metadata(p).ok()?;
+                            if meta.file_type().is_symlink()
+                                || !meta.is_file()
+                                || meta.len() > MAX_ARTIFACT_BYTES
+                            {
+                                return None;
+                            }
+                            let f = fs::OpenOptions::new()
+                                .read(true)
+                                .custom_flags(libc::O_NOFOLLOW)
+                                .open(p)
+                                .ok()?;
+                            let mut buf = Vec::new();
+                            let mut limited = f.take(MAX_ARTIFACT_BYTES + 1);
+                            limited.read_to_end(&mut buf).ok()?;
+                            if buf.len() as u64 > MAX_ARTIFACT_BYTES {
+                                return None;
+                            }
+                            Some(buf)
+                        };
                         let existing_candidate = artifacts_dir.join(&file_name);
-                        let written_this_turn = fs::metadata(&existing_candidate)
-                            .ok()
-                            .and_then(|m| {
-                                if m.len() == 0 {
-                                    return None;
-                                }
-                                m.modified().ok().map(|mt| mt >= turn_started_at)
-                            })
-                            .unwrap_or(false);
+                        let written_this_turn = safe_file_name
+                            && fs::symlink_metadata(&existing_candidate)
+                                .ok()
+                                .and_then(|m| {
+                                    if m.file_type().is_symlink()
+                                        || !m.is_file()
+                                        || m.len() == 0
+                                        || m.len() > MAX_ARTIFACT_BYTES
+                                    {
+                                        return None;
+                                    }
+                                    m.modified().ok().map(|mt| mt >= turn_started_at)
+                                })
+                                .unwrap_or(false);
                         let bytes = if written_this_turn {
-                            fs::read(&existing_candidate).unwrap_or_default()
+                            read_safe_artifact(&existing_candidate).unwrap_or_default()
                         } else if !assistant_text.trim().is_empty() {
                             format!("# Output: {step_key}.{out_name}\n\n{assistant_text}\n")
                                 .into_bytes()
-                        } else if existing_candidate.exists() {
-                            fs::read(&existing_candidate).unwrap_or_default()
+                        } else if safe_file_name {
+                            read_safe_artifact(&existing_candidate).unwrap_or_default()
                         } else {
                             Vec::new()
                         };

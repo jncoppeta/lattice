@@ -59,14 +59,14 @@ escalation_policy:
     inside its live PTY and press Ctrl-f (Finish Step) when done.
   bubble_to_parent: true
   coordinator:
-    harness: CPE
-    model: hydrogen
+    harness: auto
+    model: auto
 
 roles:
   scout:
     description: Fast read-only scout inspecting one slice of the repository.
-    harness: CPE
-    model: hydrogen
+    harness: auto
+    model: auto
     reasoning_effort: low
     instructions: >-
       Inspect the target repository thoroughly in read-only mode. Cite exact
@@ -78,8 +78,8 @@ roles:
 
   guide:
     description: Interactive senior engineer leading a live repository walkthrough and Q&A.
-    harness: CPE
-    model: neon
+    harness: auto
+    model: auto
     reasoning_effort: medium
     instructions: >-
       You are leading an interactive walkthrough of a repository for an engineer.

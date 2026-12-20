@@ -79,6 +79,7 @@ let intentionallyDisconnected = false
 let reconnectTimer = null
 let reconnectAttempts = 0
 let lastTargetPort = DEFAULT_PORT
+let lastMtlsPort = null
 let generation = 0
 const statusListeners = new Set()
 
@@ -88,6 +89,7 @@ let state = {
 	stage: null,
 	address: null,
 	ports: [DEFAULT_PORT],
+	mtlsPort: null,
 	error: null,
 	updatedAt: null
 }
@@ -147,6 +149,7 @@ function buildStatusSync() {
 		has_identity: hasSavedKey(state.keyName) || Boolean(activeChild),
 		address: state.address,
 		ports: [...state.ports],
+		mtls_port: state.mtlsPort,
 		error: state.error,
 		updated_at: state.updatedAt
 	}
@@ -183,6 +186,7 @@ function scheduleAutoReconnect() {
 		if (intentionallyDisconnected) return
 		void establishHostTailcat({
 			targetPort: lastTargetPort,
+			mtlsPort: lastMtlsPort,
 			regenerate: false
 		}).catch(() => {
 			scheduleAutoReconnect()
@@ -202,6 +206,7 @@ export function onHostTailcatWake() {
 	if (!activeChild && (state.address || hasSavedKey())) {
 		void establishHostTailcat({
 			targetPort: lastTargetPort,
+			mtlsPort: lastMtlsPort,
 			regenerate: false
 		}).catch(() => {
 			scheduleAutoReconnect()
@@ -209,13 +214,16 @@ export function onHostTailcatWake() {
 	}
 }
 
-export async function establishHostTailcat({ targetPort = DEFAULT_PORT, regenerate = false } = {}) {
+export async function establishHostTailcat({ targetPort = DEFAULT_PORT, mtlsPort = null, regenerate = false } = {}) {
 	if (connectingPromise && !regenerate) {
 		return connectingPromise
 	}
 	intentionallyDisconnected = false
-	const portNum = Number(targetPort) || DEFAULT_PORT
-	lastTargetPort = portNum
+	const mtlsNum = Number(mtlsPort)
+	const resolvedMtlsPort = Number.isInteger(mtlsNum) && mtlsNum >= 1 && mtlsNum <= 65535 ? mtlsNum : null
+	const portNum = resolvedMtlsPort || Number(targetPort) || DEFAULT_PORT
+	lastTargetPort = Number(targetPort) || DEFAULT_PORT
+	lastMtlsPort = resolvedMtlsPort
 	if (reconnectTimer) {
 		clearTimeout(reconnectTimer)
 		reconnectTimer = null
@@ -231,6 +239,7 @@ export async function establishHostTailcat({ targetPort = DEFAULT_PORT, regenera
 			status: 'connecting',
 			stage: regenerate ? 'rotating-key' : 'binding-derp',
 			ports: [portNum],
+			mtlsPort: resolvedMtlsPort,
 			error: null,
 			updatedAt: Date.now()
 		}

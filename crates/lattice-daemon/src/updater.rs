@@ -1,0 +1,996 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use lattice_core::sha256_hex;
+use lattice_core::utc::UtcDateTime;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const DEFAULT_GITHUB_REPO: &str = "jncoppeta/lattice";
+pub const DEFAULT_GITHUB_URL: &str = "https://github.com/jncoppeta/lattice.git";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_REVISION: &str = env!("LATTICE_GIT_SHA");
+pub const CURRENT_FULL_REVISION: &str = env!("LATTICE_GIT_FULL_SHA");
+pub const COMPILED_REPO_DIR: &str = env!("LATTICE_SOURCE_REPO_DIR");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateState {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub current_revision: String,
+    pub latest_revision: Option<String>,
+    pub available: bool,
+    /// Lifecycle phase:
+    /// `idle | checking | available | up_to_date | downloading | building | verifying | installing | restarting | installed | rolled_back | failed`
+    pub phase: String,
+    pub checked_at: Option<String>,
+    pub error: Option<String>,
+    pub source: Option<String>,
+    pub release_url: Option<String>,
+    pub asset_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
+    pub binary_path: String,
+    pub repo_dir: Option<String>,
+    pub rollback_available: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpgradeOptions {
+    pub force: bool,
+    pub from_source: bool,
+    pub allow_dirty: bool,
+    pub restart_service: bool,
+    pub repo_dir: Option<PathBuf>,
+    pub target_bin: Option<PathBuf>,
+    pub runtime_dir: Option<PathBuf>,
+}
+
+pub struct UpdaterRuntime {
+    state: Mutex<UpdateState>,
+}
+
+impl UpdaterRuntime {
+    pub fn new() -> Arc<Self> {
+        let target = default_install_bin_path();
+        let bak = backup_path_for(&target);
+        let repo = detect_repo_dir(None);
+        Arc::new(Self {
+            state: Mutex::new(UpdateState {
+                current_version: CURRENT_VERSION.to_string(),
+                latest_version: None,
+                current_revision: CURRENT_REVISION.to_string(),
+                latest_revision: None,
+                available: false,
+                phase: "idle".to_string(),
+                checked_at: None,
+                error: None,
+                source: None,
+                release_url: Some(format!("https://github.com/{DEFAULT_GITHUB_REPO}")),
+                asset_url: None,
+                checksum_url: None,
+                binary_path: target.display().to_string(),
+                repo_dir: repo.map(|p| p.display().to_string()),
+                rollback_available: bak.exists(),
+            }),
+        })
+    }
+
+    pub fn snapshot(&self) -> UpdateState {
+        let mut st = self.state.lock().unwrap().clone();
+        let target = PathBuf::from(&st.binary_path);
+        st.rollback_available = backup_path_for(&target).exists();
+        st
+    }
+
+    pub fn set_phase(&self, phase: &str, err: Option<String>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.phase = phase.to_string();
+            st.error = err;
+        }
+    }
+
+    pub fn update_from_check(&self, fresh: UpdateState) -> UpdateState {
+        let mut st = self.state.lock().unwrap();
+        *st = fresh.clone();
+        fresh
+    }
+}
+
+pub fn default_install_bin_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        let preferred = PathBuf::from(home).join(".local/bin/lattice");
+        if preferred.exists() || preferred.parent().is_some_and(|p| p.exists()) {
+            return preferred;
+        }
+    }
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lattice"))
+}
+
+pub fn backup_path_for(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+pub fn detect_repo_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit
+        && p.join("Cargo.toml").exists()
+    {
+        return Some(p.to_path_buf());
+    }
+    if let Ok(env_dir) = std::env::var("LATTICE_REPO_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("Cargo.toml").exists() {
+            return Some(p);
+        }
+    }
+    let compiled = PathBuf::from(COMPILED_REPO_DIR);
+    if compiled.join("Cargo.toml").exists() {
+        return Some(compiled);
+    }
+    None
+}
+
+/// Compare simple SemVer `MAJOR.MINOR.PATCH` strings (stripping optional leading `v`).
+pub fn is_semver_newer(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> (u64, u64, u64) {
+        let clean = s.trim().trim_start_matches('v').split('-').next().unwrap_or("");
+        let mut parts = clean.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        )
+    };
+    parse(latest) > parse(current)
+}
+
+fn platform_asset_keywords() -> (&'static str, &'static str) {
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    (os, arch)
+}
+
+struct GitHubReleaseInfo {
+    version: String,
+    release_url: Option<String>,
+    /// GitHub API asset URL (`https://api.github.com/repos/.../releases/assets/<id>`),
+    /// which works for BOTH private and public repositories when authenticated.
+    asset_url: Option<String>,
+    checksum_url: Option<String>,
+}
+
+/// Resolves a GitHub token for private-repo release checks & downloads (`GITHUB_TOKEN` ->
+/// `GH_TOKEN` -> `gh auth token`). Never logged or passed on command-line argv.
+fn resolve_github_token() -> Option<String> {
+    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(tok) = std::env::var(var) {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let out = Command::new("gh").args(["auth", "token"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if tok.is_empty() { None } else { Some(tok) }
+}
+
+fn escape_updater_curl_value(field: &str, raw: &str) -> Result<String, String> {
+    if raw
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(format!("updater {field} contains illegal CRLF or control characters"));
+    }
+    Ok(raw.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn validate_github_https_url(url: &str) -> Result<&str, String> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("release URL contains illegal whitespace or control characters".into());
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(format!("refusing non-HTTPS release URL '{url}'"));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("release URL authority must not contain userinfo".into());
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    );
+    if !allowed {
+        return Err(format!("refusing release download from untrusted host '{host}'"));
+    }
+    Ok(url)
+}
+
+fn curl_with_stdin_config(
+    url: &str,
+    accept: &str,
+    token: Option<&str>,
+    max_time_secs: u32,
+    dest_file: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    validate_github_https_url(url)?;
+
+    // Prevent leaking GITHUB_TOKEN across cross-origin 302 redirects (e.g. api.github.com -> S3):
+    // when fetching a GitHub API asset with a token, resolve the 302 Location first WITHOUT -L,
+    // then fetch the signed redirect URL WITHOUT the Authorization header!
+    let (final_url, send_token) = if let Some(tok) = token
+        && url.starts_with("https://api.github.com/")
+        && accept == "application/octet-stream"
+    {
+        let probe_cfg = format!(
+            "url = \"{}\"\nheader = \"Accept: {}\"\nheader = \"User-Agent: lattice-cli-updater\"\nheader = \"Authorization: Bearer {}\"\n",
+            escape_updater_curl_value("url", url)?,
+            escape_updater_curl_value("accept", accept)?,
+            escape_updater_curl_value("token", tok)?,
+        );
+        let mut probe = Command::new("curl")
+            .args([
+                "-sS",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--max-time",
+                "15",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{redirect_url}",
+                "--config",
+                "-",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn curl redirect probe: {e}"))?;
+        if let Some(mut stdin) = probe.stdin.take() {
+            let _ = stdin.write_all(probe_cfg.as_bytes());
+        }
+        let out = probe
+            .wait_with_output()
+            .map_err(|e| format!("curl probe failed: {e}"))?;
+        let redir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !redir.is_empty() {
+            validate_github_https_url(&redir)?;
+            (redir, None)
+        } else {
+            (url.to_string(), Some(tok))
+        }
+    } else {
+        (url.to_string(), token)
+    };
+
+    let mut cfg = format!(
+        "url = \"{}\"\nlocation\nheader = \"Accept: {}\"\nheader = \"User-Agent: lattice-cli-updater\"\n",
+        escape_updater_curl_value("url", &final_url)?,
+        escape_updater_curl_value("accept", accept)?
+    );
+    if let Some(tok) = send_token {
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            escape_updater_curl_value("token", tok)?
+        ));
+    }
+    if let Some(dest) = dest_file {
+        cfg.push_str(&format!(
+            "output = \"{}\"\n",
+            escape_updater_curl_value("dest", &dest.display().to_string())?
+        ));
+    }
+    let mut child = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--max-redirs",
+            "5",
+            "--max-time",
+            &max_time_secs.to_string(),
+            "--config",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl wait failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("curl exit {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(out.stdout)
+}
+
+fn fetch_github_latest_release() -> Option<GitHubReleaseInfo> {
+    let url = format!("https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/latest");
+    let token = resolve_github_token();
+    let bytes = curl_with_stdin_config(&url, "application/vnd.github+json", token.as_deref(), 8, None)
+        .ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    let tag = doc["tag_name"].as_str()?.trim().to_string();
+    let version = tag.trim_start_matches('v').to_string();
+    let release_url = doc["html_url"].as_str().map(String::from);
+
+    let (os_kw, arch_kw) = platform_asset_keywords();
+    let arch_alt = if arch_kw == "aarch64" { "arm64" } else { "amd64" };
+    let assets = doc["assets"].as_array();
+    let asset_url = assets.and_then(|arr| {
+        arr.iter().find_map(|a| {
+            let name = a["name"].as_str()?.to_ascii_lowercase();
+            if name.contains("lattice")
+                && !name.ends_with(".sha256")
+                && !name.ends_with(".sig")
+                && name.contains(os_kw)
+                && (name.contains(arch_kw) || name.contains(arch_alt))
+            {
+                // Prefer API `url` when authenticated (required for private repos), fallback to browser_download_url
+                if token.is_some() {
+                    a["url"]
+                        .as_str()
+                        .or_else(|| a["browser_download_url"].as_str())
+                        .map(String::from)
+                } else {
+                    a["browser_download_url"].as_str().map(String::from)
+                }
+            } else {
+                None
+            }
+        })
+    });
+    let checksum_url = assets.and_then(|arr| {
+        arr.iter().find_map(|a| {
+            let name = a["name"].as_str()?.to_ascii_lowercase();
+            if name.contains("lattice")
+                && name.ends_with(".sha256")
+                && name.contains(os_kw)
+                && (name.contains(arch_kw) || name.contains(arch_alt))
+            {
+                if token.is_some() {
+                    a["url"]
+                        .as_str()
+                        .or_else(|| a["browser_download_url"].as_str())
+                        .map(String::from)
+                } else {
+                    a["browser_download_url"].as_str().map(String::from)
+                }
+            } else {
+                None
+            }
+        })
+    });
+
+    Some(GitHubReleaseInfo {
+        version,
+        release_url,
+        asset_url,
+        checksum_url,
+    })
+}
+
+fn fetch_origin_main_sha(repo_dir: Option<&Path>) -> Result<(String, String), String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.sshCommand=false"]);
+    if let Some(dir) = repo_dir
+        && dir.join(".git").exists()
+    {
+        cmd.current_dir(dir).args(["ls-remote", "--heads", "origin", "main"]);
+    } else {
+        cmd.args(["ls-remote", "--heads", DEFAULT_GITHUB_URL, "main"]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run git ls-remote: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git ls-remote failed ({})", out.status)
+        } else {
+            stderr
+        });
+    }
+    let line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let full = line
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if full.len() < 7 {
+        return Err("origin/main ref not found on remote".to_string());
+    }
+    let short = full[..7].to_string();
+    Ok((short, full))
+}
+
+/// Checks GitHub releases + `origin/main` against the running binary's version & git SHA.
+pub fn check_for_update(
+    repo_dir_opt: Option<&Path>,
+    target_bin_opt: Option<&Path>,
+) -> UpdateState {
+    let target = target_bin_opt
+        .map(PathBuf::from)
+        .unwrap_or_else(default_install_bin_path);
+    let repo = detect_repo_dir(repo_dir_opt);
+    let now = UtcDateTime::now().to_rfc3339();
+    let rollback_available = backup_path_for(&target).exists();
+
+    let gh_release = fetch_github_latest_release();
+    let git_remote = fetch_origin_main_sha(repo.as_deref());
+
+    let mut latest_version: Option<String> = None;
+    let mut latest_revision: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut release_url = Some(format!("https://github.com/{DEFAULT_GITHUB_REPO}"));
+    let mut asset_url: Option<String> = None;
+    let mut checksum_url: Option<String> = None;
+    let mut available = false;
+    let mut error: Option<String> = None;
+
+    if let Some(rel) = gh_release {
+        latest_version = Some(rel.version.clone());
+        if rel.release_url.is_some() {
+            release_url = rel.release_url;
+        }
+        asset_url = rel.asset_url;
+        checksum_url = rel.checksum_url;
+        source = Some("github_release".to_string());
+        if is_semver_newer(&rel.version, CURRENT_VERSION) {
+            available = true;
+        }
+    }
+
+    match git_remote {
+        Ok((short_sha, full_sha)) => {
+            latest_revision = Some(short_sha.clone());
+            if latest_version.is_none() {
+                latest_version = Some(CURRENT_VERSION.to_string());
+            }
+            if source.is_none() {
+                source = Some("git_origin_main".to_string());
+            }
+            if CURRENT_FULL_REVISION != "unknown"
+                && CURRENT_REVISION != "unknown"
+                && !full_sha.starts_with(CURRENT_REVISION)
+                && short_sha != CURRENT_REVISION
+            {
+                available = true;
+            }
+        }
+        Err(e) => {
+            if latest_version.is_none() {
+                error = Some(e);
+            }
+        }
+    }
+
+    let phase = if error.is_some() {
+        "failed"
+    } else if available {
+        "available"
+    } else {
+        "up_to_date"
+    };
+
+    UpdateState {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version,
+        current_revision: CURRENT_REVISION.to_string(),
+        latest_revision,
+        available,
+        phase: phase.to_string(),
+        checked_at: Some(now),
+        error,
+        source,
+        release_url,
+        asset_url,
+        checksum_url,
+        binary_path: target.display().to_string(),
+        repo_dir: repo.map(|p| p.display().to_string()),
+        rollback_available,
+    }
+}
+
+fn verify_candidate_binary(candidate: &Path) -> Result<String, String> {
+    let out = Command::new(candidate)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("failed to execute candidate binary for verification: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "candidate binary failed --version check (exit {})",
+            out.status
+        ));
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if ver.is_empty() {
+        return Err("candidate binary printed empty --version output".to_string());
+    }
+    Ok(ver)
+}
+
+fn download_release_asset(
+    url: &str,
+    checksum_url: Option<&str>,
+    dest: &Path,
+) -> Result<(), String> {
+    let Some(csum_url) = checksum_url else {
+        return Err("refusing unverified release binary: matching .sha256 checksum asset is required".into());
+    };
+    let token = resolve_github_token();
+    curl_with_stdin_config(
+        url,
+        "application/octet-stream",
+        token.as_deref(),
+        120,
+        Some(dest),
+    )
+    .map_err(|e| format!("download failed: {e}"))?;
+
+    let raw = curl_with_stdin_config(
+        csum_url,
+        "application/octet-stream",
+        token.as_deref(),
+        15,
+        None,
+    )
+    .map_err(|e| format!("checksum download failed: {e}"))?;
+    let expected = String::from_utf8_lossy(&raw)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let _ = fs::remove_file(dest);
+        return Err("refusing unverified release binary: invalid or malformed SHA-256 checksum file".into());
+    }
+    let bytes = fs::read(dest).map_err(|e| format!("failed to read downloaded binary: {e}"))?;
+    let actual = sha256_hex(&bytes);
+    if actual != expected {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "SHA-256 checksum mismatch (expected {expected}, got {actual})"
+        ));
+    }
+
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn build_from_source(repo_dir: &Path, allow_dirty: bool, dest: &Path) -> Result<(), String> {
+    // Check working tree cleanliness before pulling (disable repo-controlled hooks/fsmonitor/sshCommand)
+    let status = Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.sshCommand=false",
+            "status",
+            "--porcelain",
+        ])
+        .current_dir(repo_dir)
+        .output()
+        .map_err(|e| format!("git status failed: {e}"))?;
+    let dirty = !String::from_utf8_lossy(&status.stdout).trim().is_empty();
+
+    if !dirty {
+        let fetch = Command::new("git")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.sshCommand=false",
+                "fetch",
+                "origin",
+                "main",
+            ])
+            .current_dir(repo_dir)
+            .output()
+            .map_err(|e| format!("git fetch failed: {e}"))?;
+        if fetch.status.success() {
+            let ff = Command::new("git")
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.sshCommand=false",
+                    "merge",
+                    "--ff-only",
+                    "origin/main",
+                ])
+                .current_dir(repo_dir)
+                .output()
+                .map_err(|e| format!("git merge --ff-only failed: {e}"))?;
+            if !ff.status.success() {
+                let stderr = String::from_utf8_lossy(&ff.stderr).trim().to_string();
+                return Err(format!(
+                    "cannot fast-forward local branch to origin/main: {stderr}"
+                ));
+            }
+        }
+    } else if !allow_dirty {
+        return Err(
+            "local git repo has uncommitted changes; commit/stash them or pass --allow-dirty to build current checkout"
+                .to_string(),
+        );
+    }
+
+    let build = Command::new("cargo")
+        .args(["build", "--release", "-p", "lattice"])
+        .current_dir(repo_dir)
+        .output()
+        .map_err(|e| format!("cargo build failed to start: {e}"))?;
+    if !build.status.success() {
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        let tail: String = stderr
+            .lines()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!("cargo build --release failed:\n{tail}"));
+    }
+
+    let built = repo_dir.join("target/release/lattice");
+    if !built.is_file() {
+        return Err(format!("built binary missing at {}", built.display()));
+    }
+    fs::copy(&built, dest).map_err(|e| format!("failed to stage built binary: {e}"))?;
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn systemd_service_active() -> bool {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", "lattice.service"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn restart_lattice_service_cmd() -> Result<(), String> {
+    let out = Command::new("sudo")
+        .args(["-n", "systemctl", "restart", "lattice.service"])
+        .output();
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        return Ok(());
+    }
+    let user_out = Command::new("systemctl")
+        .args(["--user", "restart", "lattice.service"])
+        .output();
+    if let Ok(o) = user_out
+        && o.status.success()
+    {
+        return Ok(());
+    }
+    Err("could not restart lattice.service (neither sudo -n systemctl nor systemctl --user succeeded)".to_string())
+}
+
+fn health_check_daemon(bin: &Path, runtime_dir: Option<&Path>) -> bool {
+    for _ in 0..10 {
+        let mut cmd = Command::new(bin);
+        if let Some(rd) = runtime_dir {
+            cmd.env("LATTICE_RUNTIME_DIR", rd);
+        }
+        if let Ok(out) = cmd.args(["daemon", "status"]).output()
+            && out.status.success()
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
+
+/// Restores `<target>.bak` atomically and restarts `lattice.service` if active.
+pub fn rollback_binary(
+    target_bin_opt: Option<&Path>,
+    restart_service: bool,
+) -> Result<String, String> {
+    let target = target_bin_opt
+        .map(PathBuf::from)
+        .unwrap_or_else(default_install_bin_path);
+    let bak = backup_path_for(&target);
+    let bak_meta = fs::symlink_metadata(&bak)
+        .map_err(|_| format!("no rollback backup found at {}", bak.display()))?;
+    if bak_meta.file_type().is_symlink() || !bak_meta.is_file() {
+        return Err(format!("refusing rollback from non-regular file {}", bak.display()));
+    }
+    let staged = target.with_file_name(format!(
+        ".lattice.rollback.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let data = fs::read(&bak).map_err(|e| format!("failed to read rollback backup: {e}"))?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&staged)
+            .map_err(|e| format!("failed to stage rollback binary: {e}"))?;
+        use std::io::Write;
+        f.write_all(&data).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    verify_candidate_binary(&staged)?;
+    fs::rename(&staged, &target).map_err(|e| format!("atomic rollback rename failed: {e}"))?;
+    if restart_service && systemd_service_active() {
+        let _ = restart_lattice_service_cmd();
+    }
+    Ok(format!("rolled back {} from {}", target.display(), bak.display()))
+}
+
+/// Executes the full safe self-upgrade pipeline (check -> download/build -> verify -> atomic swap
+/// with `.bak` -> restart + health check -> automatic rollback on failure).
+/// When `detached_restart` is true (invoked from inside the daemon itself via RPC), spawns an
+/// external shell watchdog to perform the restart + health-check + rollback so restarting
+/// `lattice.service` cannot interrupt its own health-check or rollback!
+pub fn perform_upgrade(
+    runtime: Option<&UpdaterRuntime>,
+    opts: UpgradeOptions,
+    detached_restart: bool,
+) -> UpdateState {
+    if let Some(rt) = runtime {
+        rt.set_phase("checking", None);
+    }
+    let mut state = check_for_update(opts.repo_dir.as_deref(), opts.target_bin.as_deref());
+    if let Some(rt) = runtime {
+        rt.update_from_check(state.clone());
+    }
+
+    if !state.available && !opts.force && !opts.from_source {
+        return state;
+    }
+
+    let target = PathBuf::from(&state.binary_path);
+    let Some(parent) = target.parent() else {
+        state.phase = "failed".to_string();
+        state.error = Some(format!("invalid binary path '{}'", target.display()));
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+        return state;
+    };
+    if let Err(e) = fs::create_dir_all(parent) {
+        state.phase = "failed".to_string();
+        state.error = Some(format!("cannot create {}: {e}", parent.display()));
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+        return state;
+    }
+
+    let staged = parent.join(format!(
+        ".lattice.upgrade.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Err(e) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&staged)
+        {
+            state.phase = "failed".to_string();
+            state.error = Some(format!("failed to create staging file: {e}"));
+            if let Some(rt) = runtime {
+                rt.update_from_check(state.clone());
+            }
+            return state;
+        }
+    }
+
+    // 1. Acquire candidate binary (GitHub release asset or local git source build)
+    let acquire_res = if !opts.from_source
+        && let Some(ref url) = state.asset_url
+    {
+        state.phase = "downloading".to_string();
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+        download_release_asset(url, state.checksum_url.as_deref(), &staged)
+    } else if let Some(ref rdir) = state.repo_dir {
+        state.phase = "building".to_string();
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+        build_from_source(Path::new(rdir), opts.allow_dirty, &staged)
+    } else {
+        Err("no matching GitHub release asset found and no local Lattice git checkout available".to_string())
+    };
+
+    if let Err(err) = acquire_res {
+        let _ = fs::remove_file(&staged);
+        state.phase = "failed".to_string();
+        state.error = Some(err);
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+        return state;
+    }
+
+    // 2. Verify candidate binary runs `--version` cleanly before touching live binary
+    state.phase = "verifying".to_string();
+    if let Some(rt) = runtime {
+        rt.update_from_check(state.clone());
+    }
+    if let Err(err) = verify_candidate_binary(&staged) {
+        let _ = fs::remove_file(&staged);
+        state.phase = "failed".to_string();
+        state.error = Some(err);
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+        return state;
+    }
+
+    // 3. Atomic swap with `.bak` backup
+    state.phase = "installing".to_string();
+    if let Some(rt) = runtime {
+        rt.update_from_check(state.clone());
+    }
+    let bak = backup_path_for(&target);
+    if target.is_file() {
+        let bak_tmp = parent.join(format!(
+            ".lattice.bak.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let copy_res: Result<(), String> = (|| {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let bytes = fs::read(&target).map_err(|e| e.to_string())?;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&bak_tmp)
+                .map_err(|e| e.to_string())?;
+            f.write_all(&bytes).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+            fs::set_permissions(&bak_tmp, fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+            fs::rename(&bak_tmp, &bak).map_err(|e| e.to_string())
+        })();
+        if let Err(e) = copy_res {
+            let _ = fs::remove_file(&bak_tmp);
+            let _ = fs::remove_file(&staged);
+            state.phase = "failed".to_string();
+            state.error = Some(format!("failed to create rollback backup {}: {e}", bak.display()));
+            if let Some(rt) = runtime {
+                rt.update_from_check(state.clone());
+            }
+            return state;
+        }
+    }
+
+    if let Err(e) = fs::rename(&staged, &target) {
+        let _ = fs::remove_file(&staged);
+        state.phase = "failed".to_string();
+        state.error = Some(format!("atomic binary swap failed: {e}"));
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+        return state;
+    }
+    state.rollback_available = bak.exists();
+
+    // 4. Restart service + health check + automatic rollback on failure
+    let service_running = opts.restart_service && systemd_service_active();
+    if service_running {
+        state.phase = "restarting".to_string();
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+
+        if detached_restart {
+            // Spawn a detached watchdog shell using positional argv ("$1", "$2", "$3") — zero string interpolation!
+            let script = "sleep 0.3; \
+                 (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service) && \
+                 ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do \
+                   if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
+                   sleep 0.5; \
+                 done; \
+                 if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
+                   mv -f \"$2\" \"$1\"; \
+                   (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service); \
+                 fi";
+            let rt_arg = opts
+                .runtime_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let _ = Command::new("sh")
+                .args([
+                    "-c",
+                    script,
+                    "--",
+                    &target.display().to_string(),
+                    &bak.display().to_string(),
+                    &rt_arg,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            return state;
+        }
+
+        let restart_ok = restart_lattice_service_cmd().is_ok()
+            && health_check_daemon(&target, opts.runtime_dir.as_deref());
+        if !restart_ok {
+            if bak.is_file() {
+                let _ = fs::rename(&bak, &target);
+                let _ = restart_lattice_service_cmd();
+            }
+            state.phase = "rolled_back".to_string();
+            state.error = Some(
+                "upgraded daemon failed post-restart health check; automatically rolled back to previous binary"
+                    .to_string(),
+            );
+            if let Some(rt) = runtime {
+                rt.update_from_check(state.clone());
+            }
+            return state;
+        }
+    }
+
+    state.available = false;
+    state.phase = "installed".to_string();
+    state.error = None;
+    if let Some(rt) = runtime {
+        rt.update_from_check(state.clone());
+    }
+    state
+}

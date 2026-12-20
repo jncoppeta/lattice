@@ -140,8 +140,12 @@ export function matchMachine(ref, { self, tunnels = [], peers = [] }) {
 	}
 	for (const t of tunnels) {
 		const ident = t.identity || null
-		const tCode = ident?.code || machineCodeFor(ident?.machine_id || t.id || t.label)
-		const keys = keysFor(ident || {}, [tCode, t.id, t.label, machineSlug(t.label)])
+		// Always compute `tCode` deterministically from machine_id/id — never trust remote-supplied `code`!
+		const tCode = machineCodeFor(ident?.machine_id || t.id || t.label)
+		const safeIdent = ident
+			? { machine_id: ident.machine_id, name: ident.name, label: ident.label }
+			: {}
+		const keys = keysFor(safeIdent, [tCode, t.id, t.label, machineSlug(t.label)])
 		if (!keys.has(q)) continue
 		if (ident?.machine_id && self?.machine_id && ident.machine_id === self.machine_id) {
 			return { kind: 'self', name: self.name, code: selfCode }
@@ -171,12 +175,20 @@ export function matchMachine(ref, { self, tunnels = [], peers = [] }) {
 	return null
 }
 
-const MESH_LONG_METHOD_RE = /^(?:agent|session\.pane)\.(?:ask|wait|run)$|^agent\.(?:open|spawn)$|^session\.(?:workspace|tab|pane)\.open$/
+const MESH_LONG_METHOD_RE =
+	/^(?:agent|session\.pane)\.(?:ask|wait|run)$|^agent\.(?:open|spawn)$|^session\.(?:workspace|tab|pane)\.open$|^adapter\.invoke$|^loop\.run_now$|^flow\.apply$|^queue\.pull$|^msg\.inbox$/
 
-/** Forward deadline: long-running comms get their own timeout plus slack (never a flat 15s). */
+/** Forward deadline: long-running comms & automation RPCs get their own timeout/wait_ms plus slack (never a flat 15s). */
 export function meshTimeoutFor(method, params) {
-	const t = Number(params?.timeout_ms) || 0
-	if (MESH_LONG_METHOD_RE.test(String(method || ''))) return Math.max(t || 125_000, 30_000) + 15_000
+	const t = Math.max(Number(params?.timeout_ms) || 0, Number(params?.wait_ms) || 0)
+	const m = String(method || '').trim().toLowerCase()
+	if (m === 'queue.pull' || m === 'msg.inbox') {
+		return Math.max(15_000, t + 10_000)
+	}
+	if (m === 'adapter.invoke' || m === 'loop.run_now' || m === 'flow.apply') {
+		return Math.max(t || 60_000, 30_000) + 15_000
+	}
+	if (MESH_LONG_METHOD_RE.test(m)) return Math.max(t || 125_000, 30_000) + 15_000
 	return Math.max(15_000, t + 5_000)
 }
 
@@ -199,20 +211,43 @@ export function remoteSenderKey(from) {
 	return `${from.machine_id || from.machine || 'remote'}/${from.seat_id}`
 }
 
+function timingSafeTokenEqual(a, b) {
+	if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false
+	const ba = Buffer.from(a, 'utf8')
+	const bb = Buffer.from(b, 'utf8')
+	if (ba.length !== bb.length) return false
+	return crypto.timingSafeEqual(ba, bb)
+}
+
 /**
  * Downstream side of the relay: an upstream hub long-polls this host and receives
  * the requests this host wants routed through it.
  */
 export function createRelayEndpoint({ now = () => Date.now(), peerTtlMs = 75_000 } = {}) {
-	/** @type {Map<string, { hub: any, peers: any[], lastSeen: number, queue: any[], waiter: null | ((reqs: any[]) => void) }>} */
+	/** @type {Map<string, { hub: any, peers: any[], lastSeen: number, queue: any[], waiter: null | ((reqs: any[]) => void), owner: string | null, sessionToken: string | null }>} */
 	const upstreams = new Map()
-	/** @type {Map<string, { resolve: Function, reject: Function, timer: any }>} */
+	/** @type {Map<string, { resolve: Function, reject: Function, timer: any, hubId: string, owner: string | null, sessionToken: string | null }>} */
 	const pending = new Map()
+	const MAX_UPSTREAMS = 32
+	const MAX_PEERS_PER_HUB = 64
+	const MAX_ALIASES_PER_PEER = 8
+	const MAX_QUEUE_PER_HUB = 128
+	const MAX_PENDING_REQUESTS = 256
+
+	function pruneExpiredUpstreams() {
+		for (const [hubId, u] of upstreams) {
+			if (!alive(u) && u.queue.length === 0) upstreams.delete(hubId)
+		}
+	}
 
 	function upstream(hubId) {
 		let u = upstreams.get(hubId)
 		if (!u) {
-			u = { hub: null, peers: [], lastSeen: 0, queue: [], waiter: null }
+			pruneExpiredUpstreams()
+			if (upstreams.size >= MAX_UPSTREAMS) {
+				throw new Error('maximum connected relay hubs exceeded')
+			}
+			u = { hub: null, peers: [], lastSeen: 0, queue: [], waiter: null, owner: null, sessionToken: null }
 			upstreams.set(hubId, u)
 		}
 		return u
@@ -226,18 +261,89 @@ export function createRelayEndpoint({ now = () => Date.now(), peerTtlMs = 75_000
 	 * Called by `POST /api/mesh/poll`. Resolves with queued requests (immediately when
 	 * any are waiting) or `[]` after `timeoutMs`.
 	 */
-	function poll({ hub, peers = [] } = {}, { timeoutMs = 25_000 } = {}) {
-		const hubId = String(hub?.machine_id || '').trim()
+	function poll(
+		{ hub, peers = [], session_token: bodySessionToken = null } = {},
+		{
+			timeoutMs = 25_000,
+			owner = null,
+			sessionToken: optSessionToken = null,
+			requireSessionToken = false,
+			reservedMachineIds = null
+		} = {}
+	) {
+		const hubId = String(hub?.machine_id || '').trim().slice(0, 128)
 		if (!hubId) return Promise.reject(new Error('mesh poll requires hub.machine_id'))
-		const u = upstream(hubId)
-		u.hub = { machine_id: hubId, name: hub.name || '', label: hub.label || '' }
+		if (reservedMachineIds) {
+			const collides =
+				typeof reservedMachineIds.has === 'function'
+					? reservedMachineIds.has(hubId)
+					: Array.isArray(reservedMachineIds) && reservedMachineIds.includes(hubId)
+			if (collides) {
+				const err = new Error(`relay hub '${hubId}' collides with local host or active direct tunnel`)
+				err.status = 403
+				err.code = 'FORBIDDEN_HUB_COLLISION'
+				return Promise.reject(err)
+			}
+		}
+		const normalizedOwner = typeof owner === 'string' && owner.trim() ? owner.trim() : null
+		const providedToken =
+			(typeof optSessionToken === 'string' && optSessionToken.trim()) ||
+			(typeof bodySessionToken === 'string' && bodySessionToken.trim()) ||
+			null
+		const existing = upstreams.get(hubId)
+		if (existing && alive(existing)) {
+			if (existing.owner && (!normalizedOwner || existing.owner !== normalizedOwner)) {
+				const err = new Error(`relay hub '${hubId}' is already owned by another peer`)
+				err.status = 403
+				err.code = 'FORBIDDEN_HUB_TAKEOVER'
+				return Promise.reject(err)
+			}
+			if (existing.sessionToken) {
+				if (requireSessionToken) {
+					if (!timingSafeTokenEqual(existing.sessionToken, providedToken)) {
+						const err = new Error(`relay hub '${hubId}' requires a valid session token`)
+						err.status = 403
+						err.code = 'FORBIDDEN_HUB_TAKEOVER'
+						return Promise.reject(err)
+					}
+				} else if (providedToken && !timingSafeTokenEqual(existing.sessionToken, providedToken)) {
+					const err = new Error(`relay hub '${hubId}' rejected invalid session token`)
+					err.status = 403
+					err.code = 'FORBIDDEN_HUB_TAKEOVER'
+					return Promise.reject(err)
+				}
+			}
+		}
+		let u
+		try {
+			u = upstream(hubId)
+		} catch (err) {
+			return Promise.reject(err)
+		}
+		if (!existing || !alive(existing)) {
+			u.owner = normalizedOwner
+			u.sessionToken = crypto.randomBytes(32).toString('hex')
+		} else if (!u.owner && normalizedOwner) {
+			u.owner = normalizedOwner
+		}
+		if (!u.sessionToken) {
+			u.sessionToken = crypto.randomBytes(32).toString('hex')
+		}
+		u.hub = {
+			machine_id: hubId,
+			name: String(hub.name || '').slice(0, 96),
+			label: String(hub.label || '').slice(0, 96)
+		}
 		u.peers = (Array.isArray(peers) ? peers : [])
 			.filter((p) => p && p.machine_id && p.name)
+			.slice(0, MAX_PEERS_PER_HUB)
 			.map((p) => ({
-				machine_id: String(p.machine_id),
-				name: String(p.name),
-				label: String(p.label || ''),
-				aliases: Array.isArray(p.aliases) ? p.aliases.map(String) : [],
+				machine_id: String(p.machine_id).slice(0, 128),
+				name: String(p.name).slice(0, 96),
+				label: String(p.label || '').slice(0, 96),
+				aliases: Array.isArray(p.aliases)
+					? p.aliases.slice(0, MAX_ALIASES_PER_PEER).map((a) => String(a).slice(0, 96))
+					: [],
 				hops: Number(p.hops) || 1
 			}))
 		u.lastSeen = now()
@@ -248,7 +354,7 @@ export function createRelayEndpoint({ now = () => Date.now(), peerTtlMs = 75_000
 			prev([])
 		}
 		if (u.queue.length > 0) {
-			const reqs = u.queue.splice(0)
+			const reqs = u.queue.splice(0, 32)
 			return Promise.resolve(reqs)
 		}
 		return new Promise((resolve) => {
@@ -266,11 +372,21 @@ export function createRelayEndpoint({ now = () => Date.now(), peerTtlMs = 75_000
 		})
 	}
 
+	/** Return the current bound session token for `hubId` (if connected). */
+	function getSessionToken(hubId) {
+		const u = upstreams.get(String(hubId || '').trim())
+		if (!u || !alive(u)) return null
+		return u.sessionToken || null
+	}
+
 	/** Queue a request for `hubId` and wait for its result. */
 	function request(hubId, { to, method, params }, { timeoutMs = 30_000 } = {}) {
 		const u = upstreams.get(hubId)
 		if (!u || !alive(u)) return Promise.reject(new Error(`relay hub ${hubId} is not connected`))
-		const id = `mr-${now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`
+		if (u.queue.length >= MAX_QUEUE_PER_HUB || pending.size >= MAX_PENDING_REQUESTS) {
+			return Promise.reject(new Error(`relay queue saturated for hub ${hubId}`))
+		}
+		const id = `mr-${now().toString(36)}-${crypto.randomBytes(16).toString('hex')}`
 		const req = { id, to, method, params }
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
@@ -279,7 +395,14 @@ export function createRelayEndpoint({ now = () => Date.now(), peerTtlMs = 75_000
 				if (idx !== -1) u.queue.splice(idx, 1)
 				reject(new Error(`relay request ${method} to ${to} timed out after ${timeoutMs}ms`))
 			}, Math.max(100, timeoutMs))
-			pending.set(id, { resolve, reject, timer })
+			pending.set(id, {
+				resolve,
+				reject,
+				timer,
+				hubId,
+				owner: u.owner || null,
+				sessionToken: u.sessionToken || null
+			})
 			if (u.waiter) {
 				const w = u.waiter
 				u.waiter = null
@@ -291,9 +414,45 @@ export function createRelayEndpoint({ now = () => Date.now(), peerTtlMs = 75_000
 	}
 
 	/** Called by `POST /api/mesh/result`. */
-	function result({ id, result: value, error } = {}) {
+	function result({ id, result: value, error, session_token: bodySessionToken = null } = {}, callerOpts = {}) {
+		const opts = typeof callerOpts === 'string' ? { owner: callerOpts } : callerOpts || {}
 		const entry = pending.get(String(id || ''))
 		if (!entry) return false
+		const normalizedOwner = typeof opts.owner === 'string' && opts.owner.trim() ? opts.owner.trim() : null
+		const providedToken =
+			(typeof opts.sessionToken === 'string' && opts.sessionToken.trim()) ||
+			(typeof bodySessionToken === 'string' && bodySessionToken.trim()) ||
+			null
+		if (entry.owner && (!normalizedOwner || entry.owner !== normalizedOwner)) {
+			if (opts.throwOnUnauthorized) {
+				const err = new Error('relay result rejected: peer does not own pending request')
+				err.status = 403
+				err.code = 'FORBIDDEN_RESULT_OWNER'
+				throw err
+			}
+			return false
+		}
+		if (entry.sessionToken) {
+			if (opts.requireSessionToken) {
+				if (!timingSafeTokenEqual(entry.sessionToken, providedToken)) {
+					if (opts.throwOnUnauthorized) {
+						const err = new Error('relay result rejected: invalid session token')
+						err.status = 403
+						err.code = 'FORBIDDEN_RESULT_OWNER'
+						throw err
+					}
+					return false
+				}
+			} else if (providedToken && !timingSafeTokenEqual(entry.sessionToken, providedToken)) {
+				if (opts.throwOnUnauthorized) {
+					const err = new Error('relay result rejected: invalid session token')
+					err.status = 403
+					err.code = 'FORBIDDEN_RESULT_OWNER'
+					throw err
+				}
+				return false
+			}
+		}
 		pending.delete(String(id))
 		clearTimeout(entry.timer)
 		if (error) entry.reject(new Error(typeof error === 'string' ? error : error.message || 'relay error'))
@@ -351,7 +510,7 @@ export function createRelayEndpoint({ now = () => Date.now(), peerTtlMs = 75_000
 		}
 	}
 
-	return { poll, request, result, requeue, listPeers, listHubs, shutdown }
+	return { poll, request, result, requeue, getSessionToken, listPeers, listHubs, shutdown }
 }
 
 /**
@@ -369,16 +528,17 @@ export function createMeshLinks({
 	onIdentity = null,
 	log = () => {}
 }) {
-	/** @type {Map<string, { stop: boolean, baseUrl: string, failures: number }>} */
+	/** @type {Map<string, { stop: boolean, baseUrl: string, failures: number, sessionToken: string | null }>} */
 	const loops = new Map()
 	/** @type {Map<string, any>} */
 	const identities = new Map()
 	let running = false
 
-	async function postJson(url, body, timeoutMs) {
+	async function postJson(url, body, timeoutMs, extraHeaders = null) {
+		const headers = { 'content-type': 'application/json', ...(extraHeaders || {}) }
 		const res = await fetchImpl(url, {
 			method: 'POST',
-			headers: { 'content-type': 'application/json' },
+			headers,
 			body: JSON.stringify(body),
 			signal: AbortSignal.timeout(timeoutMs)
 		})
@@ -391,7 +551,7 @@ export function createMeshLinks({
 		return parsed
 	}
 
-	async function runRequest(remoteId, baseUrl, req) {
+	async function runRequest(remoteId, baseUrl, req, sessionToken = null) {
 		let payload
 		try {
 			const value = await execute(req, { remoteId, identity: identities.get(remoteId) || null })
@@ -399,8 +559,14 @@ export function createMeshLinks({
 		} catch (err) {
 			payload = { id: req.id, error: err instanceof Error ? err.message : String(err) }
 		}
+		if (sessionToken) payload.session_token = sessionToken
 		try {
-			await postJson(new URL('/api/mesh/result', baseUrl), payload, 15_000)
+			await postJson(
+				new URL('/api/mesh/result', baseUrl),
+				payload,
+				15_000,
+				sessionToken ? { 'x-lattice-mesh-session': sessionToken } : null
+			)
 		} catch (err) {
 			log(`mesh: result for ${req.id} to ${remoteId} failed: ${err?.message || err}`)
 		}
@@ -408,26 +574,65 @@ export function createMeshLinks({
 
 	async function loop(remoteId) {
 		const state = loops.get(remoteId)
+		let activeReqs = 0
+		const MAX_CONCURRENT_POLL_REQS = 8
+		const MAX_POLL_BATCH = 32
 		while (state && !state.stop && running) {
 			try {
+				const pollBody = {
+					hub: identity(),
+					peers: advertisePeers(remoteId, identities.get(remoteId) || null),
+					timeout_ms: pollTimeoutMs
+				}
+				if (state.sessionToken) pollBody.session_token = state.sessionToken
 				const body = await postJson(
 					new URL('/api/mesh/poll', state.baseUrl),
-					{ hub: identity(), peers: advertisePeers(remoteId, identities.get(remoteId) || null), timeout_ms: pollTimeoutMs },
-					pollTimeoutMs + 10_000
+					pollBody,
+					pollTimeoutMs + 10_000,
+					state.sessionToken ? { 'x-lattice-mesh-session': state.sessionToken } : null
 				)
 				state.failures = 0
+				if (typeof body?.session_token === 'string' && body.session_token.trim()) {
+					state.sessionToken = body.session_token.trim()
+				}
 				if (body?.self?.machine_id) {
-					const prev = identities.get(remoteId)
-					identities.set(remoteId, body.self)
-					if (!prev || prev.machine_id !== body.self.machine_id || prev.name !== body.self.name) {
-						onIdentity?.(remoteId, body.self)
+					const rawMid = String(body.self.machine_id).trim().slice(0, 128)
+					const selfMid = String(identity()?.machine_id || '')
+					let collides = !rawMid || (selfMid && rawMid === selfMid)
+					if (!collides) {
+						for (const [otherId, otherIdent] of identities.entries()) {
+							if (otherId !== remoteId && otherIdent?.machine_id === rawMid) {
+								collides = true
+								break
+							}
+						}
+					}
+					if (!collides) {
+						const safeSelf = {
+							machine_id: rawMid,
+							code: machineCodeFor(rawMid),
+							name: String(body.self.name || '').trim().slice(0, 96),
+							label: String(body.self.label || '').trim().slice(0, 96)
+						}
+						const prev = identities.get(remoteId)
+						identities.set(remoteId, safeSelf)
+						if (!prev || prev.machine_id !== safeSelf.machine_id || prev.name !== safeSelf.name) {
+							onIdentity?.(remoteId, safeSelf)
+						}
 					}
 				}
-				for (const req of Array.isArray(body?.requests) ? body.requests : []) {
-					void runRequest(remoteId, state.baseUrl, req)
+				const incomingReqs = Array.isArray(body?.requests) ? body.requests.slice(0, MAX_POLL_BATCH) : []
+				const activeToken = state.sessionToken
+				for (const req of incomingReqs) {
+					if (activeReqs >= MAX_CONCURRENT_POLL_REQS) break
+					activeReqs += 1
+					void runRequest(remoteId, state.baseUrl, req, activeToken).finally(() => {
+						activeReqs -= 1
+					})
 				}
 			} catch (err) {
 				if (state.stop || !running) break
+				if (err?.status === 403) state.sessionToken = null
 				state.failures += 1
 				// Older remote hosts without `/api/mesh/poll` return 404/501 — back off calmly
 				// to 60s instead of spamming failed requests every few seconds (auto-heals on upgrade).
@@ -456,7 +661,7 @@ export function createMeshLinks({
 		}
 		for (const [id, baseUrl] of wanted) {
 			if (loops.has(id)) continue
-			loops.set(id, { stop: false, baseUrl, failures: 0 })
+			loops.set(id, { stop: false, baseUrl, failures: 0, sessionToken: null })
 			void loop(id)
 		}
 	}

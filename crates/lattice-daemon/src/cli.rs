@@ -5,20 +5,32 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use lattice_core::{PROTOCOL_VERSION, STORAGE_SCHEMA_VERSION};
 use lattice_ipc::{ControlClient, default_data_dir, default_runtime_dir};
 use serde_json::json;
 
 use crate::{
-    DEFAULT_TRANSPORT_PORT, StartOptions, resolve_transport, run_daemon_foreground,
+    DEFAULT_TRANSPORT_PORT, DaemonMtlsOptions, StartOptions, resolve_transport,
+    run_daemon_foreground,
 };
 
 #[derive(Parser)]
 #[command(
     name = "lattice daemon",
     version,
-    about = "Lattice background daemon (`lattice daemon <command>`)."
+    about = "Lattice background daemon (`lattice daemon <command>`).",
+    after_help = "\
+TRANSPORT MODES (mutually exclusive — never auto-starts port 22):
+  lattice daemon start                     Tailcat ON, SSH OFF (default; unprivileged port 3478)
+  lattice daemon start --ssh               SSH ON, Tailcat OFF (loopback host API; never binds port 22)
+  lattice daemon start --ssh --no-tailcat  Same as --ssh (explicitly confirms Tailcat off)
+  lattice daemon start --tui-only          Local Unix sockets only (zero Tailcat/SSH/network ports)
+
+LIFECYCLE:
+  lattice daemon status                    Print JSON health, sockets, and active transport status
+  lattice daemon stop                      Gracefully stop daemon & its managed transport
+  lattice daemon version                   Print daemon, protocol, and schema versions"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,50 +39,119 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the Lattice background daemon (defaults to unprivileged Tailcat transport on port 3478; never auto-starts port 22)
+    /// Start the Lattice daemon (default: unprivileged Tailcat on port 3478; never auto-starts port 22)
+    #[command(
+        after_help = "\
+EXAMPLES:
+  lattice daemon start                                Default unprivileged Tailcat (port 3478)
+  lattice daemon start --port 4000                    Tailcat targeting unprivileged port 4000
+  lattice daemon start --tailcat-seed <secret>        Deterministic Tailcat key from secret (no RNG)
+  lattice daemon start --tailcat-key-file <path>      Load pre-provisioned Tailcat key JSON
+  lattice daemon start --ssh                          SSH loopback host API (Tailcat off)
+  lattice daemon start --tui-only                     Local Unix sockets only (zero ports)
+
+PORT SAFETY:
+  Port 22 is always rejected (privileged SSH port). Ports < 1024 are rejected when non-root.
+  Only one remote transport (--tailcat or --ssh) can be active at a time."
+    )]
     Start {
-        #[arg(long)]
+        /// Persistent data directory (SQLite state, runs, worktrees)
+        #[arg(long, help_heading = "Daemon Runtime")]
         data_dir: Option<PathBuf>,
-        #[arg(long)]
+        /// Runtime directory for daemon Unix sockets and PID file (control.sock, pty.sock)
+        #[arg(long, help_heading = "Daemon Runtime")]
         runtime_dir: Option<PathBuf>,
         /// Automatically register built-in starter Agent Bundles on startup
-        #[arg(long)]
+        #[arg(long, help_heading = "Daemon Runtime")]
         load_examples: bool,
-        /// Coding harness backing the default Orchestrator Seat (codex | opencode | mock; defaults to saved settings or codex)
-        #[arg(long)]
+        /// Coding harness backing the default Orchestrator Seat (codex | opencode | claude | agy | grok | cursor-agent | mock | <profile>)
+        #[arg(long, help_heading = "Daemon Runtime")]
         orchestrator_harness: Option<String>,
         /// Skip immediately priming the Orchestrator Seat on daemon startup
-        #[arg(long)]
+        #[arg(long, help_heading = "Daemon Runtime")]
         no_orchestrator_bootstrap: bool,
-        /// Use the Tailcat transport plane (default; disables SSH; unprivileged, never uses port 22)
-        #[arg(long, conflicts_with_all = ["ssh", "no_tailcat", "tui_only"])]
+        /// Use the Tailcat transport plane (default; SSH off; unprivileged, never binds port 22)
+        #[arg(long, conflicts_with_all = ["ssh", "no_tailcat", "tui_only"], help_heading = "Transport (mutually exclusive — default: Tailcat)")]
         tailcat: bool,
-        /// Enable the SSH loopback transport plane and disable Tailcat (only one transport active at a time; never binds port 22)
-        #[arg(long, conflicts_with_all = ["tailcat", "tui_only"])]
+        /// Enable SSH loopback host API and turn off Tailcat (only one active; never binds port 22)
+        #[arg(long, conflicts_with_all = ["tailcat", "tui_only"], help_heading = "Transport (mutually exclusive — default: Tailcat)")]
         ssh: bool,
-        /// Disable the default Tailcat transport (combine with --ssh for SSH-only, or pass alone for TUI-only Unix sockets)
-        #[arg(long, conflicts_with = "tailcat")]
+        /// Turn off Tailcat (pair with --ssh for SSH-only, or pass alone for local Unix sockets only)
+        #[arg(long, conflicts_with = "tailcat", help_heading = "Transport (mutually exclusive — default: Tailcat)")]
         no_tailcat: bool,
-        /// TUI-only local mode: start ONLY local Unix sockets (control.sock + pty.sock) with zero Tailcat/SSH/network listeners
-        #[arg(long, alias = "local-only", conflicts_with_all = ["tailcat", "ssh"])]
+        /// Pure local TUI mode: start ONLY Unix sockets (control.sock + pty.sock), zero network ports
+        #[arg(long, alias = "local-only", conflicts_with_all = ["tailcat", "ssh"], help_heading = "Transport (mutually exclusive — default: Tailcat)")]
         tui_only: bool,
-        /// Unprivileged port for the active transport/host API (default 3478; rejects privileged port 22 and ports < 1024 when non-root)
-        #[arg(long, env = "LATTICE_PORT", default_value_t = DEFAULT_TRANSPORT_PORT)]
+        /// Unprivileged port for the active transport/host API (default 3478; rejects port 22 & < 1024)
+        #[arg(long, env = "LATTICE_PORT", default_value_t = DEFAULT_TRANSPORT_PORT, help_heading = "Network & Port Selection")]
         port: u16,
         /// Loopback bind address for SSH host API mode (default 127.0.0.1)
-        #[arg(long, default_value = "127.0.0.1")]
+        #[arg(long, default_value = "127.0.0.1", help_heading = "Network & Port Selection")]
         bind: String,
-        /// Persistent Tailcat identity key name (default: lattice)
-        #[arg(long, default_value = "lattice")]
+        /// Named persistent Tailcat identity (`~/.config/lattice/tailcat/<name>.json`)
+        #[arg(long, default_value = "lattice", help_heading = "Tailcat Key Provisioning (Optional — Skips Random Generation)")]
         tailcat_key: String,
+        /// Explicit path to a pre-provisioned Tailcat key JSON file
+        #[arg(long, env = "LATTICE_TAILCAT_KEY_FILE", help_heading = "Tailcat Key Provisioning (Optional — Skips Random Generation)")]
+        tailcat_key_file: Option<PathBuf>,
+        /// Secret/passphrase to deterministically derive Tailcat private + preshared keys
+        #[arg(long, env = "LATTICE_TAILCAT_SEED", help_heading = "Tailcat Key Provisioning (Optional — Skips Random Generation)")]
+        tailcat_seed: Option<String>,
+        /// Explicit Tailcat WireGuard private key (`privkey:<64-hex>` or 64-char hex)
+        #[arg(long, env = "LATTICE_TAILCAT_PRIVATE_KEY", help_heading = "Tailcat Key Provisioning (Optional — Skips Random Generation)")]
+        tailcat_private_key: Option<String>,
+        /// Explicit Tailcat WireGuard preshared key (`psk:<64-hex>` or 64-char hex)
+        #[arg(long, env = "LATTICE_TAILCAT_PSK", help_heading = "Tailcat Key Provisioning (Optional — Skips Random Generation)")]
+        tailcat_preshared_key: Option<String>,
+        /// Enable strict TLS 1.3 mTLS listener for daemon control & PTY
+        #[arg(long, env = "LATTICE_MTLS", help_heading = "mTLS Transport (Optional)")]
+        mtls: bool,
+        /// Disable plain Unix sockets (control.sock, pty.sock) completely and require TLS 1.3 mTLS (implies --mtls)
+        #[arg(long, env = "LATTICE_MTLS_REQUIRED", help_heading = "mTLS Transport (Optional)")]
+        mtls_required: bool,
+        /// PKI directory containing ca.crt, daemon.crt, daemon.key (default ~/.config/lattice/tls)
+        #[arg(long, env = "LATTICE_TLS_DIR", help_heading = "mTLS Transport (Optional)")]
+        tls_dir: Option<PathBuf>,
+        /// Explicit CA certificate PEM file path
+        #[arg(long, env = "LATTICE_TLS_CA", help_heading = "mTLS Transport (Optional)")]
+        tls_ca: Option<PathBuf>,
+        /// Explicit daemon server certificate PEM file path
+        #[arg(long, env = "LATTICE_TLS_CERT", help_heading = "mTLS Transport (Optional)")]
+        tls_cert: Option<PathBuf>,
+        /// Explicit daemon server private key PEM file path
+        #[arg(long, env = "LATTICE_TLS_KEY", help_heading = "mTLS Transport (Optional)")]
+        tls_key: Option<PathBuf>,
+        /// Optional Lattice Vault secret name holding the CA certificate PEM
+        #[arg(long, help_heading = "mTLS Transport (Optional)")]
+        tls_vault_ca: Option<String>,
+        /// Optional Lattice Vault secret name holding the daemon certificate PEM
+        #[arg(long, help_heading = "mTLS Transport (Optional)")]
+        tls_vault_cert: Option<String>,
+        /// Optional Lattice Vault secret name holding the daemon private key PEM
+        #[arg(long, help_heading = "mTLS Transport (Optional)")]
+        tls_vault_key: Option<String>,
+        /// Loopback TCP port for TLS 1.3 mTLS control JSON-RPC listener (0 = ephemeral loopback)
+        #[arg(long, env = "LATTICE_CONTROL_TLS_PORT", default_value_t = 0, help_heading = "mTLS Transport (Optional)")]
+        control_tls_port: u16,
+        /// Loopback TCP port for TLS 1.3 mTLS PTY binary stream listener (0 = ephemeral loopback)
+        #[arg(long, env = "LATTICE_PTY_TLS_PORT", default_value_t = 0, help_heading = "mTLS Transport (Optional)")]
+        pty_tls_port: u16,
+        /// Optional loopback HTTP port override for inbound webhook receiver (default 4319)
+        #[arg(long, env = "LATTICE_WEBHOOK_PORT", help_heading = "Inbound Webhooks")]
+        webhook_port: Option<u16>,
+        /// Disable built-in inbound HTTP webhook receiver
+        #[arg(long, env = "LATTICE_NO_WEBHOOKS", help_heading = "Inbound Webhooks")]
+        no_webhooks: bool,
     },
     /// Stop the running daemon using runtime_dir/daemon.pid
     Stop {
+        /// Runtime directory holding daemon.pid and sockets
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
     },
     /// Check daemon health over control.sock
     Status {
+        /// Runtime directory holding control.sock
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
     },
@@ -91,6 +172,12 @@ fn set_process_name() {
             0,
         );
     }
+}
+
+/// Export the clap `Command` definition for `lattice daemon` so shell completion generators
+/// (`lattice completions <shell>`) provide full tab completion for daemon subcommands and flags.
+pub fn build_command() -> clap::Command {
+    Cli::command()
 }
 
 /// Parse `args` (argv, starting with the program name) as `lattice daemon` and run it.
@@ -125,6 +212,23 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             port,
             bind,
             tailcat_key,
+            tailcat_key_file,
+            tailcat_seed,
+            tailcat_private_key,
+            tailcat_preshared_key,
+            mtls,
+            mtls_required,
+            tls_dir,
+            tls_ca,
+            tls_cert,
+            tls_key,
+            tls_vault_ca,
+            tls_vault_cert,
+            tls_vault_key,
+            control_tls_port,
+            pty_tls_port,
+            webhook_port,
+            no_webhooks,
         } => {
             let transport = resolve_transport(tailcat, ssh, no_tailcat, tui_only)?;
             run_daemon_foreground(StartOptions {
@@ -137,6 +241,25 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 port,
                 bind,
                 tailcat_key,
+                tailcat_key_file,
+                tailcat_seed,
+                tailcat_private_key,
+                tailcat_preshared_key,
+                mtls: DaemonMtlsOptions {
+                    enabled: mtls || mtls_required,
+                    required: mtls_required,
+                    tls_dir,
+                    tls_ca,
+                    tls_cert,
+                    tls_key,
+                    tls_vault_ca,
+                    tls_vault_cert,
+                    tls_vault_key,
+                    control_tls_port,
+                    pty_tls_port,
+                },
+                webhook_port,
+                disable_webhooks: no_webhooks,
             })
             .await?;
         }
@@ -145,6 +268,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let pid_path = run.join("daemon.pid");
             let raw = fs::read_to_string(&pid_path)?;
             let pid: i32 = raw.trim().parse()?;
+            if pid <= 1 {
+                return Err(format!("refusing to signal invalid daemon pid={pid}").into());
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm"))
+                && !comm.trim().starts_with("lattice")
+            {
+                return Err(format!(
+                    "refusing to signal pid={pid} (process '{}' is not lattice)",
+                    comm.trim()
+                )
+                .into());
+            }
             let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
             if rc == 0 {
                 println!("sent SIGTERM to the Lattice daemon (pid={pid})");
@@ -240,5 +376,42 @@ mod tests {
             Cli::try_parse_from(["lattice daemon", "start", "--tailcat", "--tui-only"]).is_err()
         );
         assert!(Cli::try_parse_from(["lattice daemon", "start", "--ssh", "--tui-only"]).is_err());
+
+        // mTLS and webhook flags parse cleanly and default to mTLS off / webhooks on
+        let parsed_mtls = Cli::try_parse_from([
+            "lattice daemon",
+            "start",
+            "--mtls-required",
+            "--tls-dir",
+            "/tmp/test-tls",
+            "--control-tls-port",
+            "9443",
+            "--pty-tls-port",
+            "9444",
+            "--webhook-port",
+            "14320",
+            "--no-webhooks",
+        ])
+        .unwrap();
+        let Commands::Start {
+            mtls,
+            mtls_required,
+            tls_dir,
+            control_tls_port,
+            pty_tls_port,
+            webhook_port,
+            no_webhooks,
+            ..
+        } = parsed_mtls.command
+        else {
+            panic!("expected Start");
+        };
+        assert!(!mtls);
+        assert!(mtls_required);
+        assert_eq!(tls_dir, Some(PathBuf::from("/tmp/test-tls")));
+        assert_eq!(control_tls_port, 9443);
+        assert_eq!(pty_tls_port, 9444);
+        assert_eq!(webhook_port, Some(14320));
+        assert!(no_webhooks);
     }
 }

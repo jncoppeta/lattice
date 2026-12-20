@@ -246,7 +246,7 @@ pub struct BundleGraphSnapshot {
     pub cycle_guards: Vec<BundleGraphCycleGuard>,
 }
 
-/// Reusable machine-local inference endpoint (e.g. Ravix, Ollama, custom OpenAI/Anthropic gateway).
+/// Reusable machine-local inference endpoint (e.g. Ollama, custom OpenAI/Anthropic gateway).
 /// Stores ONLY the env var name (`api_key_env`), NEVER raw API keys (`SEC-04`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferenceEndpoint {
@@ -269,7 +269,7 @@ fn default_wire_api() -> String {
     "responses".to_string()
 }
 
-/// Named coding harness + auth/endpoint combination (e.g. `codex`, `codex-ravix`, `opencode-ravix`).
+/// Named coding harness + auth/endpoint combination (e.g. `codex`, `codex-local`, `opencode-local`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessProfile {
     /// User-chosen profile name referenced in Settings, CLI `--harness`, and Bundle YAML `roles.*.harness`.
@@ -311,43 +311,46 @@ pub struct ResolvedHarnessConfig {
     pub extra_args: Vec<String>,
 }
 
-pub const SUPPORTED_HARNESS_PROVIDERS: &[&str] = &["codex", "opencode", "claude", "agy", "mock"];
+pub const SUPPORTED_HARNESS_PROVIDERS: &[&str] = &[
+    "codex",
+    "opencode",
+    "claude",
+    "agy",
+    "grok",
+    "cursor-agent",
+    "gemini",
+    "amp",
+    "aider",
+    "goose",
+    "mock",
+];
 pub const SUPPORTED_WIRE_APIS: &[&str] = &["responses", "chat", "anthropic", "opencode"];
-pub const BUILTIN_HARNESS_PROFILES: &[&str] = &["codex", "opencode", "mock"];
+pub const BUILTIN_HARNESS_PROFILES: &[&str] = &[
+    "codex",
+    "opencode",
+    "claude",
+    "agy",
+    "grok",
+    "cursor-agent",
+    "mock",
+];
 
 pub fn default_builtin_harness_profiles() -> Vec<HarnessProfile> {
-    vec![
-        HarnessProfile {
-            name: "codex".to_string(),
-            provider: "codex".to_string(),
+    BUILTIN_HARNESS_PROFILES
+        .iter()
+        .map(|name| HarnessProfile {
+            name: (*name).to_string(),
+            provider: (*name).to_string(),
             auth_mode: "subscription".to_string(),
             endpoint_id: None,
             model: None,
             native_profile: None,
             extra_args: Vec::new(),
-        },
-        HarnessProfile {
-            name: "opencode".to_string(),
-            provider: "opencode".to_string(),
-            auth_mode: "subscription".to_string(),
-            endpoint_id: None,
-            model: None,
-            native_profile: None,
-            extra_args: Vec::new(),
-        },
-        HarnessProfile {
-            name: "mock".to_string(),
-            provider: "mock".to_string(),
-            auth_mode: "subscription".to_string(),
-            endpoint_id: None,
-            model: None,
-            native_profile: None,
-            extra_args: Vec::new(),
-        },
-    ]
+        })
+        .collect()
 }
 
-/// Resolves a harness profile name (such as `"codex"`, `"codex-ravix"`, or `"opencode"`)
+/// Resolves a harness profile name (such as `"codex"`, `"codex-local"`, or `"opencode"`)
 /// against registered `profiles` and `endpoints`. Unknown built-in provider names fall back
 /// cleanly to subscription mode for that provider.
 pub fn resolve_harness_profile(

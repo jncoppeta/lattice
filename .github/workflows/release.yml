@@ -1,0 +1,77 @@
+name: Release Lattice CLI
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: Build & Publish (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: lattice-linux-x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Go (for native Tailcat bridge)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Install Bun (for embedded host runtime)
+        uses: oven-sh/setup-bun@v2
+
+      - name: Vulnerability & CVE scan (Rust + Web UI)
+        run: |
+          curl -sSfL https://get.anchore.io/grype | sh -s -- -b /usr/local/bin
+          grype file:Cargo.lock --fail-on medium
+          if [ -f web/package-lock.json ]; then
+            grype file:web/package-lock.json --fail-on medium
+          fi
+
+      - name: Run workspace tests
+        run: |
+          cargo test --workspace --exclude lattice-pty
+          cargo test -p lattice-pty --no-default-features
+
+      - name: Build release binary
+        run: cargo build --release -p lattice
+
+      - name: Package binary and SHA-256 checksum
+        run: |
+          mkdir -p dist
+          cp target/release/lattice "dist/${{ matrix.asset }}"
+          chmod 755 "dist/${{ matrix.asset }}"
+          "dist/${{ matrix.asset }}" --version
+          (cd dist && sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
+
+      - name: Publish assets to private GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/${{ matrix.asset }}" "dist/${{ matrix.asset }}.sha256" --clobber
+          else
+            gh release create "$TAG" "dist/${{ matrix.asset }}" "dist/${{ matrix.asset }}.sha256" \
+              --title "Lattice $TAG" \
+              --generate-notes
+          fi

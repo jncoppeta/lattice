@@ -85,7 +85,7 @@
 					disabled={item.disabled}
 					onclick={() => handleItemClick(item)}
 					class="flex w-full items-center justify-between gap-3 rounded px-2.5 py-1.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 {item.danger
-						? 'text-red-400 hover:bg-red-500/15 hover:text-red-300'
+						? 'text-status-err hover:bg-status-err/15'
 						: 'text-ink hover:bg-hover'}"
 				>
 					<span class="truncate">{item.label}</span>

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 fn now_rfc3339() -> String {
@@ -19,7 +19,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 /// Authoritative Lattice Orchestrator Skill injected into the Orchestrator coding harness
-/// (`codex` / `opencode`) at daemon bootstrap and accessible via `lattice --skill` (Herdr-style).
+/// (`codex` / `opencode` / `claude` / `agy` / `grok` / `cursor-agent` / any installed harness)
+/// at daemon bootstrap and accessible via `lattice --skill` (Herdr-style).
 pub const LATTICE_ORCHESTRATOR_SKILL: &str = r#"---
 name: lattice-orchestrator
 description: "Operate as the Lattice Orchestrator Seat inside a lattice-managed session. Discover and launch registered Agent Bundles, monitor live Bundle Graphs, inspect Seat outputs and artifacts, and resolve escalations via the `lattice` CLI. Requires LATTICE_ENV=1."
@@ -121,11 +122,14 @@ lattice endpoint list
 lattice endpoint add <id> --base-url <url> [--wire-api responses|chat|anthropic|opencode] [--api-key-env <ENV_VAR>]
 lattice endpoint delete <id>
 lattice harness list
-lattice harness add <name> --provider <codex|opencode|claude|agy|mock> [--auth subscription|endpoint] [--endpoint <id>] [--model <m>] [--native-profile <p>]
+lattice harness detect
+lattice harness add <name> --provider <codex|opencode|claude|agy|grok|cursor-agent|gemini|amp|aider|goose|mock> [--auth subscription|endpoint] [--endpoint <id>] [--model <m>] [--native-profile <p>]
 lattice harness delete <name>
 lattice orchestrator status
+lattice orchestrator harnesses
 lattice orchestrator switch <profile_name>
 lattice orchestrator restart
+lattice doctor
 # Peer-to-Peer Multi-Agent Communication Across Tabs & Workspaces (Zero Target IDs Needed!)
 # Lattice automatically detects your calling pane and excludes yourself on fuzzy targets.
 lattice agents                         # List all live coding agents across tabs/workspaces (--all includes shells)
@@ -281,6 +285,148 @@ pub struct InteractivePtyCommand {
     pub env_remove: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedHarness {
+    pub provider: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    pub supports_orchestrator: bool,
+    pub supports_interactive_pty: bool,
+    pub supports_headless: bool,
+    pub supports_json_metrics: bool,
+    pub supports_resume: bool,
+}
+
+/// Locate an executable binary on `PATH` plus common user install locations (`~/.local/bin`,
+/// `/usr/local/bin`, `~/.grok/bin`, `/usr/bin`).
+pub fn find_harness_binary(bin: &str) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct.components().count() > 1 {
+        return if direct.is_file() {
+            Some(direct.to_path_buf())
+        } else {
+            None
+        };
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(path_var) = std::env::var("PATH") {
+        search_dirs.extend(std::env::split_paths(&path_var));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        search_dirs.push(h.join(".local/bin"));
+        search_dirs.push(h.join(".grok/bin"));
+        search_dirs.push(h.join(".bun/bin"));
+    }
+    search_dirs.push(PathBuf::from("/usr/local/bin"));
+    search_dirs.push(PathBuf::from("/usr/bin"));
+
+    for dir in search_dirs {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&candidate)
+                    && (meta.permissions().mode() & 0o111) != 0
+                {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+static DISCOVERED_HARNESSES_CACHE: OnceLock<Mutex<Option<(Instant, Vec<DetectedHarness>)>>> =
+    OnceLock::new();
+const HARNESS_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15);
+
+/// Discover all coding/AI agent harnesses installed on this machine along with their
+/// Orchestrator, PTY, headless, JSON-metrics, and session-resume capabilities.
+/// Cached in-process for 15 seconds to avoid synchronously `stat()`-ing all `$PATH` directories
+/// on repeated `system.info` calls.
+pub fn discover_installed_harnesses() -> Vec<DetectedHarness> {
+    let cache = DISCOVERED_HARNESSES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < HARNESS_DISCOVERY_CACHE_TTL
+    {
+        return cached.clone();
+    }
+
+    const SPECS: &[(&str, bool, bool)] = &[
+        // (provider, supports_json_metrics, supports_resume)
+        ("codex", true, true),
+        ("opencode", true, true),
+        ("claude", true, true),
+        ("agy", true, true),
+        ("grok", true, true),
+        ("cursor-agent", true, true),
+        ("gemini", false, false),
+        ("amp", false, false),
+        ("aider", false, false),
+        ("goose", false, false),
+        ("mock", true, true),
+    ];
+
+    let detected: Vec<DetectedHarness> = SPECS
+        .iter()
+        .map(|(provider, json_metrics, resume)| {
+            if *provider == "mock" {
+                return DetectedHarness {
+                    provider: "mock".to_string(),
+                    installed: true,
+                    binary_path: Some("builtin".to_string()),
+                    supports_orchestrator: true,
+                    supports_interactive_pty: true,
+                    supports_headless: true,
+                    supports_json_metrics: true,
+                    supports_resume: true,
+                };
+            }
+            let found = find_harness_binary(provider);
+            DetectedHarness {
+                provider: (*provider).to_string(),
+                installed: found.is_some(),
+                binary_path: found.map(|p| p.display().to_string()),
+                supports_orchestrator: true,
+                supports_interactive_pty: true,
+                supports_headless: true,
+                supports_json_metrics: *json_metrics,
+                supports_resume: *resume,
+            }
+        })
+        .collect();
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), detected.clone()));
+    }
+    detected
+}
+
+/// Choose the best installed default Orchestrator harness on this host (prefers `codex`, then
+/// `opencode`, `claude`, `agy`, `grok`, `cursor-agent`, falling back to `mock`).
+pub fn default_installed_orchestrator_harness() -> String {
+    let detected = discover_installed_harnesses();
+    for pref in ["codex", "opencode", "claude", "agy", "grok", "cursor-agent", "gemini"] {
+        if detected.iter().any(|h| h.provider == pref && h.installed) {
+            return pref.to_string();
+        }
+    }
+    "mock".to_string()
+}
+
 /// Discovered model & reasoning-effort capabilities for a specific Harness Profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileModelOption {
@@ -369,6 +515,75 @@ fn parse_codex_models_json(path: &Path, require_list_visibility: bool) -> Vec<Pr
     out
 }
 
+const SENSITIVE_DAEMON_ENV_VARS: &[&str] = &[
+    "LATTICE_VAULT_MASTER_KEY",
+    "LATTICE_TAILCAT_SEED",
+    "LATTICE_TAILCAT_PRIVATE_KEY",
+    "LATTICE_TAILCAT_PSK",
+    "LATTICE_TAILCAT_KEY_FILE",
+    "LATTICE_EVAL_ALLOW_SANDBOX",
+    "LATTICE_SEAT_TOKEN",
+];
+
+fn is_allowed_api_key_env(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() || t.len() > 128 {
+        return false;
+    }
+    let valid_ident = t.bytes().enumerate().all(|(i, b)| {
+        if i == 0 {
+            b.is_ascii_uppercase() || b == b'_'
+        } else {
+            b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+        }
+    });
+    if !valid_ident {
+        return false;
+    }
+    !(t.starts_with("LATTICE_")
+        || t.starts_with("LD_")
+        || t.starts_with("DYLD_")
+        || matches!(t, "PATH" | "HOME" | "SHELL" | "USER"))
+}
+
+fn is_safe_path_token(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.len() <= 96
+        && t != "."
+        && t != ".."
+        && !t.contains("..")
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_allowlisted_harness_provider(p: &str) -> bool {
+    matches!(
+        p,
+        "codex"
+            | "default"
+            | "opencode"
+            | "claude"
+            | "agy"
+            | "grok"
+            | "cursor-agent"
+            | "gemini"
+            | "amp"
+            | "aider"
+            | "goose"
+            | "mock"
+    )
+}
+
+fn sanitize_bracketed_paste_prompt(raw: &str) -> String {
+    // Prevent bracketed-paste breakout (`\x1b[201~`) or raw control-sequence injection into live TUIs.
+    let stripped = raw.replace("\x1b[201~", "").replace("\x1b[200~", "");
+    stripped
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || (!c.is_control() && c != '\x1b'))
+        .collect()
+}
+
 /// Dynamically discovers available models and their exact supported reasoning efforts
 /// for a resolved Harness Profile (Codex subscription cache, Codex native profile catalog,
 /// OpenCode `opencode.json` provider models, or mock/generic defaults).
@@ -383,7 +598,7 @@ pub fn discover_catalog_for_profile(resolved: &ResolvedHarnessConfig) -> Profile
         "codex" | "default" => {
             let codex_home = codex_home_dir();
             if let Some(ref np) = resolved.native_profile
-                && !np.trim().is_empty()
+                && is_safe_path_token(np)
             {
                 let prof_toml = codex_home.join(format!("{}.config.toml", np.trim()));
                 if let Ok(raw) = fs::read_to_string(&prof_toml) {
@@ -396,12 +611,11 @@ pub fn discover_catalog_for_profile(resolved: &ResolvedHarnessConfig) -> Profile
                 }
             }
             if models.is_empty() && resolved.auth_mode == "endpoint" {
-                if let Some(ref ep) = resolved.endpoint {
-                    let ep_cat = codex_home.join(format!("{}-models.json", ep.id));
+                if let Some(ref ep) = resolved.endpoint
+                    && is_safe_path_token(&ep.id)
+                {
+                    let ep_cat = codex_home.join(format!("{}-models.json", ep.id.trim()));
                     models = parse_codex_models_json(&ep_cat, false);
-                }
-                if models.is_empty() {
-                    models = parse_codex_models_json(&codex_home.join("ravix-models.json"), false);
                 }
             }
             if models.is_empty() && resolved.auth_mode == "subscription" {
@@ -414,60 +628,82 @@ pub fn discover_catalog_for_profile(resolved: &ResolvedHarnessConfig) -> Profile
             }
         }
         "opencode" => {
+            let live_models = discover_opencode_cli_models();
+            for slug in live_models {
+                models.push(ProfileModelOption {
+                    slug,
+                    display_name: None,
+                    efforts: vec![
+                        "low".to_string(),
+                        "medium".to_string(),
+                        "high".to_string(),
+                    ],
+                    default_effort: None,
+                });
+            }
             if let Ok(home) = std::env::var("HOME") {
-                let oc_path = PathBuf::from(home).join(".config/opencode/opencode.json");
-                if let Ok(raw) = fs::read_to_string(&oc_path)
-                    && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-                {
-                    if default_model.is_none() {
-                        default_model = parsed["model"].as_str().map(String::from);
-                    }
-                    let target_prov = resolved
-                        .endpoint
-                        .as_ref()
-                        .and_then(|e| e.provider_name.as_deref().or(Some(e.id.as_str())));
-                    if let Some(provs) = parsed["provider"].as_object() {
-                        if let Some(tp) = target_prov
-                            && let Some(pobj) = provs.get(tp)
-                            && let Some(mobj) = pobj["models"].as_object()
-                        {
-                            for (slug, info) in mobj {
-                                let has_reasoning = info["reasoning"].as_bool().unwrap_or(false);
-                                models.push(ProfileModelOption {
-                                    slug: slug.clone(),
-                                    display_name: info["name"].as_str().map(String::from),
-                                    efforts: if has_reasoning {
-                                        vec![
-                                            "low".to_string(),
-                                            "medium".to_string(),
-                                            "high".to_string(),
-                                        ]
-                                    } else {
-                                        Vec::new()
-                                    },
-                                    default_effort: None,
-                                });
-                            }
-                        } else {
-                            for (pname, pobj) in provs {
-                                if let Some(mobj) = pobj["models"].as_object() {
-                                    for (slug, info) in mobj {
-                                        let has_reasoning =
-                                            info["reasoning"].as_bool().unwrap_or(false);
-                                        models.push(ProfileModelOption {
-                                            slug: format!("{pname}/{slug}"),
-                                            display_name: info["name"].as_str().map(String::from),
-                                            efforts: if has_reasoning {
-                                                vec![
-                                                    "low".to_string(),
-                                                    "medium".to_string(),
-                                                    "high".to_string(),
-                                                ]
-                                            } else {
-                                                Vec::new()
-                                            },
-                                            default_effort: None,
-                                        });
+                for fname in ["opencode.jsonc", "opencode.json"] {
+                    let oc_path = PathBuf::from(&home).join(".config/opencode").join(fname);
+                    if let Ok(raw) = fs::read_to_string(&oc_path)
+                        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+                    {
+                        if default_model.is_none() {
+                            default_model = parsed["model"].as_str().map(String::from);
+                        }
+                        let target_prov = resolved
+                            .endpoint
+                            .as_ref()
+                            .and_then(|e| e.provider_name.as_deref().or(Some(e.id.as_str())));
+                        if let Some(provs) = parsed["provider"].as_object() {
+                            if let Some(tp) = target_prov
+                                && let Some(pobj) = provs.get(tp)
+                                && let Some(mobj) = pobj["models"].as_object()
+                            {
+                                for (slug, info) in mobj {
+                                    if models.iter().any(|m| m.slug == *slug) {
+                                        continue;
+                                    }
+                                    let has_reasoning = info["reasoning"].as_bool().unwrap_or(false);
+                                    models.push(ProfileModelOption {
+                                        slug: slug.clone(),
+                                        display_name: info["name"].as_str().map(String::from),
+                                        efforts: if has_reasoning {
+                                            vec![
+                                                "low".to_string(),
+                                                "medium".to_string(),
+                                                "high".to_string(),
+                                            ]
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        default_effort: None,
+                                    });
+                                }
+                            } else {
+                                for (pname, pobj) in provs {
+                                    if let Some(mobj) = pobj["models"].as_object() {
+                                        for (slug, info) in mobj {
+                                            let full = format!("{pname}/{slug}");
+                                            if models.iter().any(|m| m.slug == full) {
+                                                continue;
+                                            }
+                                            let has_reasoning =
+                                                info["reasoning"].as_bool().unwrap_or(false);
+                                            models.push(ProfileModelOption {
+                                                slug: full,
+                                                display_name: info["name"].as_str().map(String::from),
+                                                efforts: if has_reasoning {
+                                                    vec![
+                                                        "low".to_string(),
+                                                        "medium".to_string(),
+                                                        "high".to_string(),
+                                                    ]
+                                                } else {
+                                                    Vec::new()
+                                                },
+                                                default_effort: None,
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -476,6 +712,103 @@ pub fn discover_catalog_for_profile(resolved: &ResolvedHarnessConfig) -> Profile
                 }
             }
             models.sort_by(|a, b| a.slug.cmp(&b.slug));
+        }
+        "claude" => {
+            let efforts = vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string(),
+            ];
+            for (slug, label) in [
+                ("claude-haiku-5-5", "Claude Haiku 5.5"),
+                ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+                ("claude-opus-5-5", "Claude Opus 5.5"),
+                ("claude-opus-4-6", "Claude Opus 4.6"),
+                ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+                ("claude-haiku-4-5", "Claude Haiku 4.5"),
+            ] {
+                models.push(ProfileModelOption {
+                    slug: slug.to_string(),
+                    display_name: Some(label.to_string()),
+                    efforts: efforts.clone(),
+                    default_effort: Some("high".to_string()),
+                });
+            }
+        }
+        "agy" => {
+            let efforts = vec![
+                "none".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string(),
+            ];
+            for (slug, label) in [
+                ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+                ("gemini-4-carbon", "Gemini 4 Carbon"),
+                ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                ("gemini-4-helium", "Gemini 4 Helium"),
+                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+            ] {
+                models.push(ProfileModelOption {
+                    slug: slug.to_string(),
+                    display_name: Some(label.to_string()),
+                    efforts: efforts.clone(),
+                    default_effort: Some("high".to_string()),
+                });
+            }
+        }
+        "grok" => {
+            let efforts = vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+            ];
+            for slug in discover_recent_grok_models() {
+                if !models.iter().any(|m| m.slug == slug) {
+                    models.push(ProfileModelOption {
+                        slug,
+                        display_name: None,
+                        efforts: efforts.clone(),
+                        default_effort: Some("medium".to_string()),
+                    });
+                }
+            }
+            for (slug, label) in [
+                ("grok-4.6", "Grok 4.6"),
+                ("grok-4.7", "Grok 4.7"),
+                ("grok-4.5", "Grok 4.5"),
+                ("grok-4.3", "Grok 4.3"),
+                ("grok-code-fast", "Grok Code Fast"),
+            ] {
+                if !models.iter().any(|m| m.slug == slug) {
+                    models.push(ProfileModelOption {
+                        slug: slug.to_string(),
+                        display_name: Some(label.to_string()),
+                        efforts: efforts.clone(),
+                        default_effort: Some("medium".to_string()),
+                    });
+                }
+            }
+        }
+        "cursor-agent" => {
+            let efforts = vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+            ];
+            if let Some(ref m) = default_model {
+                models.push(ProfileModelOption {
+                    slug: m.clone(),
+                    display_name: None,
+                    efforts,
+                    default_effort: Some("medium".to_string()),
+                });
+            }
         }
         "mock" => {}
         _ => {
@@ -549,27 +882,434 @@ pub fn discover_catalog_for_profile(resolved: &ResolvedHarnessConfig) -> Profile
     }
 }
 
+static OPENCODE_MODELS_CACHE: std::sync::OnceLock<Mutex<(Instant, Vec<String>)>> =
+    std::sync::OnceLock::new();
+
+/// Queries `opencode models` with a 60s in-memory cache so the Evaluator and UI always show
+/// the live models authenticated on the user's OpenCode server without lagging UI polls.
+pub fn discover_opencode_cli_models() -> Vec<String> {
+    let cache = OPENCODE_MODELS_CACHE
+        .get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(3600), Vec::new())));
+    if let Ok(g) = cache.lock()
+        && g.0.elapsed() < Duration::from_secs(60)
+        && !g.1.is_empty()
+    {
+        return g.1.clone();
+    }
+    let Some(bin) = find_harness_binary("opencode") else {
+        return Vec::new();
+    };
+    let out = std::process::Command::new(bin)
+        .arg("models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    let mut list = Vec::new();
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("http")
+                || trimmed.contains(' ')
+                || !trimmed.contains('/')
+            {
+                continue;
+            }
+            if !list.iter().any(|s| s == trimmed) {
+                list.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(mut g) = cache.lock() {
+        *g = (Instant::now(), list.clone());
+    }
+    list
+}
+
+fn discover_recent_grok_models() -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(home) = std::env::var("HOME") else {
+        return found;
+    };
+    let root = PathBuf::from(home).join(".grok/agent-host/sessions");
+    let Ok(entries) = fs::read_dir(root) else {
+        return found;
+    };
+    for entry in entries.flatten().take(40) {
+        let up = entry.path().join("usage.json");
+        if let Ok(raw) = fs::read_to_string(up)
+            && let Ok(doc) = serde_json::from_str::<Value>(&raw)
+            && let Some(m) = doc["session"]["primaryModelId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            && !found.iter().any(|x| x == m)
+        {
+            found.push(m.to_string());
+        }
+    }
+    found
+}
+
+/// Checks whether a coding harness is authenticated locally (never reads or prints secret values).
+pub fn check_harness_auth(provider: &str) -> (bool, String) {
+    let home = std::env::var("HOME").map(PathBuf::from).ok();
+    let file_non_empty = |rel: &str, min_bytes: u64| -> bool {
+        home.as_ref()
+            .and_then(|h| fs::metadata(h.join(rel)).ok())
+            .is_some_and(|m| m.is_file() && m.len() >= min_bytes)
+    };
+    match provider {
+        "mock" => (true, "builtin-deterministic".to_string()),
+        "codex" => {
+            if std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+                (true, "OPENAI_API_KEY".to_string())
+            } else if file_non_empty(".codex/auth.json", 16) {
+                (true, "~/.codex/auth.json".to_string())
+            } else {
+                (false, "unauthenticated".to_string())
+            }
+        }
+        "opencode" => {
+            if file_non_empty(".local/share/opencode/auth.json", 16) {
+                (true, "~/.local/share/opencode/auth.json".to_string())
+            } else if !discover_opencode_cli_models().is_empty() {
+                (true, "opencode-live-models".to_string())
+            } else {
+                (false, "unauthenticated".to_string())
+            }
+        }
+        "claude" => {
+            if std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+                (true, "ANTHROPIC_API_KEY".to_string())
+            } else if file_non_empty(".claude/.credentials.json", 16) {
+                (true, "~/.claude/.credentials.json".to_string())
+            } else if let Some(ref h) = home
+                && let Ok(raw) = fs::read_to_string(h.join(".claude.json"))
+                && (raw.contains("oauthAccount") || raw.contains("primaryApiKey"))
+            {
+                (true, "~/.claude.json".to_string())
+            } else {
+                (false, "unauthenticated".to_string())
+            }
+        }
+        "grok" => {
+            if std::env::var("XAI_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+                (true, "XAI_API_KEY".to_string())
+            } else if home
+                .as_ref()
+                .is_some_and(|h| h.join(".grok/agent-host").is_dir())
+            {
+                (true, "~/.grok/agent-host".to_string())
+            } else {
+                (false, "unauthenticated".to_string())
+            }
+        }
+        "agy" => {
+            if home
+                .as_ref()
+                .is_some_and(|h| h.join(".gemini/antigravity-cli").is_dir())
+            {
+                (true, "~/.gemini/antigravity-cli".to_string())
+            } else {
+                (false, "unauthenticated".to_string())
+            }
+        }
+        "cursor-agent" => {
+            if std::env::var("CURSOR_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+                (true, "CURSOR_API_KEY".to_string())
+            } else if file_non_empty(".cursor/auth.json", 16) {
+                (true, "~/.cursor/auth.json".to_string())
+            } else {
+                (false, "unauthenticated".to_string())
+            }
+        }
+        _ => (false, "unknown".to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JudgeModelOption {
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub recommended_for_judge: bool,
+    pub is_free: bool,
+    /// `"fast_decision"` | `"frontier_judge"` | `"standard"`
+    pub decision_tier: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JudgeHarnessCatalog {
+    pub harness: String,
+    pub provider: String,
+    pub installed: bool,
+    pub authenticated: bool,
+    pub auth_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    pub models: Vec<JudgeModelOption>,
+}
+
+fn classify_judge_model(slug: &str) -> (bool, bool, String) {
+    let l = slug.to_ascii_lowercase();
+    let is_free = l.contains("free")
+        || l.contains("muse-ember")
+        || l.contains("big-pickle")
+        || l.contains("subq-savant")
+        || l.contains("mock");
+    let is_fast_decision = l.contains("haiku")
+        || l.contains("flash")
+        || l.contains("sol")
+        || l.contains("terra")
+        || l.contains("luna")
+        || l.contains("mini")
+        || l.contains("hydrogen")
+        || l.contains("helium")
+        || l.contains("muse-ember")
+        || l.contains("grok-4.6");
+    let is_frontier = l.contains("sonnet")
+        || l.contains("opus")
+        || l.contains("astra")
+        || l.contains("neon")
+        || l.contains("carbon")
+        || l.contains("grok-4.7")
+        || l.contains("deepseek-v4-pro");
+    if is_fast_decision {
+        (true, is_free, "fast_decision".to_string())
+    } else if is_frontier {
+        (true, is_free, "frontier_judge".to_string())
+    } else {
+        (false, is_free, "standard".to_string())
+    }
+}
+
+/// Discovers live provider models across all installed harnesses along with authentication status,
+/// tagging fast decision models and frontier judges for the Evaluator LLM-as-Judge selector.
+pub fn discover_authenticated_judge_models(
+    profiles: &[ResolvedHarnessConfig],
+) -> Vec<JudgeHarnessCatalog> {
+    let detected = discover_installed_harnesses();
+    let mut out = Vec::new();
+    let mut seen_profiles = std::collections::HashSet::new();
+
+    for prof in profiles {
+        if !seen_profiles.insert(prof.profile_name.clone()) {
+            continue;
+        }
+        let installed = detected
+            .iter()
+            .any(|d| d.provider == prof.provider && d.installed)
+            || find_harness_binary(&prof.provider).is_some();
+        let (authenticated, auth_source) = if prof.auth_mode == "endpoint" && prof.endpoint.is_some()
+        {
+            (true, format!("endpoint:{}", prof.endpoint.as_ref().unwrap().id))
+        } else if !installed {
+            (false, "not_installed".to_string())
+        } else {
+            check_harness_auth(&prof.provider)
+        };
+        let cat = discover_catalog_for_profile(prof);
+        let mut models: Vec<JudgeModelOption> = cat
+            .models
+            .into_iter()
+            .map(|m| {
+                let (rec, is_free, tier) = classify_judge_model(&m.slug);
+                JudgeModelOption {
+                    slug: m.slug,
+                    display_name: m.display_name,
+                    recommended_for_judge: rec,
+                    is_free,
+                    decision_tier: tier,
+                }
+            })
+            .collect();
+        if prof.provider == "mock" && models.is_empty() {
+            models.push(JudgeModelOption {
+                slug: "mock-decision-v1".to_string(),
+                display_name: Some("Deterministic Local Judge (Mock)".to_string()),
+                recommended_for_judge: true,
+                is_free: true,
+                decision_tier: "fast_decision".to_string(),
+            });
+        }
+        out.push(JudgeHarnessCatalog {
+            harness: prof.profile_name.clone(),
+            provider: prof.provider.clone(),
+            installed,
+            authenticated,
+            auth_source,
+            default_model: cat.default_model,
+            models,
+        });
+    }
+    out
+}
+
+/// Runs a fast, single-turn headless LLM-as-Judge decision call on an authenticated harness.
+/// Returns `(raw_stdout, latency_ms)`.
+pub async fn invoke_judge_headless(
+    harness: &str,
+    model: &str,
+    prompt: &str,
+    cwd: &Path,
+) -> Result<(String, i64), String> {
+    let t0 = Instant::now();
+    let h = harness.trim().to_ascii_lowercase();
+    let m = model.trim();
+
+    if h == "mock" {
+        // Deterministic local decision judge for unit tests & offline checks
+        let lower = prompt.to_ascii_lowercase();
+        let pass = !lower.contains("mock_force_fail");
+        let score = if pass { 0.95 } else { 0.15 };
+        let resp = serde_json::json!({
+            "decision": if pass { "pass" } else { "fail" },
+            "score": score,
+            "rationale": if pass {
+                "Deterministic mock judge verified output satisfies rubric."
+            } else {
+                "Deterministic mock judge flagged failure marker."
+            },
+            "criteria": { "accuracy": score, "completeness": score }
+        })
+        .to_string();
+        return Ok((resp, t0.elapsed().as_millis().max(1) as i64));
+    }
+
+    if !is_allowlisted_harness_provider(&h) {
+        return Err(format!("unsupported judge harness provider '{h}'"));
+    }
+    let bin = find_harness_binary(&h)
+        .ok_or_else(|| format!("judge harness '{h}' binary is not installed"))?;
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.current_dir(cwd)
+        .env("LATTICE_TRACE_SKIP", "1")
+        .env("LATTICE_TRACE_ORIGIN", "eval_judge")
+        .env_remove("LATTICE_SEAT_ID")
+        .env_remove("LATTICE_CONTROL_TOKEN")
+        .env_remove("LATTICE_SEAT_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for secret_env in SENSITIVE_DAEMON_ENV_VARS {
+        cmd.env_remove(secret_env);
+    }
+
+    let use_model = !m.is_empty()
+        && !m.eq_ignore_ascii_case("auto")
+        && !m.eq_ignore_ascii_case("default")
+        && !m.starts_with('-');
+
+    match h.as_str() {
+        "opencode" => {
+            cmd.arg("run");
+            if use_model {
+                cmd.args(["-m", m]);
+            }
+            cmd.arg("--");
+            cmd.arg(prompt);
+        }
+        "codex" => {
+            cmd.args(["exec", "--skip-git-repo-check"]);
+            if use_model {
+                cmd.args(["-m", m]);
+            }
+            cmd.arg("--");
+            cmd.arg(prompt);
+        }
+        "claude" => {
+            cmd.args(["-p", prompt, "--output-format", "text"]);
+            if use_model {
+                cmd.args(["--model", m]);
+            }
+        }
+        "grok" => {
+            cmd.args(["-p", prompt]);
+            if use_model {
+                cmd.args(["--model", m]);
+            }
+        }
+        "agy" => {
+            cmd.args(["-p", prompt]);
+            if use_model {
+                cmd.args(["--model", m]);
+            }
+        }
+        "cursor-agent" => {
+            cmd.args(["-p", prompt]);
+            if use_model {
+                cmd.args(["--model", m]);
+            }
+        }
+        _ => {
+            cmd.arg("--");
+            cmd.arg(prompt);
+        }
+    }
+
+    let out = tokio::time::timeout(Duration::from_secs(90), cmd.output())
+        .await
+        .map_err(|_| format!("judge invocation timed out after 90s ({h}/{m})"))?
+        .map_err(|e| format!("failed to spawn judge '{h}': {e}"))?;
+
+    let latency_ms = t0.elapsed().as_millis().max(1) as i64;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        let msg = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exit code {:?}", out.status.code())
+        };
+        return Err(format!("judge {h}/{m} failed: {msg}"));
+    }
+    if stdout.is_empty() {
+        return Err(format!("judge {h}/{m} returned empty response"));
+    }
+    Ok((stdout, latency_ms))
+}
+
 fn toml_quote(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| format!("\"{s}\""))
+        .replace('\x7f', "\\u007f")
+}
+
+fn is_safe_cli_value(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.len() <= 256
+        && !t.starts_with('-')
+        && !t.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 fn effective_model<'a>(
     model_override: Option<&'a str>,
     resolved: &'a ResolvedHarnessConfig,
 ) -> Option<String> {
+    let is_auto = |m: &str| {
+        let t = m.trim();
+        t.is_empty() || t.eq_ignore_ascii_case("default") || t.eq_ignore_ascii_case("auto")
+    };
     let raw = model_override
-        .filter(|m| !m.is_empty() && *m != "default")
-        .or_else(|| {
-            resolved
-                .model
-                .as_deref()
-                .filter(|m| !m.is_empty() && *m != "default")
-        })?;
+        .filter(|m| !is_auto(m))
+        .or_else(|| resolved.model.as_deref().filter(|m| !is_auto(m)))?
+        .trim();
+    if !is_safe_cli_value(raw) {
+        return None;
+    }
     if resolved.provider == "opencode"
         && !raw.contains('/')
         && let Some(ref ep) = resolved.endpoint
         && let Some(ref prov) = ep.provider_name
-        && !prov.trim().is_empty()
+        && is_safe_cli_value(prov)
     {
         return Some(format!("{}/{raw}", prov.trim()));
     }
@@ -583,7 +1323,7 @@ fn collect_codex_profile_args_and_env(
     env_remove: &mut Vec<String>,
 ) {
     if let Some(ref np) = resolved.native_profile
-        && !np.trim().is_empty()
+        && is_safe_cli_value(np)
     {
         args.push("-p".to_string());
         args.push(np.trim().to_string());
@@ -593,6 +1333,11 @@ fn collect_codex_profile_args_and_env(
         env_remove.push("OPENAI_API_BASE".to_string());
     } else if let Some(ref ep) = resolved.endpoint
         && !ep.base_url.trim().is_empty()
+        && ep
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !ep.id.is_empty()
     {
         let pid = &ep.id;
         let wire = if ep.wire_api == "chat" {
@@ -618,7 +1363,7 @@ fn collect_codex_profile_args_and_env(
             toml_quote(wire)
         ));
         if let Some(ref key_env) = ep.api_key_env
-            && !key_env.trim().is_empty()
+            && is_allowed_api_key_env(key_env)
         {
             args.push("-c".to_string());
             args.push(format!(
@@ -656,6 +1401,7 @@ fn collect_endpoint_env_for_provider(
             "claude" => {
                 env_set.insert("ANTHROPIC_BASE_URL".to_string(), ep.base_url.clone());
                 if let Some(ref key_env) = ep.api_key_env
+                    && is_allowed_api_key_env(key_env)
                     && let Ok(val) = std::env::var(key_env.trim())
                 {
                     env_set.insert("ANTHROPIC_AUTH_TOKEN".to_string(), val);
@@ -683,6 +1429,20 @@ pub fn build_interactive_pty_command(
     let mut env_set = HashMap::new();
     let mut env_remove = Vec::new();
     let model = effective_model(None, resolved);
+    let safe_resume_id = resume_session_id
+        .map(str::trim)
+        .filter(|s| is_safe_cli_value(s));
+    let safe_effort = resolved
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| *e != "default" && is_safe_cli_value(e));
+    let safe_extra_args: Vec<String> = resolved
+        .extra_args
+        .iter()
+        .filter(|a| !a.is_empty() && a.as_str() != "--" && !a.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .cloned()
+        .collect();
 
     match resolved.provider.as_str() {
         "codex" | "default" => {
@@ -697,7 +1457,7 @@ pub fn build_interactive_pty_command(
             args.push("check_for_update_on_startup=false".to_string());
             args.push("-c".to_string());
             args.push(trust_override);
-            if let Some(tid) = resume_session_id
+            if let Some(tid) = safe_resume_id
                 && !is_orchestrator
             {
                 collect_codex_profile_args_and_env(resolved, &mut args, &mut env_set, &mut env_remove);
@@ -705,17 +1465,15 @@ pub fn build_interactive_pty_command(
                     args.push("-m".to_string());
                     args.push(m);
                 }
-                if let Some(ref effort) = resolved.reasoning_effort
-                    && !effort.trim().is_empty()
-                    && effort.trim() != "default"
-                {
+                if let Some(effort) = safe_effort {
                     args.push("-c".to_string());
                     args.push(format!(
                         "model_reasoning_effort={}",
-                        toml_quote(effort.trim())
+                        toml_quote(effort)
                     ));
                 }
                 args.push("resume".to_string());
+                args.push("--".to_string());
                 args.push(tid.to_string());
             } else {
                 if is_orchestrator {
@@ -733,14 +1491,11 @@ pub fn build_interactive_pty_command(
                     args.push("-m".to_string());
                     args.push(m);
                 }
-                if let Some(ref effort) = resolved.reasoning_effort
-                    && !effort.trim().is_empty()
-                    && effort.trim() != "default"
-                {
+                if let Some(effort) = safe_effort {
                     args.push("-c".to_string());
                     args.push(format!(
                         "model_reasoning_effort={}",
-                        toml_quote(effort.trim())
+                        toml_quote(effort)
                     ));
                 }
                 if let Some(prompt) = initial_prompt {
@@ -761,20 +1516,18 @@ pub fn build_interactive_pty_command(
             if is_orchestrator {
                 args.push("--auto".to_string());
             }
-            if let Some(sid) = resume_session_id
+            if let Some(sid) = safe_resume_id
                 && !is_orchestrator
             {
                 args.push("--session".to_string());
                 args.push(sid.to_string());
             }
             if let Some(mut m) = model {
-                if let Some(ref effort) = resolved.reasoning_effort
-                    && !effort.trim().is_empty()
-                    && effort.trim() != "default"
+                if let Some(effort) = safe_effort
                     && !m.contains('#')
                 {
                     m.push('#');
-                    m.push_str(effort.trim());
+                    m.push_str(effort);
                 }
                 args.push("--model".to_string());
                 args.push(m);
@@ -783,7 +1536,7 @@ pub fn build_interactive_pty_command(
                 args.push("--prompt".to_string());
                 args.push(prompt.to_string());
             }
-            args.extend(resolved.extra_args.iter().cloned());
+            args.extend(safe_extra_args.iter().cloned());
             args.push(cwd_str);
             Ok(InteractivePtyCommand {
                 program: "opencode".to_string(),
@@ -794,20 +1547,26 @@ pub fn build_interactive_pty_command(
         }
         "claude" => {
             collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
-            if let Some(mut m) = model {
-                if let Some(ref effort) = resolved.reasoning_effort
-                    && !effort.trim().is_empty()
-                    && effort.trim() != "default"
-                    && !m.contains('#')
-                {
-                    m.push('#');
-                    m.push_str(effort.trim());
-                }
+            if is_orchestrator {
+                args.push("--dangerously-skip-permissions".to_string());
+            }
+            if let Some(sid) = safe_resume_id
+                && !is_orchestrator
+            {
+                args.push("--resume".to_string());
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
                 args.push("--model".to_string());
                 args.push(m);
             }
-            args.extend(resolved.extra_args.iter().cloned());
+            if let Some(effort) = safe_effort {
+                args.push("--effort".to_string());
+                args.push(effort.to_string());
+            }
+            args.extend(safe_extra_args.iter().cloned());
             if let Some(prompt) = initial_prompt {
+                args.push("--".to_string());
                 args.push(prompt.to_string());
             }
             Ok(InteractivePtyCommand {
@@ -819,20 +1578,26 @@ pub fn build_interactive_pty_command(
         }
         "agy" => {
             collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
-            if let Some(mut m) = model {
-                if let Some(ref effort) = resolved.reasoning_effort
-                    && !effort.trim().is_empty()
-                    && effort.trim() != "default"
-                    && !m.contains('#')
-                {
-                    m.push('#');
-                    m.push_str(effort.trim());
-                }
+            if is_orchestrator {
+                args.push("--dangerously-skip-permissions".to_string());
+            }
+            if let Some(sid) = safe_resume_id
+                && !is_orchestrator
+            {
+                args.push("--resume".to_string());
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
                 args.push("--model".to_string());
                 args.push(m);
             }
-            args.extend(resolved.extra_args.iter().cloned());
+            if let Some(effort) = safe_effort {
+                args.push("--effort".to_string());
+                args.push(effort.to_string());
+            }
+            args.extend(safe_extra_args.iter().cloned());
             if let Some(prompt) = initial_prompt {
+                args.push("--prompt-interactive".to_string());
                 args.push(prompt.to_string());
             }
             Ok(InteractivePtyCommand {
@@ -842,25 +1607,113 @@ pub fn build_interactive_pty_command(
                 env_remove,
             })
         }
-        "mock" => {
-            let rt = runtime_dir_hint
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| cwd_str.clone());
-            let banner = format!(
-                "printf '\\033[1;36mLattice PTY ({})\\033[0m\\nLATTICE_ENV=1 | runtime={}\\nRun `lattice bundle list` or switch harness profile in Settings.\\n\\n'; exec /usr/bin/bash --norc",
-                resolved.profile_name, rt
-            );
+        "grok" | "cursor-agent" => {
+            collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+            if is_orchestrator {
+                args.push("--always-approve".to_string());
+            }
+            args.push("--cwd".to_string());
+            args.push(cwd_str);
+            if let Some(sid) = safe_resume_id
+                && !is_orchestrator
+            {
+                args.push("--resume".to_string());
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m);
+            }
+            if let Some(effort) = safe_effort {
+                args.push("--reasoning-effort".to_string());
+                args.push(effort.to_string());
+            }
+            args.extend(safe_extra_args.iter().cloned());
+            if let Some(prompt) = initial_prompt {
+                args.push("--".to_string());
+                args.push(prompt.to_string());
+            }
             Ok(InteractivePtyCommand {
-                program: "/usr/bin/bash".to_string(),
-                args: vec!["--norc".to_string(), "-c".to_string(), banner],
+                program: resolved.provider.clone(),
+                args,
                 env_set,
                 env_remove,
             })
         }
-        other => Err(format!(
-            "unsupported harness provider '{other}' (profile '{}')",
-            resolved.profile_name
-        )),
+        "gemini" | "amp" | "aider" | "goose" => {
+            collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m);
+            }
+            args.extend(safe_extra_args.iter().cloned());
+            if let Some(prompt) = initial_prompt {
+                if resolved.provider == "gemini" {
+                    args.push("-i".to_string());
+                    args.push(prompt.to_string());
+                } else {
+                    args.push("--".to_string());
+                    args.push(prompt.to_string());
+                }
+            }
+            Ok(InteractivePtyCommand {
+                program: resolved.provider.clone(),
+                args,
+                env_set,
+                env_remove,
+            })
+        }
+        "mock" => {
+            let rt = runtime_dir_hint
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| cwd_str.clone());
+            // Pass profile_name and runtime_dir as positional argv ("$1", "$2") — NEVER interpolate into bash -c!
+            let banner_script = "printf '\\033[1;36mLattice PTY (%s)\\033[0m\\nLATTICE_ENV=1 | runtime=%s\\nRun `lattice bundle list` or switch harness profile in Settings.\\n\\n' \"$1\" \"$2\"; exec /usr/bin/bash --norc".to_string();
+            for s in SENSITIVE_DAEMON_ENV_VARS {
+                env_remove.push((*s).to_string());
+            }
+            Ok(InteractivePtyCommand {
+                program: "/usr/bin/bash".to_string(),
+                args: vec![
+                    "--norc".to_string(),
+                    "-c".to_string(),
+                    banner_script,
+                    "--".to_string(),
+                    resolved.profile_name.clone(),
+                    rt,
+                ],
+                env_set,
+                env_remove,
+            })
+        }
+        other => {
+            if is_allowlisted_harness_provider(other) && find_harness_binary(other).is_some() {
+                collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+                for s in SENSITIVE_DAEMON_ENV_VARS {
+                    env_remove.push((*s).to_string());
+                }
+                if let Some(m) = model {
+                    args.push("--model".to_string());
+                    args.push(m);
+                }
+                args.extend(resolved.extra_args.iter().cloned());
+                if let Some(prompt) = initial_prompt {
+                    args.push("--".to_string());
+                    args.push(prompt.to_string());
+                }
+                Ok(InteractivePtyCommand {
+                    program: other.to_string(),
+                    args,
+                    env_set,
+                    env_remove,
+                })
+            } else {
+                Err(format!(
+                    "unsupported or uninstalled harness provider '{other}' (profile '{}'); run `lattice harness detect` to see installed harnesses",
+                    resolved.profile_name
+                ))
+            }
+        }
     }
 }
 
@@ -966,7 +1819,18 @@ pub fn build_swap_handoff_packet(
 
 /// Inspects live Git worktree metadata if `path` is inside a Git working tree.
 pub fn inspect_worktree(path: &Path) -> Option<WorktreeSnapshot> {
+    const SAFE_GIT_ARGS: [&str; 8] = [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.ext.allow=never",
+    ];
     let branch_out = std::process::Command::new("git")
+        .args(SAFE_GIT_ARGS)
         .args(["-C", path.to_str()?, "rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()?;
@@ -974,10 +1838,12 @@ pub fn inspect_worktree(path: &Path) -> Option<WorktreeSnapshot> {
         return None;
     }
     let sha_out = std::process::Command::new("git")
+        .args(SAFE_GIT_ARGS)
         .args(["-C", path.to_str()?, "rev-parse", "HEAD"])
         .output()
         .ok()?;
     let status_out = std::process::Command::new("git")
+        .args(SAFE_GIT_ARGS)
         .args(["-C", path.to_str()?, "status", "--porcelain"])
         .output()
         .ok()?;
@@ -1034,8 +1900,15 @@ pub async fn run_adapter_turn(
     let res = match resolved.provider.as_str() {
         "codex" | "default" => run_codex(inv, &resolved, pty).await,
         "opencode" => run_opencode(inv, &resolved, pty).await,
-        "claude" | "agy" => run_generic_cli_harness(inv, &resolved, pty).await,
         "mock" => run_mock(inv, pty).await,
+        other
+            if matches!(
+                other,
+                "claude" | "agy" | "grok" | "cursor-agent" | "gemini" | "amp" | "aider" | "goose"
+            ) =>
+        {
+            run_generic_cli_harness(inv, &resolved, pty).await
+        }
         other => Err(AdapterError::UnsupportedHarness(other.to_string())),
     };
 
@@ -1161,8 +2034,9 @@ async fn run_codex(
     let reuse_live_pty = pty.has_real_pty(&inv.seat_id) && inv.resume_session_id.is_some();
 
     if reuse_live_pty {
-        // Seat already has a live interactive Codex TUI running — send follow-up prompt via bracketed paste!
-        let paste = format!("\x1b[200~{tagged_prompt}\x1b[201~\r");
+        // Seat already has a live interactive Codex TUI running — send sanitized bracketed paste!
+        let safe_prompt = sanitize_bracketed_paste_prompt(&tagged_prompt);
+        let paste = format!("\x1b[200~{safe_prompt}\x1b[201~\r");
         let _ = pty.write_input(&inv.seat_id, paste.as_bytes());
     } else {
         let mut profile_args = Vec::new();
@@ -1174,6 +2048,9 @@ async fn run_codex(
             &mut env_set,
             &mut env_remove,
         );
+        for s in SENSITIVE_DAEMON_ENV_VARS {
+            env_remove.push((*s).to_string());
+        }
         env_set.insert("SHELL".to_string(), "/usr/bin/bash".to_string());
         for (k, v) in &inv.extra_env {
             env_set.insert(k.clone(), v.clone());
@@ -1213,9 +2090,15 @@ async fn run_codex(
             ));
         }
 
-        let send_prompt_after_boot = if let Some(tid) = &inv.resume_session_id {
+        let send_prompt_after_boot = if let Some(tid) = inv
+            .resume_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_safe_cli_value(s))
+        {
             args.push("resume".to_string());
-            args.push(tid.clone());
+            args.push("--".to_string());
+            args.push(tid.to_string());
             true
         } else {
             args.push("-C".to_string());
@@ -1249,7 +2132,8 @@ async fn run_codex(
 
         if send_prompt_after_boot {
             tokio::time::sleep(Duration::from_millis(1600)).await;
-            let paste = format!("\x1b[200~{tagged_prompt}\x1b[201~\r");
+            let safe_prompt = sanitize_bracketed_paste_prompt(&tagged_prompt);
+            let paste = format!("\x1b[200~{safe_prompt}\x1b[201~\r");
             let _ = pty.write_input(&inv.seat_id, paste.as_bytes());
         }
     }
@@ -1403,6 +2287,9 @@ async fn run_opencode(
 ) -> Result<AdapterTurnResult, AdapterError> {
     let t0 = Instant::now();
     let mut cmd = Command::new("opencode");
+    for s in SENSITIVE_DAEMON_ENV_VARS {
+        cmd.env_remove(s);
+    }
     if !inv.is_orchestrator {
         cmd.env_remove("LATTICE_CONTROL_TOKEN");
     }
@@ -1421,21 +2308,31 @@ async fn run_opencode(
     }
     cmd.current_dir(&inv.cwd);
     cmd.args(["run", "--standalone", "--format", "json"]);
-    if let Some(sid) = &inv.resume_session_id {
+    if let Some(sid) = inv
+        .resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_cli_value(s))
+    {
         cmd.args(["--session", sid]);
     }
     if let Some(mut m) = effective_model(inv.model.as_deref(), resolved) {
-        if let Some(ref effort) = inv.reasoning_effort
-            && !effort.trim().is_empty()
+        if let Some(effort) = inv
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| *e != "default" && is_safe_cli_value(e))
             && !m.contains('#')
         {
             m.push('#');
-            m.push_str(effort.trim());
+            m.push_str(effort);
         }
         cmd.args(["--model", &m]);
     }
     for a in &resolved.extra_args {
-        cmd.arg(a);
+        if !a.is_empty() && a.as_str() != "--" && !a.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            cmd.arg(a);
+        }
     }
     cmd.arg("--");
     cmd.arg(&inv.prompt);
@@ -1476,6 +2373,8 @@ async fn run_opencode(
             session_id = ev
                 .get("sessionID")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| is_safe_cli_value(s))
                 .map(String::from);
         }
         match ev.get("type").and_then(|v| v.as_str()) {
@@ -1551,18 +2450,27 @@ async fn run_opencode(
 
     // Spike C verified quirk: reconcile missing trailing step_finish via `opencode session export`
     if !saw_step_finish
-        && let Some(sid) = &session_id
-        && let Ok(exp) = Command::new("opencode")
+        && let Some(sid) = session_id.as_deref().filter(|s| is_safe_cli_value(s))
+    {
+        let mut exp_cmd = Command::new("opencode");
+        for s in SENSITIVE_DAEMON_ENV_VARS {
+            exp_cmd.env_remove(s);
+        }
+        if !inv.is_orchestrator {
+            exp_cmd.env_remove("LATTICE_CONTROL_TOKEN");
+        }
+        if let Ok(exp) = exp_cmd
             .current_dir(&inv.cwd)
-            .args(["session", "export", sid])
+            .args(["session", "export", "--", sid])
             .output()
             .await
-        && exp.status.success()
-        && let Ok(parsed) = serde_json::from_slice::<Value>(&exp.stdout)
-    {
-        cost_usd = parsed["info"]["cost"].as_f64();
-        in_tok = parsed["info"]["tokens"]["input"].as_u64();
-        out_tok = parsed["info"]["tokens"]["output"].as_u64();
+            && exp.status.success()
+            && let Ok(parsed) = serde_json::from_slice::<Value>(&exp.stdout)
+        {
+            cost_usd = parsed["info"]["cost"].as_f64();
+            in_tok = parsed["info"]["tokens"]["input"].as_u64();
+            out_tok = parsed["info"]["tokens"]["output"].as_u64();
+        }
     }
 
     let outcome = classify_structured_directives(&assistant_text);
@@ -1585,8 +2493,9 @@ async fn run_opencode(
     })
 }
 
-/// Generic non-interactive CLI adapter for additional providers (`claude` / `agy`) with
-/// subscription vs custom endpoint routing.
+/// Generic non-interactive CLI adapter for all installed coding harnesses
+/// (`claude`, `agy`, `grok`, `cursor-agent`, `gemini`, `amp`, `aider`, `goose`, or any custom
+/// executable on `PATH`) with subscription/endpoint routing and JSON metrics/session parsing.
 async fn run_generic_cli_harness(
     inv: &AdapterInvocation,
     resolved: &ResolvedHarnessConfig,
@@ -1595,6 +2504,9 @@ async fn run_generic_cli_harness(
     let t0 = Instant::now();
     let bin = resolved.provider.as_str();
     let mut cmd = Command::new(bin);
+    for s in SENSITIVE_DAEMON_ENV_VARS {
+        cmd.env_remove(s);
+    }
     if !inv.is_orchestrator {
         cmd.env_remove("LATTICE_CONTROL_TOKEN");
     }
@@ -1612,53 +2524,205 @@ async fn run_generic_cli_harness(
         cmd.env(k, v);
     }
     cmd.current_dir(&inv.cwd);
-    if bin == "claude" {
-        cmd.arg("-p");
-    }
-    if let Some(mut m) = effective_model(inv.model.as_deref(), resolved) {
-        if let Some(ref effort) = inv.reasoning_effort
-            && !effort.trim().is_empty()
-            && !m.contains('#')
-        {
-            m.push('#');
-            m.push_str(effort.trim());
+
+    let effort_val = inv
+        .reasoning_effort
+        .as_deref()
+        .or(resolved.reasoning_effort.as_deref())
+        .map(str::trim)
+        .filter(|e| *e != "default" && is_safe_cli_value(e));
+    let safe_resume_id = inv
+        .resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_cli_value(s));
+    let safe_extra_args: Vec<&String> = resolved
+        .extra_args
+        .iter()
+        .filter(|a| !a.is_empty() && a.as_str() != "--" && !a.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .collect();
+
+    let expects_json = matches!(bin, "claude" | "agy" | "grok" | "cursor-agent");
+    match bin {
+        "claude" => {
+            cmd.args(["-p", "--output-format", "json"]);
+            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
+                cmd.arg("--dangerously-skip-permissions");
+            }
+            if let Some(sid) = safe_resume_id {
+                cmd.args(["--resume", sid]);
+            }
+            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
+                cmd.args(["--model", &m]);
+            }
+            if let Some(e) = effort_val {
+                cmd.args(["--effort", e]);
+            }
+            for a in &safe_extra_args {
+                cmd.arg(a);
+            }
+            cmd.arg("--").arg(&inv.prompt);
         }
-        cmd.args(["--model", &m]);
+        "agy" => {
+            cmd.args(["-p", "--output-format", "json"]);
+            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
+                cmd.arg("--dangerously-skip-permissions");
+            }
+            if let Some(sid) = safe_resume_id {
+                cmd.args(["--resume", sid]);
+            }
+            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
+                cmd.args(["--model", &m]);
+            }
+            if let Some(e) = effort_val {
+                cmd.args(["--effort", e]);
+            }
+            for a in &safe_extra_args {
+                cmd.arg(a);
+            }
+            cmd.arg("--").arg(&inv.prompt);
+        }
+        "grok" | "cursor-agent" => {
+            cmd.args(["--output-format", "json"]);
+            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
+                cmd.arg("--always-approve");
+            }
+            cmd.arg("--cwd").arg(&inv.cwd);
+            if let Some(sid) = safe_resume_id {
+                cmd.args(["--resume", sid]);
+            }
+            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
+                cmd.args(["--model", &m]);
+            }
+            if let Some(e) = effort_val {
+                cmd.args(["--reasoning-effort", e]);
+            }
+            for a in &safe_extra_args {
+                cmd.arg(a);
+            }
+            cmd.args(["-p", &inv.prompt]);
+        }
+        _ => {
+            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
+                cmd.args(["--model", &m]);
+            }
+            for a in &safe_extra_args {
+                cmd.arg(a);
+            }
+            cmd.arg("--").arg(&inv.prompt);
+        }
     }
-    for a in &resolved.extra_args {
-        cmd.arg(a);
-    }
-    cmd.arg(&inv.prompt);
+
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let out = cmd.output().await?;
+    let mut child = cmd.spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    const MAX_HARNESS_IO_BYTES: usize = 8 * 1024 * 1024;
+    let read_capped = |pipe: Option<tokio::process::ChildStdout>| async move {
+        let mut buf = Vec::new();
+        if let Some(mut r) = pipe {
+            let mut limited = tokio::io::AsyncReadExt::take(&mut r, MAX_HARNESS_IO_BYTES as u64);
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut buf).await;
+        }
+        buf
+    };
+    let read_capped_err = |pipe: Option<tokio::process::ChildStderr>| async move {
+        let mut buf = Vec::new();
+        if let Some(mut r) = pipe {
+            let mut limited = tokio::io::AsyncReadExt::take(&mut r, MAX_HARNESS_IO_BYTES as u64);
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut buf).await;
+        }
+        buf
+    };
+    let run_timeout = Duration::from_secs(15 * 60);
+    let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(run_timeout, async {
+        let (so, se, st) = tokio::join!(
+            read_capped(stdout_pipe.take()),
+            read_capped_err(stderr_pipe.take()),
+            child.wait()
+        );
+        st.map(|s| (s, so, se))
+    })
+    .await
+    .map_err(|_| AdapterError::ExecutionFailed {
+        code: None,
+        message: format!("{bin} timed out after 900s"),
+    })??;
     let latency_ms = t0.elapsed().as_millis() as u64;
-    let stdout_txt = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr_txt = String::from_utf8_lossy(&out.stderr).to_string();
-    if !stdout_txt.is_empty() {
-        pty.feed_virtual(&inv.seat_id, stdout_txt.replace('\n', "\r\n").as_bytes());
-    }
-    if !out.status.success() {
+    let stdout_txt = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr_txt = String::from_utf8_lossy(&stderr_bytes).to_string();
+    if !status.success() {
+        if !stdout_txt.is_empty() {
+            pty.feed_virtual(&inv.seat_id, stdout_txt.replace('\n', "\r\n").as_bytes());
+        }
         return Err(AdapterError::ExecutionFailed {
-            code: out.status.code(),
-            message: format!("{bin} exited with {}: {}", out.status, stderr_txt.trim()),
+            code: status.code(),
+            message: format!("{bin} exited with {status}: {}", stderr_txt.trim()),
         });
     }
-    let outcome = classify_structured_directives(&stdout_txt);
+
+    let mut assistant_text = stdout_txt.clone();
+    let mut native_session_id = inv.resume_session_id.clone();
+    let mut input_tokens: Option<u64> = None;
+    let mut output_tokens: Option<u64> = None;
+    let mut cached_input_tokens: Option<u64> = None;
+    let mut cost_usd: Option<f64> = None;
+
+    if expects_json
+        && let Ok(parsed) = serde_json::from_str::<Value>(stdout_txt.trim())
+    {
+        if let Some(txt) = parsed["result"]
+            .as_str()
+            .or_else(|| parsed["response"].as_str())
+            .or_else(|| parsed["text"].as_str())
+            .or_else(|| parsed["message"].as_str())
+        {
+            assistant_text = txt.to_string();
+        }
+        if let Some(sid) = parsed["session_id"]
+            .as_str()
+            .or_else(|| parsed["conversation_id"].as_str())
+            .or_else(|| parsed["sessionId"].as_str())
+            .map(str::trim)
+            .filter(|s| is_safe_cli_value(s))
+        {
+            native_session_id = Some(sid.to_string());
+        }
+        let usage = parsed.get("usage").unwrap_or(&Value::Null);
+        input_tokens = usage["input_tokens"]
+            .as_u64()
+            .or_else(|| usage["prompt_tokens"].as_u64());
+        output_tokens = usage["output_tokens"]
+            .as_u64()
+            .or_else(|| usage["completion_tokens"].as_u64());
+        cached_input_tokens = usage["cache_read_input_tokens"]
+            .as_u64()
+            .or_else(|| usage["cached_input_tokens"].as_u64());
+        cost_usd = parsed["total_cost_usd"]
+            .as_f64()
+            .or_else(|| parsed["cost_usd"].as_f64());
+    }
+
+    if !assistant_text.is_empty() {
+        pty.feed_virtual(&inv.seat_id, assistant_text.replace('\n', "\r\n").as_bytes());
+    }
+    let outcome = classify_structured_directives(&assistant_text);
     Ok(AdapterTurnResult {
         outcome,
-        assistant_text: stdout_txt,
-        native_session_id: inv.resume_session_id.clone(),
+        assistant_text,
+        native_session_id,
         metrics: TurnMetrics {
             latency_ms,
-            input_tokens: None,
-            output_tokens: None,
-            cached_input_tokens: None,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
             tool_calls: 0,
             tool_breakdown: HashMap::new(),
-            cost_usd: None,
+            cost_usd,
         },
         cumulative_tokens: None,
         warnings: Vec::new(),
@@ -1958,5 +3022,49 @@ mod tests {
         );
         assert_eq!(f2, FidelityTier::SummaryOnly);
         assert_eq!(pkt2["omitted_turn_count"], 1);
+    }
+
+    #[test]
+    fn interactive_pty_commands_support_all_installed_orchestrator_harnesses() {
+        let cwd = Path::new("/tmp");
+        for (provider, expected_flag) in [
+            ("codex", "danger-full-access"),
+            ("opencode", "--standalone"),
+            ("claude", "--dangerously-skip-permissions"),
+            ("agy", "--prompt-interactive"),
+            ("grok", "--always-approve"),
+            ("cursor-agent", "--always-approve"),
+            ("mock", "-c"),
+        ] {
+            let mut resolved = resolve_harness_profile(provider, &[], &[]);
+            resolved.reasoning_effort = Some("high".to_string());
+            let cmd = build_interactive_pty_command(
+                &resolved,
+                cwd,
+                Some("hello orchestrator"),
+                None,
+                true,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("provider {provider} failed: {e}"));
+            assert!(
+                cmd.args.iter().any(|a| a == expected_flag),
+                "provider {provider} args {:?} missing {expected_flag}",
+                cmd.args
+            );
+            // Verify claude/agy use real --effort flag instead of invalid #effort model suffix
+            if matches!(provider, "claude" | "agy") {
+                assert!(cmd.args.windows(2).any(|w| w == ["--effort", "high"]));
+            }
+            if matches!(provider, "grok" | "cursor-agent") {
+                assert!(cmd.args.windows(2).any(|w| w == ["--reasoning-effort", "high"]));
+            }
+        }
+
+        let detected = discover_installed_harnesses();
+        assert!(detected.iter().any(|d| d.provider == "mock" && d.installed));
+        assert!(detected.iter().any(|d| d.provider == "agy"));
+        assert!(detected.iter().any(|d| d.provider == "claude"));
+        assert!(detected.iter().any(|d| d.provider == "grok"));
     }
 }

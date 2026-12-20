@@ -1,0 +1,880 @@
+import { execFile } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const DEFAULT_CHECK_TTL_MS = 15 * 60 * 1000
+const JUST_UPDATED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+const CMD_TIMEOUT_MS = 12_000
+const BUILD_TIMEOUT_MS = 180_000
+
+/**
+ * Parse a semver string like "0.1.0" or "v1.2.3-rc.1" into comparable parts.
+ * Returns null if not semver-shaped.
+ */
+export function parseSemver(raw) {
+	if (!raw) return null
+	const m = String(raw)
+		.trim()
+		.match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/)
+	if (!m) return null
+	return {
+		major: Number(m[1]),
+		minor: Number(m[2]),
+		patch: Number(m[3]),
+		prerelease: m[4] || ''
+	}
+}
+
+/** Compare two semver strings: >0 if a > b, <0 if a < b, 0 if equal or unparseable. */
+export function compareSemver(a, b) {
+	const pa = parseSemver(a)
+	const pb = parseSemver(b)
+	if (!pa || !pb) return 0
+	if (pa.major !== pb.major) return pa.major - pb.major
+	if (pa.minor !== pb.minor) return pa.minor - pb.minor
+	if (pa.patch !== pb.patch) return pa.patch - pb.patch
+	if (!pa.prerelease && pb.prerelease) return 1
+	if (pa.prerelease && !pb.prerelease) return -1
+	return pa.prerelease.localeCompare(pb.prerelease)
+}
+
+/** Parse `lattice --version` output like "lattice 0.1.0" or "lattice 0.2.0 (abc1234)". */
+export function parseCliVersion(stdout) {
+	const text = String(stdout || '').trim()
+	if (!text) return { version: null, revision: null, raw: '' }
+	const verMatch = text.match(/\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/)
+	const revMatch = text.match(/\(([0-9a-f]{7,40})\b/i)
+	return {
+		version: verMatch ? verMatch[1] : text.split(/\s+/).pop() || null,
+		revision: revMatch ? revMatch[1].slice(0, 7) : null,
+		raw: text
+	}
+}
+
+/** Extract GitHub `owner/repo` slug from an origin remote URL, or null. */
+export function normalizeGitHubRepo(remoteUrl) {
+	const raw = String(remoteUrl || '').trim()
+	if (!raw) return null
+	const httpsMatch = raw.match(/github\.com[/:]([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i)
+	if (!httpsMatch) return null
+	return `${httpsMatch[1]}/${httpsMatch[2]}`
+}
+
+/** Parse `git ls-remote --tags` stdout and return the highest semver `v*` tag (without leading `v`), or null. */
+export function pickLatestSemverTag(lsRemoteStdout) {
+	const lines = String(lsRemoteStdout || '').split(/\r?\n/)
+	let best = null
+	for (const line of lines) {
+		const parts = line.trim().split(/\s+/)
+		if (parts.length < 2) continue
+		const ref = parts[1]
+		if (!ref.startsWith('refs/tags/') || ref.endsWith('^{}')) continue
+		const tag = ref.slice('refs/tags/'.length)
+		const parsed = parseSemver(tag)
+		if (!parsed) continue
+		const normalized = `${parsed.major}.${parsed.minor}.${parsed.patch}${parsed.prerelease ? `-${parsed.prerelease}` : ''}`
+		if (!best || compareSemver(normalized, best) > 0) {
+			best = normalized
+		}
+	}
+	return best
+}
+
+/**
+ * Ovis-style update safety invariant:
+ * Never overwrite dirty working trees or non-main branches automatically.
+ */
+export function evaluateWebUpdateSafety({ isGitRepo, branch, dirty }) {
+	if (!isGitRepo) {
+		return {
+			canAutoUpdate: false,
+			blockedReason: 'Web UI is not running from a git checkout; update manually or via package release.'
+		}
+	}
+	if (!branch || branch !== 'main') {
+		return {
+			canAutoUpdate: false,
+			blockedReason: `Automatic update requires the main branch (currently on "${branch || 'detached HEAD'}").`
+		}
+	}
+	if (dirty) {
+		return {
+			canAutoUpdate: false,
+			blockedReason: 'Local uncommitted changes detected — commit or stash changes before auto-updating.'
+		}
+	}
+	return { canAutoUpdate: true, blockedReason: null }
+}
+
+/**
+ * Detect whether Web UI or CLI version/revision changed since last recorded state.
+ * Returns any newly created `just_updated` notices.
+ */
+export function detectJustUpdated(prevState, currentWeb, currentCli, nowIso) {
+	const notices = []
+	const prev = prevState && typeof prevState === 'object' ? prevState : {}
+
+	if (
+		currentWeb?.version &&
+		prev.lastWebVersion &&
+		(currentWeb.version !== prev.lastWebVersion ||
+			(currentWeb.revision && prev.lastWebRevision && currentWeb.revision !== prev.lastWebRevision))
+	) {
+		const fromLabel = prev.lastWebRevision
+			? `v${prev.lastWebVersion} (${prev.lastWebRevision})`
+			: `v${prev.lastWebVersion}`
+		const toLabel = currentWeb.revision
+			? `v${currentWeb.version} (${currentWeb.revision})`
+			: `v${currentWeb.version}`
+		notices.push({
+			key: `just_updated:web:${currentWeb.version}:${currentWeb.revision || ''}`,
+			kind: 'just_updated',
+			component: 'web',
+			title: `Lattice Web UI was updated to ${toLabel}`,
+			detail: `Updated from ${fromLabel}.`,
+			createdAt: nowIso
+		})
+	}
+
+	const cliVersionChanged = Boolean(currentCli?.version && prev.lastCliVersion && currentCli.version !== prev.lastCliVersion)
+	const cliRevChanged = Boolean(
+		currentCli?.revision && prev.lastCliRevision && currentCli.revision !== prev.lastCliRevision
+	)
+	const cliMtimeChanged = Boolean(
+		currentCli?.binaryMtimeMs &&
+			prev.lastCliBinaryMtimeMs &&
+			Math.abs(currentCli.binaryMtimeMs - prev.lastCliBinaryMtimeMs) > 2000
+	)
+	if (currentCli?.version && prev.lastCliVersion && (cliVersionChanged || cliRevChanged || cliMtimeChanged)) {
+		const fromLabel = prev.lastCliRevision
+			? `v${prev.lastCliVersion} (${prev.lastCliRevision})`
+			: `v${prev.lastCliVersion}`
+		const toLabel = currentCli.revision
+			? `v${currentCli.version} (${currentCli.revision})`
+			: `v${currentCli.version}`
+		notices.push({
+			key: `just_updated:cli:${currentCli.version}:${currentCli.revision || ''}`,
+			kind: 'just_updated',
+			component: 'cli',
+			title: `Lattice CLI was updated to ${toLabel}`,
+			detail:
+				cliVersionChanged || cliRevChanged
+					? `Updated from ${fromLabel}.`
+					: 'New Lattice CLI binary detected on this host.',
+			createdAt: nowIso
+		})
+	}
+
+	return notices
+}
+
+/**
+ * Build unified user-facing update & info notices with unread state.
+ */
+export function buildUpdateNotices({ web, cli, recentNotices = [], ackedKeys = [] }) {
+	const ackSet = new Set(Array.isArray(ackedKeys) ? ackedKeys : [])
+	const out = []
+	const seen = new Set()
+
+	if (web?.updateAvailable) {
+		const target = web.latestVersion && web.latestVersion !== web.currentVersion
+			? `v${web.latestVersion}`
+			: web.latestRevision
+				? `${web.latestRevision}`
+				: 'latest'
+		const key = `available:web:${web.latestVersion || ''}:${web.latestRevision || ''}`
+		seen.add(key)
+		out.push({
+			key,
+			kind: 'update_available',
+			component: 'web',
+			title: `Lattice Web UI ${target} is available`,
+			detail: web.canAutoUpdate
+				? 'Click Update automatically to pull, rebuild, and restart Lattice Web UI.'
+				: web.blockedReason || 'Manual update required.',
+			unread: !ackSet.has(key),
+			actionable: Boolean(web.canAutoUpdate),
+			createdAt: web.checkedAt || null
+		})
+	}
+
+	if (cli?.updateAvailable) {
+		const target = cli.latestVersion ? `v${cli.latestVersion}` : 'a newer version'
+		const key = `available:cli:${cli.latestVersion || ''}:${cli.latestRevision || ''}`
+		seen.add(key)
+		out.push({
+			key,
+			kind: 'update_available',
+			component: 'cli',
+			title: `Lattice CLI ${target} is available`,
+			detail: cli.canAutoUpdate
+				? 'Click Update CLI or run `lattice upgrade` to update the CLI & daemon.'
+				: cli.blockedReason || 'Run `lattice upgrade` on this host to update.',
+			unread: !ackSet.has(key),
+			actionable: Boolean(cli.canAutoUpdate),
+			createdAt: cli.checkedAt || null
+		})
+	}
+
+	const seenSignature = new Set()
+	for (const notice of recentNotices) {
+		if (!notice || !notice.key || seen.has(notice.key)) continue
+		const sig = `${notice.kind || ''}:${notice.component || ''}:${notice.title || ''}`
+		if (seenSignature.has(sig)) continue
+		seen.add(notice.key)
+		seenSignature.add(sig)
+		out.push({
+			...notice,
+			unread: !ackSet.has(notice.key),
+			actionable: false
+		})
+	}
+
+	return out
+}
+
+const SAFE_GIT_ARGS = [
+	'-c',
+	'core.fsmonitor=false',
+	'-c',
+	'core.hooksPath=/dev/null',
+	'-c',
+	'protocol.ext.allow=never'
+]
+
+function defaultExec(cmd, args, opts = {}) {
+	const finalArgs = cmd === 'git' ? [...SAFE_GIT_ARGS, ...args] : args
+	return new Promise((resolve, reject) => {
+		execFile(
+			cmd,
+			finalArgs,
+			{
+				cwd: opts.cwd,
+				timeout: opts.timeoutMs ?? CMD_TIMEOUT_MS,
+				maxBuffer: 4 * 1024 * 1024,
+				env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...(opts.env || {}) }
+			},
+			(err, stdout, stderr) => {
+				if (err) {
+					const e = new Error(
+						String(stderr || stdout || err.message || `${cmd} failed`).trim().slice(0, 400)
+					)
+					e.code = err.code
+					e.stdout = String(stdout || '')
+					e.stderr = String(stderr || '')
+					reject(e)
+					return
+				}
+				resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') })
+			}
+		)
+	})
+}
+
+function isRpcMethodMissing(err) {
+	const msg = err instanceof Error ? err.message : String(err || '')
+	return /method not found|unknown method|-32601/i.test(msg)
+}
+
+export function createUpdatesService({
+	stateFile,
+	repoDir,
+	webDir,
+	resolveCliBinary = () => 'lattice',
+	dispatchRpc = null,
+	execCmd = defaultExec,
+	onRestart = () => {
+		// Exit non-zero so systemd `Restart=on-failure` relaunches onto the freshly built UI.
+		setTimeout(() => process.exit(1), 450)
+	},
+	nowFn = () => Date.now(),
+	checkTtlMs = DEFAULT_CHECK_TTL_MS
+}) {
+	let inFlightCheck = null
+	let installState = {
+		active: false,
+		target: null,
+		phase: 'idle', // idle | pulling | installing | building | restarting | failed | up_to_date
+		message: null,
+		error: null,
+		startedAt: null,
+		finishedAt: null
+	}
+	let cachedSnapshot = null
+	let lastCheckedMs = 0
+
+	function readPersistedState() {
+		try {
+			const raw = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+			return raw && typeof raw === 'object' ? raw : {}
+		} catch {
+			return {}
+		}
+	}
+
+	function writePersistedState(next) {
+		try {
+			fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 })
+			fs.writeFileSync(stateFile, JSON.stringify(next, null, 2), { mode: 0o600 })
+		} catch {
+			/* ignore persistence failures */
+		}
+	}
+
+	function readWebPackageVersion() {
+		try {
+			const pkg = JSON.parse(fs.readFileSync(path.join(webDir, 'package.json'), 'utf8'))
+			return String(pkg.version || '0.0.0').trim()
+		} catch {
+			return '0.0.0'
+		}
+	}
+
+	async function inspectLocalWeb() {
+		const currentVersion = readWebPackageVersion()
+		let isGitRepo = false
+		let headFull = null
+		let headShort = null
+		let branch = null
+		let dirty = false
+		let remoteUrl = null
+
+		try {
+			const [fullRes, branchRes, statusRes] = await Promise.all([
+				execCmd('git', ['rev-parse', 'HEAD'], { cwd: repoDir }),
+				execCmd('git', ['branch', '--show-current'], { cwd: repoDir }),
+				execCmd('git', ['status', '--porcelain'], { cwd: repoDir })
+			])
+			isGitRepo = true
+			headFull = fullRes.stdout.trim() || null
+			headShort = headFull ? headFull.slice(0, 7) : null
+			branch = branchRes.stdout.trim() || null
+			dirty = statusRes.stdout.trim().length > 0
+			try {
+				const rem = await execCmd('git', ['remote', 'get-url', 'origin'], { cwd: repoDir })
+				remoteUrl = rem.stdout.trim() || null
+			} catch {
+				remoteUrl = null
+			}
+		} catch {
+			isGitRepo = false
+		}
+
+		return {
+			currentVersion,
+			revision: headShort,
+			headFull,
+			branch,
+			dirty,
+			isGitRepo,
+			remoteUrl,
+			repoSlug: normalizeGitHubRepo(remoteUrl)
+		}
+	}
+
+	async function inspectLocalCli() {
+		const cliBin = resolveCliBinary()
+		let version = null
+		let revision = null
+		let binaryMtimeMs = null
+		try {
+			const st = fs.statSync(cliBin)
+			binaryMtimeMs = st.mtimeMs
+		} catch {
+			/* may be resolved via PATH */
+		}
+		try {
+			const res = await execCmd(cliBin, ['--version'], { cwd: repoDir, timeoutMs: 4000 })
+			const parsed = parseCliVersion(res.stdout)
+			version = parsed.version
+			revision = parsed.revision
+		} catch {
+			version = null
+		}
+		return { cliBin, version, revision, binaryMtimeMs }
+	}
+
+	async function checkUpstreamGit(localWeb) {
+		if (!localWeb.isGitRepo || !localWeb.remoteUrl) {
+			return { remoteMainFull: null, remoteMainShort: null, latestTag: null, checkError: null }
+		}
+		let remoteMainFull = null
+		let latestTag = null
+		let checkError = null
+		try {
+			const [headRes, tagRes] = await Promise.all([
+				execCmd('git', ['ls-remote', 'origin', 'refs/heads/main'], {
+					cwd: repoDir,
+					timeoutMs: 8000
+				}),
+				execCmd('git', ['ls-remote', '--tags', 'origin', 'refs/tags/v*'], {
+					cwd: repoDir,
+					timeoutMs: 8000
+				}).catch(() => ({ stdout: '' }))
+			])
+			const firstLine = headRes.stdout.trim().split(/\r?\n/)[0] || ''
+			const sha = firstLine.split(/\s+/)[0] || ''
+			if (/^[0-9a-f]{40}$/i.test(sha)) {
+				remoteMainFull = sha
+			}
+			latestTag = pickLatestSemverTag(tagRes.stdout)
+		} catch (err) {
+			checkError = err instanceof Error ? err.message : 'Unable to reach update remote'
+		}
+		return {
+			remoteMainFull,
+			remoteMainShort: remoteMainFull ? remoteMainFull.slice(0, 7) : null,
+			latestTag,
+			checkError
+		}
+	}
+
+	async function isCommitAlreadyInHead(sha) {
+		if (!sha) return false
+		try {
+			await execCmd('git', ['merge-base', '--is-ancestor', sha, 'HEAD'], {
+				cwd: repoDir,
+				timeoutMs: 4000
+			})
+			return true
+		} catch {
+			return false
+		}
+	}
+
+	async function queryDaemonCliUpdate(force) {
+		if (typeof dispatchRpc !== 'function') return null
+		try {
+			const method = force ? 'system.update.check' : 'system.update.status'
+			const res = await dispatchRpc(method, {})
+			if (res && typeof res === 'object') {
+				if (!force && res.phase === 'idle' && !res.checked_at) {
+					try {
+						const checked = await dispatchRpc('system.update.check', {})
+						if (checked && typeof checked === 'object') return checked
+					} catch {
+						/* fall back to status result */
+					}
+				}
+				return res
+			}
+		} catch (err) {
+			if (!isRpcMethodMissing(err)) {
+				return { error: err instanceof Error ? err.message : 'Daemon update check failed' }
+			}
+		}
+		return null
+	}
+
+	async function buildSnapshot({ force = false, skipRemote = false } = {}) {
+		const nowMs = nowFn()
+		const nowIso = new Date(nowMs).toISOString()
+		const [localWeb, localCli] = await Promise.all([inspectLocalWeb(), inspectLocalCli()])
+
+		let upstream = { remoteMainFull: null, remoteMainShort: null, latestTag: null, checkError: null }
+		let daemonCli = null
+
+		if (!skipRemote) {
+			;[upstream, daemonCli] = await Promise.all([
+				checkUpstreamGit(localWeb),
+				queryDaemonCliUpdate(force)
+			])
+		} else if (cachedSnapshot) {
+			upstream = {
+				remoteMainFull: cachedSnapshot.web?.latestHeadFull || null,
+				remoteMainShort: cachedSnapshot.web?.latestRevision || null,
+				latestTag: cachedSnapshot.web?.latestTag || null,
+				checkError: cachedSnapshot.web?.checkError || null
+			}
+		}
+
+		// Determine if origin/main has commits not present in local HEAD
+		let webCommitBehind = false
+		if (
+			upstream.remoteMainFull &&
+			localWeb.headFull &&
+			upstream.remoteMainFull !== localWeb.headFull
+		) {
+			const alreadyMerged = await isCommitAlreadyInHead(upstream.remoteMainFull)
+			webCommitBehind = !alreadyMerged
+		}
+		const webTagNewer = Boolean(
+			upstream.latestTag && compareSemver(upstream.latestTag, localWeb.currentVersion) > 0
+		)
+		const webUpdateAvailable = webCommitBehind || webTagNewer
+		const webSafety = evaluateWebUpdateSafety(localWeb)
+
+		const webInfo = {
+			currentVersion: localWeb.currentVersion,
+			revision: localWeb.revision,
+			headFull: localWeb.headFull,
+			branch: localWeb.branch,
+			dirty: localWeb.dirty,
+			isGitRepo: localWeb.isGitRepo,
+			repoSlug: localWeb.repoSlug,
+			latestVersion: webTagNewer ? upstream.latestTag : localWeb.currentVersion,
+			latestTag: upstream.latestTag,
+			latestRevision: upstream.remoteMainShort,
+			latestHeadFull: upstream.remoteMainFull,
+			updateAvailable: webUpdateAvailable,
+			canAutoUpdate: webSafety.canAutoUpdate,
+			blockedReason: webSafety.blockedReason,
+			checkError: upstream.checkError,
+			checkedAt: skipRemote ? cachedSnapshot?.web?.checkedAt || null : nowIso
+		}
+
+		// Merge daemon CLI update info (if CLI agent's `system.update.*` RPCs are live) with local probe
+		const cliCurrentVersion = daemonCli?.current_version || localCli.version || 'unknown'
+		const cliRevision = daemonCli?.current_revision || localCli.revision || null
+		const cliLatestTag =
+			daemonCli?.latest_version ||
+			(upstream.latestTag && compareSemver(upstream.latestTag, cliCurrentVersion) > 0
+				? upstream.latestTag
+				: null)
+		const daemonAvailFlag =
+			typeof daemonCli?.available === 'boolean'
+				? daemonCli.available
+				: typeof daemonCli?.update_available === 'boolean'
+					? daemonCli.update_available
+					: null
+		const cliUpdateAvailable =
+			daemonAvailFlag !== null
+				? daemonAvailFlag
+				: Boolean(cliLatestTag && compareSemver(cliLatestTag, cliCurrentVersion) > 0)
+		const daemonSupportsCliAutoUpdate = Boolean(
+			daemonCli &&
+				!daemonCli.error &&
+				(daemonCli.can_auto_update !== false || daemonCli.supported !== false)
+		)
+
+		const cliInfo = {
+			currentVersion: cliCurrentVersion,
+			revision: cliRevision,
+			latestVersion: cliLatestTag || cliCurrentVersion,
+			latestRevision: daemonCli?.latest_revision || null,
+			updateAvailable: cliUpdateAvailable,
+			canAutoUpdate: daemonSupportsCliAutoUpdate,
+			rpcSupported: Boolean(daemonCli && !daemonCli.error),
+			source: daemonCli?.source || null,
+			phase: daemonCli?.phase || null,
+			releaseUrl: daemonCli?.release_url || null,
+			rollbackAvailable: Boolean(daemonCli?.rollback_available),
+			blockedReason:
+				daemonCli?.blocked_reason ||
+				(!daemonSupportsCliAutoUpdate
+					? 'Upgrade from terminal with `lattice upgrade` once installed on this host.'
+					: null),
+			checkError: daemonCli?.error || null,
+			checkedAt: daemonCli?.checked_at || (skipRemote ? cachedSnapshot?.cli?.checkedAt || null : nowIso),
+			binaryMtimeMs: localCli.binaryMtimeMs
+		}
+
+		// Persist & detect "just updated" notices
+		const persisted = readPersistedState()
+		const newJustUpdated = detectJustUpdated(
+			persisted,
+			{ version: webInfo.currentVersion, revision: webInfo.revision },
+			{
+				version: cliInfo.currentVersion !== 'unknown' ? cliInfo.currentVersion : null,
+				revision: cliInfo.revision,
+				binaryMtimeMs: cliInfo.binaryMtimeMs
+			},
+			nowIso
+		)
+
+		const cutoffMs = nowMs - JUST_UPDATED_RETENTION_MS
+		const mergedRecent = [...newJustUpdated, ...(Array.isArray(persisted.recentNotices) ? persisted.recentNotices : [])]
+			.filter((n) => {
+				if (!n || !n.key) return false
+				const t = n.createdAt ? Date.parse(n.createdAt) : nowMs
+				return !Number.isFinite(t) || t >= cutoffMs
+			})
+			.reduce((acc, item) => {
+				if (!acc.some((x) => x.key === item.key)) acc.push(item)
+				return acc
+			}, [])
+			.slice(0, 12)
+
+		const nextPersisted = {
+			...persisted,
+			lastWebVersion: webInfo.currentVersion,
+			lastWebRevision: webInfo.revision,
+			lastCliVersion: cliInfo.currentVersion !== 'unknown' ? cliInfo.currentVersion : persisted.lastCliVersion || null,
+			lastCliRevision: cliInfo.revision || persisted.lastCliRevision || null,
+			lastCliBinaryMtimeMs: cliInfo.binaryMtimeMs || persisted.lastCliBinaryMtimeMs || null,
+			recentNotices: mergedRecent,
+			ackedNoticeKeys: Array.isArray(persisted.ackedNoticeKeys) ? persisted.ackedNoticeKeys.slice(-64) : [],
+			lastCheckedAt: skipRemote ? persisted.lastCheckedAt || null : nowIso
+		}
+		writePersistedState(nextPersisted)
+
+		const notices = buildUpdateNotices({
+			web: webInfo,
+			cli: cliInfo,
+			recentNotices: mergedRecent,
+			ackedKeys: nextPersisted.ackedNoticeKeys
+		})
+
+		const snapshot = {
+			web: webInfo,
+			cli: cliInfo,
+			install: { ...installState },
+			notices,
+			unreadCount: notices.filter((n) => n.unread).length,
+			hasUpdate: Boolean(webInfo.updateAvailable || cliInfo.updateAvailable),
+			checkedAt: nextPersisted.lastCheckedAt
+		}
+		cachedSnapshot = snapshot
+		if (!skipRemote) lastCheckedMs = nowMs
+		return snapshot
+	}
+
+	async function check({ force = false } = {}) {
+		const nowMs = nowFn()
+		if (!force && cachedSnapshot && nowMs - lastCheckedMs < checkTtlMs) {
+			return {
+				...cachedSnapshot,
+				install: { ...installState }
+			}
+		}
+		if (inFlightCheck) return inFlightCheck
+		inFlightCheck = buildSnapshot({ force, skipRemote: false }).finally(() => {
+			inFlightCheck = null
+		})
+		return inFlightCheck
+	}
+
+	async function getStatus() {
+		if (cachedSnapshot && nowFn() - lastCheckedMs < checkTtlMs) {
+			return {
+				...cachedSnapshot,
+				install: { ...installState }
+			}
+		}
+		// Trigger fresh check if never checked or stale
+		return check({ force: false })
+	}
+
+	function ack({ keys = null } = {}) {
+		const persisted = readPersistedState()
+		const currentNotices = cachedSnapshot?.notices || []
+		const toAck = Array.isArray(keys) && keys.length > 0 ? keys : currentNotices.map((n) => n.key)
+		const ackSet = new Set(Array.isArray(persisted.ackedNoticeKeys) ? persisted.ackedNoticeKeys : [])
+		for (const k of toAck) {
+			if (k) ackSet.add(String(k))
+		}
+		const ackedNoticeKeys = Array.from(ackSet).slice(-64)
+		writePersistedState({ ...persisted, ackedNoticeKeys })
+		if (cachedSnapshot) {
+			const notices = buildUpdateNotices({
+				web: cachedSnapshot.web,
+				cli: cachedSnapshot.cli,
+				recentNotices: persisted.recentNotices || [],
+				ackedKeys: ackedNoticeKeys
+			})
+			cachedSnapshot = {
+				...cachedSnapshot,
+				notices,
+				unreadCount: notices.filter((n) => n.unread).length
+			}
+		}
+		return cachedSnapshot
+	}
+
+	async function runWebAutoUpdate() {
+		const localWeb = await inspectLocalWeb()
+		const safety = evaluateWebUpdateSafety(localWeb)
+		if (!safety.canAutoUpdate) {
+			return {
+				ok: false,
+				status: 409,
+				error: safety.blockedReason,
+				blocked_reason: safety.blockedReason
+			}
+		}
+
+		installState = {
+			active: true,
+			target: 'web',
+			phase: 'pulling',
+			message: 'Pulling latest Lattice Web UI from origin/main…',
+			error: null,
+			startedAt: new Date(nowFn()).toISOString(),
+			finishedAt: null
+		}
+
+		// Run asynchronously so the HTTP 202 returns immediately and UI can poll progress cleanly
+		;(async () => {
+			try {
+				const prevHead = localWeb.headFull
+				await execCmd('git', ['pull', '--ff-only', 'origin', 'main'], {
+					cwd: repoDir,
+					timeoutMs: 60_000
+				})
+				const nextHeadRes = await execCmd('git', ['rev-parse', 'HEAD'], { cwd: repoDir })
+				const nextHead = nextHeadRes.stdout.trim()
+
+				let lockChanged = false
+				const shaRe = /^[0-9a-f]{40}$/i
+				if (prevHead && nextHead && prevHead !== nextHead && shaRe.test(prevHead) && shaRe.test(nextHead)) {
+					try {
+						const diffRes = await execCmd(
+							'git',
+							['diff', '--name-only', `${prevHead}..${nextHead}`, '--', 'web/package-lock.json'],
+							{ cwd: repoDir }
+						)
+						lockChanged = diffRes.stdout.trim().length > 0
+					} catch {
+						lockChanged = false
+					}
+				}
+
+				if (lockChanged) {
+					installState = {
+						...installState,
+						phase: 'installing',
+						message: 'Installing updated Web UI dependencies…'
+					}
+					await execCmd('npm', ['ci', '--no-audit', '--no-fund'], {
+						cwd: webDir,
+						timeoutMs: BUILD_TIMEOUT_MS
+					})
+				}
+
+				installState = {
+					...installState,
+					phase: 'building',
+					message: 'Building updated Lattice Web UI…'
+				}
+				await execCmd('npm', ['run', 'build'], {
+					cwd: webDir,
+					timeoutMs: BUILD_TIMEOUT_MS
+				})
+
+				installState = {
+					...installState,
+					active: true,
+					phase: 'restarting',
+					message: 'Restarting Lattice Web UI service…',
+					finishedAt: new Date(nowFn()).toISOString()
+				}
+				onRestart()
+			} catch (err) {
+				installState = {
+					...installState,
+					active: false,
+					phase: 'failed',
+					message: null,
+					error: err instanceof Error ? err.message : 'Web UI update failed',
+					finishedAt: new Date(nowFn()).toISOString()
+				}
+			}
+		})()
+
+		return {
+			ok: true,
+			status: 202,
+			install: { ...installState }
+		}
+	}
+
+	async function runCliAutoUpdate() {
+		if (typeof dispatchRpc === 'function') {
+			try {
+				const res = await dispatchRpc('system.update.install', {})
+				lastCheckedMs = 0
+				return { ok: true, status: 200, result: res }
+			} catch (err) {
+				if (!isRpcMethodMissing(err)) {
+					return {
+						ok: false,
+						status: 409,
+						error: err instanceof Error ? err.message : 'CLI update failed'
+					}
+				}
+			}
+		}
+
+		// Fallback: probe whether `lattice upgrade` CLI command exists
+		const cliBin = resolveCliBinary()
+		try {
+			await execCmd(cliBin, ['upgrade', '--help'], { cwd: repoDir, timeoutMs: 4000 })
+		} catch {
+			return {
+				ok: false,
+				status: 409,
+				error:
+					'Lattice CLI auto-upgrade (`lattice upgrade`) is not available on this host binary yet.'
+			}
+		}
+
+		installState = {
+			active: true,
+			target: 'cli',
+			phase: 'installing',
+			message: 'Running `lattice upgrade`…',
+			error: null,
+			startedAt: new Date(nowFn()).toISOString(),
+			finishedAt: null
+		}
+
+		;(async () => {
+			try {
+				await execCmd(cliBin, ['upgrade', '--yes'], {
+					cwd: repoDir,
+					timeoutMs: BUILD_TIMEOUT_MS
+				})
+				lastCheckedMs = 0
+				installState = {
+					...installState,
+					active: false,
+					phase: 'up_to_date',
+					message: 'Lattice CLI upgraded successfully.',
+					finishedAt: new Date(nowFn()).toISOString()
+				}
+				await check({ force: true })
+			} catch (err) {
+				installState = {
+					...installState,
+					active: false,
+					phase: 'failed',
+					message: null,
+					error: err instanceof Error ? err.message : 'CLI upgrade failed',
+					finishedAt: new Date(nowFn()).toISOString()
+				}
+			}
+		})()
+
+		return { ok: true, status: 202, install: { ...installState } }
+	}
+
+	async function install({ target = 'web' } = {}) {
+		if (installState.active) {
+			return {
+				ok: false,
+				status: 409,
+				error: `Update already in progress (${installState.phase}).`,
+				install: { ...installState }
+			}
+		}
+		if (target === 'cli') return runCliAutoUpdate()
+		if (target === 'web') return runWebAutoUpdate()
+		return { ok: false, status: 400, error: `Unknown update target: ${target}` }
+	}
+
+	// Prime once in background on startup (non-blocking) so initial badge & "just updated" notice are ready immediately
+	function startBackgroundWarmup() {
+		void buildSnapshot({ force: false, skipRemote: true }).catch(() => {})
+		setTimeout(() => {
+			void check({ force: false }).catch(() => {})
+		}, 2500)
+	}
+
+	return {
+		getStatus,
+		check,
+		ack,
+		install,
+		startBackgroundWarmup
+	}
+}

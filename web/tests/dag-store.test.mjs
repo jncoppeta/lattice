@@ -19,6 +19,9 @@ test('per-agent DAG auto-creates empty file on spawn, persists lattice.dag/v1, a
 	try {
 		const events = []
 		const store = createDagStore({ dagsDir, templatesDir: tplDir, onChange: (ev) => events.push(ev) })
+		assert.equal(Object.keys(BUILTIN_DAG_TEMPLATES).length, 0)
+		assert.equal(store.searchTemplates({ limit: 10 }).library_total, 0)
+
 		const created = store.ensurePaneDag('pane-5', { target: 'w4:t5:p5', workspace_id: 'w4', agent: 'Reviewer', emit: true })
 		assert.equal(created.schema, DAG_SCHEMA_VERSION)
 		assert.equal(created.state, 'empty')
@@ -27,14 +30,23 @@ test('per-agent DAG auto-creates empty file on spawn, persists lattice.dag/v1, a
 		const fp = path.join(dagsDir, 'pane-5.dag.json')
 		assert.ok(fs.existsSync(fp), 'pane-5.dag.json should exist on disk')
 
-		// Load premade code-review template onto empty DAG
-		const loaded = store.loadTemplate('pane-5', 'code-review')
-		assert.equal(loaded.loaded_template, 'code-review')
+		// Set real plan directly on pane
+		const loaded = store.setPlan('pane-5', {
+			title: 'Code Review',
+			nodes: [
+				{ id: 'scope', title: 'Inspect diff', deps: [], prompt: 'Inspect changed files and scope.', criteria: 'All changed files mapped.' },
+				{ id: 'correctness', title: 'Logic', deps: ['scope'] },
+				{ id: 'security', title: 'Security', deps: ['scope'] },
+				{ id: 'tests', title: 'Tests', deps: ['scope'] },
+				{ id: 'verdict', title: 'Verdict', deps: ['correctness', 'security', 'tests'] }
+			]
+		})
 		assert.equal(loaded.total, 5)
 		assert.deepEqual(loaded.ready, ['scope'])
-		assert.equal(loaded.next[0].id, 'scope')
-		assert.ok(loaded.next[0].prompt.length > 10)
-		assert.ok(loaded.next[0].criteria.length > 10)
+		const scopeNode = store.getPaneDag('pane-5').dag.nodes.find((n) => n.id === 'scope')
+		assert.equal(scopeNode.id, 'scope')
+		assert.ok(scopeNode.prompt.length > 10)
+		assert.ok(scopeNode.criteria.length > 10)
 
 		// Delete pane -> removes in-memory DAG AND unlinks file on disk!
 		store.flushPersistSync('pane-5')
@@ -80,20 +92,20 @@ test('reworkNode creates linked acyclic rework attempt + downstream rerun nodes 
 	assert.equal(snap.nodes.find((n) => n.id === 'tests#2').rework_of, 'tests')
 })
 
-test('cloneDag and saveTemplate replicate DAG trees across agents in <1ms', () => {
+test('cloneDag and saveTemplate replicate user-saved DAG trees across agents in <1ms', () => {
 	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-dag-clone-'))
 	try {
 		const store = createDagStore({ dagsDir: path.join(tmp, 'dags'), templatesDir: path.join(tmp, 'templates') })
-		store.loadTemplate('pane-1', 'feature-build')
+		store.setPlan('pane-1', { title: 'Feature Build', nodes: 'spec, design>spec, impl>design, tests>impl, verify>tests' })
 		store.setNodeState('pane-1', { node: 'spec', action: 'done', result: 'spec approved', owner: null })
 
 		// Clone with reset=true -> fresh pending copy for pane-2
 		const cloned = store.cloneDag('pane-1', 'pane-2', { reset: true, dstMeta: { agent: 'Worker-2' } })
 		assert.equal(cloned.done, 0)
-		assert.equal(cloned.total, BUILTIN_DAG_TEMPLATES['feature-build'].nodes.length)
+		assert.equal(cloned.total, 5)
 		assert.deepEqual(cloned.ready, ['spec'])
 
-		// Save custom template and load onto pane-3
+		// Save user custom template and load onto pane-3
 		const saved = store.saveTemplate('my-custom-flow', { seatId: 'pane-1', description: 'Custom build' })
 		assert.equal(saved.ok, true)
 		const loaded3 = store.loadTemplate('pane-3', 'my-custom-flow')
@@ -113,7 +125,11 @@ test('DAG rejects cycles with exact path and handles 50 concurrent agent DAGs + 
 	const t0 = performance.now()
 	for (let i = 1; i <= 50; i++) {
 		const sid = `pane-${i}`
-		store.loadTemplate(sid, 'code-review', { meta: { target: `w1:t${i}:p${i}`, agent: `Rev-${i}` } })
+		store.setPlan(sid, {
+			title: 'Review',
+			nodes: 'scope, correctness>scope, security>scope, tests>scope, verdict>correctness+security+tests',
+			meta: { target: `w1:t${i}:p${i}`, agent: `Rev-${i}` }
+		})
 		store.applyBatch(sid, { ops: 'start:scope, done:scope=clean, start:correctness, done:correctness=ok, start:security, done:security=ok, start:tests, done:tests=ok, done:verdict=approve' })
 	}
 	const elapsed = performance.now() - t0
@@ -125,7 +141,11 @@ test('DAG rejects cycles with exact path and handles 50 concurrent agent DAGs + 
 
 test('rework with --rerun auto supersedes blocked pending downstream nodes so completion reaches 100% done', () => {
 	const store = createDagStore({ dagsDir: '', templatesDir: '' })
-	store.loadTemplate('pane-rw', 'code-review', { meta: { agent: 'Rev-Auto' } })
+	store.setPlan('pane-rw', {
+		title: 'Review',
+		nodes: 'scope, correctness>scope, security>scope, tests>scope, verdict>correctness+security+tests',
+		meta: { agent: 'Rev-Auto' }
+	})
 	store.applyBatch('pane-rw', { ops: 'pass:scope=ok, pass:correctness=ok, pass:tests=ok' })
 	store.setNodeState('pane-rw', { node: 'security', action: 'fail', result: 'timing attack in verifyToken' })
 
@@ -154,7 +174,6 @@ test('rework with --rerun auto supersedes blocked pending downstream nodes so co
 	assert.equal(fresh.total, 5)
 	assert.deepEqual(fresh.ready, ['scope'])
 	assert.equal(store.getPaneDag('pane-rw').dag.nodes.length, 5)
-	assert.equal(store.getPaneDag('pane-rw').dag.template, 'code-review')
 
 	// Reset --empty wipes cleanly back to blank empty DAG
 	const emptied = store.resetPaneDag('pane-rw', { empty: true })
@@ -172,7 +191,9 @@ test('token-efficient compact/brief/text/ids projections and lazy snapshot emiss
 	})
 
 	// brief: true omits nodes & next arrays for ultra-compact wire payload
-	const loadedBrief = store.loadTemplate('pane-opt', 'code-review', {
+	const loadedBrief = store.setPlan('pane-opt', {
+		title: 'Review',
+		nodes: 'scope, correctness>scope, security>scope, tests>scope, verdict>correctness+security+tests',
 		brief: true,
 		meta: { target: 'w2:t1:p1', agent: 'FastAgent' }
 	})
@@ -224,4 +245,101 @@ test('token-efficient compact/brief/text/ids projections and lazy snapshot emiss
 	// peekPaneDag never resurrects or creates ghost DAGs for closed panes
 	assert.equal(store.peekPaneDag('closed-ghost-pane'), null)
 	assert.equal(store.listSummaries().length, 1)
+})
+
+test('disk-backed DAG library starts empty with zero seeded fake templates, indexes 1,000 DAGs in <25ms, and imports cleanly', () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-dag-1000-'))
+	const dagsDir = path.join(tmp, 'dags')
+	const tplDir = path.join(tmp, 'dag-templates')
+	try {
+		const store = createDagStore({ dagsDir, templatesDir: tplDir })
+
+		// First boot MUST have zero seeded fake templates!
+		const initial = store.searchTemplates({ limit: 10 })
+		assert.equal(initial.library_total, 0)
+		assert.equal(initial.templates.length, 0)
+
+		const store2 = createDagStore({ dagsDir, templatesDir: tplDir })
+		assert.equal(store2.searchTemplates({ limit: 10 }).library_total, 0)
+		fs.mkdirSync(tplDir, { recursive: true })
+
+		// Populate 1,000 real .dag.json files on disk
+		for (let i = 1; i <= 1000; i++) {
+			const id = `workflow-${String(i).padStart(4, '0')}-${i % 7 === 0 ? 'postgres-migration' : i % 5 === 0 ? 'stripe-webhook' : 'service-deploy'}`
+			const payload = {
+				schema: DAG_SCHEMA_VERSION,
+				id,
+				title: `Workflow #${i} (${i === 777 ? 'Quantum Cache Invalidation' : 'Routine Pipeline'})`,
+				description: `Automated runbook #${i} for ${i === 777 ? 'redis cluster cache invalidation' : 'standard ops'}`,
+				category: i % 2 === 0 ? 'backend' : 'infra',
+				tags: i === 777 ? ['redis', 'cache', 'quantum'] : ['ops', `batch-${i % 10}`],
+				nodes: [
+					{ id: 'prep', title: 'Prepare', deps: [] },
+					{ id: 'run', title: 'Execute', deps: ['prep'] },
+					{ id: 'verify', title: 'Verify', deps: ['run'] }
+				]
+			}
+			fs.writeFileSync(path.join(tplDir, `${id}.dag.json`), JSON.stringify(payload), 'utf8')
+		}
+
+		// Initial page MUST return only 10 items even with 1,000 on disk!
+		const page1 = store2.searchTemplates({ limit: 10, offset: 0, forceSync: true })
+		assert.equal(page1.library_total, 1000)
+		assert.equal(page1.total, 1000)
+		assert.equal(page1.templates.length, 10)
+		assert.equal(page1.has_more, true)
+
+		// Search across ALL 1,000 DAGs must find #777 cleanly in <25ms!
+		const t0 = performance.now()
+		const hit = store2.searchTemplates({ query: 'quantum cache redis', limit: 10 })
+		const elapsed = performance.now() - t0
+		assert.ok(elapsed < 25, `1,000-DAG search took ${elapsed.toFixed(2)}ms`)
+		assert.equal(hit.templates[0].id.includes('0777'), true)
+		assert.equal(hit.library_total, 1000)
+
+		// Inspect template details
+		const inspected = store2.inspectTemplate(hit.templates[0].id)
+		assert.equal(inspected.node_count, 3)
+
+		// Import via raw JSON + save_as (machine-scoped)
+		const imported = store2.importDag('pane-imp', {
+			raw: JSON.stringify({
+				title: 'Uploaded Deploy Flow',
+				nodes: [
+					{ id: 'lint', title: 'Lint code', deps: [] },
+					{ id: 'ship', title: 'Ship build', deps: ['lint'] }
+				]
+			}),
+			save_as: 'uploaded-deploy-flow',
+			load: true
+		})
+		assert.equal(imported.imported, true)
+		assert.equal(imported.saved_template, 'uploaded-deploy-flow')
+		assert.equal(imported.total, 2)
+		assert.ok(fs.existsSync(path.join(tplDir, 'uploaded-deploy-flow.dag.json')))
+
+		// Import via inline shorthand directly into pane without saving to library
+		const pasted = store2.importDag('pane-paste', {
+			raw: 'plan:Draft spec, build:Write code>plan, qa:Test>build',
+			title: 'Pasted Quick Plan',
+			load: true
+		})
+		assert.equal(pasted.imported, true)
+		assert.equal(pasted.total, 3)
+		assert.equal(store2.getPaneDag('pane-paste').dag.title, 'Pasted Quick Plan')
+
+		// Ambiguous template query throws crisp top-5 suggestion (never 1,000 IDs!)
+		assert.throws(
+			() => store2.getTemplate('postgres-migration'),
+			(err) => err.message.includes('ambiguous dag template') && err.message.length < 300
+		)
+
+		// One-shot best + start auto-loads #1 ranked hit and marks first ready step running!
+		const oneShot = store2.loadTemplate('pane-oneshot', 'quantum redis 777', { best: true, start: true })
+		assert.equal(oneShot.loaded_template, 'workflow-0777-postgres-migration')
+		assert.equal(oneShot.started, 'prep')
+		assert.deepEqual(oneShot.running, ['prep'])
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true })
+	}
 })

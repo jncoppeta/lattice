@@ -230,14 +230,16 @@ export function formatFileSize(bytes: number): string {
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const MAX_OSC52_B64_CHARS = 350_000; // ~256 KiB decoded ceiling
+
 /**
- * Decode an OSC 52 payload (`<selection>;<base64>`). Returns null for queries (`?`) or invalid data.
+ * Decode an OSC 52 payload (`<selection>;<base64>`). Returns null for queries (`?`), oversized, or invalid data.
  */
 export function decodeOsc52Payload(payload: string): string | null {
 	const semi = payload.indexOf(';');
 	if (semi === -1) return null;
 	const b64 = payload.slice(semi + 1).trim();
-	if (!b64 || b64 === '?') return null;
+	if (!b64 || b64 === '?' || b64.length > MAX_OSC52_B64_CHARS) return null;
 	try {
 		const bin = atob(b64);
 		const bytes = new Uint8Array(bin.length);

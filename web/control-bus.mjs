@@ -15,15 +15,26 @@
  *      over `/ws/presence` while keeping every user's active view strictly independent.
  */
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import tls from 'node:tls'
+import { readNetworkSettings } from './lattice-ports.mjs'
+import {
+	buildMtlsServerOptions,
+	connectDaemonControl,
+	resolveMtlsPolicy,
+	socketReadyEvent
+} from './tls-config.mjs'
 import {
 	closeSeatHub,
 	defaultRuntimeDir,
 	getActiveSeatHub,
+	isInvalidPtyError,
 	parseOsc7501FromRawChunk,
+	probeSeatPtyAlive,
 	readControlTokenCached,
 	readSeatScreenLines,
 	resolvePaneTarget,
@@ -50,8 +61,9 @@ import {
 	normalizeHarnessAlias,
 	resolveSmartAgentTarget
 } from './agent-comms.mjs'
-import { saveAttachment } from './attachments.mjs'
+import { MAX_ATTACHMENT_BYTES, saveAttachment } from './attachments.mjs'
 import {
+	LOCAL_MACHINE_ALIASES,
 	MAX_MESH_HOPS,
 	formatAddress,
 	meshTimeoutFor,
@@ -61,6 +73,7 @@ import {
 } from './mesh.mjs'
 import { createDagStore } from './dag-store.mjs'
 import { createWatchStore } from './watch-store.mjs'
+import { createSecretPromptStore } from './secret-prompt-store.mjs'
 import {
 	clampSplitRatio,
 	closePaneInDoc,
@@ -156,8 +169,32 @@ export function encodeKeyName(key) {
 }
 
 /**
- * Persistent pipelined JSON-RPC 2.0 client over `lattice daemon`'s `control.sock`.
- * Keeps a single warm Unix socket open, serializing calls cleanly without per-request
+ * Adaptive daemon RPC passthrough timeout:
+ *   - Long-poll queue/inbox calls (`queue.pull`, `msg.inbox`): max(8000, wait_ms + 5000)
+ *   - Slow automation invocations (`adapter.invoke`, `loop.run_now`, `flow.apply`, `webhook.test`): max(30000, timeout_ms + 10000)
+ *   - Overview queries (`*.overview`): max(10000, timeout_ms + 5000)
+ *   - Default: max(8000, timeout_ms + 2000)
+ */
+export function daemonTimeoutFor(method, p = {}) {
+	const m = String(method || '').trim().toLowerCase()
+	const timeoutMs = Number(p?.timeout_ms) || 0
+	const waitMs = Number(p?.wait_ms) || 0
+	if (m === 'queue.pull' || m === 'msg.inbox') {
+		return Math.max(8_000, waitMs + 5_000)
+	}
+	if (m === 'adapter.invoke' || m === 'loop.run_now' || m === 'flow.apply' || m === 'webhook.test') {
+		return Math.max(30_000, timeoutMs + 10_000)
+	}
+	if (m.endsWith('.overview')) {
+		return Math.max(10_000, timeoutMs + 5_000)
+	}
+	return Math.max(8_000, timeoutMs + 2_000)
+}
+
+/**
+ * Persistent pipelined JSON-RPC 2.0 client over `lattice daemon`'s `control.sock`
+ * (or TLS 1.3 mTLS `mtls.json.control_tls_port` when mTLS is active/required).
+ * Keeps a single warm socket open, serializing calls cleanly without per-request
  * TCP/HTTP or `auth.hello` overhead (~0.15ms per RPC).
  */
 export class PersistentControlRpc {
@@ -215,7 +252,14 @@ export class PersistentControlRpc {
 				reject(err)
 				return
 			}
-			const sock = net.connect(path.join(this.runtimeDir, 'control.sock'))
+			let sock
+			try {
+				sock = connectDaemonControl(this.runtimeDir)
+			} catch (err) {
+				this.connecting = null
+				reject(err)
+				return
+			}
 			this.sock = sock
 			this.buf = ''
 			let settled = false
@@ -227,13 +271,13 @@ export class PersistentControlRpc {
 				}
 			}, 3000)
 
-			sock.on('connect', () => {
+			sock.on(socketReadyEvent(sock), () => {
 				sock.write(
 					`${JSON.stringify({
 						jsonrpc: '2.0',
 						id: 1,
 						method: 'auth.hello',
-						params: { role: 'cli', control_token: token }
+						params: { role: 'control-bus', client_name: 'control-bus', control_token: token }
 					})}\n`
 				)
 			})
@@ -347,6 +391,8 @@ export class PersistentControlRpc {
 /**
  * Resolve `$0.workspace_id` / `$1.result.target` style references inside batch params.
  */
+const FORBIDDEN_INTERP_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 function interpolateBatchValue(value, priorResults) {
 	if (typeof value === 'string') {
 		// Exact full-string reference preserves non-string types
@@ -356,7 +402,10 @@ function interpolateBatchValue(value, priorResults) {
 			let cur = priorResults[idx]
 			if (exact[2]) {
 				for (const key of exact[2].split('.')) {
-					if (cur == null) break
+					if (cur == null || FORBIDDEN_INTERP_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(cur, key)) {
+						cur = undefined
+						break
+					}
 					cur = cur[key]
 				}
 			}
@@ -365,7 +414,9 @@ function interpolateBatchValue(value, priorResults) {
 		return value.replace(/\$(\d+)\.([a-zA-Z0-9_.-]+)/g, (m, iStr, pathStr) => {
 			let cur = priorResults[Number(iStr)]
 			for (const key of pathStr.split('.')) {
-				if (cur == null) return m
+				if (cur == null || FORBIDDEN_INTERP_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(cur, key)) {
+					return m
+				}
 				cur = cur[key]
 			}
 			return cur !== undefined && cur !== null ? String(cur) : m
@@ -377,6 +428,7 @@ function interpolateBatchValue(value, priorResults) {
 	if (value && typeof value === 'object') {
 		const out = {}
 		for (const [k, v] of Object.entries(value)) {
+			if (FORBIDDEN_INTERP_KEYS.has(k)) continue
 			out[k] = interpolateBatchValue(v, priorResults)
 		}
 		return out
@@ -401,6 +453,31 @@ export function createControlBus({
 	rpcClient: injectedRpcClient = null
 } = {}) {
 	const rpcClient = injectedRpcClient || new PersistentControlRpc(runtimeDir)
+	const POLICY_LOCAL_CLI_ONLY_MSG =
+		'POLICY_LOCAL_CLI_ONLY: Mesh RBAC policies can only be changed locally via `lattice policy set|reset` on this host and cannot be mutated over the control bus.'
+
+	function containsForbiddenPolicyMutation(method, params = null, depth = 0) {
+		if (depth > 4) return false
+		const m = typeof method === 'string' ? method.trim().toLowerCase() : ''
+		if (m === 'policy.set' || m === 'policy.reset') return true
+		if (m === 'session.batch' || m === 'batch') {
+			const ops = Array.isArray(params?.ops)
+				? params.ops
+				: Array.isArray(params?.commands)
+					? params.commands
+					: []
+			return ops.some((op) => containsForbiddenPolicyMutation(op?.method, op?.params, depth + 1))
+		}
+		return false
+	}
+
+	function callDaemon(rpcMethod, rpcParams = {}, timeoutMs = undefined, meshRemote = false) {
+		const base = rpcParams && typeof rpcParams === 'object' ? rpcParams : {}
+		const forwarded = meshRemote ? { ...base, _mesh_remote: true } : base
+		return timeoutMs !== undefined
+			? rpcClient.call(rpcMethod, forwarded, timeoutMs)
+			: rpcClient.call(rpcMethod, forwarded)
+	}
 	let sessionRev = 0
 	let cachedDoc = null
 	let cachedDocAt = 0
@@ -462,6 +539,39 @@ export function createControlBus({
 	}
 
 	let watchStore = null
+	// In-memory pkexec-style secret prompt broker (local bus.sock only, zero disk persistence, zero PTY echo)
+	const secretPromptStore = createSecretPromptStore({
+		getViewerCount: () => (presence ? presence.snapshotViewers().length : 0),
+		onChange: (prompts) => {
+			presence?.broadcastSecretPrompts?.(prompts)
+		},
+		resolvePaneContext: ({ seatId, paneId }) => {
+			const doc = cachedDoc
+			if (!doc || !Array.isArray(doc.workspaces)) return null
+			for (const ws of doc.workspaces) {
+				for (const tab of ws.tabs || []) {
+					for (const pn of tab.panes || []) {
+						const matchSeat = seatId && (pn.seat_id === seatId || pn.id === seatId)
+						const matchPane = paneId && (pn.id === paneId || pn.seat_id === paneId)
+						if (matchSeat || matchPane) {
+							return {
+								seat_id: pn.seat_id || seatId || '',
+								pane_id: pn.id || paneId || '',
+								workspace_id: ws.id || '',
+								workspace_name: ws.name || ws.id || '',
+								tab_id: tab.id || '',
+								tab_title: tab.title || tab.id || '',
+								pane_title: pn.name || pn.title || pn.id || '',
+								harness: pn.live_program || pn.program || ''
+							}
+						}
+					}
+				}
+			}
+			return null
+		}
+	})
+
 	// Per-agent 0ms Live Task DAG store (~2µs/mutation, standardized ~/.local/share/lattice/dags/<seat_id>.dag.json!)
 	const dagStore = createDagStore({
 		shouldEmitSnapshot: () => Boolean(presence && presence.snapshotViewers().length > 0),
@@ -581,11 +691,42 @@ export function createControlBus({
 	let busServer = null
 	let busTcpServer = null
 	let busSockActivePath = ''
+	let busSockDisabled = false
 	let busTcpActiveAddr = null
 	let sessionFileWatcher = null
 	let sessionFileWatchTimer = null
 	let sessionWatchDebounce = null
 	let lastSeenSessionMtimeMs = 0
+	let lastStructuralFingerprint = ''
+
+	/**
+	 * Lightweight structural fingerprint of a SessionDoc (workspace/tab/pane IDs,
+	 * titles, programs, cwds, and active indices — EXCLUDING `pane.screen` bytes)
+	 * so periodic daemon screen captures never trigger external session broadcast storms.
+	 */
+	function sessionStructuralFingerprint(doc) {
+		if (!doc || !Array.isArray(doc.workspaces)) return ''
+		return JSON.stringify(
+			doc.workspaces.map((ws) => ({
+				id: ws.id || '',
+				name: ws.name || '',
+				cwd: ws.cwd || '',
+				active_tab: ws.active_tab ?? 0,
+				tabs: (ws.tabs || []).map((tab) => ({
+					id: tab.id || '',
+					name: tab.name || '',
+					focused: tab.focused ?? 0,
+					panes: (tab.panes || []).map((pn) => ({
+						id: pn.id || '',
+						seat_id: pn.seat_id || '',
+						name: pn.name || '',
+						cwd: pn.cwd || '',
+						program: pn.program || ''
+					}))
+				}))
+			}))
+		)
+	}
 
 	function resolveWorkspaceInDoc(doc, query, allowDefault = false) {
 		const list = doc?.workspaces || []
@@ -761,7 +902,7 @@ export function createControlBus({
 			})
 	}
 
-	async function getEnrichedSession({ fresh = false, skipProc = false } = {}) {
+	async function getEnrichedSession({ fresh = false, skipProc = false, trackFingerprint = true } = {}) {
 		const now = Date.now()
 		if (!fresh && cachedDoc) {
 			if (now - cachedDocAt >= SESSION_CACHE_TTL_MS) {
@@ -805,6 +946,9 @@ export function createControlBus({
 		}
 		cachedDoc = attachLayoutAndStatus(doc, { runProcScan: !skipProc, screenHints })
 		cachedDocAt = Date.now()
+		if (trackFingerprint) {
+			lastStructuralFingerprint = sessionStructuralFingerprint(cachedDoc)
+		}
 		return cachedDoc
 	}
 
@@ -854,6 +998,7 @@ export function createControlBus({
 		let uiDoc = null
 		try {
 			if (!doc) doc = await getEnrichedSession({ fresh: true, skipProc: true })
+			lastStructuralFingerprint = sessionStructuralFingerprint(doc)
 			uiDoc = stripScreensForUi(doc)
 		} catch {
 			/* ignore transient daemon error */
@@ -1270,6 +1415,170 @@ export function createControlBus({
 		return null
 	}
 
+	function isPidLiveOnOs(pid) {
+		const n = Number(pid)
+		if (!Number.isInteger(n) || n <= 1) return false
+		try {
+			process.kill(n, 0)
+			return true
+		} catch (err) {
+			return err?.code === 'EPERM'
+		}
+	}
+
+	const inflightRespawns = new Map()
+	const recentRespawns = new Map()
+
+	async function respawnPaneInPlace(r, pane = null, opts = {}) {
+		const seatId = r.seat_id
+		const isAuto = Boolean(opts?.auto)
+		if (isAuto) {
+			const existing = inflightRespawns.get(seatId)
+			if (existing) return await existing
+			const recent = recentRespawns.get(seatId)
+			if (recent && Date.now() - recent.ts < 2500) {
+				return { ...recent.result, coalesced: true }
+			}
+		}
+
+		const run = (async () => {
+			closeSeatHub(seatId)
+			forgetSeatPid(seatId)
+			const spawned = await callDaemon(
+				'session.pane.respawn',
+				{ target: seatId },
+				undefined,
+				Boolean(opts?.meshRemote)
+			)
+			if (spawned?.pid) recordSeatPid(seatId, spawned.pid)
+			agentStatus?.seats?.delete(seatId)
+			await publishSessionChange('pane.respawn', { seat_id: seatId, target: r.target })
+			const result = {
+				ok: true,
+				seat_id: seatId,
+				target: r.target,
+				program: spawned?.program || pane?.base_program || pane?.program || r.program || 'sh',
+				cwd: spawned?.cwd || pane?.cwd || r.cwd || os.homedir(),
+				pid: spawned?.pid ?? null
+			}
+			recentRespawns.set(seatId, { ts: Date.now(), result })
+			return result
+		})()
+
+		inflightRespawns.set(seatId, run)
+		try {
+			return await run
+		} finally {
+			if (inflightRespawns.get(seatId) === run) {
+				inflightRespawns.delete(seatId)
+			}
+		}
+	}
+
+	async function writeToSeatWithRecovery(r, payloadBuf, doc = null) {
+		try {
+			return await writeToSeatFast(r.seat_id, payloadBuf, { runtimeDir })
+		} catch (err) {
+			if (!isInvalidPtyError(err)) throw err
+			closeSeatHub(r.seat_id)
+			forgetSeatPid(r.seat_id)
+			agentStatus?.seats?.delete(r.seat_id)
+			const flat = doc ? listFlatPanes(doc) : []
+			const paneInfo = flat.find((pn) => pn.seat_id === r.seat_id) || null
+			const prog = String(paneInfo?.live_program || paneInfo?.program || r.program || '').toLowerCase()
+			if (isCodingHarness(prog)) {
+				// Clean up dead/invalid coding-agent ghost pane so it doesn't linger with a broken PTY
+				const hasViewers = Boolean(
+					presence && typeof presence.getOtherViewersFor === 'function' && presence.getOtherViewersFor(r.seat_id).length > 0
+				)
+				if (flat.length > 1 && !hasViewers) {
+					try {
+						await dispatch('session.pane.close', { target: r.seat_id, force: true })
+					} catch {
+						/* ignore */
+					}
+				} else {
+					try {
+						await respawnPaneInPlace(r, paneInfo)
+					} catch {
+						/* ignore */
+					}
+				}
+				throw new Error(
+					`pane "${paneInfo?.display_name || r.target}" had an invalid/exited PTY and was cleaned up — open a fresh agent pane to talk to it`
+				)
+			}
+			// Plain shell pane with invalid PTY -> seamlessly respawn shell & retry write once!
+			await respawnPaneInPlace(r, paneInfo)
+			await new Promise((resolve) => setTimeout(resolve, 120))
+			return await writeToSeatFast(r.seat_id, payloadBuf, { runtimeDir })
+		}
+	}
+
+	let ptySweepInFlight = false
+	async function cleanupInvalidPtys({ pruneDeadPanes = true } = {}) {
+		if (ptySweepInFlight) return { skipped: true, cleaned: [], respawned: [] }
+		ptySweepInFlight = true
+		const cleaned = []
+		const respawned = []
+		try {
+			const doc = await getEnrichedSession({ fresh: true })
+			const flat = listFlatPanes(doc)
+			if (flat.length === 0) return { checked: 0, cleaned, respawned }
+			const panesPerWorkspace = new Map()
+			for (const pn of flat) {
+				panesPerWorkspace.set(pn.workspace_id, (panesPerWorkspace.get(pn.workspace_id) || 0) + 1)
+			}
+			for (const pn of flat) {
+				if (pn.pid && isPidLiveOnOs(pn.pid)) continue
+				const probe = await probeSeatPtyAlive(pn.seat_id, { runtimeDir, timeoutMs: 500 })
+				if (probe.alive || probe.skipped) continue
+				closeSeatHub(pn.seat_id)
+				forgetSeatPid(pn.seat_id)
+				agentStatus?.seats?.delete(pn.seat_id)
+				if (!pruneDeadPanes) continue
+				const isDead = probe.reason === 'invalid_pty' || probe.reason === 'exited'
+				if (!isDead) continue
+				const wsCount = panesPerWorkspace.get(pn.workspace_id) || 1
+				const hasViewers = Boolean(
+					presence &&
+						typeof presence.getOtherViewersFor === 'function' &&
+						presence.getOtherViewersFor(pn.seat_id).length > 0
+				)
+				if (wsCount > 1 && !hasViewers) {
+					try {
+						await dispatch('session.pane.close', { target: pn.seat_id, force: true })
+						panesPerWorkspace.set(pn.workspace_id, wsCount - 1)
+						cleaned.push({ seat_id: pn.seat_id, target: pn.target, program: pn.live_program || pn.program, reason: probe.reason })
+					} catch {
+						/* ignore */
+					}
+				} else {
+					try {
+						await respawnPaneInPlace({ seat_id: pn.seat_id, target: pn.target, program: pn.program, cwd: pn.cwd }, pn)
+						respawned.push({ seat_id: pn.seat_id, target: pn.target, reason: probe.reason })
+					} catch {
+						/* ignore */
+					}
+				}
+			}
+			return { checked: flat.length, cleaned, respawned }
+		} catch {
+			return { checked: 0, cleaned, respawned }
+		} finally {
+			ptySweepInFlight = false
+		}
+	}
+
+	const ptyBootSweep = setTimeout(() => {
+		void cleanupInvalidPtys({ pruneDeadPanes: true })
+	}, 5_000)
+	ptyBootSweep.unref?.()
+	const ptyIntervalSweep = setInterval(() => {
+		void cleanupInvalidPtys({ pruneDeadPanes: true })
+	}, 60_000)
+	ptyIntervalSweep.unref?.()
+
 	function resolveTargetOrThrow(doc, rawTarget, callerSeatId = null, { allowSelf = false } = {}) {
 		const lastEntry = callerSeatId ? lastSenderBySeat.get(callerSeatId) || null : null
 		const lastSenderSeatId = lastEntry && !lastEntry.remote ? lastEntry.seat_id : null
@@ -1348,11 +1657,27 @@ export function createControlBus({
 			callerSeatId = null
 		} = {}
 	) {
+		let compiledRegex = null
+		if (regex) {
+			const pat = String(regex)
+			if (pat.length > 256) {
+				throw new Error('regex exceeds 256-character limit')
+			}
+			if (
+				/\\[1-9]/.test(pat) ||
+				/\(\?[=!<]/.test(pat) ||
+				/\([^)]*[+*?{|][^)]*\)[+*?{]/.test(pat) ||
+				/\([^)]*\([^)]*\)[+*?{]/.test(pat)
+			) {
+				throw new Error('regex rejected: unsafe backtracking / lookaround / backreference construct')
+			}
+			compiledRegex = new RegExp(pat)
+		}
 		return new Promise(async (resolve) => {
 			const startedAt = Date.now()
 			const prog = String(program || '').trim().toLowerCase()
 			const harnessMode = isCodingHarness(prog)
-			const re = regex ? new RegExp(regex) : null
+			const re = compiledRegex
 			const targetUntil = String(until || (idle ? 'idle' : '')).toLowerCase()
 			let accumulated = ''
 			let sawOutput = false
@@ -1589,6 +1914,18 @@ export function createControlBus({
 
 			const timeoutTimer = setTimeout(() => void finish('timeout'), Math.max(200, Number(timeoutMs) || 120000))
 
+			if (bootReady && !harnessMode) {
+				// Plain shell (`sh`/`bash`/`zsh`): never wait 25s for a coding-agent TUI banner!
+				const existing = await readSeatScreenLines(seatId, { runtimeDir }).catch(() => [])
+				if (existing.some((l) => /[$#%>❯]\s*$/.test(l.trim()))) {
+					await finish('idle')
+					return
+				}
+				settleTimer = setTimeout(() => {
+					void finish('idle')
+				}, 150)
+			}
+
 			unsubOutput = subscribeSeatOutput(
 				seatId,
 				(chunk) => {
@@ -1721,7 +2058,14 @@ export function createControlBus({
 		'session.pane.wait'
 	])
 	function isMeshLocalMethod(method) {
-		return MESH_LOCAL_METHODS.has(method) || method.startsWith('machines.') || method.startsWith('mesh.')
+		return (
+			MESH_LOCAL_METHODS.has(method) ||
+			method.startsWith('machines.') ||
+			method.startsWith('mesh.') ||
+			method.startsWith('devices.') ||
+			method.startsWith('system.update.') ||
+			method.startsWith('secret.prompt')
+		)
 	}
 
 	/** Sender identity that travels with a cross-machine request (`_from`). */
@@ -1830,8 +2174,11 @@ export function createControlBus({
 	}
 
 	async function forwardRemote(match, method, params, { field = 'target', rest = null, caller = null } = {}) {
-		const hops = (Number(params._hops) || 0) + 1
-		if (hops > MAX_MESH_HOPS) throw new Error(`mesh hop limit exceeded routing ${method} to ${match.name}`)
+		const rawHops = params._hops === undefined ? 0 : Number(params._hops)
+		if (!Number.isInteger(rawHops) || rawHops < 0 || rawHops >= MAX_MESH_HOPS) {
+			throw new Error(`mesh hop limit exceeded routing ${method} to ${match.name}`)
+		}
+		const hops = rawHops + 1
 		const out = stripCallerHints(params)
 		if (field && rest !== null) out[field] = rest
 		out._hops = hops
@@ -1843,6 +2190,26 @@ export function createControlBus({
 
 	async function maybeRouteRemote(method, p) {
 		if (!mesh || p._machine || isMeshLocalMethod(method)) return NOT_ROUTED
+		// Explicit `machine` param lets any agent on any machine spawn workspaces/tabs/agents or run RPCs
+		// on any other connected peer across SSH + Tailcat relays!
+		const explicitMachine = String(p.machine || p.target_machine || '').trim()
+		if (explicitMachine) {
+			const match = mesh.resolveMachine(explicitMachine)
+			if (!match) {
+				throw new Error(
+					`unknown machine "${explicitMachine}" — known machines: ${mesh.describeNames?.() || 'local'}`
+				)
+			}
+			if (match.kind === 'self') {
+				delete p.machine
+				delete p.target_machine
+				return NOT_ROUTED
+			}
+			const cleanP = { ...p }
+			delete cleanP.machine
+			delete cleanP.target_machine
+			return forwardRemote(match, method, cleanP, { field: null, rest: null, caller: null })
+		}
 		let field = null
 		if (typeof p.target === 'string' && p.target.trim()) field = 'target'
 		else if (typeof p.seat_id === 'string' && /[:@]/.test(p.seat_id)) field = 'seat_id'
@@ -1898,45 +2265,71 @@ export function createControlBus({
 		return null
 	}
 
-	async function dispatch(method, params = {}) {
+	async function dispatch(method, params = {}, opts = {}) {
 		const p = params && typeof params === 'object' ? params : {}
-		const routed = await maybeRouteRemote(method, p)
-		if (routed !== NOT_ROUTED) return routed
+		const dispatchOpts = opts && typeof opts === 'object' ? opts : {}
+		if (!dispatchOpts.meshRemote) {
+			const routed = await maybeRouteRemote(method, p)
+			if (routed !== NOT_ROUTED) return routed
+		}
 		try {
-			return await dispatchCore(method, p)
+			return await dispatchCore(method, p, dispatchOpts)
 		} catch (err) {
 			if (
 				mesh &&
 				MESH_FALLBACK_METHODS.has(method) &&
 				!p._hops &&
 				!p._machine &&
+				!dispatchOpts.meshRemote &&
 				typeof p.target === 'string' &&
 				/^no agent or pane matching/.test(err?.message || '')
 			) {
 				const hit = await meshFindUnique(p.target)
-				if (hit) return dispatch(method, { ...p, target: hit })
+				if (hit) return dispatch(method, { ...p, target: hit }, dispatchOpts)
 			}
 			throw err
 		}
 	}
 
-	async function dispatchCore(method, params = {}) {
+	async function dispatchCore(method, params = {}, opts = {}) {
 		const p = params && typeof params === 'object' ? params : {}
+		const dispatchOpts = opts && typeof opts === 'object' ? opts : {}
+		const meshRemote = Boolean(dispatchOpts.meshRemote)
+		const beforeOp = typeof dispatchOpts.beforeOp === 'function' ? dispatchOpts.beforeOp : null
 
-		// Remote machine forwarding (`--machine <id-or-label>` Herdr parity)
-		if (p._machine && forwardToMachine) {
+		if (containsForbiddenPolicyMutation(method, p)) {
+			const err = new Error(POLICY_LOCAL_CLI_ONLY_MSG)
+			err.code = 'POLICY_LOCAL_CLI_ONLY'
+			err.status = 403
+			throw err
+		}
+
+		// Remote machine forwarding (`--machine <id-or-label>` works from BOTH hub and spoke machines via mesh relay!)
+		if (!meshRemote && p._machine && (forwardToMachine || mesh)) {
 			const machineRef = String(p._machine).trim()
 			let caller = null
 			if (!p._from) {
 				const doc = await getEnrichedSession().catch(() => null)
 				caller = doc ? resolveCallerSeat(doc, p) : null
 			}
-			const from = p._from || buildFromIdentity(caller)
-			const cleanParams = stripCallerHints(p)
-			if (from) cleanParams._from = from
-			const result = await forwardToMachine(machineRef, method, cleanParams, { timeoutMs: meshTimeoutFor(method, p) })
 			const match = mesh?.resolveMachine?.(machineRef)
-			return match && match.kind !== 'self' ? decorateRemoteResult(result, match.name, match.code) : result
+			if (match && match.kind === 'self') {
+				delete p._machine
+			} else if (match && match.kind === 'relay') {
+				const cleanParams = stripCallerHints(p)
+				delete cleanParams._machine
+				return forwardRemote(match, method, cleanParams, { field: null, rest: null, caller })
+			} else if (forwardToMachine) {
+				const from = p._from || buildFromIdentity(caller)
+				const cleanParams = stripCallerHints(p)
+				if (from) cleanParams._from = from
+				const result = await forwardToMachine(machineRef, method, cleanParams, { timeoutMs: meshTimeoutFor(method, p) })
+				return match && match.kind !== 'self' ? decorateRemoteResult(result, match.name, match.code) : result
+			} else if (match) {
+				const cleanParams = stripCallerHints(p)
+				delete cleanParams._machine
+				return forwardRemote(match, method, cleanParams, { field: null, rest: null, caller })
+			}
 		}
 
 		// ── Notifications & Bindings Discovery ─────────────────────────────────
@@ -1969,7 +2362,7 @@ export function createControlBus({
 				session: process.env.LATTICE_SESSION || 'default',
 				control_sock: path.join(runtimeDir, 'control.sock'),
 				pty_sock: path.join(runtimeDir, 'pty.sock'),
-				bus_sock: busSockActivePath || path.join(runtimeDir, 'bus.sock'),
+				bus_sock: busSockDisabled ? null : busSockActivePath || path.join(runtimeDir, 'bus.sock'),
 				bus_tcp: busTcpActiveAddr,
 				...(getBindingsInfo ? getBindingsInfo() : {})
 			}
@@ -1978,12 +2371,24 @@ export function createControlBus({
 		// ── Atomic Batch Execution (`$0.field` interpolation) ──────────────────
 		if (method === 'session.batch' || method === 'batch') {
 			const ops = Array.isArray(p.ops) ? p.ops : Array.isArray(p.commands) ? p.commands : []
+			if (ops.length > 64) {
+				throw new Error('session.batch exceeds maximum of 64 operations')
+			}
 			const stopOnError = p.stop_on_error !== false
 			const results = []
 			for (const op of ops) {
+				const opMethod = String(op?.method || '').trim()
+				const opMethodLower = opMethod.toLowerCase()
+				if (opMethodLower === 'session.batch' || opMethodLower === 'batch') {
+					throw new Error('nested session.batch calls are not permitted')
+				}
 				const subParams = interpolateBatchValue(op.params || {}, results)
+				const cleanSubParams = meshRemote ? stripCallerHints(subParams) : subParams
+				if (beforeOp) {
+					await beforeOp(opMethod, cleanSubParams)
+				}
 				try {
-					const res = await dispatch(op.method, subParams)
+					const res = await dispatch(opMethod, cleanSubParams, dispatchOpts)
 					results.push(res)
 				} catch (err) {
 					const errorObj = { error: err instanceof Error ? err.message : String(err) }
@@ -1997,6 +2402,9 @@ export function createControlBus({
 		}
 
 		// ── Session Read & Discovery ───────────────────────────────────────────
+		if (method === 'session.pty.cleanup') {
+			return await cleanupInvalidPtys({ pruneDeadPanes: p.prune !== false })
+		}
 		if (method === 'pane.respawn') {
 			const doc = await getEnrichedSession()
 			const r = resolvePaneTarget(doc, p.target || p.seat_id)
@@ -2004,18 +2412,7 @@ export function createControlBus({
 			const ws = (doc.workspaces || []).find((w) => w.id === r.workspace_id)
 			const tab = (ws?.tabs || []).find((t) => t.id === r.tab_id)
 			const pane = (tab?.panes || []).find((pn) => pn.seat_id === r.seat_id)
-			const program = String(p.program || pane?.base_program || pane?.program || 'sh').trim() || 'sh'
-			const cwd = String(p.cwd || pane?.cwd || ws?.cwd || os.homedir())
-			await rpcClient.call('pty.spawn', {
-				seat_id: r.seat_id,
-				program,
-				args: Array.isArray(pane?.args) ? pane.args : [],
-				cwd,
-				cols: Number(p.cols) || 120,
-				rows: Number(p.rows) || 36
-			})
-			await publishSessionChange('pane.respawn', { seat_id: r.seat_id, target: r.target })
-			return { ok: true, target: r.target, seat_id: r.seat_id, program, cwd }
+			return await respawnPaneInPlace(r, pane, { auto: p.auto === true, meshRemote })
 		}
 		if (method === 'session.get') {
 			const doc = await getEnrichedSession({ fresh: Boolean(p.fresh) })
@@ -2128,13 +2525,13 @@ export function createControlBus({
 		}
 
 		// ── Workspace / Tab / Pane Creation (via persistent control.sock) ──────
-		async function bindNewSeatPid(seatId, beforePids) {
+		async function bindNewSeatPid(seatId, beforePids = null) {
 			if (!seatId) return null
 			const assigned = new Set(Object.values(exportSeatPids() || {}).map(Number))
 			const backoffs = [2, 4, 8, 12, 18]
 			for (let attempt = 0; attempt <= backoffs.length; attempt++) {
 				const after = listDaemonChildPids()
-				const spawned = after.filter((pid) => !beforePids.has(pid) && !assigned.has(pid))
+				const spawned = after.filter((pid) => (!beforePids || !beforePids.has(pid)) && !assigned.has(pid))
 				if (spawned.length > 0) {
 					const newest = spawned[spawned.length - 1]
 					recordSeatPid(seatId, newest)
@@ -2148,16 +2545,38 @@ export function createControlBus({
 			return null
 		}
 
+		async function bindSpawnedSeatPid(seatId, pid) {
+			if (!seatId) return null
+			if (Number.isInteger(pid) && pid > 1) {
+				recordSeatPid(seatId, pid)
+				persistLayoutState()
+				return pid
+			}
+			return bindNewSeatPid(seatId, null)
+		}
+
 		if (method === 'session.workspace.open' || method === 'session.workspace.create') {
 			const rawProg = p.program || p.harness || 'sh'
 			const initProg = normalizeHarnessAlias(rawProg) || String(rawProg || 'sh').trim() || 'sh'
 			const effectiveCwd = String(p.cwd || '').trim() || os.homedir()
+			if (/[\x00-\x1f\x7f]/.test(initProg)) {
+				throw new Error('invalid program name (contains control characters)')
+			}
+			if (/[\x00-\x1f\x7f]/.test(effectiveCwd)) {
+				throw new Error('invalid cwd (contains control characters)')
+			}
+			const quoteWsArg = (a) => (/^[A-Za-z0-9._:=@/-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)
 			const { full, doc } = await withSpawnLock(async () => {
-				const beforeWsPids = new Set(listDaemonChildPids())
-				const res = await rpcClient.call('session.workspace.open', {
-					name: p.name || 'workspace',
-					cwd: effectiveCwd
-				})
+				const res = await callDaemon(
+					'session.workspace.open',
+					{
+						name: p.name || 'workspace',
+						cwd: effectiveCwd
+					},
+					undefined,
+					meshRemote
+				)
+				let spawnedPid = res?.pid
 				// Clear any stale recycled tab metadata for this new workspace ID
 				const wsPrefix = `${res.workspace_id}:`
 				for (const key of Array.from(tabLayoutMeta.keys())) {
@@ -2165,22 +2584,26 @@ export function createControlBus({
 				}
 				let docInner = await getEnrichedSession({ fresh: true, skipProc: true })
 				let ws = (docInner.workspaces || []).find((w) => w.id === res.workspace_id)
-				let spawnBefore = beforeWsPids
 				if (ws && (!ws.tabs || ws.tabs.length === 0)) {
-					spawnBefore = new Set(listDaemonChildPids())
-					await rpcClient.call('session.tab.open', {
-						workspace_id: res.workspace_id,
-						name: p.tab_name || (initProg === 'sh' ? 'shell' : initProg),
-						program: initProg,
-						cwd: effectiveCwd
-					})
+					const tabRes = await callDaemon(
+						'session.tab.open',
+						{
+							workspace_id: res.workspace_id,
+							name: p.tab_name || (initProg === 'sh' ? 'shell' : initProg),
+							program: initProg,
+							cwd: effectiveCwd
+						},
+						undefined,
+						meshRemote
+					)
+					spawnedPid = tabRes?.pid
 					docInner = await getEnrichedSession({ fresh: true, skipProc: true })
 					ws = (docInner.workspaces || []).find((w) => w.id === res.workspace_id)
 				}
 				const tab = ws?.tabs?.[0]
 				const pane = tab?.panes?.[0]
 				if (pane?.seat_id) {
-					await bindNewSeatPid(pane.seat_id, spawnBefore)
+					await bindSpawnedSeatPid(pane.seat_id, spawnedPid)
 					const customLabel = String(p.label || p.pane_name || '').trim()
 					if (customLabel) {
 						paneLayoutMeta.set(pane.seat_id, { ...(paneLayoutMeta.get(pane.seat_id) || {}), name: customLabel })
@@ -2189,6 +2612,9 @@ export function createControlBus({
 					}
 				}
 				if (pane?.seat_id && initProg !== 'sh' && (pane.program || 'sh') === 'sh') {
+					if (initProg.startsWith('-')) {
+						throw new Error(`Invalid program name: ${initProg}`)
+					}
 					if (tab?.id && tab.name === 'shell') {
 						const tName = p.tab_name || String(p.label || p.pane_name || '').trim() || initProg
 						const tKey = `${res.workspace_id}:${tab.id}`
@@ -2196,7 +2622,7 @@ export function createControlBus({
 						tab.name = tName
 						persistLayoutState()
 					}
-					await writeToSeatFast(pane.seat_id, Buffer.from(`${initProg}\r`, 'utf8'), { runtimeDir })
+					await writeToSeatFast(pane.seat_id, Buffer.from(`exec -- ${quoteWsArg(initProg)}\r`, 'utf8'), { runtimeDir })
 					pane.live_program = initProg
 					setTimeout(() => {
 						void getEnrichedSession({ fresh: true }).then((d) => publishSessionChange('harness_changed', { seat_id: pane.seat_id }, { prebuiltDoc: d })).catch(() => {})
@@ -2249,17 +2675,38 @@ export function createControlBus({
 				if (!wsObj) throw new Error(`unknown workspace: ${p.workspace_id || p.workspace}`)
 				const wsId = wsObj.id
 				const program = normalizeHarnessAlias(p.program) || String(p.program || 'sh').trim() || 'sh'
+				if (/[\x00-\x1f\x7f]/.test(program)) {
+					throw new Error('invalid program name (contains control characters)')
+				}
+				const safeArgs = Array.isArray(p.args)
+					? p.args
+							.slice(0, 24)
+							.map((a) => String(a ?? '').trim())
+							.filter((a) => a && !/[\x00-\x1f\x7f]/.test(a) && !/^(--mcp-config|--additional-mcp-config|mcp|mcp_servers\.)/i.test(a))
+					: []
+				const quoteArg = (a) => (/^[A-Za-z0-9._:=@/-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)
 				const wsCwd = wsObj.cwd && wsObj.cwd !== '/' ? wsObj.cwd : ''
 				const explicitCwd = String(p.cwd || '').trim()
+				if (/[\x00-\x1f\x7f]/.test(explicitCwd)) {
+					throw new Error('invalid cwd (contains control characters)')
+				}
 				const effectiveCwd = explicitCwd || wsCwd || os.homedir()
+				if (/[\x00-\x1f\x7f]/.test(effectiveCwd)) {
+					throw new Error('invalid workspace cwd (contains control characters)')
+				}
 				const needsCustomCwd = Boolean(explicitCwd && explicitCwd !== wsCwd)
-				const beforeTabPids = new Set(listDaemonChildPids())
-				const res = await rpcClient.call('session.tab.open', {
-					workspace_id: wsId,
-					name: p.name || (program === 'sh' ? 'shell' : program),
-					program: needsCustomCwd ? 'sh' : program,
-					cwd: effectiveCwd
-				})
+				const needsShellExec = needsCustomCwd || (program !== 'sh' && safeArgs.length > 0)
+				const res = await callDaemon(
+					'session.tab.open',
+					{
+						workspace_id: wsId,
+						name: p.name || (program === 'sh' ? 'shell' : program),
+						program: needsShellExec ? 'sh' : program,
+						cwd: effectiveCwd
+					},
+					undefined,
+					meshRemote
+				)
 				recordCurrentSessionMtime()
 				const docInner = await getEnrichedSession({ fresh: true, skipProc: true })
 				const ws = (docInner.workspaces || []).find((w) => w.id === wsId)
@@ -2267,16 +2714,25 @@ export function createControlBus({
 				const pane = tab?.panes?.[0]
 				const seatId = res.seat_id || pane?.seat_id || null
 				if (seatId) {
-					await bindNewSeatPid(seatId, beforeTabPids)
-					if (needsCustomCwd) {
-						paneLayoutMeta.set(seatId, { ...(paneLayoutMeta.get(seatId) || {}), cwd: effectiveCwd })
-						if (pane) {
-							pane.cwd = effectiveCwd
-							pane.live_program = program
+					await bindSpawnedSeatPid(seatId, res?.pid)
+					if (needsShellExec) {
+						if (needsCustomCwd) {
+							paneLayoutMeta.set(seatId, { ...(paneLayoutMeta.get(seatId) || {}), cwd: effectiveCwd })
+							if (pane) pane.cwd = effectiveCwd
+							persistLayoutState()
 						}
-						persistLayoutState()
+						if (program !== 'sh' && program.startsWith('-')) {
+							throw new Error(`Invalid program name: ${program}`)
+						}
+						if (pane && program !== 'sh') pane.live_program = program
 						const escapedCwd = effectiveCwd.replace(/'/g, "'\\''")
-						const launchCmd = program === 'sh' ? `cd '${escapedCwd}'\r` : `cd '${escapedCwd}' && exec ${program}\r`
+						const argStr = safeArgs.length > 0 ? ` ${safeArgs.map(quoteArg).join(' ')}` : ''
+						const launchCmd =
+							program === 'sh'
+								? `cd -- '${escapedCwd}'\r`
+								: needsCustomCwd
+									? `cd -- '${escapedCwd}' && exec -- ${quoteArg(program)}${argStr}\r`
+									: `exec -- ${quoteArg(program)}${argStr}\r`
 						await writeToSeatFast(seatId, Buffer.from(launchCmd, 'utf8'), { runtimeDir })
 						if (program !== 'sh') {
 							setTimeout(() => {
@@ -2352,16 +2808,46 @@ export function createControlBus({
 					anchorSeatId = prevSeatIds[focusedIdx] || prevSeatIds[prevSeatIds.length - 1]
 				}
 				const program = normalizeHarnessAlias(p.program) || String(p.program || 'sh').trim() || 'sh'
-				const beforePanePids = new Set(listDaemonChildPids())
-				const res = await rpcClient.call('session.pane.open', {
-					workspace_id: wsId,
-					tab_id: tabId,
-					program,
-					...(p.cwd ? { cwd: p.cwd } : {})
-				})
+				if (/[\x00-\x1f\x7f]/.test(program)) {
+					throw new Error('invalid program name (contains control characters)')
+				}
+				if (p.cwd && /[\x00-\x1f\x7f]/.test(String(p.cwd))) {
+					throw new Error('invalid cwd (contains control characters)')
+				}
+				const safeArgs = Array.isArray(p.args)
+					? p.args
+							.slice(0, 24)
+							.map((a) => String(a ?? '').trim())
+							.filter((a) => a && !/[\x00-\x1f\x7f]/.test(a) && !/^(--mcp-config|--additional-mcp-config|mcp|mcp_servers\.)/i.test(a))
+					: []
+				const quoteArg = (a) => (/^[A-Za-z0-9._:=@/-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)
+				const needsShellExec = program !== 'sh' && safeArgs.length > 0
+				const res = await callDaemon(
+					'session.pane.open',
+					{
+						workspace_id: wsId,
+						tab_id: tabId,
+						program: needsShellExec ? 'sh' : program,
+						...(p.cwd ? { cwd: p.cwd } : {})
+					},
+					undefined,
+					meshRemote
+				)
 				recordCurrentSessionMtime()
 				if (res.seat_id) {
-					await bindNewSeatPid(res.seat_id, beforePanePids)
+					await bindSpawnedSeatPid(res.seat_id, res?.pid)
+					if (needsShellExec) {
+						if (program.startsWith('-')) {
+							throw new Error(`Invalid program name: ${program}`)
+						}
+						const launchCmd = `exec -- ${quoteArg(program)} ${safeArgs.map(quoteArg).join(' ')}\r`
+						await writeToSeatFast(res.seat_id, Buffer.from(launchCmd, 'utf8'), { runtimeDir })
+						setTimeout(() => {
+							void getEnrichedSession({ fresh: true })
+								.then((d) => publishSessionChange('harness_changed', { seat_id: res.seat_id }, { prebuiltDoc: d }))
+								.catch(() => {})
+						}, 900)
+					}
 				}
 				const dirRaw = p.direction || (p.layout === 'split-v' ? 'down' : 'right')
 				const dirInfo = normalizeSplitDirection(dirRaw)
@@ -2663,11 +3149,15 @@ export function createControlBus({
 					) || null
 				let createdWsFresh = false
 				if (!wsObj) {
-					const openedWs = await dispatch('session.workspace.open', {
-						name: wsName,
-						cwd: wsSpec.cwd || undefined,
-						program: wsSpec.tabs?.[0]?.panes?.[0]?.program || 'sh'
-					})
+					const openedWs = await dispatch(
+						'session.workspace.open',
+						{
+							name: wsName,
+							cwd: wsSpec.cwd || undefined,
+							program: wsSpec.tabs?.[0]?.panes?.[0]?.program || 'sh'
+						},
+						dispatchOpts
+					)
 					doc = await getEnrichedSession({ fresh: true })
 					wsObj = (doc.workspaces || []).find((w) => w.id === openedWs.workspace_id)
 					createdWsFresh = true
@@ -2687,17 +3177,25 @@ export function createControlBus({
 					if (!tabObj && createdWsFresh && ti === 0 && wsObj.tabs?.[0]) {
 						tabObj = wsObj.tabs[0]
 						if (tabObj.name !== tName) {
-							await dispatch('session.tab.rename', { workspace_id: wsObj.id, tab_id: tabObj.id, name: tName })
+							await dispatch(
+								'session.tab.rename',
+								{ workspace_id: wsObj.id, tab_id: tabObj.id, name: tName },
+								dispatchOpts
+							)
 						}
 					}
 					const paneSpecs = Array.isArray(tSpec.panes) && tSpec.panes.length > 0 ? tSpec.panes : [{ program: 'sh' }]
 					if (!tabObj) {
-						const openedTab = await dispatch('session.tab.open', {
-							workspace_id: wsObj.id,
-							name: tName,
-							program: paneSpecs[0].program || 'sh',
-							cwd: paneSpecs[0].cwd || wsSpec.cwd || undefined
-						})
+						const openedTab = await dispatch(
+							'session.tab.open',
+							{
+								workspace_id: wsObj.id,
+								name: tName,
+								program: paneSpecs[0].program || 'sh',
+								cwd: paneSpecs[0].cwd || wsSpec.cwd || undefined
+							},
+							dispatchOpts
+						)
 						doc = await getEnrichedSession({ fresh: true })
 						wsObj = (doc.workspaces || []).find((w) => w.id === wsObj.id)
 						tabObj = wsObj?.tabs?.find((t) => t.id === openedTab.tab_id) || null
@@ -2709,12 +3207,16 @@ export function createControlBus({
 					const targetCount = paneSpecs.length
 					while ((tabObj.panes || []).length < targetCount) {
 						const nextSpec = paneSpecs[(tabObj.panes || []).length] || { program: 'sh' }
-						await dispatch('session.pane.open', {
-							workspace_id: wsObj.id,
-							tab_id: tabObj.id,
-							program: nextSpec.program || 'sh',
-							cwd: nextSpec.cwd || wsSpec.cwd || undefined
-						})
+						await dispatch(
+							'session.pane.open',
+							{
+								workspace_id: wsObj.id,
+								tab_id: tabObj.id,
+								program: nextSpec.program || 'sh',
+								cwd: nextSpec.cwd || wsSpec.cwd || undefined
+							},
+							dispatchOpts
+						)
 						doc = await getEnrichedSession({ fresh: true })
 						wsObj = (doc.workspaces || []).find((w) => w.id === wsObj.id)
 						tabObj = wsObj?.tabs?.find((t) => t.id === tabObj.id) || null
@@ -2882,7 +3384,6 @@ export function createControlBus({
 					const onlyTab = onlyWs?.tabs?.[0] || null
 
 					if (method === 'session.pane.close' && onlyWs && onlyTab) {
-						const spawnBefore = new Set(listDaemonChildPids())
 						const opened = await rpcClient.call('session.pane.open', {
 							workspace_id: onlyWs.id,
 							tab_id: onlyTab.id,
@@ -2892,7 +3393,7 @@ export function createControlBus({
 						const newSeatId = opened?.seat_id || null
 						const newPaneId = opened?.pane_id || null
 						if (newSeatId) {
-							await bindNewSeatPid(newSeatId, spawnBefore)
+							await bindSpawnedSeatPid(newSeatId, opened?.pid)
 							dagStore.ensurePaneDag(newSeatId, {
 								target: `${onlyWs.id}:${onlyTab.id}:${newPaneId || newSeatId}`,
 								workspace_id: onlyWs.id,
@@ -2922,7 +3423,6 @@ export function createControlBus({
 					}
 
 					if (method === 'session.tab.close' && onlyWs) {
-						const spawnBefore = new Set(listDaemonChildPids())
 						const opened = await rpcClient.call('session.tab.open', {
 							workspace_id: onlyWs.id,
 							name: '1',
@@ -2935,7 +3435,7 @@ export function createControlBus({
 						const newTab = (wsNow?.tabs || []).find((t) => t.id === newTabId) || null
 						const newPane = newTab?.panes?.[0] || null
 						if (newPane?.seat_id) {
-							await bindNewSeatPid(newPane.seat_id, spawnBefore)
+							await bindSpawnedSeatPid(newPane.seat_id, opened?.pid)
 							dagStore.ensurePaneDag(newPane.seat_id, {
 								target: `${onlyWs.id}:${newTab.id}:${newPane.id}`,
 								workspace_id: onlyWs.id,
@@ -2963,30 +3463,29 @@ export function createControlBus({
 						}
 					}
 
-					const beforeWsPids = new Set(listDaemonChildPids())
 					const opened = await rpcClient.call('session.workspace.open', {
 						name: 'shell',
 						cwd: effectiveCwd
 					})
+					let spawnedPid = opened?.pid
 					const newWsId = opened?.workspace_id
 					let spawnedDoc = await getEnrichedSession({ fresh: true, skipProc: true })
 					let newWs = (spawnedDoc.workspaces || []).find((w) => w.id === newWsId)
-					let spawnBefore = beforeWsPids
 					if (newWs && (!newWs.tabs || newWs.tabs.length === 0)) {
-						spawnBefore = new Set(listDaemonChildPids())
-						await rpcClient.call('session.tab.open', {
+						const openedTab = await rpcClient.call('session.tab.open', {
 							workspace_id: newWsId,
 							name: 'shell',
 							program: 'sh',
 							cwd: effectiveCwd
 						})
+						spawnedPid = openedTab?.pid
 						spawnedDoc = await getEnrichedSession({ fresh: true, skipProc: true })
 						newWs = (spawnedDoc.workspaces || []).find((w) => w.id === newWsId)
 					}
 					const newTab = newWs?.tabs?.[0] || null
 					const newPane = newTab?.panes?.[0] || null
 					if (newPane?.seat_id) {
-						await bindNewSeatPid(newPane.seat_id, spawnBefore)
+						await bindSpawnedSeatPid(newPane.seat_id, spawnedPid)
 						dagStore.ensurePaneDag(newPane.seat_id, {
 							target: newWs && newTab ? `${newWs.id}:${newTab.id}:${newPane.id}` : newPane.seat_id,
 							workspace_id: newWs?.id || '',
@@ -3089,13 +3588,17 @@ export function createControlBus({
 			const doc = await getEnrichedSession()
 			const r = resolvePaneTarget(doc, p.target || p.seat_id)
 			if (!r) throw new Error(`unknown pane target: ${p.target || p.seat_id}`)
-			const opened = await dispatch('session.pane.open', {
-				workspace_id: r.workspace_id,
-				tab_id: r.tab_id,
-				program: p.program || r.program || 'sh',
-				cwd: p.cwd || r.cwd || undefined
-			})
-			await dispatch('session.pane.close', { target: r.seat_id, force: true })
+			const opened = await dispatch(
+				'session.pane.open',
+				{
+					workspace_id: r.workspace_id,
+					tab_id: r.tab_id,
+					program: p.program || r.program || 'sh',
+					cwd: p.cwd || r.cwd || undefined
+				},
+				dispatchOpts
+			)
+			await dispatch('session.pane.close', { target: r.seat_id, force: true }, dispatchOpts)
 			return { restarted_from: r.target, ...opened }
 		}
 
@@ -3112,7 +3615,7 @@ export function createControlBus({
 			const text = String(p.text || '')
 			const payload = p.bracketed ? `\x1b[200~${text}\x1b[201~` : text
 			const out = p.enter ? `${payload}\r` : payload
-			const res = await writeToSeatFast(r.seat_id, Buffer.from(out, 'utf8'), { runtimeDir })
+			const res = await writeToSeatWithRecovery(r, Buffer.from(out, 'utf8'), doc)
 			return { target: r.target, seat_id: r.seat_id, ...res }
 		}
 
@@ -3122,7 +3625,7 @@ export function createControlBus({
 			if (!r) throw new Error(`unknown pane target: ${p.target || p.seat_id}`)
 			const keys = Array.isArray(p.keys) ? p.keys : [p.key || p.keys].filter(Boolean)
 			const buf = Buffer.concat(keys.map(encodeKeyName))
-			const res = await writeToSeatFast(r.seat_id, buf, { runtimeDir })
+			const res = await writeToSeatWithRecovery(r, buf, doc)
 			return { target: r.target, seat_id: r.seat_id, keys, ...res }
 		}
 
@@ -3131,7 +3634,7 @@ export function createControlBus({
 			const r = resolvePaneTarget(doc, p.target || p.seat_id)
 			if (!r) throw new Error(`unknown pane target: ${p.target || p.seat_id}`)
 			const cmd = String(p.command || '')
-			const res = await writeToSeatFast(r.seat_id, Buffer.from(`${cmd}\r`, 'utf8'), { runtimeDir })
+			const res = await writeToSeatWithRecovery(r, Buffer.from(`${cmd}\r`, 'utf8'), doc)
 			return { target: r.target, seat_id: r.seat_id, ...res }
 		}
 
@@ -3154,7 +3657,7 @@ export function createControlBus({
 			const selfCode = mesh?.identity?.()?.code || null
 			const machineReport = [{ name: selfMachineName() || 'local', code: selfCode, kind: 'self', ok: true, count: agents.length }]
 			// `lattice agents --mesh`: merge rosters from every reachable machine (tunnels + relay peers)
-			if ((p.mesh || p.all_machines) && mesh && !p._hops) {
+			if ((p.mesh || p.all_machines) && mesh && !p._hops && !meshRemote) {
 				const remotes = mesh.listMachines?.() || []
 				const subs = await Promise.all(
 					remotes.map(async (m) => {
@@ -3337,24 +3840,32 @@ export function createControlBus({
 			let opened
 			if (targetWsRef && !resolveWorkspaceInDoc(docBefore, targetWsRef, false)) {
 				// Auto-create named workspace if it does not exist yet
-				opened = await dispatch('session.workspace.open', {
-					name: targetWsRef,
-					program: prog,
-					tab_name: customLabel || prog,
-					label: customLabel,
-					cwd: resolvedCwd || os.homedir(),
-					focus: Boolean(p.focus),
-					session_id: p.session_id
-				})
+				opened = await dispatch(
+					'session.workspace.open',
+					{
+						name: targetWsRef,
+						program: prog,
+						tab_name: customLabel || prog,
+						label: customLabel,
+						cwd: resolvedCwd || os.homedir(),
+						focus: Boolean(p.focus),
+						session_id: p.session_id
+					},
+					dispatchOpts
+				)
 			} else {
-				opened = await dispatch('session.tab.open', {
-					workspace_id: targetWsRef || undefined,
-					name: customLabel || prog,
-					program: prog,
-					cwd: resolvedCwd || undefined,
-					focus: Boolean(p.focus),
-					session_id: p.session_id
-				})
+				opened = await dispatch(
+					'session.tab.open',
+					{
+						workspace_id: targetWsRef || undefined,
+						name: customLabel || prog,
+						program: prog,
+						cwd: resolvedCwd || undefined,
+						focus: Boolean(p.focus),
+						session_id: p.session_id
+					},
+					dispatchOpts
+				)
 				// Persist custom label as permanent searchable pane.name so `lattice agents`,
 				// `lattice find <partial>`, and `lattice ask <partial>` match it immediately!
 				if (opened?.seat_id && customLabel && customLabel.toLowerCase() !== prog.toLowerCase()) {
@@ -3413,60 +3924,92 @@ export function createControlBus({
 			const explicitTo = String(p.target || p.to || '').trim()
 			const last = caller ? lastSenderBySeat.get(caller.seat_id) || null : null
 
-			// Recipient on another machine: explicit `--to m:w:t:p` / `x@m`, or the last sender was remote
+			// Recipient on another machine: explicit `--to m:w:t:p` / `x@m`, or the last sender was remote.
+			// Inbound remote mesh peers MUST NOT pivot laterally or enumerate known machines!
+			let localExplicitTo = explicitTo
 			let remoteRoute = null
-			if (explicitTo) {
-				const ref = await resolveMachineRef(explicitTo, doc)
-				if (ref && !ref.self) {
-					const key = last?.remote && last.address === ref.address ? last.key : null
-					remoteRoute = { match: ref.match, rest: ref.rest, address: ref.address, key }
+			if (meshRemote) {
+				if (explicitTo) {
+					const parsedAddr = parseAddress(explicitTo)
+					if (parsedAddr.explicit && parsedAddr.machine) {
+						const mLower = parsedAddr.machine.toLowerCase()
+						const selfIdent = mesh?.identity?.()
+						const isSelfRef =
+							LOCAL_MACHINE_ALIASES.has(mLower) ||
+							(selfIdent &&
+								[selfIdent.name, selfIdent.code, selfIdent.machine_id, selfIdent.id]
+									.filter(Boolean)
+									.some((k) => String(k).trim().toLowerCase() === mLower))
+						if (!isSelfRef) {
+							const err = new Error('Remote peers cannot pivot via agent.reply target machine')
+							err.status = 403
+							err.code = 'FORBIDDEN_REMOTE_PIVOT'
+							throw err
+						}
+						localExplicitTo = parsedAddr.rest
+					}
+				} else if (last?.remote) {
+					const err = new Error('Remote peers cannot pivot via agent.reply to another machine')
+					err.status = 403
+					err.code = 'FORBIDDEN_REMOTE_PIVOT'
+					throw err
 				}
-			} else if (last?.remote) {
-				const match =
-					(last.remote.machine_id && mesh?.resolveMachine(last.remote.machine_id)) ||
-					(last.remote.name && mesh?.resolveMachine(last.remote.name)) ||
-					null
-				if (!match || match.kind === 'self') {
-					throw new Error(`last sender ${last.address} is on a machine that is no longer connected`)
+			} else {
+				if (explicitTo) {
+					const ref = await resolveMachineRef(explicitTo, doc)
+					if (ref && !ref.self) {
+						const key = last?.remote && last.address === ref.address ? last.key : null
+						remoteRoute = { match: ref.match, rest: ref.rest, address: ref.address, key }
+					} else if (ref?.self) {
+						localExplicitTo = ref.rest
+					}
+				} else if (last?.remote) {
+					const match =
+						(last.remote.machine_id && mesh?.resolveMachine(last.remote.machine_id)) ||
+						(last.remote.name && mesh?.resolveMachine(last.remote.name)) ||
+						null
+					if (!match || match.kind === 'self') {
+						throw new Error(`last sender ${last.address} is on a machine that is no longer connected`)
+					}
+					remoteRoute = { match, rest: last.seat_id, address: last.address, key: last.key }
 				}
-				remoteRoute = { match, rest: last.seat_id, address: last.address, key: last.key }
-			}
-			if (remoteRoute) {
-				// 1. A relayed `lattice ask` from that machine is waiting on this pane → wake it in <1ms
-				const woken = caller && remoteRoute.key ? wakeReplyWaiters(caller.seat_id, remoteRoute.key, msg) : 0
-				if (woken > 0) {
-					return { ok: true, target: remoteRoute.address, address: remoteRoute.address, woken_waiters: woken, via: 'reply_bus' }
-				}
-				// 2. Async conversation → deliver into the remote pane as a reply
-				const delivered = await forwardRemote(
-					remoteRoute.match,
-					'session.pane.tell',
-					{
-						message: msg,
-						_reply: true,
-						raw: Boolean(p.raw),
-						submit: p.submit !== false,
-						no_header: p.no_header === true,
-						_from: remoteFrom || undefined,
-						_hops: p._hops
-					},
-					{ rest: remoteRoute.rest, caller }
-				)
-				return {
-					ok: true,
-					target: remoteRoute.address,
-					address: remoteRoute.address,
-					seat_id: delivered?.seat_id || null,
-					woken_waiters: 0,
-					via: 'mesh',
-					delivered
+				if (remoteRoute) {
+					// 1. A relayed `lattice ask` from that machine is waiting on this pane → wake it in <1ms
+					const woken = caller && remoteRoute.key ? wakeReplyWaiters(caller.seat_id, remoteRoute.key, msg) : 0
+					if (woken > 0) {
+						return { ok: true, target: remoteRoute.address, address: remoteRoute.address, woken_waiters: woken, via: 'reply_bus' }
+					}
+					// 2. Async conversation → deliver into the remote pane as a reply
+					const delivered = await forwardRemote(
+						remoteRoute.match,
+						'session.pane.tell',
+						{
+							message: msg,
+							_reply: true,
+							raw: Boolean(p.raw),
+							submit: p.submit !== false,
+							no_header: p.no_header === true,
+							_from: remoteFrom || undefined,
+							_hops: p._hops
+						},
+						{ rest: remoteRoute.rest, caller }
+					)
+					return {
+						ok: true,
+						target: remoteRoute.address,
+						address: remoteRoute.address,
+						seat_id: delivered?.seat_id || null,
+						woken_waiters: 0,
+						via: 'mesh',
+						delivered
+					}
 				}
 			}
 
 			let recipient = null
-			if (explicitTo) {
-				recipient = resolveTargetOrThrow(doc, explicitTo, caller?.seat_id || null)
-			} else if (last) {
+			if (localExplicitTo) {
+				recipient = resolveTargetOrThrow(doc, localExplicitTo, caller?.seat_id || null)
+			} else if (last && !last.remote) {
 				recipient = resolvePaneTarget(doc, last.seat_id)
 			} else {
 				// If only one pending waiter exists globally (e.g. external CLI caller), wake it
@@ -3655,24 +4198,28 @@ export function createControlBus({
 				callerSeatId: caller?.seat_id || remoteSenderKey(remoteFromParams(p, caller))
 			})
 			const remoteAsker = remoteFromParams(p, caller)
-			const sent = await dispatch('session.pane.tell', {
-				target: r.seat_id,
-				message: p.message,
-				from:
-					p.from ||
-					(caller
-						? `${caller.live_program || caller.program} (${caller.target})`
-						: remoteAsker
-							? `${remoteAsker.harness || 'agent'} (${remoteAsker.address})`
-							: 'agent'),
-				_caller_seat_id: caller?.seat_id || undefined,
-				_from: remoteAsker || undefined,
-				_from_ask: true,
-				raw: Boolean(p.raw),
-				submit: true,
-				if_state: p.if_state,
-				expect: p.expect
-			})
+			const sent = await dispatch(
+				'session.pane.tell',
+				{
+					target: r.seat_id,
+					message: p.message,
+					from:
+						p.from ||
+						(caller
+							? `${caller.live_program || caller.program} (${caller.target})`
+							: remoteAsker
+								? `${remoteAsker.harness || 'agent'} (${remoteAsker.address})`
+								: 'agent'),
+					_caller_seat_id: caller?.seat_id || undefined,
+					_from: remoteAsker || undefined,
+					_from_ask: true,
+					raw: Boolean(p.raw),
+					submit: true,
+					if_state: p.if_state,
+					expect: p.expect
+				},
+				dispatchOpts
+			)
 			const awaited = await waitPromise
 			return {
 				target: r.target,
@@ -3729,15 +4276,19 @@ export function createControlBus({
 			}
 			const deliveries = await Promise.all(
 				targets.map(async (r) => {
-					const res = await dispatch('session.pane.tell', {
-						target: r.seat_id,
-						message: p.message,
-						from: p.from || (caller ? `${caller.live_program || caller.program} (${caller.target})` : 'broadcast'),
-						_caller_seat_id: caller?.seat_id || undefined,
-						raw: Boolean(p.raw),
-						no_header: p.no_header,
-						submit: p.submit !== false
-					})
+					const res = await dispatch(
+						'session.pane.tell',
+						{
+							target: r.seat_id,
+							message: p.message,
+							from: p.from || (caller ? `${caller.live_program || caller.program} (${caller.target})` : 'broadcast'),
+							_caller_seat_id: caller?.seat_id || undefined,
+							raw: Boolean(p.raw),
+							no_header: p.no_header,
+							submit: p.submit !== false
+						},
+						dispatchOpts
+					)
 					return { target: r.target, seat_id: r.seat_id, ...res.delivered }
 				})
 			)
@@ -3768,17 +4319,41 @@ export function createControlBus({
 		}
 
 		if (method === 'session.pane.attach') {
+			if (meshRemote && Array.isArray(p.file_paths) && p.file_paths.length > 0) {
+				const err = new Error(
+					'session.pane.attach does not allow local file_paths from remote mesh peers; stage files via /api/attachments/upload/* or files[]'
+				)
+				err.status = 403
+				err.code = 'FORBIDDEN_REMOTE_FILE_PATHS'
+				throw err
+			}
 			const doc = await getEnrichedSession()
 			const r = resolvePaneTarget(doc, p.target || p.seat_id)
 			if (!r) throw new Error(`unknown pane target: ${p.target || p.seat_id}`)
+			const MAX_ATTACH_FILES = 16
+			const MAX_ATTACH_SYNC_TOTAL_BYTES = 32 * 1024 * 1024
+			const totalRequested =
+				(Array.isArray(p.files) ? p.files.length : 0) +
+				(Array.isArray(p.file_paths) ? p.file_paths.length : 0) +
+				(Array.isArray(p.saved_paths) ? p.saved_paths.length : 0)
+			if (totalRequested > MAX_ATTACH_FILES) {
+				throw new Error(`session.pane.attach accepts at most ${MAX_ATTACH_FILES} files per call`)
+			}
 			const savedFiles = []
+			let syncBytesTotal = 0
 			if (Array.isArray(p.files)) {
 				for (const f of p.files) {
+					const b64 = String(f.data_base64 || '')
+					const estBytes = Math.ceil((b64.length * 3) / 4)
+					if (syncBytesTotal + estBytes > MAX_ATTACH_SYNC_TOTAL_BYTES) {
+						throw new Error('session.pane.attach total payload exceeds 32 MiB limit')
+					}
+					syncBytesTotal += estBytes
 					savedFiles.push(
 						saveAttachment({
 							cwd: r.cwd || '',
 							contentType: f.content_type || '',
-							dataBase64: f.data_base64 || '',
+							dataBase64: b64,
 							name: f.name || 'file'
 						})
 					)
@@ -3787,12 +4362,20 @@ export function createControlBus({
 			if (Array.isArray(p.file_paths)) {
 				for (const fp of p.file_paths) {
 					const abs = path.resolve(String(fp))
+					const st = fs.lstatSync(abs)
+					if (st.isSymbolicLink() || !st.isFile()) {
+						throw new Error(`session.pane.attach only accepts non-symlink regular files: ${abs}`)
+					}
+					if (st.size > MAX_ATTACH_SYNC_TOTAL_BYTES || syncBytesTotal + st.size > MAX_ATTACH_SYNC_TOTAL_BYTES) {
+						throw new Error(`session.pane.attach total file size exceeds 32 MiB limit: ${abs}`)
+					}
+					syncBytesTotal += st.size
 					const data = fs.readFileSync(abs)
 					savedFiles.push(
 						saveAttachment({
 							cwd: r.cwd || '',
 							contentType: '',
-							dataBase64: data.toString('base64'),
+							dataBuffer: data,
 							name: path.basename(abs)
 						})
 					)
@@ -3901,16 +4484,16 @@ export function createControlBus({
 			return { viewers: presence ? presence.snapshotViewers() : [] }
 		}
 		if (method === 'devices.list' && devices) {
-			return { devices: devices.listDevices(), pairing: devices.getActivePairing() }
+			return { devices: devices.listDevices(), pairing: devices.getPairingStatus?.() ?? null }
 		}
 		if (method === 'devices.pair' && devices) {
 			return devices.startPairing()
 		}
 		if (method === 'devices.cancel' && devices) {
-			return { cancelled: devices.cancelPairing(p.id) }
+			return { cancelled: devices.cancelPairing(p) }
 		}
 		if (method === 'devices.rename' && devices) {
-			return { device: devices.renameDevice(p.id, p.label) }
+			return { device: devices.updateDevice(p.id, { name: p.name ?? p.label }) }
 		}
 		if (method === 'devices.revoke' && devices) {
 			return { revoked: devices.revokeDevice(p.id) }
@@ -3918,8 +4501,20 @@ export function createControlBus({
 
 		// ── Per-Agent 0ms Built-in Live Task DAG (`dag.*`) ────────────────────
 		if (method.startsWith('dag.')) {
-			if (method === 'dag.templates') {
-				return { templates: dagStore.listTemplates() }
+			if (method === 'dag.templates' || method === 'dag.search') {
+				return dagStore.searchTemplates({
+					query: p.query ?? p.q ?? '',
+					limit: p.limit ?? 10,
+					offset: p.offset ?? 0,
+					tag: p.tag ?? p.category ?? '',
+					forceSync: Boolean(p.refresh)
+				})
+			}
+			if (method === 'dag.inspect_template' || method === 'dag.template_inspect') {
+				return dagStore.inspectTemplate(p.template || p.id || p.name || '')
+			}
+			if (method === 'dag.delete_template' || method === 'dag.rm_template') {
+				return dagStore.deleteTemplate(p.template || p.id || p.name || '')
 			}
 			if (method === 'dag.list') {
 				const doc = cachedDoc || (await getEnrichedSession())
@@ -4026,12 +4621,39 @@ export function createControlBus({
 			}
 
 			if (method === 'dag.save_template') {
-				const pane = resolveDagPane(p.target || p.seat_id || '')
+				const pane = p.nodes ? null : resolveDagPane(p.target || p.seat_id || '')
 				return dagStore.saveTemplate(p.name || p.template, {
-					seatId: pane.seat_id,
+					seatId: pane ? pane.seat_id : '',
 					title: p.title || '',
 					description: p.description || '',
+					category: p.category || '',
+					tags: p.tags || [],
 					nodes: p.nodes || null
+				})
+			}
+
+			if (method === 'dag.import') {
+				const shouldLoad = p.load !== false
+				const pane = shouldLoad ? resolveDagPane(p.target || p.seat_id || p.dag_id) : null
+				const importMeta = pane
+					? {
+							target: pane.target,
+							workspace_id: pane.workspace_id,
+							agent: agentLabelForPane(pane)
+						}
+					: {}
+				return dagStore.importDag(pane ? pane.seat_id : '', {
+					raw: p.raw ?? p.content ?? p.dag ?? p.json ?? null,
+					filename: p.filename || '',
+					title: p.title || '',
+					description: p.description || '',
+					category: p.category || '',
+					tags: p.tags || [],
+					save_as: p.save_as || p.save || '',
+					load: shouldLoad,
+					merge: Boolean(p.merge),
+					brief: Boolean(p.brief),
+					meta: importMeta
 				})
 			}
 
@@ -4065,6 +4687,8 @@ export function createControlBus({
 					title: p.title || '',
 					merge: Boolean(p.merge),
 					brief: Boolean(p.brief),
+					best: Boolean(p.best || p.search),
+					start: Boolean(p.start),
 					meta
 				})
 			}
@@ -4396,8 +5020,15 @@ export function createControlBus({
 			}
 		}
 
-		// ── Fallback passthrough straight over persistent control.sock ─────────
-		return rpcClient.call(method, p)
+		if (method === 'secret.prompt') {
+			throw new Error('secret.prompt is only permitted over the local Unix bus socket')
+		}
+		if (method === 'secret.status') {
+			return secretPromptStore.status()
+		}
+
+		// ── Fallback passthrough straight over persistent control channel (UDS or TLS 1.3 mTLS) ──
+		return callDaemon(method, p, daemonTimeoutFor(method, p), meshRemote)
 	}
 
 	/**
@@ -4406,29 +5037,89 @@ export function createControlBus({
 	 */
 	function startBusSocket() {
 		const sockPath = process.env.LATTICE_BUS_SOCKET || path.join(runtimeDir, 'bus.sock')
-		busSockActivePath = sockPath
-		try {
-			fs.mkdirSync(path.dirname(sockPath), { recursive: true, mode: 0o700 })
-		} catch {
-			/* ignore */
-		}
-		try {
-			fs.unlinkSync(sockPath)
-		} catch {
-			/* ignore */
+		const mtlsPolicy = resolveMtlsPolicy({
+			runtimeDir,
+			networkSettings: readNetworkSettings()
+		})
+		const staleBusSocks = new Set([sockPath, path.join(runtimeDir, 'bus.sock')].filter(Boolean))
+		for (const stalePath of staleBusSocks) {
+			try {
+				fs.unlinkSync(stalePath)
+			} catch {
+				/* ignore */
+			}
 		}
 
-		const attachSocketHandler = (socket) => {
+		const MAX_BUS_LINE_BYTES = 4 * 1024 * 1024
+		const MAX_TCP_PREAUTH_BYTES = 4096
+		const TCP_PREAUTH_TIMEOUT_MS = 5000
+		const attachSocketHandler = (isUnix) => (socket) => {
 			socket.setNoDelay?.(true)
 			let buf = ''
+			let tcpAuthenticated = isUnix
+			if (!isUnix) {
+				socket.setTimeout(TCP_PREAUTH_TIMEOUT_MS, () => {
+					if (!tcpAuthenticated) socket.destroy()
+				})
+			}
 			socket.on('data', (chunk) => {
 				buf += chunk.toString('utf8')
+				const limit = tcpAuthenticated ? MAX_BUS_LINE_BYTES : MAX_TCP_PREAUTH_BYTES
+				if (buf.length > limit) {
+					socket.destroy()
+					return
+				}
 				let nl
 				while ((nl = buf.indexOf('\n')) !== -1) {
 					const line = buf.slice(0, nl)
 					buf = buf.slice(nl + 1)
 					if (!line.trim()) continue
-					void handleBusLine(socket, line)
+					// Block HTTP-to-TCP cross-protocol smuggling on non-Unix TCP bus sockets immediately!
+					if (!isUnix && !line.trimStart().startsWith('{') && !line.trimStart().startsWith('[')) {
+						socket.destroy()
+						return
+					}
+					if (!tcpAuthenticated) {
+						let authReq
+						try {
+							authReq = JSON.parse(line)
+						} catch {
+							socket.destroy()
+							return
+						}
+						const supplied = String(authReq?.params?.control_token || authReq?.params?.token || '').trim()
+						let expected = String(process.env.LATTICE_BUS_TOKEN || '').trim()
+						if (!expected) {
+							try {
+								expected = fs.readFileSync(path.join(runtimeDir, 'control.token'), 'utf8').trim()
+							} catch {
+								expected = ''
+							}
+						}
+						const a = Buffer.from(supplied, 'utf8')
+						const b = Buffer.from(expected, 'utf8')
+						if (
+							authReq?.method !== 'auth.hello' ||
+							!expected ||
+							a.length !== b.length ||
+							!crypto.timingSafeEqual(a, b)
+						) {
+							if (!socket.destroyed) {
+								socket.write(
+									`${JSON.stringify({ jsonrpc: '2.0', id: authReq?.id ?? null, error: { code: -32001, message: 'TCP bus requires auth.hello with valid control_token' } })}\n`
+								)
+							}
+							socket.destroy()
+							return
+						}
+						tcpAuthenticated = true
+						socket.setTimeout(0)
+						if (!socket.destroyed) {
+							socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: authReq?.id ?? null, result: { authenticated: true } })}\n`)
+						}
+						continue
+					}
+					void handleBusLine(socket, line, { isUnix })
 				}
 			})
 			socket.on('close', () => {
@@ -4439,27 +5130,55 @@ export function createControlBus({
 			})
 		}
 
-		busServer = net.createServer(attachSocketHandler)
-
-		busServer.listen(sockPath, () => {
+		if (mtlsPolicy.required) {
+			// MEDIUM-4: Refuse binding plaintext Unix bus.sock when mTLS is required
+			busSockDisabled = true
+			busSockActivePath = ''
+			busServer = null
+		} else {
+			busSockDisabled = false
+			busSockActivePath = sockPath
 			try {
-				fs.chmodSync(sockPath, 0o600)
+				fs.mkdirSync(path.dirname(sockPath), { recursive: true, mode: 0o700 })
 			} catch {
 				/* ignore */
 			}
-		})
-		busServer.on('error', () => {
-			/* ignore non-fatal socket error */
-		})
+			busServer = net.createServer(attachSocketHandler(true))
+			busServer.listen(sockPath, () => {
+				try {
+					fs.chmodSync(sockPath, 0o600)
+				} catch {
+					/* ignore */
+				}
+			})
+			busServer.on('error', () => {
+				/* ignore non-fatal socket error */
+			})
+		}
 
-		// Optional TCP binding for containers / remote NDJSON clients (`LATTICE_BUS_TCP=127.0.0.1:7331`)
+		// Optional TCP binding for containers (`LATTICE_BUS_TCP=127.0.0.1:7331`) — loopback-only unless explicitly allowed
+		// When mTLS is enabled, upgrade busTcpServer to TLS 1.3 mTLS (fail-closed if certs missing/invalid).
 		const busTcpSpec = String(process.env.LATTICE_BUS_TCP || '').trim()
 		if (busTcpSpec) {
 			const lastColon = busTcpSpec.lastIndexOf(':')
-			const tcpHost = lastColon > 0 ? busTcpSpec.slice(0, lastColon) : '127.0.0.1'
+			const rawTcpHost = lastColon > 0 ? busTcpSpec.slice(0, lastColon) : '127.0.0.1'
 			const tcpPort = lastColon > 0 ? Number(busTcpSpec.slice(lastColon + 1)) : Number(busTcpSpec)
+			const isLoopback = rawTcpHost === '127.0.0.1' || rawTcpHost === '::1' || rawTcpHost === 'localhost'
+			const tcpHost = isLoopback || process.env.LATTICE_BUS_TCP_ALLOW_NON_LOOPBACK === '1' ? rawTcpHost : '127.0.0.1'
 			if (Number.isFinite(tcpPort) && tcpPort > 0) {
-				busTcpServer = net.createServer(attachSocketHandler)
+				if (mtlsPolicy.enabled) {
+					const tlsOpts = buildMtlsServerOptions({
+						tlsDir: mtlsPolicy.tlsDir,
+						role: 'ui',
+						material: mtlsPolicy.material,
+						policy: mtlsPolicy
+					})
+					busTcpServer = tls.createServer(tlsOpts, attachSocketHandler(false))
+					busTcpServer.on('tlsClientError', () => {})
+				} else {
+					busTcpServer = net.createServer(attachSocketHandler(false))
+				}
+				busTcpServer.maxConnections = 128
 				busTcpServer.listen(tcpPort, tcpHost, () => {
 					busTcpActiveAddr = `${tcpHost}:${tcpPort}`
 				})
@@ -4469,6 +5188,7 @@ export function createControlBus({
 		// Kernel inotify (`fs.watch`) on session.json directory: 0% idle CPU, instant push on
 		// external control.sock mutations (falls back to slow stat check only if fs.watch fails).
 		recordCurrentSessionMtime()
+		let externalCheckInFlight = false
 		const checkExternalSessionFile = () => {
 			const hasViewers = Boolean(presence && presence.snapshotViewers().length > 0)
 			const hasActiveWatches = watchStore.snapshotWatches().some((w) => w.status === 'running' || w.status === 'paused')
@@ -4477,20 +5197,27 @@ export function createControlBus({
 				const stat = fs.statSync(defaultSessionFile())
 				if (stat.mtimeMs !== lastSeenSessionMtimeMs) {
 					lastSeenSessionMtimeMs = stat.mtimeMs
-					if (hasViewers) {
-						void publishSessionChange('external_session_change', {})
-					}
-					if (hasActiveWatches) {
-						void getEnrichedSession({ fresh: true, skipProc: true })
-							.then((doc) => {
-								if (doc?.workspaces?.length > 0) {
-									const liveIds = listFlatPanes(doc).map((pn) => pn.seat_id)
-									watchStore.reconcileLiveSeats(liveIds)
-									dagStore.pruneClosedSeats(liveIds)
-								}
-							})
-							.catch(() => {})
-					}
+					if (externalCheckInFlight) return
+					externalCheckInFlight = true
+					void getEnrichedSession({ fresh: true, skipProc: true, trackFingerprint: false })
+						.then((doc) => {
+							const nextFp = sessionStructuralFingerprint(doc)
+							const changed = !lastStructuralFingerprint || nextFp !== lastStructuralFingerprint
+							lastStructuralFingerprint = nextFp
+							if (!changed) return
+							if (hasActiveWatches && doc?.workspaces?.length > 0) {
+								const liveIds = listFlatPanes(doc).map((pn) => pn.seat_id)
+								watchStore.reconcileLiveSeats(liveIds)
+								dagStore.pruneClosedSeats(liveIds)
+							}
+							if (hasViewers) {
+								return publishSessionChange('external_session_change', {}, { prebuiltDoc: doc })
+							}
+						})
+						.catch(() => {})
+						.finally(() => {
+							externalCheckInFlight = false
+						})
 				}
 			} catch {
 				/* ignore */
@@ -4520,10 +5247,10 @@ export function createControlBus({
 				}
 			}
 		}
-		return sockPath
+		return busSockDisabled ? null : sockPath
 	}
 
-	async function handleBusLine(socket, line) {
+	async function handleBusLine(socket, line, { isUnix = true } = {}) {
 		let req
 		try {
 			req = JSON.parse(line)
@@ -4531,15 +5258,35 @@ export function createControlBus({
 			if (!socket.destroyed) {
 				socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'invalid json' } })}\n`)
 			}
+			if (!isUnix) socket.destroy()
 			return
 		}
 
-		// Support JSON-RPC 2.0 batch arrays in one write!
+		// Support JSON-RPC 2.0 batch arrays in one write (capped at 64 ops)!
 		if (Array.isArray(req)) {
+			if (req.length > 64) {
+				if (!socket.destroyed) {
+					socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'batch exceeds maximum of 64 operations' } })}\n`)
+				}
+				return
+			}
 			const out = []
 			const priorResults = []
 			for (const item of req) {
 				const id = item?.id ?? null
+				if (containsForbiddenPolicyMutation(item?.method, item?.params)) {
+					priorResults.push({ error: POLICY_LOCAL_CLI_ONLY_MSG })
+					out.push({
+						jsonrpc: '2.0',
+						id,
+						error: {
+							code: -32003,
+							data: { code: 'POLICY_LOCAL_CLI_ONLY' },
+							message: POLICY_LOCAL_CLI_ONLY_MSG
+						}
+					})
+					continue
+				}
 				try {
 					const subParams = interpolateBatchValue(item?.params || {}, priorResults)
 					const result = await dispatch(item?.method, subParams)
@@ -4556,10 +5303,79 @@ export function createControlBus({
 		}
 
 		const id = req?.id ?? null
+		if (containsForbiddenPolicyMutation(req?.method, req?.params)) {
+			if (!socket.destroyed) {
+				socket.write(
+					`${JSON.stringify({
+						jsonrpc: '2.0',
+						id,
+						error: {
+							code: -32003,
+							data: { code: 'POLICY_LOCAL_CLI_ONLY' },
+							message: POLICY_LOCAL_CLI_ONLY_MSG
+						}
+					})}\n`
+				)
+			}
+			return
+		}
 		if (req?.method === 'events.subscribe') {
 			eventSubscribers.add(socket)
 			if (!socket.destroyed) {
 				socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, result: { subscribed: true, rev: sessionRev } })}\n`)
+			}
+			return
+		}
+
+		if (req?.method === 'secret.prompt') {
+			if (!isUnix) {
+				if (!socket.destroyed) {
+					socket.write(
+						`${JSON.stringify({
+							jsonrpc: '2.0',
+							id,
+							error: { code: -32000, message: 'secret.prompt is only permitted over the local Unix bus socket' }
+						})}\n`
+					)
+				}
+				return
+			}
+			const params = { ...(req?.params || {}) }
+			// Best-effort refresh of cachedDoc when empty so the modal shows workspace/tab/pane provenance
+			if (!cachedDoc) {
+				await getEnrichedSession({ fresh: false, skipProc: true }).catch(() => null)
+			}
+			if (!params.seat_id && !params._caller_seat_id && Number.isInteger(Number(params.caller_pid))) {
+				try {
+					const inferredSeat = findSeatIdForCallerPid(Number(params.caller_pid))
+					if (inferredSeat) params.seat_id = inferredSeat
+				} catch {
+					/* ignore */
+				}
+			}
+			const ac = new AbortController()
+			const onDisconnect = () => ac.abort()
+			socket.once('close', onDisconnect)
+			socket.once('error', onDisconnect)
+			try {
+				const handle = secretPromptStore.request(params, { abortSignal: ac.signal })
+				const result = await handle.promise
+				if (!socket.destroyed) {
+					socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`)
+				}
+			} catch (err) {
+				if (!socket.destroyed) {
+					socket.write(
+						`${JSON.stringify({
+							jsonrpc: '2.0',
+							id,
+							error: { code: -32000, message: err instanceof Error ? err.message : String(err) }
+						})}\n`
+					)
+				}
+			} finally {
+				socket.off('close', onDisconnect)
+				socket.off('error', onDisconnect)
 			}
 			return
 		}
@@ -4618,8 +5434,11 @@ export function createControlBus({
 				/* ignore */
 			}
 		}
+		clearTimeout(ptyBootSweep)
+		clearInterval(ptyIntervalSweep)
 		flushLayoutStateSync()
 		watchStore?.close?.()
+		secretPromptStore.shutdown()
 		rpcClient.close()
 	}
 
@@ -4663,6 +5482,9 @@ export function createControlBus({
 		getWatches: () => watchStore.snapshotWatches(),
 		getWatchKills: () => watchStore.snapshotKills(),
 		isWatchesEnabled: () => watchStore.isGlobalEnabled(),
+		getSecretPrompts: () => secretPromptStore.snapshot(),
+		getSecretPromptStatus: () => secretPromptStore.status(),
+		respondSecretPrompt: (id, payload) => secretPromptStore.respond(id, payload),
 		rpcClient
 	}
 }

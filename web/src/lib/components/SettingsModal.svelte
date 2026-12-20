@@ -13,6 +13,7 @@
 		Keyboard,
 		Laptop,
 		Layers,
+		Lock,
 		MessageSquare,
 		Minus,
 		Palette,
@@ -27,7 +28,9 @@
 		Volume2,
 		X
 	} from 'lucide-svelte';
+	import { untrack } from 'svelte';
 	import HarnessIcon from '$lib/components/HarnessIcon.svelte';
+	import MtlsConnectionSection from '$lib/components/MtlsConnectionSection.svelte';
 	import { lattice } from '$lib/state/lattice.svelte';
 	import {
 		HIGH_USAGE_PERCENT,
@@ -51,6 +54,126 @@
 		latticeSettings,
 		type SettingsPageId
 	} from '$lib/state/settings.svelte';
+	import { formatRecordedChord } from '$lib/shortcuts';
+
+	interface MeshPolicyEntry {
+		key: string;
+		label: string;
+		category: string;
+		group?: string;
+		description: string;
+		enabled: boolean;
+		cli_toggle?: string;
+	}
+
+	interface MeshPolicyNodeOverview {
+		id: string;
+		label: string;
+		name?: string;
+		machine_id?: string | null;
+		kind: 'local' | 'tunnel' | 'relay';
+		via?: string | null;
+		online: boolean;
+		enabled_count: number | null;
+		total_count: number;
+		policy: Record<string, boolean> | null;
+		entries: Array<Partial<MeshPolicyEntry> & { key: string; enabled?: boolean }>;
+		error: string | null;
+	}
+
+	interface MeshPolicyOverviewResponse {
+		ok?: boolean;
+		local_only_mutation?: boolean;
+		nodes?: MeshPolicyNodeOverview[];
+		error?: string;
+	}
+
+	const MESH_POLICY_CATALOG: Array<{
+		key: string;
+		label: string;
+		category: string;
+		description: string;
+	}> = [
+		{
+			key: 'panes_view',
+			label: 'View Panes & Terminals',
+			category: 'Terminals & Panes',
+			description: 'Allow remote mesh peers to view workspaces, tabs, panes, and attach terminal streams'
+		},
+		{
+			key: 'panes_spawn',
+			label: 'Spawn & Manage Panes',
+			category: 'Terminals & Panes',
+			description: 'Allow remote mesh peers to create, split, rename, and close workspaces, tabs, and panes'
+		},
+		{
+			key: 'panes_input',
+			label: 'Send Pane Input & Prompts',
+			category: 'Terminals & Panes',
+			description: 'Allow remote mesh peers to send keystrokes, pastes, agent launches, and pane prompts'
+		},
+		{
+			key: 'files_read',
+			label: 'Read & Download Files',
+			category: 'Files & Workflows',
+			description: 'Allow remote mesh peers to browse directories and download files'
+		},
+		{
+			key: 'files_write',
+			label: 'Upload & Modify Files',
+			category: 'Files & Workflows',
+			description: 'Allow remote mesh peers to upload, modify, or delete files'
+		},
+		{
+			key: 'dags_templates',
+			label: 'DAGs & Templates',
+			category: 'Files & Workflows',
+			description: 'Expose DAG library, saved DAG templates, and pane DAGs to remote mesh peers'
+		},
+		{
+			key: 'queues_expose',
+			label: 'Work Queues',
+			category: 'Automation & Mesh',
+			description: 'Expose work queues (push, pull, ack, nack, stats) to remote mesh peers'
+		},
+		{
+			key: 'messaging_expose',
+			label: 'Agent Messaging',
+			category: 'Automation & Mesh',
+			description: 'Expose durable agent messaging (send, inbox, reply, ack) to remote mesh peers'
+		},
+		{
+			key: 'loops_expose',
+			label: 'Loops & Flows',
+			category: 'Automation & Mesh',
+			description: 'Expose automation loops, watches, schedules, and declarative flows to remote mesh peers'
+		},
+		{
+			key: 'adapters_expose',
+			label: 'Adapters & Webhooks',
+			category: 'Automation & Mesh',
+			description: 'Expose API adapters and inbound webhook status/metadata to remote mesh peers'
+		},
+		{
+			key: 'traces_evals_expose',
+			label: 'Traces, Metrics & Evals',
+			category: 'Observability & Memory',
+			description: 'Expose traces, metrics, usage, datasets, and eval execution to remote mesh peers'
+		},
+		{
+			key: 'memory_expose',
+			label: 'Memory & Transcripts',
+			category: 'Observability & Memory',
+			description: 'Expose semantic memory recall and transcripts to remote mesh peers'
+		}
+	];
+
+	const MESH_POLICY_CATEGORIES = [
+		'Terminals & Panes',
+		'Files & Workflows',
+		'Automation & Mesh',
+		'Observability & Memory'
+	] as const;
 
 	let {
 		open = false,
@@ -94,6 +217,47 @@
 	let usageHosts = $derived(
 		lattice.computers.filter((c) => c.isLocal || c.status === 'connected')
 	);
+	let registeredComputersCount = $derived(Math.max(1, lattice.computers.length));
+	let anyUsageRefreshing = $derived(
+		usageHosts.some((h) => Boolean(lattice.usageRefreshing[h.id]))
+	);
+	let scannedUsageHostsCount = $derived(
+		usageHosts.filter((h) => Boolean(lattice.usageByComputer[h.id])).length
+	);
+
+	function hostsWithHarnessInstalled(harnessId: string) {
+		const target = harnessId.toLowerCase();
+		const matches: Array<{ id: string; label: string; isLocal: boolean; status: string }> = [];
+		for (const comp of lattice.computers) {
+			const rep = lattice.usageByComputer[comp.id];
+			if (!rep) continue;
+			const inInstalled = (rep.installed_harnesses ?? []).some(
+				(h) =>
+					h.installed &&
+					(String(h.harness || '').toLowerCase() === target ||
+						String(h.id || '').toLowerCase() === target)
+			);
+			const inProviders = (rep.providers ?? []).some(
+				(p) =>
+					String(p.harness || '').toLowerCase() === target ||
+					String(p.id || '').toLowerCase() === target
+			);
+			if (inInstalled || inProviders) {
+				matches.push({
+					id: comp.id,
+					label: comp.name || comp.label,
+					isLocal: Boolean(comp.isLocal),
+					status: comp.status || 'connected'
+				});
+			}
+		}
+		return matches;
+	}
+
+	function singleHostDisplayName(): string {
+		const only = lattice.computers[0];
+		return only?.name || only?.label || 'This computer';
+	}
 	let usageTargetCompId = $derived.by(() => {
 		if (usageHostOverride && usageHosts.some((h) => h.id === usageHostOverride)) {
 			return usageHostOverride;
@@ -111,11 +275,20 @@
 	);
 	let usageUpdatedAgo = $derived(formatUpdatedAgo(activeUsageReport?.server_time, usageNow));
 
-	// Keep Usage tab continuously fresh while open (immediately on open/host switch + every 25s)
+	// Actively check installed harnesses & usage across ALL connected machines when viewing agent/usage pages
+	$effect(() => {
+		if (!open) return;
+		if (activePage === 'agents' || activePage === 'permissions' || activePage === 'models') {
+			void untrack(() => lattice.refreshAllConnectedUsage(false));
+		}
+	});
+
+	// Keep Usage tab continuously fresh while open across connected hosts (immediately on open/host switch + every 25s)
 	$effect(() => {
 		if (!open || activePage !== 'usage') return;
 		const compId = usageTargetCompId;
 		usageNow = Date.now();
+		void untrack(() => lattice.refreshAllConnectedUsage(false));
 		const existing = lattice.usageByComputer[compId];
 		const serverTs = existing?.server_time ? Date.parse(existing.server_time) : 0;
 		const isEmpty =
@@ -128,7 +301,7 @@
 		}, 5_000);
 		const poll = setInterval(() => {
 			if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-			void lattice.refreshUsage(compId, false);
+			void lattice.refreshAllConnectedUsage(false);
 		}, 25_000);
 		return () => {
 			clearInterval(tick);
@@ -150,6 +323,8 @@
 	// Network & ports (backed by lattice.networkSettings)
 	let netListenPort = $state(3478);
 	let netRemotePort = $state(3478);
+	let netAutoRemoveEnabled = $state(true);
+	let netAutoRemoveHours = $state(96);
 	let netSaving = $state(false);
 	let netNotice = $state<string | null>(null);
 
@@ -158,6 +333,13 @@
 	let addLabel = $state('');
 	let addTarget = $state('');
 	let addRemotePort = $state(3478);
+	let addMtlsEnabled = $state(false);
+	let addMtlsPort = $state('');
+	let addMtlsServerName = $state('');
+	let addMtlsFingerprint = $state('');
+	let addMtlsCaPem = $state('');
+	let addMtlsCertPem = $state('');
+	let addMtlsKeyPem = $state('');
 	let addBusy = $state(false);
 	let addError = $state<string | null>(null);
 	let showAddForm = $state(false);
@@ -173,6 +355,342 @@
 
 	// Mesh directory
 	let meshInfo = $state<{ self?: { name?: string; machine_id?: string }; machines?: Array<Record<string, unknown>> } | null>(null);
+
+	// Read-only Multi-Node Mesh RBAC Policies inspector (local + direct tunnels + relay peers)
+	let policySelectedNodeId = $state<string>('local');
+	let policyLoading = $state(false);
+	let policyOverviewError = $state<string | null>(null);
+	let policyLastRefreshedAt = $state<number | null>(null);
+	let policyOverviewNodes = $state.raw<MeshPolicyNodeOverview[]>([]);
+	let policyCacheByNode = $state.raw<Record<string, MeshPolicyNodeOverview>>({});
+	let policyRequestSeq = 0;
+
+	function getDisabledFeatureLabels(nodeData: MeshPolicyNodeOverview | null | undefined): string[] {
+		if (!nodeData || !nodeData.online || nodeData.error) return [];
+		const labels: string[] = [];
+		const seen = new Set<string>();
+		const rawPolicy = nodeData.policy;
+		const entriesByKey: Record<string, Partial<MeshPolicyEntry> & { key: string; enabled?: boolean }> =
+			Object.create(null);
+		if (Array.isArray(nodeData.entries)) {
+			for (const entry of nodeData.entries) {
+				if (entry && typeof entry.key === 'string') entriesByKey[entry.key] = entry;
+			}
+		}
+		for (const item of MESH_POLICY_CATALOG) {
+			seen.add(item.key);
+			const fromEntry = entriesByKey[item.key];
+			const enabled =
+				rawPolicy && typeof rawPolicy[item.key] === 'boolean'
+					? rawPolicy[item.key]
+					: typeof fromEntry?.enabled === 'boolean'
+						? fromEntry.enabled
+						: true;
+			if (!enabled) labels.push(fromEntry?.label || item.label);
+		}
+		if (Array.isArray(nodeData.entries)) {
+			for (const extra of nodeData.entries) {
+				if (!extra || typeof extra.key !== 'string' || seen.has(extra.key)) continue;
+				const enabled =
+					rawPolicy && typeof rawPolicy[extra.key] === 'boolean'
+						? rawPolicy[extra.key]
+						: Boolean(extra.enabled);
+				if (!enabled) labels.push(String(extra.label || extra.key));
+			}
+		}
+		return labels;
+	}
+
+	let policyLastRefreshedLabel = $derived(
+		policyLastRefreshedAt
+			? new Date(policyLastRefreshedAt).toLocaleTimeString([], {
+					hour: '2-digit',
+					minute: '2-digit',
+					second: '2-digit'
+				})
+			: null
+	);
+
+	// Reconcile policyNodes live whenever `lattice.computers` OR `policyOverviewNodes` updates!
+	let policyNodes = $derived.by(() => {
+		const overviewById = new Map<string, MeshPolicyNodeOverview>();
+		const overviewByMachineId = new Map<string, MeshPolicyNodeOverview>();
+		for (const n of policyOverviewNodes) {
+			if (!n || typeof n.id !== 'string') continue;
+			overviewById.set(n.id, n);
+			if (n.machine_id) overviewByMachineId.set(n.machine_id, n);
+		}
+
+		const list: Array<{
+			id: string;
+			machineId?: string;
+			label: string;
+			rawLabel: string;
+			isLocal: boolean;
+			kind: 'local' | 'tunnel' | 'relay';
+			online: boolean;
+			enabledCount: number | null;
+			totalCount: number;
+			offCount: number;
+			disabledLabels: string[];
+			status: string;
+			name?: string;
+		}> = [];
+		const usedOverviewIds = new Set<string>();
+
+		const localComp = lattice.computers.find((c) => c.isLocal || c.id === 'local');
+		const localOverview = overviewById.get('local') ?? null;
+		if (localOverview) usedOverviewIds.add(localOverview.id);
+		const localRawLabel =
+			localComp?.label && localComp.label !== 'This computer'
+				? localComp.label
+				: localOverview?.label || 'This Machine';
+		const localTotal = localOverview?.total_count ?? MESH_POLICY_CATALOG.length;
+		const localEnabled = localOverview?.enabled_count ?? null;
+		const localDisabled = getDisabledFeatureLabels(localOverview);
+		list.push({
+			id: 'local',
+			machineId: localComp?.machineId || localOverview?.machine_id,
+			label: `${localRawLabel} (local)`,
+			rawLabel: localRawLabel,
+			isLocal: true,
+			kind: 'local',
+			online: localOverview ? localOverview.online : true,
+			enabledCount: localEnabled,
+			totalCount: localTotal,
+			offCount:
+				localOverview && localOverview.online && localEnabled != null
+					? Math.max(0, localTotal - localEnabled)
+					: localDisabled.length,
+			disabledLabels: localDisabled,
+			status: localComp?.status || (localOverview?.online === false ? 'offline' : 'connected'),
+			name: localComp?.name || localOverview?.name
+		});
+
+		for (const comp of lattice.computers) {
+			if (comp.isLocal || comp.id === 'local') continue;
+			const overview =
+				overviewById.get(comp.id) ??
+				(comp.machineId ? overviewByMachineId.get(comp.machineId) : undefined) ??
+				null;
+			if (overview) usedOverviewIds.add(overview.id);
+			const compLabel = comp.label || overview?.label || comp.name || comp.id;
+			const compOnline = overview ? overview.online && comp.status !== 'offline' : comp.status === 'connected';
+			const totalCount = overview?.total_count ?? MESH_POLICY_CATALOG.length;
+			const enabledCount = compOnline && overview ? overview.enabled_count : null;
+			const disabledLabels = compOnline ? getDisabledFeatureLabels(overview) : [];
+			list.push({
+				id: comp.id,
+				machineId: comp.machineId || overview?.machine_id,
+				label: compLabel,
+				rawLabel: compLabel,
+				isLocal: false,
+				kind: overview?.kind || 'tunnel',
+				online: compOnline,
+				enabledCount,
+				totalCount,
+				offCount:
+					compOnline && enabledCount != null
+						? Math.max(0, totalCount - enabledCount)
+						: disabledLabels.length,
+				disabledLabels,
+				status: comp.status || (compOnline ? 'connected' : 'offline'),
+				name: comp.name || overview?.name
+			});
+		}
+
+		// Append any multi-hop relay peers returned by `/api/policy/overview`
+		for (const n of policyOverviewNodes) {
+			if (!n || usedOverviewIds.has(n.id) || n.kind !== 'relay') continue;
+			const disabledLabels = getDisabledFeatureLabels(n);
+			const totalCount = n.total_count ?? MESH_POLICY_CATALOG.length;
+			list.push({
+				id: n.id,
+				machineId: n.machine_id,
+				label: n.label || n.name || n.id,
+				rawLabel: n.label || n.name || n.id,
+				isLocal: false,
+				kind: 'relay',
+				online: n.online,
+				enabledCount: n.enabled_count,
+				totalCount,
+				offCount:
+					n.online && n.enabled_count != null
+						? Math.max(0, totalCount - n.enabled_count)
+						: disabledLabels.length,
+				disabledLabels,
+				status: n.online ? 'connected' : 'offline',
+				name: n.name
+			});
+		}
+
+		return list;
+	});
+
+	let restrictedMachineCount = $derived(
+		policyNodes.filter((n) => n.online && n.offCount > 0).length
+	);
+
+	let selectedPolicyNode = $derived(
+		policyNodes.find((n) => n.id === policySelectedNodeId) ?? policyNodes[0]
+	);
+
+	// Strictly scoped to the currently selected nodeId so Node A's badges NEVER flash while Node B loads!
+	let selectedPolicyData = $derived(
+		policyCacheByNode[selectedPolicyNode.id] ??
+			(selectedPolicyNode.machineId ? policyCacheByNode[selectedPolicyNode.machineId] : null) ??
+			null
+	);
+
+	let selectedPolicyError = $derived.by(() => {
+		if (selectedPolicyNode && !selectedPolicyNode.online) {
+			return selectedPolicyData?.error || 'Node is offline or unreachable';
+		}
+		if (selectedPolicyData) {
+			if (!selectedPolicyData.online || selectedPolicyData.error) {
+				return selectedPolicyData.error || 'Node is offline or unreachable';
+			}
+			return null;
+		}
+		return policyOverviewError;
+	});
+
+	let resolvedPolicyEntries = $derived.by<MeshPolicyEntry[]>(() => {
+		if (
+			!selectedPolicyNode?.online ||
+			!selectedPolicyData ||
+			!selectedPolicyData.online ||
+			selectedPolicyData.error
+		) {
+			return [];
+		}
+		const rawPolicy = selectedPolicyData.policy;
+		const serverEntries = Array.isArray(selectedPolicyData.entries) ? selectedPolicyData.entries : [];
+		const byKey: Record<string, Partial<MeshPolicyEntry> & { key: string; enabled?: boolean }> =
+			Object.create(null);
+		for (const e of serverEntries) {
+			if (e && typeof e.key === 'string') byKey[e.key] = e;
+		}
+		const seen = new Set<string>();
+		const out: MeshPolicyEntry[] = MESH_POLICY_CATALOG.map((item) => {
+			seen.add(item.key);
+			const fromEntry = byKey[item.key];
+			const enabled =
+				rawPolicy && typeof rawPolicy[item.key] === 'boolean'
+					? rawPolicy[item.key]
+					: typeof fromEntry?.enabled === 'boolean'
+						? fromEntry.enabled
+						: true;
+			return {
+				key: item.key,
+				label: fromEntry?.label || item.label,
+				category: item.category,
+				group: item.category,
+				description: fromEntry?.description || item.description,
+				enabled,
+				cli_toggle: `lattice policy set ${item.key} ${enabled ? 'off' : 'on'}`
+			};
+		});
+		// Append any extra server-returned entries not present in the fallback catalog
+		for (const extra of serverEntries) {
+			if (!extra || typeof extra.key !== 'string' || seen.has(extra.key)) continue;
+			seen.add(extra.key);
+			const enabled =
+				rawPolicy && typeof rawPolicy[extra.key] === 'boolean'
+					? rawPolicy[extra.key]
+					: Boolean(extra.enabled);
+			const category = String(extra.category || extra.group || 'Other');
+			out.push({
+				key: extra.key,
+				label: String(extra.label || extra.key),
+				category,
+				group: category,
+				description: String(extra.description || ''),
+				enabled,
+				cli_toggle: extra.cli_toggle || `lattice policy set ${extra.key} ${enabled ? 'off' : 'on'}`
+			});
+		}
+		return out;
+	});
+
+	let groupedPolicyEntries = $derived.by(() => {
+		const categories: string[] = [...MESH_POLICY_CATEGORIES];
+		for (const entry of resolvedPolicyEntries) {
+			if (!categories.includes(entry.category)) {
+				categories.push(entry.category);
+			}
+		}
+		return categories
+			.map((category) => ({
+				category,
+				entries: resolvedPolicyEntries.filter((e) => e.category === category)
+			}))
+			.filter((section) => section.entries.length > 0);
+	});
+
+	let enabledPolicyCount = $derived(resolvedPolicyEntries.filter((e) => e.enabled).length);
+
+	async function fetchMeshPolicyOverview({ preserveCache = false, force = false } = {}) {
+		if (
+			!force &&
+			policyLastRefreshedAt &&
+			Date.now() - policyLastRefreshedAt < 10_000 &&
+			policyOverviewNodes.length > 0
+		) {
+			return;
+		}
+		const seq = ++policyRequestSeq;
+		policyLoading = true;
+		policyOverviewError = null;
+		if (!preserveCache) {
+			policyCacheByNode = {};
+		}
+		try {
+			const res = await fetch('/api/policy/overview', { cache: 'no-store' });
+			const body = (await res.json().catch(() => ({}))) as MeshPolicyOverviewResponse;
+			if (seq !== policyRequestSeq) return;
+			if (!res.ok || !Array.isArray(body.nodes)) {
+				policyOverviewError = body.error || `Failed to load policies (HTTP ${res.status})`;
+				return;
+			}
+			const nextCache: Record<string, MeshPolicyNodeOverview> = {};
+			for (const node of body.nodes) {
+				if (node && typeof node.id === 'string') {
+					nextCache[node.id] = node;
+					if (node.machine_id && !nextCache[node.machine_id]) {
+						nextCache[node.machine_id] = node;
+					}
+				}
+			}
+			policyOverviewNodes = body.nodes;
+			policyCacheByNode = nextCache;
+			policyLastRefreshedAt = Date.now();
+		} catch (err) {
+			if (seq !== policyRequestSeq) return;
+			policyOverviewError =
+				err instanceof Error ? err.message : 'Unable to reach hub to inspect mesh policies';
+		} finally {
+			if (seq === policyRequestSeq) policyLoading = false;
+		}
+	}
+
+	function selectPolicyNode(nodeId: string) {
+		policySelectedNodeId = nodeId;
+		const matched = policyNodes.find((n) => n.id === nodeId);
+		const hasCached =
+			Boolean(policyCacheByNode[nodeId]) ||
+			Boolean(matched?.machineId && policyCacheByNode[matched.machineId]);
+		if (!hasCached) {
+			void fetchMeshPolicyOverview({ preserveCache: true });
+		}
+	}
+
+	$effect(() => {
+		if (!open || (activePage !== 'mesh-policies' && activePage !== 'environments')) return;
+		untrack(() => {
+			void fetchMeshPolicyOverview({ preserveCache: true });
+		});
+	});
 
 	// Experimental new group name
 	let newGroupName = $state('');
@@ -192,19 +710,13 @@
 					id: 'appearance',
 					label: 'Appearance',
 					keywords:
-						'theme dark light system palette base16 markdown editorial tinted colorful plain font size interface terminal chat density comfortable compact language sidebar rows agents order mono logos working indicator'
-				},
-				{
-					id: 'chat',
-					label: 'Chat',
-					keywords:
-						'conversation default view thinking width collapse work enter sends composer paste artifacts quick replies files panel web links wrap code edit text voice microphone dictation'
+						'theme dark light system palette base16 font size interface terminal density comfortable compact sidebar rows filter peek agents order mono logos status indicators working file size'
 				},
 				{
 					id: 'terminal',
 					label: 'Terminal',
 					keywords:
-						'input mode password wheel scroll speed scrollback predictive echo renderer webgl gpu dom key bar haptics double tap osc 52 clipboard images'
+						'input mode direct line wheel scroll speed scrollback quick replies paste attach long links renderer webgl gpu dom key bar haptics double tap osc 52 clipboard'
 				},
 				{
 					id: 'alerts',
@@ -215,7 +727,7 @@
 				{
 					id: 'shortcuts',
 					label: 'Shortcuts',
-					keywords: 'keyboard keybindings hotkey record command palette sidebar split zoom'
+					keywords: 'keyboard keybindings hotkey record disable command palette sidebar split zoom'
 				}
 			]
 		},
@@ -238,6 +750,12 @@
 					id: 'environments',
 					label: 'PCs & devices',
 					keywords: 'add computer machine remote ssh tailcat peer phone browser pair devices viewers reconnect offline sidebar'
+				},
+				{
+					id: 'mesh-policies',
+					label: 'Mesh Policies',
+					keywords:
+						'mesh policy policies rbac security access control readonly lock panes view spawn input files read write dags templates queues messaging loops adapters webhooks traces evals memory remote peer'
 				}
 			]
 		},
@@ -266,18 +784,67 @@
 		'system-ui'
 	];
 
+	function consumePendingMeshPolicyNode() {
+		try {
+			if (typeof sessionStorage !== 'undefined') {
+				const pendingNode = sessionStorage.getItem('lattice:mesh-policy-node');
+				if (pendingNode) {
+					sessionStorage.removeItem('lattice:mesh-policy-node');
+					policySelectedNodeId = pendingNode;
+				}
+			}
+		} catch {
+			/* ignore storage errors */
+		}
+	}
+
+	let wasOpen = false;
+	let lastInitialPage: SettingsPageId | null = null;
+	$effect(() => {
+		const requestedPage: SettingsPageId = initialPage === 'chat' ? 'terminal' : initialPage;
+		if (!open) {
+			wasOpen = false;
+			lastInitialPage = null;
+			return;
+		}
+		if (!wasOpen) {
+			wasOpen = true;
+			lastInitialPage = requestedPage;
+			activePage = requestedPage;
+			searchQuery = '';
+			consumePendingMeshPolicyNode();
+			untrack(() => {
+				showLightThemes = latticeSettings.effectiveTheme === 'light';
+			});
+			if (typeof performance !== 'undefined') {
+				const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+				if (nav && nav.domContentLoadedEventEnd > 0) {
+					firstPaintMs = Math.round(nav.domContentLoadedEventEnd);
+				}
+			}
+			return;
+		}
+		if (requestedPage !== lastInitialPage) {
+			lastInitialPage = requestedPage;
+			activePage = requestedPage;
+			searchQuery = '';
+			consumePendingMeshPolicyNode();
+		}
+	});
+
 	$effect(() => {
 		if (!open) return;
-		activePage = initialPage;
-		searchQuery = '';
-		showLightThemes = latticeSettings.effectiveTheme === 'light';
-		void loadLiveSettingsData();
-		if (typeof performance !== 'undefined') {
-			const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
-			if (nav && nav.domContentLoadedEventEnd > 0) {
-				firstPaintMs = Math.round(nav.domContentLoadedEventEnd);
+		const onJumpPolicyNode = (ev: Event) => {
+			const detail = (ev as CustomEvent<{ nodeId?: string }>).detail;
+			activePage = 'mesh-policies';
+			searchQuery = '';
+			if (detail?.nodeId) {
+				policySelectedNodeId = detail.nodeId;
 			}
-		}
+			consumePendingMeshPolicyNode();
+		};
+		window.addEventListener('lattice:mesh-policy-select', onJumpPolicyNode);
+		return () => window.removeEventListener('lattice:mesh-policy-select', onJumpPolicyNode);
 	});
 
 	$effect(() => {
@@ -286,20 +853,20 @@
 		if (ns) {
 			netListenPort = ns.listen_port || 3478;
 			netRemotePort = ns.default_remote_port || 3478;
+			netAutoRemoveEnabled = ns.auto_remove_offline_enabled !== false;
+			netAutoRemoveHours = ns.auto_remove_offline_hours || 96;
 			addRemotePort = ns.default_remote_port || 3478;
 		}
 	});
 
-	async function loadLiveSettingsData() {
-		lattice.ensureUsageWarm();
-		void lattice.loadNetworkSettings();
-		void lattice.loadComputers();
+	let alertsLoadedAt = 0;
+	let connectionsLoadedAt = 0;
+
+	async function loadAlertsSettingsData(force = false) {
+		if (!force && alertsLoadedAt > 0 && Date.now() - alertsLoadedAt < 15_000) return;
+		alertsLoadedAt = Date.now();
 		try {
-			const [whRes, tcRes, meshRes] = await Promise.all([
-				fetch('/api/alerts/webhook').catch(() => null),
-				fetch('/api/tailcat/host').catch(() => null),
-				fetch('/api/mesh').catch(() => null)
-			]);
+			const whRes = await fetch('/api/alerts/webhook').catch(() => null);
 			if (whRes?.ok) {
 				const wh = await whRes.json();
 				webhookKind = wh.kind || 'off';
@@ -313,6 +880,21 @@
 						? `Last delivered ${new Date(wh.last_sent_at).toLocaleTimeString()}`
 						: null;
 			}
+		} catch {
+			/* ignore */
+		}
+	}
+
+	async function loadConnectionsSettingsData(force = false) {
+		if (!force && connectionsLoadedAt > 0 && Date.now() - connectionsLoadedAt < 15_000) return;
+		connectionsLoadedAt = Date.now();
+		void lattice.loadNetworkSettings();
+		void lattice.loadComputers();
+		try {
+			const [tcRes, meshRes] = await Promise.all([
+				fetch('/api/tailcat/host').catch(() => null),
+				fetch('/api/mesh').catch(() => null)
+			]);
 			if (tcRes?.ok) {
 				hostTailcat = await tcRes.json();
 			}
@@ -323,6 +905,16 @@
 			/* ignore */
 		}
 	}
+
+	// Lazy per-section data loaders so opening Settings on Slow 4G NEVER fires 8 unrelated API calls!
+	$effect(() => {
+		if (!open) return;
+		if (activePage === 'alerts') {
+			untrack(() => void loadAlertsSettingsData(false));
+		} else if (activePage === 'runtime' || activePage === 'environments') {
+			untrack(() => void loadConnectionsSettingsData(false));
+		}
+	});
 
 	let searchTerms = $derived(
 		searchQuery
@@ -353,17 +945,12 @@
 	let appearanceChangedCount = $derived.by(() => {
 		const d = latticeSettings.data;
 		let n = 0;
-		if (d.autoTabNames !== DEFAULT_SETTINGS.autoTabNames) n++;
-		if (d.sidebarFilter) n++;
+		if (d.sidebarFilter !== DEFAULT_SETTINGS.sidebarFilter) n++;
 		if (d.sidebarPeek) n++;
-		if (d.sidebarContext) n++;
-		if (d.sidebarAgentTree) n++;
-		if (d.sidebarListSwitch) n++;
-		if (d.foldHelpers) n++;
-		if (d.agentMarks !== 'color') n++;
-		if (d.statusIndicators !== 'classic') n++;
+		if (d.agentMarks !== DEFAULT_SETTINGS.agentMarks) n++;
+		if (d.statusIndicators !== DEFAULT_SETTINGS.statusIndicators) n++;
 		if (d.fileFontSize !== DEFAULT_SETTINGS.fileFontSize) n++;
-		if (d.workingStyle !== 'wool') n++;
+		if (d.workingStyle !== DEFAULT_SETTINGS.workingStyle) n++;
 		return n;
 	});
 
@@ -515,14 +1102,8 @@
 			recordingShortcutId = null;
 			return;
 		}
-		if (['Control', 'Meta', 'Shift', 'Alt'].includes(e.key)) return;
-		const parts: string[] = [];
-		if (e.ctrlKey || e.metaKey) parts.push('Mod');
-		if (e.shiftKey) parts.push('Shift');
-		if (e.altKey) parts.push('Alt');
-		const keyName = e.key.length === 1 ? e.key.toUpperCase() : e.key;
-		parts.push(keyName);
-		const chord = parts.join('+');
+		const chord = formatRecordedChord(e);
+		if (!chord) return;
 		latticeSettings.update('shortcutOverrides', {
 			...latticeSettings.data.shortcutOverrides,
 			[recordingShortcutId]: chord
@@ -534,13 +1115,21 @@
 		e.preventDefault();
 		netSaving = true;
 		netNotice = null;
-		const res = await lattice.saveNetworkSettings(netListenPort, netRemotePort);
-		netSaving = false;
-		netNotice = res.ok
-			? res.restartRequired
+		try {
+			const res = await lattice.saveNetworkSettings({
+				listen_port: Number(netListenPort) || 3478,
+				default_remote_port: Number(netRemotePort) || 3478,
+				auto_remove_offline_enabled: netAutoRemoveEnabled,
+				auto_remove_offline_hours: Number(netAutoRemoveHours) || 96
+			});
+			netNotice = res.restart_required
 				? 'Saved. Restart Lattice Web UI to listen on the new port.'
-				: 'Network ports saved.'
-			: res.error || 'Failed to save ports';
+				: 'Network & auto-cleanup settings saved.';
+		} catch (err) {
+			netNotice = err instanceof Error ? err.message : 'Failed to save network settings';
+		} finally {
+			netSaving = false;
+		}
 	}
 
 	async function handleAddComputer(e: Event) {
@@ -552,11 +1141,41 @@
 			addError = 'Label and address are required';
 			return;
 		}
+		const uploadedCount = [addMtlsCaPem, addMtlsCertPem, addMtlsKeyPem].filter((v) => v.trim().length > 0).length;
+		if (addMtlsEnabled && uploadedCount > 0 && uploadedCount < 3) {
+			addError = 'Upload all 3 PEM files (CA, client cert, client key) or clear partial files';
+			return;
+		}
+		const parsedMtlsPort = addMtlsPort.trim() ? Number(addMtlsPort.trim()) : null;
+		if (
+			addMtlsEnabled &&
+			addMtlsPort.trim() &&
+			(!Number.isInteger(parsedMtlsPort) || (parsedMtlsPort as number) < 1024 || (parsedMtlsPort as number) > 65535 || parsedMtlsPort === 22)
+		) {
+			addError = 'mTLS port must be between 1024 and 65535 (not 22)';
+			return;
+		}
 		addBusy = true;
 		try {
-			await lattice.addComputer(addMode, label, target, Number(addRemotePort) || 3478);
+			await lattice.addComputer(addMode, label, target, Number(addRemotePort) || 3478, {
+				mtls: addMtlsEnabled,
+				mtls_port: addMtlsEnabled ? parsedMtlsPort : null,
+				mtls_server_name: addMtlsEnabled && addMtlsServerName.trim() ? addMtlsServerName.trim() : null,
+				mtls_fingerprint: addMtlsEnabled && addMtlsFingerprint.trim() ? addMtlsFingerprint.trim() : null,
+				mtls_certs:
+					addMtlsEnabled && uploadedCount === 3
+						? { ca_pem: addMtlsCaPem, cert_pem: addMtlsCertPem, key_pem: addMtlsKeyPem }
+						: null
+			});
 			addLabel = '';
 			addTarget = '';
+			addMtlsEnabled = false;
+			addMtlsPort = '';
+			addMtlsServerName = '';
+			addMtlsFingerprint = '';
+			addMtlsCaPem = '';
+			addMtlsCertPem = '';
+			addMtlsKeyPem = '';
 			showAddForm = false;
 			void loadLiveSettingsData();
 		} catch (err) {
@@ -586,8 +1205,24 @@
 	function toggleMachineInSidebar(id: string) {
 		const cur = latticeSettings.data.hiddenMachines;
 		const hidden = cur.includes(id);
+		if (!hidden) {
+			const remainingVisible = lattice.computers.filter(
+				(c) => c.id !== id && !cur.includes(c.id)
+			);
+			if (remainingVisible.length === 0) {
+				lattice.showToast('At least one computer must remain visible');
+				return;
+			}
+		}
 		const next = hidden ? cur.filter((x) => x !== id) : [...cur, id];
 		latticeSettings.update('hiddenMachines', next);
+	}
+
+	function toggleUsageProviderVisibility(providerId: string) {
+		const cur = latticeSettings.data.hiddenUsageProviders || [];
+		const hidden = cur.includes(providerId);
+		const next = hidden ? cur.filter((x) => x !== providerId) : [...cur, providerId];
+		latticeSettings.update('hiddenUsageProviders', next);
 	}
 
 	function toggleAlertPc(id: string) {
@@ -704,6 +1339,8 @@
 											<Layers class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
 										{:else if item.id === 'environments'}
 											<Server class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+										{:else if item.id === 'mesh-policies'}
+											<Lock class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
 										{:else if item.id === 'experimental'}
 											<FlaskConical class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
 										{:else}
@@ -869,63 +1506,9 @@
 										</div>
 									{/if}
 								</div>
-
-								<!-- Chat Markdown + Live Preview (matches screenshot!) -->
-								<div class="px-4 py-3">
-									<div class="flex items-center justify-between gap-3">
-										<span class="text-[13px] font-medium text-ink">Chat Markdown</span>
-										<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
-											{#each (['editorial', 'tinted', 'colorful', 'plain'] as const) as ms (ms)}
-												<button
-													type="button"
-													onclick={() => latticeSettings.update('markdownStyle', ms)}
-													data-markdown-style-btn={ms}
-													class="rounded-md px-2.5 py-1 capitalize transition-colors {latticeSettings.data.markdownStyle === ms
-														? 'bg-elevated font-medium text-ink'
-														: 'text-ink-muted hover:text-ink'}"
-												>
-													{ms}
-												</button>
-											{/each}
-										</div>
-									</div>
-									<!-- Live Markdown Sample Box -->
-									<div
-										data-testid="markdown-style-sample"
-										class="mt-3 rounded-lg border border-border-subtle bg-canvas px-4 py-3 text-[13px] leading-relaxed"
-									>
-										<div class="text-[15px] font-semibold text-ink">Sample reply</div>
-										<p class="mt-1 text-ink-muted">
-											A reply with <strong class="font-semibold text-ink">bold</strong>,
-											<em class="italic">italic</em> and
-											<code
-												class="rounded px-1.5 py-0.5 font-mono text-[12px] {latticeSettings.data.markdownStyle === 'plain'
-													? 'bg-transparent text-ink'
-													: latticeSettings.data.markdownStyle === 'colorful'
-														? 'bg-elevated text-sky-400'
-														: 'bg-elevated text-ink'}"
-											>
-												inline code
-											</code>.
-										</p>
-										<ul class="mt-2 list-disc space-y-0.5 pl-5 text-ink-muted">
-											<li>A list item</li>
-											<li>Another item</li>
-										</ul>
-										<blockquote
-											class="mt-2.5 rounded-r border-l-2 py-1.5 pl-3 text-ink-dim {latticeSettings.data.markdownStyle === 'tinted'
-												? 'border-ink-muted bg-elevated/60'
-												: latticeSettings.data.markdownStyle === 'colorful'
-													? 'border-sky-400/70 bg-elevated/50'
-													: 'border-border-strong bg-panel/60'}"
-										>
-											A quoted note
-										</blockquote>
-									</div>
-								</div>
 							</div>
 
-							<!-- Typography Group (exact screenshot rows!) -->
+							<!-- Typography Group -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
 								<div class="flex items-center justify-between gap-4 border-b border-border-subtle px-4 py-2.5">
 									<span class="text-[13px] font-medium text-ink">Interface font size</span>
@@ -958,7 +1541,7 @@
 											onchange={(e) => latticeSettings.update('uiFontFamily', e.currentTarget.value)}
 											class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
 										>
-											<option value="">Default</option>
+											<option value="">Default (Geist)</option>
 											<option value="system-ui">System</option>
 											<option value='"Noto Sans", sans-serif'>Noto Sans</option>
 											<option value="Inter, sans-serif">Inter</option>
@@ -974,7 +1557,7 @@
 									</div>
 								</div>
 
-								<div class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-4 py-2.5">
+								<div class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
 									<span class="text-[13px] font-medium text-ink">Terminal font</span>
 									<div class="flex items-center gap-1.5">
 										<input
@@ -1006,45 +1589,6 @@
 												onclick={() => setTerminalSize(latticeSettings.data.terminalFontSize + 1)}
 												class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
 												aria-label="Increase terminal font size"
-											>
-												<Plus class="h-3.5 w-3.5" />
-											</button>
-										</div>
-									</div>
-								</div>
-
-								<div class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-									<span class="text-[13px] font-medium text-ink">Chat font</span>
-									<div class="flex items-center gap-1.5">
-										<input
-											type="text"
-											value={latticeSettings.data.chatFontFamily}
-											onchange={(e) => latticeSettings.update('chatFontFamily', e.currentTarget.value)}
-											class="h-8 w-44 rounded-lg border border-border-strong bg-canvas px-2.5 font-mono text-[11.5px] text-ink focus:outline-none"
-										/>
-										<button
-											type="button"
-											onclick={() => void openFontBrowser('chat')}
-											class="inline-flex h-8 items-center gap-1 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12px] text-ink-muted hover:bg-hover hover:text-ink"
-										>
-											<Search class="h-3 w-3" />
-											Browse
-										</button>
-										<div class="inline-flex items-center gap-0.5 rounded-lg border border-border-subtle bg-canvas px-1 py-0.5">
-											<button
-												type="button"
-												onclick={() => latticeSettings.update('chatFontSize', Math.max(9, latticeSettings.data.chatFontSize - 1))}
-												class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
-												aria-label="Decrease chat font size"
-											>
-												<Minus class="h-3.5 w-3.5" />
-											</button>
-											<span class="min-w-10 text-center font-mono text-[12px] text-ink">{latticeSettings.data.chatFontSize}px</span>
-											<button
-												type="button"
-												onclick={() => latticeSettings.update('chatFontSize', Math.min(24, latticeSettings.data.chatFontSize + 1))}
-												class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
-												aria-label="Increase chat font size"
 											>
 												<Plus class="h-3.5 w-3.5" />
 											</button>
@@ -1089,9 +1633,9 @@
 								{/if}
 							</div>
 
-							<!-- Density & Language -->
+							<!-- Density -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between gap-4 border-b border-border-subtle px-4 py-2.5">
+								<div class="flex items-center justify-between gap-4 px-4 py-2.5">
 									<span class="text-[13px] font-medium text-ink">Density</span>
 									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
 										{#each (['comfortable', 'compact'] as const) as d (d)}
@@ -1107,20 +1651,6 @@
 											</button>
 										{/each}
 									</div>
-								</div>
-								<div class="flex items-center justify-between gap-4 px-4 py-2.5">
-									<span class="text-[13px] font-medium text-ink">Language</span>
-									<select
-										value={latticeSettings.data.language}
-										onchange={(e) => latticeSettings.update('language', e.currentTarget.value as typeof latticeSettings.data.language)}
-										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
-									>
-										<option value="system">System</option>
-										<option value="en">English</option>
-										<option value="zh">中文</option>
-										<option value="ja">日本語</option>
-										<option value="ko">한국어</option>
-									</select>
 								</div>
 							</div>
 
@@ -1192,13 +1722,8 @@
 								{#if appearanceMoreOpen}
 									<div class="divide-y divide-border-subtle border-t border-border-subtle">
 										{#each ([
-											['autoTabNames', 'Name tabs from the first message'],
 											['sidebarFilter', 'Show sidebar filter box'],
-											['sidebarPeek', 'Show sidebar on hover'],
-											['sidebarContext', 'Show context left on agent rows'],
-											['sidebarAgentTree', 'Show agents nested under workspaces'],
-											['sidebarListSwitch', 'Show All / Workspaces / Agents switcher'],
-											['foldHelpers', 'Fold helper panes under their agent']
+											['sidebarPeek', 'Show sidebar on hover when collapsed']
 										] as const) as [key, label] (key)}
 											<label class="flex cursor-pointer items-center justify-between px-4 py-2.5 text-[12.5px]">
 												<span class="text-ink">{label}</span>
@@ -1206,6 +1731,7 @@
 													type="checkbox"
 													checked={Boolean(latticeSettings.data[key])}
 													onchange={(e) => latticeSettings.update(key, e.currentTarget.checked)}
+													data-setting-toggle={key}
 													class="h-4 w-4 accent-ink"
 												/>
 											</label>
@@ -1217,6 +1743,7 @@
 													<button
 														type="button"
 														onclick={() => latticeSettings.update('agentMarks', v)}
+														data-agent-marks-btn={v}
 														class="rounded-md px-2.5 py-0.5 {latticeSettings.data.agentMarks === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
 													>
 														{l}
@@ -1231,6 +1758,7 @@
 													<button
 														type="button"
 														onclick={() => latticeSettings.update('statusIndicators', v)}
+														data-status-indicators-btn={v}
 														class="rounded-md px-2.5 py-0.5 capitalize {latticeSettings.data.statusIndicators === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
 													>
 														{v}
@@ -1245,6 +1773,7 @@
 													<button
 														type="button"
 														onclick={() => latticeSettings.update('workingStyle', v)}
+														data-working-style-btn={v}
 														class="rounded-md px-2.5 py-0.5 capitalize {latticeSettings.data.workingStyle === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
 													>
 														{v}
@@ -1253,12 +1782,13 @@
 											</div>
 										</div>
 										<div class="flex items-center justify-between px-4 py-2.5 text-[12.5px]">
-											<span class="text-ink">File viewer text size</span>
+											<span class="text-ink">File explorer text size</span>
 											<div class="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-canvas px-1 py-0.5">
 												<button
 													type="button"
 													onclick={() => latticeSettings.update('fileFontSize', Math.max(9, latticeSettings.data.fileFontSize - 1))}
 													class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink"
+													aria-label="Decrease file explorer text size"
 												>
 													<Minus class="h-3 w-3" />
 												</button>
@@ -1267,6 +1797,7 @@
 													type="button"
 													onclick={() => latticeSettings.update('fileFontSize', Math.min(24, latticeSettings.data.fileFontSize + 1))}
 													class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink"
+													aria-label="Increase file explorer text size"
 												>
 													<Plus class="h-3 w-3" />
 												</button>
@@ -1276,95 +1807,83 @@
 								{/if}
 							</div>
 						</div>
-					{:else if activePage === 'chat'}
+					{:else if activePage === 'terminal' || activePage === 'chat'}
 						<div class="flex flex-col gap-4">
 							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
 								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Panes open in</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
-										{#each (['auto', 'chat', 'terminal'] as const) as v (v)}
-											<button
-												type="button"
-												onclick={() => latticeSettings.update('defaultView', v)}
-												class="rounded-md px-2.5 py-1 capitalize {latticeSettings.data.defaultView === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
-											>
-												{v}
-											</button>
-										{/each}
+									<span class="font-medium text-ink">Terminal drawing</span>
+									<select
+										value={latticeSettings.data.terminalRenderer}
+										onchange={(e) => latticeSettings.update('terminalRenderer', e.currentTarget.value as typeof latticeSettings.data.terminalRenderer)}
+										data-terminal-renderer-select
+										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+									>
+										<option value="auto">Auto (GPU WebGL2 with fallback)</option>
+										<option value="webgl2">GPU (WebGL2)</option>
+										<option value="dom">Page text (DOM)</option>
+									</select>
+								</div>
+								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+									<div>
+										<div class="font-medium text-ink">Terminal input mode</div>
+										<div class="text-[11.5px] text-ink-dim">Direct typing into PTY, or a composable input line with history</div>
+									</div>
+									<select
+										value={latticeSettings.data.terminalInputMode}
+										onchange={(e) => latticeSettings.update('terminalInputMode', e.currentTarget.value as 'direct' | 'line')}
+										data-terminal-input-mode-select
+										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+									>
+										<option value="direct">Direct typing</option>
+										<option value="line">Input line</option>
+									</select>
+								</div>
+								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+									<span class="font-medium text-ink">Wheel scroll speed</span>
+									<div class="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-canvas px-1 py-0.5">
+										<button type="button" onclick={() => latticeSettings.update('terminalWheelSpeed', Math.max(1, latticeSettings.data.terminalWheelSpeed - 1))} aria-label="Decrease wheel scroll speed" class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink"><Minus class="h-3.5 w-3.5" /></button>
+										<span class="min-w-9 text-center font-mono text-[12px]" data-wheel-speed-val>{latticeSettings.data.terminalWheelSpeed}×</span>
+										<button type="button" onclick={() => latticeSettings.update('terminalWheelSpeed', Math.min(10, latticeSettings.data.terminalWheelSpeed + 1))} aria-label="Increase wheel scroll speed" class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink"><Plus class="h-3.5 w-3.5" /></button>
 									</div>
 								</div>
 								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Show thinking</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
-										{#each (['hidden', 'folded', 'expanded'] as const) as v (v)}
-											<button
-												type="button"
-												onclick={() => latticeSettings.update('showThinking', v)}
-												class="rounded-md px-2.5 py-1 capitalize {latticeSettings.data.showThinking === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
-											>
-												{v}
-											</button>
+									<span class="font-medium text-ink">Scrollback buffer</span>
+									<select
+										value={latticeSettings.data.terminalScrollbackMb}
+										onchange={(e) => latticeSettings.update('terminalScrollbackMb', Number(e.currentTarget.value) as typeof latticeSettings.data.terminalScrollbackMb)}
+										data-terminal-scrollback-select
+										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+									>
+										{#each ([2, 5, 10, 20, 50] as const) as mb (mb)}
+											<option value={mb}>{mb} MB ({mb * 1000} lines)</option>
 										{/each}
-									</div>
-								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Chat width</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
-										{#each (['narrow', 'default', 'wide', 'full'] as const) as v (v)}
-											<button
-												type="button"
-												onclick={() => latticeSettings.update('chatWidth', v)}
-												class="rounded-md px-2.5 py-1 capitalize {latticeSettings.data.chatWidth === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
-											>
-												{v}
-											</button>
-										{/each}
-									</div>
-								</div>
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Collapse work blocks</span>
-									<input type="checkbox" checked={latticeSettings.data.foldWork} onchange={(e) => latticeSettings.update('foldWork', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
-								</label>
-							</div>
-
-							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Enter sends message</span>
-									<input type="checkbox" checked={latticeSettings.data.enterSends} onchange={(e) => latticeSettings.update('enterSends', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
-								</label>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Composer buttons</span>
-									<div class="flex gap-1.5">
-										<button
-											type="button"
-											onclick={() => latticeSettings.update('composerPasteSend', !latticeSettings.data.composerPasteSend)}
-											class="rounded-full border px-2.5 py-1 text-[11.5px] {latticeSettings.data.composerPasteSend ? 'border-ink bg-elevated text-ink' : 'border-border-subtle text-ink-muted'}"
-										>
-											Paste and send
-										</button>
-										<button
-											type="button"
-											onclick={() => latticeSettings.update('composerArtifacts', !latticeSettings.data.composerArtifacts)}
-											class="rounded-full border px-2.5 py-1 text-[11.5px] {latticeSettings.data.composerArtifacts ? 'border-ink bg-elevated text-ink' : 'border-border-subtle text-ink-muted'}"
-										>
-											Artifacts
-										</button>
-									</div>
+									</select>
 								</div>
 								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
 									<div>
 										<div class="font-medium text-ink">Attach long pastes</div>
 										<div class="text-[11.5px] text-ink-dim">Convert pastes over 1,500 chars or 25 lines to file attachments</div>
 									</div>
-									<input type="checkbox" checked={latticeSettings.data.composerAttachLongPaste} onchange={(e) => latticeSettings.update('composerAttachLongPaste', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
+									<input type="checkbox" checked={latticeSettings.data.composerAttachLongPaste} onchange={(e) => latticeSettings.update('composerAttachLongPaste', e.currentTarget.checked)} data-setting-toggle="composerAttachLongPaste" class="h-4 w-4 accent-ink" />
 								</label>
+								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+									<span class="font-medium text-ink">Mobile key bar layout</span>
+									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
+										{#each ([['lean', 'Lean'], ['full', 'Full']] as const) as [v, l] (v)}
+											<button type="button" onclick={() => latticeSettings.update('keyBarLayout', v)} data-key-bar-layout-btn={v} class="rounded-md px-2.5 py-1 {latticeSettings.data.keyBarLayout === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}">{l}</button>
+										{/each}
+									</div>
+								</div>
 							</div>
 
-							<!-- Quick Replies -->
+							<!-- Quick Replies Bar -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
 								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Show quick replies above composer</span>
-									<input type="checkbox" checked={latticeSettings.data.showQuickReplies} onchange={(e) => latticeSettings.update('showQuickReplies', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
+									<div>
+										<div class="font-medium text-ink">Show quick replies bar</div>
+										<div class="text-[11.5px] text-ink-dim">One-click command &amp; reply chips at the bottom of the active terminal</div>
+									</div>
+									<input type="checkbox" checked={latticeSettings.data.showQuickReplies} onchange={(e) => latticeSettings.update('showQuickReplies', e.currentTarget.checked)} data-setting-toggle="showQuickReplies" class="h-4 w-4 accent-ink" />
 								</label>
 								{#if latticeSettings.data.showQuickReplies}
 									<div class="border-t border-border-subtle px-4 py-3">
@@ -1372,7 +1891,7 @@
 											{#each latticeSettings.data.quickReplies as qr, idx (idx)}
 												<span class="inline-flex items-center gap-1 rounded-full border border-border-strong bg-canvas px-2.5 py-0.5 text-[12px] text-ink">
 													{qr}
-													<button type="button" onclick={() => removeQuickReply(idx)} class="text-ink-dim hover:text-ink" aria-label="Remove">
+													<button type="button" onclick={() => removeQuickReply(idx)} class="text-ink-dim hover:text-ink" aria-label="Remove {qr}">
 														<X class="h-3 w-3" />
 													</button>
 												</span>
@@ -1383,6 +1902,7 @@
 												type="text"
 												bind:value={newQuickReply}
 												placeholder="Add quick reply…"
+												data-quick-reply-input
 												onkeydown={(e) => {
 													if (e.key === 'Enter') {
 														e.preventDefault();
@@ -1406,130 +1926,6 @@
 								{/if}
 							</div>
 
-							<!-- Files & Links & Voice -->
-							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Open files</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
-										{#each ([['popup', 'In a popup'], ['panel', 'Beside the pane']] as const) as [v, l] (v)}
-											<button type="button" onclick={() => latticeSettings.update('fileOpen', v)} class="rounded-md px-2.5 py-1 {latticeSettings.data.fileOpen === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}">{l}</button>
-										{/each}
-									</div>
-								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Web links</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
-										{#each ([['tab', 'New tab'], ['panel', 'In the app']] as const) as [v, l] (v)}
-											<button type="button" onclick={() => latticeSettings.update('webLinks', v)} class="rounded-md px-2.5 py-1 {latticeSettings.data.webLinks === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}">{l}</button>
-										{/each}
-									</div>
-								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Voice input microphone</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
-										{#each (['off', 'auto', 'on'] as const) as v (v)}
-											<button type="button" onclick={() => latticeSettings.update('voiceInput', v)} class="rounded-md px-2.5 py-1 capitalize {latticeSettings.data.voiceInput === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}">{v}</button>
-										{/each}
-									</div>
-								</div>
-							</div>
-
-							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/50">
-								<button type="button" onclick={() => (chatMoreOpen = !chatMoreOpen)} class="flex w-full items-center gap-1.5 px-4 py-2.5 text-[12.5px] font-medium text-ink-muted hover:text-ink">
-									{#if chatMoreOpen}<ChevronDown class="h-3.5 w-3.5" />{:else}<ChevronRight class="h-3.5 w-3.5" />{/if}
-									More settings
-								</button>
-								{#if chatMoreOpen}
-									<div class="divide-y divide-border-subtle border-t border-border-subtle">
-										{#each ([
-											['autoSendQueued', 'Send queued messages automatically'],
-											['wrapCode', 'Wrap long lines in code viewer'],
-											['editTextFiles', 'Allow editing text files in explorer'],
-											['reopenFileOnReturn', 'Reopen open files on return'],
-											['filesPanel', 'Show files panel beside pane'],
-											['reuseExternalLinkTab', 'Reuse browser tab for external links']
-										] as const) as [k, lbl] (k)}
-											<label class="flex cursor-pointer items-center justify-between px-4 py-2.5 text-[12.5px]">
-												<span class="text-ink">{lbl}</span>
-												<input type="checkbox" checked={Boolean(latticeSettings.data[k])} onchange={(e) => latticeSettings.update(k, e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
-											</label>
-										{/each}
-									</div>
-								{/if}
-							</div>
-						</div>
-					{:else if activePage === 'terminal'}
-						<div class="flex flex-col gap-4">
-							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Terminal drawing</span>
-									<select
-										value={latticeSettings.data.terminalRenderer}
-										onchange={(e) => latticeSettings.update('terminalRenderer', e.currentTarget.value as typeof latticeSettings.data.terminalRenderer)}
-										data-terminal-renderer-select
-										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
-									>
-										<option value="auto">Auto (GPU WebGL2 with fallback)</option>
-										<option value="webgl2">GPU (WebGL2)</option>
-										<option value="dom">Page text (DOM)</option>
-									</select>
-								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Terminal input mode</span>
-									<select
-										value={latticeSettings.data.terminalInputMode}
-										onchange={(e) => latticeSettings.update('terminalInputMode', e.currentTarget.value as 'direct' | 'line')}
-										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
-									>
-										<option value="direct">Direct typing</option>
-										<option value="line">Input line</option>
-									</select>
-								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Wheel scroll speed</span>
-									<div class="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-canvas px-1 py-0.5">
-										<button type="button" onclick={() => latticeSettings.update('terminalWheelSpeed', Math.max(1, latticeSettings.data.terminalWheelSpeed - 1))} class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink"><Minus class="h-3.5 w-3.5" /></button>
-										<span class="min-w-9 text-center font-mono text-[12px]">{latticeSettings.data.terminalWheelSpeed}×</span>
-										<button type="button" onclick={() => latticeSettings.update('terminalWheelSpeed', Math.min(10, latticeSettings.data.terminalWheelSpeed + 1))} class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink"><Plus class="h-3.5 w-3.5" /></button>
-									</div>
-								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Scrollback buffer</span>
-									<select
-										value={latticeSettings.data.terminalScrollbackMb}
-										onchange={(e) => latticeSettings.update('terminalScrollbackMb', Number(e.currentTarget.value) as typeof latticeSettings.data.terminalScrollbackMb)}
-										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
-									>
-										{#each ([2, 5, 10, 20, 50] as const) as mb (mb)}
-											<option value={mb}>{mb} MB</option>
-										{/each}
-									</select>
-								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<div>
-										<div class="font-medium text-ink">Predictive echo</div>
-										<div class="text-[11.5px] text-ink-dim">Echo typed characters locally on high-RTT links</div>
-									</div>
-									<select
-										value={latticeSettings.data.predictiveEcho}
-										onchange={(e) => latticeSettings.update('predictiveEcho', e.currentTarget.value as typeof latticeSettings.data.predictiveEcho)}
-										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
-									>
-										<option value="off">Off</option>
-										<option value="auto">Auto (slow link)</option>
-										<option value="always">Always</option>
-									</select>
-								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Mobile key bar layout</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
-										{#each ([['lean', 'Lean'], ['full', 'Basic'], ['custom', 'Custom']] as const) as [v, l] (v)}
-											<button type="button" onclick={() => latticeSettings.update('keyBarLayout', v)} class="rounded-md px-2.5 py-1 {latticeSettings.data.keyBarLayout === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}">{l}</button>
-										{/each}
-									</div>
-								</div>
-							</div>
-
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/50">
 								<button type="button" onclick={() => (terminalMoreOpen = !terminalMoreOpen)} class="flex w-full items-center gap-1.5 px-4 py-2.5 text-[12.5px] font-medium text-ink-muted hover:text-ink">
 									{#if terminalMoreOpen}<ChevronDown class="h-3.5 w-3.5" />{:else}<ChevronRight class="h-3.5 w-3.5" />{/if}
@@ -1539,18 +1935,16 @@
 									<div class="divide-y divide-border-subtle border-t border-border-subtle">
 										{#each ([
 											['paneClipboard', 'Allow clipboard writes from panes (OSC 52)'],
-											['terminalImages', 'Show inline terminal images'],
-											['terminalSecretField', 'Mask password fields on touch keyboards'],
-											['terminalKeyboardOnRequest', "Don't open keyboard when tapping terminal"],
-											['terminalFoldKeyBar', 'Hide key bar in input line'],
-											['terminalAttachButton', 'Show attach button on key bar'],
-											['chatKeyRow', 'Show keys over keyboard in Chat'],
-											['terminalDoubleTapPaste', 'Double-tap terminal to paste'],
+											['reuseExternalLinkTab', 'Reuse browser tab for terminal web links'],
+											['terminalDoubleTapPaste', 'Double-tap terminal to paste (touch)'],
+											['terminalKeyboardOnRequest', "Don't open keyboard when tapping terminal (touch)"],
+											['terminalFoldKeyBar', 'Hide mobile key bar'],
+											['terminalAttachButton', 'Show attach button on mobile key bar'],
 											['keyBarHaptics', 'Vibrate on key bar press']
 										] as const) as [k, lbl] (k)}
 											<label class="flex cursor-pointer items-center justify-between px-4 py-2.5 text-[12.5px]">
 												<span class="text-ink">{lbl}</span>
-												<input type="checkbox" checked={Boolean(latticeSettings.data[k])} onchange={(e) => latticeSettings.update(k, e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
+												<input type="checkbox" checked={Boolean(latticeSettings.data[k])} onchange={(e) => latticeSettings.update(k, e.currentTarget.checked)} data-setting-toggle={k} class="h-4 w-4 accent-ink" />
 											</label>
 										{/each}
 									</div>
@@ -1655,17 +2049,25 @@
 							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
 								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
 									<span class="font-medium text-ink">Also send to</span>
-									<select
-										bind:value={webhookKind}
-										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
-									>
-										<option value="off">Off</option>
-										<option value="ntfy">ntfy</option>
-										<option value="slack">Slack</option>
-										<option value="discord">Discord</option>
-										<option value="telegram">Telegram</option>
-										<option value="json">JSON to any URL</option>
-									</select>
+									<div class="flex items-center gap-2">
+										<select
+											bind:value={webhookKind}
+											onchange={() => {
+												if (webhookKind === 'off' && webhookConfigured) {
+													void saveWebhook();
+												}
+											}}
+											data-webhook-kind-select
+											class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+										>
+											<option value="off">Off</option>
+											<option value="ntfy">ntfy</option>
+											<option value="slack">Slack</option>
+											<option value="discord">Discord</option>
+											<option value="telegram">Telegram</option>
+											<option value="json">JSON to any URL</option>
+										</select>
+									</div>
 								</div>
 								{#if webhookKind !== 'off'}
 									<div class="flex flex-col gap-2.5 px-4 py-3">
@@ -1709,7 +2111,7 @@
 							</div>
 						</div>
 					{:else if activePage === 'shortcuts'}
-						<div class="flex flex-col gap-3">
+						<div class="flex flex-col gap-3" data-recording-shortcut={recordingShortcutId ? 'true' : undefined}>
 							<div class="flex items-center justify-between">
 								<span class="text-[12.5px] text-ink-muted">Click Record and press any key chord (Escape cancels).</span>
 								<button
@@ -1722,16 +2124,17 @@
 							</div>
 							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
 								{#each DEFAULT_SHORTCUTS as sc (sc.id)}
-									{@const bound = latticeSettings.data.shortcutOverrides[sc.id] ?? sc.defaultKey}
+									{@const hasOverride = sc.id in latticeSettings.data.shortcutOverrides}
+									{@const bound = hasOverride ? latticeSettings.data.shortcutOverrides[sc.id] : sc.defaultKey}
 									{@const isRec = recordingShortcutId === sc.id}
-									<div class="flex items-center justify-between gap-3 px-4 py-2 text-[12.5px]">
+									<div class="flex items-center justify-between gap-3 px-4 py-2 text-[12.5px]" data-shortcut-row={sc.id}>
 										<div>
 											<span class="text-ink">{sc.label}</span>
 											<span class="ml-2 text-[10.5px] text-ink-dim">{sc.category}</span>
 										</div>
 										<div class="flex items-center gap-1.5">
-											<kbd class="rounded border border-border-strong bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink">
-												{isRec ? 'Press keys…' : bound}
+											<kbd class="rounded border border-border-strong bg-canvas px-2 py-0.5 font-mono text-[11px] {bound ? 'text-ink' : 'text-ink-dim italic'}">
+												{isRec ? 'Press keys…' : bound || 'Disabled'}
 											</kbd>
 											<button
 												type="button"
@@ -1740,7 +2143,21 @@
 											>
 												{isRec ? 'Cancel' : 'Record'}
 											</button>
-											{#if sc.id in latticeSettings.data.shortcutOverrides}
+											{#if bound !== null}
+												<button
+													type="button"
+													onclick={() => {
+														latticeSettings.update('shortcutOverrides', {
+															...latticeSettings.data.shortcutOverrides,
+															[sc.id]: null
+														});
+													}}
+													class="text-[11px] text-ink-dim hover:text-ink"
+												>
+													Disable
+												</button>
+											{/if}
+											{#if hasOverride}
 												<button
 													type="button"
 													onclick={() => {
@@ -1760,26 +2177,95 @@
 						</div>
 					{:else if activePage === 'agents'}
 						<div class="flex flex-col gap-3">
-							<div class="flex items-center justify-between">
-								<span class="text-[12.5px] text-ink-muted">Coding harnesses available on this host.</span>
+							<div class="flex items-center justify-between gap-2">
+								<span class="text-[12.5px] text-ink-muted" data-agents-scope-subtitle>
+									{#if registeredComputersCount <= 1}
+										Coding harnesses detected on {singleHostDisplayName()}.
+									{:else}
+										Coding harnesses detected across {registeredComputersCount} registered machines.
+									{/if}
+								</span>
 								<button
 									type="button"
-									onclick={() => void lattice.refresh({ silent: true })}
-									class="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-panel px-2.5 py-1 text-[12px] text-ink-muted hover:bg-hover hover:text-ink"
+									disabled={anyUsageRefreshing}
+									onclick={() => {
+										void lattice.refreshAllConnectedUsage(true);
+										void lattice.refresh({ silent: true });
+									}}
+									data-agents-check-again
+									class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border-strong bg-panel px-2.5 py-1 text-[12px] text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-60"
 								>
-									<RefreshCw class="h-3 w-3" />
-									Check again
+									<RefreshCw class="h-3 w-3 {anyUsageRefreshing ? 'animate-spin' : ''}" />
+									{anyUsageRefreshing ? 'Checking…' : 'Check again'}
 								</button>
 							</div>
-							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
+							<div class="divide-y divide-border-subtle overflow-visible rounded-xl border border-border-subtle bg-panel/70">
 								{#each AGENT_HARNESS_CATALOG as h (h.id)}
 									{@const liveCount = lattice.agents.filter((a) => a.harness === h.id).length}
-									<div class="flex items-center justify-between gap-3 px-4 py-3">
-										<div>
-											<div class="flex items-center gap-2 text-[13px] font-medium text-ink">
+									{@const installedHosts = hostsWithHarnessInstalled(h.id)}
+									{@const hasScan = scannedUsageHostsCount > 0}
+									<div class="flex items-center justify-between gap-3 px-4 py-3" data-agent-catalog-row={h.id}>
+										<div class="min-w-0">
+											<div class="flex flex-wrap items-center gap-2 text-[13px] font-medium text-ink">
+												<HarnessIcon harness={h.id as import('$lib/types').UsageHarnessKind} class="h-3.5 w-3.5 shrink-0" />
 												<span>{h.name}</span>
+												{#if installedHosts.length > 0}
+													{#if registeredComputersCount <= 1}
+														<span
+															data-harness-installed-single={h.id}
+															class="inline-flex items-center gap-1 rounded-full border border-border-strong bg-canvas px-2 py-0.5 font-mono text-[10px] text-ink-muted"
+														>
+															<span>installed</span>
+															<span class="text-ink-dim">·</span>
+															<span class="text-ink">{installedHosts[0].label}</span>
+														</span>
+													{:else}
+														<span
+															tabindex="0"
+															role="status"
+															data-harness-installed-multi={h.id}
+															aria-label="Installed on {installedHosts.map((x) => x.label).join(', ')}"
+															title="Installed on: {installedHosts.map((x) => x.label).join(', ')}"
+															class="group relative inline-flex cursor-default items-center gap-1 rounded-full border border-border-strong bg-canvas px-2 py-0.5 font-mono text-[10px] text-ink-muted hover:text-ink focus:outline-none"
+														>
+															{#if installedHosts.length === 1 && installedHosts[0].isLocal}
+																<Laptop class="h-3 w-3 shrink-0" />
+															{:else}
+																<Server class="h-3 w-3 shrink-0" />
+															{/if}
+															{#if installedHosts.length > 1}
+																<span class="tabular-nums">{installedHosts.length}</span>
+															{/if}
+															<span
+																role="tooltip"
+																class="pointer-events-none invisible absolute bottom-full left-1/2 z-40 mb-1.5 w-max max-w-[240px] -translate-x-1/2 rounded-lg border border-border-strong bg-elevated px-2.5 py-1.5 text-left font-sans text-[11px] font-normal text-ink opacity-0 shadow-lg transition-opacity group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100"
+															>
+																<span class="mb-1 block font-mono text-[9.5px] font-semibold tracking-wider text-ink-dim uppercase">
+																	Installed on
+																</span>
+																{#each installedHosts as host (host.id)}
+																	<span class="flex items-center gap-1.5 py-0.5 text-[11px] text-ink">
+																		<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ink"></span>
+																		<span class="truncate">{host.label}</span>
+																	</span>
+																{/each}
+															</span>
+														</span>
+													{/if}
+												{:else if hasScan && !anyUsageRefreshing}
+													<span
+														data-harness-not-found={h.id}
+														class="rounded-full border border-border-subtle bg-canvas/60 px-2 py-0.5 font-mono text-[10px] text-ink-dim"
+													>
+														not found
+													</span>
+												{:else if anyUsageRefreshing}
+													<span class="rounded-full border border-border-subtle bg-canvas/60 px-2 py-0.5 font-mono text-[10px] text-ink-dim">
+														checking…
+													</span>
+												{/if}
 												{#if liveCount > 0}
-													<span class="rounded-full border border-border-strong bg-canvas px-2 py-0.5 font-mono text-[10px] text-ink-muted">
+													<span class="rounded-full border border-border-strong bg-canvas px-2 py-0.5 font-mono text-[10px] text-ink">
 														{liveCount} active
 													</span>
 												{/if}
@@ -1794,7 +2280,7 @@
 												lattice.spawnAgent(h.name, 'agent', h.id as Parameters<typeof lattice.spawnAgent>[2]);
 												onClose();
 											}}
-											class="rounded-lg border border-border-strong bg-canvas px-3 py-1 text-[12px] text-ink hover:bg-hover"
+											class="shrink-0 rounded-lg border border-border-strong bg-canvas px-3 py-1 text-[12px] text-ink hover:bg-hover"
 										>
 											Open tab
 										</button>
@@ -1805,7 +2291,7 @@
 					{:else if activePage === 'permissions'}
 						<div class="flex flex-col gap-3">
 							<div class="flex items-center justify-between gap-2">
-								<span class="text-[12.5px] text-ink-muted">Default approval policy when launching new agent panes.</span>
+								<span class="text-[12.5px] text-ink-muted">Default approval policy when launching new agent panes across connected hosts.</span>
 								{#if confirmSkipAll}
 									<div class="flex items-center gap-1.5">
 										<button
@@ -1837,10 +2323,31 @@
 									</button>
 								{/if}
 							</div>
-							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
+							<div class="divide-y divide-border-subtle overflow-visible rounded-xl border border-border-subtle bg-panel/70">
 								{#each AGENT_HARNESS_CATALOG as h (h.id)}
+									{@const installedHosts = hostsWithHarnessInstalled(h.id)}
 									<div class="flex items-center justify-between gap-4 px-4 py-3 text-[13px]">
-										<span class="font-medium text-ink">{h.name}</span>
+										<div class="flex min-w-0 items-center gap-2">
+											<HarnessIcon harness={h.id as import('$lib/types').UsageHarnessKind} class="h-3.5 w-3.5 shrink-0" />
+											<span class="font-medium text-ink">{h.name}</span>
+											{#if installedHosts.length > 0}
+												{#if registeredComputersCount <= 1}
+													<span class="rounded-full border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[9.5px] text-ink-dim">
+														{installedHosts[0].label}
+													</span>
+												{:else}
+													<span
+														title="Installed on: {installedHosts.map((x) => x.label).join(', ')}"
+														class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[9.5px] text-ink-muted"
+													>
+														<Server class="h-2.5 w-2.5" />
+														{#if installedHosts.length > 1}
+															<span>{installedHosts.length}</span>
+														{/if}
+													</span>
+												{/if}
+											{/if}
+										</div>
 										<select
 											value={latticeSettings.data.agentPermissions[h.id] || 'default'}
 											onchange={(e) =>
@@ -1859,10 +2366,31 @@
 							</div>
 						</div>
 					{:else if activePage === 'models'}
-						<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
+						<div class="divide-y divide-border-subtle overflow-visible rounded-xl border border-border-subtle bg-panel/70">
 							{#each AGENT_HARNESS_CATALOG as h (h.id)}
+								{@const installedHosts = hostsWithHarnessInstalled(h.id)}
 								<div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[13px]">
-									<span class="min-w-28 font-medium text-ink">{h.name}</span>
+									<div class="flex min-w-28 items-center gap-2">
+										<HarnessIcon harness={h.id as import('$lib/types').UsageHarnessKind} class="h-3.5 w-3.5 shrink-0" />
+										<span class="font-medium text-ink">{h.name}</span>
+										{#if installedHosts.length > 0}
+											{#if registeredComputersCount <= 1}
+												<span class="rounded-full border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[9.5px] text-ink-dim">
+													{installedHosts[0].label}
+												</span>
+											{:else}
+												<span
+													title="Installed on: {installedHosts.map((x) => x.label).join(', ')}"
+													class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[9.5px] text-ink-muted"
+												>
+													<Server class="h-2.5 w-2.5" />
+													{#if installedHosts.length > 1}
+														<span>{installedHosts.length}</span>
+													{/if}
+												</span>
+											{/if}
+										{/if}
+									</div>
 									<div class="flex items-center gap-2">
 										<select
 											value={latticeSettings.data.agentModels[h.id] || ''}
@@ -1990,18 +2518,31 @@
 															</span>
 														{/if}
 													</div>
-													{#if prov.account}
-														<span class="min-w-0 truncate font-mono text-[11px] text-ink-dim" title={prov.account}>
-															{prov.account}
-														</span>
-													{/if}
+													<div class="flex shrink-0 items-center gap-2">
+														{#if prov.account}
+															<span class="max-w-[180px] truncate font-mono text-[11px] text-ink-dim" title={prov.account}>
+																{prov.account}
+															</span>
+														{/if}
+														<button
+															type="button"
+															onclick={() => toggleUsageProviderVisibility(prov.id)}
+															data-usage-provider-toggle={prov.id}
+															class="rounded border px-2 py-0.5 text-[10.5px] transition-colors {latticeSettings.data.hiddenUsageProviders.includes(prov.id)
+																? 'border-border-subtle bg-canvas text-ink-dim hover:text-ink'
+																: 'border-border-strong bg-elevated text-ink'}"
+															title={latticeSettings.data.hiddenUsageProviders.includes(prov.id)
+																? 'Hidden in sidebar popover — click to show'
+																: 'Shown in sidebar popover — click to hide'}
+														>
+															{latticeSettings.data.hiddenUsageProviders.includes(prov.id) ? 'Hidden' : 'Shown'}
+														</button>
+													</div>
 												</div>
 
 												{#if prob}
 													<p class="m-0 text-[11.5px] leading-snug {prov.problem === 'expired' || prov.problem === 'failed'
-														? lattice.theme === 'light'
-															? 'text-amber-700'
-															: 'text-amber-400'
+														? 'text-status-warn'
 														: 'text-ink-dim'}">
 														{prob}
 													</p>
@@ -2037,9 +2578,7 @@
 																			class="font-mono text-[11.5px] font-medium tabular-nums {over
 																				? 'text-ink-dim'
 																				: high
-																					? lattice.theme === 'light'
-																						? 'text-amber-700'
-																						: 'text-amber-400'
+																					? 'text-status-warn'
 																					: 'text-ink'}"
 																		>
 																			{valText}
@@ -2059,9 +2598,7 @@
 																		class="h-full rounded-full transition-[width] duration-200 {over
 																			? 'bg-ink-dim/40'
 																			: high
-																				? lattice.theme === 'light'
-																					? 'bg-amber-600'
-																					: 'bg-amber-400'
+																				? 'bg-status-warn'
 																				: 'bg-ink'}"
 																		style="width: {fill > 0 ? `max(4px, ${fill}%)` : '0%'};"
 																	></div>
@@ -2101,7 +2638,7 @@
 										Checking installed coding harnesses &amp; usage…
 									</p>
 								{:else if activeUsageError}
-									<p class="px-4 py-4 text-[12px] {lattice.theme === 'light' ? 'text-amber-700' : 'text-amber-400'}">
+									<p class="px-4 py-4 text-[12px] text-status-warn">
 										{activeUsageError}
 									</p>
 								{:else}
@@ -2129,19 +2666,44 @@
 						</div>
 					{:else if activePage === 'runtime'}
 						<div class="flex flex-col gap-4">
-							<!-- This machine runtime facts -->
-							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
-									<div>
-										<div class="font-medium text-ink">Lattice daemon &amp; host</div>
-										<div class="font-mono text-[11px] text-ink-dim">
-											mesh name: {meshInfo?.self?.name || lattice.computers.find((c) => c.isLocal)?.name || 'local'} · m:w:t:p targeting active
-										</div>
-									</div>
-									<span class="rounded-full border border-border-strong bg-canvas px-2.5 py-0.5 text-[11px] text-ink">
-										In use
+							<!-- Multi-machine daemon runtimes -->
+							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70" data-runtime-machines-list>
+								<div class="flex items-center justify-between px-4 py-2.5 text-[12px] font-medium text-ink-muted">
+									<span>
+										{registeredComputersCount <= 1
+											? 'Lattice daemon runtime'
+											: `Lattice daemon runtimes (${usageHosts.length}/${registeredComputersCount} online)`}
 									</span>
+									<span class="font-mono text-[10.5px] text-ink-dim">m:w:t:p mesh</span>
 								</div>
+								{#each lattice.computers as comp (comp.id)}
+									{@const st = comp.status ?? 'connected'}
+									<div class="flex items-center justify-between gap-3 px-4 py-2.5 text-[13px]">
+										<div class="flex min-w-0 items-center gap-2.5">
+											{#if comp.isLocal}
+												<Laptop class="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+											{:else}
+												<Server class="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+											{/if}
+											<div class="min-w-0">
+												<div class="flex items-center gap-1.5 font-medium text-ink">
+													<span class="truncate">{comp.label}</span>
+													{#if comp.name}
+														<span class="rounded border border-border-subtle bg-canvas px-1.5 py-0.2 font-mono text-[10px] text-ink-dim">
+															{comp.name}
+														</span>
+													{/if}
+												</div>
+												<div class="font-mono text-[11px] text-ink-dim">
+													{comp.mode}{comp.latencyMs != null ? ` · ${comp.latencyMs}ms` : ''}{comp.direct === true ? ' · direct' : comp.direct === false ? ' · DERP' : ''}
+												</div>
+											</div>
+										</div>
+										<span class="shrink-0 rounded-full border border-border-strong bg-canvas px-2.5 py-0.5 font-mono text-[10.5px] {st === 'connected' ? 'text-ink' : 'text-ink-dim'}">
+											{st === 'connected' ? 'Online' : st}
+										</span>
+									</div>
+								{/each}
 								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
 									<span class="font-medium text-ink">Keep the last screen across reconnects</span>
 									<input type="checkbox" checked={latticeSettings.data.restoreLostScreen} onchange={(e) => latticeSettings.update('restoreLostScreen', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
@@ -2196,14 +2758,67 @@
 										/>
 									</label>
 								</div>
+								<div class="border-t border-border-subtle px-4 py-3">
+									<div class="flex items-center justify-between gap-3">
+										<div class="min-w-0">
+											<div class="text-[12.5px] font-medium text-ink">Auto-remove offline computers</div>
+											<div class="text-[11px] text-ink-dim">
+												Automatically remove disconnected computers after a timeout (default 96h). Pinned computers are never removed.
+											</div>
+										</div>
+										<button
+											type="button"
+											role="switch"
+											aria-checked={netAutoRemoveEnabled}
+											data-settings-auto-remove-toggle
+											onclick={() => (netAutoRemoveEnabled = !netAutoRemoveEnabled)}
+											class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors {netAutoRemoveEnabled
+												? 'border-ink bg-ink'
+												: 'border-border-strong bg-canvas'}"
+										>
+											<span
+												class="inline-block h-3.5 w-3.5 rounded-full transition-transform {netAutoRemoveEnabled
+													? 'translate-x-4 bg-canvas'
+													: 'translate-x-0.5 bg-ink-dim'}"
+											></span>
+										</button>
+									</div>
+									{#if netAutoRemoveEnabled}
+										<div class="mt-2.5 flex flex-wrap items-center gap-2">
+											<span class="text-[11.5px] text-ink-muted">Remove after</span>
+											<input
+												type="number"
+												min="1"
+												max="8760"
+												bind:value={netAutoRemoveHours}
+												data-settings-auto-remove-hours
+												class="h-7 w-20 rounded-md border border-border-strong bg-canvas px-2 font-mono text-xs text-ink"
+											/>
+											<span class="text-[11.5px] text-ink-dim">hours offline</span>
+											<div class="ml-auto flex items-center gap-1">
+												{#each [{ label: '24h', h: 24 }, { label: '96h', h: 96 }, { label: '7d', h: 168 }, { label: '30d', h: 720 }] as preset (preset.h)}
+													<button
+														type="button"
+														onclick={() => (netAutoRemoveHours = preset.h)}
+														class="rounded border px-1.5 py-0.5 font-mono text-[10.5px] transition-colors {Number(netAutoRemoveHours) === preset.h
+															? 'border-ink bg-ink text-canvas'
+															: 'border-border-subtle bg-canvas text-ink-muted hover:text-ink'}"
+													>
+														{preset.label}
+													</button>
+												{/each}
+											</div>
+										</div>
+									{/if}
+								</div>
 								<div class="flex items-center justify-between border-t border-border-subtle px-4 py-2.5">
-									<span class="text-[11.5px] text-ink-dim">{netNotice || 'Default port is 3478 on both sides.'}</span>
+									<span class="text-[11.5px] text-ink-dim">{netNotice || 'Default port is 3478 · auto-cleanup default is 96h.'}</span>
 									<button
 										type="submit"
 										disabled={netSaving}
 										class="rounded-lg border border-border-strong bg-elevated px-3 py-1 text-[12px] font-medium text-ink hover:bg-hover disabled:opacity-50"
 									>
-										{netSaving ? 'Saving…' : 'Save ports'}
+										{netSaving ? 'Saving…' : 'Save settings'}
 									</button>
 								</div>
 							</form>
@@ -2312,6 +2927,18 @@
 												class="h-8 rounded-lg border border-border-strong bg-panel px-2.5 font-mono text-xs text-ink focus:outline-none sm:col-span-2"
 											/>
 										</div>
+										<MtlsConnectionSection
+											bind:enabled={addMtlsEnabled}
+											bind:mtlsPort={addMtlsPort}
+											bind:serverName={addMtlsServerName}
+											bind:fingerprint={addMtlsFingerprint}
+											bind:caPem={addMtlsCaPem}
+											bind:certPem={addMtlsCertPem}
+											bind:keyPem={addMtlsKeyPem}
+											machineId={null}
+											isLocal={false}
+											disabled={addBusy}
+										/>
 										<div class="flex items-center justify-between gap-2">
 											<label class="flex items-center gap-2 text-[11.5px] text-ink-muted">
 												<span>Remote port</span>
@@ -2345,6 +2972,14 @@
 								<div class="divide-y divide-border-subtle">
 									{#each lattice.computers as comp (comp.id)}
 										{@const st = comp.status ?? 'connected'}
+										{@const policyNodeId = comp.isLocal ? 'local' : comp.id}
+										{@const cachedPolicy =
+											policyCacheByNode[policyNodeId] ??
+											(comp.machineId ? policyCacheByNode[comp.machineId] : undefined)}
+										{@const compOffCount =
+											cachedPolicy && cachedPolicy.online && cachedPolicy.enabled_count != null
+												? Math.max(0, cachedPolicy.total_count - cachedPolicy.enabled_count)
+												: 0}
 										<div class="flex items-center justify-between gap-3 px-4 py-3">
 											<div class="flex min-w-0 items-center gap-2.5">
 												<!-- Monochrome Ovis-style status indicator -->
@@ -2371,6 +3006,26 @@
 														<span class="rounded border border-border-subtle px-1.5 py-0.2 text-[10px] text-ink-dim uppercase">
 															{comp.mode}
 														</span>
+														{#if comp.mtlsFallbackActive}
+															<span
+																data-computer-mtls-fallback-badge={comp.id}
+																title={comp.mtlsFallbackReason
+																	? `mTLS handshake failed (${comp.mtlsFallbackReason}); safely using primary ${comp.mode === 'ssh' ? 'SSH' : 'Tailcat'} transport`
+																	: `mTLS handshake failed; safely using primary ${comp.mode === 'ssh' ? 'SSH' : 'Tailcat'} transport`}
+																class="inline-flex items-center gap-0.5 rounded border border-status-warn/50 bg-status-warn/15 px-1.5 py-0.2 font-mono text-[9.5px] font-medium text-status-warn"
+															>
+																<Lock class="h-2.5 w-2.5" />
+																mTLS fallback · primary only
+															</span>
+														{:else if comp.mtls}
+															<span
+																data-computer-mtls-badge={comp.id}
+																class="inline-flex items-center gap-0.5 rounded border border-status-ok/40 bg-status-ok/10 px-1.5 py-0.2 font-mono text-[9.5px] font-medium text-status-ok"
+															>
+																<Lock class="h-2.5 w-2.5" />
+																mTLS
+															</span>
+														{/if}
 													</div>
 													<div class="truncate font-mono text-[11px] text-ink-dim">
 														{#if st === 'connected'}
@@ -2385,12 +3040,60 @@
 												{#if !comp.isLocal}
 													<button
 														type="button"
+														data-settings-computer-pin={comp.id}
+														onclick={async () => {
+															const next = !comp.neverAutoRemove;
+															try {
+																await lattice.updateComputerConnection(comp.id, { never_auto_remove: next });
+																lattice.showToast(
+																	next
+																		? `${comp.label}: pinned (never auto-removed)`
+																		: `${comp.label}: auto-remove enabled`
+																);
+															} catch (err) {
+																lattice.showToast(err instanceof Error ? err.message : 'could not update pin');
+															}
+														}}
+														title={comp.neverAutoRemove
+															? 'Pinned: never auto-removed when offline (click to allow auto-cleanup)'
+															: `Auto-removes after ${netAutoRemoveHours}h offline (click to pin permanently)`}
+														class="rounded-md border px-2 py-1 text-[11px] transition-colors {comp.neverAutoRemove
+															? 'border-ink bg-ink text-canvas font-medium'
+															: 'border-border-subtle text-ink-muted hover:bg-hover hover:text-ink'}"
+													>
+														{comp.neverAutoRemove ? 'Pinned' : 'Keep'}
+													</button>
+													<button
+														type="button"
 														onclick={() => void lattice.reconnectMachine(comp.id)}
 														class="rounded-md border border-border-subtle px-2 py-1 text-[11.5px] text-ink-muted hover:bg-hover hover:text-ink"
 													>
 														Reconnect
 													</button>
 												{/if}
+												<button
+													type="button"
+													data-settings-computer-policies={comp.id}
+													onclick={() => {
+														policySelectedNodeId = policyNodeId;
+														activePage = 'mesh-policies';
+													}}
+													class="inline-flex items-center gap-1.5 rounded-md border border-border-subtle px-2 py-1 text-[11.5px] text-ink-muted hover:bg-hover hover:text-ink"
+												>
+													<span>Policies</span>
+													{#if st !== 'offline' && cachedPolicy && cachedPolicy.online && cachedPolicy.enabled_count != null}
+														<span
+															data-settings-computer-policy-badge={comp.id}
+															class="rounded border px-1 py-0.2 font-mono text-[10px] font-medium {compOffCount > 0
+																? 'border-status-warn/50 bg-status-warn/15 text-status-warn'
+																: 'border-border-subtle bg-canvas text-ink-muted'}"
+														>
+															{compOffCount > 0
+																? `${compOffCount} OFF`
+																: `${cachedPolicy.enabled_count}/${cachedPolicy.total_count} ON`}
+														</span>
+													{/if}
+												</button>
 												<button
 													type="button"
 													onclick={() => {
@@ -2421,9 +3124,14 @@
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
 								<div class="flex items-center justify-between px-4 py-3">
 									<div>
-										<div class="text-[13px] font-medium text-ink">Paired devices &amp; active viewers</div>
+										<div class="text-[13px] font-medium text-ink">Paired devices &amp; per-browser settings</div>
 										<div class="text-[11.5px] text-ink-dim">
-											{lattice.viewers.length} active viewer{lattice.viewers.length === 1 ? '' : 's'} · pair phones or remote browsers with a one-time code
+											{lattice.viewers.length} active viewer{lattice.viewers.length === 1 ? '' : 's'} ·
+											{#if lattice.authState?.via === 'device' && lattice.authState?.device}
+												Registered as <span class="font-medium text-ink">{lattice.authState.device.label}</span> (settings stored in DB)
+											{:else}
+												Register each browser so users keep independent DB-backed settings
+											{/if}
 										</div>
 									</div>
 									<button
@@ -2494,69 +3202,312 @@
 								{/if}
 							</div>
 						</div>
+					{:else if activePage === 'mesh-policies'}
+						<div class="flex flex-col gap-4" data-mesh-policies-panel>
+							<!-- Read-only local CLI-only lock banner -->
+							<div
+								class="flex items-start gap-2.5 rounded-xl border border-border-strong bg-panel/80 px-4 py-3"
+								data-mesh-policies-readonly-banner
+							>
+								<Lock class="mt-0.5 h-4 w-4 shrink-0 text-ink-muted" />
+								<div class="min-w-0 text-[12px] leading-relaxed text-ink-muted">
+									<div>
+										<span class="font-medium text-ink">Read-only in Web UI</span> — Policies can only be
+										changed locally on each host via
+										<code class="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink">
+											lattice policy set &lt;feature&gt; on|off
+										</code>.
+									</div>
+									<div class="mt-1 text-[11.5px] text-ink-dim">
+										Controls what remote peers can access <span class="font-medium text-ink">on {selectedPolicyNode?.rawLabel ?? 'each machine'}</span> — outbound access to other machines is unaffected.
+									</div>
+								</div>
+							</div>
+
+							<!-- Inline refresh warning banner (visible even when displaying cached node data!) -->
+							{#if policyOverviewError && selectedPolicyData}
+								<div
+									class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-warn/45 bg-status-warn/12 px-4 py-2.5 text-[12px] text-status-warn"
+									role="alert"
+									data-mesh-policies-stale-warning
+								>
+									<div class="min-w-0 flex-1">
+										<span class="font-medium">Showing cached policies</span> — Refresh failed: {policyOverviewError}
+									</div>
+									<button
+										type="button"
+										onclick={() => void fetchMeshPolicyOverview({ preserveCache: true, force: true })}
+										disabled={policyLoading}
+										class="shrink-0 rounded-md border border-status-warn/45 bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-hover disabled:opacity-50"
+									>
+										Retry
+									</button>
+								</div>
+							{/if}
+
+							<!-- At-a-glance All Machines Summary Matrix + Node Switcher -->
+							<div
+								class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70"
+								data-mesh-policies-summary
+							>
+								<div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-2.5">
+									<div class="flex flex-wrap items-center gap-2">
+										<span class="text-[12.5px] font-medium text-ink">All Machines</span>
+										{#if restrictedMachineCount > 0}
+											<span class="rounded border border-status-warn/50 bg-status-warn/15 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-status-warn">
+												{restrictedMachineCount} restricted
+											</span>
+										{:else if policyLastRefreshedAt}
+											<span class="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink-muted">
+												All open
+											</span>
+										{/if}
+										{#if policyLastRefreshedLabel}
+											<span
+												class="font-mono text-[10.5px] text-ink-dim"
+												data-mesh-policies-last-refreshed
+											>
+												Last refreshed {policyLastRefreshedLabel}
+											</span>
+										{/if}
+									</div>
+									<button
+										type="button"
+										onclick={() => void fetchMeshPolicyOverview({ preserveCache: true, force: true })}
+										disabled={policyLoading}
+										data-mesh-policies-refresh
+										class="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-canvas px-2.5 py-1 text-[11.5px] text-ink hover:bg-hover disabled:opacity-50"
+									>
+										<RefreshCw class="h-3 w-3 {policyLoading ? 'animate-spin' : ''}" />
+										{policyLoading ? 'Refreshing…' : 'Refresh'}
+									</button>
+								</div>
+								<div
+									class="grid grid-cols-1 gap-2 p-3 sm:grid-cols-2"
+									data-mesh-policies-node-switcher
+								>
+									{#each policyNodes as node (node.id)}
+										{@const active = selectedPolicyNode.id === node.id}
+										{@const cached =
+											policyCacheByNode[node.id] ??
+											(node.machineId ? policyCacheByNode[node.machineId] : undefined)}
+										<button
+											type="button"
+											onclick={() => selectPolicyNode(node.id)}
+											data-mesh-policy-node={node.id}
+											class="flex flex-col gap-1.5 rounded-lg border px-3 py-2 text-left transition-colors {active
+												? 'border-ink bg-ink text-canvas'
+												: node.offCount > 0
+													? 'border-status-warn/40 bg-canvas text-ink hover:border-status-warn/70'
+													: 'border-border-subtle bg-canvas text-ink-muted hover:border-border-strong hover:text-ink'}"
+										>
+											<div class="flex w-full items-center justify-between gap-2">
+												<div class="flex min-w-0 items-center gap-1.5 text-[12px]">
+													{#if node.online}
+														<span
+															class="h-1.5 w-1.5 shrink-0 rounded-full {active ? 'bg-canvas' : 'bg-status-ok'}"
+														></span>
+													{:else}
+														<span
+															class="h-1.5 w-1.5 shrink-0 rounded-full border {active
+																? 'border-canvas/70'
+																: 'border-ink-dim'}"
+														></span>
+													{/if}
+													{#if node.isLocal}
+														<Laptop class="h-3.5 w-3.5 shrink-0" />
+													{:else}
+														<Server class="h-3.5 w-3.5 shrink-0" />
+													{/if}
+													<span class="truncate font-medium">{node.label}</span>
+													{#if node.kind === 'relay'}
+														<span
+															class="rounded border px-1 py-0.2 font-mono text-[9.5px] uppercase {active
+																? 'border-canvas/40 text-canvas/90'
+																: 'border-border-subtle text-ink-dim'}"
+														>
+															relay
+														</span>
+													{/if}
+												</div>
+												<div class="flex shrink-0 items-center gap-1">
+													{#if node.online && node.enabledCount != null}
+														{#if node.offCount > 0}
+															<span
+																data-mesh-policy-off-badge={node.id}
+																data-mesh-policy-node-count={node.id}
+																class="rounded border px-1.5 py-0.2 font-mono text-[10px] font-semibold {active
+																	? 'border-canvas/50 bg-canvas/20 text-canvas'
+																	: 'border-status-warn/50 bg-status-warn/15 text-status-warn'}"
+															>
+																{node.offCount} OFF
+															</span>
+														{:else}
+															<span
+																data-mesh-policy-node-count={node.id}
+																class="rounded border px-1.5 py-0.2 font-mono text-[10px] {active
+																	? 'border-canvas/40 bg-canvas/15 text-canvas'
+																	: 'border-border-subtle bg-panel text-ink-muted'}"
+															>
+																{node.enabledCount}/{node.totalCount} ON
+															</span>
+														{/if}
+													{:else if (cached && !cached.online) || !node.online}
+														<span class="font-mono text-[10px] opacity-75">offline</span>
+													{:else}
+														<span class="font-mono text-[10px] opacity-60">…</span>
+													{/if}
+												</div>
+											</div>
+											{#if node.online && node.disabledLabels.length > 0}
+												<div
+													class="truncate text-[10.5px] {active ? 'text-canvas/85' : 'text-status-warn'}"
+													title="Disabled on {node.rawLabel}: {node.disabledLabels.join(', ')}"
+												>
+													OFF: {node.disabledLabels.join(', ')}
+												</div>
+											{:else if node.online && node.enabledCount != null}
+												<div class="text-[10.5px] {active ? 'text-canvas/75' : 'text-ink-dim'}">
+													All {node.totalCount} remote features enabled
+												</div>
+											{:else if !node.online}
+												<div class="text-[10.5px] {active ? 'text-canvas/75' : 'text-ink-dim'}">
+													Unreachable — policies unavailable while offline
+												</div>
+											{/if}
+										</button>
+									{/each}
+								</div>
+							</div>
+
+							<!-- Selected Node Header -->
+							{#if selectedPolicyData && selectedPolicyData.online && !selectedPolicyError}
+								<div class="flex items-center justify-between gap-2 px-1">
+									<div class="flex items-center gap-2 text-[12px] text-ink-muted">
+										<span>Inspecting</span>
+										<span class="font-medium text-ink">{selectedPolicyNode.label}</span>
+									</div>
+									<span class="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink-muted">
+										{enabledPolicyCount}/{resolvedPolicyEntries.length} ON
+									</span>
+								</div>
+							{/if}
+
+							<!-- Policy State: Loading / Offline Error / Grouped Read-Only Policy Cards -->
+							{#if !selectedPolicyData && policyLoading}
+								<div class="flex items-center justify-center gap-2 rounded-xl border border-border-subtle bg-panel/50 px-4 py-10 text-[12.5px] text-ink-muted">
+									<RefreshCw class="h-4 w-4 animate-spin text-ink-dim" />
+									<span>Loading Mesh RBAC policies for {selectedPolicyNode.label}…</span>
+								</div>
+							{:else if selectedPolicyError}
+								<div
+									class="flex flex-col gap-2 rounded-xl border border-border-strong bg-panel/70 px-4 py-4"
+									data-mesh-policies-error
+								>
+									<div class="text-[13px] font-medium text-ink">
+										Unable to inspect {selectedPolicyNode.label}
+									</div>
+									<div class="font-mono text-[11.5px] text-ink-dim">{selectedPolicyError}</div>
+									<div class="pt-1">
+										<button
+											type="button"
+											onclick={() => void fetchMeshPolicyOverview({ preserveCache: true, force: true })}
+											class="rounded-lg border border-border-strong bg-canvas px-3 py-1 text-[12px] text-ink hover:bg-hover"
+										>
+											Retry
+										</button>
+									</div>
+								</div>
+							{:else if selectedPolicyData}
+								{#each groupedPolicyEntries as section (section.category)}
+									<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
+										<div class="border-b border-border-subtle px-4 py-2 text-[11.5px] font-medium tracking-wide text-ink-dim uppercase">
+											{section.category}
+										</div>
+										<div class="divide-y divide-border-subtle">
+											{#each section.entries as entry (entry.key)}
+												{@const cliHint = entry.cli_toggle || `lattice policy set ${entry.key} ${entry.enabled ? 'off' : 'on'}`}
+												<div
+													class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+													data-mesh-policy-row={entry.key}
+												>
+													<div class="min-w-0 flex-1">
+														<div class="flex flex-wrap items-center gap-2">
+															<span class="text-[12.5px] font-medium text-ink">
+																{entry.label}
+															</span>
+															<code class="rounded border border-border-subtle bg-canvas px-1.5 py-0.2 font-mono text-[11px] text-ink-muted">
+																{entry.key}
+															</code>
+															<span
+																data-mesh-policy-badge={entry.key}
+																class="inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wider uppercase {entry.enabled
+																	? 'border-ink bg-ink text-canvas'
+																	: 'border-border-strong bg-canvas text-ink-dim'}"
+															>
+																{entry.enabled ? 'ON' : 'OFF'}
+															</span>
+														</div>
+														<div class="mt-0.5 text-[11.5px] text-ink-dim">
+															{entry.description}
+														</div>
+													</div>
+													<div class="flex shrink-0 flex-wrap items-center gap-1.5">
+														{#if !selectedPolicyNode.isLocal}
+															<span
+																data-mesh-policy-remote-host-badge
+																class="rounded border border-border-strong bg-elevated px-1.5 py-0.5 text-[10.5px] font-medium text-ink"
+															>
+																Run on {selectedPolicyNode.rawLabel}:
+															</span>
+														{/if}
+														<code
+															class="max-w-[230px] truncate rounded border border-border-subtle bg-canvas px-2 py-1 font-mono text-[10.5px] text-ink-muted"
+															title={cliHint}
+														>
+															{cliHint}
+														</code>
+														<button
+															type="button"
+															onclick={() =>
+																copyText(
+																	cliHint,
+																	selectedPolicyNode.isLocal
+																		? `Copied: ${cliHint}`
+																		: `Copied (run on ${selectedPolicyNode.rawLabel}): ${cliHint}`
+																)}
+															title={selectedPolicyNode.isLocal
+																? 'Copy CLI command'
+																: `Copy CLI command to run on ${selectedPolicyNode.rawLabel}`}
+															aria-label="Copy CLI command for {entry.key}"
+															class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-canvas text-ink-dim hover:border-border-strong hover:bg-hover hover:text-ink"
+														>
+															<Copy class="h-3 w-3" />
+														</button>
+													</div>
+												</div>
+											{/each}
+										</div>
+									</div>
+								{/each}
+							{/if}
+						</div>
 					{:else if activePage === 'experimental'}
 						<div class="flex flex-col gap-4">
 							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
 								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
 									<div>
-										<div class="font-medium text-ink">Named agent groups</div>
-										<div class="text-[11.5px] text-ink-dim">Organize sidebar agents into custom named buckets</div>
+										<div class="font-medium text-ink">Lock panes against accidental close</div>
+										<div class="text-[11.5px] text-ink-dim">Adds Lock / Unlock to pane menus and blocks closing locked panes</div>
 									</div>
-									<input type="checkbox" checked={latticeSettings.data.agentNamedGroups} onchange={(e) => latticeSettings.update('agentNamedGroups', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
+									<input type="checkbox" checked={latticeSettings.data.agentLocks} onchange={(e) => latticeSettings.update('agentLocks', e.currentTarget.checked)} data-setting-toggle="agentLocks" class="h-4 w-4 accent-ink" />
 								</label>
-								{#if latticeSettings.data.agentNamedGroups}
-									<div class="px-4 py-2.5">
-										<div class="flex flex-wrap gap-1.5">
-											{#each latticeSettings.data.agentGroupNames as gn, idx (idx)}
-												<span class="inline-flex items-center gap-1 rounded-full border border-border-strong bg-canvas px-2.5 py-0.5 text-[11.5px]">
-													{gn}
-													<button
-														type="button"
-														onclick={() => latticeSettings.update('agentGroupNames', latticeSettings.data.agentGroupNames.filter((_, i) => i !== idx))}
-														class="text-ink-dim hover:text-ink"
-													>
-														<X class="h-3 w-3" />
-													</button>
-												</span>
-											{/each}
-										</div>
-										<div class="mt-2 flex gap-2">
-											<input
-												type="text"
-												bind:value={newGroupName}
-												placeholder="New group name…"
-												class="h-7 flex-1 rounded border border-border-strong bg-canvas px-2 text-xs text-ink"
-											/>
-											<button
-												type="button"
-												onclick={() => {
-													const v = newGroupName.trim();
-													if (!v) return;
-													latticeSettings.update('agentGroupNames', [...latticeSettings.data.agentGroupNames, v]);
-													newGroupName = '';
-												}}
-												class="rounded border border-border-strong bg-elevated px-2.5 text-xs text-ink"
-											>
-												Add
-											</button>
-										</div>
+								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
+									<div>
+										<div class="font-medium text-ink">Codex panes: let Codex select and scroll</div>
+										<div class="text-[11.5px] text-ink-dim">Pass unmodified left-drag straight to Codex; hold Shift+drag for Lattice selection</div>
 									</div>
-								{/if}
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Lock pinned agents</span>
-									<input type="checkbox" checked={latticeSettings.data.agentLocks} onchange={(e) => latticeSettings.update('agentLocks', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
-								</label>
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Codex panes: let Codex select and scroll</span>
-									<input type="checkbox" checked={latticeSettings.data.codexDrag} onchange={(e) => latticeSettings.update('codexDrag', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
-								</label>
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">Side conversations chip (/btw)</span>
-									<input type="checkbox" checked={latticeSettings.data.composerBtw} onchange={(e) => latticeSettings.update('composerBtw', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
-								</label>
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<span class="font-medium text-ink">OpenCode: subagent ends from parent session</span>
-									<input type="checkbox" checked={latticeSettings.data.opencodeParentEnds} onchange={(e) => latticeSettings.update('opencodeParentEnds', e.currentTarget.checked)} class="h-4 w-4 accent-ink" />
+									<input type="checkbox" checked={latticeSettings.data.codexDrag} onchange={(e) => latticeSettings.update('codexDrag', e.currentTarget.checked)} data-setting-toggle="codexDrag" class="h-4 w-4 accent-ink" />
 								</label>
 							</div>
 						</div>
@@ -2586,6 +3537,16 @@
 										</button>
 									{/if}
 								</div>
+							</div>
+							<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+								<span class="font-medium text-ink">Web storage engine</span>
+								<span class="font-mono text-[12px] text-ink-muted" data-about-storage-engine>
+									{#if lattice.storageInfo}
+										Turso {lattice.storageInfo.engine_version || '0.8.4'} (pure Rust · SQLite {lattice.storageInfo.sqlite_version} compat)
+									{:else}
+										Turso (pure Rust embedded SQL)
+									{/if}
+								</span>
 							</div>
 							<div class="flex items-center justify-between px-4 py-3 text-[13px]">
 								<span class="font-medium text-ink">Terminal renderer</span>

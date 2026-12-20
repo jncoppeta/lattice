@@ -107,19 +107,26 @@ function encodeWsText(text) {
 	return out
 }
 
+const MAX_PRESENCE_WS_BYTES = 256 * 1024
+
 function encodeWsControl(opcode, payload = Buffer.alloc(0)) {
-	const out = Buffer.allocUnsafe(2 + payload.length)
+	const safe = payload.length > 125 ? payload.subarray(0, 125) : payload
+	const out = Buffer.allocUnsafe(2 + safe.length)
 	out[0] = 0x80 | opcode
-	out[1] = payload.length
-	payload.copy(out, 2)
+	out[1] = safe.length
+	safe.copy(out, 2)
 	return out
 }
 
 class SimpleWsParser {
-	constructor() {
+	constructor(maxBytes = MAX_PRESENCE_WS_BYTES) {
 		this.buf = Buffer.alloc(0)
+		this.maxBytes = maxBytes
 	}
 	push(chunk) {
+		if (this.buf.length + chunk.length > this.maxBytes) {
+			throw new Error('presence websocket buffer limit exceeded')
+		}
 		this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk])
 		const frames = []
 		while (this.buf.length >= 2) {
@@ -137,6 +144,9 @@ class SimpleWsParser {
 				if (this.buf.length < 10) break
 				len = Number(this.buf.readBigUInt64BE(2))
 				offset = 10
+			}
+			if (len > this.maxBytes || (opcode >= 0x08 && len > 125)) {
+				throw new Error('presence websocket frame too large')
 			}
 			const maskLen = masked ? 4 : 0
 			if (this.buf.length < offset + maskLen + len) break
@@ -159,8 +169,10 @@ export function createPresenceHub({
 	getMachinesCatalog = null,
 	getDags = null,
 	getWatches = null,
+	getSecretPrompts = null,
 	getUsage = null,
 	getBootId = null,
+	getRemotePolicy = null,
 	onBroadcast = null
 } = {}) {
 	/** @type {Map<string, any>} */
@@ -203,6 +215,7 @@ export function createPresenceHub({
 		const others = []
 		for (const c of clients.values()) {
 			if (c.closed || c.socket.destroyed) continue
+			if (c.isRemote) continue
 			if (c.active === false) continue
 			if (excludeSessionId && c.sessionId === excludeSessionId) continue
 			if (excludeDeviceId && excludeDeviceId !== 'local-host' && c.deviceId && c.deviceId === excludeDeviceId) continue
@@ -241,6 +254,35 @@ export function createPresenceHub({
 		return n
 	}
 
+	function isMessageAllowedForClient(client, obj) {
+		if (!client || !client.isRemote) return true
+		const type = obj?.type
+		if (
+			type === 'secret_prompts_update' ||
+			type === 'machines_catalog' ||
+			type === 'machine_states' ||
+			type === 'devices_update'
+		) {
+			return false
+		}
+		const policy = typeof getRemotePolicy === 'function' ? getRemotePolicy() : null
+		if (!policy) return true
+		if (
+			(type === 'session_snapshot' ||
+				type === 'agent_statuses' ||
+				type === 'session_event' ||
+				type === 'presence') &&
+			policy.panes_view === false
+		) {
+			return false
+		}
+		if (type === 'pane_dag_update' && policy.dags_templates === false) return false
+		if (type === 'watches_update' && policy.loops_expose === false) return false
+		if (type === 'usage_update' && policy.traces_evals_expose === false) return false
+		if (type === 'agent_notification' && policy.messaging_expose === false) return false
+		return true
+	}
+
 	function sendTo(client, obj) {
 		if (!client || client.closed || client.socket.destroyed) return
 		try {
@@ -261,6 +303,7 @@ export function createPresenceHub({
 		const frame = encodeWsText(JSON.stringify(obj))
 		for (const c of clients.values()) {
 			if (c.closed || c.socket.destroyed) continue
+			if (!isMessageAllowedForClient(c, obj)) continue
 			try {
 				c.socket.write(frame)
 			} catch {
@@ -324,14 +367,16 @@ export function createPresenceHub({
 		// Targeted focus: every viewer gets the fresh workspace/tab/pane tree,
 		// while ONLY the explicitly targeted viewer session gets `focus` so nobody else's view changes!
 		for (const client of clients.values()) {
-			sendTo(client, {
+			const payload = {
 				type: 'session_snapshot',
 				bootId,
 				rev,
 				doc,
 				event,
 				focus: client.sessionId === focusTarget.sessionId ? focusTarget : null
-			})
+			}
+			if (!isMessageAllowedForClient(client, payload)) continue
+			sendTo(client, payload)
 		}
 	}
 
@@ -347,15 +392,26 @@ export function createPresenceHub({
 		broadcast({ type: 'watches_update', ...payload })
 	}
 
+	function broadcastSecretPrompts(prompts) {
+		broadcast({ type: 'secret_prompts_update', prompts: Array.isArray(prompts) ? prompts : [] })
+	}
+
 	function broadcastUsage(usage) {
 		if (!usage) return
 		broadcast({ type: 'usage_update', usage })
 	}
 
-	function handleUpgrade(req, socket, head, auth) {
+	const MAX_PRESENCE_CLIENTS = 128
+
+	function handleUpgrade(req, socket, head, auth, { isRemote = false } = {}) {
 		const key = req.headers['sec-websocket-key']
 		if (!key) {
 			socket.write('HTTP/1.1 400 Bad Request\r\n\r\n')
+			socket.destroy()
+			return
+		}
+		if (clients.size >= MAX_PRESENCE_CLIENTS) {
+			socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
 			socket.destroy()
 			return
 		}
@@ -407,6 +463,7 @@ export function createPresenceHub({
 			lens: 'terminal',
 			active: true,
 			connectedAt: new Date().toISOString(),
+			isRemote: Boolean(isRemote),
 			socket,
 			closed: false,
 			alive: true,
@@ -443,7 +500,6 @@ export function createPresenceHub({
 		if (devices && auth?.via === 'device' && auth.device?.id) {
 			client.unsubRevoke = devices.onRevoke(auth.device.id, () => {
 				if (client.closed) return
-				client.closed = true
 				try {
 					const reason = Buffer.from('Device access revoked', 'utf8')
 					const body = Buffer.allocUnsafe(2 + reason.length)
@@ -453,6 +509,7 @@ export function createPresenceHub({
 				} catch {
 					/* ignore */
 				}
+				cleanup()
 				socket.destroy()
 			})
 		}
@@ -474,7 +531,15 @@ export function createPresenceHub({
 
 		const parser = new SimpleWsParser()
 		const handleChunk = (chunk) => {
-			for (const frame of parser.push(chunk)) {
+			let frames
+			try {
+				frames = parser.push(chunk)
+			} catch {
+				cleanup()
+				socket.destroy()
+				return
+			}
+			for (const frame of frames) {
 				client.alive = true
 				if (frame.opcode === 0x08) {
 					cleanup()
@@ -494,6 +559,11 @@ export function createPresenceHub({
 				try {
 					const msg = JSON.parse(frame.payload.toString('utf8'))
 					if (msg.type === 'view') {
+						const curRemotePolicy =
+							client.isRemote && typeof getRemotePolicy === 'function' ? getRemotePolicy() : null
+						if (client.isRemote && curRemotePolicy?.panes_view === false) {
+							continue
+						}
 						client.workspaceId = String(msg.workspaceId || '').slice(0, 64)
 						client.tabId = String(msg.tabId || '').slice(0, 64)
 						client.paneId = String(msg.paneId || '').slice(0, 64)
@@ -528,10 +598,23 @@ export function createPresenceHub({
 		}
 
 		socket.on('data', handleChunk)
+		socket.on('end', cleanup)
 		socket.on('close', cleanup)
 		socket.on('error', cleanup)
 
 		// Send assigned self identity + current viewers + current live agent statuses immediately
+		const remotePolicy = client.isRemote && typeof getRemotePolicy === 'function' ? getRemotePolicy() : null
+		const rawMachineStates = typeof getMachineStates === 'function' ? getMachineStates() : {}
+		const safeMachineStates = client.isRemote
+			? rawMachineStates && rawMachineStates.local
+				? { local: rawMachineStates.local }
+				: {}
+			: rawMachineStates
+		const rawMachinesCatalog = typeof getMachinesCatalog === 'function' ? getMachinesCatalog() : null
+		const safeMachinesCatalog =
+			client.isRemote && rawMachinesCatalog
+				? { local: rawMachinesCatalog.local || null, machines: [] }
+				: rawMachinesCatalog
 		sendTo(client, {
 			type: 'hello',
 			bootId: typeof getBootId === 'function' ? getBootId() : null,
@@ -543,13 +626,38 @@ export function createPresenceHub({
 				deviceLabel: client.deviceLabel,
 				deviceKind: client.deviceKind
 			},
-			viewers: snapshotViewers(),
-			statuses: typeof getAgentStatuses === 'function' ? getAgentStatuses() : {},
-			machines: typeof getMachineStates === 'function' ? getMachineStates() : {},
-			machinesCatalog: typeof getMachinesCatalog === 'function' ? getMachinesCatalog() : null,
-			paneDags: typeof getDags === 'function' ? getDags() : {},
-			watches: typeof getWatches === 'function' ? getWatches() : { watches: [], kills: [] },
-			usage: typeof getUsage === 'function' ? getUsage() : null
+			viewers: client.isRemote && remotePolicy?.panes_view === false ? [] : snapshotViewers(),
+			statuses:
+				client.isRemote && remotePolicy?.panes_view === false
+					? {}
+					: typeof getAgentStatuses === 'function'
+						? getAgentStatuses()
+						: {},
+			machines: safeMachineStates,
+			machinesCatalog: safeMachinesCatalog,
+			paneDags:
+				client.isRemote && remotePolicy?.dags_templates === false
+					? {}
+					: typeof getDags === 'function'
+						? getDags()
+						: {},
+			watches:
+				client.isRemote && remotePolicy?.loops_expose === false
+					? { global_enabled: false, watches: [], kills: [] }
+					: typeof getWatches === 'function'
+						? getWatches()
+						: { watches: [], kills: [] },
+			secretPrompts: client.isRemote
+				? []
+				: typeof getSecretPrompts === 'function'
+					? getSecretPrompts()
+					: [],
+			usage:
+				client.isRemote && remotePolicy?.traces_evals_expose === false
+					? null
+					: typeof getUsage === 'function'
+						? getUsage()
+						: null
 		})
 		broadcastPresence()
 
@@ -571,6 +679,7 @@ export function createPresenceHub({
 		broadcastSessionEvent,
 		broadcastDagUpdate,
 		broadcastWatchesUpdate,
+		broadcastSecretPrompts,
 		broadcastUsage
 	}
 }

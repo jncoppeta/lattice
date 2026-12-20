@@ -19,6 +19,7 @@
 		type SpecialKeyName
 	} from '$lib/terminal/keys';
 	import { isVirtualKeyboardOpen } from '$lib/terminal/viewport';
+	import { latticeSettings } from '$lib/state/settings.svelte';
 
 	let {
 		latch,
@@ -57,6 +58,7 @@
 	let heldInputTimer: ReturnType<typeof setTimeout> | null = null;
 
 	function vibrate(ms: number) {
+		if (!latticeSettings.data.keyBarHaptics) return;
 		if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
 			try {
 				navigator.vibrate(ms);
@@ -253,6 +255,7 @@
 	tabindex="-1"
 	class="mobile-key-bar shrink-0 items-center gap-1 border-t border-border-subtle bg-panel/95 px-1.5 py-1.5 backdrop-blur-sm select-none"
 	data-mobile-key-bar
+	data-key-bar-layout={latticeSettings.data.keyBarLayout}
 	oncontextmenu={(e) => e.preventDefault()}
 >
 	<!-- Scrollable keycap row with subtle overflow edge fades -->
@@ -288,41 +291,43 @@
 				data-key="Tab"
 				aria-label={latch.held.shift ? 'Shift Tab' : 'Tab'}
 				class="flex h-9 min-w-10 shrink-0 items-center justify-center rounded-md border px-2 font-mono text-[11px] font-medium active:bg-hover active:text-ink {latch.held.shift
-					? 'border-sky-400/50 bg-sky-500/10 text-sky-200'
+					? 'border-status-info/55 bg-status-info/12 text-status-info'
 					: 'border-border-subtle bg-canvas text-ink-muted'}"
 			>
 				{latch.held.shift ? '⇧Tab' : 'Tab'}
 			</button>
 
-			<!-- Shift: tap once = armed, tap twice = locked, tap again = off -->
-			<button
-				type="button"
-				tabindex="-1"
-				onpointerdown={handleKeyPointerDown}
-				onpointerup={handleKeyPointerEnd}
-				onpointercancel={handleKeyPointerEnd}
-				onmousedown={keepFocus}
-				onclick={() => handleTapModifier('shift')}
-				data-key="Shift"
-				data-latch={latchState(latch, 'shift')}
-				aria-pressed={latch.held.shift}
-				aria-label={latch.locked.shift
-					? 'Shift, locked'
-					: latch.held.shift
-						? 'Shift, armed'
-						: 'Shift'}
-				title="Shift (tap once for next key, tap twice to lock)"
-				class="relative flex h-9 min-w-12 shrink-0 items-center justify-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors {modClasses(
-					'shift'
-				)}"
-			>
-				<span>Shift</span>
-				{#if latch.locked.shift}
-					<Lock class="h-2.5 w-2.5 text-sky-200" />
-				{:else if latch.held.shift}
-					<span class="h-1.5 w-1.5 rounded-full bg-sky-400" aria-hidden="true"></span>
-				{/if}
-			</button>
+			{#if latticeSettings.data.keyBarLayout !== 'lean'}
+				<!-- Shift: tap once = armed, tap twice = locked, tap again = off -->
+				<button
+					type="button"
+					tabindex="-1"
+					onpointerdown={handleKeyPointerDown}
+					onpointerup={handleKeyPointerEnd}
+					onpointercancel={handleKeyPointerEnd}
+					onmousedown={keepFocus}
+					onclick={() => handleTapModifier('shift')}
+					data-key="Shift"
+					data-latch={latchState(latch, 'shift')}
+					aria-pressed={latch.held.shift}
+					aria-label={latch.locked.shift
+						? 'Shift, locked'
+						: latch.held.shift
+							? 'Shift, armed'
+							: 'Shift'}
+					title="Shift (tap once for next key, tap twice to lock)"
+					class="relative flex h-9 min-w-12 shrink-0 items-center justify-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors {modClasses(
+						'shift'
+					)}"
+				>
+					<span>Shift</span>
+					{#if latch.locked.shift}
+						<Lock class="h-2.5 w-2.5 text-canvas" />
+					{:else if latch.held.shift}
+						<span class="h-1.5 w-1.5 rounded-full bg-status-info" aria-hidden="true"></span>
+					{/if}
+				</button>
+			{/if}
 
 			<!-- Ctrl: tap once = armed, tap twice = locked, tap again = off -->
 			<button
@@ -348,37 +353,39 @@
 			>
 				<span>Ctrl</span>
 				{#if latch.locked.ctrl}
-					<Lock class="h-2.5 w-2.5 text-sky-200" />
+					<Lock class="h-2.5 w-2.5 text-canvas" />
 				{:else if latch.held.ctrl}
-					<span class="h-1.5 w-1.5 rounded-full bg-sky-400" aria-hidden="true"></span>
+					<span class="h-1.5 w-1.5 rounded-full bg-status-info" aria-hidden="true"></span>
 				{/if}
 			</button>
 
-			<!-- Alt: tap once = armed, tap twice = locked, tap again = off -->
-			<button
-				type="button"
-				tabindex="-1"
-				onpointerdown={handleKeyPointerDown}
-				onpointerup={handleKeyPointerEnd}
-				onpointercancel={handleKeyPointerEnd}
-				onmousedown={keepFocus}
-				onclick={() => handleTapModifier('alt')}
-				data-key="Alt"
-				data-latch={latchState(latch, 'alt')}
-				aria-pressed={latch.held.alt}
-				aria-label={latch.locked.alt ? 'Alt, locked' : latch.held.alt ? 'Alt, armed' : 'Alt'}
-				title="Alt (tap once for next key, tap twice to lock)"
-				class="relative flex h-9 min-w-10 shrink-0 items-center justify-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors {modClasses(
-					'alt'
-				)}"
-			>
-				<span>Alt</span>
-				{#if latch.locked.alt}
-					<Lock class="h-2.5 w-2.5 text-sky-200" />
-				{:else if latch.held.alt}
-					<span class="h-1.5 w-1.5 rounded-full bg-sky-400" aria-hidden="true"></span>
-				{/if}
-			</button>
+			{#if latticeSettings.data.keyBarLayout !== 'lean'}
+				<!-- Alt: tap once = armed, tap twice = locked, tap again = off -->
+				<button
+					type="button"
+					tabindex="-1"
+					onpointerdown={handleKeyPointerDown}
+					onpointerup={handleKeyPointerEnd}
+					onpointercancel={handleKeyPointerEnd}
+					onmousedown={keepFocus}
+					onclick={() => handleTapModifier('alt')}
+					data-key="Alt"
+					data-latch={latchState(latch, 'alt')}
+					aria-pressed={latch.held.alt}
+					aria-label={latch.locked.alt ? 'Alt, locked' : latch.held.alt ? 'Alt, armed' : 'Alt'}
+					title="Alt (tap once for next key, tap twice to lock)"
+					class="relative flex h-9 min-w-10 shrink-0 items-center justify-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors {modClasses(
+						'alt'
+					)}"
+				>
+					<span>Alt</span>
+					{#if latch.locked.alt}
+						<Lock class="h-2.5 w-2.5 text-canvas" />
+					{:else if latch.held.alt}
+						<span class="h-1.5 w-1.5 rounded-full bg-status-info" aria-hidden="true"></span>
+					{/if}
+				</button>
+			{/if}
 
 			<button
 				type="button"
@@ -502,7 +509,7 @@
 				<span>Paste</span>
 			</button>
 
-			{#if onAttach}
+			{#if onAttach && latticeSettings.data.terminalAttachButton}
 				<button
 					type="button"
 					tabindex="-1"
@@ -555,7 +562,7 @@
 			title={latch.held.shift || latch.held.alt ? 'Shift+Enter (newline)' : 'Enter'}
 			class="flex h-9 min-w-11 shrink-0 items-center justify-center gap-0.5 rounded-md border px-2 font-mono text-[11px] font-medium active:bg-hover {latch.held.shift ||
 			latch.held.alt
-				? 'border-sky-400/70 bg-sky-500/20 text-sky-100'
+				? 'border-status-info/60 bg-status-info/15 text-status-info'
 				: 'border-border-strong bg-elevated text-ink'}"
 		>
 			{#if latch.held.shift || latch.held.alt}

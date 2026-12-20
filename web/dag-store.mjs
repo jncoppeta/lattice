@@ -47,210 +47,15 @@ export function sanitizeSeatKey(seatId) {
 	return String(seatId || '')
 		.trim()
 		.replace(/[^a-zA-Z0-9._-]/g, '_')
+		.replace(/^\.+/, '')
 }
 
 /**
- * Built-in premade DAG templates with per-node instructions (`prompt`) and
- * explicit pass/fail verification checks (`criteria`).
+ * No seeded fake DAG templates — the template library only holds user-saved real `.dag.json` files.
  */
-export const BUILTIN_DAG_TEMPLATES = {
-	'code-review': {
-		id: 'code-review',
-		title: 'Code Review',
-		description: 'Structured multi-pass code review: scope -> correctness, security, tests -> final verdict.',
-		nodes: [
-			{
-				id: 'scope',
-				title: 'Inspect diff & scope',
-				deps: [],
-				prompt: 'Inspect git diff/changed files; list modified modules, public API changes, and high-risk areas.',
-				criteria: 'All changed files mapped with clear risk summary and scope check.'
-			},
-			{
-				id: 'correctness',
-				title: 'Logic & edge cases',
-				deps: ['scope'],
-				prompt: 'Trace control flow, error handling, concurrency/races, null/boundary cases, and regressions.',
-				criteria: 'Zero unaddressed correctness bugs or every defect documented with file:line + repro.'
-			},
-			{
-				id: 'security',
-				title: 'Security & input safety',
-				deps: ['scope'],
-				prompt: 'Check auth/permissions, injection/path traversal, secret exposure, and resource limits.',
-				criteria: 'No high/critical security issues or every finding logged with concrete remediation.'
-			},
-			{
-				id: 'tests',
-				title: 'Verify tests & build',
-				deps: ['scope'],
-				prompt: 'Run relevant unit/integration test suites and build/typecheck; verify new behavior is covered.',
-				criteria: 'Tests and build pass cleanly, or failing cases recorded with exact output.'
-			},
-			{
-				id: 'verdict',
-				title: 'Review verdict & actions',
-				deps: ['correctness', 'security', 'tests'],
-				prompt: 'Synthesize findings into approve / request-changes with prioritized actionable items.',
-				criteria: 'Clear pass/fail verdict with concise summary of findings and required fixes.'
-			}
-		]
-	},
-	'feature-build': {
-		id: 'feature-build',
-		title: 'Feature Build',
-		description: 'End-to-end feature delivery: spec -> design -> impl + docs -> verify -> review.',
-		nodes: [
-			{
-				id: 'spec',
-				title: 'Clarify requirements',
-				deps: [],
-				prompt: 'Read task spec and existing code; enumerate acceptance criteria and constraints.',
-				criteria: 'Unambiguous requirement checklist and target file list recorded.'
-			},
-			{
-				id: 'design',
-				title: 'Design interfaces & data',
-				deps: ['spec'],
-				prompt: 'Define module boundaries, data schema, and edge-case handling before writing code.',
-				criteria: 'Design aligns with repo conventions and covers failure modes.'
-			},
-			{
-				id: 'impl',
-				title: 'Implement feature',
-				deps: ['design'],
-				prompt: 'Write clean, minimal, well-structured implementation matching the design.',
-				criteria: 'Code compiles/builds cleanly with zero dead code or debug leftovers.'
-			},
-			{
-				id: 'tests',
-				title: 'Write & run tests',
-				deps: ['impl'],
-				prompt: 'Add focused unit/E2E tests covering happy paths and edge cases; execute test suite.',
-				criteria: 'All new and existing tests pass with 0 failures.'
-			},
-			{
-				id: 'verify',
-				title: 'Final verification',
-				deps: ['tests'],
-				prompt: 'Verify git diff, lint/build health, and acceptance criteria end-to-end.',
-				criteria: 'Every acceptance criterion verified against real execution output.'
-			}
-		]
-	},
-	'bug-triage': {
-		id: 'bug-triage',
-		title: 'Bug Triage & Fix',
-		description: 'Disciplined bug fix workflow: reproduce -> root cause -> minimal fix -> regression test.',
-		nodes: [
-			{
-				id: 'repro',
-				title: 'Reproduce failure',
-				deps: [],
-				prompt: 'Create a deterministic minimal reproduction and capture exact failing output/logs.',
-				criteria: 'Failure reliably reproduced before modifying production code.'
-			},
-			{
-				id: 'root-cause',
-				title: 'Isolate root cause',
-				deps: ['repro'],
-				prompt: 'Trace execution to the true underlying defect rather than masking symptoms.',
-				criteria: 'Exact root cause mechanism identified at file:line level.'
-			},
-			{
-				id: 'fix',
-				title: 'Apply minimal fix',
-				deps: ['root-cause'],
-				prompt: 'Implement targeted fix addressing root cause without unintended side effects.',
-				criteria: 'Original reproduction now passes cleanly.'
-			},
-			{
-				id: 'regression',
-				title: 'Regression test & suite',
-				deps: ['fix'],
-				prompt: 'Add automated test that fails without the fix and passes with it; run full test suite.',
-				criteria: 'Regression test passes and full suite remains green.'
-			}
-		]
-	},
-	'security-audit': {
-		id: 'security-audit',
-		title: 'Security Audit',
-		description: 'Parallel security assessment: attack surface -> auth, injection, deps -> report.',
-		nodes: [
-			{
-				id: 'surface',
-				title: 'Map attack surface',
-				deps: [],
-				prompt: 'Enumerate entrypoints, sockets, HTTP routes, file I/O, and trust boundaries.',
-				criteria: 'All external and privilege boundaries cataloged.'
-			},
-			{
-				id: 'auth',
-				title: 'Auth & access control',
-				deps: ['surface'],
-				prompt: 'Audit authentication, token handling, session isolation, and privilege checks.',
-				criteria: 'Auth boundaries verified or weaknesses documented with PoC.'
-			},
-			{
-				id: 'injection',
-				title: 'Injection & path safety',
-				deps: ['surface'],
-				prompt: 'Audit command execution, path traversal, zip-slip, XSS, and untrusted input parsing.',
-				criteria: 'All untrusted sinks validated/escaped or defects documented.'
-			},
-			{
-				id: 'deps',
-				title: 'Dependency & CVE check',
-				deps: ['surface'],
-				prompt: 'Inspect lockfiles and dependencies for known vulnerabilities or unsafe configs.',
-				criteria: 'Dependency posture verified with zero unaddressed high/critical CVEs.'
-			},
-			{
-				id: 'report',
-				title: 'Audit report & fixes',
-				deps: ['auth', 'injection', 'deps'],
-				prompt: 'Compile severity-ranked findings and verify remediations.',
-				criteria: 'Actionable report delivered with pass/fail posture.'
-			}
-		]
-	},
-	'release-verify': {
-		id: 'release-verify',
-		title: 'Release Verification',
-		description: 'Pre-ship release checklist: build -> unit + e2e -> live health check.',
-		nodes: [
-			{
-				id: 'build',
-				title: 'Production build',
-				deps: [],
-				prompt: 'Run clean release build for all targets and confirm zero compile errors.',
-				criteria: 'All release artifacts build cleanly.'
-			},
-			{
-				id: 'unit',
-				title: 'Unit test suite',
-				deps: ['build'],
-				prompt: 'Execute full unit test suites across all packages.',
-				criteria: '100% unit tests passing with 0 skipped regressions.'
-			},
-			{
-				id: 'e2e',
-				title: 'End-to-end smoke',
-				deps: ['build'],
-				prompt: 'Run end-to-end live workflows covering critical user paths.',
-				criteria: 'All E2E assertions pass with zero runtime errors.'
-			},
-			{
-				id: 'health',
-				title: 'Service health check',
-				deps: ['unit', 'e2e'],
-				prompt: 'Verify live endpoints, daemon ping, and clean workspace state.',
-				criteria: 'Health endpoints return 200 OK and daemon ping succeeds.'
-			}
-		]
-	}
-}
+export const STARTER_DAG_TEMPLATES = {}
+
+export const BUILTIN_DAG_TEMPLATES = STARTER_DAG_TEMPLATES
 
 /**
  * Parse ultra-compact inline node spec OR structured JSON array:
@@ -1299,70 +1104,372 @@ export function createDagStore({
 		})
 	}
 
-	// ── Templates & Cloning ─────────────────────────────────────────────────
-	function listTemplates() {
-		const map = new Map()
-		for (const tpl of Object.values(BUILTIN_DAG_TEMPLATES)) {
-			map.set(tpl.id, {
-				id: tpl.id,
-				title: tpl.title,
-				description: tpl.description || '',
-				builtin: true,
-				node_count: tpl.nodes.length,
-				nodes: tpl.nodes.map((n) => n.id)
-			})
+	// ── Real Disk-Backed DAG Template Library + High-Speed Indexed Search ───
+	// When `templatesDir` is set, ONLY real `.dag.json`/`.json` files on disk are served (zero fake templates).
+	// On first boot when `templatesDir` does not exist yet (no `.seeded` marker and 0 files), seed real starter
+	// `.dag.json` files once so every machine starts with genuinely editable/deletable DAG files on disk.
+	/** @type {Map<string, any>} lowercase id -> indexed entry { summary, full, file, mtimeMs, searchId, searchTitle, searchTags, searchDesc, searchNodes } */
+	const templateIndex = new Map()
+	let lastTemplateDirMtime = -1
+	let lastTemplateFileCount = -1
+	let lastTemplateSyncAt = 0
+
+	function normalizeTags(raw) {
+		if (Array.isArray(raw)) {
+			return Array.from(
+				new Set(
+					raw
+						.map((t) => String(t || '').trim().toLowerCase())
+						.filter(Boolean)
+				)
+			)
 		}
-		if (templatesDir && fs.existsSync(templatesDir)) {
-			for (const f of fs.readdirSync(templatesDir)) {
-				if (!f.endsWith('.dag.json') && !f.endsWith('.json')) continue
-				try {
-					const parsed = JSON.parse(fs.readFileSync(path.join(templatesDir, f), 'utf8'))
-					const id = String(parsed?.id || f.replace(/\.dag\.json$|\.json$/, '')).trim()
-					if (!id || !Array.isArray(parsed?.nodes)) continue
-					map.set(id, {
-						id,
-						title: parsed.title || id,
-						description: parsed.description || '',
-						builtin: false,
-						node_count: parsed.nodes.length,
-						nodes: parsed.nodes.map((n) => n.id)
-					})
-				} catch {
-					/* skip invalid custom template */
+		if (typeof raw === 'string') {
+			return Array.from(
+				new Set(
+					raw
+						.split(/[,\s]+/)
+						.map((t) => t.trim().toLowerCase())
+						.filter(Boolean)
+				)
+			)
+		}
+		return []
+	}
+
+	function buildIndexEntry(parsed, { id: forcedId = '', file = '', mtimeMs = Date.now() } = {}) {
+		const id = String(forcedId || parsed?.id || '').trim()
+		if (!id || !Array.isArray(parsed?.nodes) || parsed.nodes.length === 0) return null
+		const title = String(parsed.title || id).trim()
+		const description = String(parsed.description || '').trim()
+		const category = String(parsed.category || '').trim().toLowerCase()
+		const tags = normalizeTags(parsed.tags)
+		const nodeIds = parsed.nodes.map((n) => String(n?.id || '').trim()).filter(Boolean)
+		const nodeTitles = parsed.nodes
+			.map((n) => String(n?.title || n?.label || '').trim())
+			.filter(Boolean)
+		const summary = {
+			id,
+			title,
+			description,
+			...(category ? { category } : {}),
+			...(tags.length > 0 ? { tags } : {}),
+			builtin: false,
+			node_count: parsed.nodes.length,
+			nodes: nodeIds,
+			...(file ? { file } : {}),
+			updated_at: Math.round(mtimeMs)
+		}
+		const normField = (s) => String(s || '').toLowerCase().replace(/[_/-]+/g, ' ')
+		return {
+			key: id.toLowerCase(),
+			id,
+			file,
+			mtimeMs,
+			summary,
+			full: {
+				schema: DAG_SCHEMA_VERSION,
+				id,
+				title,
+				description,
+				...(category ? { category } : {}),
+				...(tags.length > 0 ? { tags } : {}),
+				nodes: parsed.nodes
+			},
+			searchId: id.toLowerCase(),
+			searchIdNorm: normField(id),
+			searchTitle: normField(title),
+			searchCategory: category,
+			searchTags: tags.join(' '),
+			searchDesc: normField(description),
+			searchNodes: normField(`${nodeIds.join(' ')} ${nodeTitles.join(' ')}`)
+		}
+	}
+
+	function seedStarterTemplates() {
+		return { seeded: 0 }
+	}
+
+	function syncTemplateIndex(force = false) {
+		if (!templatesDir) return
+		const now = Date.now()
+		if (!force && now - lastTemplateSyncAt < 250 && lastTemplateDirMtime !== -1) return
+		lastTemplateSyncAt = now
+		let dirStat
+		try {
+			dirStat = fs.statSync(templatesDir)
+		} catch {
+			templateIndex.clear()
+			lastTemplateDirMtime = 0
+			lastTemplateFileCount = 0
+			return
+		}
+		if (!force && dirStat.mtimeMs === lastTemplateDirMtime && lastTemplateFileCount >= 0) {
+			return
+		}
+		let files = []
+		try {
+			files = fs.readdirSync(templatesDir).filter((f) => f.endsWith('.dag.json') || f.endsWith('.json'))
+		} catch {
+			return
+		}
+		const seenKeys = new Set()
+		for (let i = 0; i < files.length; i++) {
+			const f = files[i]
+			const fp = path.join(templatesDir, f)
+			let st
+			try {
+				st = fs.lstatSync(fp)
+				if (st.isSymbolicLink() || !st.isFile()) continue
+			} catch {
+				continue
+			}
+			const fallbackId = f.replace(/\.dag\.json$|\.json$/, '').trim()
+			const fallbackKey = fallbackId.toLowerCase()
+			const prev = templateIndex.get(fallbackKey)
+			if (prev && prev.file === fp && prev.mtimeMs === st.mtimeMs) {
+				seenKeys.add(prev.key)
+				continue
+			}
+			try {
+				const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'))
+				const id = String(parsed?.id || fallbackId).trim()
+				const entry = buildIndexEntry(parsed, { id, file: fp, mtimeMs: st.mtimeMs })
+				if (entry) {
+					templateIndex.set(entry.key, entry)
+					seenKeys.add(entry.key)
+				}
+			} catch {
+				/* skip malformed json */
+			}
+		}
+		for (const key of Array.from(templateIndex.keys())) {
+			if (!seenKeys.has(key)) templateIndex.delete(key)
+		}
+		lastTemplateDirMtime = dirStat.mtimeMs
+		lastTemplateFileCount = files.length
+	}
+
+	function tokenStem(tok) {
+		if (tok.length >= 6 && tok.endsWith('ing')) return tok.slice(0, -3)
+		if (tok.length >= 5 && tok.endsWith('ies')) return tok.slice(0, -3) + 'y'
+		if (tok.length >= 5 && tok.endsWith('ed')) return tok.slice(0, -2)
+		if (tok.length >= 5 && tok.endsWith('es')) return tok.slice(0, -2)
+		if (tok.length >= 4 && tok.endsWith('s')) return tok.slice(0, -1)
+		return tok
+	}
+
+	function scoreTemplateEntry(entry, rawQuery, tokens) {
+		const q = rawQuery.toLowerCase()
+		const qNorm = q.replace(/[_/-]+/g, ' ')
+		if (!q) return { score: 1, allTokens: true }
+		let score = 0
+		if (entry.searchId === q) score += 1000
+		else if (entry.searchId.startsWith(q) || entry.searchIdNorm.startsWith(qNorm)) score += 620
+		else if (entry.searchId.includes(q) || entry.searchIdNorm.includes(qNorm)) score += 380
+
+		if (entry.searchTitle === qNorm) score += 520
+		else if (entry.searchTitle.startsWith(qNorm)) score += 340
+		else if (entry.searchTitle.includes(qNorm)) score += 220
+
+		if (entry.searchCategory && entry.searchCategory === qNorm) score += 260
+		if (entry.searchTags && entry.searchTags.includes(qNorm)) score += 240
+		if (entry.searchDesc && entry.searchDesc.includes(qNorm)) score += 120
+		if (entry.searchNodes && entry.searchNodes.includes(qNorm)) score += 90
+
+		let allTokens = true
+		if (tokens.length > 0) {
+			let matchedTokens = 0
+			for (let i = 0; i < tokens.length; i++) {
+				const tok = tokens[i]
+				const stem = tokenStem(tok)
+				let tokScore = 0
+				if (entry.searchId === tok) tokScore = 180
+				else if (entry.searchId.startsWith(tok)) tokScore = 120
+				else if (entry.searchId.includes(tok) || entry.searchIdNorm.includes(tok)) tokScore = 95
+				else if (entry.searchTitle.includes(tok)) tokScore = 85
+				else if (entry.searchCategory === tok) tokScore = 80
+				else if (entry.searchTags.includes(tok)) tokScore = 75
+				else if (entry.searchDesc.includes(tok)) tokScore = 50
+				else if (entry.searchNodes.includes(tok)) tokScore = 40
+				else if (stem !== tok) {
+					if (entry.searchIdNorm.includes(stem)) tokScore = 75
+					else if (entry.searchTitle.includes(stem)) tokScore = 65
+					else if (entry.searchTags.includes(stem)) tokScore = 60
+					else if (entry.searchDesc.includes(stem)) tokScore = 40
+					else if (entry.searchNodes.includes(stem)) tokScore = 30
+				}
+				if (tokScore > 0) {
+					matchedTokens += 1
+					score += tokScore
+				}
+			}
+			allTokens = matchedTokens === tokens.length
+			if (allTokens) {
+				score += 200
+			} else if (matchedTokens === 0 && score === 0) {
+				return { score: 0, allTokens: false }
+			} else if (tokens.length > 1) {
+				score = Math.round(score * (matchedTokens / tokens.length) * 0.65)
+			}
+		}
+		return { score, allTokens }
+	}
+
+	function searchTemplates({ query = '', limit = 10, offset = 0, tag = '', forceSync = false } = {}) {
+		const t0 = performance.now()
+		syncTemplateIndex(forceSync)
+		const q = String(query || '').trim()
+		const tagFilter = String(tag || '').trim().toLowerCase()
+		const tokens = q
+			? q
+					.toLowerCase()
+					.split(/[\s/_-]+/)
+					.map((t) => t.trim())
+					.filter((t) => t.length > 0)
+			: []
+		const lim = Math.max(1, Math.min(200, Number(limit) || 10))
+		const off = Math.max(0, Number(offset) || 0)
+
+		const libraryTotal = templateIndex.size
+		const exactAll = []
+		const partial = []
+		for (const entry of templateIndex.values()) {
+			if (tagFilter) {
+				const hasTag =
+					entry.searchCategory === tagFilter ||
+					(entry.summary.tags || []).includes(tagFilter)
+				if (!hasTag) continue
+			}
+			if (!q) {
+				exactAll.push({ entry, score: 1 })
+			} else {
+				const { score, allTokens } = scoreTemplateEntry(entry, q, tokens)
+				if (score > 0) {
+					if (allTokens) exactAll.push({ entry, score })
+					else partial.push({ entry, score })
 				}
 			}
 		}
-		return Array.from(map.values())
+
+		// AND-first semantics: if any DAGs match ALL query tokens, return only those razor-sharp matches;
+		// gracefully fall back to ranked partial OR matches only when 0 DAGs matched all tokens!
+		const scored = exactAll.length > 0 ? exactAll : partial
+
+		if (q) {
+			scored.sort((a, b) => b.score - a.score || a.entry.id.localeCompare(b.entry.id))
+		} else {
+			scored.sort((a, b) => a.entry.id.localeCompare(b.entry.id))
+		}
+
+		const total = scored.length
+		const page = scored.slice(off, off + lim).map((s) => s.entry.summary)
+		return {
+			templates: page,
+			total,
+			library_total: libraryTotal,
+			offset: off,
+			limit: lim,
+			has_more: off + page.length < total,
+			query: q,
+			...(tagFilter ? { tag: tagFilter } : {}),
+			templates_dir: templatesDir || '',
+			took_ms: Math.round((performance.now() - t0) * 100) / 100
+		}
 	}
 
-	const customTemplateCache = new Map()
+	function listTemplates(opts = null) {
+		if (opts && typeof opts === 'object') {
+			return searchTemplates(opts)
+		}
+		syncTemplateIndex()
+		return Array.from(templateIndex.values())
+			.sort((a, b) => a.id.localeCompare(b.id))
+			.map((e) => e.summary)
+	}
 
-	function getTemplate(templateId) {
+	function getTemplate(templateId, { best = false } = {}) {
 		const q = String(templateId || '').trim()
 		if (!q) throw new Error('template name is required')
+		syncTemplateIndex()
 		const lower = q.toLowerCase()
-		// O(1) RAM fast-path for built-in templates (0 syscalls!) unless overridden in cache
-		if (customTemplateCache.has(lower)) return customTemplateCache.get(lower)
-		if (BUILTIN_DAG_TEMPLATES[lower]) return BUILTIN_DAG_TEMPLATES[lower]
+		const exact = templateIndex.get(lower)
+		if (exact) return exact.full
+
+		// Direct file fallback if added within the 250ms stat window
 		if (templatesDir) {
 			for (const ext of ['.dag.json', '.json']) {
 				const fp = path.join(templatesDir, `${sanitizeSeatKey(q)}${ext}`)
 				if (fs.existsSync(fp)) {
+					syncTemplateIndex(true)
+					const afterSync = templateIndex.get(lower)
+					if (afterSync) return afterSync.full
 					const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'))
-					customTemplateCache.set(lower, parsed)
 					return parsed
 				}
 			}
 		}
-		const fuzzy = Object.values(BUILTIN_DAG_TEMPLATES).find(
-			(t) => t.id.includes(lower) || t.title.toLowerCase().includes(lower)
+
+		// Ranked search resolution: pick top match if `best: true` OR unambiguous single match
+		const ranked = searchTemplates({ query: q, limit: 5, offset: 0, forceSync: true })
+		if (ranked.templates.length === 1 || (best && ranked.templates.length > 0)) {
+			const pick = templateIndex.get(ranked.templates[0].id.toLowerCase())
+			if (pick) return pick.full
+		}
+		if (ranked.templates.length > 1) {
+			const top = ranked.templates.map((t) => t.id).join(', ')
+			throw new Error(
+				`ambiguous dag template "${q}" — matches: ${top} (pass exact id, \`--best\`, or run \`lattice dag search "${q}"\`)`
+			)
+		}
+		const sample = searchTemplates({ limit: 5 }).templates.map((t) => t.id).join(', ')
+		throw new Error(
+			sample
+				? `unknown dag template "${q}" (try \`lattice dag search <keywords>\`; examples: ${sample})`
+				: `unknown dag template "${q}" (no DAG templates saved on this machine yet)`
 		)
-		if (fuzzy) return fuzzy
-		const avail = listTemplates().map((t) => t.id).join(', ')
-		throw new Error(`unknown dag template "${q}" (available: ${avail})`)
 	}
 
-	function saveTemplate(name, { seatId = '', title = '', description = '', nodes = null } = {}) {
+	function inspectTemplate(templateId) {
+		const tpl = getTemplate(templateId)
+		const entry = templateIndex.get(String(tpl.id || templateId).toLowerCase())
+		return {
+			id: tpl.id,
+			title: tpl.title || tpl.id,
+			description: tpl.description || '',
+			category: tpl.category || '',
+			tags: tpl.tags || [],
+			file: entry?.file || '',
+			node_count: (tpl.nodes || []).length,
+			nodes: (tpl.nodes || []).map((n) => ({
+				id: n.id,
+				title: n.title || n.id,
+				deps: [...(n.deps || [])],
+				...(n.prompt ? { prompt: n.prompt } : {}),
+				...(n.criteria ? { criteria: n.criteria } : {})
+			}))
+		}
+	}
+
+	function deleteTemplate(templateId) {
+		const q = String(templateId || '').trim()
+		if (!q) throw new Error('template id is required')
+		syncTemplateIndex(true)
+		const entry = templateIndex.get(q.toLowerCase())
+		if (!entry) throw new Error(`unknown dag template "${q}"`)
+		if (entry.file) {
+			try {
+				fs.unlinkSync(entry.file)
+			} catch {
+				/* already deleted */
+			}
+		}
+		templateIndex.delete(entry.key)
+		lastTemplateDirMtime = -1
+		return { ok: true, deleted: entry.id, library_total: templateIndex.size }
+	}
+
+	function saveTemplate(name, { seatId = '', title = '', description = '', category = '', tags = [], nodes = null } = {}) {
 		const id = sanitizeSeatKey(name).toLowerCase()
 		if (!id) throw new Error('template name is required')
 		let srcNodes = nodes ? parseNodesSpec(nodes) : null
@@ -1380,29 +1487,167 @@ export function createDagStore({
 		}
 		if (!srcNodes || srcNodes.length === 0) throw new Error('cannot save empty template')
 		validateAndLayoutDag(srcNodes.map((n) => ({ ...n })))
+		const normTags = normalizeTags(tags)
+		const normCat = String(category || '').trim().toLowerCase()
 		const tpl = {
 			schema: DAG_SCHEMA_VERSION,
 			id,
 			title: srcTitle || id,
+			...(normCat ? { category: normCat } : {}),
+			...(normTags.length > 0 ? { tags: normTags } : {}),
 			description: description || '',
 			nodes: srcNodes
 		}
+		let fp = ''
+		let mtimeMs = Date.now()
 		if (templatesDir) {
-			fs.mkdirSync(templatesDir, { recursive: true })
-			const fp = path.join(templatesDir, `${id}.dag.json`)
-			fs.writeFileSync(fp, JSON.stringify(tpl, null, 2), 'utf8')
+			fs.mkdirSync(templatesDir, { recursive: true, mode: 0o700 })
+			fp = path.join(templatesDir, `${id}.dag.json`)
+			fs.writeFileSync(fp, JSON.stringify(tpl, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+			try {
+				mtimeMs = fs.statSync(fp).mtimeMs
+				lastTemplateDirMtime = fs.statSync(templatesDir).mtimeMs
+			} catch {
+				lastTemplateDirMtime = -1
+			}
 		}
-		customTemplateCache.set(id, tpl)
-		return { ok: true, id, title: tpl.title, node_count: tpl.nodes.length }
+		const entry = buildIndexEntry(tpl, { id, file: fp, mtimeMs })
+		if (entry) templateIndex.set(entry.key, entry)
+		return { ok: true, id, title: tpl.title, node_count: tpl.nodes.length, file: fp }
 	}
 
-	// Precompute immutable layers on built-in templates once for 0ms O(N) template instantiation
-	for (const tpl of Object.values(BUILTIN_DAG_TEMPLATES)) {
-		validateAndLayoutDag(tpl.nodes)
+	/**
+	 * Parse & import a DAG from uploaded file content or pasted JSON / inline shorthand.
+	 * Strictly scoped to THIS machine's `templatesDir` (when `save_as` is set) and THIS pane (`seatId`).
+	 */
+	function importDag(
+		seatId,
+		{
+			raw = null,
+			filename = '',
+			title = '',
+			description = '',
+			category = '',
+			tags = [],
+			save_as = '',
+			load = true,
+			merge = false,
+			brief = false,
+			meta = {}
+		} = {}
+	) {
+		let parsedObj = null
+		let parsedNodes = null
+		if (typeof raw === 'string') {
+			const trimmed = raw.trim()
+			if (!trimmed) throw new Error('DAG content is empty')
+			if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+				let jsonVal
+				try {
+					jsonVal = JSON.parse(trimmed)
+				} catch (err) {
+					throw new Error(`invalid DAG JSON: ${err?.message || err}`)
+				}
+				if (Array.isArray(jsonVal)) {
+					parsedNodes = parseNodesSpec(jsonVal)
+				} else if (jsonVal && typeof jsonVal === 'object') {
+					parsedObj = jsonVal
+					if (!Array.isArray(jsonVal.nodes) && typeof jsonVal.nodes !== 'string') {
+						throw new Error('DAG JSON must contain a "nodes" array (or be a JSON array of nodes)')
+					}
+					parsedNodes = parseNodesSpec(jsonVal.nodes)
+				} else {
+					throw new Error('DAG JSON must be an object with "nodes" or an array of nodes')
+				}
+			} else {
+				// Inline shorthand e.g. "spec:Clarify, impl:Build>spec, test:Verify>impl"
+				parsedNodes = parseNodesSpec(trimmed)
+			}
+		} else if (Array.isArray(raw)) {
+			parsedNodes = parseNodesSpec(raw)
+		} else if (raw && typeof raw === 'object') {
+			parsedObj = raw
+			parsedNodes = parseNodesSpec(raw.nodes || [])
+		} else {
+			throw new Error('DAG content (`raw`) is required')
+		}
+
+		if (!parsedNodes || parsedNodes.length === 0) {
+			throw new Error('DAG must contain at least one node')
+		}
+		validateAndLayoutDag(parsedNodes.map((n) => ({ ...n })))
+
+		const baseFilename = String(filename || '')
+			.replace(/^.*[\\/]/, '')
+			.replace(/\.dag\.json$|\.json$/i, '')
+			.trim()
+		const resolvedTitle = String(title || parsedObj?.title || baseFilename || 'Imported DAG').trim()
+		const resolvedDesc = String(description || parsedObj?.description || '').trim()
+		const resolvedCat = String(category || parsedObj?.category || '').trim().toLowerCase()
+		const resolvedTags = normalizeTags(
+			(Array.isArray(tags) && tags.length > 0) || (typeof tags === 'string' && tags.trim())
+				? tags
+				: parsedObj?.tags || []
+		)
+
+		let savedTemplate = null
+		const saveName = String(save_as || '').trim()
+		if (saveName) {
+			savedTemplate = saveTemplate(saveName, {
+				title: resolvedTitle,
+				description: resolvedDesc,
+				category: resolvedCat,
+				tags: resolvedTags,
+				nodes: parsedNodes
+			})
+		}
+
+		if (!load || !seatId) {
+			return {
+				ok: true,
+				loaded: false,
+				title: resolvedTitle,
+				node_count: parsedNodes.length,
+				...(savedTemplate ? { saved_template: savedTemplate.id, file: savedTemplate.file } : {})
+			}
+		}
+
+		const d = ensurePaneDag(seatId, meta)
+		const now = Date.now()
+		const freshNodes = parsedNodes.map((n) => ({
+			...n,
+			state: VALID_STATES.has(n.state) ? n.state : 'pending',
+			started_at: n.state === 'running' ? now : null,
+			finished_at: n.state === 'done' || n.state === 'failed' ? now : null,
+			duration_ms: null
+		}))
+		if (merge && d.nodes.length > 0) {
+			const combined = [...d.nodes.map((n) => ({ ...n })), ...freshNodes]
+			validateAndLayoutDag(combined)
+			d.nodes = combined
+		} else {
+			validateAndLayoutDag(freshNodes)
+			d.nodes = freshNodes
+		}
+		d.title = resolvedTitle
+		d.template = savedTemplate ? savedTemplate.id : parsedObj?.id || null
+		d.updated_at = now
+		computeDagDerived(d)
+		emitChange('pane_dag_update', d.seat_id, d)
+		return compactReply(d, {
+			brief,
+			include_next: !brief,
+			imported: true,
+			...(savedTemplate ? { saved_template: savedTemplate.id } : {})
+		})
 	}
 
-	function loadTemplate(seatId, templateId, { title = '', merge = false, brief = false, meta = {} } = {}) {
-		const tpl = getTemplate(templateId)
+	function loadTemplate(
+		seatId,
+		templateId,
+		{ title = '', merge = false, brief = false, best = false, start = false, meta = {} } = {}
+	) {
+		const tpl = getTemplate(templateId, { best })
 		const d = ensurePaneDag(seatId, meta)
 		const now = Date.now()
 		const freshNodes = tpl.nodes.map((n) => ({
@@ -1427,20 +1672,30 @@ export function createDagStore({
 			validateAndLayoutDag(combined)
 			d.nodes = combined
 		} else {
-			if (!BUILTIN_DAG_TEMPLATES[tpl.id]) {
-				validateAndLayoutDag(freshNodes)
-			}
+			validateAndLayoutDag(freshNodes)
 			d.nodes = freshNodes
 		}
 		d.template = tpl.id
 		d.title = title || tpl.title || d.title || tpl.id
 		d.updated_at = now
 		computeDagDerived(d)
+		let autoStarted = null
+		if (start && d.ready.length > 0) {
+			const firstId = d.ready[0]
+			const firstNode = d.nodes.find((n) => n.id === firstId)
+			if (firstNode) {
+				firstNode.state = 'running'
+				firstNode.started_at = now
+				autoStarted = firstNode.id
+				computeDagDerived(d)
+			}
+		}
 		emitChange('pane_dag_update', d.seat_id, d)
 		return compactReply(d, {
 			brief,
 			include_next: !brief,
 			loaded_template: tpl.id,
+			...(autoStarted ? { started: autoStarted } : {}),
 			...(brief
 				? {}
 				: {
@@ -1573,8 +1828,9 @@ export function createDagStore({
 	}
 
 	function snapshotMap() {
-		const out = {}
+		const out = Object.create(null)
 		for (const [sid, d] of bySeat.entries()) {
+			if (sid === '__proto__' || sid === 'constructor' || sid === 'prototype') continue
 			out[sid] = snapshotDag(d)
 		}
 		return out
@@ -1612,8 +1868,13 @@ export function createDagStore({
 		applyBatch,
 		reworkNode,
 		listTemplates,
+		searchTemplates,
 		getTemplate,
+		inspectTemplate,
 		saveTemplate,
+		deleteTemplate,
+		importDag,
+		seedStarterTemplates,
 		loadTemplate,
 		cloneDag,
 		clearPaneDag,

@@ -1,6 +1,7 @@
 import type { Agent, Computer, ContextMenuItem, Pane, Tab, TaskDagNode, WorkspaceItem } from '$lib/types';
 import { isDirEntry, type FsEntry } from '$lib/explorer/fs-client';
 import { lattice } from '$lib/state/lattice.svelte';
+import { latticeSettings } from '$lib/state/settings.svelte';
 
 export function openWorkspaceMenu(
 	e: MouseEvent,
@@ -218,6 +219,8 @@ export function openPaneMenu(
 		explorerOpen?: boolean;
 		onToggleDag?: () => void;
 		dagOpen?: boolean;
+		onToggleTrace?: () => void;
+		traceOpen?: boolean;
 		sourceId?: string;
 	}
 ) {
@@ -274,7 +277,13 @@ export function openPaneMenu(
 		}
 	];
 
-	if (extras?.onToggleDag || extras?.onToggleExplorer || extras?.onAttachImage || extras?.onPaste) {
+	if (
+		extras?.onToggleDag ||
+		extras?.onToggleTrace ||
+		extras?.onToggleExplorer ||
+		extras?.onAttachImage ||
+		extras?.onPaste
+	) {
 		let needsDivider = true;
 		if (extras.onToggleDag) {
 			items.push({
@@ -282,6 +291,15 @@ export function openPaneMenu(
 				label: extras.dagOpen ? 'Close DAG graph' : 'Open DAG graph',
 				dividerBefore: needsDivider,
 				onSelect: extras.onToggleDag
+			});
+			needsDivider = false;
+		}
+		if (extras.onToggleTrace) {
+			items.push({
+				id: 'pane-toggle-trace',
+				label: extras.traceOpen ? 'Close session traces' : 'Session traces',
+				dividerBefore: needsDivider,
+				onSelect: extras.onToggleTrace
 			});
 			needsDivider = false;
 		}
@@ -396,14 +414,34 @@ export function openPaneMenu(
 		}
 	}
 
+	const isLocked = latticeSettings.isPaneLocked(pane.id);
+	if (latticeSettings.data.agentLocks) {
+		items.push({
+			id: 'pane-toggle-lock',
+			label: isLocked ? 'Unlock pane' : 'Lock pane',
+			dividerBefore: true,
+			onSelect: () => {
+				const nowLocked = latticeSettings.togglePaneLock(pane.id);
+				lattice.showToast(nowLocked ? 'Locked pane against close' : 'Unlocked pane');
+			}
+		});
+	}
+
 	items.push(
 		{
 			id: 'pane-clear',
 			label: 'Clear transcript',
-			dividerBefore: true,
+			dividerBefore: !latticeSettings.data.agentLocks,
 			onSelect: () => lattice.clearPane(pane.id)
 		},
-		blockedByViewers
+		isLocked
+			? {
+					id: 'pane-locked-notice',
+					label: 'Pane is locked (unlock to close)',
+					disabled: true,
+					onSelect: () => {}
+				}
+			: blockedByViewers
 			? {
 					id: 'pane-force-close',
 					label: tab.panes.length > 1 ? 'Force close pane…' : 'Force close tab…',
@@ -461,6 +499,24 @@ export function openComputerMenu(e: MouseEvent, comp: Computer) {
 			id: 'comp-manage',
 			label: 'Manage connection…',
 			onSelect: () => lattice.openMachineModal(comp.id)
+		},
+		{
+			id: 'comp-mesh-policies',
+			label: 'View Mesh Policies…',
+			onSelect: () => {
+				const nodeId = comp.isLocal ? 'local' : comp.id;
+				try {
+					if (typeof sessionStorage !== 'undefined') {
+						sessionStorage.setItem('lattice:mesh-policy-node', nodeId);
+					}
+				} catch {
+					/* ignore storage errors */
+				}
+				lattice.openSettings('mesh-policies');
+				if (typeof window !== 'undefined') {
+					window.dispatchEvent(new CustomEvent('lattice:mesh-policy-select', { detail: { nodeId } }));
+				}
+			}
 		},
 		{
 			id: 'comp-switch',

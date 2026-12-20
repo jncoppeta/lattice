@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -19,6 +20,22 @@ pub enum ClipboardContent {
     Image { mime: String, bytes: Vec<u8> },
     Text(String),
     Empty,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardReadOutcome {
+    Content(ClipboardContent),
+    Empty,
+    Denied,
+    Unavailable { osc5522_supported: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Osc5522ParseState {
+    Incomplete,
+    Denied(String),
+    Unsupported(String),
+    Complete(BTreeMap<String, Vec<u8>>),
 }
 
 /// Coordinates brief, race-free handoff of stdin between the crossterm input thread
@@ -340,7 +357,7 @@ fn read_local_gui_clipboard() -> ClipboardContent {
         return ClipboardContent::Empty;
     }
 
-    // 3. macOS
+    // 3. macOS (pngpaste, with built-in osascript fallback for PNG images without brew)
     if cfg!(target_os = "macos") {
         if let Some(bytes) = run_cmd_bounded(
             "pngpaste",
@@ -354,6 +371,49 @@ fn read_local_gui_clipboard() -> ClipboardContent {
                 bytes,
             };
         }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_png = std::env::temp_dir().join(format!(
+            "lattice-clip-{}-{nonce}.png",
+            std::process::id()
+        ));
+        // Pre-create strictly 0600 (no symlink follow) and pass path via argv (no AppleScript string interpolation!).
+        let created = {
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            opts.open(&tmp_png).is_ok()
+        };
+        let script = "on run argv\ntry\nset p to item 1 of argv\nset d to the clipboard as «class PNGf»\nset f to open for access POSIX file p with write permission\nset eof f to 0\nwrite d to f\nclose access f\nreturn \"OK\"\non error\nreturn \"\"\nend try\nend run";
+        let tmp_str = tmp_png.to_string_lossy().into_owned();
+        if created
+            && let Some(out) = run_cmd_bounded(
+                "osascript",
+                &["-e", script, "--", &tmp_str],
+                Duration::from_millis(1200),
+                64,
+            )
+            && String::from_utf8_lossy(&out).trim() == "OK"
+            && let Ok(f) = fs::File::open(&tmp_png)
+        {
+            let mut bytes = Vec::new();
+            let read_ok = std::io::Read::take(f, (MAX_CLIPBOARD_IMAGE_BYTES as u64) + 1)
+                .read_to_end(&mut bytes)
+                .is_ok();
+            let _ = fs::remove_file(&tmp_png);
+            if read_ok && !bytes.is_empty() && bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+                return ClipboardContent::Image {
+                    mime: "image/png".to_string(),
+                    bytes,
+                };
+            }
+        }
+        let _ = fs::remove_file(&tmp_png);
         if let Some(bytes) =
             run_cmd_bounded("pbpaste", &[], Duration::from_millis(250), MAX_OSC52_BYTES * 4)
             && let Ok(text) = String::from_utf8(bytes)
@@ -364,19 +424,33 @@ fn read_local_gui_clipboard() -> ClipboardContent {
         return ClipboardContent::Empty;
     }
 
-    // 4. WSL
-    if env::var_os("WSL_DISTRO_NAME").is_some()
-        && let Some(bytes) = run_cmd_bounded(
+    // 4. WSL (check Windows clipboard image first via System.Windows.Forms, then text)
+    if env::var_os("WSL_DISTRO_NAME").is_some() {
+        let ps_img = "Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img -ne $null) { $ms = New-Object System.IO.MemoryStream; $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($ms.ToArray()) }";
+        if let Some(b64_raw) = run_cmd_bounded(
+            "powershell.exe",
+            &["-NoProfile", "-Command", ps_img],
+            Duration::from_millis(2000),
+            MAX_CLIPBOARD_IMAGE_BYTES * 2,
+        ) && let Some(bytes) = base64_decode(&b64_raw)
+            && bytes.starts_with(b"\x89PNG")
+        {
+            return ClipboardContent::Image {
+                mime: "image/png".to_string(),
+                bytes,
+            };
+        }
+        if let Some(bytes) = run_cmd_bounded(
             "powershell.exe",
             &["-NoProfile", "-Command", "Get-Clipboard"],
             Duration::from_millis(500),
             MAX_OSC52_BYTES * 4,
-        )
-        && let Ok(text) = String::from_utf8(bytes)
-    {
-        let trimmed = text.trim_end_matches(&['\r', '\n'][..]).to_string();
-        if !trimmed.is_empty() {
-            return ClipboardContent::Text(trimmed);
+        ) && let Ok(text) = String::from_utf8(bytes)
+        {
+            let trimmed = text.trim_end_matches(&['\r', '\n'][..]).to_string();
+            if !trimmed.is_empty() {
+                return ClipboardContent::Text(trimmed);
+            }
         }
     }
 
@@ -401,22 +475,24 @@ pub fn parse_osc52_response(buf: &[u8]) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-/// Parse Kitty OSC 5522 chunked read responses (`\x1b]5522;type=read:status=DATA:mime=<b64>;<b64>\x1b\\`
-/// terminated by `status=DONE` or `status=EPERM`/`status=EINVAL`).
-/// Returns `Some(ClipboardContent)` once a terminal status (`DONE` / error) is observed,
-/// or `None` if still waiting for more chunks.
-pub fn parse_osc5522_stream(buf: &[u8]) -> Option<ClipboardContent> {
+/// Parse Kitty/Ghostty OSC 5522 chunked read responses:
+/// `\x1b]5522;type=read:status=DATA:mime=<b64>;<chunk_b64>\x1b\\` ... `status=DONE`.
+///
+/// Crucially decodes **each** `status=DATA` chunk independently (each <= 4096-byte raw chunk
+/// is independently base64-encoded and typically ends with `=` / `==` padding!) and accumulates
+/// decoded raw bytes per MIME type so multi-chunk images and multi-MIME replies never corrupt.
+pub fn parse_osc5522_packets(buf: &[u8]) -> Osc5522ParseState {
     let mut pos = 0usize;
-    let mut active_mime: Option<String> = None;
-    let mut payload_b64: Vec<u8> = Vec::new();
+    let mut active_mime = String::from("text/plain");
+    let mut buffers: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_decoded = 0usize;
     let mut finished = false;
 
     while let Some(rel) = find_subslice(&buf[pos..], b"\x1b]5522;") {
         let seq_start = pos + rel + 7;
         let rest = &buf[seq_start..];
-        let Some(end) = find_osc_terminator(rest) else {
-            // Incomplete OSC 5522 frame still arriving
-            return None;
+        let Some((end, term_len)) = find_osc_terminator_with_len(rest) else {
+            return Osc5522ParseState::Incomplete;
         };
         let body = &rest[..end];
         let (meta_bytes, data_bytes) = match body.iter().position(|&b| b == b';') {
@@ -438,55 +514,151 @@ pub fn parse_osc5522_stream(buf: &[u8]) -> Option<ClipboardContent> {
             match status {
                 "DATA" => {
                     if !mime_raw.is_empty() {
-                        let decoded_mime = if mime_raw.contains('/') {
+                        let decoded_mime = if mime_raw.contains('/') || mime_raw == "." {
                             mime_raw.to_string()
                         } else {
                             base64_decode(mime_raw.as_bytes())
                                 .and_then(|b| String::from_utf8(b).ok())
                                 .unwrap_or_else(|| mime_raw.to_string())
                         };
-                        if active_mime.is_none() {
-                            active_mime = Some(decoded_mime);
+                        if !decoded_mime.is_empty() {
+                            active_mime = decoded_mime;
                         }
                     }
-                    if payload_b64.len() + data_bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES * 2 {
-                        payload_b64.extend_from_slice(data_bytes);
+                    if !data_bytes.is_empty()
+                        && let Some(chunk) = base64_decode(data_bytes)
+                        && total_decoded + chunk.len() <= MAX_CLIPBOARD_IMAGE_BYTES * 2
+                    {
+                        total_decoded += chunk.len();
+                        buffers
+                            .entry(active_mime.clone())
+                            .or_default()
+                            .extend_from_slice(&chunk);
                     }
                 }
                 "DONE" => {
                     finished = true;
                     break;
                 }
-                s if s.starts_with('E') || s == "DENIED" || s == "ERROR" => {
-                    return Some(ClipboardContent::Empty);
+                "EPERM" | "EACCES" | "DENIED" => {
+                    return Osc5522ParseState::Denied(status.to_string());
+                }
+                s if s.starts_with('E') || s == "ERROR" => {
+                    return Osc5522ParseState::Unsupported(s.to_string());
                 }
                 _ => {}
             }
         }
-        pos = seq_start + end + 1;
+        pos = seq_start + end + term_len;
     }
 
-    if !finished {
-        return None;
-    }
-    if payload_b64.is_empty() {
-        return Some(ClipboardContent::Empty);
-    }
-    let decoded = base64_decode(&payload_b64)?;
-    let mime = active_mime.unwrap_or_else(|| "text/plain".to_string());
-    if mime.starts_with("image/") {
-        if decoded.is_empty() || decoded.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-            return Some(ClipboardContent::Empty);
-        }
-        Some(ClipboardContent::Image {
-            mime,
-            bytes: decoded,
-        })
+    if finished {
+        Osc5522ParseState::Complete(buffers)
     } else {
-        match String::from_utf8(decoded) {
-            Ok(s) if !s.is_empty() => Some(ClipboardContent::Text(s)),
-            _ => Some(ClipboardContent::Empty),
+        Osc5522ParseState::Incomplete
+    }
+}
+
+/// Select the highest-priority MIME type from an OSC 5522 MIME listing (`.` / `Lg==`),
+/// preferring images over URIs over plain text.
+pub fn pick_preferred_mime(available: &[&str]) -> Option<String> {
+    const PRIORITY: &[&str] = &[
+        "image/png",
+        "image/x-png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "image/gif",
+        "image/bmp",
+        "image/tiff",
+        "text/uri-list",
+        "text/plain;charset=utf-8",
+        "text/plain; charset=utf-8",
+        "text/plain",
+        "UTF8_STRING",
+    ];
+    for wanted in PRIORITY {
+        if let Some(found) = available
+            .iter()
+            .find(|m| m.trim().eq_ignore_ascii_case(wanted))
+        {
+            return Some(found.trim().to_string());
         }
+    }
+    // Fallback: any `image/*` or `text/plain*` offered by the terminal
+    if let Some(img) = available
+        .iter()
+        .find(|m| m.trim().to_ascii_lowercase().starts_with("image/"))
+    {
+        return Some(img.trim().to_string());
+    }
+    available
+        .iter()
+        .find(|m| m.trim().to_ascii_lowercase().starts_with("text/plain"))
+        .map(|m| m.trim().to_string())
+}
+
+fn select_clipboard_content_from_map(map: &BTreeMap<String, Vec<u8>>) -> ClipboardContent {
+    let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    let Some(chosen) = pick_preferred_mime(&keys) else {
+        return ClipboardContent::Empty;
+    };
+    let Some(bytes) = map.get(&chosen) else {
+        return ClipboardContent::Empty;
+    };
+    if bytes.is_empty() {
+        return ClipboardContent::Empty;
+    }
+    let lower = chosen.to_ascii_lowercase();
+    if lower.starts_with("image/") {
+        if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+            return ClipboardContent::Empty;
+        }
+        let norm_mime = if lower == "image/x-png" {
+            "image/png".to_string()
+        } else {
+            lower
+        };
+        return ClipboardContent::Image {
+            mime: norm_mime,
+            bytes: bytes.clone(),
+        };
+    }
+    if lower == "text/uri-list"
+        && let Ok(uri_list) = String::from_utf8(bytes.clone())
+    {
+        for line in uri_list.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((path, mime)) = detect_dropped_image_file(trimmed)
+                && let Ok(img_bytes) = fs::read(&path)
+                && !img_bytes.is_empty()
+            {
+                return ClipboardContent::Image {
+                    mime: mime.to_string(),
+                    bytes: img_bytes,
+                };
+            }
+            return ClipboardContent::Text(trimmed.to_string());
+        }
+    }
+    match String::from_utf8(bytes.clone()) {
+        Ok(s) if !s.is_empty() => ClipboardContent::Text(s),
+        _ => ClipboardContent::Empty,
+    }
+}
+
+/// Convenience wrapper for parsing a complete OSC 5522 stream directly into `ClipboardContent`.
+#[cfg(test)]
+pub fn parse_osc5522_stream(buf: &[u8]) -> Option<ClipboardContent> {
+    match parse_osc5522_packets(buf) {
+        Osc5522ParseState::Incomplete => None,
+        Osc5522ParseState::Denied(_) | Osc5522ParseState::Unsupported(_) => {
+            Some(ClipboardContent::Empty)
+        }
+        Osc5522ParseState::Complete(map) => Some(select_clipboard_content_from_map(&map)),
     }
 }
 
@@ -498,24 +670,30 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn find_osc_terminator(buf: &[u8]) -> Option<usize> {
+    find_osc_terminator_with_len(buf).map(|(i, _)| i)
+}
+
+fn find_osc_terminator_with_len(buf: &[u8]) -> Option<(usize, usize)> {
     for i in 0..buf.len() {
         if buf[i] == 0x07 {
-            return Some(i);
+            return Some((i, 1));
         }
         if buf[i] == 0x1b && i + 1 < buf.len() && buf[i + 1] == b'\\' {
-            return Some(i);
+            return Some((i, 2));
         }
     }
     None
 }
 
 /// Poll raw stdin fd (`0`) for terminal-protocol clipboard response bytes without blocking.
+/// Aborts immediately if the user hits Ctrl+C (`0x03`) while a permission prompt is open.
 fn read_tty_until<F>(initial_timeout: Duration, active_timeout: Duration, mut check: F) -> Vec<u8>
 where
     F: FnMut(&[u8]) -> bool,
 {
     let fd = io::stdin().as_raw_fd();
-    let mut collected = Vec::with_capacity(4096);
+    let max_wire_bytes = MAX_CLIPBOARD_IMAGE_BYTES * 2;
+    let mut collected = Vec::with_capacity(8192);
     let mut saw_any = false;
     let start = Instant::now();
     let mut last_byte = start;
@@ -544,16 +722,21 @@ where
             continue;
         }
         if (pfd.revents & libc::POLLIN) != 0 {
-            let mut tmp = [0u8; 8192];
+            let mut tmp = [0u8; 16384];
             // SAFETY: stdin fd 0 is open and raw mode is active
             let n = unsafe { libc::read(fd, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
             if n <= 0 {
                 break;
             }
+            let chunk = &tmp[..n as usize];
+            // Immediate user cancel via Ctrl+C while waiting for a terminal permission dialog
+            if chunk.contains(&0x03) {
+                break;
+            }
             saw_any = true;
             last_byte = Instant::now();
-            let take = (n as usize).min(MAX_CLIPBOARD_IMAGE_BYTES.saturating_sub(collected.len()));
-            collected.extend_from_slice(&tmp[..take]);
+            let take = chunk.len().min(max_wire_bytes.saturating_sub(collected.len()));
+            collected.extend_from_slice(&chunk[..take]);
             if check(&collected) {
                 break;
             }
@@ -562,17 +745,31 @@ where
     collected
 }
 
-/// Query the user's outer terminal directly over the TTY (works over SSH in Ghostty, Kitty,
+fn format_osc5522_read(payload_b64: &str, in_tmux: bool) -> String {
+    if in_tmux {
+        format!("\x1bPtmux;\x1b\x1b]5522;type=read;{payload_b64}\x1b\x1b\\\x1b\\")
+    } else {
+        format!("\x1b]5522;type=read;{payload_b64}\x1b\\")
+    }
+}
+
+static OSC5522_PROBED_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Query the user's outer terminal directly over the TTY (works over SSH in Ghostty 1.4+, Kitty,
 /// WezTerm, iTerm2, Alacritty, and Windows Terminal — including PNG images via Kitty OSC 5522!).
-fn query_terminal_clipboard(pause: &InputPauseHandle) -> ClipboardContent {
+fn query_terminal_clipboard(pause: &InputPauseHandle) -> ClipboardReadOutcome {
     // Only query if stdin is a real TTY and crossterm parked cleanly
     // SAFETY: isatty on fd 0
     if unsafe { libc::isatty(io::stdin().as_raw_fd()) } == 0 {
-        return ClipboardContent::Empty;
+        return ClipboardReadOutcome::Unavailable {
+            osc5522_supported: false,
+        };
     }
     if !pause.pause(Duration::from_millis(60)) {
         pause.resume();
-        return ClipboardContent::Empty;
+        return ClipboardReadOutcome::Unavailable {
+            osc5522_supported: false,
+        };
     }
 
     let result = query_terminal_clipboard_inner();
@@ -580,40 +777,129 @@ fn query_terminal_clipboard(pause: &InputPauseHandle) -> ClipboardContent {
     result
 }
 
-fn query_terminal_clipboard_inner() -> ClipboardContent {
+fn query_terminal_clipboard_inner() -> ClipboardReadOutcome {
     let in_tmux = is_in_tmux();
+    let mut osc5522_supported = false;
 
-    // 1. Kitty Clipboard Protocol (OSC 5522) — supports PNG/JPEG/WebP images AND text over SSH!
-    if supports_kitty_osc5522() && !in_tmux {
-        let mimes_b64 = base64_encode(b"image/png image/jpeg image/webp text/plain");
-        let req = format!("\x1b]5522;type=read;{mimes_b64}\x1b\\");
-        if io::stdout().write_all(req.as_bytes()).is_ok() && io::stdout().flush().is_ok() {
-            let mut parsed: Option<ClipboardContent> = None;
-            let raw = read_tty_until(
-                Duration::from_millis(220),
-                Duration::from_millis(2800),
+    // 1. Kitty / Ghostty 1.4+ Clipboard Protocol (OSC 5522) — 2-phase spec-compliant read:
+    //    Phase 1: probe available MIME types with `.` (`Lg==`), which terminals answer without prompting.
+    //    Phase 2: request ONLY the highest-priority single MIME (e.g. `image/png`) with a generous
+    //             timeout so the user can approve Ghostty's default `clipboard-read = ask` dialog!
+    let try_5522 = (supports_kitty_osc5522() || is_ssh_session())
+        && !OSC5522_PROBED_UNSUPPORTED.load(Ordering::Relaxed);
+
+    if try_5522 {
+        let probe_req = format_osc5522_read("Lg==", in_tmux);
+        if io::stdout().write_all(probe_req.as_bytes()).is_ok() && io::stdout().flush().is_ok() {
+            let mut probe_state = Osc5522ParseState::Incomplete;
+            let probe_raw = read_tty_until(
+                Duration::from_millis(320),
+                Duration::from_millis(1500),
                 |buf| {
-                    if let Some(res) = parse_osc5522_stream(buf) {
-                        parsed = Some(res);
+                    let st = parse_osc5522_packets(buf);
+                    if st != Osc5522ParseState::Incomplete {
+                        probe_state = st;
                         return true;
                     }
                     false
                 },
             );
-            if let Some(content) = parsed
-                && content != ClipboardContent::Empty
-            {
-                return content;
-            }
-            if let Some(text) = parse_osc52_response(&raw)
-                && !text.is_empty()
-            {
-                return ClipboardContent::Text(text);
+
+            match probe_state {
+                Osc5522ParseState::Denied(_) => return ClipboardReadOutcome::Denied,
+                Osc5522ParseState::Complete(mime_map) => {
+                    osc5522_supported = true;
+                    let raw_list = mime_map
+                        .get(".")
+                        .or_else(|| mime_map.values().next())
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .unwrap_or("");
+                    let offered: Vec<&str> = raw_list.split_whitespace().collect();
+                    if offered.is_empty() {
+                        return ClipboardReadOutcome::Empty;
+                    }
+                    if let Some(chosen_mime) = pick_preferred_mime(&offered) {
+                        let mime_b64 = base64_encode(chosen_mime.as_bytes());
+                        let data_req = format_osc5522_read(&mime_b64, in_tmux);
+                        if io::stdout().write_all(data_req.as_bytes()).is_ok()
+                            && io::stdout().flush().is_ok()
+                        {
+                            let mut data_state = Osc5522ParseState::Incomplete;
+                            let _ = read_tty_until(
+                                // Generous initial wait so user can click Allow on Ghostty's `clipboard-read = ask` prompt
+                                Duration::from_millis(8000),
+                                Duration::from_millis(20000),
+                                |buf| {
+                                    let st = parse_osc5522_packets(buf);
+                                    if st != Osc5522ParseState::Incomplete {
+                                        data_state = st;
+                                        return true;
+                                    }
+                                    false
+                                },
+                            );
+                            match data_state {
+                                Osc5522ParseState::Complete(data_map) => {
+                                    let content = select_clipboard_content_from_map(&data_map);
+                                    if content != ClipboardContent::Empty {
+                                        return ClipboardReadOutcome::Content(content);
+                                    }
+                                    return ClipboardReadOutcome::Empty;
+                                }
+                                Osc5522ParseState::Denied(_) => {
+                                    return ClipboardReadOutcome::Denied;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Osc5522ParseState::Unsupported(_) => {
+                    // Terminal parsed OSC 5522 but rejected `.` — try direct `image/png` read once
+                    osc5522_supported = true;
+                    let direct_req = format_osc5522_read(&base64_encode(b"image/png"), in_tmux);
+                    if io::stdout().write_all(direct_req.as_bytes()).is_ok()
+                        && io::stdout().flush().is_ok()
+                    {
+                        let mut data_state = Osc5522ParseState::Incomplete;
+                        let _ = read_tty_until(
+                            Duration::from_millis(6000),
+                            Duration::from_millis(15000),
+                            |buf| {
+                                let st = parse_osc5522_packets(buf);
+                                if st != Osc5522ParseState::Incomplete {
+                                    data_state = st;
+                                    return true;
+                                }
+                                false
+                            },
+                        );
+                        if let Osc5522ParseState::Complete(data_map) = data_state {
+                            let content = select_clipboard_content_from_map(&data_map);
+                            if content != ClipboardContent::Empty {
+                                return ClipboardReadOutcome::Content(content);
+                            }
+                        } else if matches!(data_state, Osc5522ParseState::Denied(_)) {
+                            return ClipboardReadOutcome::Denied;
+                        }
+                    }
+                }
+                Osc5522ParseState::Incomplete => {
+                    // Check if terminal answered with OSC 52 instead
+                    if let Some(text) = parse_osc52_response(&probe_raw)
+                        && !text.is_empty()
+                    {
+                        return ClipboardReadOutcome::Content(ClipboardContent::Text(text));
+                    }
+                    if probe_raw.is_empty() {
+                        OSC5522_PROBED_UNSUPPORTED.store(true, Ordering::Relaxed);
+                    }
+                }
             }
         }
     }
 
-    // 2. Standard OSC 52 Read fallback (Ghostty, WezTerm, Kitty, iTerm2, Alacritty, Windows Terminal)
+    // 2. Standard OSC 52 Read fallback (Ghostty <1.4, WezTerm, Kitty, iTerm2, Alacritty, Windows Terminal)
     let req = if in_tmux {
         "\x1bPtmux;\x1b\x1b]52;c;?\x07\x1b\\"
     } else {
@@ -621,9 +907,10 @@ fn query_terminal_clipboard_inner() -> ClipboardContent {
     };
     if io::stdout().write_all(req.as_bytes()).is_ok() && io::stdout().flush().is_ok() {
         let mut found: Option<String> = None;
+        let wait_ms = if supports_kitty_osc5522() { 1500 } else { 450 };
         let _ = read_tty_until(
-            Duration::from_millis(220),
-            Duration::from_millis(900),
+            Duration::from_millis(wait_ms),
+            Duration::from_millis(2000),
             |buf| {
                 if let Some(s) = parse_osc52_response(buf) {
                     found = Some(s);
@@ -635,35 +922,45 @@ fn query_terminal_clipboard_inner() -> ClipboardContent {
         if let Some(text) = found
             && !text.is_empty()
         {
-            return ClipboardContent::Text(text);
+            return ClipboardReadOutcome::Content(ClipboardContent::Text(text));
         }
     }
 
-    ClipboardContent::Empty
+    ClipboardReadOutcome::Unavailable { osc5522_supported }
 }
 
-/// Unified client clipboard read:
+/// Unified client clipboard read with rich diagnostic outcome:
 /// 1. Local GUI clipboard (Wayland / X11 / macOS / WSL — image FIRST, then text, timeout-bounded).
-/// 2. Terminal protocol over SSH / remote (Kitty OSC 5522 image+text -> OSC 52 text).
+/// 2. Terminal protocol over SSH / remote (Kitty/Ghostty OSC 5522 2-phase image+text -> OSC 52 text).
 /// 3. Internal Lattice clipboard buffer fallback.
-pub fn read_client_clipboard(
+pub fn read_client_clipboard_detailed(
     pause: &InputPauseHandle,
     internal_fallback: Option<&str>,
-) -> ClipboardContent {
+) -> ClipboardReadOutcome {
     let local = read_local_gui_clipboard();
     if local != ClipboardContent::Empty {
-        return local;
+        return ClipboardReadOutcome::Content(local);
     }
     let tty = query_terminal_clipboard(pause);
-    if tty != ClipboardContent::Empty {
+    if matches!(tty, ClipboardReadOutcome::Content(_)) {
         return tty;
     }
     if let Some(buf) = internal_fallback
         && !buf.is_empty()
     {
-        return ClipboardContent::Text(buf.to_string());
+        return ClipboardReadOutcome::Content(ClipboardContent::Text(buf.to_string()));
     }
-    ClipboardContent::Empty
+    tty
+}
+
+pub fn read_client_clipboard(
+    pause: &InputPauseHandle,
+    internal_fallback: Option<&str>,
+) -> ClipboardContent {
+    match read_client_clipboard_detailed(pause, internal_fallback) {
+        ClipboardReadOutcome::Content(c) => c,
+        _ => ClipboardContent::Empty,
+    }
 }
 
 pub fn mime_to_ext(mime: &str) -> &'static str {
@@ -688,21 +985,33 @@ pub fn stage_clipboard_image_local(
     if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
         return Err("clipboard image exceeds 16 MiB limit".to_string());
     }
-    let state_root = runtime_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let dir = state_root.join("pasted-images");
+    let dir = runtime_dir.join("pasted-images");
+    if let Ok(dm) = fs::symlink_metadata(&dir)
+        && dm.file_type().is_symlink()
+    {
+        return Err("refusing symlinked pasted-images directory".to_string());
+    }
     fs::create_dir_all(&dir).map_err(|e| format!("create pasted-images dir: {e}"))?;
     let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
     let ext = mime_to_ext(mime);
     let path = dir.join(format!("paste-{ts}-{}.{ext}", std::process::id()));
-    fs::write(&path, bytes).map_err(|e| format!("write staged image: {e}"))?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("create staged image: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("write staged image: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("sync staged image: {e}"))?;
+    }
     Ok(path)
 }
 
@@ -720,8 +1029,11 @@ pub fn detect_dropped_image_file(pasted_text: &str) -> Option<(PathBuf, &'static
     } else {
         trimmed
     };
-    let candidate = unquoted.strip_prefix("file://").unwrap_or(unquoted);
-    let unescaped = candidate.replace("\\ ", " ");
+    let candidate = unquoted
+        .strip_prefix("file://localhost")
+        .or_else(|| unquoted.strip_prefix("file://"))
+        .unwrap_or(unquoted);
+    let unescaped = percent_decode_path(&candidate.replace("\\ ", " "));
     let path = PathBuf::from(&unescaped);
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let mime = match ext.as_str() {
@@ -729,13 +1041,55 @@ pub fn detect_dropped_image_file(pasted_text: &str) -> Option<(PathBuf, &'static
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tiff" | "tif" => "image/tiff",
         _ => return None,
     };
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLIPBOARD_IMAGE_BYTES as u64 {
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_CLIPBOARD_IMAGE_BYTES as u64
+    {
+        return None;
+    }
+    // Verify genuine image magic bytes so arbitrary non-image files renamed to .png are never auto-uploaded.
+    let mut hdr = [0u8; 12];
+    let mut f = fs::File::open(&path).ok()?;
+    let n = f.read(&mut hdr).ok()?;
+    let magic_ok = match mime {
+        "image/png" => n >= 4 && &hdr[..4] == b"\x89PNG",
+        "image/jpeg" => n >= 3 && &hdr[..3] == b"\xFF\xD8\xFF",
+        "image/gif" => n >= 4 && (&hdr[..4] == b"GIF8"),
+        "image/webp" => n >= 12 && &hdr[..4] == b"RIFF" && &hdr[8..12] == b"WEBP",
+        "image/bmp" => n >= 2 && &hdr[..2] == b"BM",
+        "image/tiff" => n >= 4 && (&hdr[..4] == b"II*\0" || &hdr[..4] == b"MM\0*"),
+        _ => false,
+    };
+    if !magic_ok {
         return None;
     }
     Some((path, mime))
+}
+
+fn percent_decode_path(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 #[cfg(test)]
@@ -785,32 +1139,65 @@ mod tests {
     }
 
     #[test]
-    fn osc5522_stream_decodes_chunked_png_and_text() {
-        let png_bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
-        let b64 = base64_encode(&png_bytes);
-        let mid = b64.len() / 2;
-        let mime_b64 = base64_encode(b"image/png");
-        let stream = format!(
-            "\x1b]5522;type=read:status=OK\x1b\\\
-             \x1b]5522;type=read:status=DATA:mime={mime_b64};{}\x1b\\\
-             \x1b]5522;type=read:status=DATA;{}\x1b\\\
-             \x1b]5522;type=read:status=DONE\x1b\\",
-            &b64[..mid],
-            &b64[mid..]
-        );
+    fn osc5522_stream_decodes_independently_padded_chunks_and_multi_mime() {
+        // Real Ghostty/Kitty streams encode each <=4096-byte raw chunk separately, so every
+        // 4096-byte chunk ends in `==` padding (`4096 % 3 == 1`)!
+        let mut big_png = vec![0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        for i in 0..9500usize {
+            big_png.push((i % 251) as u8);
+        }
+        let mime_png = base64_encode(b"image/png");
+        let mime_txt = base64_encode(b"text/plain");
+        let mut stream = String::from("\x1b]5522;type=read:status=OK\x1b\\");
+        for chunk in big_png.chunks(4096) {
+            let chunk_b64 = base64_encode(chunk);
+            assert!(
+                chunk.len() != 4096 || chunk_b64.ends_with("=="),
+                "4096-byte chunks always carry == padding"
+            );
+            stream.push_str(&format!(
+                "\x1b]5522;type=read:status=DATA:mime={mime_png};{chunk_b64}\x1b\\"
+            ));
+        }
+        // Also interleave text/plain to verify per-MIME buffers never mix!
+        let txt_b64 = base64_encode(b"fallback text");
+        stream.push_str(&format!(
+            "\x1b]5522;type=read:status=DATA:mime={mime_txt};{txt_b64}\x1b\\\
+             \x1b]5522;type=read:status=DONE\x1b\\"
+        ));
         assert_eq!(
             parse_osc5522_stream(stream.as_bytes()),
             Some(ClipboardContent::Image {
                 mime: "image/png".to_string(),
-                bytes: png_bytes,
+                bytes: big_png,
             })
         );
 
+        // Verify MIME discovery (`.` / `Lg==`) prefers image over text
+        let dot_stream = format!(
+            "\x1b]5522;type=read:status=OK\x1b\\\
+             \x1b]5522;type=read:status=DATA:mime=Lg==;{}\x1b\\\
+             \x1b]5522;type=read:status=DONE\x1b\\",
+            base64_encode(b"text/plain text/html image/png")
+        );
+        let Osc5522ParseState::Complete(map) = parse_osc5522_packets(dot_stream.as_bytes()) else {
+            panic!("expected complete MIME listing");
+        };
+        let list = std::str::from_utf8(map.get(".").unwrap()).unwrap();
+        let offered: Vec<&str> = list.split_whitespace().collect();
+        assert_eq!(pick_preferred_mime(&offered).as_deref(), Some("image/png"));
+
+        // Verify permission denial is surfaced distinctly
+        assert_eq!(
+            parse_osc5522_packets(b"\x1b]5522;type=read:status=EPERM\x1b\\"),
+            Osc5522ParseState::Denied("EPERM".to_string())
+        );
+
+        // Plain text stream still works cleanly
         let text_b64 = base64_encode(b"pasted over ssh!");
-        let txt_mime = base64_encode(b"text/plain");
         let txt_stream = format!(
             "\x1b]5522;type=read:status=OK\x1b\\\
-             \x1b]5522;type=read:status=DATA:mime={txt_mime};{text_b64}\x1b\\\
+             \x1b]5522;type=read:status=DATA:mime={mime_txt};{text_b64}\x1b\\\
              \x1b]5522;type=read:status=DONE\x1b\\"
         );
         assert_eq!(

@@ -5,6 +5,7 @@
 		BadgeCheck,
 		Bug,
 		Check,
+		ClipboardPaste,
 		Code2,
 		FileSearch,
 		GitFork,
@@ -14,16 +15,17 @@
 		Plus,
 		Rocket,
 		RotateCcw,
+		Search,
 		Shield,
-		Sparkles,
 		Terminal,
 		Trash2,
+		Upload,
 		X
 	} from 'lucide-svelte';
 	import { openDagCanvasMenu, openDagNodeMenu } from '$lib/components/menus';
 	import { copyToClipboard } from '$lib/terminal/clipboard';
 	import { lattice } from '$lib/state/lattice.svelte';
-	import type { TaskDag, TaskDagNode } from '$lib/types';
+	import type { DagTemplateSummary, TaskDag, TaskDagNode } from '$lib/types';
 
 	let {
 		seatId,
@@ -41,6 +43,218 @@
 	let inspectorPct = $state(38);
 	let resizingInspector = $state(false);
 	let loadingTpl = $state<string | null>(null);
+
+	// Scalable machine-scoped DAG library search + Upload/Paste state (loads 10 initially, searches all)
+	const DAG_PAGE_SIZE = 10;
+	let libQuery = $state('');
+	let libTemplates = $state<DagTemplateSummary[]>([]);
+	let libTotal = $state(0);
+	let libLibraryTotal = $state(0);
+	let libHasMore = $state(false);
+	let libLoading = $state(false);
+	let libInitializedFor = $state('');
+	let libSearchTimer: ReturnType<typeof setTimeout> | null = null;
+	let libRequestSeq = 0;
+
+	let pasteOpen = $state(false);
+	let pasteText = $state('');
+	let pasteTitle = $state('');
+	let pasteSaveToLib = $state(false);
+	let pasteSaveName = $state('');
+	let importBusy = $state(false);
+	let importError = $state('');
+	let dragOverUpload = $state(false);
+	let uploadInputEl = $state<HTMLInputElement | null>(null);
+
+	const machineLabel = $derived(lattice.computerLabelForPane(seatId));
+
+	const pastePreview = $derived.by(() => {
+		const txt = pasteText.trim();
+		if (!txt) return { ok: false, count: 0, title: '', error: '' };
+		try {
+			if (txt.startsWith('{') || txt.startsWith('[')) {
+				const parsed = JSON.parse(txt);
+				const arr = Array.isArray(parsed) ? parsed : parsed?.nodes;
+				if (!Array.isArray(arr) || arr.length === 0) {
+					return { ok: false, count: 0, title: '', error: 'JSON needs a non-empty "nodes" array.' };
+				}
+				return {
+					ok: true,
+					count: arr.length,
+					title: (!Array.isArray(parsed) && typeof parsed?.title === 'string' ? parsed.title : '') || '',
+					error: ''
+				};
+			}
+			const tokens = txt
+				.split(/[,;\n]+/)
+				.map((s) => s.trim())
+				.filter(Boolean);
+			if (tokens.length === 0) return { ok: false, count: 0, title: '', error: 'Add at least one step.' };
+			return { ok: true, count: tokens.length, title: '', error: '' };
+		} catch (err) {
+			return {
+				ok: false,
+				count: 0,
+				title: '',
+				error: err instanceof Error ? err.message : 'Invalid JSON'
+			};
+		}
+	});
+
+	async function queryDagLibrary(query: string, offset = 0, append = false, refresh = false) {
+		const sid = seatId;
+		if (!sid || sid === 'pending') return;
+		const reqId = ++libRequestSeq;
+		libLoading = true;
+		try {
+			const res = await lattice.searchDagTemplates(sid, {
+				query,
+				limit: DAG_PAGE_SIZE,
+				offset,
+				refresh
+			});
+			if (reqId !== libRequestSeq) return;
+			libTemplates = append ? [...libTemplates, ...res.templates] : res.templates;
+			libTotal = res.total;
+			libLibraryTotal = res.library_total;
+			libHasMore = res.has_more;
+		} finally {
+			if (reqId === libRequestSeq) libLoading = false;
+		}
+	}
+
+	function loadMoreTemplatesIfNeeded() {
+		if (!libHasMore || libLoading) return;
+		void queryDagLibrary(libQuery, libTemplates.length, true);
+	}
+
+	function handleLibraryScroll(e: Event) {
+		const el = e.currentTarget as HTMLElement | null;
+		if (!el || !libHasMore || libLoading) return;
+		if (el.scrollHeight - el.scrollTop - el.clientHeight < 64) {
+			loadMoreTemplatesIfNeeded();
+		}
+	}
+
+	function bindInfiniteSentinel(el: HTMLElement) {
+		if (typeof IntersectionObserver === 'undefined') return;
+		const root = el.closest('[data-dag-library-list], [data-dag-popover-list]') as HTMLElement | null;
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((entry) => entry.isIntersecting)) {
+					loadMoreTemplatesIfNeeded();
+				}
+			},
+			{ root, rootMargin: '60px' }
+		);
+		observer.observe(el);
+		return () => observer.disconnect();
+	}
+	function onLibQueryInput(val: string) {
+		libQuery = val;
+		if (libSearchTimer) clearTimeout(libSearchTimer);
+		libSearchTimer = setTimeout(() => {
+			libSearchTimer = null;
+			void queryDagLibrary(libQuery, 0, false);
+		}, 75);
+	}
+
+	function triggerUploadPicker() {
+		importError = '';
+		uploadInputEl?.click();
+	}
+
+	async function processUploadedFile(file: File) {
+		importError = '';
+		importBusy = true;
+		try {
+			if (file.size > 2 * 1024 * 1024) {
+				throw new Error('DAG file is larger than 2 MiB.');
+			}
+			const text = await file.text();
+			const slug = file.name
+				.replace(/\.dag\.json$|\.json$/i, '')
+				.toLowerCase()
+				.replace(/[^a-z0-9._-]+/g, '-')
+				.replace(/^-+|-+$/g, '');
+			await lattice.importPaneDag(seatId, {
+				raw: text,
+				filename: file.name,
+				save_as: pasteSaveToLib ? (pasteSaveName.trim() || slug) : '',
+				load: true
+			});
+			await lattice.refreshPaneDag(seatId);
+			selectedNodeId = null;
+			hasManualCamera = false;
+			pasteOpen = false;
+			templateMenuOpen = false;
+			lattice.showToast(`Loaded ${file.name} on ${machineLabel}`);
+			if (pasteSaveToLib) {
+				void queryDagLibrary(libQuery, 0, false, true);
+			}
+		} catch (err) {
+			importError = err instanceof Error ? err.message : String(err);
+		} finally {
+			importBusy = false;
+		}
+	}
+
+	function handleUploadInputChange(e: Event) {
+		const input = e.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (file) void processUploadedFile(file);
+	}
+
+	function handleDropDagFile(e: DragEvent) {
+		e.preventDefault();
+		dragOverUpload = false;
+		const file = e.dataTransfer?.files?.[0];
+		if (file) void processUploadedFile(file);
+	}
+
+	async function handlePasteSubmit() {
+		const raw = pasteText.trim();
+		if (!raw) {
+			importError = 'Paste a DAG JSON object, nodes array, or inline shorthand first.';
+			return;
+		}
+		importError = '';
+		importBusy = true;
+		try {
+			const fallbackSlug = (pasteTitle.trim() || pastePreview.title || 'custom-dag')
+				.toLowerCase()
+				.replace(/[^a-z0-9._-]+/g, '-')
+				.replace(/^-+|-+$/g, '');
+			const saveAs = pasteSaveToLib ? (pasteSaveName.trim() || fallbackSlug) : '';
+			await lattice.importPaneDag(seatId, {
+				raw,
+				title: pasteTitle.trim(),
+				save_as: saveAs,
+				load: true
+			});
+			await lattice.refreshPaneDag(seatId);
+			selectedNodeId = null;
+			hasManualCamera = false;
+			pasteOpen = false;
+			pasteText = '';
+			pasteTitle = '';
+			pasteSaveName = '';
+			templateMenuOpen = false;
+			lattice.showToast(
+				saveAs
+					? `Saved & loaded "${saveAs}" on ${machineLabel}`
+					: `Loaded pasted DAG on ${machineLabel}`
+			);
+			if (saveAs) {
+				void queryDagLibrary(libQuery, 0, false, true);
+			}
+		} catch (err) {
+			importError = err instanceof Error ? err.message : String(err);
+		} finally {
+			importBusy = false;
+		}
+	}
 
 	// n8n-style infinite pannable & zoomable canvas state (GPU translate3d + scale)
 	let panX = $state(0);
@@ -96,7 +310,12 @@
 		const sid = seatId;
 		if (sid && sid !== 'pending') {
 			if (!lattice.paneDags[sid]) void lattice.refreshPaneDag(sid);
-			if (lattice.dagTemplates.length === 0) void lattice.fetchDagTemplates();
+			const machineKey = lattice.parsePaneKey(sid).computerId;
+			if (libInitializedFor !== machineKey) {
+				libInitializedFor = machineKey;
+				libQuery = '';
+				void queryDagLibrary('', 0, false, true);
+			}
 		}
 	});
 
@@ -287,7 +506,7 @@
 			onAddStep: () => promptAddStep(),
 			onOpenTemplates: () => {
 				templateMenuOpen = true;
-				if (lattice.dagTemplates.length === 0) void lattice.fetchDagTemplates();
+				void queryDagLibrary(libQuery, 0, false, true);
 			},
 			onResetProgress: () => {
 				selectedNodeId = null;
@@ -303,6 +522,7 @@
 		templateMenuOpen = false;
 		try {
 			await lattice.loadDagTemplate(seatId, templateId);
+			await lattice.refreshPaneDag(seatId);
 			selectedNodeId = null;
 			hasManualCamera = false;
 		} finally {
@@ -315,6 +535,7 @@
 		selectedNodeId = null;
 		hasManualCamera = false;
 		await lattice.clearPaneDag(seatId);
+		void queryDagLibrary(libQuery, 0, false, true);
 	}
 
 	function formatDuration(ms: number | null | undefined): string {
@@ -639,9 +860,16 @@
 
 	// Unified grab-and-pull pan, 2-finger pinch-to-zoom, and double-tap zoom
 	function onCanvasPointerDown(e: PointerEvent) {
+		if (nodes.length === 0) return;
 		if (e.pointerType === 'mouse' && e.button !== 0) return;
 		const target = e.target as HTMLElement | null;
-		if (target?.closest('[data-dag-controls], [data-dag-templates-menu]')) return;
+		if (
+			target?.closest(
+				'[data-dag-controls], [data-dag-templates-menu], [data-dag-empty], input, textarea, select, button, label'
+			)
+		) {
+			return;
+		}
 		templateMenuOpen = false;
 		const onNode = Boolean(target?.closest('[data-dag-node]'));
 
@@ -777,6 +1005,31 @@
 	// n8n-style cursor-anchored wheel zoom (also handles trackpad pinch ctrlKey wheel)
 	function onCanvasWheel(e: WheelEvent) {
 		if (nodes.length === 0 || !canvasEl) return;
+		const target = e.target as HTMLElement | null;
+		const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+		const inMenu = Boolean(target?.closest('[data-dag-templates-menu]'));
+		const menuFocused = Boolean(templateMenuOpen && activeEl?.closest('[data-dag-templates-menu]'));
+
+		if (inMenu || menuFocused) {
+			// If scrolling directly inside the scrollable list, let native scrolling handle it
+			if (target?.closest('[data-dag-popover-list]')) {
+				return;
+			}
+			// If scrolling over the menu chrome or while the menu is focused, scroll the menu list instead of the DAG
+			const listEl = canvasEl.querySelector('[data-dag-popover-list]') as HTMLElement | null;
+			if (listEl) {
+				e.preventDefault();
+				const step =
+					e.deltaMode === 1 ? e.deltaY * 18 : e.deltaMode === 2 ? e.deltaY * listEl.clientHeight : e.deltaY;
+				listEl.scrollTop += step;
+			}
+			return;
+		}
+
+		if (target?.closest('[data-dag-controls], [data-dag-empty]')) {
+			return;
+		}
+
 		e.preventDefault();
 		hasManualCamera = true;
 		animateCamera = false;
@@ -903,6 +1156,16 @@
 		</div>
 	</div>
 
+	<!-- Hidden machine-scoped file upload input (always mounted so both empty & active views can upload) -->
+	<input
+		bind:this={uploadInputEl}
+		type="file"
+		accept=".json,.dag.json,application/json"
+		onchange={handleUploadInputChange}
+		class="hidden"
+		data-dag-upload-input
+	/>
+
 	<!-- n8n-Style Infinite Pannable / Pinch-Zoomable / Double-Tap Dot-Grid Canvas -->
 	<div
 		{@attach bindCanvasViewport}
@@ -917,47 +1180,279 @@
 		data-dag-canvas
 		data-dag-zoom={zoom.toFixed(2)}
 		data-dag-pan="{panX},{panY}"
-		class="dag-dot-grid relative min-h-0 flex-1 overflow-hidden touch-none {nodes.length > 0
+		class="dag-dot-grid relative min-h-0 flex-1 overflow-hidden {nodes.length > 0
 			? draggingCanvas
-				? 'cursor-grabbing'
-				: 'cursor-grab'
+				? 'touch-none cursor-grabbing'
+				: 'touch-none cursor-grab'
 			: ''}"
 		style="background-position: {panX}px {panY}px; background-size: {Math.max(10, Math.round(18 * zoom))}px {Math.max(10, Math.round(18 * zoom))}px;"
 	>
 		{#if nodes.length === 0}
-			<!-- Clean Empty Agent DAG State -->
-			<div class="flex h-full flex-col items-center justify-center gap-4 overflow-y-auto p-5 text-center" data-dag-empty>
-				<div class="flex h-10 w-10 items-center justify-center rounded-xl border border-border-subtle bg-panel text-ink-muted">
-					<GitFork class="h-4 w-4" />
-				</div>
-				<div class="max-w-xs space-y-1">
-					<div class="text-xs font-medium text-ink">Empty Agent DAG</div>
-					<p class="text-[11px] leading-relaxed text-ink-dim">
-						Blank DAG created for this pane. The agent can build it via <code class="font-mono text-ink-muted">lattice dag</code>, or load a premade template below.
-					</p>
-				</div>
-				{#if dag?.file}
-					<div class="max-w-full truncate rounded border border-border-subtle bg-panel/80 px-2 py-1 font-mono text-[9.5px] text-ink-dim">
-						{dag.file}
+			<!-- Scalable Machine-Scoped Empty DAG View: Upload / Paste + Searchable Paginated Library (10 initial) -->
+			<div
+				class="flex h-full flex-col items-center overflow-y-auto px-4 py-6 select-text"
+				data-dag-empty
+				ondragover={(e) => {
+					e.preventDefault();
+					dragOverUpload = true;
+				}}
+				ondragleave={() => (dragOverUpload = false)}
+				ondrop={handleDropDagFile}
+			>
+				<div
+					class="my-auto flex w-full max-w-lg flex-col gap-3.5 rounded-xl border bg-panel/95 p-4 shadow-sm backdrop-blur-sm transition-colors {dragOverUpload
+						? 'border-ink ring-1 ring-ink/40'
+						: 'border-border-subtle'}"
+				>
+					<!-- Compact Header + Machine Scope -->
+					<div class="flex items-start justify-between gap-3">
+						<div class="flex min-w-0 items-center gap-2.5">
+							<div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-canvas text-ink-muted">
+								<GitFork class="h-4 w-4" />
+							</div>
+							<div class="min-w-0">
+								<div class="flex items-center gap-2">
+									<span class="text-xs font-semibold text-ink">Agent DAG</span>
+									<span
+										class="rounded border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[9.5px] text-ink-muted"
+										data-dag-machine-scope
+									>
+										{machineLabel}
+									</span>
+								</div>
+								<p class="mt-0.5 text-[11px] text-ink-dim">
+									Scoped to this pane. Build via <code class="font-mono text-ink-muted">lattice dag</code>, upload, paste, or search saved DAGs.
+								</p>
+							</div>
+						</div>
 					</div>
-				{/if}
-				{#if lattice.dagTemplates.length > 0}
-					<div class="flex max-w-sm flex-wrap items-center justify-center gap-1.5">
-						{#each lattice.dagTemplates as tpl (tpl.id)}
-							<button
-								type="button"
-								onclick={() => void handleLoadTemplate(tpl.id)}
-								disabled={loadingTpl === tpl.id}
-								data-dag-quick-template={tpl.id}
-								class="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-panel px-2.5 py-1.5 text-[11px] text-ink-muted transition-colors hover:border-border-strong hover:bg-elevated hover:text-ink disabled:opacity-50"
+
+					<!-- Primary Import Options: Upload File OR Paste JSON/Shorthand -->
+					<div class="grid grid-cols-2 gap-2" data-dag-import-actions>
+						<button
+							type="button"
+							onclick={triggerUploadPicker}
+							disabled={importBusy}
+							data-dag-upload-btn
+							class="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-canvas px-3 text-[11.5px] font-medium text-ink transition-colors hover:border-border-strong hover:bg-hover disabled:opacity-50"
+						>
+							<Upload class="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+							<span>Upload DAG</span>
+						</button>
+						<button
+							type="button"
+							onclick={() => {
+								pasteOpen = !pasteOpen;
+								importError = '';
+							}}
+							disabled={importBusy}
+							data-dag-paste-btn
+							class="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11.5px] font-medium transition-colors disabled:opacity-50 {pasteOpen
+								? 'border-ink bg-ink text-canvas'
+								: 'border-border-subtle bg-canvas text-ink hover:border-border-strong hover:bg-hover'}"
+						>
+							<ClipboardPaste class="h-3.5 w-3.5 shrink-0" />
+							<span>Paste DAG</span>
+						</button>
+					</div>
+
+					{#if importError}
+						<div
+							class="rounded-md border border-status-err/40 bg-status-err/12 px-2.5 py-1.5 text-[11px] text-status-err"
+							data-dag-import-error
+						>
+							{importError}
+						</div>
+					{/if}
+
+					<!-- Inline Paste DAG Drawer -->
+					{#if pasteOpen}
+						<div
+							class="space-y-2.5 rounded-lg border border-border-strong bg-canvas p-3"
+							data-dag-paste-panel
+						>
+							<div class="flex items-center justify-between gap-2">
+								<span class="text-[11px] font-medium text-ink">Paste DAG JSON or shorthand</span>
+								{#if pastePreview.ok}
+									<span class="font-mono text-[10px] text-status-ok" data-dag-paste-valid>
+										{pastePreview.count} {pastePreview.count === 1 ? 'step' : 'steps'} valid
+									</span>
+								{:else if pasteText.trim()}
+									<span class="truncate font-mono text-[10px] text-status-err">
+										{pastePreview.error}
+									</span>
+								{/if}
+							</div>
+							<textarea
+								bind:value={pasteText}
+								rows={5}
+								spellcheck={false}
+								data-dag-paste-textarea
+								placeholder={'{"title":"My Workflow","nodes":[{"id":"spec","title":"Spec","deps":[]},{"id":"build","title":"Build","deps":["spec"]}]}\n\nor shorthand: spec:Clarify, build:Implement>spec, test:Verify>build'}
+								class="w-full resize-y rounded-md border border-border-subtle bg-panel px-2.5 py-2 font-mono text-[11px] leading-relaxed text-ink placeholder:text-ink-dim/70 focus:border-ink focus:outline-none"
+							></textarea>
+							<div class="flex flex-wrap items-center gap-2">
+								<input
+									type="text"
+									bind:value={pasteTitle}
+									placeholder="Optional title override"
+									data-dag-paste-title
+									class="h-7 min-w-[140px] flex-1 rounded-md border border-border-subtle bg-panel px-2 text-[11px] text-ink placeholder:text-ink-dim/70 focus:border-ink focus:outline-none"
+								/>
+								<label class="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-muted">
+									<input
+										type="checkbox"
+										bind:checked={pasteSaveToLib}
+										data-dag-save-library-toggle
+										class="h-3.5 w-3.5 rounded border-border-strong accent-ink"
+									/>
+									<span>Save to {machineLabel}</span>
+								</label>
+							</div>
+							{#if pasteSaveToLib}
+								<input
+									type="text"
+									bind:value={pasteSaveName}
+									placeholder="Template ID (e.g. api-migration)"
+									data-dag-paste-save-name
+									class="h-7 w-full rounded-md border border-border-subtle bg-panel px-2 font-mono text-[11px] text-ink placeholder:text-ink-dim/70 focus:border-ink focus:outline-none"
+								/>
+							{/if}
+							<div class="flex items-center justify-end gap-1.5 pt-0.5">
+								<button
+									type="button"
+									onclick={() => {
+										pasteOpen = false;
+										importError = '';
+									}}
+									class="h-7 rounded-md border border-border-subtle px-2.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
+								>
+									Cancel
+								</button>
+								<button
+									type="button"
+									onclick={() => void handlePasteSubmit()}
+									disabled={importBusy || !pastePreview.ok}
+									data-dag-paste-submit
+									class="h-7 rounded-md bg-ink px-3 text-[11px] font-medium text-canvas transition-opacity hover:opacity-90 disabled:opacity-40"
+								>
+									{importBusy ? 'Loading…' : 'Load into pane'}
+								</button>
+							</div>
+						</div>
+					{/if}
+
+					<!-- Scalable Searchable DAG Library (loads 10 rows; searches ALL DAGs on this machine) -->
+					<div class="space-y-2 border-t border-border-subtle pt-3" data-dag-library>
+						<div class="relative flex items-center">
+							<Search class="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-dim" />
+							<input
+								type="text"
+								value={libQuery}
+								oninput={(e) => onLibQueryInput((e.currentTarget as HTMLInputElement).value)}
+								placeholder={libLibraryTotal > 0
+									? `Search ${libLibraryTotal.toLocaleString()} DAGs on ${machineLabel}…`
+									: `Search saved DAGs on ${machineLabel}…`}
+								data-dag-search-input
+								class="h-8 w-full rounded-lg border border-border-subtle bg-canvas pr-7 pl-8 text-xs text-ink placeholder:text-ink-dim focus:border-ink focus:outline-none"
+							/>
+							{#if libQuery}
+								<button
+									type="button"
+									onclick={() => onLibQueryInput('')}
+									aria-label="Clear DAG search"
+									class="absolute right-2 flex h-4 w-4 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
+								>
+									<X class="h-3 w-3" />
+								</button>
+							{/if}
+						</div>
+
+						<div class="flex items-center justify-between px-0.5 font-mono text-[10px] text-ink-dim" data-dag-library-meta>
+							<span>
+								{#if libQuery.trim()}
+									{libTotal.toLocaleString()} match{libTotal === 1 ? '' : 'es'} of {libLibraryTotal.toLocaleString()}
+								{:else if libLibraryTotal > 0}
+									Showing {libTemplates.length} of {libLibraryTotal.toLocaleString()} saved DAGs
+								{:else}
+									0 saved DAGs on {machineLabel}
+								{/if}
+							</span>
+							{#if libLoading}
+								<span>Searching…</span>
+							{/if}
+						</div>
+
+						{#if libTemplates.length > 0}
+							<div
+								onscroll={handleLibraryScroll}
+								class="max-h-64 divide-y divide-border-subtle overflow-y-auto rounded-lg border border-border-subtle bg-canvas"
+								data-dag-library-list
 							>
-								<Sparkles class="h-3 w-3 shrink-0 opacity-70" />
-								<span>{tpl.id}</span>
-								<span class="font-mono text-[9.5px] text-ink-dim">{tpl.node_count}</span>
-							</button>
-						{/each}
+								{#each libTemplates as tpl (tpl.id)}
+									<button
+										type="button"
+										onclick={() => void handleLoadTemplate(tpl.id)}
+										disabled={loadingTpl === tpl.id}
+										data-dag-quick-template={tpl.id}
+										class="group flex w-full items-center justify-between gap-2.5 px-3 py-2 text-left transition-colors hover:bg-hover disabled:opacity-50"
+									>
+										<div class="min-w-0 flex-1">
+											<div class="flex items-center gap-1.5">
+												<span class="truncate text-xs font-medium text-ink">{tpl.title}</span>
+												<span class="shrink-0 font-mono text-[10px] text-ink-dim">{tpl.id}</span>
+											</div>
+											{#if tpl.description}
+												<div class="mt-0.5 truncate text-[10.5px] text-ink-dim">
+													{tpl.description}
+												</div>
+											{/if}
+										</div>
+										<div class="flex shrink-0 items-center gap-2">
+											<span class="rounded border border-border-subtle bg-panel px-1.5 py-0.5 font-mono text-[10px] text-ink-muted">
+												{tpl.node_count}
+											</span>
+											<span class="text-[10.5px] font-medium text-ink-dim transition-colors group-hover:text-ink">
+												{loadingTpl === tpl.id ? '…' : 'Load'}
+											</span>
+										</div>
+									</button>
+								{/each}
+								{#if libHasMore}
+									<div
+										{@attach bindInfiniteSentinel}
+										data-dag-infinite-sentinel
+										class="py-2 text-center font-mono text-[10px] text-ink-dim"
+									>
+										{libLoading
+											? 'Loading more…'
+											: `Scroll for more (${(libTotal - libTemplates.length).toLocaleString()} left)`}
+									</div>
+								{/if}
+							</div>
+						{:else if !libLoading}
+							<div
+								class="rounded-lg border border-dashed border-border-subtle bg-canvas/60 px-3 py-4 text-center text-[11px] text-ink-dim"
+								data-dag-library-empty
+							>
+								{#if libQuery.trim()}
+									No DAGs match "{libQuery.trim()}".
+								{:else}
+									No saved DAGs on {machineLabel} yet. Upload a <code class="font-mono">.dag.json</code>, paste one above, or build one via <code class="font-mono">lattice dag set</code>.
+								{/if}
+							</div>
+						{/if}
 					</div>
-				{/if}
+
+					{#if dag?.file}
+						<div
+							class="truncate border-t border-border-subtle pt-2 font-mono text-[9.5px] text-ink-dim"
+							title={dag.file}
+						>
+							{dag.file}
+						</div>
+					{/if}
+				</div>
 			</div>
 		{:else}
 			<!-- GPU-transformed Infinite Canvas Stage -->
@@ -1043,9 +1538,9 @@
 									: 'top-1/2 -left-[5px] -translate-y-1/2'} {isSelected
 									? 'border-ink bg-ink'
 									: n.state === 'done'
-										? 'border-emerald-500/80 bg-canvas'
+										? 'border-status-ok bg-canvas'
 										: n.state === 'failed'
-											? 'border-red-500/80 bg-canvas'
+											? 'border-status-err bg-canvas'
 											: 'border-border-strong bg-canvas'}"
 							></span>
 						{/if}
@@ -1058,9 +1553,9 @@
 									: 'top-1/2 -right-[5px] -translate-y-1/2'} {isSelected
 									? 'border-ink bg-ink'
 									: n.state === 'done'
-										? 'border-emerald-500/80 bg-canvas'
+										? 'border-status-ok bg-canvas'
 										: n.state === 'failed'
-											? 'border-red-500/80 bg-canvas'
+											? 'border-status-err bg-canvas'
 											: 'border-border-strong bg-canvas'}"
 							></span>
 						{/if}
@@ -1099,14 +1594,14 @@
 							<!-- Status badge (ONLY emerald pass / red fail use color!) -->
 							{#if n.state === 'done'}
 								<span
-									class="flex h-5 w-6 shrink-0 items-center justify-center rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-500"
+									class="flex h-5 w-6 shrink-0 items-center justify-center rounded border border-status-ok/40 bg-status-ok/12 text-status-ok"
 									title="Passed"
 								>
 									<Check class="h-3 w-3" strokeWidth={2.5} />
 								</span>
 							{:else if n.state === 'failed'}
 								<span
-									class="flex h-5 w-6 shrink-0 items-center justify-center rounded border border-red-500/45 bg-red-500/10 text-red-500"
+									class="flex h-5 w-6 shrink-0 items-center justify-center rounded border border-status-err/45 bg-status-err/12 text-status-err"
 									title="Failed"
 								>
 									<X class="h-3 w-3" strokeWidth={2.5} />
@@ -1141,9 +1636,9 @@
 							{/if}
 							<span
 								class={n.state === 'done'
-									? 'text-emerald-500'
+									? 'text-status-ok'
 									: n.state === 'failed'
-										? 'text-red-500'
+										? 'text-status-err'
 										: n.state === 'running'
 											? 'text-ink'
 											: 'text-ink-dim'}
@@ -1213,41 +1708,110 @@
 						onclick={(e) => {
 							e.stopPropagation();
 							templateMenuOpen = !templateMenuOpen;
-							if (templateMenuOpen && lattice.dagTemplates.length === 0) {
-								void lattice.fetchDagTemplates();
+							if (templateMenuOpen) {
+								void queryDagLibrary(libQuery, 0, false, true);
 							}
 						}}
 						data-dag-templates-btn
 						class="flex h-6 w-6 items-center justify-center rounded text-ink-dim hover:bg-hover hover:text-ink"
-						title="Load premade DAG template"
-						aria-label="DAG templates"
+						title="DAG library & upload"
+						aria-label="DAG library"
 					>
 						<Layers class="h-3 w-3" />
 					</button>
 					{#if templateMenuOpen}
 						<div
-							class="absolute bottom-full left-0 z-40 mb-1.5 w-60 rounded-lg border border-border-strong bg-panel p-1.5 shadow-2xl"
+							class="absolute bottom-full left-0 z-40 mb-1.5 w-72 cursor-default touch-auto rounded-lg border border-border-strong bg-panel p-2 shadow-2xl select-text"
 							data-dag-templates-menu
 						>
-							<div class="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-ink-dim">
-								Load Premade DAG
+							<div class="mb-1.5 flex items-center justify-between px-1">
+								<span class="text-[10px] font-medium uppercase tracking-wider text-ink-dim">
+									DAG Library · {machineLabel}
+								</span>
+								<span class="font-mono text-[9.5px] text-ink-dim">
+									{libTemplates.length}/{libTotal}
+								</span>
 							</div>
-							{#each lattice.dagTemplates as tpl (tpl.id)}
+							<div class="relative mb-1.5 flex items-center">
+								<Search class="pointer-events-none absolute left-2 h-3 w-3 text-ink-dim" />
+								<input
+									type="text"
+									value={libQuery}
+									oninput={(e) => onLibQueryInput((e.currentTarget as HTMLInputElement).value)}
+									placeholder="Search saved DAGs…"
+									data-dag-popover-search
+									class="h-7 w-full rounded-md border border-border-subtle bg-canvas pr-6 pl-6.5 text-[11px] text-ink placeholder:text-ink-dim focus:border-ink focus:outline-none"
+								/>
+								{#if libQuery}
+									<button
+										type="button"
+										onclick={() => onLibQueryInput('')}
+										class="absolute right-1.5 text-ink-dim hover:text-ink"
+										aria-label="Clear search"
+									>
+										<X class="h-2.5 w-2.5" />
+									</button>
+								{/if}
+							</div>
+							<div
+								onscroll={handleLibraryScroll}
+								data-dag-popover-list
+								class="max-h-48 touch-pan-y overflow-y-auto overscroll-contain"
+							>
+								{#each libTemplates as tpl (tpl.id)}
+									<button
+										type="button"
+										onclick={() => void handleLoadTemplate(tpl.id)}
+										data-dag-template-option={tpl.id}
+										class="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs text-ink transition-colors hover:bg-hover"
+									>
+										<span class="min-w-0 truncate font-medium">{tpl.title}</span>
+										<span class="shrink-0 font-mono text-[10px] text-ink-dim">{tpl.node_count}</span>
+									</button>
+								{:else}
+									<div class="px-2 py-2 text-[11px] text-ink-dim">
+										{libQuery.trim() ? 'No matching DAGs.' : 'No saved DAGs yet.'}
+									</div>
+								{/each}
+								{#if libHasMore}
+									<div
+										{@attach bindInfiniteSentinel}
+										class="py-1.5 text-center font-mono text-[9.5px] text-ink-dim"
+									>
+										{libLoading ? 'Loading…' : `Scroll for more (${libTotal - libTemplates.length})`}
+									</div>
+								{/if}
+							</div>
+							<div class="my-1.5 border-t border-border-subtle"></div>
+							<div class="grid grid-cols-2 gap-1">
 								<button
 									type="button"
-									onclick={() => void handleLoadTemplate(tpl.id)}
-									data-dag-template-option={tpl.id}
-									class="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs text-ink transition-colors hover:bg-hover"
+									onclick={() => {
+										templateMenuOpen = false;
+										triggerUploadPicker();
+									}}
+									class="flex items-center justify-center gap-1 rounded-md border border-border-subtle bg-canvas px-2 py-1 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
 								>
-									<span class="truncate font-medium">{tpl.title}</span>
-									<span class="shrink-0 font-mono text-[10px] text-ink-dim">{tpl.node_count}</span>
+									<Upload class="h-3 w-3" />
+									<span>Upload</span>
 								</button>
-							{/each}
-							<div class="my-1 border-t border-border-subtle"></div>
+								<button
+									type="button"
+									onclick={() => {
+										templateMenuOpen = false;
+										pasteOpen = true;
+										void handleClearDag();
+									}}
+									class="flex items-center justify-center gap-1 rounded-md border border-border-subtle bg-canvas px-2 py-1 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
+								>
+									<ClipboardPaste class="h-3 w-3" />
+									<span>Paste</span>
+								</button>
+							</div>
 							<button
 								type="button"
 								onclick={() => void handleClearDag()}
-								class="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs text-ink-dim transition-colors hover:bg-hover hover:text-ink"
+								class="mt-1 flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs text-ink-dim transition-colors hover:bg-hover hover:text-ink"
 							>
 								<Trash2 class="h-3 w-3" />
 								<span>Reset to empty DAG</span>
@@ -1286,9 +1850,9 @@
 					<span class="truncate font-mono text-xs font-semibold text-ink">{selectedNode.id}</span>
 					<span
 						class="shrink-0 font-mono text-[10px] font-medium {selectedNode.state === 'done'
-							? 'text-emerald-500'
+							? 'text-status-ok'
 							: selectedNode.state === 'failed'
-								? 'text-red-500'
+								? 'text-status-err'
 								: 'text-ink-muted'}"
 						data-dag-inspector-status
 					>

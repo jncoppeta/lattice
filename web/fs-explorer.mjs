@@ -492,6 +492,10 @@ export function createDownloadTicket({ kind = 'file', path: filePath = null, pat
 	pruneTickets()
 	const exp = Date.now() + TICKET_TTL_MS
 	if (kind === 'zip') {
+		if (ticketStore.size >= 256) {
+			const oldestKey = ticketStore.keys().next().value
+			if (oldestKey) ticketStore.delete(oldestKey)
+		}
 		const id = crypto.randomBytes(16).toString('hex')
 		const sig = crypto.createHmac('sha256', TICKET_SECRET).update(`zip:${id}:${exp}`).digest('hex').slice(0, 32)
 		ticketStore.set(id, { kind: 'zip', paths: Array.isArray(paths) ? paths : [], name: name || null, exp })
@@ -592,7 +596,10 @@ async function collectZipPlan(rawPaths) {
 		return name
 	}
 
-	async function walk(absPath, zipRel, depth) {
+	const isInsideRealRoot = (realFile, rootRealDir) =>
+		realFile === rootRealDir || realFile.startsWith(rootRealDir === '/' ? '/' : `${rootRealDir}/`)
+
+	async function walk(absPath, zipRel, depth, rootRealDir) {
 		if (depth > MAX_ZIP_STREAM_DEPTH) return
 		if (items.length >= MAX_ZIP_STREAM_FILES) {
 			throw new FsError('ZIP_TOO_MANY_FILES', `archive exceeds ${MAX_ZIP_STREAM_FILES} files limit`, 413)
@@ -603,16 +610,20 @@ async function collectZipPlan(rawPaths) {
 		} catch {
 			return
 		}
-		// Never recurse into symlinked directories (prevents infinite cycles & escaping)
+		// Never recurse into symlinked directories; for symlinked files, require realpath inside rootRealDir
 		if (lst.isSymbolicLink()) {
 			try {
-				const tgt = await fsp.stat(absPath)
+				const realFile = await fsp.realpath(absPath)
+				if (!isInsideRealRoot(realFile, rootRealDir)) {
+					return
+				}
+				const tgt = await fsp.stat(realFile)
 				if (!tgt.isFile()) return
 				if (totalBytes + tgt.size > MAX_ZIP_STREAM_BYTES) {
 					throw new FsError('ZIP_TOO_LARGE', 'archive exceeds 2 GiB streaming limit', 413)
 				}
 				totalBytes += tgt.size
-				items.push({ fsPath: absPath, zipName: uniqueName(zipRel), mtimeMs: tgt.mtimeMs, size: tgt.size })
+				items.push({ fsPath: realFile, zipName: uniqueName(zipRel), mtimeMs: tgt.mtimeMs, size: tgt.size })
 			} catch (err) {
 				if (err instanceof FsError) throw err
 			}
@@ -663,9 +674,14 @@ async function collectZipPlan(rawPaths) {
 						}
 						if (d.isSymbolicLink()) {
 							try {
-								const tgt = await fsp.stat(childAbs)
+								const realFile = await fsp.realpath(childAbs)
+								if (!isInsideRealRoot(realFile, rootRealDir)) {
+									childResults[i] = null
+									continue
+								}
+								const tgt = await fsp.stat(realFile)
 								if (tgt.isFile()) {
-									childResults[i] = { file: true, fsPath: childAbs, childRel, mtimeMs: tgt.mtimeMs, size: tgt.size }
+									childResults[i] = { file: true, fsPath: realFile, childRel, mtimeMs: tgt.mtimeMs, size: tgt.size }
 								}
 							} catch {
 								childResults[i] = null
@@ -690,7 +706,7 @@ async function collectZipPlan(rawPaths) {
 				items.push({ fsPath: r.fsPath, zipName: uniqueName(r.childRel), mtimeMs: r.mtimeMs, size: r.size })
 			}
 			for (const sub of subdirs) {
-				await walk(sub.childAbs, sub.childRel, depth + 1)
+				await walk(sub.childAbs, sub.childRel, depth + 1, rootRealDir)
 			}
 		}
 		// Skip FIFOs, sockets, device nodes cleanly
@@ -699,7 +715,14 @@ async function collectZipPlan(rawPaths) {
 	for (const raw of rawPaths) {
 		const abs = normalizeFsPath(raw)
 		const base = path.basename(abs) || 'root'
-		await walk(abs, base, 0)
+		let rootRealDir
+		try {
+			const topLst = await fsp.lstat(abs)
+			rootRealDir = await fsp.realpath(topLst.isDirectory() ? abs : path.dirname(abs))
+		} catch {
+			continue
+		}
+		await walk(abs, base, 0, rootRealDir)
 	}
 	if (items.length === 0) {
 		throw new FsError('EMPTY_ARCHIVE', 'no readable regular files found to archive', 404)
@@ -912,10 +935,37 @@ async function resolveUploadDestination(baseDir, relPath, name, conflict = 'rena
 	if (targetPath !== absBase && !targetPath.startsWith(absBase === '/' ? '/' : `${absBase}/`)) {
 		throw new FsError('PATH_ESCAPE', 'Upload target escapes destination directory', 400)
 	}
-	const parentDir = path.dirname(targetPath)
-	await fsp.mkdir(parentDir, { recursive: true })
+	const normConflict = conflict === 'fail' || conflict === 'overwrite' ? conflict : 'rename'
+	const realBase = await fsp.realpath(absBase)
+	// Walk directory segments before creating so pre-existing symlinks cannot cause mkdir outside absBase
+	let curDir = realBase
+	for (const seg of segs.slice(0, -1)) {
+		curDir = path.join(curDir, seg)
+		try {
+			const lst = await fsp.lstat(curDir)
+			if (lst.isSymbolicLink()) {
+				throw new FsError('PATH_ESCAPE', 'Upload destination traverses symlink', 400)
+			}
+		} catch (e) {
+			if (e instanceof FsError) throw e
+			await fsp.mkdir(curDir, { mode: 0o700 })
+		}
+	}
+	const parentDir = await fsp.realpath(curDir)
+	if (parentDir !== realBase && !parentDir.startsWith(realBase === '/' ? '/' : `${realBase}/`)) {
+		throw new FsError('PATH_ESCAPE', 'Upload destination escapes base directory via symlink', 400)
+	}
+	const safeTargetPath = path.join(parentDir, segs[segs.length - 1])
+	try {
+		const targetStat = await fsp.lstat(safeTargetPath)
+		if (targetStat.isSymbolicLink() && normConflict !== 'rename') {
+			throw new FsError('PATH_ESCAPE', 'Refusing to overwrite symlink destination', 400)
+		}
+	} catch (e) {
+		if (e instanceof FsError) throw e
+	}
 
-	let finalPath = targetPath
+	let finalPath = safeTargetPath
 	const exists = async (p) => {
 		try {
 			await fsp.lstat(p)
@@ -926,10 +976,10 @@ async function resolveUploadDestination(baseDir, relPath, name, conflict = 'rena
 	}
 
 	if (await exists(finalPath)) {
-		if (conflict === 'fail') {
+		if (normConflict === 'fail') {
 			throw new FsError('EEXIST', `Already exists: ${path.basename(finalPath)}`, 409)
 		}
-		if (conflict === 'rename') {
+		if (normConflict === 'rename') {
 			const base = path.basename(finalPath)
 			const dot = base.lastIndexOf('.')
 			const hasExt = dot > 0
@@ -970,7 +1020,7 @@ export async function saveFsUploadRaw(readable, { dir, name, relPath = '', confl
 		}
 	}
 	let total = 0
-	const ws = fs.createWriteStream(tmpPath, { flags: 'wx', mode: 0o644, highWaterMark: 256 * 1024 })
+	const ws = fs.createWriteStream(tmpPath, { flags: 'wx', mode: 0o600, highWaterMark: 256 * 1024 })
 	try {
 		for await (const raw of readable) {
 			const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
@@ -1022,6 +1072,24 @@ export function reapStaleFsUploads() {
 	}
 }
 
+function closeFsUploadFdOnce(sess) {
+	if (!sess || sess.fdClosed) return
+	if (sess.inFlight > 0) return
+	sess.fdClosed = true
+	try {
+		fs.closeSync(sess.fd)
+	} catch {
+		/* ignore */
+	}
+	if (sess.unlinkOnClose) {
+		try {
+			fs.unlinkSync(sess.tmpPath)
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
 export async function startFsChunkedUpload({
 	dir,
 	name = 'file',
@@ -1055,7 +1123,7 @@ export async function startFsChunkedUpload({
 	const tmpPath = path.join(absBase, `.lattice-up-${uploadId}.tmp`)
 	let fd
 	try {
-		fd = fs.openSync(tmpPath, 'wx', 0o644)
+		fd = fs.openSync(tmpPath, 'wx', 0o600)
 	} catch (err) {
 		throw mapErrnoToFsError(err, absBase)
 	}
@@ -1065,6 +1133,11 @@ export async function startFsChunkedUpload({
 		absBase,
 		tmpPath,
 		fd,
+		closed: false,
+		fdClosed: false,
+		unlinkOnClose: false,
+		inFlight: 0,
+		drainWaiters: [],
 		name: String(name || 'file'),
 		relPath: String(relPath || ''),
 		conflict: String(conflict || 'rename'),
@@ -1084,24 +1157,29 @@ export async function startFsChunkedUpload({
 
 export async function appendFsUploadChunkStream(uploadId, readable, explicitOffset = null) {
 	const sess = activeFsUploads.get(uploadId)
-	if (!sess) throw new FsError('UPLOAD_NOT_FOUND', 'Upload session not found or expired', 404)
+	if (!sess || sess.closed) throw new FsError('UPLOAD_NOT_FOUND', 'Upload session not found or expired', 404)
 	const hasExplicit = explicitOffset !== null && Number.isFinite(explicitOffset) && explicitOffset >= 0
 	if (explicitOffset !== null && (!Number.isFinite(explicitOffset) || explicitOffset < 0)) {
 		throw new FsError('INVALID_OFFSET', 'Invalid chunk offset', 400)
 	}
 	sess.updatedAt = Date.now()
 	// Buffer single chunk (<=768 KiB) before positional write so concurrent HTTP/2 PUTs never interleave offsets
+	const MAX_FS_PUT_CHUNK_BYTES = 16 * 1024 * 1024
 	const parts = []
 	let chunkBytes = 0
 	for await (const raw of readable) {
+		if (sess.closed) throw new FsError('UPLOAD_CLOSED', 'Upload session closed while receiving chunk', 409)
 		const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
 		if (buf.length === 0) continue
 		chunkBytes += buf.length
-		if (chunkBytes > MAX_FS_UPLOAD_BYTES) {
+		if (chunkBytes > MAX_FS_PUT_CHUNK_BYTES) {
 			abortFsChunkedUpload(uploadId)
-			throw new FsError('FILE_TOO_LARGE', 'File exceeds 2 GiB limit', 413)
+			throw new FsError('FILE_TOO_LARGE', 'Single upload chunk exceeds 16 MiB limit', 413)
 		}
 		parts.push(buf)
+	}
+	if (sess.closed || sess.fdClosed) {
+		throw new FsError('UPLOAD_CLOSED', 'Upload session closed before writing chunk', 409)
 	}
 	const combined = parts.length === 1 ? parts[0] : Buffer.concat(parts)
 	const writeOffset = hasExplicit ? explicitOffset : sess.maxEnd
@@ -1110,7 +1188,16 @@ export async function appendFsUploadChunkStream(uploadId, readable, explicitOffs
 		throw new FsError('FILE_TOO_LARGE', 'File exceeds 2 GiB limit', 413)
 	}
 	if (combined.length > 0) {
-		await pwriteAsync(sess.fd, combined, writeOffset)
+		sess.inFlight += 1
+		try {
+			await pwriteAsync(sess.fd, combined, writeOffset)
+		} finally {
+			sess.inFlight -= 1
+			if (sess.inFlight === 0 && sess.closed) {
+				closeFsUploadFdOnce(sess)
+				for (const fn of sess.drainWaiters.splice(0)) fn()
+			}
+		}
 	}
 	sess.received += combined.length
 	if (writeOffset + combined.length > sess.maxEnd) {
@@ -1121,13 +1208,13 @@ export async function appendFsUploadChunkStream(uploadId, readable, explicitOffs
 
 export async function finishFsChunkedUpload(uploadId) {
 	const sess = activeFsUploads.get(uploadId)
-	if (!sess) throw new FsError('UPLOAD_NOT_FOUND', 'Upload session not found or expired', 404)
+	if (!sess || sess.closed) throw new FsError('UPLOAD_NOT_FOUND', 'Upload session not found or expired', 404)
+	sess.closed = true
 	activeFsUploads.delete(uploadId)
-	try {
-		fs.closeSync(sess.fd)
-	} catch {
-		/* ignore */
+	if (sess.inFlight > 0) {
+		await new Promise((resolve) => sess.drainWaiters.push(resolve))
 	}
+	closeFsUploadFdOnce(sess)
 	const cleanup = () => {
 		try {
 			fs.unlinkSync(sess.tmpPath)
@@ -1166,17 +1253,10 @@ export async function finishFsChunkedUpload(uploadId) {
 export function abortFsChunkedUpload(uploadId) {
 	const sess = activeFsUploads.get(uploadId)
 	if (!sess) return false
+	sess.closed = true
+	sess.unlinkOnClose = true
 	activeFsUploads.delete(uploadId)
-	try {
-		fs.closeSync(sess.fd)
-	} catch {
-		/* ignore */
-	}
-	try {
-		fs.unlinkSync(sess.tmpPath)
-	} catch {
-		/* ignore */
-	}
+	closeFsUploadFdOnce(sess)
 	return true
 }
 
@@ -1188,10 +1268,23 @@ export async function createFsDirectory({ dir, name, path: fullPath, recursive =
 	} else {
 		const base = normalizeFsPath(dir)
 		const cleanName = String(name || '').trim()
-		if (!cleanName || cleanName === '.' || cleanName === '..' || (!recursive && cleanName.includes('/'))) {
-			throw new FsError('INVALID_NAME', 'Folder name cannot be empty or contain slashes', 400)
+		if (
+			!cleanName ||
+			cleanName.startsWith('/') ||
+			cleanName.includes('\\') ||
+			/[\x00-\x1f\x7f]/.test(cleanName) ||
+			(!recursive && cleanName.includes('/'))
+		) {
+			throw new FsError('INVALID_NAME', 'Invalid folder name', 400)
 		}
-		targetPath = path.resolve(base, cleanName)
+		const segs = cleanName.split('/').filter(Boolean)
+		if (segs.length === 0 || segs.some((s) => s === '.' || s === '..')) {
+			throw new FsError('PATH_ESCAPE', 'Folder name contains illegal path traversal segments', 400)
+		}
+		targetPath = path.resolve(base, ...segs)
+		if (targetPath === base || !targetPath.startsWith(base === '/' ? '/' : `${base}/`)) {
+			throw new FsError('PATH_ESCAPE', 'Folder target escapes base directory', 400)
+		}
 	}
 	try {
 		await fsp.mkdir(targetPath, { recursive: Boolean(recursive) })

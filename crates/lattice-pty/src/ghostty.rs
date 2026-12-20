@@ -256,8 +256,8 @@ fn run_ghostty_actor(initial_cols: u16, initial_rows: u16, rx: Receiver<GhosttyC
     let mut row_iter = RowIterator::new().expect("create libghostty-vt row iterator");
     let mut cell_iter = CellIterator::new().expect("create libghostty-vt cell iterator");
 
-    let mut cols = initial_cols;
-    let mut rows = initial_rows;
+    let mut cols = initial_cols.clamp(1, 512);
+    let mut rows = initial_rows.clamp(1, 256);
     let mut cached_grid: Vec<Vec<TerminalCell>> =
         vec![vec![blank_cell(); cols as usize]; rows as usize];
     let mut grapheme_buf = String::with_capacity(16);
@@ -275,8 +275,10 @@ fn run_ghostty_actor(initial_cols: u16, initial_rows: u16, rx: Receiver<GhosttyC
                 cols: new_cols,
                 rows: new_rows,
             } => {
-                if new_cols != cols || new_rows != rows {
-                    let _ = term.resize(new_cols, new_rows, 8, 16);
+                let nc = new_cols.clamp(1, 512);
+                let nr = new_rows.clamp(1, 256);
+                if nc != cols || nr != rows {
+                    let _ = term.resize(nc, nr, 8, 16);
                     force_full_sync = true;
                 }
             }
@@ -381,8 +383,8 @@ fn sync_render_state<'cb>(
         return (Vec::new(), (0, 0));
     };
 
-    let cur_cols = snap.cols().unwrap_or(*cols).max(1);
-    let cur_rows = snap.rows().unwrap_or(*rows).max(1);
+    let cur_cols = snap.cols().unwrap_or(*cols).clamp(1, 512);
+    let cur_rows = snap.rows().unwrap_or(*rows).clamp(1, 256);
     let dims_changed = cur_cols != *cols
         || cur_rows != *rows
         || cached_grid.len() != cur_rows as usize

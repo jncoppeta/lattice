@@ -22,6 +22,8 @@
 	let pairBusy = $state(false);
 	let pairError = $state('');
 	let mintBusy = $state(false);
+	let selfEnrollBusy = $state(false);
+	let selfEnrollLabel = $state('');
 	let editingSelfName = $state(false);
 	let selfNameDraft = $state('');
 	let renamingDeviceId = $state<string | null>(null);
@@ -61,6 +63,21 @@
 			pairError = err instanceof Error ? err.message : 'Could not generate pairing code';
 		} finally {
 			mintBusy = false;
+		}
+	}
+
+	async function handleEnrollLocalBrowser(e: Event) {
+		e.preventDefault();
+		if (selfEnrollBusy) return;
+		selfEnrollBusy = true;
+		pairError = '';
+		try {
+			await lattice.enrollLocalBrowser(selfEnrollLabel.trim() || undefined);
+			selfEnrollLabel = '';
+		} catch (err) {
+			pairError = err instanceof Error ? err.message : 'Could not register this browser';
+		} finally {
+			selfEnrollBusy = false;
 		}
 	}
 
@@ -109,7 +126,13 @@
 				</div>
 				<div>
 					<h1 class="text-sm font-semibold text-ink">Enroll this device</h1>
-					<p class="text-[11px] text-ink-dim">Enter the 6-digit code from Lattice or `lattice devices pair`</p>
+					<p class="text-[11px] text-ink-dim">
+						{#if lattice.authState?.revoked}
+							This browser was removed from registered devices. Enter a new 6-digit code to re-register.
+						{:else}
+							Enter the 6-digit code from Lattice or `lattice devices pair`
+						{/if}
+					</p>
 				</div>
 			</div>
 
@@ -141,7 +164,7 @@
 			</div>
 
 			{#if pairError}
-				<p class="rounded bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-300" role="alert">
+				<p class="rounded border border-status-err/35 bg-status-err/12 px-2.5 py-1.5 text-[11px] text-status-err" role="alert">
 					{pairError}
 				</p>
 			{/if}
@@ -304,7 +327,7 @@
 						<div>
 							<h3 class="text-xs font-medium text-ink">Pair a new device</h3>
 							<p class="text-[11px] text-ink-dim">
-								Each enrolled device gets a unique color &amp; independent view session.
+								Each registered browser gets a unique color, independent session, and its own DB-backed settings.
 							</p>
 						</div>
 						{#if !lattice.pairingCode?.active}
@@ -375,7 +398,35 @@
 					{/if}
 
 					{#if pairError}
-						<p class="text-[11px] text-red-300">{pairError}</p>
+						<p class="text-[11px] text-status-err">{pairError}</p>
+					{/if}
+
+					{#if lattice.authState?.via === 'local'}
+						<form
+							onsubmit={handleEnrollLocalBrowser}
+							data-enroll-local-form
+							class="mt-1 flex items-center gap-1.5 border-t border-border-subtle pt-2.5"
+						>
+							<input
+								type="text"
+								maxlength="48"
+								bind:value={selfEnrollLabel}
+								placeholder="Register this browser (e.g. Chrome Desktop)"
+								data-enroll-local-input
+								class="h-7 min-w-0 flex-1 rounded-md border border-border-subtle bg-panel px-2 text-[11px] text-ink placeholder:text-ink-dim focus:border-border-strong focus:outline-none"
+							/>
+							<button
+								type="submit"
+								disabled={selfEnrollBusy}
+								data-enroll-local-submit
+								class="flex h-7 shrink-0 items-center gap-1 rounded-md border border-border-strong bg-elevated px-2.5 text-[11px] font-medium text-ink hover:bg-hover disabled:opacity-40"
+							>
+								{#if selfEnrollBusy}
+									<Loader2 class="h-3 w-3 animate-spin" />
+								{/if}
+								<span>Register browser</span>
+							</button>
+						</form>
 					{/if}
 				</section>
 
@@ -436,7 +487,7 @@
 														</span>
 													{/if}
 													{#if (dev.online_sessions || 0) > 0}
-														<span class="font-mono text-[10px] text-emerald-400">
+														<span class="font-mono text-[10px] text-status-ok">
 															· {dev.online_sessions} online
 														</span>
 													{/if}
@@ -462,7 +513,7 @@
 											type="button"
 											onclick={() => void lattice.revokeEnrolledDevice(dev.id)}
 											data-revoke-device={dev.id}
-											class="rounded p-1 text-ink-dim hover:bg-red-500/15 hover:text-red-300"
+											class="rounded p-1 text-ink-dim hover:bg-status-err/15 hover:text-status-err"
 											title="Revoke device"
 											aria-label="Revoke {dev.label}"
 										>

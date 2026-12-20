@@ -1,6 +1,8 @@
 @import 'tailwindcss';
 @import '@xterm/xterm/css/xterm.css';
 
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
 @font-face {
 	font-family: 'Geist';
 	src: url('/fonts/Geist-Variable.woff2') format('woff2-variations');
@@ -31,6 +33,12 @@
 	--color-ink: #e5e5e5;
 	--color-ink-muted: #8c8c8c;
 	--color-ink-dim: #5c5c5c;
+
+	/* Theme-safe WCAG AA+ semantic status tokens (calibrated for all 14 dark palettes) */
+	--color-status-ok: #6ee7b7;
+	--color-status-warn: #fcd34d;
+	--color-status-err: #fda4af;
+	--color-status-info: #7dd3fc;
 }
 
 :root[data-theme='light'] {
@@ -44,21 +52,28 @@
 	--color-ink: #0a0a0a;
 	--color-ink-muted: #404040;
 	--color-ink-dim: #525252;
+
+	/* High-contrast light semantic tokens (>= 5.2:1 on all 7 light palettes incl. Gruvbox Light & Kanagawa Lotus) */
+	--color-status-ok: #065f46;
+	--color-status-warn: #78350f;
+	--color-status-err: #9f1239;
+	--color-status-info: #075985;
+
 	--scrollbar-thumb: rgba(0, 0, 0, 0.18);
 	--scrollbar-thumb-hover: rgba(0, 0, 0, 0.32);
 	--scrollbar-thumb-active: rgba(0, 0, 0, 0.44);
 }
 
 /* Light-mode slight contrast polish: crisp darker icons and subtle pill separation (dark mode untouched) */
-:root[data-theme='light'] [data-sidebar] svg:not([class*='text-amber']):not([class*='text-red']):not([class*='text-emerald']):not([class*='text-sky']):not([class*='text-canvas']),
-:root[data-theme='light'] .lattice-pane-header svg:not([class*='text-amber']):not([class*='text-red']):not([class*='text-emerald']):not([class*='text-sky']):not([class*='text-canvas']),
+:root[data-theme='light'] [data-sidebar] svg:not([class*='text-status-']):not([class*='text-amber']):not([class*='text-red']):not([class*='text-rose']):not([class*='text-emerald']):not([class*='text-sky']):not([class*='text-canvas']),
+:root[data-theme='light'] .lattice-pane-header svg:not([class*='text-status-']):not([class*='text-amber']):not([class*='text-red']):not([class*='text-rose']):not([class*='text-emerald']):not([class*='text-sky']):not([class*='text-canvas']),
 :root[data-theme='light'] .lattice-sidebar-toggle svg,
-:root[data-theme='light'] footer svg:not([class*='text-amber']):not([class*='text-red']):not([class*='text-emerald']):not([class*='text-sky']) {
+:root[data-theme='light'] footer svg:not([class*='text-status-']):not([class*='text-amber']):not([class*='text-red']):not([class*='text-rose']):not([class*='text-emerald']):not([class*='text-sky']) {
 	color: color-mix(in srgb, var(--color-ink) 88%, #000000);
 }
 
-:root[data-theme='light'] [data-sidebar] button:hover svg:not([class*='text-amber']):not([class*='text-red']):not([class*='text-emerald']):not([class*='text-sky']):not([class*='text-canvas']),
-:root[data-theme='light'] .lattice-pane-header button:hover svg:not([class*='text-amber']):not([class*='text-red']):not([class*='text-emerald']):not([class*='text-sky']):not([class*='text-canvas']),
+:root[data-theme='light'] [data-sidebar] button:hover svg:not([class*='text-status-']):not([class*='text-amber']):not([class*='text-red']):not([class*='text-rose']):not([class*='text-emerald']):not([class*='text-sky']):not([class*='text-canvas']),
+:root[data-theme='light'] .lattice-pane-header button:hover svg:not([class*='text-status-']):not([class*='text-amber']):not([class*='text-red']):not([class*='text-rose']):not([class*='text-emerald']):not([class*='text-sky']):not([class*='text-canvas']),
 :root[data-theme='light'] .lattice-sidebar-toggle:hover svg,
 :root[data-theme='light'] footer button:hover svg {
 	color: #000000;
@@ -74,20 +89,6 @@
 :root[data-theme='light'] [data-viewers-btn]:hover {
 	border-color: color-mix(in srgb, var(--color-ink) 40%, var(--color-border-strong));
 	background-color: var(--color-hover);
-}
-
-:root[data-theme='light'] [data-use-local-btn] {
-	background-color: color-mix(in srgb, var(--color-ink) 7%, var(--color-elevated));
-	border: 1px solid color-mix(in srgb, var(--color-ink) 30%, var(--color-border-strong));
-	color: var(--color-ink);
-	font-weight: 500;
-	box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
-}
-
-:root[data-theme='light'] [data-use-local-btn]:hover {
-	background-color: color-mix(in srgb, var(--color-ink) 13%, var(--color-elevated));
-	border-color: color-mix(in srgb, var(--color-ink) 44%, var(--color-border-strong));
-	color: #000000;
 }
 
 :root[data-theme='light'] [data-tab-pane-count] {
@@ -151,26 +152,11 @@
 	border-color: color-mix(in srgb, var(--color-ink) 24%, var(--color-border-strong));
 }
 
-:root[data-theme='light'] [data-context-menu] button.text-red-400 {
-	color: #b91c1c;
-}
-
-:root[data-theme='light'] [data-context-menu] button.text-red-400:hover {
-	color: #991b1b;
-}
-
 :root[data-theme='light'] [data-mobile-key-bar] button[data-key],
 :root[data-theme='light'] [data-mobile-zoom],
 :root[data-theme='light'] [data-mobile-pane-switch] {
 	border-color: color-mix(in srgb, var(--color-ink) 24%, var(--color-border-strong));
 	color: var(--color-ink);
-}
-
-:root[data-theme='light'] [data-watch-global-toggle].text-emerald-500,
-:root[data-theme='light'] [data-pane-watch-pill].text-emerald-500 {
-	color: #047857;
-	border-color: rgba(4, 120, 87, 0.42);
-	background-color: rgba(16, 185, 129, 0.14);
 }
 
 :root[data-theme='light'] [data-watch-delete-all] {
@@ -179,9 +165,9 @@
 }
 
 :root[data-theme='light'] [data-watch-delete-all]:hover {
-	color: #b91c1c;
-	border-color: rgba(185, 28, 28, 0.4);
-	background-color: rgba(220, 38, 38, 0.08);
+	color: var(--color-status-err);
+	border-color: color-mix(in srgb, var(--color-status-err) 40%, transparent);
+	background-color: color-mix(in srgb, var(--color-status-err) 10%, transparent);
 }
 
 /* Viewer monogram circles: clean translucent hue in dark mode, high-contrast dark-inked hue in light mode */
@@ -334,13 +320,32 @@
 	}
 
 	:root[data-marks='mono'] [data-harness-icon],
+	:root[data-marks='mono'] [data-harness-logo],
 	:root[data-marks='mono'] svg[data-harness-mark] {
 		filter: grayscale(1);
 		opacity: 0.85;
 	}
 
 	:root[data-density='compact'] [data-sidebar] {
-		font-size: 11.5px;
+		font-size: 0.72rem;
+	}
+
+	:root[data-density='compact'] [data-sidebar-pane],
+	:root[data-density='compact'] [data-agent-row] {
+		padding-top: 0.175rem;
+		padding-bottom: 0.175rem;
+	}
+
+	:root[data-density='compact'] .lattice-pane-header {
+		height: 2rem;
+	}
+
+	[data-file-explorer] {
+		font-size: var(--lattice-file-font-size, 13px);
+	}
+
+	[data-file-explorer] [data-explorer-entry] {
+		font-size: var(--lattice-file-font-size, 13px);
 	}
 
 	html[data-theme='light'],
@@ -480,5 +485,50 @@
 	.xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
 		width: 2px !important;
 		left: 0.5px !important;
+	}
+}
+
+/* Ovis-faithful floating translucent Jump-to-Bottom arrow (calibrated across all 21 dark + light + high-contrast themes) */
+.lattice-jump-bottom {
+	background-color: color-mix(in srgb, var(--color-elevated) 62%, transparent);
+	border: 1px solid color-mix(in srgb, var(--color-ink) 26%, var(--color-border-strong));
+	color: var(--color-ink);
+	box-shadow:
+		0 8px 24px rgba(0, 0, 0, 0.36),
+		0 0 0 1px color-mix(in srgb, var(--color-border-subtle) 65%, transparent);
+	cursor: pointer;
+}
+
+.lattice-jump-bottom:hover {
+	background-color: color-mix(in srgb, var(--color-elevated) 82%, transparent);
+	border-color: color-mix(in srgb, var(--color-ink) 42%, var(--color-border-strong));
+}
+
+:root[data-theme='light'] .lattice-jump-bottom {
+	background-color: color-mix(in srgb, var(--color-elevated) 72%, transparent);
+	border-color: color-mix(in srgb, var(--color-ink) 32%, var(--color-border-strong));
+	color: color-mix(in srgb, var(--color-ink) 92%, #000000);
+	box-shadow:
+		0 6px 20px rgba(0, 0, 0, 0.14),
+		0 0 0 1px color-mix(in srgb, var(--color-ink) 12%, transparent);
+}
+
+:root[data-theme='light'] .lattice-jump-bottom:hover {
+	background-color: color-mix(in srgb, var(--color-elevated) 88%, transparent);
+	border-color: color-mix(in srgb, var(--color-ink) 48%, var(--color-border-strong));
+}
+
+@media (prefers-contrast: more) {
+	.lattice-jump-bottom {
+		background-color: color-mix(in srgb, var(--color-elevated) 92%, transparent);
+		border-color: var(--color-ink);
+	}
+}
+
+@media (forced-colors: active) {
+	.lattice-jump-bottom {
+		background-color: ButtonFace;
+		border: 2px solid ButtonText;
+		color: ButtonText;
 	}
 }

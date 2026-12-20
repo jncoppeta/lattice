@@ -1,8 +1,9 @@
 /**
  * Unified Ovis-parity Settings store for Lattice Web UI (`web/src/lib/state/settings.svelte.ts`).
  *
- * - Persists device-local & shared preferences in `localStorage` (`lattice:settings:v1`)
- * - Syncs shared preferences across browsers via `GET/PUT /api/preferences` + SSE
+ * - Stores ALL user preferences per registered browser/device in the server SQLite database
+ *   (`GET/PUT /api/device/settings`, hydrated on initial page load via `/api/bootstrap`)
+ * - Never relies on browser `localStorage` as source of truth and never overwrites other users/browsers
  * - Applies theme palettes, typography, density, markdown styles, monochrome marks,
  *   and terminal/chat CSS variables directly onto `document.documentElement`
  */
@@ -39,6 +40,7 @@ export type SettingsPageId =
 	| 'usage'
 	| 'runtime'
 	| 'environments'
+	| 'mesh-policies'
 	| 'experimental'
 	| 'about';
 
@@ -75,8 +77,8 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		border: '#2e2e36',
 		borderSubtle: '#1f1f25',
 		ink: '#f4f4f5',
-		inkMuted: '#a1a1aa',
-		inkDim: '#71717a',
+		inkMuted: '#a6a6b0',
+		inkDim: '#82828c',
 		accent: '#e4e4e7',
 		termBg: '#09090b',
 		termFg: '#f4f4f5'
@@ -93,8 +95,8 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		border: '#343434',
 		borderSubtle: '#262626',
 		ink: '#ececec',
-		inkMuted: '#a3a3a3',
-		inkDim: '#737373',
+		inkMuted: '#a8a8a8',
+		inkDim: '#848484',
 		accent: '#d4d4d4',
 		termBg: '#121212',
 		termFg: '#ececec'
@@ -108,11 +110,11 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#080808',
 		elevated: '#111111',
 		hover: '#1a1a1a',
-		border: '#262626',
-		borderSubtle: '#171717',
+		border: '#2e2e2e',
+		borderSubtle: '#1c1c1c',
 		ink: '#fafafa',
-		inkMuted: '#a1a1aa',
-		inkDim: '#71717a',
+		inkMuted: '#a8a8b2',
+		inkDim: '#7e7e88',
 		accent: '#ffffff',
 		termBg: '#000000',
 		termFg: '#fafafa'
@@ -166,7 +168,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#292e42',
 		ink: '#c0caf5',
 		inkMuted: '#9aa5ce',
-		inkDim: '#565f89',
+		inkDim: '#7b86b4',
 		accent: '#7aa2f7',
 		termBg: '#1a1b26',
 		termFg: '#c0caf5'
@@ -184,7 +186,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#3c3836',
 		ink: '#ebdbb2',
 		inkMuted: '#bdae93',
-		inkDim: '#928374',
+		inkDim: '#9a8c7c',
 		accent: '#fabd2f',
 		termBg: '#1d2021',
 		termFg: '#ebdbb2'
@@ -200,12 +202,12 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		hover: '#323842',
 		border: '#3e4451',
 		borderSubtle: '#2c313c',
-		ink: '#abb2bf',
-		inkMuted: '#828997',
-		inkDim: '#5c6370',
+		ink: '#c8cfd9',
+		inkMuted: '#9aa2b0',
+		inkDim: '#7d8594',
 		accent: '#61afef',
 		termBg: '#21252b',
-		termFg: '#abb2bf'
+		termFg: '#c8cfd9'
 	},
 	{
 		id: 'solarized',
@@ -216,14 +218,14 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#073642',
 		elevated: '#0b414f',
 		hover: '#124c5c',
-		border: '#245d6d',
+		border: '#266374',
 		borderSubtle: '#0d4452',
-		ink: '#93a1a1',
-		inkMuted: '#839496',
-		inkDim: '#586e75',
+		ink: '#cfdada',
+		inkMuted: '#9fb4b6',
+		inkDim: '#849ca0',
 		accent: '#268bd2',
 		termBg: '#002b36',
-		termFg: '#93a1a1'
+		termFg: '#cfdada'
 	},
 	{
 		id: 'kanagawa',
@@ -238,7 +240,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#2a2a37',
 		ink: '#dcd7ba',
 		inkMuted: '#c8c093',
-		inkDim: '#727169',
+		inkDim: '#8f8d84',
 		accent: '#7e9cd8',
 		termBg: '#1f1f28',
 		termFg: '#dcd7ba'
@@ -252,11 +254,11 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#1f1d2e',
 		elevated: '#26233a',
 		hover: '#312e48',
-		border: '#403d52',
-		borderSubtle: '#26233a',
+		border: '#44415a',
+		borderSubtle: '#2a2740',
 		ink: '#e0def4',
-		inkMuted: '#908caa',
-		inkDim: '#6e6a86',
+		inkMuted: '#a7a3bf',
+		inkDim: '#8985a4',
 		accent: '#ebbcba',
 		termBg: '#191724',
 		termFg: '#e0def4'
@@ -270,11 +272,11 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#21222c',
 		elevated: '#313444',
 		hover: '#3b3e52',
-		border: '#44475a',
+		border: '#4a4e64',
 		borderSubtle: '#343746',
 		ink: '#f8f8f2',
-		inkMuted: '#bdbfc9',
-		inkDim: '#6272a4',
+		inkMuted: '#c5c7d4',
+		inkDim: '#8c97c2',
 		accent: '#bd93f9',
 		termBg: '#282a36',
 		termFg: '#f8f8f2'
@@ -292,7 +294,7 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		borderSubtle: '#3b4252',
 		ink: '#eceff4',
 		inkMuted: '#d8dee9',
-		inkDim: '#8892a4',
+		inkDim: '#96a1b5',
 		accent: '#88c0d0',
 		termBg: '#2e3440',
 		termFg: '#eceff4'
@@ -306,11 +308,11 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#161616',
 		elevated: '#1c1c1c',
 		hover: '#262626',
-		border: '#303030',
+		border: '#343434',
 		borderSubtle: '#222222',
 		ink: '#ffffff',
-		inkMuted: '#a0a0a0',
-		inkDim: '#6b6b6b',
+		inkMuted: '#a8a8a8',
+		inkDim: '#7f7f7f',
 		accent: '#ffc799',
 		termBg: '#101010',
 		termFg: '#ffffff'
@@ -325,11 +327,11 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#f2f2f3',
 		elevated: '#ffffff',
 		hover: '#e6e6e9',
-		border: '#d4d4d8',
-		borderSubtle: '#e4e4e7',
+		border: '#c8c8ce',
+		borderSubtle: '#dfdfE4',
 		ink: '#18181b',
-		inkMuted: '#52525b',
-		inkDim: '#71717a',
+		inkMuted: '#4b4b54',
+		inkDim: '#65656e',
 		accent: '#18181b',
 		termBg: '#ffffff',
 		termFg: '#18181b'
@@ -343,14 +345,14 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#e6e9ef',
 		elevated: '#ffffff',
 		hover: '#dce0e8',
-		border: '#bcc0cc',
+		border: '#b5bac7',
 		borderSubtle: '#ccd0da',
-		ink: '#4c4f69',
-		inkMuted: '#5c5f77',
-		inkDim: '#6c6f85',
+		ink: '#34364a',
+		inkMuted: '#4e5168',
+		inkDim: '#60637a',
 		accent: '#1e66f5',
 		termBg: '#eff1f5',
-		termFg: '#4c4f69'
+		termFg: '#34364a'
 	},
 	{
 		id: 'tokyo-night-day',
@@ -361,14 +363,14 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#d5d6db',
 		elevated: '#eef0f6',
 		hover: '#c9cbd4',
-		border: '#b4b5b9',
-		borderSubtle: '#cfd1d8',
-		ink: '#3760bf',
-		inkMuted: '#6172b0',
-		inkDim: '#848cb5',
+		border: '#a6a8b3',
+		borderSubtle: '#c4c6d0',
+		ink: '#1e356d',
+		inkMuted: '#384b7a',
+		inkDim: '#4d5b82',
 		accent: '#2e7de9',
 		termBg: '#e1e2e7',
-		termFg: '#3760bf'
+		termFg: '#1e356d'
 	},
 	{
 		id: 'gruvbox-light',
@@ -379,14 +381,14 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#f2e5bc',
 		elevated: '#f9f5d7',
 		hover: '#ebdbb2',
-		border: '#d5c4a1',
-		borderSubtle: '#e2d2ad',
-		ink: '#3c3836',
-		inkMuted: '#504945',
-		inkDim: '#7c6f64',
+		border: '#c7b58e',
+		borderSubtle: '#decba3',
+		ink: '#2d2927',
+		inkMuted: '#48423e',
+		inkDim: '#665b51',
 		accent: '#b57614',
 		termBg: '#fbf1c7',
-		termFg: '#3c3836'
+		termFg: '#2d2927'
 	},
 	{
 		id: 'solarized-light',
@@ -397,14 +399,14 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#eee8d5',
 		elevated: '#fffbf0',
 		hover: '#e4dec9',
-		border: '#d3cbb8',
-		borderSubtle: '#e6dfc9',
-		ink: '#586e75',
-		inkMuted: '#657b83',
-		inkDim: '#839496',
+		border: '#c2b9a3',
+		borderSubtle: '#ded6c0',
+		ink: '#293c42',
+		inkMuted: '#455960',
+		inkDim: '#5b6f76',
 		accent: '#268bd2',
 		termBg: '#fdf6e3',
-		termFg: '#586e75'
+		termFg: '#293c42'
 	},
 	{
 		id: 'kanagawa-lotus',
@@ -415,14 +417,14 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#e7dba0',
 		elevated: '#f7f3d4',
 		hover: '#dfd39c',
-		border: '#c7bd8b',
-		borderSubtle: '#ded6a7',
-		ink: '#545464',
-		inkMuted: '#6e6d7a',
-		inkDim: '#8a8980',
+		border: '#b8ae7a',
+		borderSubtle: '#d6ce9c',
+		ink: '#2e2e3a',
+		inkMuted: '#494957',
+		inkDim: '#5d5c66',
 		accent: '#4d699b',
 		termBg: '#f2ecbc',
-		termFg: '#545464'
+		termFg: '#2e2e3a'
 	},
 	{
 		id: 'rose-pine-dawn',
@@ -433,44 +435,18 @@ export const BUILTIN_THEMES: ThemePaletteDef[] = [
 		panel: '#f2e9e1',
 		elevated: '#fffaf3',
 		hover: '#e9dfd6',
-		border: '#dfdad9',
-		borderSubtle: '#ece3db',
-		ink: '#575279',
-		inkMuted: '#797593',
-		inkDim: '#9893a5',
+		border: '#c6bcb6',
+		borderSubtle: '#e2d7cf',
+		ink: '#3a3654',
+		inkMuted: '#575273',
+		inkDim: '#6d6887',
 		accent: '#d7827e',
 		termBg: '#faf4ed',
-		termFg: '#575279'
+		termFg: '#3a3654'
 	}
 ];
 
-export interface ShortcutDef {
-	id: string;
-	label: string;
-	defaultKey: string;
-	category: string;
-}
-
-export const DEFAULT_SHORTCUTS: ShortcutDef[] = [
-	{ id: 'palette', label: 'Command palette', defaultKey: 'Mod+K', category: 'General' },
-	{ id: 'settings', label: 'Open settings', defaultKey: 'Mod+Shift+,', category: 'General' },
-	{ id: 'toggle-sidebar', label: 'Toggle sidebar', defaultKey: 'Mod+B', category: 'General' },
-	{ id: 'find', label: 'Find in pane', defaultKey: 'Mod+Shift+F', category: 'Navigation' },
-	{ id: 'toggle-view', label: 'Switch pane lens (Terminal / DAG / Files)', defaultKey: 'Mod+Shift+J', category: 'Navigation' },
-	{ id: 'focus-input', label: 'Focus active terminal', defaultKey: 'Mod+Shift+E', category: 'Navigation' },
-	{ id: 'new-tab', label: 'New tab', defaultKey: 'Mod+Shift+T', category: 'Tabs & Panes' },
-	{ id: 'split-right', label: 'Split pane right', defaultKey: 'Mod+Shift+D', category: 'Tabs & Panes' },
-	{ id: 'split-down', label: 'Split pane down', defaultKey: 'Mod+Shift+S', category: 'Tabs & Panes' },
-	{ id: 'zoom-pane', label: 'Zoom / unzoom pane', defaultKey: 'Mod+Shift+Z', category: 'Tabs & Panes' },
-	{ id: 'close-pane', label: 'Close active pane', defaultKey: 'Mod+Shift+W', category: 'Tabs & Panes' },
-	{ id: 'previous-pane', label: 'Previous pane', defaultKey: 'Mod+Shift+ArrowUp', category: 'Navigation' },
-	{ id: 'next-pane', label: 'Next pane', defaultKey: 'Mod+Shift+ArrowDown', category: 'Navigation' },
-	{ id: 'previous-tab', label: 'Previous tab', defaultKey: 'Mod+Shift+[', category: 'Navigation' },
-	{ id: 'next-tab', label: 'Next tab', defaultKey: 'Mod+Shift+]', category: 'Navigation' },
-	{ id: 'scroll-up', label: 'Scroll up page', defaultKey: 'Mod+Shift+PageUp', category: 'Terminal' },
-	{ id: 'scroll-down', label: 'Scroll down page', defaultKey: 'Mod+Shift+PageDown', category: 'Terminal' },
-	{ id: 'new-session', label: 'New agent session', defaultKey: 'Mod+Shift+O', category: 'Agents' }
-];
+export { DEFAULT_SHORTCUTS, type ShortcutDef } from '$lib/shortcuts';
 
 export interface AgentHarnessMeta {
 	id: string;
@@ -640,7 +616,7 @@ export interface LatticeSettingsData {
 	alertPcsOff: string[];
 
 	// Shortcuts
-	shortcutOverrides: Record<string, string>;
+	shortcutOverrides: Record<string, string | null>;
 
 	// Agents, Permissions, Models, Usage
 	agentPermissions: Record<string, string>;
@@ -661,6 +637,7 @@ export interface LatticeSettingsData {
 	agentNamedGroups: boolean;
 	agentGroupNames: string[];
 	agentLocks: boolean;
+	lockedPaneIds: string[];
 	codexDrag: boolean;
 	composerBtw: boolean;
 	opencodeParentEnds: boolean;
@@ -685,7 +662,7 @@ export const DEFAULT_SETTINGS: LatticeSettingsData = {
 	agentGroups: false,
 	agentGroupSort: 'wait',
 	autoTabNames: true,
-	sidebarFilter: false,
+	sidebarFilter: true,
 	sidebarPeek: false,
 	sidebarContext: false,
 	sidebarAgentTree: false,
@@ -763,7 +740,8 @@ export const DEFAULT_SETTINGS: LatticeSettingsData = {
 	agentNamedGroups: false,
 	agentGroupNames: ['Core', 'Review'],
 	agentLocks: false,
-	codexDrag: false,
+	lockedPaneIds: [],
+	codexDrag: true,
 	composerBtw: false,
 	opencodeParentEnds: false
 };
@@ -795,6 +773,7 @@ const SHARED_KEYS: Array<keyof LatticeSettingsData> = [
 	'agentNamedGroups',
 	'agentGroupNames',
 	'agentLocks',
+	'lockedPaneIds',
 	'opencodeParentEnds'
 ];
 
@@ -802,61 +781,59 @@ function clamp(n: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, Math.round(n)));
 }
 
-function loadStoredSettings(): LatticeSettingsData {
-	if (typeof window === 'undefined') return { ...DEFAULT_SETTINGS };
-	try {
-		const raw = window.localStorage.getItem(STORAGE_KEY);
-		const legacyTheme = window.localStorage.getItem('lattice-theme');
-		const base: LatticeSettingsData = {
-			...DEFAULT_SETTINGS,
-			quickReplies: [...DEFAULT_SETTINGS.quickReplies],
-			customThemes: [],
-			alertPcsOff: [],
-			shortcutOverrides: {},
-			agentPermissions: {},
-			agentModels: {},
-			agentEfforts: {},
-			hiddenUsageProviders: [],
-			hiddenMachines: [],
-			agentGroupNames: [...DEFAULT_SETTINGS.agentGroupNames]
-		};
-		if (legacyTheme === 'light' || legacyTheme === 'dark') {
-			base.themeMode = legacyTheme;
-		}
-		if (!raw) return base;
-		const parsed = JSON.parse(raw);
-		if (!parsed || typeof parsed !== 'object') return base;
-		const LEGACY_MONO_DEFAULT = 'D2Coding, "Cascadia Mono", ui-monospace, monospace';
-		const resolvedTermFont =
-			!parsed.terminalFontFamily || parsed.terminalFontFamily === LEGACY_MONO_DEFAULT
-				? base.terminalFontFamily
-				: String(parsed.terminalFontFamily);
-		const resolvedChatFont =
-			!parsed.chatFontFamily || parsed.chatFontFamily === LEGACY_MONO_DEFAULT
-				? base.chatFontFamily
-				: String(parsed.chatFontFamily);
-		return {
-			...base,
-			...parsed,
-			terminalFontFamily: resolvedTermFont,
-			chatFontFamily: resolvedChatFont,
-			uiFontSize: clamp(Number(parsed.uiFontSize) || base.uiFontSize, 9, 20),
-			terminalFontSize: clamp(Number(parsed.terminalFontSize) || base.terminalFontSize, 9, 22),
-			chatFontSize: clamp(Number(parsed.chatFontSize) || base.chatFontSize, 9, 24),
-			fileFontSize: clamp(Number(parsed.fileFontSize) || base.fileFontSize, 9, 24),
-			terminalWheelSpeed: clamp(Number(parsed.terminalWheelSpeed) || base.terminalWheelSpeed, 1, 10),
-			quickReplies: Array.isArray(parsed.quickReplies)
-				? parsed.quickReplies.map(String).slice(0, 12)
-				: base.quickReplies,
-			customThemes: Array.isArray(parsed.customThemes) ? parsed.customThemes.slice(0, 12) : []
-		};
-	} catch {
-		return { ...DEFAULT_SETTINGS };
-	}
+function buildBaseSettings(): LatticeSettingsData {
+	return {
+		...DEFAULT_SETTINGS,
+		quickReplies: [...DEFAULT_SETTINGS.quickReplies],
+		customThemes: [],
+		alertPcsOff: [],
+		shortcutOverrides: {},
+		agentPermissions: {},
+		agentModels: {},
+		agentEfforts: {},
+		hiddenUsageProviders: [],
+		hiddenMachines: [],
+		agentGroupNames: [...DEFAULT_SETTINGS.agentGroupNames],
+		lockedPaneIds: []
+	};
+}
+
+function normalizeSettings(raw: unknown): LatticeSettingsData {
+	const base = buildBaseSettings();
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+	const parsed = raw as Record<string, unknown>;
+	const LEGACY_MONO_DEFAULT = 'D2Coding, "Cascadia Mono", ui-monospace, monospace';
+	const resolvedTermFont =
+		!parsed.terminalFontFamily || parsed.terminalFontFamily === LEGACY_MONO_DEFAULT
+			? base.terminalFontFamily
+			: String(parsed.terminalFontFamily);
+	const resolvedChatFont =
+		!parsed.chatFontFamily || parsed.chatFontFamily === LEGACY_MONO_DEFAULT
+			? base.chatFontFamily
+			: String(parsed.chatFontFamily);
+	return {
+		...base,
+		...(parsed as Partial<LatticeSettingsData>),
+		terminalFontFamily: resolvedTermFont,
+		chatFontFamily: resolvedChatFont,
+		uiFontSize: clamp(Number(parsed.uiFontSize) || base.uiFontSize, 9, 20),
+		terminalFontSize: clamp(Number(parsed.terminalFontSize) || base.terminalFontSize, 9, 22),
+		chatFontSize: clamp(Number(parsed.chatFontSize) || base.chatFontSize, 9, 24),
+		fileFontSize: clamp(Number(parsed.fileFontSize) || base.fileFontSize, 9, 24),
+		terminalWheelSpeed: clamp(Number(parsed.terminalWheelSpeed) || base.terminalWheelSpeed, 1, 10),
+		quickReplies: Array.isArray(parsed.quickReplies)
+			? parsed.quickReplies.map(String).slice(0, 12)
+			: base.quickReplies,
+		customThemes: Array.isArray(parsed.customThemes)
+			? (parsed.customThemes as ThemePaletteDef[]).slice(0, 12)
+			: []
+	};
 }
 
 class LatticeSettingsStore {
-	data = $state<LatticeSettingsData>(loadStoredSettings());
+	data = $state<LatticeSettingsData>(buildBaseSettings());
+	deviceId = $state<string | null>(null);
+	hydrated = $state(false);
 	saveError = $state<string | null>(null);
 	syncRevision = $state(0);
 	private syncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -866,21 +843,41 @@ class LatticeSettingsStore {
 
 	constructor() {
 		if (typeof window !== 'undefined') {
+			// Clear any legacy browser-local settings keys so DB is the single source of truth
+			try {
+				window.localStorage.removeItem(STORAGE_KEY);
+				window.localStorage.removeItem('lattice-theme');
+				window.localStorage.removeItem('lattice.theme');
+				window.localStorage.removeItem('lattice:terminalFontSize');
+			} catch {
+				/* ignore */
+			}
 			const mq = window.matchMedia('(prefers-color-scheme: dark)');
 			this.systemDark = mq.matches;
 			mq.addEventListener?.('change', (ev) => {
 				this.systemDark = ev.matches;
 				this.applyToDocument();
 			});
-			window.addEventListener('storage', (ev) => {
-				if (ev.key === STORAGE_KEY) {
-					this.data = loadStoredSettings();
-					this.applyToDocument();
+			this.applyToDocument();
+			document.addEventListener('visibilitychange', () => {
+				if (document.visibilityState === 'visible' && this.data.keepScreenOn) {
+					void this.syncWakeLock();
 				}
 			});
-			this.applyToDocument();
-			void this.pullSharedPreferences();
 		}
+	}
+
+	isPaneLocked(paneId: string): boolean {
+		return Boolean(this.data.agentLocks && paneId && this.data.lockedPaneIds.includes(paneId));
+	}
+
+	togglePaneLock(paneId: string): boolean {
+		if (!paneId) return false;
+		const cur = this.data.lockedPaneIds || [];
+		const exists = cur.includes(paneId);
+		const next = exists ? cur.filter((id) => id !== paneId) : [...cur, paneId];
+		this.update('lockedPaneIds', next);
+		return !exists;
 	}
 
 	get effectiveTheme(): 'dark' | 'light' {
@@ -909,11 +906,8 @@ class LatticeSettingsStore {
 
 	update<K extends keyof LatticeSettingsData>(key: K, value: LatticeSettingsData[K]) {
 		this.data = { ...this.data, [key]: value };
-		this.persistLocal();
 		this.applyToDocument();
-		if (SHARED_KEYS.includes(key)) {
-			this.scheduleServerSync();
-		}
+		this.scheduleServerSync();
 		if (key === 'keepScreenOn') {
 			void this.syncWakeLock();
 		}
@@ -921,11 +915,8 @@ class LatticeSettingsStore {
 
 	patch(partial: Partial<LatticeSettingsData>) {
 		this.data = { ...this.data, ...partial };
-		this.persistLocal();
 		this.applyToDocument();
-		if (Object.keys(partial).some((k) => SHARED_KEYS.includes(k as keyof LatticeSettingsData))) {
-			this.scheduleServerSync();
-		}
+		this.scheduleServerSync();
 		if ('keepScreenOn' in partial) {
 			void this.syncWakeLock();
 		}
@@ -1009,11 +1000,14 @@ class LatticeSettingsStore {
 		const pal = this.activePalette;
 
 		root.dataset.theme = mode;
+		root.classList.toggle('dark', mode === 'dark');
 		root.dataset.palette = pal.id;
 		root.dataset.density = this.data.density;
 		root.dataset.markdownStyle = this.data.markdownStyle;
 		root.dataset.chatWidth = this.data.chatWidth;
 		root.dataset.marks = this.data.agentMarks;
+		root.dataset.statusIndicators = this.data.statusIndicators;
+		root.dataset.sidebarRows = this.data.sidebarRows;
 		root.dataset.workingStyle = this.data.workingStyle;
 		root.style.colorScheme = mode;
 
@@ -1031,8 +1025,9 @@ class LatticeSettingsStore {
 		root.style.setProperty('--lattice-term-bg', pal.termBg);
 		root.style.setProperty('--lattice-term-fg', pal.termFg);
 
-		// Typography tokens
+		// Typography tokens (scale root font-size proportionally so Tailwind rem classes scale cleanly)
 		const uiSize = clamp(this.data.uiFontSize || 14, 9, 20);
+		root.style.fontSize = `${((uiSize * 16) / 14).toFixed(2)}px`;
 		root.style.setProperty('--lattice-ui-font-size', `${uiSize}px`);
 		root.style.setProperty('--lattice-ui-scale', `${(uiSize / 14).toFixed(4)}`);
 		root.style.setProperty('--lattice-term-font-size', `${clamp(this.data.terminalFontSize || 13, 9, 22)}px`);
@@ -1042,15 +1037,12 @@ class LatticeSettingsStore {
 		root.style.setProperty('--lattice-file-font-size', `${clamp(this.data.fileFontSize || 13, 9, 24)}px`);
 		if (this.data.uiFontFamily) {
 			root.style.setProperty('--lattice-ui-font', this.data.uiFontFamily);
+			root.style.setProperty('--font-sans', this.data.uiFontFamily);
 		} else {
 			root.style.removeProperty('--lattice-ui-font');
+			root.style.removeProperty('--font-sans');
 		}
 
-		try {
-			window.localStorage.setItem('lattice-theme', mode);
-		} catch {
-			/* ignore */
-		}
 		for (const fn of this.themeListeners) {
 			try {
 				fn(mode);
@@ -1060,84 +1052,90 @@ class LatticeSettingsStore {
 		}
 	}
 
-	private persistLocal() {
-		if (typeof window === 'undefined') return;
-		try {
-			window.localStorage.setItem(STORAGE_KEY, JSON.stringify(this.data));
-		} catch {
-			/* ignore */
-		}
-	}
-
 	private scheduleServerSync() {
 		if (typeof window === 'undefined') return;
 		if (this.syncTimer) clearTimeout(this.syncTimer);
 		this.syncTimer = setTimeout(() => {
 			this.syncTimer = null;
-			void this.pushSharedPreferences();
-		}, 500);
+			void this.pushDeviceSettings();
+		}, 200);
 	}
 
-	async pullSharedPreferences() {
+	hydrateFromServer(payload: {
+		device_id?: string | null;
+		revision?: number;
+		settings?: Record<string, unknown>;
+		preferences?: Record<string, unknown>;
+	} | null | undefined) {
+		if (!payload || typeof payload !== 'object') return;
+		this.deviceId = payload.device_id ? String(payload.device_id) : this.deviceId;
+		if (typeof payload.revision === 'number') {
+			this.syncRevision = payload.revision;
+		}
+		const incoming = payload.settings ?? payload.preferences ?? {};
+		this.data = normalizeSettings(incoming);
+		this.hydrated = true;
+		this.saveError = null;
+		this.applyToDocument();
+		if (this.data.keepScreenOn) {
+			void this.syncWakeLock();
+		}
+	}
+
+	resetForUnauthenticated() {
+		if (this.syncTimer) {
+			clearTimeout(this.syncTimer);
+			this.syncTimer = null;
+		}
+		this.deviceId = null;
+		this.hydrated = false;
+		this.syncRevision = 0;
+		this.data = buildBaseSettings();
+		this.applyToDocument();
+	}
+
+	async pullDeviceSettings(force = false) {
 		if (typeof window === 'undefined') return;
+		if (this.hydrated && !force) return;
 		try {
-			const res = await fetch('/api/preferences');
+			const res = await fetch('/api/device/settings', { cache: 'no-store' });
 			if (!res.ok) return;
 			const body = await res.json();
-			if (body?.preferences && typeof body.preferences === 'object') {
-				this.syncRevision = Number(body.revision) || 0;
-				const next: Partial<LatticeSettingsData> = {};
-				for (const k of SHARED_KEYS) {
-					if (k in body.preferences && body.preferences[k] !== undefined) {
-						(next as Record<string, unknown>)[k] = body.preferences[k];
-					}
-				}
-				if (Object.keys(next).length > 0) {
-					this.data = { ...this.data, ...next };
-					this.persistLocal();
-					this.applyToDocument();
-				}
-			}
+			this.hydrateFromServer(body);
 		} catch {
-			/* offline — local settings stay active */
+			/* ignore when offline */
 		}
 	}
 
-	async pushSharedPreferences() {
+	async pushDeviceSettings() {
 		if (typeof window === 'undefined') return;
-		const payload: Record<string, unknown> = {};
-		for (const k of SHARED_KEYS) {
-			payload[k] = this.data[k];
-		}
 		try {
-			const res = await fetch('/api/preferences', {
+			const res = await fetch('/api/device/settings', {
 				method: 'PUT',
 				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({ preferences: payload })
+				body: JSON.stringify({ settings: this.data, replace: true })
 			});
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			const body = await res.json().catch(() => ({}));
+			if (body?.device_id) this.deviceId = String(body.device_id);
 			if (typeof body?.revision === 'number') this.syncRevision = body.revision;
 			this.saveError = null;
 		} catch (err) {
-			this.saveError = err instanceof Error ? err.message : 'Failed to sync preferences';
+			this.saveError = err instanceof Error ? err.message : 'Failed to save device settings';
 		}
 	}
 
-	applyRemotePreferences(prefs: Record<string, unknown>, revision?: number) {
+	applyRemotePreferences(
+		prefs: Record<string, unknown>,
+		revision?: number,
+		remoteDeviceId?: string | null
+	) {
+		// Strictly isolate settings per registered browser/device!
+		if (!remoteDeviceId || !this.deviceId || remoteDeviceId !== this.deviceId) return;
 		if (typeof revision === 'number' && revision <= this.syncRevision) return;
 		if (typeof revision === 'number') this.syncRevision = revision;
-		const next: Partial<LatticeSettingsData> = {};
-		for (const k of SHARED_KEYS) {
-			if (k in prefs && prefs[k] !== undefined) {
-				(next as Record<string, unknown>)[k] = prefs[k];
-			}
-		}
-		if (Object.keys(next).length > 0) {
-			this.data = { ...this.data, ...next };
-			this.persistLocal();
-			this.applyToDocument();
-		}
+		this.data = normalizeSettings(prefs);
+		this.applyToDocument();
 	}
 
 	playAlertPreviewChime() {

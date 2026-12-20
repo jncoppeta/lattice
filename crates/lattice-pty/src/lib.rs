@@ -3,9 +3,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::event::{Event as AlacEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll as AlacScroll};
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 use tokio::sync::{broadcast, watch};
 
 #[cfg(feature = "ghostty")]
@@ -328,35 +329,102 @@ pub enum PtyEvent {
 
 const MAX_OSC52_BYTES: usize = 100 * 1024;
 const MAX_OSC52_ENCODED_LEN: usize = (MAX_OSC52_BYTES / 3 + 2) * 4;
+const MAX_OSC7501_BYTES: usize = 4 * 1024;
 
-/// Streaming scanner for child-pane OSC 52 clipboard writes (`\x1b]52;<sel>;<b64>(\x07|\x1b\\)`)
-/// and DECSET/DECRST 2004 bracketed paste mode (`\x1b[?2004h` / `\x1b[?2004l`).
+/// Daemon control/vault/bus/tailcat/tls secret env vars ALWAYS scrubbed from child PTYs (SEC-04).
+const SCRUBBED_SECRET_ENVS: &[&str] = &[
+    "LATTICE_CONTROL_TOKEN",
+    "LATTICE_SEAT_TOKEN",
+    "LATTICE_BUS_TOKEN",
+    "LATTICE_VAULT_MASTER_KEY",
+    "LATTICE_TAILCAT_SEED",
+    "LATTICE_TAILCAT_PRIVATE_KEY",
+    "LATTICE_TAILCAT_PSK",
+    "LATTICE_TAILCAT_KEY_FILE",
+    "LATTICE_EVAL_ALLOW_SANDBOX",
+    "LATTICE_TLS_KEY",
+    "LATTICE_TLS_CA_KEY",
+    "LATTICE_MTLS_KEY_PASS",
+];
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum OscScanState {
+    #[default]
+    Idle,
+    SawEsc,
+    Prefix {
+        len: usize,
+        buf: [u8; 5],
+    },
+    Osc52,
+    Osc7501,
+}
+
+/// Streaming scanner for child-pane OSC 52 clipboard writes (`\x1b]52;<sel>;<b64>(\x07|\x1b\\)`),
+/// OSC 7501 program status (`\x1b]7501;state=...(\x07|\x1b\\)`), and
+/// DECSET/DECRST 2004 bracketed paste mode (`\x1b[?2004h` / `\x1b[?2004l`).
 #[derive(Default)]
 struct OutputProtocolScanner {
-    in_osc52: bool,
+    osc_state: OscScanState,
     osc_buf: Vec<u8>,
     osc_overflow: bool,
     pending_esc: bool,
-    osc_prefix_match: usize,
-    tail: Vec<u8>,
+    tail: [u8; 7],
+    tail_len: usize,
+}
+
+struct ProtocolScanResult {
+    osc52_writes: Vec<String>,
+    /// Last OSC 7501 state observed in this chunk (`Some(Some("working"))` or `Some(None)` on `clear`).
+    osc7501_update: Option<Option<String>>,
 }
 
 impl OutputProtocolScanner {
-    fn feed(&mut self, chunk: &[u8], bracketed_paste: &AtomicBool) -> Vec<String> {
-        let mut writes = Vec::new();
-        // Fast DECSET/DECRST 2004 scan across chunk boundaries
-        let mut combined = Vec::with_capacity(self.tail.len() + chunk.len());
-        combined.extend_from_slice(&self.tail);
-        combined.extend_from_slice(chunk);
+    fn feed(&mut self, chunk: &[u8], bracketed_paste: &AtomicBool) -> ProtocolScanResult {
+        let mut osc52_writes = Vec::new();
+        let mut osc7501_update: Option<Option<String>> = None;
+
+        // Zero-allocation DECSET/DECRST 2004 scan across chunk boundaries
+        if self.tail_len > 0 && !chunk.is_empty() {
+            let mut boundary = [0u8; 32];
+            let prefix_len = chunk.len().min(7);
+            boundary[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+            boundary[self.tail_len..self.tail_len + prefix_len]
+                .copy_from_slice(&chunk[..prefix_len]);
+            let b_len = self.tail_len + prefix_len;
+            let mut pos = 0usize;
+            while pos < self.tail_len && pos + 8 <= b_len {
+                if boundary[pos] == 0x1b && boundary[pos + 1] == b'[' && boundary[pos + 2] == b'?' {
+                    if &boundary[pos..pos + 8] == b"\x1b[?2004h" {
+                        bracketed_paste.store(true, Ordering::Relaxed);
+                        pos += 8;
+                        continue;
+                    }
+                    if &boundary[pos..pos + 8] == b"\x1b[?2004l" {
+                        bracketed_paste.store(false, Ordering::Relaxed);
+                        pos += 8;
+                        continue;
+                    }
+                }
+                pos += 1;
+            }
+        }
         let mut pos = 0usize;
-        while pos + 8 <= combined.len() {
-            if combined[pos] == 0x1b && combined[pos + 1] == b'[' && combined[pos + 2] == b'?' {
-                if combined[pos..].starts_with(b"\x1b[?2004h") {
+        while pos + 8 <= chunk.len() {
+            if chunk[pos] == 0x1b && chunk[pos + 1] == b'[' && chunk[pos + 2] == b'?' {
+                if &chunk[pos..pos + 8] == b"\x1b[?2004h" {
                     bracketed_paste.store(true, Ordering::Relaxed);
                     pos += 8;
                     continue;
                 }
-                if combined[pos..].starts_with(b"\x1b[?2004l") {
+                if &chunk[pos..pos + 8] == b"\x1b[?2004l" {
                     bracketed_paste.store(false, Ordering::Relaxed);
                     pos += 8;
                     continue;
@@ -364,69 +432,167 @@ impl OutputProtocolScanner {
             }
             pos += 1;
         }
-        let keep = combined.len().min(7);
-        self.tail.clear();
-        self.tail.extend_from_slice(&combined[combined.len() - keep..]);
-
-        // Byte-by-byte streaming OSC 52 extraction (handles arbitrary chunk splits!)
-        const OSC52_PREFIX: &[u8] = b"\x1b]52;";
-        for &b in chunk {
-            if self.in_osc52 {
-                if self.pending_esc {
-                    self.pending_esc = false;
-                    if b == b'\\' {
-                        if !self.osc_overflow
-                            && let Some(text) = parse_osc52_payload(&self.osc_buf)
-                        {
-                            writes.push(text);
-                        }
-                        self.in_osc52 = false;
-                        self.osc_buf.clear();
-                        self.osc_overflow = false;
-                        continue;
-                    } else {
-                        self.in_osc52 = false;
-                        self.osc_buf.clear();
-                        self.osc_overflow = false;
-                        self.osc_prefix_match = usize::from(b == OSC52_PREFIX[0]);
-                        continue;
-                    }
-                }
-                if b == 0x07 {
-                    if !self.osc_overflow
-                        && let Some(text) = parse_osc52_payload(&self.osc_buf)
-                    {
-                        writes.push(text);
-                    }
-                    self.in_osc52 = false;
-                    self.osc_buf.clear();
-                    self.osc_overflow = false;
-                } else if b == 0x1b {
-                    self.pending_esc = true;
-                } else if !self.osc_overflow {
-                    if self.osc_buf.len() < MAX_OSC52_ENCODED_LEN + 16 {
-                        self.osc_buf.push(b);
-                    } else {
-                        self.osc_overflow = true;
-                    }
-                }
-                continue;
+        if chunk.len() >= 7 {
+            self.tail.copy_from_slice(&chunk[chunk.len() - 7..]);
+            self.tail_len = 7;
+        } else if !chunk.is_empty() {
+            let total = self.tail_len + chunk.len();
+            let keep = total.min(7);
+            let drop_from_tail = total - keep;
+            let remaining_tail = self.tail_len - drop_from_tail;
+            if drop_from_tail > 0 && remaining_tail > 0 {
+                self.tail.copy_within(drop_from_tail..self.tail_len, 0);
             }
-            if b == OSC52_PREFIX[self.osc_prefix_match] {
-                self.osc_prefix_match += 1;
-                if self.osc_prefix_match == OSC52_PREFIX.len() {
-                    self.osc_prefix_match = 0;
-                    self.in_osc52 = true;
-                    self.osc_buf.clear();
-                    self.osc_overflow = false;
-                    self.pending_esc = false;
+            self.tail[remaining_tail..remaining_tail + chunk.len()].copy_from_slice(chunk);
+            self.tail_len = keep;
+        }
+
+        // Byte-by-byte streaming OSC 52 + OSC 7501 extraction (handles arbitrary chunk splits!)
+        for &b in chunk {
+            match self.osc_state {
+                OscScanState::Idle => {
+                    if b == 0x1b {
+                        self.osc_state = OscScanState::SawEsc;
+                    }
                 }
-            } else {
-                self.osc_prefix_match = usize::from(b == OSC52_PREFIX[0]);
+                OscScanState::SawEsc => {
+                    if b == b']' {
+                        self.osc_state = OscScanState::Prefix {
+                            len: 0,
+                            buf: [0; 5],
+                        };
+                    } else if b == 0x1b {
+                        self.osc_state = OscScanState::SawEsc;
+                    } else {
+                        self.osc_state = OscScanState::Idle;
+                    }
+                }
+                OscScanState::Prefix { mut len, mut buf } => {
+                    buf[len] = b;
+                    len += 1;
+                    let prefix = &buf[..len];
+                    if prefix == b"52;" {
+                        self.osc_state = OscScanState::Osc52;
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                        self.pending_esc = false;
+                    } else if prefix == b"7501;" {
+                        self.osc_state = OscScanState::Osc7501;
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                        self.pending_esc = false;
+                    } else if b"52;".starts_with(prefix) || b"7501;".starts_with(prefix) {
+                        self.osc_state = OscScanState::Prefix { len, buf };
+                    } else if b == 0x1b {
+                        self.osc_state = OscScanState::SawEsc;
+                    } else {
+                        self.osc_state = OscScanState::Idle;
+                    }
+                }
+                OscScanState::Osc52 | OscScanState::Osc7501 => {
+                    let is_52 = self.osc_state == OscScanState::Osc52;
+                    let max_len = if is_52 {
+                        MAX_OSC52_ENCODED_LEN + 16
+                    } else {
+                        MAX_OSC7501_BYTES
+                    };
+                    if self.pending_esc {
+                        self.pending_esc = false;
+                        if b == b'\\' {
+                            if !self.osc_overflow {
+                                if is_52 {
+                                    if let Some(text) = parse_osc52_payload(&self.osc_buf) {
+                                        osc52_writes.push(text);
+                                    }
+                                } else if let Some(st) = parse_osc7501_state(&self.osc_buf) {
+                                    osc7501_update = if st == "clear" {
+                                        Some(None)
+                                    } else {
+                                        Some(Some(st.to_string()))
+                                    };
+                                }
+                            }
+                            self.osc_state = OscScanState::Idle;
+                            self.osc_buf.clear();
+                            self.osc_overflow = false;
+                        } else if b == b']' {
+                            self.osc_state = OscScanState::Prefix {
+                                len: 0,
+                                buf: [0; 5],
+                            };
+                            self.osc_buf.clear();
+                            self.osc_overflow = false;
+                        } else {
+                            self.osc_state = if b == 0x1b {
+                                OscScanState::SawEsc
+                            } else {
+                                OscScanState::Idle
+                            };
+                            self.osc_buf.clear();
+                            self.osc_overflow = false;
+                        }
+                        continue;
+                    }
+                    if b == 0x07 {
+                        if !self.osc_overflow {
+                            if is_52 {
+                                if let Some(text) = parse_osc52_payload(&self.osc_buf) {
+                                    osc52_writes.push(text);
+                                }
+                            } else if let Some(st) = parse_osc7501_state(&self.osc_buf) {
+                                osc7501_update = if st == "clear" {
+                                    Some(None)
+                                } else {
+                                    Some(Some(st.to_string()))
+                                };
+                            }
+                        }
+                        self.osc_state = OscScanState::Idle;
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                    } else if b == 0x1b {
+                        self.pending_esc = true;
+                    } else if !self.osc_overflow {
+                        if self.osc_buf.len() < max_len {
+                            self.osc_buf.push(b);
+                        } else {
+                            self.osc_overflow = true;
+                        }
+                    }
+                }
             }
         }
-        writes
+
+        ProtocolScanResult {
+            osc52_writes,
+            osc7501_update,
+        }
     }
+}
+
+fn parse_osc7501_state(payload: &[u8]) -> Option<&'static str> {
+    let raw = std::str::from_utf8(payload).ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    for part in raw.split(':') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("state") {
+            let state = v.trim().to_ascii_lowercase();
+            return match state.as_str() {
+                "idle" => Some("idle"),
+                "working" => Some("working"),
+                "blocked" => Some("blocked"),
+                "done" => Some("done"),
+                "error" => Some("error"),
+                "clear" => Some("clear"),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 fn decode_base64_bytes(input: &[u8]) -> Option<Vec<u8>> {
@@ -489,10 +655,13 @@ pub fn format_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
 struct SeatPtyInner {
     emulator: Mutex<ActiveEmulator>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    writer_tx: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+    writer_tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     alive: Mutex<bool>,
     exit_code: Mutex<Option<i32>>,
     bracketed_paste: AtomicBool,
+    scrolled_up: AtomicBool,
+    last_output_epoch_ms: AtomicI64,
+    osc7501_state: Mutex<Option<String>>,
     events: broadcast::Sender<PtyEvent>,
     pid: Mutex<Option<u32>>,
 }
@@ -500,6 +669,7 @@ struct SeatPtyInner {
 #[derive(Clone, Default)]
 pub struct PtyManager {
     seats: Arc<Mutex<HashMap<String, Arc<SeatPtyInner>>>>,
+    default_env: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl PtyManager {
@@ -507,19 +677,33 @@ impl PtyManager {
         Self::default()
     }
 
+    /// Registers a default environment variable applied to spawned PTYs ONLY when
+    /// not already set in the host environment or `PtySpawnSpec.env` (never overrides
+    /// explicit user OTLP or harness configuration).
+    pub fn set_default_env(&self, key: impl Into<String>, value: impl Into<String>) {
+        if let Ok(mut map) = self.default_env.lock() {
+            map.insert(key.into(), value.into());
+        }
+    }
+
     /// Creates or replaces a synthetic/headless terminal buffer for a Seat running
     /// in `structured_stream` mode so the TUI can still attach over `pty.sock`.
     pub fn ensure_virtual_screen(&self, seat_id: &str, cols: u16, rows: u16) {
+        let safe_cols = cols.clamp(1, 512);
+        let safe_rows = rows.clamp(1, 256);
         let mut map = self.seats.lock().unwrap();
         map.entry(seat_id.to_string()).or_insert_with(|| {
             let (tx, _) = broadcast::channel(256);
             Arc::new(SeatPtyInner {
-                emulator: Mutex::new(ActiveEmulator::new(cols, rows)),
+                emulator: Mutex::new(ActiveEmulator::new(safe_cols, safe_rows)),
                 master: Mutex::new(None),
                 writer_tx: Mutex::new(None),
                 alive: Mutex::new(true),
                 exit_code: Mutex::new(None),
                 bracketed_paste: AtomicBool::new(false),
+                scrolled_up: AtomicBool::new(false),
+                last_output_epoch_ms: AtomicI64::new(now_epoch_ms()),
+                osc7501_state: Mutex::new(None),
                 events: tx,
                 pid: Mutex::new(None),
             })
@@ -533,6 +717,8 @@ impl PtyManager {
             map.get(seat_id).cloned()
         };
         if let Some(s) = seat {
+            s.last_output_epoch_ms
+                .store(now_epoch_ms(), Ordering::Relaxed);
             s.emulator.lock().unwrap().feed(bytes);
             let _ = s.events.send(PtyEvent::Output(bytes.to_vec()));
         }
@@ -550,13 +736,15 @@ impl PtyManager {
         }
     }
 
-    /// Spawns a real POSIX PTY process for a Seat with mandatory `control.token` scrubbing (`SEC-04`).
+    /// Spawns a real POSIX PTY process for a Seat with mandatory secret env scrubbing (`SEC-04`).
     pub fn spawn(&self, spec: PtySpawnSpec) -> Result<Option<u32>, PtyError> {
+        let safe_cols = spec.cols.clamp(1, 512);
+        let safe_rows = spec.rows.clamp(1, 256);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
-                rows: spec.rows.max(1),
-                cols: spec.cols.max(1),
+                rows: safe_rows,
+                cols: safe_cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -567,8 +755,10 @@ impl PtyManager {
             cmd.arg(arg);
         }
         cmd.cwd(&spec.cwd);
-        // Mandatory scrubbing of daemon control token (SEC-04) + outer mux/server leakage
-        cmd.env_remove("LATTICE_CONTROL_TOKEN");
+        // Mandatory scrubbing of daemon control/vault/bus/tailcat/tls secrets (SEC-04) + outer mux/server leakage
+        for secret_env in SCRUBBED_SECRET_ENVS {
+            cmd.env_remove(secret_env);
+        }
         for outer in [
             "HERDR_ENV",
             "HERDR_PANE_ID",
@@ -589,8 +779,35 @@ impl PtyManager {
         cmd.env("LATTICE_ENV", "1");
         cmd.env("TERM_PROGRAM", "lattice");
         cmd.env("LATTICE_SEAT_ID", &spec.seat_id);
+        // Apply non-overriding defaults (e.g. local OTLP endpoint) so harnesses that
+        // support OTLP can export seamlessly without blocking custom user OTLP config.
+        if let Ok(defaults) = self.default_env.lock() {
+            for (k, v) in defaults.iter() {
+                if !spec.env.contains_key(k) && std::env::var_os(k).is_none() {
+                    cmd.env(k, v);
+                }
+            }
+        }
+        // Tag OTLP spans with `lattice.seat_id=<seat_id>` without clobbering existing attributes.
+        let base_res_attrs = spec
+            .env
+            .get("OTEL_RESOURCE_ATTRIBUTES")
+            .cloned()
+            .or_else(|| std::env::var("OTEL_RESOURCE_ATTRIBUTES").ok())
+            .unwrap_or_default();
+        let seat_attr = format!("lattice.seat_id={}", spec.seat_id);
+        let merged_res_attrs = if base_res_attrs.trim().is_empty() {
+            seat_attr
+        } else if base_res_attrs.contains("lattice.seat_id=") {
+            base_res_attrs
+        } else {
+            format!("{base_res_attrs},{seat_attr}")
+        };
+        cmd.env("OTEL_RESOURCE_ATTRIBUTES", merged_res_attrs);
         for (k, v) in &spec.env {
-            cmd.env(k, v);
+            if k != "OTEL_RESOURCE_ATTRIBUTES" {
+                cmd.env(k, v);
+            }
         }
 
         let mut child = pair
@@ -609,8 +826,8 @@ impl PtyManager {
             .take_writer()
             .map_err(|e| PtyError::Pty(e.to_string()))?;
 
-        // Dedicated non-blocking PTY writer OS thread so Tokio workers NEVER block on ptmx writes
-        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        // Dedicated non-blocking bounded PTY writer OS thread (prevents unbounded queue OOM on stalled PTYs)
+        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
         let _ = thread::Builder::new()
             .name("lattice-pty-writer".to_string())
             .spawn(move || {
@@ -632,12 +849,15 @@ impl PtyManager {
 
         let (tx, _) = broadcast::channel(512);
         let inner = Arc::new(SeatPtyInner {
-            emulator: Mutex::new(ActiveEmulator::new(spec.cols, spec.rows)),
+            emulator: Mutex::new(ActiveEmulator::new(safe_cols, safe_rows)),
             master: Mutex::new(Some(pair.master)),
             writer_tx: Mutex::new(Some(writer_tx)),
             alive: Mutex::new(true),
             exit_code: Mutex::new(None),
             bracketed_paste: AtomicBool::new(false),
+            scrolled_up: AtomicBool::new(false),
+            last_output_epoch_ms: AtomicI64::new(now_epoch_ms()),
+            osc7501_state: Mutex::new(None),
             events: tx,
             pid: Mutex::new(pid),
         });
@@ -653,14 +873,20 @@ impl PtyManager {
 
         let reader_inner = inner.clone();
         thread::spawn(move || {
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 32768];
             let mut scanner = OutputProtocolScanner::default();
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 let chunk = buf[..n].to_vec();
-                let osc52_writes = scanner.feed(&chunk, &reader_inner.bracketed_paste);
+                reader_inner
+                    .last_output_epoch_ms
+                    .store(now_epoch_ms(), Ordering::Relaxed);
+                let scan = scanner.feed(&chunk, &reader_inner.bracketed_paste);
+                if let Some(new_osc7501) = scan.osc7501_update {
+                    *reader_inner.osc7501_state.lock().unwrap() = new_osc7501;
+                }
                 let replies = {
                     let mut emu = reader_inner.emulator.lock().unwrap();
                     emu.feed(&chunk);
@@ -670,16 +896,17 @@ impl PtyManager {
                     && let Some(wtx) = reader_inner.writer_tx.lock().unwrap().as_ref()
                 {
                     for rep in replies {
-                        let _ = wtx.send(rep);
+                        let _ = wtx.try_send(rep);
                     }
                 }
-                for clip in osc52_writes {
+                for clip in scan.osc52_writes {
                     let _ = reader_inner.events.send(PtyEvent::ClipboardWrite(clip));
                 }
                 let _ = reader_inner.events.send(PtyEvent::Output(chunk));
             }
             let code = child.wait().ok().map(|s| s.exit_code() as i32);
             *reader_inner.alive.lock().unwrap() = false;
+            *reader_inner.pid.lock().unwrap() = None;
             *reader_inner.exit_code.lock().unwrap() = code;
             let _ = reader_inner.writer_tx.lock().unwrap().take();
             let _ = reader_inner.events.send(PtyEvent::Exited(code));
@@ -696,15 +923,28 @@ impl PtyManager {
             .get(seat_id)
             .cloned()
             .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
-        // Snap scrollback viewport back to live bottom on keyboard input (like Ghostty/iTerm2)
-        if !bytes.starts_with(b"\x1b[<") {
+        // Send keystroke bytes to the PTY writer FIRST for zero-jitter latency under streaming output.
+        {
+            let wguard = inner.writer_tx.lock().unwrap();
+            if let Some(wtx) = wguard.as_ref() {
+                let _ = wtx.try_send(bytes.to_vec());
+            }
+        }
+        // Only lock the emulator to snap scrollback back to bottom if the viewport was scrolled up.
+        if !bytes.starts_with(b"\x1b[<") && inner.scrolled_up.swap(false, Ordering::AcqRel) {
             inner.emulator.lock().unwrap().scroll_to_bottom();
         }
-        let wguard = inner.writer_tx.lock().unwrap();
-        if let Some(wtx) = wguard.as_ref() {
-            let _ = wtx.send(bytes.to_vec());
-        }
         Ok(())
+    }
+
+    /// Returns whether the Seat PTY currently has DECSET 2004 bracketed paste mode enabled.
+    pub fn bracketed_paste_enabled(&self, seat_id: &str) -> bool {
+        self.seats
+            .lock()
+            .unwrap()
+            .get(seat_id)
+            .map(|s| s.bracketed_paste.load(Ordering::Relaxed))
+            .unwrap_or(false)
     }
 
     /// Writes pasted text honoring the pane's live DECSET 2004 bracketed-paste state
@@ -717,12 +957,16 @@ impl PtyManager {
             .get(seat_id)
             .cloned()
             .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
-        inner.emulator.lock().unwrap().scroll_to_bottom();
         let bp = inner.bracketed_paste.load(Ordering::Relaxed);
         let bytes = format_paste_bytes(text, bp);
-        let wguard = inner.writer_tx.lock().unwrap();
-        if let Some(wtx) = wguard.as_ref() {
-            let _ = wtx.send(bytes);
+        {
+            let wguard = inner.writer_tx.lock().unwrap();
+            if let Some(wtx) = wguard.as_ref() {
+                let _ = wtx.try_send(bytes);
+            }
+        }
+        if inner.scrolled_up.swap(false, Ordering::AcqRel) {
+            inner.emulator.lock().unwrap().scroll_to_bottom();
         }
         Ok(())
     }
@@ -742,7 +986,14 @@ impl PtyManager {
             .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
         let outcome = inner.emulator.lock().unwrap().scroll_or_route(delta);
         match outcome {
-            ScrollOutcome::ScrolledViewport => Ok(true),
+            ScrollOutcome::ScrolledViewport => {
+                if delta == i32::MAX {
+                    inner.scrolled_up.store(false, Ordering::Release);
+                } else if delta < 0 {
+                    inner.scrolled_up.store(true, Ordering::Release);
+                }
+                Ok(true)
+            }
             ScrollOutcome::ForwardMouseWheel => {
                 let button = if delta < 0 { 64 } else { 65 };
                 let c = col.max(1);
@@ -753,7 +1004,7 @@ impl PtyManager {
                     seq.extend_from_slice(format!("\x1b[<{button};{c};{r}M").as_bytes());
                 }
                 if let Some(wtx) = inner.writer_tx.lock().unwrap().as_ref() {
-                    let _ = wtx.send(seq);
+                    let _ = wtx.try_send(seq);
                 }
                 Ok(false)
             }
@@ -765,7 +1016,7 @@ impl PtyManager {
                     seq.extend_from_slice(arrow);
                 }
                 if let Some(wtx) = inner.writer_tx.lock().unwrap().as_ref() {
-                    let _ = wtx.send(seq);
+                    let _ = wtx.try_send(seq);
                 }
                 Ok(false)
             }
@@ -774,6 +1025,8 @@ impl PtyManager {
     }
 
     pub fn resize(&self, seat_id: &str, cols: u16, rows: u16) -> Result<(), PtyError> {
+        let safe_cols = cols.clamp(1, 512);
+        let safe_rows = rows.clamp(1, 256);
         let inner = self
             .seats
             .lock()
@@ -783,13 +1036,13 @@ impl PtyManager {
             .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
         if let Some(master) = inner.master.lock().unwrap().as_mut() {
             let _ = master.resize(PtySize {
-                rows: rows.max(1),
-                cols: cols.max(1),
+                rows: safe_rows,
+                cols: safe_cols,
                 pixel_width: 0,
                 pixel_height: 0,
             });
         }
-        inner.emulator.lock().unwrap().resize(cols, rows);
+        inner.emulator.lock().unwrap().resize(safe_cols, safe_rows);
         Ok(())
     }
 
@@ -845,8 +1098,28 @@ impl PtyManager {
             .and_then(|s| *s.pid.lock().unwrap())
     }
 
+    /// Returns the Unix epoch millisecond timestamp of the most recent PTY output chunk for `seat_id`.
+    pub fn last_output_epoch_ms(&self, seat_id: &str) -> Option<i64> {
+        self.seats
+            .lock()
+            .unwrap()
+            .get(seat_id)
+            .map(|s| s.last_output_epoch_ms.load(Ordering::Relaxed))
+    }
+
+    /// Returns the latest non-cleared OSC 7501 program status state (`"idle"`, `"working"`, `"blocked"`, `"done"`, `"error"`).
+    pub fn osc7501_state(&self, seat_id: &str) -> Option<String> {
+        self.seats
+            .lock()
+            .unwrap()
+            .get(seat_id)
+            .and_then(|s| s.osc7501_state.lock().unwrap().clone())
+    }
+
     pub fn kill(&self, seat_id: &str) {
-        if let Some(pid) = self.pid(seat_id) {
+        if let Some(pid) = self.pid(seat_id)
+            && pid > 1
+        {
             unsafe {
                 libc::kill(pid as i32, libc::SIGTERM);
             }
@@ -860,6 +1133,7 @@ impl PtyManager {
             .unwrap()
             .values()
             .filter_map(|s| *s.pid.lock().unwrap())
+            .filter(|&pid| pid > 1)
             .collect();
         for pid in pids {
             unsafe {
@@ -909,6 +1183,7 @@ pub fn spawn_pty_socket_server(
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
     let cleanup = sock_path.clone();
 
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
     Ok(tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -919,10 +1194,18 @@ pub fn spawn_pty_socket_server(
                 }
                 accepted = listener.accept() => {
                     if let Ok((stream, _)) = accepted {
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let tok = control_token.clone();
                         let mgr = pty_manager.clone();
                         tokio::spawn(async move {
-                            let _ = handle_pty_client(stream, tok, mgr).await;
+                            let _permit = permit;
+                            if verify_same_user_peer(&stream).is_err() {
+                                return;
+                            }
+                            let _ = handle_pty_client_io(stream, tok, mgr).await;
                         });
                     }
                 }
@@ -932,15 +1215,146 @@ pub fn spawn_pty_socket_server(
     }))
 }
 
-async fn handle_pty_client(
-    stream: UnixStream,
+fn encode_cert_der_to_pem(der: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        b64.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            b64.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+        if chunk.len() > 2 {
+            b64.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+    }
+    let mut pem = String::with_capacity(b64.len() + 64);
+    pem.push_str("-----BEGIN CERTIFICATE-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).expect("ascii base64"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+fn is_local_pty_peer_cert_cn(cn: &str) -> bool {
+    let lower = cn.trim().to_ascii_lowercase();
+    lower == "cli"
+        || lower == "tui"
+        || lower == "ui"
+        || lower == "hub"
+        || lower == "localhost"
+        || lower == "lattice-cli"
+        || lower == "lattice-tui"
+        || lower == "lattice-ui"
+        || lower == "lattice-hub"
+        || lower.starts_with("cli.")
+        || lower.starts_with("tui.")
+        || lower.starts_with("ui.")
+        || lower.starts_with("lattice-cli.")
+        || lower.starts_with("lattice-tui.")
+        || lower.starts_with("lattice-ui.")
+        || lower.starts_with("lattice-hub.")
+}
+
+/// Spawns a strict TLS 1.3 mTLS binary PTY server bound to `127.0.0.1:<bind_port>` (ephemeral if `0`).
+/// Clones the latest `Arc<tokio_rustls::TlsAcceptor>` from `acceptor_rx` on every accept for zero-downtime cert rotation.
+pub fn spawn_pty_tls_server(
+    bind_port: u16,
+    acceptor_rx: watch::Receiver<Arc<tokio_rustls::TlsAcceptor>>,
+    control_token: String,
+    pty: PtyManager,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn std::error::Error>> {
+    let std_listener = std::net::TcpListener::bind(("127.0.0.1", bind_port))?;
+    std_listener.set_nonblocking(true)?;
+    let actual_port = std_listener.local_addr()?.port();
+    let listener = tokio::net::TcpListener::from_std(std_listener)?;
+
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    if let Ok((tcp, peer_addr)) = accepted {
+                        if !peer_addr.ip().is_loopback() {
+                            drop(tcp);
+                            continue;
+                        }
+                        let _ = tcp.set_nodelay(true);
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
+                        };
+                        let acceptor = acceptor_rx.borrow().clone();
+                        let tok = control_token.clone();
+                        let mgr = pty.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let tls_stream = match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                acceptor.accept(tcp),
+                            )
+                            .await
+                            {
+                                Ok(Ok(s)) => s,
+                                _ => return,
+                            };
+                            let peer_cn = tls_stream
+                                .get_ref()
+                                .1
+                                .peer_certificates()
+                                .and_then(|certs| certs.first())
+                                .map(|c| encode_cert_der_to_pem(c.as_ref()))
+                                .and_then(|pem| lattice_ipc::x509::inspect_cert_pem(&pem).ok())
+                                .map(|meta| meta.subject_cn)
+                                .unwrap_or_default();
+                            if !is_local_pty_peer_cert_cn(&peer_cn) {
+                                return;
+                            }
+                            let _ = handle_pty_client_io(tls_stream, tok, mgr).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    Ok((actual_port, handle))
+}
+
+async fn handle_pty_client_io<S>(
+    stream: S,
     control_token: String,
     pty_manager: PtyManager,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    verify_same_user_peer(&stream)?;
-    let (mut reader, mut writer) = stream.into_split();
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
-    let first = PtyFrame::read_from(&mut reader).await?;
+    // Enforce strict 5s pre-auth timeout and 8 KiB frame cap to prevent pre-auth OOM DoS.
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        PtyFrame::read_from_capped(&mut reader, 8 * 1024),
+    )
+    .await
+    .map_err(|_| "pty auth timeout")??;
     if first.frame_type != PtyFrameType::AuthAttach {
         let err = PtyFrame {
             frame_type: PtyFrameType::Error,
@@ -953,7 +1367,7 @@ async fn handle_pty_client(
     }
 
     let attach: AuthAttachPayload = serde_json::from_slice(&first.payload)?;
-    if attach.control_token != control_token {
+    if !lattice_ipc::constant_time_eq(attach.control_token.as_bytes(), control_token.as_bytes()) {
         let err = PtyFrame {
             frame_type: PtyFrameType::Error,
             flags: 0,
@@ -1103,7 +1517,7 @@ async fn handle_pty_client(
     loop {
         tokio::select! {
             biased;
-            inbound = PtyFrame::read_from(&mut reader) => {
+            inbound = PtyFrame::read_from_capped(&mut reader, 512 * 1024) => {
                 match inbound {
                     Ok(frame) => match frame.frame_type {
                         PtyFrameType::PtyInput => {
@@ -1323,6 +1737,7 @@ async fn handle_pty_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UnixStream;
 
     #[tokio::test]
     async fn pty_attach_detach_reattach_without_interrupting_process() {
@@ -1487,22 +1902,33 @@ mod tests {
 
         // DECSET 2004 split across two chunks
         let w1 = scanner.feed(b"hello \x1b[?20", &bp);
-        assert!(w1.is_empty());
+        assert!(w1.osc52_writes.is_empty());
+        assert!(w1.osc7501_update.is_none());
         assert!(!bp.load(Ordering::Relaxed));
         let w2 = scanner.feed(b"04h world", &bp);
-        assert!(w2.is_empty());
+        assert!(w2.osc52_writes.is_empty());
         assert!(bp.load(Ordering::Relaxed));
 
         // OSC 52 BEL write split across chunks + query ignored
         let w3 = scanner.feed(b"pre\x1b]52;c;aGVs", &bp);
-        assert!(w3.is_empty());
+        assert!(w3.osc52_writes.is_empty());
         let w4 = scanner.feed(b"bG8=\x07\x1b]52;c;?\x07", &bp);
-        assert_eq!(w4, vec!["hello".to_string()]);
+        assert_eq!(w4.osc52_writes, vec!["hello".to_string()]);
 
         // OSC 52 ST terminator write + DECRST 2004
         let w5 = scanner.feed(b"\x1b]52;c;d29ybGQ=\x1b\\\x1b[?2004l", &bp);
-        assert_eq!(w5, vec!["world".to_string()]);
+        assert_eq!(w5.osc52_writes, vec!["world".to_string()]);
         assert!(!bp.load(Ordering::Relaxed));
+
+        // OSC 7501 split across chunks (BEL + ST + clear)
+        let o1 = scanner.feed(b"run\x1b]7501;state=work", &bp);
+        assert!(o1.osc7501_update.is_none());
+        let o2 = scanner.feed(b"ing:app=codex\x07", &bp);
+        assert_eq!(o2.osc7501_update, Some(Some("working".to_string())));
+        let o3 = scanner.feed(b"\x1b]7501;state=done:app=codex\x1b\\", &bp);
+        assert_eq!(o3.osc7501_update, Some(Some("done".to_string())));
+        let o4 = scanner.feed(b"\x1b]7501;state=clear\x07", &bp);
+        assert_eq!(o4.osc7501_update, Some(None));
 
         // format_paste_bytes respects mode 2004 & sanitizes embedded end-bracket
         assert_eq!(
@@ -1510,5 +1936,244 @@ mod tests {
             b"\x1b[200~a [201~b\x1b[201~"
         );
         assert_eq!(format_paste_bytes("line1\r\nline2", false), b"line1\rline2");
+
+        // Byte-at-a-time chunk splits for DECSET/DECRST 2004 (stack boundary overlap)
+        let mut s_byte = OutputProtocolScanner::default();
+        let bp_byte = AtomicBool::new(false);
+        for b in b"x\x1b[?2004hy" {
+            let _ = s_byte.feed(&[*b], &bp_byte);
+        }
+        assert!(bp_byte.load(Ordering::Relaxed));
+        for b in b"\x1b[?2004l" {
+            let _ = s_byte.feed(&[*b], &bp_byte);
+        }
+        assert!(!bp_byte.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn secret_env_scrub_list_includes_lattice_bus_token() {
+        assert!(SCRUBBED_SECRET_ENVS.contains(&"LATTICE_BUS_TOKEN"));
+        assert!(SCRUBBED_SECRET_ENVS.contains(&"LATTICE_CONTROL_TOKEN"));
+        assert!(SCRUBBED_SECRET_ENVS.contains(&"LATTICE_SEAT_TOKEN"));
+        assert!(SCRUBBED_SECRET_ENVS.contains(&"LATTICE_VAULT_MASTER_KEY"));
+    }
+
+    #[tokio::test]
+    async fn pty_tls13_mtls_attach_input_output_and_osc7501_tracking() {
+        use lattice_ipc::tls::{build_mtls_client_config, build_mtls_server_config};
+        use lattice_ipc::x509::{CertRole, KeyAlg, generate_ca, issue_leaf};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = PtyManager::new();
+        mgr.spawn(PtySpawnSpec {
+            seat_id: "seat_tls:1".to_string(),
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), "cat".to_string()],
+            cwd: tmp.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            env: HashMap::new(),
+            env_remove: Vec::new(),
+        })
+        .unwrap();
+        assert!(mgr.last_output_epoch_ms("seat_tls:1").is_some());
+
+        let ca = generate_ca("PTY Test CA", 365, KeyAlg::P256).unwrap();
+        let srv = issue_leaf(
+            &ca.cert_pem,
+            &ca.key_pem,
+            "pty-server",
+            CertRole::Peer,
+            &[],
+            &[],
+            30,
+            KeyAlg::P256,
+        )
+        .unwrap();
+        let cli = issue_leaf(
+            &ca.cert_pem,
+            &ca.key_pem,
+            "lattice-cli.local",
+            CertRole::Client,
+            &[],
+            &[],
+            30,
+            KeyAlg::P256,
+        )
+        .unwrap();
+        let remote_peer = issue_leaf(
+            &ca.cert_pem,
+            &ca.key_pem,
+            "peer-aws",
+            CertRole::Peer,
+            &[],
+            &[],
+            30,
+            KeyAlg::P256,
+        )
+        .unwrap();
+
+        for allowed in [
+            "cli",
+            "tui",
+            "ui",
+            "hub",
+            "localhost",
+            "lattice-cli.host1",
+            "lattice-tui.host1",
+            "lattice-ui.host1",
+            "lattice-hub.host1",
+            "cli.local",
+            "tui.local",
+            "ui.local",
+        ] {
+            assert!(is_local_pty_peer_cert_cn(allowed), "expected allowed CN: {allowed}");
+        }
+        for rejected in ["peer-aws", "pty-client", "remote-node", ""] {
+            assert!(!is_local_pty_peer_cert_cn(rejected), "expected rejected CN: {rejected}");
+        }
+
+        let srv_cfg = build_mtls_server_config(
+            ca.cert_pem.as_bytes(),
+            srv.cert_pem.as_bytes(),
+            srv.key_pem.as_bytes(),
+        )
+        .unwrap();
+        let acceptor = Arc::new(TlsAcceptor::from(srv_cfg));
+        let (_acc_tx, acc_rx) = watch::channel(acceptor);
+        let (shut_tx, shut_rx) = watch::channel(false);
+
+        let tok = "tls_pty_secret_token".to_string();
+        let (port, handle) =
+            spawn_pty_tls_server(0, acc_rx, tok.clone(), mgr.clone(), shut_rx).unwrap();
+        assert!(port > 0);
+
+        let cli_cfg = build_mtls_client_config(
+            ca.cert_pem.as_bytes(),
+            cli.cert_pem.as_bytes(),
+            cli.key_pem.as_bytes(),
+        )
+        .unwrap();
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls_stream = TlsConnector::from(cli_cfg)
+            .connect(server_name, tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            tls_stream.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+
+        let attach = PtyFrame {
+            frame_type: PtyFrameType::AuthAttach,
+            flags: 0,
+            stream_id: 0,
+            payload: serde_json::to_vec(&AuthAttachPayload {
+                control_token: tok,
+                seat_id: "seat_tls:1".to_string(),
+                mode: "raw_pty".to_string(),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .unwrap(),
+        };
+        tls_stream
+            .write_all(&attach.encode().unwrap())
+            .await
+            .unwrap();
+        tls_stream.flush().await.unwrap();
+
+        let auth_ok = PtyFrame::read_from(&mut tls_stream).await.unwrap();
+        assert_eq!(auth_ok.frame_type, PtyFrameType::AuthOk);
+        let init_snap = PtyFrame::read_from(&mut tls_stream).await.unwrap();
+        assert_eq!(init_snap.frame_type, PtyFrameType::ScreenSnapshot);
+
+        let before_ms = mgr.last_output_epoch_ms("seat_tls:1").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        let input = PtyFrame {
+            frame_type: PtyFrameType::PtyInput,
+            flags: 0,
+            stream_id: 1,
+            payload: b"HELLO_MTLS_PTY\x1b]7501;state=working:app=codex\x07\n".to_vec(),
+        };
+        tls_stream
+            .write_all(&input.encode().unwrap())
+            .await
+            .unwrap();
+        tls_stream.flush().await.unwrap();
+
+        let mut collected = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let f = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                PtyFrame::read_from(&mut tls_stream),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if f.frame_type == PtyFrameType::PtyOutput {
+                collected.extend_from_slice(&f.payload);
+                if String::from_utf8_lossy(&collected).contains("HELLO_MTLS_PTY") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&collected).contains("HELLO_MTLS_PTY"),
+            "expected echoed output over TLS 1.3 mTLS"
+        );
+        assert!(mgr.last_output_epoch_ms("seat_tls:1").unwrap() >= before_ms);
+        assert_eq!(mgr.osc7501_state("seat_tls:1").as_deref(), Some("working"));
+
+        // Defense-in-depth: a non-local peer cert CN (e.g. "peer-aws") MUST be rejected by spawn_pty_tls_server
+        // even with a valid control_token over loopback.
+        let peer_cfg = build_mtls_client_config(
+            ca.cert_pem.as_bytes(),
+            remote_peer.cert_pem.as_bytes(),
+            remote_peer.key_pem.as_bytes(),
+        )
+        .unwrap();
+        let peer_tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let peer_sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut peer_tls = TlsConnector::from(peer_cfg)
+            .connect(peer_sni, peer_tcp)
+            .await
+            .unwrap();
+        let peer_attach = PtyFrame {
+            frame_type: PtyFrameType::AuthAttach,
+            flags: 0,
+            stream_id: 0,
+            payload: serde_json::to_vec(&AuthAttachPayload {
+                control_token: "tls_pty_secret_token".to_string(),
+                seat_id: "seat_tls:1".to_string(),
+                mode: "raw_pty".to_string(),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .unwrap(),
+        };
+        let _ = peer_tls.write_all(&peer_attach.encode().unwrap()).await;
+        let _ = peer_tls.flush().await;
+        let peer_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            PtyFrame::read_from(&mut peer_tls),
+        )
+        .await
+        .unwrap();
+        assert!(
+            peer_res.is_err(),
+            "remote peer cert CN 'peer-aws' must be rejected by spawn_pty_tls_server, got: {peer_res:?}"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = handle.await;
     }
 }

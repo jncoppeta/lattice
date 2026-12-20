@@ -14,7 +14,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{Shell, generate};
 use lattice_core::PROTOCOL_VERSION;
 use lattice_core::validate::SchemaRegistry;
 use lattice_ipc::{ControlClient, default_runtime_dir};
@@ -24,6 +25,10 @@ use serde_json::{Map, Value, json};
 /// host API listens on it, and remote connections forward to it (ADR-0022).
 /// 3478 is the STUN/TURN port, which outbound firewalls almost never block.
 const DEFAULT_LATTICE_PORT: u16 = 3478;
+/// Default split-mode local Hub mTLS port when `mtls.json` is not present.
+const DEFAULT_MTLS_PORT: u16 = 3479;
+/// Maximum PEM file size allowed for per-machine mTLS certificate uploads (128 KiB).
+const MAX_MTLS_UPLOAD_PEM_BYTES: u64 = 128 * 1024;
 
 const LATTICE_CLI_SKILL: &str = include_str!("../../../skills/lattice/SKILL.md");
 
@@ -31,43 +36,88 @@ const LATTICE_CLI_SKILL: &str = include_str!("../../../skills/lattice/SKILL.md")
 #[command(
     name = "lattice",
     version,
-    about = "CLI, TUI, and daemon in one binary. Bare `lattice` auto-starts the daemon and opens the TUI. The Web UI (web/, port 3478) is the browser client of that daemon.",
-    after_help = "Daemon:\n  lattice daemon start|stop|status|version\n\nReach this computer from a Web UI:\n  lattice tailcat serve              Daemon + host API + Tailcat; prints a tc... address\n  lattice host start                 Daemon + host API for SSH\n\nAgents (auto-detects you, excludes self):\n  lattice agents | whoami | ask <agent> \"...\" | tell <agent> \"...\" | reply \"...\""
+    about = "Lattice CLI, interactive TUI, and background daemon in one binary.",
+    long_about = "\
+Lattice — Multi-Machine Terminal Multiplexer, Agent Bus, Task DAGs & Native Tailcat Tunnel.
+
+  Bare `lattice` opens the interactive TUI in TUI-only mode (local Unix sockets only; zero ports).
+  `lattice daemon start` defaults to unprivileged Tailcat transport on port 3478 (never binds port 22).
+  Pass `--json` on CLI queries for machine-readable output, or `--skill` for the full agent manual.",
+    after_help = "\
+QUICK START:
+  lattice                                           Open TUI in TUI-only mode (Unix sockets only, zero ports)
+  lattice --tui-only                                Force local-only TUI view (hides existing host peers)
+  lattice --skill                                   Print the complete agent CLI manual (SKILL.md)
+
+DAEMON & TRANSPORTS (mutually exclusive — never auto-starts port 22):
+  lattice daemon start [--port 3478]                Start daemon with Tailcat transport (default, unprivileged)
+  lattice daemon start --ssh [--port 3478]          Start daemon with SSH loopback host API (Tailcat off)
+  lattice daemon start --tui-only                   Start daemon on local Unix sockets only (zero ports)
+  lattice daemon status | stop | version            Inspect active transport/health, stop, or print versions
+
+TAILCAT KEYS & REMOTE ACCESS (default unprivileged port 3478):
+  lattice tailcat setkey --seed <secret>            Pre-derive deterministic tunnel key (no random generation)
+  lattice tailcat serve [--seed <secret>]           Daemon + host API + Tailcat; prints stable tc... address
+  lattice tailcat serve --key-file <path>           Load pre-provisioned Tailcat key JSON from explicit path
+  lattice tailcat join <label> <tc...>              Connect a remote Tailcat host to this Web UI
+  lattice host start | status | stop [--port N]     Daemon + loopback host API for SSH port-forwarding
+
+AGENTS, DAGS, WATCHES & FILES (add --json for structured agent output):
+  lattice agents | whoami | find <query>            Discover live agents across local & connected hosts
+  lattice ask | tell | reply | read <target>        Message or inspect agents (m:w:t:p or label@machine)
+  lattice dag set | use | start | pass | rework     Manage live per-pane task DAGs (lattice.dag/v1)
+  lattice watch start | status | stop               Idle-gated repeating goal watches / loops
+  lattice upload | download <path>                  Transfer files up to 512 MiB to local/remote hosts
+  lattice harness detect | list                     Detect installed coding harnesses on this host
+  lattice queue push | pull | ack | nack | work     Built-in zero-dep durable job queue (priorities, delays, DLQ)
+  lattice vault set | list | meta | delete          Write-only ChaCha20-Poly1305 secret & TLS cert vault (no read/decrypt)
+  lattice adapter create | call | list | cursor     Outbound REST/GraphQL/Protobuf + mTLS adapter service -> queue
+  lattice loop create | list | run | logs | status  Native background loops (queue, adapter poll, file/agent watch)
+  lattice webhook create | list | test | status     Inbound HMAC/Bearer webhooks -> filter/transform/route -> queue
+  lattice flow apply | list | get | delete          One-shot declarative YAML/JSON automation flow compiler
+  lattice msg send | inbox | ack | reply | list     Durable queued agent-to-agent messaging (local & multi-machine)
+  lattice tls init | issue | enable | rotate        Zero-CVE pure-Rust TLS 1.3 mTLS PKI & zero-downtime cert rotation
+  lattice policy list | set <feat> on|off | reset   Local-only Mesh RBAC boolean exposure toggles (12 features)
+  lattice orchestrator harnesses | switch <h>       Inspect or switch Orchestrator Seat harness
+  lattice doctor [--json]                           Full health check (daemon, mTLS, webhooks, Tailcat, harnesses)
+
+SHELL TAB AUTOCOMPLETE:
+  lattice completions --install                     Auto-install completions for your current shell
+  lattice completions bash | zsh | fish             Print shell completion script to stdout"
 )]
 struct Cli {
-    /// Runtime directory holding the daemon and session sockets (control.sock, pty.sock, bus.sock)
-    #[arg(long, global = true)]
+    /// Runtime directory holding daemon/session sockets (control.sock, pty.sock, bus.sock)
+    #[arg(long, global = true, help_heading = "Connection & Runtime")]
     runtime_dir: Option<PathBuf>,
-    /// Explicit Unix socket path override (bus.sock or control.sock; env: LATTICE_BUS_SOCKET / LATTICE_SOCKET)
-    #[arg(long, global = true)]
+    /// Explicit Unix socket path override (env: LATTICE_BUS_SOCKET / LATTICE_SOCKET)
+    #[arg(long, global = true, help_heading = "Connection & Runtime")]
     socket: Option<PathBuf>,
-    /// Named Lattice session/instance (env: LATTICE_SESSION, Herdr-style multi-session binding)
-    #[arg(long, global = true)]
+    /// Named Lattice session/instance (env: LATTICE_SESSION)
+    #[arg(long, global = true, help_heading = "Connection & Runtime")]
     session: Option<String>,
-    /// Forward workspace/tab/pane/batch commands to a saved remote SSH or Tailcat machine (by ID or label)
-    #[arg(long, global = true)]
+    /// Forward workspace/tab/pane/batch commands to a saved remote SSH or Tailcat machine
+    #[arg(long, global = true, help_heading = "Connection & Runtime")]
     machine: Option<String>,
-    /// Daemon data directory (SQLite state, runs, worktrees) used when auto-starting the daemon
-    #[arg(long, global = true)]
+    /// Port this computer's Web UI / host API listens on (default 3478; env: LATTICE_WEB_PORT)
+    #[arg(long, global = true, env = "LATTICE_WEB_PORT", default_value_t = DEFAULT_LATTICE_PORT, help_heading = "Connection & Runtime")]
+    web_port: u16,
+    /// Daemon data directory (Fjall LSM state, runs, worktrees) used when auto-starting
+    #[arg(long, global = true, help_heading = "Startup & Mode")]
     data_dir: Option<PathBuf>,
-    /// Coding harness to use if auto-starting the daemon (codex | opencode | mock)
-    #[arg(long, global = true)]
+    /// Coding harness for the Orchestrator Seat when auto-starting (codex | opencode | claude | agy | grok | cursor-agent | mock | <profile>)
+    #[arg(long, global = true, help_heading = "Startup & Mode")]
     orchestrator_harness: Option<String>,
     /// Do not auto-start the bundled daemon when attaching the TUI
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Startup & Mode")]
     no_auto_start: bool,
-    /// Pure local TUI mode: start/use ONLY local Unix sockets (zero Tailcat, SSH, or network ports)
-    #[arg(long, alias = "local-only", global = true)]
+    /// Force strict local-only TUI view (default for bare `lattice` auto-start; also hides existing host peers)
+    #[arg(long, alias = "local-only", global = true, help_heading = "Startup & Mode")]
     tui_only: bool,
-    /// Print machine-readable JSON
-    #[arg(long, global = true)]
+    /// Print machine-readable JSON output
+    #[arg(long, global = true, help_heading = "Output")]
     json: bool,
-    /// Port this computer's Lattice Web UI / host API listens on. Pass it if you changed the port
-    /// in the Web UI (gear menu > Network & ports)
-    #[arg(long, global = true, env = "LATTICE_WEB_PORT", default_value_t = DEFAULT_LATTICE_PORT)]
-    web_port: u16,
-    /// Print the authoritative Lattice Orchestrator agent skill file and exit (Herdr-style)
-    #[arg(long)]
+    /// Print the authoritative Lattice agent skill manual (SKILL.md) and exit
+    #[arg(long, help_heading = "Output")]
     skill: bool,
     #[command(subcommand)]
     command: Option<Commands>,
@@ -77,10 +127,39 @@ struct Cli {
 enum Commands {
     /// Attach the detachable interactive Ratatui TUI (Orchestrator Chat + Live 2D Visual Graph)
     Attach,
-    /// Interact with the persistent coding-harness Orchestrator Seat (codex / opencode)
+    /// Interact with the persistent coding-harness Orchestrator Seat (codex | opencode | claude | agy | grok | cursor-agent | mock)
     Orchestrator {
         #[command(subcommand)]
         action: OrchestratorAction,
+    },
+    /// Run a full local health & capability check (daemon, transport, Tailcat, installed harnesses, clipboard, git)
+    Doctor,
+    /// Check for updates or safely self-upgrade Lattice CLI & daemon (with automatic rollback on failure)
+    Upgrade {
+        /// Only check if a newer release or origin/main commit is available (do not install)
+        #[arg(long)]
+        check: bool,
+        /// Force reinstall even when already up to date
+        #[arg(long)]
+        force: bool,
+        /// Build from local git source checkout instead of downloading a GitHub release asset
+        #[arg(long)]
+        from_source: bool,
+        /// Allow building from a local git checkout that has uncommitted changes
+        #[arg(long)]
+        allow_dirty: bool,
+        /// Do not restart lattice.service after swapping the binary
+        #[arg(long)]
+        no_restart: bool,
+        /// Override local git repository checkout directory
+        #[arg(long)]
+        repo_dir: Option<PathBuf>,
+        /// Override target binary path (defaults to ~/.local/bin/lattice)
+        #[arg(long)]
+        target_bin: Option<PathBuf>,
+        /// Roll back to the previous ~/.local/bin/lattice.bak backup binary
+        #[arg(long)]
+        rollback: bool,
     },
     /// Register the 3 built-in starter Agent Bundles into the local Bundle Registry
     InitExamples,
@@ -115,7 +194,7 @@ enum Commands {
         state: Option<String>,
     },
     /// Send a fast async message to another agent by natural name/harness/tab/target (zero IDs needed)
-    #[command(alias = "msg", alias = "send")]
+    #[command(alias = "send")]
     Tell {
         /// Target agent (e.g. codex, opencode, claude, grok, other, last, tab name, or w1:t2:p3)
         target: String,
@@ -281,22 +360,60 @@ enum Commands {
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
     },
-    /// Expose or join Lattice hosts over Tailcat (starts the daemon + host API)
-    #[command(alias = "tc", after_help = "On the computer you want to reach:\n  lattice tailcat serve        Daemon + host API on 127.0.0.1:3478 + Tailcat; prints a tc... address\n                               Paste it into the Web UI (Add computer > Tailcat).\n  --port / --web-port          Host API port (default 3478).")]
+    /// Expose or join Lattice hosts over Tailcat (default unprivileged transport on port 3478)
+    #[command(
+        alias = "tc",
+        after_help = "\
+EXAMPLES:
+  lattice tailcat setkey --seed <secret>            Pre-derive deterministic key (no random generation)
+  lattice tailcat setkey --private-key privkey:...  Import an explicit WireGuard private key (+ optional --preshared-key)
+  lattice tailcat serve                             Daemon + host API (127.0.0.1:3478) + Tailcat; prints tc...
+  lattice tailcat serve --seed <secret>             Serve using a deterministic key derived from <secret>
+  lattice tailcat serve --key-file <path>           Serve using a pre-provisioned key JSON file
+  lattice tailcat serve --port 4000                 Expose unprivileged port 4000 (rejects privileged port 22)
+  lattice tailcat status                            Show Tailcat status and tc... address
+  lattice tailcat join <label> <tc...>              Connect a remote Tailcat host to this Web UI"
+    )]
     Tailcat {
         #[command(subcommand)]
         action: TailcatAction,
     },
-    /// Daemon + host API for SSH remotes (Tailcat: `lattice tailcat serve`)
-    #[command(after_help = "Starts the daemon (if needed) and the host API on 127.0.0.1:<port> (default 3478).\nSSH remotes forward to that port. Full Web UI is web/ on the same port.\n\n  lattice host start [--port N]\n  lattice host status\n  lattice host stop                 Stops the host API; daemon keeps running")]
+    /// Generate or install shell tab-completion scripts (bash, zsh, fish, powershell, elvish)
+    #[command(
+        alias = "completion",
+        after_help = "\
+EXAMPLES:
+  lattice completions --install                Auto-detect $SHELL and install tab completions
+  lattice completions bash --install           Install Bash completion into ~/.local/share/bash-completion/completions/lattice
+  lattice completions zsh --install            Install Zsh completion into ~/.zfunc/_lattice
+  lattice completions fish --install           Install Fish completion into ~/.config/fish/completions/lattice.fish
+  eval \"$(lattice completions bash)\"           Enable Bash completions in the current shell immediately"
+    )]
+    Completions {
+        /// Target shell (bash | zsh | fish | powershell | elvish; auto-detected from $SHELL when --install is set)
+        shell: Option<Shell>,
+        /// Install the completion script into your user shell completions directory
+        #[arg(long)]
+        install: bool,
+    },
+    /// Manage the loopback host API for SSH remotes (unprivileged port 3478; never binds port 22)
+    #[command(
+        after_help = "\
+EXAMPLES:
+  lattice host start [--port 3478]       Start daemon (--tui-only) + loopback host API on 127.0.0.1:<port>
+  lattice host status [--port 3478]      Check daemon and loopback host API health
+  lattice host stop                      Stop host API (daemon keeps running)
+
+NOTE: Privileged port 22 and ports < 1024 (non-root) are rejected. SSH remotes forward to 127.0.0.1:<port>."
+    )]
     Host {
         #[command(subcommand)]
         action: Option<HostAction>,
     },
-    /// Start, stop, status, or version the bundled Lattice daemon
+    /// Manage the bundled Lattice daemon (`start [--tailcat|--ssh|--tui-only]`, `stop`, `status`, `version`)
     #[command(disable_help_flag = true)]
     Daemon {
-        /// Arguments passed to the daemon, e.g. `start --load-examples`
+        /// Arguments passed to the daemon (run `lattice daemon --help` or `lattice daemon start --help`)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -318,8 +435,7 @@ enum Commands {
         #[command(subcommand)]
         action: DagAction,
     },
-    /// Idle-gated repeating/staged goal prompts for long-running pane agents (`watch` / `loop`)
-    #[command(alias = "loop")]
+    /// Idle-gated repeating/staged goal prompts for long-running pane agents (`watch`)
     Watch {
         #[command(subcommand)]
         action: WatchAction,
@@ -339,6 +455,39 @@ enum Commands {
         title: Option<String>,
         #[arg(long)]
         harness: Option<String>,
+    },
+    /// Request a secret/passphrase out-of-band via the Lattice Web UI modal (pkexec/askpass style)
+    #[command(alias = "askpass")]
+    SecretPrompt {
+        /// Optional positional prompt text (compatible with POGO_ASKPASS / SSH_ASKPASS / SUDO_ASKPASS)
+        prompt_arg: Option<String>,
+        /// Modal title (e.g. "Pogo Passphrase Request")
+        #[arg(long)]
+        title: Option<String>,
+        /// Prompt text shown above the masked input
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Secondary hint line (e.g. minimum passphrase length)
+        #[arg(long)]
+        hint: Option<String>,
+        /// Target file or resource label (e.g. ".env.enc")
+        #[arg(long)]
+        file: Option<String>,
+        /// Prompt kind: open | new | confirm | password
+        #[arg(long, default_value = "password")]
+        kind: String,
+        /// Program requesting the secret (defaults to parent process name)
+        #[arg(long)]
+        program: Option<String>,
+        /// Timeout in seconds before cancelling (1..600)
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+        /// Fail immediately (exit 2) if no Lattice Web UI viewer is connected
+        #[arg(long)]
+        require_viewer: bool,
+        /// Probe status only (prints JSON {ok, viewers, pending}; exit 0 if viewers > 0 else 2)
+        #[arg(long)]
+        status: bool,
     },
     /// Inspect active Lattice bindings (Unix sockets, TCP bus, Web HTTP/UDS, named session)
     Bindings,
@@ -377,7 +526,8 @@ enum Commands {
         #[command(subcommand)]
         action: ApprovalAction,
     },
-    /// Query local OTel traces stored in SQLite
+    /// Query, ingest, enable/disable, prune, and forward native OTel traces across coding harnesses
+    #[command(alias = "tracing")]
     Trace {
         #[command(subcommand)]
         action: TraceAction,
@@ -404,17 +554,62 @@ enum Commands {
         #[command(subcommand)]
         action: EvalAction,
     },
+    /// Built-in zero-dependency durable job queue service (priorities, delays, leases, backoff, DLQ, multi-machine)
+    Queue {
+        #[command(subcommand)]
+        action: QueueAction,
+    },
+    /// Write-only AEAD encrypted secret & TLS certificate vault (load secrets/certs; never decryptable via CLI/RPC)
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
+    },
+    /// Outbound REST / GraphQL / Protobuf API adapter service (Vault auth + mTLS certs + JSON Schema -> Queue)
+    Adapter {
+        #[command(subcommand)]
+        action: ApiAdapterAction,
+    },
+    /// Native background automation loops (queue_consumer, adapter_poll, file_watch, agent_watch)
+    Loop {
+        #[command(subcommand)]
+        action: LoopAction,
+    },
+    /// Inbound HTTP webhooks (HMAC-SHA256 / Bearer / Header auth -> filter / transform / route -> Queue)
+    Webhook {
+        #[command(subcommand)]
+        action: WebhookAction,
+    },
+    /// Declarative one-shot YAML/JSON automation flow compiler (queues + adapters + webhooks + loops)
+    Flow {
+        #[command(subcommand)]
+        action: FlowAction,
+    },
+    /// Durable queued agent-to-agent messaging (send, inbox, ack, reply, list; local & multi-machine)
+    Msg {
+        #[command(subcommand)]
+        action: MsgAction,
+    },
+    /// Zero-CVE pure-Rust TLS 1.3 mTLS PKI management (init, issue, import, enable, disable, rotate, status)
+    Tls {
+        #[command(subcommand)]
+        action: TlsAction,
+    },
+    /// Manage local-only Mesh RBAC boolean exposure toggles (list, status, set, reset)
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
     /// Inspect or update persistent Lattice settings (theme, harnesses, default bundle, animation)
     Settings {
         #[command(subcommand)]
         action: SettingsAction,
     },
-    /// Manage reusable machine-local inference endpoints (e.g. Ravix, Ollama, custom gateways)
+    /// Manage reusable machine-local inference endpoints (e.g. Ollama, custom gateways)
     Endpoint {
         #[command(subcommand)]
         action: EndpointAction,
     },
-    /// Manage named coding harness profiles (provider + subscription vs endpoint combo, e.g. codex-ravix)
+    /// Manage named coding harness profiles (provider + subscription vs endpoint combo, e.g. codex-local)
     Harness {
         #[command(subcommand)]
         action: HarnessAction,
@@ -451,9 +646,9 @@ enum EndpointAction {
     List,
     /// Add or update an inference endpoint (stores api_key_env name only, never raw secrets)
     Add {
-        /// Unique endpoint ID (e.g. ravix, ollama)
+        /// Unique endpoint ID (e.g. ollama, local-gw)
         id: String,
-        /// Base URL of the inference endpoint (e.g. https://ravix.example.com/v1)
+        /// Base URL of the inference endpoint (e.g. https://gateway.example.com/v1)
         #[arg(long)]
         base_url: String,
         /// Friendly display label
@@ -462,10 +657,10 @@ enum EndpointAction {
         /// Wire API format: responses | chat | anthropic | opencode
         #[arg(long, default_value = "responses")]
         wire_api: String,
-        /// Environment variable name holding the API key/token (e.g. RAVIX_API_KEY)
+        /// Environment variable name holding the API key/token (e.g. GATEWAY_API_KEY)
         #[arg(long)]
         api_key_env: Option<String>,
-        /// Optional provider prefix (e.g. OpenCode provider name like 'ravix')
+        /// Optional provider prefix (e.g. OpenCode provider name like 'local-gw')
         #[arg(long)]
         provider_name: Option<String>,
     },
@@ -477,11 +672,14 @@ enum EndpointAction {
 enum HarnessAction {
     /// List all named harness profiles (built-in and custom)
     List,
-    /// Add or update a named harness + auth/endpoint profile (e.g. codex-ravix)
+    /// Detect all coding/AI agent harnesses installed on this machine (with binary paths & capabilities)
+    #[command(alias = "scan")]
+    Detect,
+    /// Add or update a named harness + auth/endpoint profile (e.g. codex-local, claude-work)
     Add {
-        /// Custom profile name (e.g. codex-ravix, opencode-ravix, claude-sub)
+        /// Custom profile name (e.g. codex-local, opencode-local, claude-sub)
         name: String,
-        /// Underlying coding harness provider: codex | opencode | claude | grok | agy | mock
+        /// Underlying coding harness provider: codex | opencode | claude | agy | grok | cursor-agent | gemini | amp | aider | goose | mock
         #[arg(long)]
         provider: String,
         /// Auth mode: subscription (native login) or endpoint (custom inference endpoint)
@@ -533,16 +731,63 @@ enum SettingsAction {
         default_bundle: Option<String>,
         #[arg(long)]
         clear_default_bundle: bool,
+        /// Enable/disable semantic memory recall (true | false)
+        #[arg(long)]
+        semantic_memory: Option<bool>,
+        /// Enable/disable cron scheduler loop (true | false)
+        #[arg(long)]
+        cron_scheduler: Option<bool>,
+        /// Enable/disable Hotwash synthesis (true | false; disabled by default, never blocks startup)
+        #[arg(long)]
+        hotwash_enabled: Option<bool>,
+        /// Harness for Hotwash synthesis (codex | opencode | claude | agy | grok | auto | "")
+        #[arg(long)]
+        hotwash_harness: Option<String>,
+        /// Model for Hotwash synthesis ('auto' picks a model automatically)
+        #[arg(long)]
+        hotwash_model: Option<String>,
+        /// Days of inactivity before unpinned hot memories demote to cold (default: 30)
+        #[arg(long)]
+        memory_hot_days: Option<u32>,
+        /// Days in cold storage without recall before unpinned cold memories roll off (default: 60)
+        #[arg(long)]
+        memory_cold_days: Option<u32>,
+        /// Max retention days for local traces (aggressive roll-off, clamped 1..=7, default: 7)
+        #[arg(long)]
+        trace_retention_days: Option<u32>,
+        /// Hard max cap on stored trace spans (default: 50000)
+        #[arg(long)]
+        trace_max_spans: Option<usize>,
+        /// Enable/disable local loopback OTLP/HTTP trace ingest receiver (default: true)
+        #[arg(long)]
+        otlp_ingest_enabled: Option<bool>,
+        /// Loopback port for local OTLP/HTTP receiver (default: 4318)
+        #[arg(long)]
+        otlp_ingest_port: Option<u16>,
+        /// Enable/disable outbound OTLP trace forwarding (Langfuse / Jaeger / custom)
+        #[arg(long)]
+        otlp_export_enabled: Option<bool>,
+        /// Outbound OTLP preset: none | langfuse | jaeger | custom
+        #[arg(long)]
+        otlp_export_preset: Option<String>,
+        /// Outbound OTLP/HTTP traces URL (e.g. https://cloud.langfuse.com/api/public/otel/v1/traces or http://127.0.0.1:4318/v1/traces)
+        #[arg(long)]
+        otlp_export_endpoint: Option<String>,
+        /// Outbound OTLP headers (comma-separated, e.g. "Authorization=Basic ...")
+        #[arg(long)]
+        otlp_export_headers: Option<String>,
     },
 }
 
 #[derive(Subcommand)]
 enum OrchestratorAction {
-    /// Inspect Orchestrator Seat status, harness, session ID, and chat messages
+    /// Inspect Orchestrator Seat status, active harness, installed harnesses, and chat messages
     Status,
+    /// List all installed harnesses ready to power the Orchestrator Seat
+    Harnesses,
     /// Send a chat message to the live coding-harness Orchestrator Seat
     Chat { message: String },
-    /// Switch the Orchestrator Seat harness (codex | opencode | mock)
+    /// Switch the Orchestrator Seat harness (codex | opencode | claude | agy | grok | cursor-agent | mock | <profile>)
     Switch {
         harness: String,
         #[arg(long)]
@@ -1218,6 +1463,84 @@ enum MachinesAction {
         /// Port the remote computer's Lattice host listens on (what it passed to `lattice tailcat serve --port`)
         #[arg(long, env = "LATTICE_REMOTE_PORT", default_value_t = DEFAULT_LATTICE_PORT)]
         remote_port: u16,
+        /// Enable strict TLS 1.3 mTLS for this remote machine
+        #[arg(long)]
+        mtls: bool,
+        /// Optional remote mTLS TCP port (1024-65535, not 22)
+        #[arg(long)]
+        mtls_port: Option<u16>,
+        /// Path to CA certificate PEM to upload for this machine (requires --mtls-cert and --mtls-key)
+        #[arg(long)]
+        mtls_ca: Option<PathBuf>,
+        /// Path to client certificate PEM to upload for this machine (requires --mtls-ca and --mtls-key)
+        #[arg(long)]
+        mtls_cert: Option<PathBuf>,
+        /// Path to client private key PEM to upload for this machine (requires --mtls-ca and --mtls-cert)
+        #[arg(long)]
+        mtls_key: Option<PathBuf>,
+        /// Expected TLS server SAN hostname for peer verification
+        #[arg(long)]
+        mtls_server_name: Option<String>,
+        /// Pinned 64-hex SHA-256 server certificate fingerprint
+        #[arg(long)]
+        mtls_fingerprint: Option<String>,
+    },
+    /// Configure TLS 1.3 mTLS settings and certificates for `local` or a remote machine (`tc1`, `ssh1`, ...)
+    Mtls {
+        /// Machine ID (`local` or remote machine ID like `tc3` / `ssh1`)
+        id: String,
+        /// Enable TLS 1.3 mTLS for this machine
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable TLS 1.3 mTLS for this machine
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// Optional mTLS TCP port (1024-65535, not 22)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Path to CA certificate PEM to upload (requires --cert and --key)
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// Path to client/peer certificate PEM to upload (requires --ca and --key)
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        /// Path to client/peer private key PEM to upload (requires --ca and --cert)
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Expected TLS server SAN hostname
+        #[arg(long)]
+        server_name: Option<String>,
+        /// Pinned 64-hex SHA-256 server certificate fingerprint
+        #[arg(long)]
+        fingerprint: Option<String>,
+        /// Remove custom peer certificates and revert to host PKI
+        #[arg(long)]
+        clear_certs: bool,
+    },
+    /// Run a live TLS 1.3 + hybrid PQC mTLS handshake diagnostic against `local` or a remote machine
+    #[command(name = "test-mtls")]
+    TestMtls {
+        /// Machine ID (`local` or remote machine ID like `tc3` / `ssh1`)
+        #[arg(default_value = "local")]
+        id: String,
+        /// Override target mTLS TCP port
+        #[arg(long)]
+        port: Option<u16>,
+        /// Override CA certificate PEM path (requires --cert and --key)
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// Override client certificate PEM path (requires --ca and --key)
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        /// Override client private key PEM path (requires --ca and --cert)
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Override expected TLS server SAN hostname
+        #[arg(long)]
+        server_name: Option<String>,
+        /// Override expected 64-hex SHA-256 server certificate fingerprint
+        #[arg(long)]
+        fingerprint: Option<String>,
     },
     /// Probe live health and latency for a machine (`local` or remote ID)
     Status {
@@ -1267,23 +1590,48 @@ enum TailcatAction {
     /// Show live host Tailcat server status, tc... address, and embedded engine version
     Status,
     /// Start the daemon, host API, and Tailcat; print a tc... address for the Web UI
-    #[command(alias = "start", alias = "up", alias = "connect", after_help = "Runs in the background (daemon + host API + Tailcat). Address stays the same unless --regenerate.\n\n  lattice tailcat serve                  Default port 3478\n  lattice tailcat serve --port 4000      Web UI uses --remote-port 4000 for this computer\n  lattice tailcat serve --standalone     Foreground (Ctrl-C to stop)\n  lattice tailcat serve --regenerate     New tc... address")]
+    #[command(
+        alias = "start",
+        alias = "up",
+        alias = "connect",
+        after_help = "\
+EXAMPLES:
+  lattice tailcat serve                             Default port 3478 (reuses saved key unless --regenerate)
+  lattice tailcat serve --seed <secret>             Deterministic tunnel key from <secret> (no random key)
+  lattice tailcat serve --key-file <path>           Load pre-provisioned key JSON from explicit path
+  lattice tailcat serve --private-key privkey:...   Use explicit WireGuard private key (+ optional --preshared-key)
+  lattice tailcat serve --port 4000                 Web UI uses --remote-port 4000 for this computer
+  lattice tailcat serve --standalone                Run in foreground (Ctrl-C to stop)
+  lattice tailcat serve --regenerate                Rotate key and generate a fresh tc... address"
+    )]
     Serve {
         /// Rotate the host Tailcat key and generate a fresh tc... address
-        #[arg(long)]
+        #[arg(long, help_heading = "Tunnel & Port")]
         regenerate: bool,
-        /// Local Lattice port(s) to expose; remote Web UIs connect to this port (default: --web-port, 3478; comma-separated list with --standalone)
-        #[arg(long)]
+        /// Local Lattice port(s) to expose (default: --web-port, 3478; rejects port 22 & < 1024)
+        #[arg(long, help_heading = "Tunnel & Port")]
         port: Option<String>,
         /// Run the Tailcat server in the foreground instead of handing it to the background host
-        #[arg(long)]
+        #[arg(long, help_heading = "Tunnel & Port")]
         standalone: bool,
-        /// Tailcat identity key name; the same key keeps the same tc... address across restarts
-        #[arg(long, default_value = "lattice")]
-        key: String,
         /// Only run the tunnel; do not start the daemon or host API on the exposed port
-        #[arg(long)]
+        #[arg(long, help_heading = "Tunnel & Port")]
         no_host: bool,
+        /// Named persistent identity (`~/.config/lattice/tailcat/<name>.json`)
+        #[arg(long, default_value = "lattice", help_heading = "Key Provisioning (Optional — Skips Random Generation)")]
+        key: String,
+        /// Explicit path to a pre-provisioned Tailcat key JSON file
+        #[arg(long, env = "LATTICE_TAILCAT_KEY_FILE", help_heading = "Key Provisioning (Optional — Skips Random Generation)")]
+        key_file: Option<PathBuf>,
+        /// Secret/passphrase to deterministically derive Tailcat private + preshared keys
+        #[arg(long, env = "LATTICE_TAILCAT_SEED", help_heading = "Key Provisioning (Optional — Skips Random Generation)")]
+        seed: Option<String>,
+        /// Explicit Tailcat WireGuard private key (`privkey:<64-hex>` or 64-char hex)
+        #[arg(long, env = "LATTICE_TAILCAT_PRIVATE_KEY", help_heading = "Key Provisioning (Optional — Skips Random Generation)")]
+        private_key: Option<String>,
+        /// Explicit Tailcat WireGuard preshared key (`psk:<64-hex>` or 64-char hex)
+        #[arg(long, env = "LATTICE_TAILCAT_PSK", help_heading = "Key Provisioning (Optional — Skips Random Generation)")]
+        preshared_key: Option<String>,
     },
     /// Stop this computer's Tailcat tunnel (the host API keeps running; stop it with `lattice host stop`)
     #[command(alias = "down", alias = "disconnect")]
@@ -1329,11 +1677,47 @@ enum TailcatAction {
         /// Tailcat address (tc...)
         address: String,
     },
-    /// Generate or rotate a persistent Lattice Tailcat identity key natively
+    /// Pre-set or import a deterministic/explicit Tailcat tunnel key (skips random generation)
+    #[command(
+        alias = "import-key",
+        after_help = "\
+EXAMPLES:
+  lattice tailcat setkey --seed \"my-fleet-secret\"                   Derive & save deterministic keypair
+  lattice tailcat setkey --private-key privkey:<64hex>               Import explicit WireGuard private key
+  lattice tailcat setkey --private-key <hex> --preshared-key <hex>   Import both private key and PSK
+  lattice tailcat setkey --from-file /run/secrets/tailcat.json       Validate & copy existing key JSON"
+    )]
+    Setkey {
+        /// Destination key name under `~/.config/lattice/tailcat/<name>.json` (default: lattice)
+        #[arg(long, default_value = "lattice")]
+        key: String,
+        /// Explicit destination key JSON path (overrides --key)
+        #[arg(long, env = "LATTICE_TAILCAT_KEY_FILE")]
+        key_file: Option<PathBuf>,
+        /// Secret/passphrase to deterministically derive both private + preshared keys
+        #[arg(long, env = "LATTICE_TAILCAT_SEED")]
+        seed: Option<String>,
+        /// Explicit Tailcat WireGuard private key (`privkey:<64-hex>` or 64-char hex)
+        #[arg(long, env = "LATTICE_TAILCAT_PRIVATE_KEY")]
+        private_key: Option<String>,
+        /// Explicit Tailcat WireGuard preshared key (`psk:<64-hex>` or 64-char hex)
+        #[arg(long, env = "LATTICE_TAILCAT_PSK")]
+        preshared_key: Option<String>,
+        /// Import private_key + preshared_key from an existing JSON key file
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+    },
+    /// Generate, rotate, or delete a persistent Lattice Tailcat identity key natively
     Genkey {
         /// Key name or path (default: lattice)
         #[arg(long, default_value = "lattice")]
         key: String,
+        /// Explicit key JSON path (overrides --key)
+        #[arg(long, env = "LATTICE_TAILCAT_KEY_FILE")]
+        key_file: Option<PathBuf>,
+        /// Derive deterministically from this secret instead of random generation
+        #[arg(long, env = "LATTICE_TAILCAT_SEED")]
+        seed: Option<String>,
         /// Overwrite an existing key
         #[arg(long)]
         force: bool,
@@ -1367,7 +1751,7 @@ enum SeatAction {
     Activity { seat_id: String },
     /// Show transcripts for a Seat
     Transcript { seat_id: String },
-    /// Run always-on SQLite FTS5 keyword search across persisted transcripts
+    /// Run always-on full-text keyword search across persisted Fjall transcripts
     Search {
         query: String,
         #[arg(long)]
@@ -1663,11 +2047,12 @@ enum DagAction {
         #[arg(long, short = 't', alias = "for")]
         target: Option<String>,
     },
-    /// Load a premade DAG template onto an agent's DAG (`code-review`, `feature-build`, `bug-triage`, `security-audit`, `release-verify`)
+    /// Load a saved DAG template onto an agent's DAG (accepts exact ID or search query with --best; pass --start to immediately start step 1)
     #[command(alias = "use")]
     Load {
-        /// Template ID (run `lattice dag templates` to list)
-        template: String,
+        /// Template ID or search keywords (with --best)
+        #[arg(required = true)]
+        template: Vec<String>,
         /// Target agent/pane (defaults to self)
         #[arg(long, short = 't', alias = "for")]
         target: Option<String>,
@@ -1677,10 +2062,84 @@ enum DagAction {
         /// Merge template nodes onto existing nodes instead of replacing
         #[arg(long)]
         merge: bool,
+        /// Auto-load the #1 ranked search match for the given keywords in one command
+        #[arg(long, alias = "search")]
+        best: bool,
+        /// Immediately mark the first ready step as running after loading
+        #[arg(long)]
+        start: bool,
     },
-    /// List available premade & custom DAG templates
-    Templates,
-    /// Save an agent's current DAG as a reusable premade template
+    /// Search saved DAG templates on this machine (`lattice dag search <keywords> [--limit 10]`)
+    #[command(alias = "find")]
+    Search {
+        /// Keywords to search across template ID, title, tags, description, and steps
+        query: Vec<String>,
+        /// Max results to return (default: 10)
+        #[arg(long, short = 'l', default_value_t = 10)]
+        limit: usize,
+        /// Pagination offset
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Optional tag/category filter
+        #[arg(long)]
+        tag: Option<String>,
+        /// Optional target pane/machine (accepted uniformly across dag commands)
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
+    },
+    /// List or filter saved DAG templates on this machine (capped at --limit 10 by default for fast context)
+    Templates {
+        /// Optional search keywords
+        query: Vec<String>,
+        /// Max results to return (default: 10)
+        #[arg(long, short = 'l', default_value_t = 10)]
+        limit: usize,
+        /// Pagination offset
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Optional tag/category filter
+        #[arg(long)]
+        tag: Option<String>,
+        /// Optional target pane/machine (accepted uniformly across dag commands)
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
+    },
+    /// Inspect a saved DAG template's steps, dependencies, prompts, and pass criteria before loading
+    #[command(alias = "preview", alias = "show-template")]
+    Inspect {
+        /// Template ID or unambiguous search query
+        template: String,
+        /// Optional target pane/machine (accepted uniformly across dag commands)
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
+    },
+    /// Import a DAG from a local `.dag.json` file, stdin (`-`), or inline JSON/shorthand onto this pane (machine-scoped)
+    Import {
+        /// File path, `-` for stdin, or raw JSON/shorthand string
+        source: String,
+        /// Also save to this machine's DAG library under this template ID
+        #[arg(long)]
+        save: Option<String>,
+        /// Optional title override
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional description when saving to library
+        #[arg(long)]
+        description: Option<String>,
+        /// Optional comma-separated tags when saving to library
+        #[arg(long)]
+        tags: Option<String>,
+        /// Save to library only without replacing the pane's active DAG
+        #[arg(long)]
+        no_load: bool,
+        /// Merge imported nodes onto existing pane DAG nodes
+        #[arg(long)]
+        merge: bool,
+        /// Target agent/pane (defaults to self)
+        #[arg(long, short = 't', alias = "for")]
+        target: Option<String>,
+    },
+    /// Save an agent's current DAG as a reusable template on this machine
     SaveTemplate {
         /// Template name/ID to save
         name: String,
@@ -1691,6 +2150,15 @@ enum DagAction {
         title: Option<String>,
         #[arg(long)]
         description: Option<String>,
+        /// Optional comma-separated tags
+        #[arg(long)]
+        tags: Option<String>,
+    },
+    /// Delete a saved DAG template from this machine's library
+    #[command(alias = "delete-template")]
+    RmTemplate {
+        /// Template ID to remove
+        template: String,
     },
     /// Clone one agent's DAG tree onto another agent's DAG
     Clone {
@@ -1886,7 +2354,7 @@ enum ApprovalAction {
 
 #[derive(Subcommand)]
 enum MemoryAction {
-    /// List stored semantic memories
+    /// List stored semantic memories (filterable by tier: hot | cold | all)
     List {
         #[arg(long)]
         scope: Option<String>,
@@ -1895,10 +2363,13 @@ enum MemoryAction {
         /// Memory form: episodic | semantic | procedural
         #[arg(long)]
         kind: Option<String>,
+        /// Storage tier filter: hot | cold | all
+        #[arg(long)]
+        tier: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Hybrid search across semantic memories
+    /// Hybrid search across memories (searches hot first; checks cold only on full hot miss unless --skip-cold)
     Search {
         query: String,
         #[arg(long)]
@@ -1908,6 +2379,12 @@ enum MemoryAction {
         /// Memory form: episodic | semantic | procedural
         #[arg(long)]
         kind: Option<String>,
+        /// Force a specific tier: hot | cold | all (omit for automatic hot->cold fallback)
+        #[arg(long)]
+        tier: Option<String>,
+        /// Skip cold fallback even when hot search misses
+        #[arg(long)]
+        skip_cold: bool,
         #[arg(long, default_value_t = 15)]
         limit: usize,
     },
@@ -1933,7 +2410,7 @@ enum MemoryAction {
         #[arg(long)]
         pinned: bool,
     },
-    /// Pin or unpin a memory so it never expires
+    /// Pin or unpin a memory so it never demotes or expires
     Pin {
         memory_id: String,
         #[arg(long)]
@@ -1941,8 +2418,17 @@ enum MemoryAction {
     },
     /// Delete a memory by ID
     Delete { memory_id: String },
-    /// Prune expired unpinned memories
+    /// Prune expired memories and run hot->cold demotion + cold roll-off + WAL compaction
     Prune,
+    /// Run hot->cold demotion (30d unused), cold roll-off (60d cold), and incremental compaction
+    Maintain {
+        /// Override hot->cold inactivity threshold in days
+        #[arg(long)]
+        hot_days: Option<u32>,
+        /// Override cold roll-off inactivity threshold in days
+        #[arg(long)]
+        cold_days: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1985,18 +2471,105 @@ enum ScheduleAction {
 
 #[derive(Subcommand)]
 enum TraceAction {
-    /// List local OTel trace spans
+    /// List local OTel trace spans (filterable by harness, pane/seat, trace ID, kind, status, query)
     List {
         #[arg(long)]
         run: Option<String>,
         #[arg(long)]
         bundle: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        seat: Option<String>,
+        #[arg(long)]
+        trace_id: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Show trace store stats, 7-day roll-off policy, OTLP receiver/forwarder, and connected harnesses
+    Status,
+    /// Ingest a trace event from a coding harness hook (reads JSON payload from stdin)
+    Ingest {
+        #[arg(long, default_value = "harness")]
+        harness: String,
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long)]
+        seat: Option<String>,
+        /// Optional inline JSON payload (when omitted, reads from stdin)
+        #[arg(long)]
+        payload: Option<String>,
+    },
+    /// Auto-detect installed coding harnesses and enable native tracing hooks/plugins (skips uninstalled cleanly)
+    Enable {
+        /// Auto-detect all installed harnesses on this machine and configure only those
+        #[arg(long)]
+        auto: bool,
+        /// Specific harness(es) to enable (repeatable or comma-separated: claude,codex,opencode,agy,grok,cursor-agent)
+        #[arg(long = "harness", value_delimiter = ',')]
+        harnesses: Vec<String>,
+        /// Pre-configure hooks even if a requested harness is not currently installed (or re-write existing hooks)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Disable Lattice tracing hooks/plugins for selected harness(es) or all harnesses
+    Disable {
+        /// Specific harness(es) to disable (repeatable or comma-separated)
+        #[arg(long = "harness", value_delimiter = ',')]
+        harnesses: Vec<String>,
+        /// Disable tracing across all supported coding harnesses
+        #[arg(long)]
+        all: bool,
+    },
+    /// Install native Lattice trace hooks/plugins into coding harnesses (all | claude | codex | opencode | agy | grok | cursor-agent)
+    Install {
+        #[arg(default_value = "all")]
+        target: String,
+    },
+    /// Remove Lattice trace hooks/plugins from coding harnesses (all | claude | codex | opencode | agy | grok | cursor-agent)
+    Uninstall {
+        #[arg(default_value = "all")]
+        target: String,
+    },
+    /// Aggressively roll off traces older than retention_days (max 7d) or over max_spans and compact storage
+    Prune {
+        #[arg(long)]
+        days: Option<u32>,
+        #[arg(long)]
+        max_spans: Option<usize>,
+        /// Purge ALL stored traces (resets trace count to 0 and compacts storage)
+        #[arg(long)]
+        all: bool,
+    },
+    /// Configure opt-in OTLP/HTTP trace forwarding (Langfuse, Jaeger, or custom OTLP endpoint)
+    Forward {
+        /// Preset: langfuse | jaeger | custom | none
+        #[arg(long)]
+        preset: Option<String>,
+        /// Destination OTLP/HTTP traces URL
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Extra headers (repeatable, e.g. --header "Authorization=Basic ...")
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// Enable forwarding
+        #[arg(long)]
+        enable: bool,
+        /// Disable forwarding
+        #[arg(long)]
+        disable: bool,
     },
 }
 
 #[derive(Subcommand)]
 enum EvalAction {
-    /// Run local evaluation on a registered Bundle ID (optionally checking a candidate YAML)
+    /// Run local SEC-03 guardrail evaluation on a registered Bundle ID
     Run {
         bundle_id: String,
         #[arg(long)]
@@ -2004,6 +2577,1541 @@ enum EvalAction {
         #[arg(long)]
         auto_apply: bool,
     },
+    /// Configure and inspect the LLM-as-Judge decision model & fallback status
+    Judge {
+        #[command(subcommand)]
+        action: EvalJudgeAction,
+    },
+    /// Create, import (from traces or JSONL), list, and inspect persistent evaluation datasets
+    Dataset {
+        #[command(subcommand)]
+        action: EvalDatasetAction,
+    },
+    /// Run looping LLM-as-Judge evaluations across stored datasets or traces and inspect DB results
+    Loop {
+        #[command(subcommand)]
+        action: EvalLoopAction,
+    },
+    /// Manage live online trace eval targets (auto-evaluate active traces & flag violations)
+    Target {
+        #[command(subcommand)]
+        action: EvalTargetAction,
+    },
+    /// Inspect, resolve, and export stored flagged traces & dataset eval failures
+    Flag {
+        #[command(subcommand)]
+        action: EvalFlagAction,
+    },
+    /// Manage ScoreConfigs (NUMERIC, CATEGORICAL, BOOLEAN, TEXT schemas)
+    ScoreConfig {
+        #[command(subcommand)]
+        action: EvalScoreConfigAction,
+    },
+    /// Upsert, list, delete, and aggregate first-class Scores across traces, spans, and runs
+    Score {
+        #[command(subcommand)]
+        action: EvalScoreAction,
+    },
+    /// Create and list reusable versioned EvalTemplates (llm_judge, deterministic, trajectory, budget, sandbox)
+    Template {
+        #[command(subcommand)]
+        action: EvalTemplateAction,
+    },
+    /// Manage online/offline JobConfigurations and inspect JobExecutions
+    Job {
+        #[command(subcommand)]
+        action: EvalJobAction,
+    },
+    /// Manage human review Annotation Queues & promote reviewed items into regression datasets
+    Queue {
+        #[command(subcommand)]
+        action: EvalQueueAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalScoreConfigAction {
+    /// Create a ScoreConfig schema (NUMERIC, CATEGORICAL, BOOLEAN, or TEXT)
+    Create {
+        name: String,
+        #[arg(long, default_value = "NUMERIC")]
+        data_type: String,
+        #[arg(long)]
+        min: Option<f64>,
+        #[arg(long)]
+        max: Option<f64>,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// List ScoreConfigs
+    List {
+        #[arg(long)]
+        include_archived: bool,
+    },
+    /// Archive or unarchive a ScoreConfig
+    Archive {
+        config_id: String,
+        #[arg(long)]
+        unarchive: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalScoreAction {
+    /// Upsert a Score linked to a trace, span, session, or dataset run
+    Upsert {
+        name: String,
+        #[arg(long)]
+        trace_id: Option<String>,
+        #[arg(long)]
+        span_id: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        item_id: Option<String>,
+        #[arg(long)]
+        value: Option<f64>,
+        #[arg(long)]
+        string_value: Option<String>,
+        #[arg(long, default_value = "NUMERIC")]
+        data_type: String,
+        #[arg(long, default_value = "API")]
+        source: String,
+        #[arg(long)]
+        config_id: Option<String>,
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// List Scores with optional parent/source filters
+    List {
+        #[arg(long)]
+        trace_id: Option<String>,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        machine_id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Delete a Score by ID
+    Delete { score_id: String },
+    /// Compute aggregate stats (mean, min, max, p50, p95, stddev) across Scores
+    Stats {
+        #[arg(long)]
+        trace_id: Option<String>,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalTemplateAction {
+    /// Create a new versioned EvalTemplate
+    Create {
+        name: String,
+        #[arg(long, default_value = "llm_judge")]
+        kind: String,
+        #[arg(long, default_value = "")]
+        prompt: String,
+        #[arg(long)]
+        score_config_id: Option<String>,
+    },
+    /// List versioned EvalTemplates
+    List {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Inspect an EvalTemplate by ID
+    Get { template_id: String },
+}
+
+#[derive(Subcommand)]
+enum EvalJobAction {
+    /// Create or update an online/offline EvalJobConfig
+    Create {
+        name: String,
+        #[arg(long = "check", default_value = "")]
+        check_message: String,
+        #[arg(long)]
+        template_id: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        seat: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        sampling: f64,
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
+        #[arg(long)]
+        queue_id_on_flag: Option<String>,
+        #[arg(long)]
+        inactive: bool,
+    },
+    /// List EvalJobConfigs
+    List {
+        #[arg(long)]
+        active_only: bool,
+    },
+    /// Delete an EvalJobConfig
+    Delete { job_id: String },
+    /// List EvalJobExecution audit logs
+    Executions {
+        #[arg(long)]
+        job_id: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalQueueAction {
+    /// Create a human review Annotation Queue
+    Create {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// List Annotation Queues
+    List,
+    /// Enqueue a trace/flag into an Annotation Queue
+    Enqueue {
+        queue_id: String,
+        object_id: String,
+        #[arg(long, default_value = "trace")]
+        object_type: String,
+    },
+    /// List items inside an Annotation Queue
+    Items {
+        queue_id: String,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Complete a review item and optionally promote it to a regression dataset
+    Complete {
+        queue_id: String,
+        queue_item_id: String,
+        #[arg(long)]
+        promote_to_dataset: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalTargetAction {
+    /// Create or update a live trace eval target (requires --check criteria)
+    Create {
+        name: String,
+        /// Required pass/fail check criteria describing what the decision model checks
+        #[arg(long = "check", alias = "rubric")]
+        check_message: String,
+        #[arg(long)]
+        target_id: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        seat: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        threshold: Option<f64>,
+        #[arg(long)]
+        sampling_rate: Option<f64>,
+        /// When to flag: fail | below_threshold | pass
+        #[arg(long)]
+        flag_on: Option<String>,
+        #[arg(long)]
+        judge_harness: Option<String>,
+        #[arg(long)]
+        judge_model: Option<String>,
+        /// Create disabled initially (default: enabled)
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// List live trace eval targets
+    List {
+        #[arg(long)]
+        enabled_only: bool,
+    },
+    /// Show details and live stats for an eval target
+    Get { target_id: String },
+    /// Turn ON live trace evaluation for a target
+    Enable { target_id: String },
+    /// Turn OFF live trace evaluation for a target
+    Disable { target_id: String },
+    /// Delete a live trace eval target
+    Delete { target_id: String },
+}
+
+#[derive(Subcommand)]
+enum EvalFlagAction {
+    /// List stored flagged traces and dataset failures
+    List {
+        /// Filter by source: live_trace | dataset_run
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        target_id: Option<String>,
+        #[arg(long)]
+        eval_run_id: Option<String>,
+        /// Show only unacknowledged flags
+        #[arg(long)]
+        unacknowledged: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Inspect full stored flagged trace/dataset payload by flag ID
+    Get { flag_id: String },
+    /// Mark a stored flag as acknowledged/resolved with an optional note
+    Resolve {
+        flag_id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        reopen: bool,
+    },
+    /// Delete a stored eval flag
+    Delete { flag_id: String },
+    /// Export flagged traces/items into a regression EvalDataset (preserving each item's check)
+    ToDataset {
+        #[arg(long = "flag")]
+        flag_ids: Vec<String>,
+        #[arg(long)]
+        target_id: Option<String>,
+        #[arg(long)]
+        eval_run_id: Option<String>,
+        #[arg(long)]
+        dataset_id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalJudgeAction {
+    /// Show configured LLM-as-Judge model, live availability, and active fallback alert
+    Status,
+    /// List live authenticated harnesses and their up-to-date provider decision models
+    Models,
+    /// Configure the LLM-as-Judge harness, model, decision mode, and pass threshold
+    Set {
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        threshold: Option<f64>,
+    },
+    /// Calibrate LLM-as-Judge EVAL scores against human ANNOTATION scores (Cohen's kappa, F1, precision, recall)
+    Calibrate {
+        #[arg(long)]
+        score_name: Option<String>,
+        #[arg(long, default_value_t = 0.5)]
+        threshold: f64,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalDatasetAction {
+    /// Create an empty named dataset in the local Fjall database
+    Create {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+    /// List all stored evaluation datasets
+    List,
+    /// Show dataset metadata by ID
+    Get { dataset_id: String },
+    /// List items inside a stored dataset (optionally pinned to a historical version)
+    Items {
+        dataset_id: String,
+        #[arg(long)]
+        version: Option<u64>,
+        #[arg(long)]
+        include_archived: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Add a single item (with optional per-item --check) directly to a stored dataset
+    AddItem {
+        dataset_id: String,
+        #[arg(long)]
+        input: String,
+        #[arg(long)]
+        check: Option<String>,
+        #[arg(long)]
+        expected: Option<String>,
+        #[arg(long)]
+        actual: Option<String>,
+    },
+    /// Update an existing dataset item (appends a new immutable version snapshot)
+    ItemUpdate {
+        dataset_id: String,
+        item_id: String,
+        #[arg(long)]
+        input: Option<String>,
+        #[arg(long)]
+        check: Option<String>,
+        #[arg(long)]
+        expected: Option<String>,
+        #[arg(long)]
+        actual: Option<String>,
+    },
+    /// Archive or unarchive a dataset item
+    ItemArchive {
+        dataset_id: String,
+        item_id: String,
+        #[arg(long)]
+        unarchive: bool,
+    },
+    /// Delete a dataset item
+    ItemDelete { dataset_id: String, item_id: String },
+    /// Snapshot live captured traces across local + connected peers into a stored evaluation dataset
+    FromTraces {
+        #[arg(long)]
+        dataset_id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        seat: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long = "target-machine")]
+        machines: Vec<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Import a JSONL or JSON array dataset file into the local Fjall database (chunked for large files)
+    Import {
+        path: PathBuf,
+        #[arg(long)]
+        dataset_id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Delete a stored dataset and all its items
+    Delete { dataset_id: String },
+}
+
+#[derive(Subcommand)]
+enum EvalLoopAction {
+    /// Start a looping LLM-as-Judge evaluation over a stored dataset (or inline --from-traces)
+    Start {
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long)]
+        dataset_version: Option<u64>,
+        /// `"retroactive"` (judge captured outputs) | `"experiment"` (replay input against subject harness/model)
+        #[arg(long)]
+        run_mode: Option<String>,
+        #[arg(long)]
+        from_traces: bool,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        seat: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        /// Pass/fail check message (required unless every dataset item defines its own per-item 'check')
+        #[arg(long = "check", alias = "rubric")]
+        rubric: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        threshold: Option<f64>,
+        #[arg(long)]
+        judge_harness: Option<String>,
+        #[arg(long)]
+        judge_model: Option<String>,
+        #[arg(long)]
+        subject_harness: Option<String>,
+        #[arg(long)]
+        subject_model: Option<String>,
+        #[arg(long)]
+        max_cost: Option<f64>,
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+        #[arg(long)]
+        max_items: Option<usize>,
+        /// Wait until the background eval loop completes and print final summary
+        #[arg(long)]
+        wait: bool,
+    },
+    /// List persisted eval loop runs
+    List {
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Get live progress and aggregate metrics for an eval loop run
+    Get { eval_run_id: String },
+    /// List stored per-item judge results for an eval loop run
+    Results {
+        eval_run_id: String,
+        #[arg(long)]
+        decision: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Cancel a running eval loop
+    Cancel { eval_run_id: String },
+    /// Crash-resume an interrupted/cancelled eval loop skipping already-completed items
+    Resume {
+        eval_run_id: String,
+        #[arg(long)]
+        concurrency: Option<usize>,
+    },
+    /// Compare baseline vs candidate eval runs (item-by-item regressions, improvements, pass@k & deltas)
+    Compare {
+        baseline_run_id: String,
+        candidate_run_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueAction {
+    /// Create or update a named durable queue in embedded Fjall storage
+    Create {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        max_attempts: Option<u32>,
+        #[arg(long)]
+        visibility_timeout_ms: Option<u64>,
+        #[arg(long)]
+        backoff_base_ms: Option<u64>,
+        #[arg(long)]
+        backoff_max_ms: Option<u64>,
+        /// Maximum active (ready + delayed + leased) job depth before rejecting pushes
+        #[arg(long)]
+        max_depth: Option<usize>,
+        /// Default per-job TTL in milliseconds before expiration
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+        /// Retention duration in milliseconds for completed jobs before pruning
+        #[arg(long)]
+        completed_retention_ms: Option<u64>,
+        /// Idempotency deduplication key TTL in milliseconds
+        #[arg(long)]
+        idempotency_ttl_ms: Option<u64>,
+        /// Optional Dead-Letter Queue name to route dead jobs into
+        #[arg(long)]
+        dlq: Option<String>,
+        /// Optional alert target (seat/queue) notified when a job enters DLQ
+        #[arg(long)]
+        dlq_alert: Option<String>,
+        /// Queue namespace (e.g. host, agent:<slug>, run:<id>)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Restrict queue access to host-control callers only (deny agent/adapter seats)
+        #[arg(long)]
+        control_only: bool,
+    },
+    /// List queues and live counts on this machine (or --machine <peer>)
+    List,
+    /// Multi-machine parallel overview of queues across local + all connected Tailcat/SSH peers
+    Overview {
+        #[arg(long = "target-machine")]
+        machines: Vec<String>,
+        #[arg(long, default_value_t = 3000)]
+        timeout_ms: u64,
+    },
+    /// Show config and live ready/delayed/leased/completed/dead counts for a queue
+    Stats { name: String },
+    /// Pause job leasing for a queue (or a single --lane)
+    Pause {
+        name: String,
+        /// Pause only a specific lane without pausing the whole queue
+        #[arg(long)]
+        lane: Option<String>,
+    },
+    /// Resume job leasing for a paused queue (or a single --lane)
+    Resume {
+        name: String,
+        /// Resume only a specific lane
+        #[arg(long)]
+        lane: Option<String>,
+    },
+    /// Purge jobs in a queue (optionally filtered by --status)
+    Purge {
+        name: String,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Delete a queue and all its jobs
+    Delete { name: String },
+    /// Push a new job onto a queue (auto-creates queue; supports lanes, priority, delay, and idempotency key)
+    Push {
+        queue: String,
+        /// Optional positional JSON payload string (alternative to --payload / --payload-file / stdin)
+        payload_pos: Option<String>,
+        /// Logical lane within the queue (default: "default"; [a-zA-Z0-9._:-]{1,48})
+        #[arg(long, default_value = "default")]
+        lane: String,
+        /// Logical job type (e.g. ticket.triage, webhook.ingest)
+        #[arg(long = "type", default_value = "default")]
+        job_type: String,
+        /// JSON payload string (reads stdin if omitted and stdin is piped)
+        #[arg(long)]
+        payload: Option<String>,
+        /// Load JSON payload from file
+        #[arg(long)]
+        payload_file: Option<PathBuf>,
+        /// Priority -100..=100 (higher priority pulled first)
+        #[arg(long)]
+        priority: Option<i32>,
+        /// Delay visibility by N milliseconds
+        #[arg(long)]
+        delay_ms: Option<u64>,
+        /// Override max attempts before moving to DLQ
+        #[arg(long)]
+        max_attempts: Option<u32>,
+        /// Idempotency/deduplication key (re-pushing returns existing job without duplicating)
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Per-job TTL in milliseconds before automatic expiration
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+        /// Forward push to a remote peer machine (spools locally if peer is offline)
+        #[arg(long)]
+        target_machine: Option<String>,
+    },
+    /// Pull and lease ready job(s) from a queue (supports multi-lane filtering/strategies & --wait-ms long-polling)
+    Pull {
+        queue: String,
+        /// Filter/order pull to specific lane(s) (repeatable or comma-separated, e.g. --lane urgent --lane default)
+        #[arg(long = "lane", value_delimiter = ',')]
+        lanes: Vec<String>,
+        /// Multi-lane pull strategy: priority | round_robin | strict
+        #[arg(long, default_value = "priority")]
+        strategy: String,
+        #[arg(long, default_value_t = 1)]
+        limit: usize,
+        #[arg(long)]
+        worker: Option<String>,
+        #[arg(long)]
+        lease_ms: Option<u64>,
+        /// Long-poll up to N ms (max 30000) waiting for a ready job
+        #[arg(long, default_value_t = 0)]
+        wait_ms: u64,
+    },
+    /// Extend lease visibility timeout for an in-flight job
+    Heartbeat {
+        job_id: String,
+        #[arg(long)]
+        queue: Option<String>,
+        #[arg(long)]
+        worker: Option<String>,
+        #[arg(long)]
+        extend_ms: Option<u64>,
+    },
+    /// Acknowledge successful completion of a job with optional JSON result
+    Ack {
+        job_id: String,
+        #[arg(long)]
+        queue: Option<String>,
+        #[arg(long)]
+        worker: Option<String>,
+        #[arg(long)]
+        result: Option<String>,
+    },
+    /// Reject/fail a job with exponential backoff retry (moves to DLQ after max_attempts or --dead)
+    Nack {
+        job_id: String,
+        #[arg(long)]
+        queue: Option<String>,
+        #[arg(long)]
+        worker: Option<String>,
+        #[arg(long)]
+        error: Option<String>,
+        #[arg(long)]
+        retry_delay_ms: Option<u64>,
+        /// Skip remaining retries and move immediately to Dead-Letter Queue
+        #[arg(long)]
+        dead: bool,
+    },
+    /// List jobs in a queue (optionally filtered by ready|delayed|leased|completed|dead and --lane)
+    Jobs {
+        queue: String,
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter jobs to a specific lane
+        #[arg(long)]
+        lane: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Inspect a single job by ID
+    Job {
+        job_id: String,
+        #[arg(long)]
+        queue: Option<String>,
+    },
+    /// Inspect or replay Dead-Letter Queue (DLQ) jobs
+    Dlq {
+        #[command(subcommand)]
+        action: QueueDlqAction,
+    },
+    /// Run a native worker loop pulling jobs with automatic lease heartbeating (`--exec` OR zero-script `--to-agent`/`--to-adapter`/`--to-queue`)
+    Work {
+        /// Primary queue name(s) (comma-separated supported; optional if --queue is provided)
+        #[arg(value_delimiter = ',')]
+        queue: Vec<String>,
+        /// Additional/repeatable queue name(s) (comma-separated supported)
+        #[arg(long = "queue", value_delimiter = ',')]
+        extra_queues: Vec<String>,
+        /// Filter/order pull to specific lane(s) (repeatable or comma-separated)
+        #[arg(long = "lane", value_delimiter = ',')]
+        lanes: Vec<String>,
+        /// Multi-lane pull strategy: priority | round_robin | strict
+        #[arg(long, default_value = "priority")]
+        strategy: String,
+        /// Shell command to execute per job (receives job JSON on stdin + LATTICE_JOB_ID/LATTICE_QUEUE/LATTICE_JOB_LANE/LATTICE_JOB_TYPE env vars)
+        #[arg(long = "exec")]
+        exec_cmd: Option<String>,
+        /// Zero-script native target: deliver each job as a queued agent message to `<seat>`
+        #[arg(long)]
+        to_agent: Option<String>,
+        /// Zero-script native target: invoke outbound API adapter `<name>` with each job's payload
+        #[arg(long)]
+        to_adapter: Option<String>,
+        /// Zero-script native target: forward each job's payload to `<target_queue>` (supports `peer:queue`)
+        #[arg(long)]
+        to_queue: Option<String>,
+        /// Optional `{{field}}` prompt template rendered from job payload for `--to-agent`
+        #[arg(long)]
+        prompt_template: Option<String>,
+        /// Pull/ack/nack jobs from a remote peer machine instead of local daemon
+        #[arg(long)]
+        from_machine: Option<String>,
+        /// Max concurrent jobs processed in parallel (1..=32)
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
+        #[arg(long)]
+        worker: Option<String>,
+        #[arg(long, default_value_t = 30_000)]
+        lease_ms: u64,
+        #[arg(long, default_value_t = 5_000)]
+        wait_ms: u64,
+        /// Process at most one batch/job and exit
+        #[arg(long)]
+        once: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueDlqAction {
+    /// List dead-letter jobs in a queue
+    List {
+        queue: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Replay dead-letter job(s) back to ready pending state (resets attempts to 0)
+    Replay {
+        queue: String,
+        #[arg(long)]
+        job_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultAction {
+    /// Encrypt and store a secret or TLS PEM cert/key in the write-only vault (reads stdin if no --value/--file/--env)
+    Set {
+        name: String,
+        /// Secret kind: token | api_key | basic | header | ca_cert | client_cert | client_key | generic
+        #[arg(long, default_value = "token")]
+        kind: String,
+        /// Secret value directly (prefer --file, --env, or piped stdin to keep secrets out of shell history)
+        #[arg(long)]
+        value: Option<String>,
+        /// Load secret or PEM certificate/key bytes from file
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Read secret value from an environment variable name
+        #[arg(long = "env")]
+        env_var: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// List write-only vault secret metadata (never returns secret values)
+    List,
+    /// Show metadata and non-reversible rotation fingerprint for one secret (never returns value)
+    Meta { name: String },
+    /// Delete a stored secret from the vault
+    Delete { name: String },
+    /// Multi-machine parallel metadata overview across local + connected peers (never returns values)
+    Overview {
+        #[arg(long = "target-machine")]
+        machines: Vec<String>,
+        #[arg(long, default_value_t = 3000)]
+        timeout_ms: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApiAdapterAction {
+    /// Define or update an outbound REST / GraphQL / Protobuf API adapter bound to Vault secrets & a target Queue
+    Create {
+        name: String,
+        /// Outbound URL (supports http://, https://, and {{var}} template placeholders)
+        #[arg(long)]
+        url: String,
+        /// Protocol: rest | graphql | protobuf
+        #[arg(long, default_value = "rest")]
+        protocol: String,
+        /// HTTP method: GET | POST | PUT | PATCH | DELETE
+        #[arg(long)]
+        method: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Auth kind: none | bearer | api_key | basic | header
+        #[arg(long, default_value = "none")]
+        auth_kind: String,
+        /// Write-only Vault secret name for auth token/key/password
+        #[arg(long)]
+        auth_secret: Option<String>,
+        /// Header name for api_key or header auth (default X-API-Key)
+        #[arg(long)]
+        auth_header: Option<String>,
+        /// Optional header prefix (e.g. "Bearer ")
+        #[arg(long)]
+        auth_prefix: Option<String>,
+        /// Username for basic auth (password read from --auth-secret in Vault)
+        #[arg(long)]
+        auth_user: Option<String>,
+        /// Static non-secret header (`Name=Value`, repeatable)
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// Vault-backed secret header (`Header-Name=vault_secret_name`, repeatable)
+        #[arg(long = "secret-header")]
+        secret_headers: Vec<String>,
+        /// Vault secret name (`kind=ca_cert`) for custom TLS root CA PEM
+        #[arg(long)]
+        ca_cert: Option<String>,
+        /// Vault secret name (`kind=client_cert`) for mTLS client certificate PEM
+        #[arg(long)]
+        client_cert: Option<String>,
+        /// Vault secret name (`kind=client_key`) for mTLS client private key PEM
+        #[arg(long)]
+        client_key: Option<String>,
+        #[arg(long)]
+        content_type: Option<String>,
+        /// GraphQL query string (or `@path/to/query.graphql`)
+        #[arg(long)]
+        graphql_query: Option<String>,
+        #[arg(long)]
+        graphql_operation: Option<String>,
+        /// Draft 2020-12 JSON Schema validating returned response structure (JSON string or `@path/to/schema.json`)
+        #[arg(long)]
+        response_schema: Option<String>,
+        /// Dot-path to extract from response JSON before validating/queuing (e.g. `data.tickets`)
+        #[arg(long)]
+        extract_path: Option<String>,
+        /// When extracted response is a JSON array, enqueue each item as a separate job
+        #[arg(long)]
+        split_array: bool,
+        /// Target built-in `lattice queue` name to enqueue validated response(s) into
+        #[arg(long)]
+        queue: Option<String>,
+        /// Override queue job_type (default `adapter.<name>`)
+        #[arg(long)]
+        job_type: Option<String>,
+        /// Dot-path inside each queued item (e.g. `id`) used as queue idempotency_key
+        #[arg(long)]
+        idempotency_field: Option<String>,
+        #[arg(long)]
+        priority: Option<i32>,
+        #[arg(long, default_value_t = 15_000)]
+        timeout_ms: u64,
+        /// Protobuf field tag mapping (`tag=name`, repeatable, e.g. `--proto-field 1=id --proto-field 2=title`)
+        #[arg(long = "proto-field")]
+        proto_fields: Vec<String>,
+        /// JSON pagination configuration (mode, cursor_path, param_name, max_pages, etc.)
+        #[arg(long)]
+        pagination_json: Option<String>,
+        /// JSON retry/backoff policy (max_retries, base_delay_ms, max_delay_ms, retry_on_status)
+        #[arg(long)]
+        retry_json: Option<String>,
+        /// JSON redirect policy (mode, max_redirects, allow_cross_origin_auth)
+        #[arg(long)]
+        redirect_json: Option<String>,
+        /// Declarative JSON filter expression applied to extracted items
+        #[arg(long)]
+        filter_json: Option<String>,
+        /// Declarative JSON transform specification applied to extracted items
+        #[arg(long)]
+        transform_json: Option<String>,
+        /// Declarative JSON array of route rules for multi-destination routing
+        #[arg(long)]
+        routes_json: Option<String>,
+        /// Route evaluation mode: first | all
+        #[arg(long)]
+        route_match_mode: Option<String>,
+        /// Allow/deny agent/adapter seats from invoking this adapter (`--allow-adapter-invoke` or `--allow-adapter-invoke=false`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        allow_adapter_invoke: Option<bool>,
+        /// Target machine slug for remote execution/enqueue routing
+        #[arg(long)]
+        target_machine: Option<String>,
+        /// Explicitly allow sending Vault secrets over plaintext http:// to non-loopback hosts (default: false)
+        #[arg(long)]
+        allow_insecure_http: bool,
+    },
+    /// List configured API adapters
+    List,
+    /// Inspect an API adapter definition (shows Vault secret names only, never values)
+    Get { name: String },
+    /// Delete an API adapter definition
+    Delete { name: String },
+    /// Multi-machine parallel overview of API adapters across local + connected peers
+    Overview {
+        #[arg(long = "target-machine")]
+        machines: Vec<String>,
+        #[arg(long, default_value_t = 3000)]
+        timeout_ms: u64,
+    },
+    /// Invoke a configured API adapter (injects Vault secrets/certs in daemon RAM, validates schema, enqueues to Queue)
+    Call {
+        name: String,
+        /// Template variable `key=value` for `{{key}}` URL/header placeholders (repeatable)
+        #[arg(long = "var")]
+        vars: Vec<String>,
+        /// Request JSON body (or GraphQL variables / Protobuf field spec JSON)
+        #[arg(long)]
+        body: Option<String>,
+        /// Load request JSON body from file
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// Raw base64 request bytes (e.g. raw Protobuf wire bytes)
+        #[arg(long)]
+        body_b64: Option<String>,
+        /// Override destination queue for this call
+        #[arg(long)]
+        queue: Option<String>,
+        /// Return validated response without pushing to target_queue
+        #[arg(long)]
+        no_enqueue: bool,
+        /// Resume from & advance persistent adapter pagination/poll cursor
+        #[arg(long)]
+        use_cursor: bool,
+        /// Cursor scope key (defaults to "default")
+        #[arg(long)]
+        cursor_scope: Option<String>,
+    },
+    /// Inspect or reset persistent adapter poll/pagination cursors
+    Cursor {
+        #[command(subcommand)]
+        action: ApiAdapterCursorAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApiAdapterCursorAction {
+    /// Get current persistent cursor state for an API adapter
+    Get {
+        name: String,
+        #[arg(long, default_value = "default")]
+        scope: String,
+    },
+    /// Reset persistent cursor state for an API adapter
+    Reset {
+        name: String,
+        #[arg(long, default_value = "default")]
+        scope: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LoopAction {
+    /// Create or update a native background automation loop
+    #[command(alias = "upsert")]
+    Create {
+        name: String,
+        /// Loop kind: queue_consumer | adapter_poll | file_watch | agent_watch
+        #[arg(long, default_value = "queue_consumer")]
+        kind: String,
+        /// Source queue name (for queue_consumer)
+        #[arg(long)]
+        queue: Option<String>,
+        /// Filter/order queue_consumer pulls to specific lane(s) (repeatable or comma-separated)
+        #[arg(long = "lane", value_delimiter = ',')]
+        lanes: Vec<String>,
+        /// Multi-lane pull strategy for queue_consumer: priority | round_robin | strict
+        #[arg(long)]
+        lane_strategy: Option<String>,
+        /// Remote peer machine hosting the source queue (for federated queue_consumer)
+        #[arg(long)]
+        source_machine: Option<String>,
+        /// Source API adapter name (for adapter_poll)
+        #[arg(long)]
+        adapter: Option<String>,
+        /// Filesystem path to watch (for file_watch, repeatable)
+        #[arg(long = "watch-path")]
+        watch_paths: Vec<String>,
+        /// Filename glob/regex pattern to match (for file_watch, repeatable)
+        #[arg(long = "pattern")]
+        patterns: Vec<String>,
+        /// Target agent seat/pane to watch (for agent_watch)
+        #[arg(long)]
+        target_seat: Option<String>,
+        /// Remote target machine (for agent_watch)
+        #[arg(long)]
+        target_machine: Option<String>,
+        /// Poll/tick interval in milliseconds
+        #[arg(long)]
+        interval_ms: Option<u64>,
+        /// Cron expression schedule (5-field standard cron)
+        #[arg(long)]
+        cron: Option<String>,
+        /// Idle quiet period in milliseconds before firing agent_watch/agent actions
+        #[arg(long)]
+        idle_grace_ms: Option<u64>,
+        /// Maximum number of loop ticks/iterations before auto-stopping
+        #[arg(long)]
+        max_ticks: Option<u64>,
+        /// Max concurrent action executions (1..=32)
+        #[arg(long)]
+        concurrency: Option<u32>,
+        /// Rate limit (max executions per minute)
+        #[arg(long)]
+        rate_limit_per_min: Option<u32>,
+        /// Queue job lease duration in milliseconds (for queue_consumer)
+        #[arg(long)]
+        lease_ms: Option<u64>,
+        /// Emit initial events for existing files on file_watch startup
+        #[arg(long)]
+        emit_initial: bool,
+        /// Declarative JSON filter AST applied to source events
+        #[arg(long)]
+        filter_json: Option<String>,
+        /// Declarative JSON transform AST applied to source events
+        #[arg(long)]
+        transform_json: Option<String>,
+        /// Declarative JSON array of route rules for route action
+        #[arg(long)]
+        routes_json: Option<String>,
+        /// Route match mode: first | all
+        #[arg(long)]
+        route_match_mode: Option<String>,
+        /// Action kind: agent | adapter | enqueue | route | send_agent_msg | start_bundle
+        #[arg(long)]
+        action_kind: Option<String>,
+        /// Action target agent seat ID/name
+        #[arg(long)]
+        action_seat: Option<String>,
+        /// Action headless coding harness (e.g. codex, opencode, claude, mock)
+        #[arg(long)]
+        action_harness: Option<String>,
+        /// Action model ID override for headless agent execution
+        #[arg(long)]
+        action_model: Option<String>,
+        /// Action prompt/message template (`{{field}}` interpolation)
+        #[arg(long)]
+        action_prompt: Option<String>,
+        /// Action outbound API adapter name
+        #[arg(long)]
+        action_adapter: Option<String>,
+        /// Action destination queue name (supports `peer:queue`)
+        #[arg(long)]
+        action_queue: Option<String>,
+        /// Action remote peer machine slug
+        #[arg(long)]
+        action_machine: Option<String>,
+        /// Action Agent Bundle ID to start
+        #[arg(long)]
+        action_bundle: Option<String>,
+        /// Optional output queue for capturing agent/adapter results
+        #[arg(long)]
+        output_queue: Option<String>,
+        /// Escape hatch: arbitrary full JSON object for action configuration
+        #[arg(long)]
+        action_json: Option<String>,
+        /// Create loop in disabled state
+        #[arg(long)]
+        disabled: bool,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// List configured automation loops (use --all-machines for multi-machine overview)
+    List {
+        #[arg(long)]
+        enabled_only: bool,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        all_machines: bool,
+    },
+    /// Show detailed configuration and runtime counters for one loop
+    Get { name: String },
+    /// Pause a running automation loop
+    Pause { name: String },
+    /// Resume a paused automation loop
+    Resume { name: String },
+    /// Delete an automation loop
+    Delete { name: String },
+    /// Trigger one immediate execution tick of a loop (`loop.run_now`)
+    Run {
+        name: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// View recent execution logs for a loop
+    Logs {
+        name: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show overall loop supervisor status
+    Status,
+}
+
+#[derive(Subcommand)]
+enum WebhookAction {
+    /// Create or update an inbound HTTP webhook endpoint
+    #[command(alias = "upsert")]
+    Create {
+        slug: String,
+        /// Target queue name (supports `peer:queue` for remote forwarding)
+        #[arg(long)]
+        target_queue: Option<String>,
+        /// Optional remote target machine slug (prefixes --target-queue as `peer:queue`)
+        #[arg(long)]
+        target_machine: Option<String>,
+        /// Authentication mode: hmac_sha256 | bearer | header | none
+        #[arg(long, default_value = "hmac_sha256")]
+        auth_mode: String,
+        /// Write-only Vault secret name holding the HMAC signing key or bearer/header token
+        #[arg(long)]
+        secret_ref: Option<String>,
+        /// HMAC signature format: github | stripe | hex | base64
+        #[arg(long, default_value = "github")]
+        hmac_format: String,
+        /// HTTP header carrying the signature/token (e.g. X-Hub-Signature-256)
+        #[arg(long)]
+        signature_header: Option<String>,
+        /// HTTP header carrying delivery/replay ID (e.g. X-GitHub-Delivery)
+        #[arg(long)]
+        replay_header: Option<String>,
+        /// Maximum allowed timestamp skew in seconds for replay protection
+        #[arg(long)]
+        max_skew_secs: Option<u64>,
+        /// Dot-path to extract from incoming JSON payload
+        #[arg(long)]
+        extract_path: Option<String>,
+        /// Split extracted JSON array into individual queued items
+        #[arg(long)]
+        split_array: bool,
+        /// Load Draft 2020-12 JSON Schema for payload validation from file
+        #[arg(long)]
+        payload_schema_file: Option<PathBuf>,
+        /// Inline Draft 2020-12 JSON Schema string for payload validation
+        #[arg(long)]
+        payload_schema_json: Option<String>,
+        /// Declarative JSON filter AST
+        #[arg(long)]
+        filter_json: Option<String>,
+        /// Declarative JSON transform AST
+        #[arg(long)]
+        transform_json: Option<String>,
+        /// Declarative JSON array of route rules
+        #[arg(long)]
+        routes_json: Option<String>,
+        /// Dot-path / template for queue job idempotency deduplication
+        #[arg(long)]
+        idempotency_template: Option<String>,
+        /// Expose this webhook through the Lattice Web Hub reverse proxy
+        #[arg(long)]
+        expose_via_hub: bool,
+        /// Explicitly allow unauthenticated remote webhook delivery (default: false)
+        #[arg(long)]
+        allow_unauthenticated_remote: bool,
+        /// Create webhook in disabled state
+        #[arg(long)]
+        disabled: bool,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// List configured inbound webhooks (use --all-machines for multi-machine overview)
+    List {
+        #[arg(long)]
+        all_machines: bool,
+    },
+    /// Show detailed configuration for one webhook
+    Get { slug: String },
+    /// Delete a webhook definition
+    Delete { slug: String },
+    /// Send a synthetic test payload through a webhook's filter/transform/routing pipeline
+    Test {
+        slug: String,
+        /// Inline JSON payload string
+        #[arg(long)]
+        payload: Option<String>,
+        /// Load JSON payload from file
+        #[arg(long)]
+        payload_file: Option<PathBuf>,
+        /// Synthetic HTTP header (`Key:Value` or `Key=Value`, repeatable)
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// Evaluate pipeline without enqueuing jobs
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show inbound webhook HTTP server status and counters
+    Status,
+}
+
+#[derive(Subcommand)]
+enum FlowAction {
+    /// Compile and apply a declarative YAML or JSON automation flow (`-` reads from stdin)
+    Apply {
+        /// Path to YAML/JSON flow manifest file, or `-` to read from stdin
+        file: String,
+        /// Validate and plan changes without writing resources
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List applied declarative flows (use --all-machines for multi-machine overview)
+    List {
+        #[arg(long)]
+        all_machines: bool,
+    },
+    /// Show one declarative flow and its managed resources
+    Get { name: String },
+    /// Delete a declarative flow (pass --cascade to also remove managed queues/adapters/webhooks/loops)
+    Delete {
+        name: String,
+        #[arg(long)]
+        cascade: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MsgAction {
+    /// Enqueue a durable agent-to-agent message (local or remote `--to-machine`)
+    Send {
+        /// Recipient agent seat ID or name
+        to_seat: String,
+        /// Message body text or JSON (optional if --body or piped stdin is supplied)
+        body: Option<String>,
+        /// Message body text or JSON flag alternative
+        #[arg(long = "body")]
+        body_flag: Option<String>,
+        /// Remote peer machine hosting the recipient seat
+        #[arg(long)]
+        to_machine: Option<String>,
+        /// Sender seat ID override
+        #[arg(long)]
+        from: Option<String>,
+        /// Thread / correlation ID linking related messages
+        #[arg(long)]
+        correlation_id: Option<String>,
+        /// Explicit reply-to seat ID
+        #[arg(long)]
+        reply_to: Option<String>,
+        /// Delivery priority (-100..=100)
+        #[arg(long)]
+        priority: Option<i32>,
+        /// Message TTL in milliseconds
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+        /// Deliver immediately without waiting for target agent idle state (`require_idle: false`)
+        #[arg(long)]
+        no_wait_idle: bool,
+    },
+    /// List messages in an agent seat's durable inbox
+    Inbox {
+        /// Seat ID (defaults to $LATTICE_SEAT_ID)
+        #[arg(long)]
+        seat: Option<String>,
+        /// Status filter: pending | delivered | acked | all
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Acknowledge receipt/completion of a durable agent message
+    Ack {
+        msg_id: String,
+        #[arg(long)]
+        seat: Option<String>,
+        /// Optional JSON or text result attached to acknowledgement
+        #[arg(long)]
+        result: Option<String>,
+    },
+    /// Reply directly to an existing durable agent message (preserves correlation_id)
+    Reply {
+        in_reply_to: String,
+        body: String,
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Query durable agent messages across seats/threads (use --all-machines for multi-machine overview)
+    List {
+        #[arg(long)]
+        correlation_id: Option<String>,
+        #[arg(long)]
+        seat: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        all_machines: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TlsAction {
+    /// Initialize a pure-Rust TLS 1.3 mTLS Root CA + daemon/ui/cli leaf certificates (0600, never prints keys)
+    Init {
+        /// PKI directory (default: $LATTICE_TLS_DIR or ~/.config/lattice/tls)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Key algorithm: p256 | ed25519
+        #[arg(long, default_value = "p256")]
+        alg: String,
+        /// Leaf certificate validity in days
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        /// Additional SAN DNS name or IP address (repeatable)
+        #[arg(long = "san")]
+        sans: Vec<String>,
+        /// Overwrite existing PKI files if already initialized
+        #[arg(long)]
+        force: bool,
+    },
+    /// Issue a new leaf certificate signed by the local Lattice Root CA
+    Issue {
+        /// Certificate role: daemon | hub | cli | peer
+        role_pos: Option<String>,
+        /// Certificate role flag alternative: daemon | hub | cli | peer
+        #[arg(long = "role")]
+        role_flag: Option<String>,
+        /// Common Name & output file stem (defaults to role stem)
+        #[arg(long)]
+        name: Option<String>,
+        /// CA directory containing ca.crt & ca.key
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Output directory for issued cert/key + ca.crt (defaults to --dir)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Additional SAN DNS name or IP address (repeatable)
+        #[arg(long = "san")]
+        sans: Vec<String>,
+        /// Key algorithm: p256 | ed25519
+        #[arg(long, default_value = "p256")]
+        alg: String,
+        /// Validity in days
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        /// Overwrite existing leaf cert/key in out-dir
+        #[arg(long)]
+        force: bool,
+    },
+    /// Validate and import an external mTLS CA/cert/key PEM bundle into tls_dir (0600) or Vault
+    Import {
+        #[arg(long)]
+        ca: PathBuf,
+        #[arg(long)]
+        cert: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Target role: daemon | hub | cli
+        #[arg(long, default_value = "daemon")]
+        role: String,
+        /// Store imported PEM bundle inside the write-only encrypted Vault instead of filesystem
+        #[arg(long)]
+        to_vault: bool,
+    },
+    /// Validate local PKI, persist mTLS enabled settings, and hot-reload daemon if running
+    Enable {
+        /// Fail closed: reject plaintext non-mTLS connections
+        #[arg(long)]
+        required: bool,
+        /// Require strict mTLS on Web Hub listener as well
+        #[arg(long)]
+        strict_web: bool,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Disable persistent mTLS settings on the daemon
+    Disable,
+    /// Atomically re-issue leaf certificate(s) under existing CA and hot-reload daemon/Hub with zero downtime
+    Rotate {
+        /// Target role(s) to rotate: daemon | hub | cli | all
+        #[arg(long, default_value = "all")]
+        role: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Additional SAN DNS name or IP address (repeatable)
+        #[arg(long = "san")]
+        sans: Vec<String>,
+        /// New certificate validity in days
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        /// Key algorithm: p256 | ed25519
+        #[arg(long, default_value = "p256")]
+        alg: String,
+        /// Hot-reload daemon & Hub listeners after rotating certificates (default: true)
+        #[arg(long)]
+        reload: bool,
+        /// Skip live daemon/Hub hot-reload after rotating certificates
+        #[arg(long, conflicts_with = "reload")]
+        no_reload: bool,
+    },
+    /// Inspect local PKI certificates, mtls.json discovery, and live daemon mTLS status
+    Status {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Run a live TLS 1.3 + hybrid PQC (X25519MLKEM768) mTLS handshake test (direct or via Hub --machine)
+    Test {
+        /// Target hostname or IP for direct mTLS test (default: 127.0.0.1; ignored when --machine is set)
+        #[arg(long)]
+        host: Option<String>,
+        /// Target TCP port (defaults to mtls.json control_tls_port or 3479; overrides machine port when --machine is set)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Primary transport fallback port to probe when optional mTLS fails (defaults to --web-port when testing port 3479)
+        #[arg(long)]
+        fallback_port: Option<u16>,
+        /// Path to CA certificate PEM (requires --cert and --key)
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// Path to client certificate PEM (requires --ca and --key)
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        /// Path to client private key PEM (requires --ca and --cert)
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Expected TLS server SAN hostname (defaults to --host or "localhost" for loopback)
+        #[arg(long)]
+        server_name: Option<String>,
+        /// Pinned 64-hex SHA-256 server certificate fingerprint to verify
+        #[arg(long)]
+        fingerprint: Option<String>,
+        /// PKI directory containing ca.crt + cli.crt/cli.key (default: $LATTICE_TLS_DIR or ~/.config/lattice/tls)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Require hybrid post-quantum key exchange (X25519MLKEM768); fail if classical-only negotiated
+        #[arg(long)]
+        pqc_required: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyAction {
+    /// List Mesh RBAC policy toggles (local, --machine <peer>, or --all-machines)
+    #[command(alias = "status", alias = "show")]
+    List {
+        /// Query local node and all connected remote mesh peers in parallel
+        #[arg(long)]
+        all_machines: bool,
+    },
+    /// Toggle a Mesh RBAC feature ON or OFF locally (local CLI-only; never mutates remote peers)
+    Set {
+        /// Feature key (panes_view, panes_spawn, panes_input, files_read, files_write, dags_templates, queues_expose, messaging_expose, loops_expose, adapters_expose, traces_evals_expose, memory_expose, or 'all')
+        feature: String,
+        /// Toggle value: on | off | true | false | 1 | 0
+        value: String,
+    },
+    /// Reset all 12 local Mesh RBAC policy toggles back to ON (local CLI-only)
+    Reset,
+}
+
+fn parse_policy_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        other => Err(format!(
+            "invalid policy value '{other}'; expected on | off | true | false | 1 | 0"
+        )),
+    }
+}
+
+fn print_policy_table(payload: &Value) {
+    let mid = payload["machine_id"].as_str().unwrap_or("local");
+    let entries = payload["entries"].as_array();
+    let total = entries.map(|e| e.len()).unwrap_or(12);
+    let enabled = payload["enabled_count"].as_u64().unwrap_or_else(|| {
+        entries
+            .map(|arr| {
+                arr.iter()
+                    .filter(|e| e["enabled"].as_bool().unwrap_or(false))
+                    .count() as u64
+            })
+            .unwrap_or(0)
+    });
+    println!("Mesh RBAC Policy — {mid} ({enabled}/{total} ON, local CLI-only mutation)");
+    println!(
+        "{:<5}  {:<20}  {:<22}  {}",
+        "STATE", "FEATURE", "CATEGORY", "DESCRIPTION"
+    );
+    println!("{}", "-".repeat(96));
+    if let Some(arr) = entries {
+        for e in arr {
+            let state = if e["enabled"].as_bool().unwrap_or(true) {
+                "ON"
+            } else {
+                "OFF"
+            };
+            let key = e["key"].as_str().unwrap_or("");
+            let cat = e["category"].as_str().unwrap_or("");
+            let desc = e["description"].as_str().unwrap_or("");
+            println!("{state:<5}  {key:<20}  {cat:<22}  {desc}");
+        }
+    }
+    if let Some(hint) = payload["updated_hint"].as_str() {
+        println!("\n{hint}");
+    }
 }
 
 fn parse_kv_inputs(pairs: &[String]) -> Result<Value, String> {
@@ -2054,9 +4162,13 @@ fn resolve_bind_context(cli: &Cli) -> Result<BindContext, Box<dyn std::error::Er
     } else if let Some(ref rd) = cli.runtime_dir {
         rd.clone()
     } else if let Some(ref sess) = session_name {
-        if !sess
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        if sess.is_empty()
+            || sess == "."
+            || sess == ".."
+            || sess.contains("..")
+            || !sess
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
             || sess.len() > 64
         {
             return Err(format!("invalid session name: '{sess}'").into());
@@ -2071,9 +4183,17 @@ fn resolve_bind_context(cli: &Cli) -> Result<BindContext, Box<dyn std::error::Er
             });
         state_base.join("lattice/sessions").join(sess).join("run")
     } else if let Ok(test_sess) = std::env::var("LATTICE_TEST_SESSION") {
-        if !test_sess.trim().is_empty() && std::env::var("LATTICE_ALLOW_LIVE").as_deref() != Ok("1") {
+        let ts = test_sess.trim();
+        if !ts.is_empty() && std::env::var("LATTICE_ALLOW_LIVE").as_deref() != Ok("1") {
+            if ts.len() > 64
+                || !ts
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err(format!("invalid LATTICE_TEST_SESSION value: '{ts}'").into());
+            }
             let uid = unsafe { libc::geteuid() };
-            PathBuf::from(format!("/tmp/lattice-test-{uid}-{test_sess}"))
+            PathBuf::from(format!("/tmp/lattice-test-{uid}-{ts}"))
         } else {
             default_runtime_dir()
         }
@@ -2218,6 +4338,264 @@ fn call_session_rpc_sync(
         }
     }
     Ok(retried)
+}
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: volatile write keeps the compiler from eliding secret scrubbing.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+struct ZeroizingString(String);
+
+impl ZeroizingString {
+    fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        zeroize_bytes(&mut bytes);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_secret_prompt(
+    bind: &BindContext,
+    prompt: Option<&str>,
+    title: Option<&str>,
+    hint: Option<&str>,
+    file: Option<&str>,
+    kind: &str,
+    program: Option<&str>,
+    timeout_secs: u64,
+    require_viewer: bool,
+    status_only: bool,
+) -> i32 {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let mut stream = match UnixStream::connect(&bind.bus_sock) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("lattice secret-prompt: cannot connect to {}: {e}", bind.bus_sock.display());
+            return 3;
+        }
+    };
+
+    if status_only {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "secret.status",
+            "params": {}
+        });
+        let mut wire = match serde_json::to_vec(&req) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("lattice secret-prompt: {e}");
+                return 1;
+            }
+        };
+        wire.push(b'\n');
+        if let Err(e) = stream.write_all(&wire).and_then(|_| stream.flush()) {
+            eprintln!("lattice secret-prompt: {e}");
+            return 3;
+        }
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            eprintln!("lattice secret-prompt: empty status response");
+            return 3;
+        }
+        let parsed: Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("lattice secret-prompt: invalid status response: {e}");
+                return 3;
+            }
+        };
+        if let Some(err) = parsed.get("error") {
+            eprintln!(
+                "lattice secret-prompt: {}",
+                err.get("message").and_then(|v| v.as_str()).unwrap_or("status error")
+            );
+            return 3;
+        }
+        let result = parsed.get("result").cloned().unwrap_or_else(|| json!({}));
+        println!("{result}");
+        let viewers = result.get("viewers").and_then(|v| v.as_u64()).unwrap_or(0);
+        return if viewers > 0 { 0 } else { 2 };
+    }
+
+    let clamped_secs = timeout_secs.clamp(1, 600);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(clamped_secs + 5)));
+
+    let seat_id = std::env::var("LATTICE_SEAT_ID")
+        .or_else(|_| std::env::var("LATTICE_TARGET"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let pane_id = std::env::var("LATTICE_PANE_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+    let caller_pid = std::os::unix::process::parent_id();
+
+    let mut params = serde_json::Map::new();
+    if let Some(p) = prompt {
+        params.insert("prompt".to_string(), Value::String(p.to_string()));
+    }
+    if let Some(t) = title {
+        params.insert("title".to_string(), Value::String(t.to_string()));
+    }
+    if let Some(h) = hint {
+        params.insert("hint".to_string(), Value::String(h.to_string()));
+    }
+    if let Some(f) = file {
+        params.insert("file".to_string(), Value::String(f.to_string()));
+    }
+    params.insert("kind".to_string(), Value::String(kind.to_string()));
+    if let Some(prog) = program {
+        params.insert("program".to_string(), Value::String(prog.to_string()));
+    }
+    params.insert("timeout_ms".to_string(), Value::from(clamped_secs * 1000));
+    params.insert("require_viewer".to_string(), Value::Bool(require_viewer));
+    params.insert("caller_pid".to_string(), Value::from(caller_pid));
+    if let Some(s) = seat_id {
+        params.insert("seat_id".to_string(), Value::String(s));
+    }
+    if let Some(p) = pane_id {
+        params.insert("pane_id".to_string(), Value::String(p));
+    }
+    if let Some(c) = cwd {
+        params.insert("cwd".to_string(), Value::String(c));
+    }
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "secret.prompt",
+        "params": Value::Object(params),
+    });
+    let mut wire = match serde_json::to_vec(&req) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("lattice secret-prompt: {e}");
+            return 1;
+        }
+    };
+    wire.push(b'\n');
+    if let Err(e) = stream.write_all(&wire).and_then(|_| stream.flush()) {
+        eprintln!("lattice secret-prompt: {e}");
+        return 3;
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut raw_line = Vec::with_capacity(256);
+    let read_res = reader.read_until(b'\n', &mut raw_line);
+    let exit_code = match read_res {
+        Ok(0) => {
+            eprintln!("lattice secret-prompt: connection closed before answer");
+            3
+        }
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut {
+                eprintln!("lattice secret-prompt: timed out waiting for answer");
+                124
+            } else {
+                eprintln!("lattice secret-prompt: {e}");
+                3
+            }
+        }
+        Ok(_) => {
+            let trimmed = String::from_utf8_lossy(&raw_line);
+            let parsed: Value = match serde_json::from_str(trimmed.trim()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("lattice secret-prompt: invalid response: {e}");
+                    zeroize_bytes(&mut raw_line);
+                    return 3;
+                }
+            };
+            if let Some(err) = parsed.get("error") {
+                eprintln!(
+                    "lattice secret-prompt: {}",
+                    err.get("message").and_then(|v| v.as_str()).unwrap_or("request failed")
+                );
+                zeroize_bytes(&mut raw_line);
+                return 3;
+            }
+            let result = parsed.get("result").unwrap_or(&Value::Null);
+            let status = result.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            match status {
+                "submitted" => {
+                    if let Some(secret_str) = result.get("secret").and_then(|v| v.as_str()) {
+                        let mut secret_bytes = secret_str.as_bytes().to_vec();
+                        let stdout = std::io::stdout();
+                        let mut out = stdout.lock();
+                        let write_ok = out
+                            .write_all(&secret_bytes)
+                            .and_then(|_| out.write_all(b"\n"))
+                            .and_then(|_| out.flush())
+                            .is_ok();
+                        zeroize_bytes(&mut secret_bytes);
+                        if write_ok { 0 } else { 1 }
+                    } else {
+                        1
+                    }
+                }
+                "cancelled" => 1,
+                "no_viewer" => {
+                    eprintln!("lattice secret-prompt: no Lattice Web UI viewer is connected");
+                    2
+                }
+                "timeout" => {
+                    eprintln!("lattice secret-prompt: timed out waiting for answer");
+                    124
+                }
+                _ => {
+                    let msg = result
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("secret prompt unavailable");
+                    eprintln!("lattice secret-prompt: {msg}");
+                    3
+                }
+            }
+        }
+    };
+    zeroize_bytes(&mut raw_line);
+    exit_code
 }
 
 fn run_events_stream(bind: &BindContext) -> Result<(), Box<dyn std::error::Error>> {
@@ -3189,6 +5567,32 @@ fn try_run_fast_bus_command(
             print_session_rpc_result(&resp)?;
             return Ok(true);
         }
+        Commands::SecretPrompt {
+            prompt_arg,
+            title,
+            prompt,
+            hint,
+            file,
+            kind,
+            program,
+            timeout,
+            require_viewer,
+            status,
+        } => {
+            let code = run_secret_prompt(
+                bind,
+                prompt.as_deref().or(prompt_arg.as_deref()),
+                title.as_deref(),
+                hint.as_deref(),
+                file.as_deref(),
+                kind,
+                program.as_deref(),
+                *timeout,
+                *require_viewer,
+                *status,
+            );
+            std::process::exit(code);
+        }
         Commands::Events => {
             run_events_stream(bind)?;
             return Ok(true);
@@ -3235,26 +5639,81 @@ fn try_run_fast_bus_command(
                         "summary",
                     )
                 }
-                DagAction::Load { template, target, title, merge } => (
+                DagAction::Load { template, target, title, merge, best, start } => (
                     call_session_rpc_sync(bind, "dag.load", json!({
-                        "template": template,
+                        "template": template.join(" "),
                         "target": target.clone().map(resolve_target_arg),
                         "title": title,
                         "merge": merge,
+                        "best": best,
+                        "start": start,
                         "brief": brief
                     }))?,
                     "summary",
                 ),
-                DagAction::Templates => (
-                    call_session_rpc_sync(bind, "dag.templates", json!({}))?,
+                DagAction::Search { query, limit, offset, tag, target }
+                | DagAction::Templates { query, limit, offset, tag, target } => (
+                    call_session_rpc_sync(bind, "dag.templates", json!({
+                        "query": query.join(" "),
+                        "limit": limit,
+                        "offset": offset,
+                        "tag": tag,
+                        "target": target.clone().map(resolve_target_arg)
+                    }))?,
                     "templates",
                 ),
-                DagAction::SaveTemplate { name, target, title, description } => (
+                DagAction::Inspect { template, target } => (
+                    call_session_rpc_sync(bind, "dag.inspect_template", json!({
+                        "template": template,
+                        "target": target.clone().map(resolve_target_arg)
+                    }))?,
+                    "inspect",
+                ),
+                DagAction::Import { source, save, title, description, tags, no_load, merge, target } => {
+                    let (raw, filename) = if source == "-" {
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf)?;
+                        (buf, String::new())
+                    } else if Path::new(source).is_file() {
+                        let content = std::fs::read_to_string(source)?;
+                        let fname = Path::new(source)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        (content, fname)
+                    } else {
+                        (source.clone(), String::new())
+                    };
+                    (
+                        call_session_rpc_sync(bind, "dag.import", json!({
+                            "target": target.clone().map(resolve_target_arg),
+                            "raw": raw,
+                            "filename": filename,
+                            "save_as": save,
+                            "title": title,
+                            "description": description,
+                            "tags": tags,
+                            "load": !no_load,
+                            "merge": merge,
+                            "brief": brief
+                        }))?,
+                        if *no_load { "json" } else { "summary" },
+                    )
+                }
+                DagAction::SaveTemplate { name, target, title, description, tags } => (
                     call_session_rpc_sync(bind, "dag.save_template", json!({
                         "name": name,
                         "target": target.clone().map(resolve_target_arg),
                         "title": title,
-                        "description": description
+                        "description": description,
+                        "tags": tags
+                    }))?,
+                    "json",
+                ),
+                DagAction::RmTemplate { template } => (
+                    call_session_rpc_sync(bind, "dag.delete_template", json!({
+                        "template": template
                     }))?,
                     "json",
                 ),
@@ -3406,13 +5865,58 @@ fn try_run_fast_bus_command(
             } else if mode == "path" {
                 println!("{}", out["file"].as_str().unwrap_or(""));
             } else if mode == "templates" {
-                if let Some(arr) = out.get("templates").and_then(|v| v.as_array()) {
-                    for tpl in arr {
-                        let id = tpl["id"].as_str().unwrap_or("");
-                        let title = tpl["title"].as_str().unwrap_or("");
-                        let count = tpl["node_count"].as_u64().unwrap_or(0);
-                        let desc = tpl["description"].as_str().unwrap_or("");
-                        println!("{id:<16} ({count} nodes)  {title} — {desc}");
+                let arr = out.get("templates").and_then(|v| v.as_array());
+                let total = out.get("total").and_then(|v| v.as_u64());
+                let lib_total = out.get("library_total").and_then(|v| v.as_u64());
+                let query = out.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(arr) = arr {
+                    if arr.is_empty() {
+                        if !query.is_empty() {
+                            println!("No saved DAG templates matched \"{query}\".");
+                        } else {
+                            println!("No saved DAG templates on this machine.");
+                        }
+                    } else {
+                        for tpl in arr {
+                            let id = tpl["id"].as_str().unwrap_or("");
+                            let title = tpl["title"].as_str().unwrap_or("");
+                            let count = tpl["node_count"].as_u64().unwrap_or(0);
+                            let desc = tpl["description"].as_str().unwrap_or("");
+                            let desc_trim = if desc.len() > 80 {
+                                format!("{}…", &desc[..80])
+                            } else {
+                                desc.to_string()
+                            };
+                            println!("{id:<26} ({count:>2})  {title} — {desc_trim}");
+                        }
+                        if let (Some(t), Some(lt)) = (total, lib_total) {
+                            if (arr.len() as u64) < t {
+                                println!("Showing {} of {} matching ({} total on this machine; refine with `lattice dag search <keywords>` or `--limit N`).", arr.len(), t, lt);
+                            } else if !query.is_empty() {
+                                println!("{t} match{} of {lt} total (load with `lattice dag use <id> --json`).", if t == 1 { "" } else { "es" });
+                            }
+                        }
+                    }
+                }
+            } else if mode == "inspect" {
+                let id = out["id"].as_str().unwrap_or("");
+                let title = out["title"].as_str().unwrap_or("");
+                let desc = out["description"].as_str().unwrap_or("");
+                let count = out["node_count"].as_u64().unwrap_or(0);
+                println!("{id} — {title} ({count} steps)");
+                if !desc.is_empty() {
+                    println!("  {desc}");
+                }
+                if let Some(nodes) = out.get("nodes").and_then(|v| v.as_array()) {
+                    for n in nodes {
+                        let nid = n["id"].as_str().unwrap_or("");
+                        let ntitle = n["title"].as_str().unwrap_or("");
+                        let deps: Vec<&str> = n["deps"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                            .unwrap_or_default();
+                        let dep_s = if deps.is_empty() { String::new() } else { format!(" >{}", deps.join("+")) };
+                        println!("  • {nid}{dep_s} — {ntitle}");
                     }
                 }
             } else if mode == "list" {
@@ -3855,40 +6359,151 @@ fn try_run_fast_bus_command(
             return Ok(true);
         }
         Commands::Machines { action } => {
-            let resp = match action {
-                MachinesAction::List => call_session_rpc_sync(bind, "machines.list", json!({}))?,
+            match action {
+                MachinesAction::List => {
+                    let resp = call_session_rpc_sync(bind, "machines.list", json!({}))?;
+                    print_session_rpc_result(&resp)?;
+                }
                 MachinesAction::Add {
                     label,
                     ssh,
                     tailcat,
                     remote_port,
+                    mtls,
+                    mtls_port,
+                    mtls_ca,
+                    mtls_cert,
+                    mtls_key,
+                    mtls_server_name,
+                    mtls_fingerprint,
                 } => {
-                    let params = if let Some(tc_addr) = tailcat {
-                        json!({
-                            "label": label,
-                            "mode": "tailcat",
-                            "tailcat": tc_addr,
-                            "remote_port": remote_port
-                        })
-                    } else if let Some(ssh_host) = ssh {
-                        json!({
-                            "label": label,
-                            "mode": "ssh",
-                            "ssh": ssh_host,
-                            "remote_port": remote_port
-                        })
+                    let has_mtls_opts = *mtls
+                        || mtls_port.is_some()
+                        || mtls_ca.is_some()
+                        || mtls_cert.is_some()
+                        || mtls_key.is_some()
+                        || mtls_server_name.is_some()
+                        || mtls_fingerprint.is_some();
+                    if has_mtls_opts {
+                        let resp = run_hub_machine_add_mtls_sync(
+                            &bind.runtime_dir,
+                            bind.web_port,
+                            label,
+                            ssh.as_deref(),
+                            tailcat.as_deref(),
+                            *remote_port,
+                            *mtls,
+                            *mtls_port,
+                            mtls_ca.as_deref(),
+                            mtls_cert.as_deref(),
+                            mtls_key.as_deref(),
+                            mtls_server_name.as_deref(),
+                            mtls_fingerprint.as_deref(),
+                        )?;
+                        print_machine_add_mtls_summary(&resp, json_mode)?;
                     } else {
-                        return Err("specify either --ssh <user@host> or --tailcat <tc-addr>".into());
-                    };
-                    call_session_rpc_sync(bind, "machines.add", params)?
+                        let params = if let Some(tc_addr) = tailcat {
+                            json!({
+                                "label": label,
+                                "mode": "tailcat",
+                                "tailcat": tc_addr,
+                                "remote_port": remote_port
+                            })
+                        } else if let Some(ssh_host) = ssh {
+                            json!({
+                                "label": label,
+                                "mode": "ssh",
+                                "ssh": ssh_host,
+                                "remote_port": remote_port
+                            })
+                        } else {
+                            return Err(
+                                "specify either --ssh <user@host> or --tailcat <tc-addr>".into(),
+                            );
+                        };
+                        let resp = call_session_rpc_sync(bind, "machines.add", params)?;
+                        print_session_rpc_result(&resp)?;
+                    }
                 }
-                MachinesAction::Status { id } => call_session_rpc_sync(bind, "machines.status", json!({ "id": id }))?,
-                MachinesAction::Reconnect { id } => call_session_rpc_sync(bind, "machines.reconnect", json!({ "id": id }))?,
-                MachinesAction::Rename { id, label } => call_session_rpc_sync(bind, "machines.rename", json!({ "id": id, "label": label }))?,
-                MachinesAction::Remove { id } => call_session_rpc_sync(bind, "machines.remove", json!({ "id": id }))?,
-                MachinesAction::Mesh => call_session_rpc_sync(bind, "mesh.peers", json!({}))?,
-            };
-            print_session_rpc_result(&resp)?;
+                MachinesAction::Mtls {
+                    id,
+                    enable,
+                    disable,
+                    port,
+                    ca,
+                    cert,
+                    key,
+                    server_name,
+                    fingerprint,
+                    clear_certs,
+                } => {
+                    let resp = run_hub_machine_mtls_patch_sync(
+                        &bind.runtime_dir,
+                        bind.web_port,
+                        id,
+                        *enable,
+                        *disable,
+                        *port,
+                        ca.as_deref(),
+                        cert.as_deref(),
+                        key.as_deref(),
+                        server_name.as_deref(),
+                        fingerprint.as_deref(),
+                        *clear_certs,
+                    )?;
+                    print_machine_mtls_summary(id, &resp, json_mode)?;
+                }
+                MachinesAction::TestMtls {
+                    id,
+                    port,
+                    ca,
+                    cert,
+                    key,
+                    server_name,
+                    fingerprint,
+                } => {
+                    let resp = run_hub_machine_test_mtls_sync(
+                        &bind.runtime_dir,
+                        bind.web_port,
+                        id,
+                        *port,
+                        ca.as_deref(),
+                        cert.as_deref(),
+                        key.as_deref(),
+                        server_name.as_deref(),
+                        fingerprint.as_deref(),
+                    )?;
+                    let ok = print_mtls_test_result(&resp, json_mode)?;
+                    if !ok {
+                        std::process::exit(1);
+                    }
+                }
+                MachinesAction::Status { id } => {
+                    let resp = call_session_rpc_sync(bind, "machines.status", json!({ "id": id }))?;
+                    print_session_rpc_result(&resp)?;
+                }
+                MachinesAction::Reconnect { id } => {
+                    let resp =
+                        call_session_rpc_sync(bind, "machines.reconnect", json!({ "id": id }))?;
+                    print_session_rpc_result(&resp)?;
+                }
+                MachinesAction::Rename { id, label } => {
+                    let resp = call_session_rpc_sync(
+                        bind,
+                        "machines.rename",
+                        json!({ "id": id, "label": label }),
+                    )?;
+                    print_session_rpc_result(&resp)?;
+                }
+                MachinesAction::Remove { id } => {
+                    let resp = call_session_rpc_sync(bind, "machines.remove", json!({ "id": id }))?;
+                    print_session_rpc_result(&resp)?;
+                }
+                MachinesAction::Mesh => {
+                    let resp = call_session_rpc_sync(bind, "mesh.peers", json!({}))?;
+                    print_session_rpc_result(&resp)?;
+                }
+            }
             return Ok(true);
         }
         Commands::Tailcat { action } => {
@@ -3902,21 +6517,81 @@ fn try_run_fast_bus_command(
                     port,
                     standalone,
                     key,
+                    key_file,
+                    seed,
+                    private_key,
+                    preshared_key,
                     no_host: _,
                 } => {
                     // The host (daemon + host API) was already ensured in main().
                     let port = port.clone().unwrap_or_else(|| bind.web_port.to_string());
                     let is_root = lattice_daemon::current_process_is_root();
+                    let mut parsed_ports = Vec::new();
                     for raw_p in port.split(',') {
                         let parsed: u16 = raw_p
                             .trim()
                             .parse()
                             .map_err(|_| format!("invalid --port '{raw_p}'"))?;
                         lattice_daemon::validate_unprivileged_port(parsed, is_root)?;
+                        parsed_ports.push(parsed);
+                    }
+                    let explicit_key_override = seed.is_some()
+                        || private_key.is_some()
+                        || preshared_key.is_some();
+                    let resolved_path =
+                        lattice_tailcat::resolve_key_path(key, key_file.as_deref());
+                    if explicit_key_override {
+                        // Persist/validate explicit or deterministic key BEFORE serving so both
+                        // `--standalone` and background `machines.tailcat.start` use it directly
+                        // without any random generation!
+                        let dest_path = if *standalone {
+                            resolved_path.clone()
+                        } else {
+                            lattice_tailcat::key_file_path("lattice")
+                        };
+                        lattice_tailcat::setkey(
+                            &dest_path,
+                            seed.as_deref(),
+                            private_key.as_deref(),
+                            preshared_key.as_deref(),
+                        )
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    } else if !*standalone && key_file.is_some() {
+                        let raw = fs::read_to_string(&resolved_path).map_err(|e| {
+                            format!("read --key-file '{}': {e}", resolved_path.display())
+                        })?;
+                        let doc: Value = serde_json::from_str(&raw).map_err(|e| {
+                            format!("parse --key-file '{}': {e}", resolved_path.display())
+                        })?;
+                        let pk = doc["private_key"].as_str().ok_or_else(|| {
+                            format!(
+                                "--key-file '{}' missing `private_key`",
+                                resolved_path.display()
+                            )
+                        })?;
+                        let psk = doc["preshared_key"].as_str();
+                        lattice_tailcat::setkey(
+                            &lattice_tailcat::key_file_path("lattice"),
+                            None,
+                            Some(pk),
+                            psk,
+                        )
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     }
                     if *standalone {
-                        let key_path = lattice_tailcat::key_file_path(key);
-                        lattice_tailcat::serve(&key_path, *regenerate, &port)
+                        let effective_regen = *regenerate && !explicit_key_override;
+                        let effective_port = if !host::is_host_child() {
+                            parsed_ports
+                                .iter()
+                                .map(|&p| {
+                                    host::tailcat_target_port(&bind.runtime_dir, p).to_string()
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        } else {
+                            port.clone()
+                        };
+                        lattice_tailcat::serve(&resolved_path, effective_regen, &effective_port)
                             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     } else {
                         let target_port: u16 = port
@@ -3924,10 +6599,11 @@ fn try_run_fast_bus_command(
                             .next()
                             .and_then(|p| p.trim().parse().ok())
                             .unwrap_or(bind.web_port);
+                        let effective_regen = *regenerate && !explicit_key_override && key_file.is_none();
                         let resp = call_session_rpc_sync(
                             bind,
                             "machines.tailcat.start",
-                            json!({ "regenerate": regenerate, "target_port": target_port }),
+                            json!({ "regenerate": effective_regen, "target_port": target_port }),
                         )?;
                         print_session_rpc_result(&resp)?;
                         if let Some(addr) = resp
@@ -3990,8 +6666,54 @@ fn try_run_fast_bus_command(
                         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                TailcatAction::Genkey { key, force, delete } => {
-                    let key_path = lattice_tailcat::key_file_path(key);
+                TailcatAction::Setkey {
+                    key,
+                    key_file,
+                    seed,
+                    private_key,
+                    preshared_key,
+                    from_file,
+                } => {
+                    let key_path = lattice_tailcat::resolve_key_path(key, key_file.as_deref());
+                    let (eff_priv, eff_psk) = if let Some(src) = from_file {
+                        let raw = fs::read_to_string(src)
+                            .map_err(|e| format!("read --from-file '{}': {e}", src.display()))?;
+                        let doc: Value = serde_json::from_str(&raw)
+                            .map_err(|e| format!("parse --from-file '{}': {e}", src.display()))?;
+                        let pk = doc["private_key"]
+                            .as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| {
+                                format!("--from-file '{}' missing `private_key`", src.display())
+                            })?;
+                        let psk = doc["preshared_key"].as_str().map(str::to_string);
+                        (Some(pk), psk.or_else(|| preshared_key.clone()))
+                    } else {
+                        (private_key.clone(), preshared_key.clone())
+                    };
+                    if seed.is_none() && eff_priv.is_none() && eff_psk.is_none() {
+                        return Err(
+                            "specify --seed <secret>, --private-key <key>, --preshared-key <psk>, or --from-file <path>"
+                                .into(),
+                        );
+                    }
+                    let res = lattice_tailcat::setkey(
+                        &key_path,
+                        seed.as_deref(),
+                        eff_priv.as_deref(),
+                        eff_psk.as_deref(),
+                    )
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                TailcatAction::Genkey {
+                    key,
+                    key_file,
+                    seed,
+                    force,
+                    delete,
+                } => {
+                    let key_path = lattice_tailcat::resolve_key_path(key, key_file.as_deref());
                     if *delete {
                         if key_path.exists() {
                             std::fs::remove_file(&key_path)?;
@@ -4004,6 +6726,10 @@ fn try_run_fast_bus_command(
                                 "engine": lattice_tailcat::version()
                             }))?
                         );
+                    } else if let Some(s) = seed {
+                        let res = lattice_tailcat::setkey(&key_path, Some(s), None, None)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                        println!("{}", serde_json::to_string_pretty(&res)?);
                     } else {
                         let res = lattice_tailcat::genkey(&key_path, *force)
                             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -4294,6 +7020,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         print!("{LATTICE_CLI_SKILL}");
         return Ok(());
     }
+    if let Some(Commands::Completions { shell, install }) = &cli.command {
+        return run_completions(*shell, *install);
+    }
     let bind = resolve_bind_context(&cli)?;
     if run_host_commands(&cli, &bind)? {
         return Ok(());
@@ -4421,12 +7150,14 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Upload { .. }
         | Commands::Download { .. }
         | Commands::Tailcat { .. }
+        | Commands::Completions { .. }
         | Commands::Presence
         | Commands::Devices { .. }
         | Commands::Batch { .. }
         | Commands::Dag { .. }
         | Commands::Watch { .. }
         | Commands::Notify { .. }
+        | Commands::SecretPrompt { .. }
         | Commands::Bindings
         | Commands::Events
         | Commands::Rpc { .. }
@@ -4434,10 +7165,138 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Mcp { .. } => unreachable!(),
         // Dispatched to the bundled daemon in main() before clap parsing.
         Commands::Daemon { .. } => unreachable!(),
+        Commands::Doctor => {
+            run_doctor(&runtime_dir, cli.json).await?;
+        }
+        Commands::Upgrade {
+            check,
+            force,
+            from_source,
+            allow_dirty,
+            no_restart,
+            repo_dir,
+            target_bin,
+            rollback,
+        } => {
+            if rollback {
+                let res = lattice_daemon::updater::rollback_binary(
+                    target_bin.as_deref(),
+                    !no_restart,
+                );
+                match res {
+                    Ok(msg) => {
+                        if cli.json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "phase": "rolled_back",
+                                    "message": msg
+                                }))?
+                            );
+                        } else {
+                            println!("✓ {msg}");
+                        }
+                    }
+                    Err(e) => {
+                        if cli.json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": false,
+                                    "phase": "failed",
+                                    "error": e
+                                }))?
+                            );
+                            std::process::exit(1);
+                        }
+                        return Err(e.into());
+                    }
+                }
+                return Ok(());
+            }
+
+            if check {
+                let st = tokio::task::spawn_blocking(move || {
+                    lattice_daemon::updater::check_for_update(
+                        repo_dir.as_deref(),
+                        target_bin.as_deref(),
+                    )
+                })
+                .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "Lattice CLI: v{} ({})",
+                        st.current_version, st.current_revision
+                    );
+                    if let Some(ref lv) = st.latest_version {
+                        let lr = st.latest_revision.as_deref().unwrap_or("-");
+                        println!(
+                            "Latest     : v{lv} ({lr}) [{}]",
+                            st.source.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                    if st.available {
+                        println!("Status     : update available — run `lattice upgrade` to install");
+                    } else if let Some(ref e) = st.error {
+                        println!("Status     : check failed ({e})");
+                    } else {
+                        println!("Status     : ✓ up to date");
+                    }
+                }
+                return Ok(());
+            }
+
+            let opts = lattice_daemon::updater::UpgradeOptions {
+                force,
+                from_source,
+                allow_dirty,
+                restart_service: !no_restart,
+                repo_dir,
+                target_bin,
+                runtime_dir: Some(runtime_dir.clone()),
+            };
+            let st = tokio::task::spawn_blocking(move || {
+                lattice_daemon::updater::perform_upgrade(None, opts, false)
+            })
+            .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                match st.phase.as_str() {
+                    "installed" => println!(
+                        "✓ Lattice upgraded cleanly -> {} (backup saved for --rollback)",
+                        st.binary_path
+                    ),
+                    "up_to_date" => println!(
+                        "✓ Lattice v{} ({}) is already up to date (pass --force to rebuild/reinstall)",
+                        st.current_version, st.current_revision
+                    ),
+                    "rolled_back" => {
+                        eprintln!(
+                            "✗ Upgrade failed health check and was rolled back: {}",
+                            st.error.as_deref().unwrap_or("unknown error")
+                        );
+                        std::process::exit(1);
+                    }
+                    _ => {
+                        eprintln!(
+                            "✗ Upgrade {}: {}",
+                            st.phase,
+                            st.error.as_deref().unwrap_or("unknown error")
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
         Commands::Orchestrator { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {
                 OrchestratorAction::Status => client.call("orchestrator.status", json!({})).await?,
+                OrchestratorAction::Harnesses => client.call("harness.detect", json!({})).await?,
                 OrchestratorAction::Chat { message } => {
                     client
                         .call("orchestrator.chat", json!({ "message": message }))
@@ -5017,18 +7876,215 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
-        Commands::Trace {
-            action: TraceAction::List { run, bundle },
-        } => {
-            let mut client = connect_cli_or_seat(&runtime_dir).await?;
-            let resp = client
-                .call(
-                    "trace.list",
-                    json!({ "run_id": run, "bundle_id": bundle }),
-                )
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-        }
+        Commands::Trace { action } => match action {
+            TraceAction::List {
+                run,
+                bundle,
+                harness,
+                seat,
+                trace_id,
+                kind,
+                status,
+                query,
+                limit,
+            } => {
+                let mut client = connect_cli_or_seat(&runtime_dir).await?;
+                let resp = client
+                    .call(
+                        "trace.list",
+                        json!({
+                            "run_id": run,
+                            "bundle_id": bundle,
+                            "harness": harness,
+                            "seat_id": seat,
+                            "trace_id": trace_id,
+                            "kind": kind,
+                            "status": status,
+                            "query": query,
+                            "limit": limit,
+                        }),
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            TraceAction::Status => {
+                let mut client = connect_cli_or_seat(&runtime_dir).await?;
+                let resp = client.call("trace.status", json!({})).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            TraceAction::Ingest {
+                harness,
+                event,
+                seat,
+                payload,
+            } => {
+                // Skip self-tracing when invoked inside an internal LLM-as-Judge decision subprocess
+                if std::env::var("LATTICE_TRACE_SKIP").as_deref() == Ok("1") {
+                    if harness.eq_ignore_ascii_case("agy")
+                        && !std::io::IsTerminal::is_terminal(&std::io::stdout())
+                    {
+                        println!("{{}}");
+                    }
+                    return Ok(());
+                }
+                let raw = if let Some(p) = payload {
+                    p
+                } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    let mut buf = String::new();
+                    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+                    buf
+                } else {
+                    String::new()
+                };
+                let eff_seat = seat
+                    .or_else(|| std::env::var("LATTICE_SEAT_ID").ok())
+                    .or_else(|| std::env::var("LATTICE_TARGET").ok())
+                    .filter(|s| !s.trim().is_empty());
+                let params = lattice_daemon::trace_bridge::normalize_hook_payload(
+                    &harness,
+                    event.as_deref(),
+                    eff_seat.as_deref(),
+                    &raw,
+                );
+                // Never break a coding harness hook if the daemon is temporarily stopped
+                if let Ok(mut client) = connect_cli_or_seat(&runtime_dir).await
+                    && let Ok(resp) = client.call("trace.ingest", params).await
+                    && std::io::IsTerminal::is_terminal(&std::io::stdout())
+                {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else if harness.eq_ignore_ascii_case("agy")
+                    && !std::io::IsTerminal::is_terminal(&std::io::stdout())
+                {
+                    // Antigravity CLI expects a JSON object on stdout from every hook command
+                    println!("{{}}");
+                }
+            }
+            TraceAction::Enable {
+                auto,
+                harnesses,
+                force,
+            } => {
+                let report = lattice_daemon::trace_bridge::enable_harness_traces(
+                    &harnesses,
+                    auto,
+                    force,
+                );
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Lattice Tracing Enable (mode: {})",
+                        report["mode"].as_str().unwrap_or("auto")
+                    );
+                    for item in report["enabled"].as_array().into_iter().flatten() {
+                        let h = item["harness"].as_str().unwrap_or("?");
+                        let st = item["status"].as_str().unwrap_or("enabled");
+                        let p = item["path"].as_str().unwrap_or("");
+                        println!("  ✓ {h:<13} {st} ({p})");
+                    }
+                    for item in report["already_enabled"].as_array().into_iter().flatten() {
+                        let h = item["harness"].as_str().unwrap_or("?");
+                        let p = item["path"].as_str().unwrap_or("");
+                        println!("  · {h:<13} already enabled ({p})");
+                    }
+                    for item in report["not_installed"].as_array().into_iter().flatten() {
+                        let h = item["harness"].as_str().unwrap_or("?");
+                        let msg = item["message"].as_str().unwrap_or("not installed");
+                        println!("  ⊘ {h:<13} {msg}");
+                    }
+                    for item in report["errors"].as_array().into_iter().flatten() {
+                        let h = item["harness"].as_str().unwrap_or("?");
+                        let err = item["error"].as_str().unwrap_or("failed");
+                        eprintln!("  ✗ {h:<13} {err}");
+                    }
+                }
+                if report["ok"].as_bool() == Some(false) {
+                    std::process::exit(1);
+                }
+            }
+            TraceAction::Disable { harnesses, all } => {
+                let report = lattice_daemon::trace_bridge::disable_harness_traces(&harnesses, all);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("Lattice Tracing Disable");
+                    for item in report["disabled"].as_array().into_iter().flatten() {
+                        println!(
+                            "  ✓ {:<13} disabled",
+                            item["harness"].as_str().unwrap_or("?")
+                        );
+                    }
+                    for item in report["already_disabled"].as_array().into_iter().flatten() {
+                        println!(
+                            "  · {:<13} already disabled",
+                            item["harness"].as_str().unwrap_or("?")
+                        );
+                    }
+                    for item in report["errors"].as_array().into_iter().flatten() {
+                        eprintln!(
+                            "  ✗ {:<13} {}",
+                            item["harness"].as_str().unwrap_or("?"),
+                            item["error"].as_str().unwrap_or("failed")
+                        );
+                    }
+                }
+                if report["ok"].as_bool() == Some(false) {
+                    std::process::exit(1);
+                }
+            }
+            TraceAction::Install { target } => {
+                let results = lattice_daemon::trace_bridge::install_harness_traces(&target);
+                println!("{}", serde_json::to_string_pretty(&json!({ "installed": results }))?);
+            }
+            TraceAction::Uninstall { target } => {
+                let results = lattice_daemon::trace_bridge::uninstall_harness_traces(&target);
+                println!("{}", serde_json::to_string_pretty(&json!({ "uninstalled": results }))?);
+            }
+            TraceAction::Prune {
+                days,
+                max_spans,
+                all,
+            } => {
+                let mut client = connect_cli_or_seat(&runtime_dir).await?;
+                let resp = client
+                    .call(
+                        "trace.prune",
+                        json!({ "retention_days": days, "max_spans": max_spans, "all": all }),
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            TraceAction::Forward {
+                preset,
+                endpoint,
+                headers,
+                enable,
+                disable,
+            } => {
+                let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+                let mut patch = Map::new();
+                if let Some(p) = preset {
+                    patch.insert("otlp_export_preset".to_string(), json!(p));
+                }
+                if let Some(ep) = endpoint {
+                    patch.insert("otlp_export_endpoint".to_string(), json!(ep));
+                }
+                if !headers.is_empty() {
+                    patch.insert("otlp_export_headers".to_string(), json!(headers.join(",")));
+                }
+                if disable {
+                    patch.insert("otlp_export_enabled".to_string(), json!(false));
+                } else if enable || patch.contains_key("otlp_export_endpoint") || patch.contains_key("otlp_export_preset") {
+                    patch.insert("otlp_export_enabled".to_string(), json!(true));
+                }
+                let resp = if patch.is_empty() {
+                    client.call("trace.status", json!({})).await?
+                } else {
+                    client.call("settings.update", Value::Object(patch)).await?
+                };
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
         Commands::Metrics { bundle, run } => {
             let mut client = connect_cli_or_seat(&runtime_dir).await?;
             let resp = client
@@ -5057,12 +8113,19 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     scope,
                     scope_key,
                     kind,
+                    tier,
                     limit,
                 } => {
                     client
                         .call(
                             "memory.list",
-                            json!({ "scope": scope, "scope_key": scope_key, "kind": kind, "limit": limit }),
+                            json!({
+                                "scope": scope,
+                                "scope_key": scope_key,
+                                "kind": kind,
+                                "tier": tier,
+                                "limit": limit,
+                            }),
                         )
                         .await?
                 }
@@ -5071,6 +8134,8 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     scope,
                     scope_key,
                     kind,
+                    tier,
+                    skip_cold,
                     limit,
                 } => {
                     client
@@ -5081,6 +8146,8 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 "scope": scope,
                                 "scope_key": scope_key,
                                 "kind": kind,
+                                "tier": tier,
+                                "skip_cold": skip_cold,
                                 "limit": limit,
                             }),
                         )
@@ -5130,6 +8197,20 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
                 MemoryAction::Prune => client.call("memory.prune", json!({})).await?,
+                MemoryAction::Maintain {
+                    hot_days,
+                    cold_days,
+                } => {
+                    client
+                        .call(
+                            "memory.maintain",
+                            json!({
+                                "hot_to_cold_days": hot_days,
+                                "cold_rolloff_days": cold_days,
+                            }),
+                        )
+                        .await?
+                }
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -5203,30 +8284,3499 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
-        Commands::Eval {
-            action:
+        Commands::Eval { action } => {
+            let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+            match action {
                 EvalAction::Run {
                     bundle_id,
                     candidate,
                     auto_apply,
+                } => {
+                    let cand_yaml = match candidate {
+                        Some(path) => Some(fs::read_to_string(path)?),
+                        None => None,
+                    };
+                    let resp = client
+                        .call(
+                            "eval.run",
+                            json!({
+                                "bundle_id": bundle_id,
+                                "candidate_yaml": cand_yaml,
+                                "auto_apply": auto_apply,
+                            }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                EvalAction::Judge { action } => match action {
+                    EvalJudgeAction::Status => {
+                        let resp = client.call("eval.judge.status", json!({})).await?;
+                        if cli.json {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        } else if let Some(res) = resp.get("result") {
+                            let st = &res["status"];
+                            println!("LLM-as-Judge Status");
+                            println!(
+                                "  Configured: {}/{}",
+                                st["configured_harness"].as_str().unwrap_or("auto"),
+                                st["configured_model"].as_str().unwrap_or("auto")
+                            );
+                            println!(
+                                "  Effective:  {}/{}",
+                                st["effective_harness"].as_str().unwrap_or("-"),
+                                st["effective_model"].as_str().unwrap_or("-")
+                            );
+                            if st["fallback_active"].as_bool() == Some(true) {
+                                println!(
+                                    "  ⚠ Fallback: {}",
+                                    st["fallback_reason"].as_str().unwrap_or("active")
+                                );
+                            } else {
+                                println!("  ✓ Status:   available");
+                            }
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        }
+                    }
+                    EvalJudgeAction::Models => {
+                        let resp = client.call("eval.judge.models", json!({})).await?;
+                        if cli.json {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        } else if let Some(arr) =
+                            resp.get("result").and_then(|r| r["harnesses"].as_array())
+                        {
+                            println!("Authenticated Harnesses & Decision Models");
+                            for h in arr {
+                                let name = h["harness"].as_str().unwrap_or("");
+                                let inst = h["installed"].as_bool().unwrap_or(false);
+                                let auth = h["authenticated"].as_bool().unwrap_or(false);
+                                let src = h["auth_source"].as_str().unwrap_or("");
+                                let badge = if inst && auth { "✓" } else { "·" };
+                                let mcount = h["models"].as_array().map(|a| a.len()).unwrap_or(0);
+                                println!(
+                                    "  {badge} {name:<13} auth={auth:<5} ({src}) — {mcount} models"
+                                );
+                                if inst && auth
+                                    && let Some(ms) = h["models"].as_array()
+                                {
+                                    for m in ms.iter().filter(|m| {
+                                        m["recommended_for_judge"].as_bool() == Some(true)
+                                    }).take(6) {
+                                        println!(
+                                            "      • {} [{}]",
+                                            m["slug"].as_str().unwrap_or(""),
+                                            m["decision_tier"].as_str().unwrap_or("standard")
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        }
+                    }
+                    EvalJudgeAction::Set {
+                        harness,
+                        model,
+                        mode,
+                        threshold,
+                    } => {
+                        let mut body = Map::new();
+                        if let Some(h) = harness {
+                            body.insert("harness".into(), json!(h));
+                        }
+                        if let Some(m) = model {
+                            body.insert("model".into(), json!(m));
+                        }
+                        if let Some(dm) = mode {
+                            body.insert("decision_mode".into(), json!(dm));
+                        }
+                        if let Some(th) = threshold {
+                            body.insert("pass_threshold".into(), json!(th));
+                        }
+                        let resp = client.call("eval.judge.set", Value::Object(body)).await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalJudgeAction::Calibrate {
+                        score_name,
+                        threshold,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.judge.calibrate",
+                                json!({ "score_name": score_name, "pass_threshold": threshold }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
                 },
-        } => {
-            let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
-            let cand_yaml = match candidate {
-                Some(path) => Some(fs::read_to_string(path)?),
-                None => None,
+                EvalAction::Dataset { action } => match action {
+                    EvalDatasetAction::Create {
+                        name,
+                        description,
+                        tags,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.dataset.create",
+                                json!({
+                                    "name": name,
+                                    "description": description,
+                                    "source": "manual",
+                                    "tags": tags,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalDatasetAction::List => {
+                        let resp = client.call("eval.dataset.list", json!({})).await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalDatasetAction::Get { dataset_id } => {
+                        let resp = client
+                            .call("eval.dataset.get", json!({ "dataset_id": dataset_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalDatasetAction::Items {
+                        dataset_id,
+                        version,
+                        include_archived,
+                        offset,
+                        limit,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.dataset.items",
+                                json!({
+                                    "dataset_id": dataset_id,
+                                    "version": version,
+                                    "include_archived": include_archived,
+                                    "offset": offset,
+                                    "limit": limit,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalDatasetAction::AddItem {
+                        dataset_id,
+                        input,
+                        check,
+                        expected,
+                        actual,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.dataset.add_items",
+                                json!({
+                                    "dataset_id": dataset_id,
+                                    "items": [{
+                                        "input": input,
+                                        "check": check,
+                                        "expected_output": expected,
+                                        "actual_output": actual,
+                                    }],
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalDatasetAction::ItemUpdate {
+                        dataset_id,
+                        item_id,
+                        input,
+                        check,
+                        expected,
+                        actual,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.dataset.item.update",
+                                json!({
+                                    "dataset_id": dataset_id,
+                                    "item_id": item_id,
+                                    "input": input,
+                                    "check": check,
+                                    "expected_output": expected,
+                                    "actual_output": actual,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalDatasetAction::ItemArchive {
+                        dataset_id,
+                        item_id,
+                        unarchive,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.dataset.item.archive",
+                                json!({
+                                    "dataset_id": dataset_id,
+                                    "item_id": item_id,
+                                    "archived": !unarchive,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalDatasetAction::ItemDelete {
+                        dataset_id,
+                        item_id,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.dataset.item.delete",
+                                json!({ "dataset_id": dataset_id, "item_id": item_id }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalDatasetAction::FromTraces {
+                        dataset_id,
+                        name,
+                        description,
+                        harness,
+                        seat,
+                        query,
+                        machines,
+                        limit,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.dataset.import_traces",
+                                json!({
+                                    "dataset_id": dataset_id,
+                                    "name": name,
+                                    "description": description,
+                                    "harness": harness,
+                                    "seat_id": seat,
+                                    "query": query,
+                                    "target_machines": if machines.is_empty() { None } else { Some(machines) },
+                                    "limit": limit,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalDatasetAction::Import {
+                        path,
+                        dataset_id,
+                        name,
+                        description,
+                    } => {
+                        let raw = fs::read_to_string(&path)?;
+                        let trimmed = raw.trim();
+                        let parsed_items: Vec<Value> = if trimmed.starts_with('[') {
+                            serde_json::from_str(trimmed)?
+                        } else {
+                            let mut out = Vec::new();
+                            for line in trimmed.lines() {
+                                let l = line.trim();
+                                if l.is_empty() {
+                                    continue;
+                                }
+                                let v: Value = serde_json::from_str(l)?;
+                                out.push(v);
+                            }
+                            out
+                        };
+                        let normalized: Vec<Value> = parsed_items
+                            .into_iter()
+                            .map(|v| {
+                                let input = v["input"]
+                                    .as_str()
+                                    .or_else(|| v["prompt"].as_str())
+                                    .or_else(|| v["question"].as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let expected = v["expected_output"]
+                                    .as_str()
+                                    .or_else(|| v["expected"].as_str())
+                                    .or_else(|| v["reference"].as_str())
+                                    .map(String::from);
+                                let actual = v["actual_output"]
+                                    .as_str()
+                                    .or_else(|| v["output"].as_str())
+                                    .or_else(|| v["response"].as_str())
+                                    .map(String::from);
+                                let check_val = v["check"]
+                                    .as_str()
+                                    .or_else(|| v["check_message"].as_str())
+                                    .or_else(|| v["pass_criteria"].as_str())
+                                    .map(String::from);
+                                let ctx = v["reference_context"]
+                                    .as_str()
+                                    .or_else(|| v["context"].as_str())
+                                    .map(String::from);
+                                json!({
+                                    "input": input,
+                                    "check": check_val,
+                                    "expected_output": expected,
+                                    "actual_output": actual,
+                                    "reference_context": ctx,
+                                    "trace_id": v.get("trace_id"),
+                                    "span_id": v.get("span_id"),
+                                    "harness": v.get("harness"),
+                                    "model": v.get("model"),
+                                    "metadata": v.get("metadata").cloned().unwrap_or_else(|| json!({})),
+                                })
+                            })
+                            .collect();
+
+                        let target_ds_id = if let Some(ds_id) = dataset_id {
+                            ds_id
+                        } else {
+                            let ds_name = name.unwrap_or_else(|| {
+                                path.file_stem()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "imported-dataset".to_string())
+                            });
+                            let created = client
+                                .call(
+                                    "eval.dataset.create",
+                                    json!({
+                                        "name": ds_name,
+                                        "description": description,
+                                        "source": "import",
+                                    }),
+                                )
+                                .await?;
+                            created["result"]["dataset"]["dataset_id"]
+                                .as_str()
+                                .ok_or_else(|| format!("failed to create dataset: {created}"))?
+                                .to_string()
+                        };
+
+                        let mut total_added = 0usize;
+                        let mut last_ds = json!({});
+                        for chunk in normalized.chunks(250) {
+                            let resp = client
+                                .call(
+                                    "eval.dataset.add_items",
+                                    json!({
+                                        "dataset_id": target_ds_id,
+                                        "items": chunk,
+                                    }),
+                                )
+                                .await?;
+                            total_added += resp["result"]["added"].as_u64().unwrap_or(0) as usize;
+                            last_ds = resp["result"]["dataset"].clone();
+                        }
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "dataset": last_ds,
+                                "imported_items": total_added,
+                            }))?
+                        );
+                    }
+                    EvalDatasetAction::Delete { dataset_id } => {
+                        let resp = client
+                            .call("eval.dataset.delete", json!({ "dataset_id": dataset_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+                EvalAction::Loop { action } => match action {
+                    EvalLoopAction::Start {
+                        dataset,
+                        dataset_version,
+                        run_mode,
+                        from_traces,
+                        name,
+                        harness,
+                        seat,
+                        query,
+                        rubric,
+                        mode,
+                        threshold,
+                        judge_harness,
+                        judge_model,
+                        subject_harness,
+                        subject_model,
+                        max_cost,
+                        concurrency,
+                        max_items,
+                        wait,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.run.start",
+                                json!({
+                                    "dataset_id": dataset,
+                                    "dataset_version": dataset_version,
+                                    "run_mode": run_mode,
+                                    "from_traces": from_traces,
+                                    "name": name,
+                                    "harness": harness,
+                                    "seat_id": seat,
+                                    "query": query,
+                                    "check_message": rubric,
+                                    "rubric": rubric,
+                                    "decision_mode": mode,
+                                    "pass_threshold": threshold,
+                                    "judge_harness": judge_harness,
+                                    "judge_model": judge_model,
+                                    "subject_harness": subject_harness,
+                                    "subject_model": subject_model,
+                                    "max_judge_cost_usd": max_cost,
+                                    "concurrency": concurrency,
+                                    "max_items": max_items,
+                                }),
+                            )
+                            .await?;
+                        if !wait {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        } else {
+                            let Some(run_id) = resp["result"]["eval_run"]["eval_run_id"]
+                                .as_str()
+                                .map(String::from)
+                            else {
+                                println!("{}", serde_json::to_string_pretty(&resp)?);
+                                return Ok(());
+                            };
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                                let cur = client
+                                    .call("eval.run.get", json!({ "eval_run_id": run_id }))
+                                    .await?;
+                                let st = cur["result"]["eval_run"]["status"]
+                                    .as_str()
+                                    .unwrap_or("running");
+                                if st != "running" && st != "queued" {
+                                    println!("{}", serde_json::to_string_pretty(&cur)?);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    EvalLoopAction::List { dataset, limit } => {
+                        let resp = client
+                            .call(
+                                "eval.run.list",
+                                json!({ "dataset_id": dataset, "limit": limit }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalLoopAction::Get { eval_run_id } => {
+                        let resp = client
+                            .call("eval.run.get", json!({ "eval_run_id": eval_run_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalLoopAction::Results {
+                        eval_run_id,
+                        decision,
+                        offset,
+                        limit,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.run.results",
+                                json!({
+                                    "eval_run_id": eval_run_id,
+                                    "decision": decision,
+                                    "offset": offset,
+                                    "limit": limit,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalLoopAction::Cancel { eval_run_id } => {
+                        let resp = client
+                            .call("eval.run.cancel", json!({ "eval_run_id": eval_run_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalLoopAction::Resume {
+                        eval_run_id,
+                        concurrency,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.run.resume",
+                                json!({ "eval_run_id": eval_run_id, "concurrency": concurrency }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalLoopAction::Compare {
+                        baseline_run_id,
+                        candidate_run_id,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.run.compare",
+                                json!({
+                                    "baseline_run_id": baseline_run_id,
+                                    "candidate_run_id": candidate_run_id,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+                EvalAction::Target { action } => match action {
+                    EvalTargetAction::Create {
+                        name,
+                        check_message,
+                        target_id,
+                        scope,
+                        harness,
+                        seat,
+                        model,
+                        query,
+                        mode,
+                        threshold,
+                        sampling_rate,
+                        flag_on,
+                        judge_harness,
+                        judge_model,
+                        disabled,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.target.create",
+                                json!({
+                                    "target_id": target_id,
+                                    "name": name,
+                                    "enabled": !disabled,
+                                    "scope": scope,
+                                    "harness_filter": harness,
+                                    "seat_filter": seat,
+                                    "model_filter": model,
+                                    "query_filter": query,
+                                    "check_message": check_message,
+                                    "decision_mode": mode,
+                                    "pass_threshold": threshold,
+                                    "sampling_rate": sampling_rate,
+                                    "flag_on": flag_on,
+                                    "judge_harness": judge_harness,
+                                    "judge_model": judge_model,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalTargetAction::List { enabled_only } => {
+                        let resp = client
+                            .call("eval.target.list", json!({ "enabled_only": enabled_only }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalTargetAction::Get { target_id } => {
+                        let resp = client
+                            .call("eval.target.get", json!({ "target_id": target_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalTargetAction::Enable { target_id } => {
+                        let resp = client
+                            .call(
+                                "eval.target.toggle",
+                                json!({ "target_id": target_id, "enabled": true }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalTargetAction::Disable { target_id } => {
+                        let resp = client
+                            .call(
+                                "eval.target.toggle",
+                                json!({ "target_id": target_id, "enabled": false }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalTargetAction::Delete { target_id } => {
+                        let resp = client
+                            .call("eval.target.delete", json!({ "target_id": target_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+                EvalAction::Flag { action } => match action {
+                    EvalFlagAction::List {
+                        source,
+                        target_id,
+                        eval_run_id,
+                        unacknowledged,
+                        offset,
+                        limit,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.flag.list",
+                                json!({
+                                    "source": source,
+                                    "target_id": target_id,
+                                    "eval_run_id": eval_run_id,
+                                    "acknowledged": if unacknowledged { Some(false) } else { None::<bool> },
+                                    "offset": offset,
+                                    "limit": limit,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalFlagAction::Get { flag_id } => {
+                        let resp = client
+                            .call("eval.flag.get", json!({ "flag_id": flag_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalFlagAction::Resolve {
+                        flag_id,
+                        note,
+                        reopen,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.flag.resolve",
+                                json!({
+                                    "flag_id": flag_id,
+                                    "acknowledged": !reopen,
+                                    "resolution_note": note,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalFlagAction::Delete { flag_id } => {
+                        let resp = client
+                            .call("eval.flag.delete", json!({ "flag_id": flag_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalFlagAction::ToDataset {
+                        flag_ids,
+                        target_id,
+                        eval_run_id,
+                        dataset_id,
+                        name,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.flag.to_dataset",
+                                json!({
+                                    "flag_ids": if flag_ids.is_empty() { None } else { Some(flag_ids) },
+                                    "target_id": target_id,
+                                    "eval_run_id": eval_run_id,
+                                    "dataset_id": dataset_id,
+                                    "name": name,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+                EvalAction::ScoreConfig { action } => match action {
+                    EvalScoreConfigAction::Create {
+                        name,
+                        data_type,
+                        min,
+                        max,
+                        description,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.score_config.create",
+                                json!({
+                                    "name": name,
+                                    "data_type": data_type,
+                                    "min_value": min,
+                                    "max_value": max,
+                                    "description": description,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalScoreConfigAction::List { include_archived } => {
+                        let resp = client
+                            .call(
+                                "eval.score_config.list",
+                                json!({ "include_archived": include_archived }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalScoreConfigAction::Archive {
+                        config_id,
+                        unarchive,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.score_config.archive",
+                                json!({ "config_id": config_id, "archived": !unarchive }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+                EvalAction::Score { action } => match action {
+                    EvalScoreAction::Upsert {
+                        name,
+                        trace_id,
+                        span_id,
+                        session_id,
+                        run_id,
+                        item_id,
+                        value,
+                        string_value,
+                        data_type,
+                        source,
+                        config_id,
+                        comment,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.score.upsert",
+                                json!({
+                                    "name": name,
+                                    "trace_id": trace_id,
+                                    "span_id": span_id,
+                                    "session_id": session_id,
+                                    "dataset_run_id": run_id,
+                                    "dataset_run_item_id": item_id,
+                                    "value": value,
+                                    "string_value": string_value,
+                                    "data_type": data_type,
+                                    "source": source,
+                                    "config_id": config_id,
+                                    "comment": comment,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalScoreAction::List {
+                        trace_id,
+                        run_id,
+                        machine_id,
+                        name,
+                        source,
+                        limit,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.score.list",
+                                json!({
+                                    "trace_id": trace_id,
+                                    "dataset_run_id": run_id,
+                                    "machine_id": machine_id,
+                                    "name": name,
+                                    "source": source,
+                                    "limit": limit,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalScoreAction::Delete { score_id } => {
+                        let resp = client
+                            .call("eval.score.delete", json!({ "score_id": score_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalScoreAction::Stats {
+                        trace_id,
+                        run_id,
+                        name,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.score.stats",
+                                json!({
+                                    "trace_id": trace_id,
+                                    "dataset_run_id": run_id,
+                                    "name": name,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+                EvalAction::Template { action } => match action {
+                    EvalTemplateAction::Create {
+                        name,
+                        kind,
+                        prompt,
+                        score_config_id,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.template.create",
+                                json!({
+                                    "name": name,
+                                    "kind": kind,
+                                    "prompt": prompt,
+                                    "score_config_id": score_config_id,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalTemplateAction::List { name, kind } => {
+                        let resp = client
+                            .call("eval.template.list", json!({ "name": name, "kind": kind }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalTemplateAction::Get { template_id } => {
+                        let resp = client
+                            .call("eval.template.get", json!({ "template_id": template_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+                EvalAction::Job { action } => match action {
+                    EvalJobAction::Create {
+                        name,
+                        check_message,
+                        template_id,
+                        harness,
+                        seat,
+                        sampling,
+                        delay_ms,
+                        queue_id_on_flag,
+                        inactive,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.job.create",
+                                json!({
+                                    "name": name,
+                                    "check_message": check_message,
+                                    "template_id": template_id,
+                                    "filter": {
+                                        "harness": harness,
+                                        "seat_id": seat,
+                                    },
+                                    "sampling": sampling,
+                                    "delay_ms": delay_ms,
+                                    "queue_id_on_flag": queue_id_on_flag,
+                                    "status": if inactive { "INACTIVE" } else { "ACTIVE" },
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalJobAction::List { active_only } => {
+                        let resp = client
+                            .call("eval.job.list", json!({ "active_only": active_only }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalJobAction::Delete { job_id } => {
+                        let resp = client
+                            .call("eval.job.delete", json!({ "job_id": job_id }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalJobAction::Executions {
+                        job_id,
+                        status,
+                        limit,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.job.executions",
+                                json!({ "job_id": job_id, "status": status, "limit": limit }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+                EvalAction::Queue { action } => match action {
+                    EvalQueueAction::Create { name, description } => {
+                        let resp = client
+                            .call(
+                                "eval.queue.create",
+                                json!({ "name": name, "description": description }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalQueueAction::List => {
+                        let resp = client.call("eval.queue.list", json!({})).await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalQueueAction::Enqueue {
+                        queue_id,
+                        object_id,
+                        object_type,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.queue.enqueue",
+                                json!({
+                                    "queue_id": queue_id,
+                                    "object_type": object_type,
+                                    "object_id": object_id,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalQueueAction::Items {
+                        queue_id,
+                        status,
+                        limit,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.queue.items",
+                                json!({ "queue_id": queue_id, "status": status, "limit": limit }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    EvalQueueAction::Complete {
+                        queue_id,
+                        queue_item_id,
+                        promote_to_dataset,
+                    } => {
+                        let resp = client
+                            .call(
+                                "eval.queue.complete",
+                                json!({
+                                    "queue_id": queue_id,
+                                    "queue_item_id": queue_item_id,
+                                    "promote_to_dataset_id": promote_to_dataset,
+                                }),
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+            }
+        }
+        Commands::Queue { action } => {
+            let remote_machine = cli
+                .machine
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+                .map(String::from);
+            let web_port = cli.web_port;
+            let default_worker = std::env::var("LATTICE_SEAT_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("LATTICE_WORKER_ID")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| {
+                    let host = std::env::var("HOSTNAME")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "local".to_string());
+                    format!("cli-{host}")
+                });
+
+            match action {
+                QueueAction::Create {
+                    name,
+                    description,
+                    max_attempts,
+                    visibility_timeout_ms,
+                    backoff_base_ms,
+                    backoff_max_ms,
+                    max_depth,
+                    ttl_ms,
+                    completed_retention_ms,
+                    idempotency_ttl_ms,
+                    dlq,
+                    dlq_alert,
+                    namespace,
+                    control_only,
+                } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.create",
+                        json!({
+                            "name": name,
+                            "description": description,
+                            "default_max_attempts": max_attempts,
+                            "default_visibility_timeout_ms": visibility_timeout_ms,
+                            "backoff_base_ms": backoff_base_ms,
+                            "backoff_max_ms": backoff_max_ms,
+                            "max_depth": max_depth,
+                            "default_ttl_ms": ttl_ms,
+                            "completed_retention_ms": completed_retention_ms,
+                            "idempotency_ttl_ms": idempotency_ttl_ms,
+                            "dead_letter_queue": dlq,
+                            "dlq_alert_target": dlq_alert,
+                            "namespace": namespace,
+                            "control_only": if control_only { Some(true) } else { None },
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::List => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.list",
+                        json!({}),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Overview {
+                    machines,
+                    timeout_ms,
+                } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.overview",
+                        json!({
+                            "target_machines": if machines.is_empty() { None } else { Some(machines) },
+                            "timeout_ms": timeout_ms,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Stats { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.stats",
+                        json!({ "queue": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Pause { name, lane } => {
+                    let mut params = json!({ "queue": name });
+                    if let Some(l) = lane
+                        && let Some(obj) = params.as_object_mut()
+                    {
+                        obj.insert("lane".into(), json!(l));
+                    }
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.pause",
+                        params,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Resume { name, lane } => {
+                    let mut params = json!({ "queue": name });
+                    if let Some(l) = lane
+                        && let Some(obj) = params.as_object_mut()
+                    {
+                        obj.insert("lane".into(), json!(l));
+                    }
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.resume",
+                        params,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Purge { name, status } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.purge",
+                        json!({ "queue": name, "status": status }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Delete { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.delete",
+                        json!({ "queue": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Push {
+                    queue,
+                    payload_pos,
+                    lane,
+                    job_type,
+                    payload,
+                    payload_file,
+                    priority,
+                    delay_ms,
+                    max_attempts,
+                    idempotency_key,
+                    ttl_ms,
+                    target_machine,
+                } => {
+                    let raw_payload = if let Some(fp) = payload_file {
+                        fs::read_to_string(fp)?
+                    } else if let Some(p) = payload.or(payload_pos) {
+                        p
+                    } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        let mut buf = String::new();
+                        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+                        buf
+                    } else {
+                        "{}".to_string()
+                    };
+                    let parsed_payload: Value = if raw_payload.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&raw_payload)
+                            .unwrap_or_else(|_| Value::String(raw_payload))
+                    };
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.push",
+                        json!({
+                            "queue": queue,
+                            "lane": lane,
+                            "job_type": job_type,
+                            "payload": parsed_payload,
+                            "priority": priority,
+                            "delay_ms": delay_ms,
+                            "ttl_ms": ttl_ms,
+                            "max_attempts": max_attempts,
+                            "idempotency_key": idempotency_key,
+                            "target_machine": target_machine,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Pull {
+                    queue,
+                    lanes,
+                    strategy,
+                    limit,
+                    worker,
+                    lease_ms,
+                    wait_ms,
+                } => {
+                    let clean_lanes: Vec<String> = lanes
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let mut pull_params = json!({
+                        "queue": queue,
+                        "limit": limit,
+                        "worker": worker.unwrap_or(default_worker),
+                        "lease_ms": lease_ms,
+                        "wait_ms": wait_ms,
+                        "strategy": strategy,
+                    });
+                    if !clean_lanes.is_empty()
+                        && let Some(obj) = pull_params.as_object_mut()
+                    {
+                        obj.insert("lanes".into(), json!(clean_lanes));
+                    }
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.pull",
+                        pull_params,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Heartbeat {
+                    job_id,
+                    queue,
+                    worker,
+                    extend_ms,
+                } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.heartbeat",
+                        json!({
+                            "job_id": job_id,
+                            "queue": queue,
+                            "worker": worker.unwrap_or(default_worker),
+                            "extend_ms": extend_ms,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Ack {
+                    job_id,
+                    queue,
+                    worker,
+                    result,
+                } => {
+                    let parsed_res = result.map(|r| {
+                        serde_json::from_str::<Value>(&r).unwrap_or_else(|_| Value::String(r))
+                    });
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.ack",
+                        json!({
+                            "job_id": job_id,
+                            "queue": queue,
+                            "worker": worker.unwrap_or(default_worker),
+                            "result": parsed_res,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Nack {
+                    job_id,
+                    queue,
+                    worker,
+                    error,
+                    retry_delay_ms,
+                    dead,
+                } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.nack",
+                        json!({
+                            "job_id": job_id,
+                            "queue": queue,
+                            "worker": worker.unwrap_or(default_worker),
+                            "error": error,
+                            "retry_delay_ms": retry_delay_ms,
+                            "dead": dead,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Jobs {
+                    queue,
+                    status,
+                    lane,
+                    offset,
+                    limit,
+                } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.job.list",
+                        json!({
+                            "queue": queue,
+                            "status": status,
+                            "lane": lane,
+                            "offset": offset,
+                            "limit": limit,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Job { job_id, queue } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "queue.job.get",
+                        json!({ "job_id": job_id, "queue": queue }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                QueueAction::Dlq { action } => match action {
+                    QueueDlqAction::List {
+                        queue,
+                        offset,
+                        limit,
+                    } => {
+                        let resp = call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "queue.dlq.list",
+                            json!({ "queue": queue, "offset": offset, "limit": limit }),
+                        )
+                        .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    QueueDlqAction::Replay { queue, job_id } => {
+                        let resp = call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "queue.dlq.replay",
+                            json!({ "queue": queue, "job_id": job_id }),
+                        )
+                        .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+                QueueAction::Work {
+                    queue,
+                    extra_queues,
+                    lanes,
+                    strategy,
+                    exec_cmd,
+                    to_agent,
+                    to_adapter,
+                    to_queue,
+                    prompt_template,
+                    from_machine,
+                    concurrency,
+                    worker,
+                    lease_ms,
+                    wait_ms,
+                    once,
+                } => {
+                    if exec_cmd.is_none()
+                        && to_agent.is_none()
+                        && to_adapter.is_none()
+                        && to_queue.is_none()
+                    {
+                        return Err(
+                            "queue work requires one of --exec <cmd>, --to-agent <seat>, --to-adapter <name>, or --to-queue <queue>"
+                                .into(),
+                        );
+                    }
+                    let mut queues: Vec<String> = Vec::new();
+                    for raw_q in queue.into_iter().chain(extra_queues.into_iter()) {
+                        let t = raw_q.trim();
+                        if !t.is_empty() && !queues.iter().any(|x| x == t) {
+                            queues.push(t.to_string());
+                        }
+                    }
+                    if queues.is_empty() {
+                        return Err(
+                            "queue work requires at least one queue name (positional or --queue <name>)"
+                                .into(),
+                        );
+                    }
+                    let mut clean_lanes: Vec<String> = Vec::new();
+                    for raw_l in lanes {
+                        let t = raw_l.trim();
+                        if !t.is_empty() && !clean_lanes.iter().any(|x| x == t) {
+                            clean_lanes.push(t.to_string());
+                        }
+                    }
+
+                    let worker_id = worker.unwrap_or(default_worker);
+                    let source_machine = from_machine
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+                        .map(String::from)
+                        .or_else(|| remote_machine.clone());
+                    let max_conc = concurrency.clamp(1, 32);
+                    let hb_interval = std::time::Duration::from_millis((lease_ms / 2).max(1_000));
+                    let mut queue_cursor: usize = 0;
+
+                    loop {
+                        let mut jobs: Vec<Value> = Vec::new();
+                        if queues.len() == 1 {
+                            let mut pull_params = json!({
+                                "queue": queues[0],
+                                "limit": max_conc,
+                                "worker": worker_id,
+                                "lease_ms": lease_ms,
+                                "wait_ms": wait_ms,
+                                "strategy": strategy,
+                            });
+                            if !clean_lanes.is_empty()
+                                && let Some(obj) = pull_params.as_object_mut()
+                            {
+                                obj.insert("lanes".into(), json!(clean_lanes));
+                            }
+                            let pull_resp = call_daemon_or_remote_rpc(
+                                &runtime_dir,
+                                source_machine.as_deref(),
+                                web_port,
+                                "queue.pull",
+                                pull_params,
+                            )
+                            .await?;
+                            jobs = pull_resp["result"]["jobs"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default();
+                        } else {
+                            let q_count = queues.len();
+                            for offset in 0..q_count {
+                                if jobs.len() >= max_conc {
+                                    break;
+                                }
+                                let idx = (queue_cursor + offset) % q_count;
+                                let remaining = max_conc - jobs.len();
+                                let mut pull_params = json!({
+                                    "queue": queues[idx],
+                                    "limit": remaining,
+                                    "worker": worker_id,
+                                    "lease_ms": lease_ms,
+                                    "wait_ms": 0,
+                                    "strategy": strategy,
+                                });
+                                if !clean_lanes.is_empty()
+                                    && let Some(obj) = pull_params.as_object_mut()
+                                {
+                                    obj.insert("lanes".into(), json!(clean_lanes));
+                                }
+                                let pull_resp = call_daemon_or_remote_rpc(
+                                    &runtime_dir,
+                                    source_machine.as_deref(),
+                                    web_port,
+                                    "queue.pull",
+                                    pull_params,
+                                )
+                                .await?;
+                                if let Some(arr) = pull_resp["result"]["jobs"].as_array() {
+                                    jobs.extend(arr.iter().cloned());
+                                }
+                            }
+                            if strategy.eq_ignore_ascii_case("round_robin")
+                                || strategy.eq_ignore_ascii_case("round-robin")
+                            {
+                                queue_cursor = (queue_cursor + 1) % q_count;
+                            }
+                        }
+
+                        if jobs.is_empty() {
+                            if once {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&json!({ "processed": 0 }))?
+                                );
+                                break;
+                            }
+                            if queues.len() > 1 {
+                                let sleep_ms = if wait_ms == 0 {
+                                    250
+                                } else {
+                                    wait_ms.clamp(100, 1_000)
+                                };
+                                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                            }
+                            continue;
+                        }
+
+                        let mut join_set = tokio::task::JoinSet::new();
+                        for job in jobs {
+                            let rt_dir = runtime_dir.clone();
+                            let src_mach = source_machine.clone();
+                            let dst_mach = remote_machine.clone();
+                            let q_name = job["queue"]
+                                .as_str()
+                                .map(String::from)
+                                .unwrap_or_else(|| queues[0].clone());
+                            let w_id = worker_id.clone();
+                            let exec_c = exec_cmd.clone();
+                            let agent_t = to_agent.clone();
+                            let adapter_t = to_adapter.clone();
+                            let queue_t = to_queue.clone();
+                            let prompt_tpl = prompt_template.clone();
+
+                            join_set.spawn(async move {
+                                let jid = job["job_id"].as_str().unwrap_or("").to_string();
+                                let jtype = job["job_type"].as_str().unwrap_or("default").to_string();
+                                let jlane = job["lane"].as_str().unwrap_or("default").to_string();
+                                let attempts = job["attempts"].as_u64().unwrap_or(1);
+
+                                // Automatic background queue.heartbeat task so long-running jobs never lose lease
+                                let hb_rt = rt_dir.clone();
+                                let hb_mach = src_mach.clone();
+                                let hb_q = q_name.clone();
+                                let hb_jid = jid.clone();
+                                let hb_w = w_id.clone();
+                                let hb_handle = tokio::spawn(async move {
+                                    let mut ticker = tokio::time::interval(hb_interval);
+                                    ticker.tick().await; // skip immediate tick
+                                    loop {
+                                        ticker.tick().await;
+                                        let _ = call_daemon_or_remote_rpc(
+                                            &hb_rt,
+                                            hb_mach.as_deref(),
+                                            web_port,
+                                            "queue.heartbeat",
+                                            json!({
+                                                "job_id": hb_jid,
+                                                "queue": hb_q,
+                                                "worker": hb_w,
+                                                "extend_ms": lease_ms,
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                });
+
+                                let outcome: Result<Value, String> = async {
+                                    if let Some(ref cmd) = exec_c {
+                                        let mut child = tokio::process::Command::new("/usr/bin/bash")
+                                            .args(["-lc", cmd])
+                                            .env_remove("LATTICE_VAULT_MASTER_KEY")
+                                            .env_remove("LATTICE_CONTROL_TOKEN")
+                                            .env_remove("LATTICE_SEAT_TOKEN")
+                                            .env_remove("LATTICE_TAILCAT_SEED")
+                                            .env_remove("LATTICE_TAILCAT_PRIVATE_KEY")
+                                            .env_remove("LATTICE_TAILCAT_PSK")
+                                            .env_remove("LATTICE_TAILCAT_KEY_FILE")
+                                            .env_remove("LATTICE_EVAL_ALLOW_SANDBOX")
+                                            .env("LATTICE_JOB_ID", &jid)
+                                            .env("LATTICE_QUEUE", &q_name)
+                                            .env("LATTICE_JOB_LANE", &jlane)
+                                            .env("LATTICE_JOB_TYPE", &jtype)
+                                            .env("LATTICE_JOB_ATTEMPT", attempts.to_string())
+                                            .stdin(std::process::Stdio::piped())
+                                            .stdout(std::process::Stdio::piped())
+                                            .stderr(std::process::Stdio::piped())
+                                            .spawn()
+                                            .map_err(|e| format!("failed to spawn worker command: {e}"))?;
+                                        if let Some(mut stdin) = child.stdin.take() {
+                                            use tokio::io::AsyncWriteExt;
+                                            let job_str = serde_json::to_string(&job)
+                                                .map_err(|e| format!("serialize job failed: {e}"))?;
+                                            let _ = stdin.write_all(job_str.as_bytes()).await;
+                                            let _ = stdin.shutdown().await;
+                                        }
+                                        let output = child
+                                            .wait_with_output()
+                                            .await
+                                            .map_err(|e| format!("worker command wait failed: {e}"))?;
+                                        let stdout_raw =
+                                            String::from_utf8_lossy(&output.stdout).trim().to_string();
+                                        let stderr_raw =
+                                            String::from_utf8_lossy(&output.stderr).trim().to_string();
+                                        let stdout: String = stdout_raw.chars().take(512 * 1024).collect();
+                                        let stderr: String = stderr_raw.chars().take(4096).collect();
+                                        if output.status.success() {
+                                            let res_val = if stdout.is_empty() {
+                                                json!({ "ok": true })
+                                            } else {
+                                                serde_json::from_str::<Value>(&stdout)
+                                                    .unwrap_or_else(|_| Value::String(stdout))
+                                            };
+                                            Ok(res_val)
+                                        } else {
+                                            let err_msg = if !stderr.is_empty() {
+                                                stderr
+                                            } else if !stdout.is_empty() {
+                                                stdout.chars().take(4096).collect()
+                                            } else {
+                                                format!(
+                                                    "worker command exited {:?}",
+                                                    output.status.code()
+                                                )
+                                            };
+                                            Err(err_msg)
+                                        }
+                                    } else if let Some(ref seat) = agent_t {
+                                        let payload = job.get("payload").cloned().unwrap_or_else(|| json!({}));
+                                        let body_text = if let Some(ref tpl) = prompt_tpl {
+                                            render_simple_template(tpl, &payload, &job)
+                                        } else if let Some(s) = payload.as_str() {
+                                            s.to_string()
+                                        } else {
+                                            serde_json::to_string(&payload).unwrap_or_default()
+                                        };
+                                        let resp = call_daemon_or_remote_rpc(
+                                            &rt_dir,
+                                            dst_mach.as_deref(),
+                                            web_port,
+                                            "msg.send",
+                                            json!({
+                                                "to_seat": seat,
+                                                "from_seat": format!("queue-worker:{q_name}"),
+                                                "correlation_id": jid,
+                                                "text": body_text,
+                                                "payload": payload,
+                                                "deliver_when_idle": true,
+                                            }),
+                                        )
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                        if let Some(err) = resp.get("error") {
+                                            Err(err.to_string())
+                                        } else {
+                                            Ok(resp.get("result").cloned().unwrap_or(resp))
+                                        }
+                                    } else if let Some(ref adapter_name) = adapter_t {
+                                        let payload = job.get("payload").cloned().unwrap_or_else(|| json!({}));
+                                        let resp = call_daemon_or_remote_rpc(
+                                            &rt_dir,
+                                            dst_mach.as_deref(),
+                                            web_port,
+                                            "adapter.invoke",
+                                            json!({
+                                                "name": adapter_name,
+                                                "body": payload,
+                                            }),
+                                        )
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                        if let Some(err) = resp.get("error") {
+                                            Err(err.to_string())
+                                        } else {
+                                            Ok(resp.get("result").cloned().unwrap_or(resp))
+                                        }
+                                    } else if let Some(ref tq) = queue_t {
+                                        let payload = job.get("payload").cloned().unwrap_or_else(|| json!({}));
+                                        let (target_mach_opt, target_q_name) = split_peer_queue_target(tq);
+                                        let resp = call_daemon_or_remote_rpc(
+                                            &rt_dir,
+                                            dst_mach.as_deref(),
+                                            web_port,
+                                            "queue.push",
+                                            json!({
+                                                "queue": target_q_name,
+                                                "target_machine": target_mach_opt,
+                                                "job_type": jtype,
+                                                "payload": payload,
+                                                "idempotency_key": format!("fwd:{q_name}:{jid}"),
+                                            }),
+                                        )
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                        if let Some(err) = resp.get("error") {
+                                            Err(err.to_string())
+                                        } else {
+                                            Ok(resp.get("result").cloned().unwrap_or(resp))
+                                        }
+                                    } else {
+                                        Err("no worker target configured".to_string())
+                                    }
+                                }
+                                .await;
+
+                                hb_handle.abort();
+
+                                match outcome {
+                                    Ok(res_val) => call_daemon_or_remote_rpc(
+                                        &rt_dir,
+                                        src_mach.as_deref(),
+                                        web_port,
+                                        "queue.ack",
+                                        json!({
+                                            "job_id": jid,
+                                            "queue": q_name,
+                                            "worker": w_id,
+                                            "result": res_val,
+                                        }),
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                                    Err(err_msg) => call_daemon_or_remote_rpc(
+                                        &rt_dir,
+                                        src_mach.as_deref(),
+                                        web_port,
+                                        "queue.nack",
+                                        json!({
+                                            "job_id": jid,
+                                            "queue": q_name,
+                                            "worker": w_id,
+                                            "error": err_msg,
+                                        }),
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                                }
+                            });
+                        }
+
+                        while let Some(joined) = join_set.join_next().await {
+                            match joined {
+                                Ok(Ok(resp)) => {
+                                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                                }
+                                Ok(Err(e)) => {
+                                    eprintln!("worker job error: {e}");
+                                }
+                                Err(e) => {
+                                    eprintln!("worker task join error: {e}");
+                                }
+                            }
+                        }
+
+                        if once {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Vault { action } => {
+            let remote_machine = cli
+                .machine
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+                .map(String::from);
+            let web_port = cli.web_port;
+            match action {
+                VaultAction::Set {
+                    name,
+                    kind,
+                    value,
+                    file,
+                    env_var,
+                    description,
+                } => {
+                    let mut raw_bytes: Vec<u8> = if let Some(fp) = file {
+                        fs::read(fp)?
+                    } else if let Some(ev) = env_var {
+                        std::env::var(&ev)
+                            .map_err(|_| format!("environment variable '{ev}' is not set"))?
+                            .into_bytes()
+                    } else if let Some(v) = value {
+                        v.into_bytes()
+                    } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        let mut buf = Vec::new();
+                        std::io::Read::take(std::io::stdin(), 1024 * 1024 + 1)
+                            .read_to_end(&mut buf)?;
+                        if buf.len() > 1024 * 1024 {
+                            return Err("vault secret from stdin exceeds 1 MiB limit".into());
+                        }
+                        // Trim single trailing newline from `echo ... | lattice vault set` for non-PEM kinds
+                        if !matches!(kind.as_str(), "ca_cert" | "client_cert" | "client_key")
+                            && buf.ends_with(b"\n")
+                        {
+                            buf.pop();
+                            if buf.ends_with(b"\r") {
+                                buf.pop();
+                            }
+                        }
+                        buf
+                    } else {
+                        return Err(
+                            "provide secret via --file <path>, --env <VAR>, --value <str>, or piped stdin"
+                                .into(),
+                        );
+                    };
+                    let b64 = tui_clipboard::base64_encode(&raw_bytes);
+                    raw_bytes.fill(0);
+                    drop(raw_bytes);
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "vault.set",
+                        json!({
+                            "name": name,
+                            "kind": kind,
+                            "description": description,
+                            "value_b64": b64,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                VaultAction::List => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "vault.list",
+                        json!({}),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                VaultAction::Meta { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "vault.meta",
+                        json!({ "name": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                VaultAction::Delete { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "vault.delete",
+                        json!({ "name": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                VaultAction::Overview {
+                    machines,
+                    timeout_ms,
+                } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "vault.overview",
+                        json!({
+                            "target_machines": if machines.is_empty() { None } else { Some(machines) },
+                            "timeout_ms": timeout_ms,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+            }
+        }
+        Commands::Adapter { action } => {
+            let remote_machine = cli
+                .machine
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+                .map(String::from);
+            let web_port = cli.web_port;
+            let parse_kv_map = |pairs: Vec<String>| -> Result<Map<String, Value>, String> {
+                let mut m = Map::new();
+                for pair in pairs {
+                    let Some((k, v)) = pair.split_once('=') else {
+                        return Err(format!("expected KEY=VALUE, got '{pair}'"));
+                    };
+                    m.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                }
+                Ok(m)
             };
-            let resp = client
-                .call(
-                    "eval.run",
-                    json!({
-                        "bundle_id": bundle_id,
-                        "candidate_yaml": cand_yaml,
-                        "auto_apply": auto_apply,
-                    }),
-                )
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            match action {
+                ApiAdapterAction::Create {
+                    name,
+                    url,
+                    protocol,
+                    method,
+                    description,
+                    auth_kind,
+                    auth_secret,
+                    auth_header,
+                    auth_prefix,
+                    auth_user,
+                    headers,
+                    secret_headers,
+                    ca_cert,
+                    client_cert,
+                    client_key,
+                    content_type,
+                    graphql_query,
+                    graphql_operation,
+                    response_schema,
+                    extract_path,
+                    split_array,
+                    queue,
+                    job_type,
+                    idempotency_field,
+                    priority,
+                    timeout_ms,
+                    proto_fields,
+                    pagination_json,
+                    retry_json,
+                    redirect_json,
+                    filter_json,
+                    transform_json,
+                    routes_json,
+                    route_match_mode,
+                    allow_adapter_invoke,
+                    target_machine,
+                    allow_insecure_http,
+                } => {
+                    let hdr_map = parse_kv_map(headers)?;
+                    let sec_hdr_map = parse_kv_map(secret_headers)?;
+                    let mut proto_map = Map::new();
+                    for pair in proto_fields {
+                        let Some((tag_s, field_name)) = pair.split_once('=') else {
+                            return Err(format!(
+                                "invalid --proto-field '{pair}': expected tag=name (e.g. 1=id)"
+                            )
+                            .into());
+                        };
+                        let tag: u32 = tag_s.trim().parse().map_err(|_| {
+                            format!("invalid protobuf field tag '{tag_s}' in --proto-field '{pair}'")
+                        })?;
+                        let fname = field_name.trim();
+                        if fname.is_empty() {
+                            return Err(format!("empty field name in --proto-field '{pair}'").into());
+                        }
+                        proto_map.insert(tag.to_string(), Value::String(fname.to_string()));
+                    }
+                    let gql_q = match graphql_query {
+                        Some(ref s) if s.starts_with('@') => {
+                            Some(fs::read_to_string(&s[1..])?)
+                        }
+                        other => other,
+                    };
+                    let schema_val: Option<Value> = match response_schema {
+                        Some(ref s) if s.starts_with('@') => {
+                            Some(serde_json::from_str(&fs::read_to_string(&s[1..])?)?)
+                        }
+                        Some(s) => Some(serde_json::from_str(&s)?),
+                        None => None,
+                    };
+                    let parse_opt_json = |label: &str, raw: Option<String>| -> Result<Option<Value>, Box<dyn std::error::Error>> {
+                        match raw {
+                            Some(s) => {
+                                let v: Value = serde_json::from_str(&s)
+                                    .map_err(|e| format!("invalid {label}: {e}"))?;
+                                Ok(Some(v))
+                            }
+                            None => Ok(None),
+                        }
+                    };
+                    let pagination_val = parse_opt_json("--pagination-json", pagination_json)?;
+                    let retry_val = parse_opt_json("--retry-json", retry_json)?;
+                    let redirect_val = parse_opt_json("--redirect-json", redirect_json)?;
+                    let filter_val = parse_opt_json("--filter-json", filter_json)?;
+                    let transform_val = parse_opt_json("--transform-json", transform_json)?;
+                    let routes_val = parse_opt_json("--routes-json", routes_json)?;
+
+                    let mut payload = json!({
+                        "name": name,
+                        "description": description,
+                        "protocol": protocol,
+                        "method": method,
+                        "url": url,
+                        "headers": Value::Object(hdr_map),
+                        "header_secrets": Value::Object(sec_hdr_map),
+                        "auth": {
+                            "kind": auth_kind,
+                            "secret_name": auth_secret,
+                            "header_name": auth_header,
+                            "prefix": auth_prefix,
+                            "username": auth_user,
+                        },
+                        "tls": {
+                            "ca_cert_secret": ca_cert,
+                            "client_cert_secret": client_cert,
+                            "client_key_secret": client_key,
+                        },
+                        "proto_fields": Value::Object(proto_map),
+                        "pagination": pagination_val,
+                        "retry": retry_val,
+                        "redirect": redirect_val,
+                        "content_type": content_type,
+                        "graphql_query": gql_q,
+                        "graphql_operation": graphql_operation,
+                        "response_schema": schema_val,
+                        "extract_path": extract_path,
+                        "split_array": split_array,
+                        "filter": filter_val,
+                        "transform": transform_val,
+                        "target_queue": queue,
+                        "job_type": job_type,
+                        "idempotency_field": idempotency_field,
+                        "priority": priority,
+                        "allow_adapter_invoke": allow_adapter_invoke,
+                        "target_machine": target_machine,
+                        "timeout_ms": timeout_ms,
+                        "allow_insecure_http": allow_insecure_http,
+                    });
+                    if let Some(obj) = payload.as_object_mut() {
+                        if let Some(rv) = routes_val {
+                            obj.insert("routes".to_string(), rv);
+                        }
+                        if let Some(rmm) = route_match_mode {
+                            obj.insert("route_match_mode".to_string(), json!(rmm));
+                        }
+                    }
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "adapter.create",
+                        payload,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                ApiAdapterAction::List => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "adapter.list",
+                        json!({}),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                ApiAdapterAction::Get { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "adapter.get",
+                        json!({ "name": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                ApiAdapterAction::Delete { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "adapter.delete",
+                        json!({ "name": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                ApiAdapterAction::Overview {
+                    machines,
+                    timeout_ms,
+                } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "adapter.overview",
+                        json!({
+                            "target_machines": if machines.is_empty() { None } else { Some(machines) },
+                            "timeout_ms": timeout_ms,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                ApiAdapterAction::Call {
+                    name,
+                    vars,
+                    body,
+                    body_file,
+                    body_b64,
+                    queue,
+                    no_enqueue,
+                    use_cursor,
+                    cursor_scope,
+                } => {
+                    let var_map = parse_kv_map(vars)?;
+                    let body_val: Option<Value> = if let Some(fp) = body_file {
+                        let raw = fs::read_to_string(fp)?;
+                        Some(serde_json::from_str(&raw).unwrap_or(Value::String(raw)))
+                    } else if let Some(b) = body {
+                        Some(serde_json::from_str(&b).unwrap_or(Value::String(b)))
+                    } else {
+                        None
+                    };
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "adapter.invoke",
+                        json!({
+                            "name": name,
+                            "vars": Value::Object(var_map),
+                            "body": body_val,
+                            "body_b64": body_b64,
+                            "target_queue": queue,
+                            "skip_enqueue": no_enqueue,
+                            "use_cursor": use_cursor,
+                            "cursor_scope": cursor_scope,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                ApiAdapterAction::Cursor { action } => match action {
+                    ApiAdapterCursorAction::Get { name, scope } => {
+                        let resp = call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "adapter.cursor.get",
+                            json!({ "name": name, "scope": scope }),
+                        )
+                        .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    ApiAdapterCursorAction::Reset { name, scope } => {
+                        let resp = call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "adapter.cursor.reset",
+                            json!({ "name": name, "scope": scope }),
+                        )
+                        .await?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                },
+            }
+        }
+        Commands::Loop { action } => {
+            let remote_machine = normalize_remote_machine(cli.machine.as_deref());
+            let web_port = cli.web_port;
+            match action {
+                LoopAction::Create {
+                    name,
+                    kind,
+                    queue,
+                    lanes,
+                    lane_strategy,
+                    source_machine,
+                    adapter,
+                    watch_paths,
+                    patterns,
+                    target_seat,
+                    target_machine,
+                    interval_ms,
+                    cron,
+                    idle_grace_ms,
+                    max_ticks,
+                    concurrency,
+                    rate_limit_per_min,
+                    lease_ms,
+                    emit_initial,
+                    filter_json,
+                    transform_json,
+                    routes_json,
+                    route_match_mode,
+                    action_kind,
+                    action_seat,
+                    action_harness,
+                    action_model,
+                    action_prompt,
+                    action_adapter,
+                    action_queue,
+                    action_machine,
+                    action_bundle,
+                    output_queue,
+                    action_json,
+                    disabled,
+                    description,
+                } => {
+                    let filter_val: Option<Value> = match filter_json {
+                        Some(s) => Some(
+                            serde_json::from_str(&s)
+                                .map_err(|e| format!("invalid --filter-json: {e}"))?,
+                        ),
+                        None => None,
+                    };
+                    let transform_val: Option<Value> = match transform_json {
+                        Some(s) => Some(
+                            serde_json::from_str(&s)
+                                .map_err(|e| format!("invalid --transform-json: {e}"))?,
+                        ),
+                        None => None,
+                    };
+                    let routes_val: Option<Value> = match routes_json {
+                        Some(s) => Some(
+                            serde_json::from_str(&s)
+                                .map_err(|e| format!("invalid --routes-json: {e}"))?,
+                        ),
+                        None => None,
+                    };
+
+                    let mut source_extra = Map::new();
+                    let clean_lanes: Vec<String> = lanes
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !clean_lanes.is_empty() {
+                        source_extra.insert("lanes".to_string(), json!(clean_lanes));
+                    }
+                    if let Some(ls) = lane_strategy
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        source_extra.insert("lane_strategy".to_string(), json!(ls));
+                    }
+                    if let Some(sm) = source_machine {
+                        source_extra.insert("source_machine".to_string(), json!(sm));
+                    }
+                    if let Some(tm) = target_machine {
+                        source_extra.insert("target_machine".to_string(), json!(tm));
+                    }
+                    if let Some(lm) = lease_ms {
+                        source_extra.insert("lease_ms".to_string(), json!(lm));
+                    }
+                    if let Some(ig) = idle_grace_ms {
+                        source_extra.insert("idle_grace_ms".to_string(), json!(ig));
+                    }
+                    if emit_initial {
+                        source_extra.insert("emit_initial".to_string(), json!(true));
+                    }
+
+                    let source_obj = json!({
+                        "queue": queue,
+                        "adapter": adapter,
+                        "watch_paths": watch_paths,
+                        "watch_globs": patterns,
+                        "watch_target": target_seat,
+                        "filter": filter_val,
+                        "transform": transform_val,
+                        "extra": Value::Object(source_extra),
+                    });
+
+                    let mut action_map: Map<String, Value> = if let Some(ref aj) = action_json {
+                        let parsed: Value = serde_json::from_str(aj)
+                            .map_err(|e| format!("invalid --action-json: {e}"))?;
+                        parsed
+                            .as_object()
+                            .cloned()
+                            .ok_or("--action-json must be a JSON object")?
+                    } else {
+                        Map::new()
+                    };
+
+                    if let Some(ak) = action_kind {
+                        let norm = match ak.trim().to_ascii_lowercase().as_str() {
+                            "enqueue" => "queue_push".to_string(),
+                            "send_agent_msg" => "agent_message".to_string(),
+                            "adapter" => "adapter_invoke".to_string(),
+                            "start_bundle" => "bundle_run".to_string(),
+                            other => other.to_string(),
+                        };
+                        action_map.insert("kind".to_string(), json!(norm));
+                    }
+                    if let Some(seat) = action_seat {
+                        action_map.insert("agent_target".to_string(), json!(seat));
+                    }
+                    if let Some(prompt) = action_prompt {
+                        action_map.insert("message_template".to_string(), json!(prompt));
+                    }
+                    if let Some(ad) = action_adapter {
+                        action_map.insert("adapter".to_string(), json!(ad));
+                    }
+                    if let Some(aq) = action_queue {
+                        action_map.insert("target_queue".to_string(), json!(aq));
+                    }
+                    if let Some(am) = action_machine {
+                        action_map.insert("agent_machine".to_string(), json!(am));
+                    }
+                    if let Some(ab) = action_bundle {
+                        action_map.insert("bundle_id".to_string(), json!(ab));
+                    }
+                    if let Some(rv) = routes_val {
+                        action_map.insert("routes".to_string(), rv);
+                    }
+                    if let Some(rmm) = route_match_mode {
+                        action_map.insert("route_match_mode".to_string(), json!(rmm));
+                    }
+
+                    let mut action_extra = action_map
+                        .get("extra")
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(h) = action_harness {
+                        action_extra.insert("harness".to_string(), json!(h));
+                    }
+                    if let Some(m) = action_model {
+                        action_extra.insert("model".to_string(), json!(m));
+                    }
+                    if let Some(oq) = output_queue {
+                        action_extra.insert("output_queue".to_string(), json!(oq));
+                    }
+                    if let Some(ig) = idle_grace_ms {
+                        action_extra.insert("idle_grace_ms".to_string(), json!(ig));
+                    }
+                    if !action_extra.is_empty() {
+                        action_map.insert("extra".to_string(), Value::Object(action_extra));
+                    }
+
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "loop.create",
+                        json!({
+                            "name": name,
+                            "description": description,
+                            "kind": kind,
+                            "enabled": !disabled,
+                            "interval_ms": interval_ms,
+                            "cron_expr": cron,
+                            "max_concurrency": concurrency,
+                            "rate_limit_per_min": rate_limit_per_min,
+                            "max_iterations": max_ticks,
+                            "source": source_obj,
+                            "action": Value::Object(action_map),
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                LoopAction::List {
+                    enabled_only,
+                    kind,
+                    all_machines,
+                } => {
+                    let resp = if all_machines {
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "loop.overview",
+                            json!({}),
+                        )
+                        .await?
+                    } else {
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "loop.list",
+                            json!({
+                                "enabled_only": enabled_only,
+                                "kind": kind,
+                            }),
+                        )
+                        .await?
+                    };
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                LoopAction::Get { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "loop.get",
+                        json!({ "name": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                LoopAction::Pause { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "loop.pause",
+                        json!({ "name": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                LoopAction::Resume { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "loop.resume",
+                        json!({ "name": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                LoopAction::Delete { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "loop.delete",
+                        json!({ "name": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                LoopAction::Run { name, dry_run } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "loop.run_now",
+                        json!({ "name": name, "dry_run": dry_run }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                LoopAction::Logs { name, limit } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "loop.logs",
+                        json!({ "name": name, "limit": limit }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                LoopAction::Status => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "loop.status",
+                        json!({}),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+            }
+        }
+        Commands::Webhook { action } => {
+            let remote_machine = normalize_remote_machine(cli.machine.as_deref());
+            let web_port = cli.web_port;
+            match action {
+                WebhookAction::Create {
+                    slug,
+                    target_queue,
+                    target_machine,
+                    auth_mode,
+                    secret_ref,
+                    hmac_format,
+                    signature_header,
+                    replay_header,
+                    max_skew_secs,
+                    extract_path,
+                    split_array,
+                    payload_schema_file,
+                    payload_schema_json,
+                    filter_json,
+                    transform_json,
+                    routes_json,
+                    idempotency_template,
+                    expose_via_hub,
+                    allow_unauthenticated_remote,
+                    disabled,
+                    description,
+                } => {
+                    let effective_target_queue = match (target_machine, target_queue) {
+                        (Some(tm), Some(tq)) if !tm.trim().is_empty() && !tq.contains(':') => {
+                            Some(format!("{}:{}", tm.trim(), tq.trim()))
+                        }
+                        (_, tq) => tq,
+                    };
+                    let payload_schema: Option<Value> = if let Some(fp) = payload_schema_file {
+                        Some(serde_json::from_str(&fs::read_to_string(fp)?)?)
+                    } else if let Some(s) = payload_schema_json {
+                        Some(serde_json::from_str(&s)?)
+                    } else {
+                        None
+                    };
+                    let filter_val: Option<Value> = match filter_json {
+                        Some(s) => Some(
+                            serde_json::from_str(&s)
+                                .map_err(|e| format!("invalid --filter-json: {e}"))?,
+                        ),
+                        None => None,
+                    };
+                    let transform_val: Option<Value> = match transform_json {
+                        Some(s) => Some(
+                            serde_json::from_str(&s)
+                                .map_err(|e| format!("invalid --transform-json: {e}"))?,
+                        ),
+                        None => None,
+                    };
+                    let routes_val: Option<Value> = match routes_json {
+                        Some(s) => Some(
+                            serde_json::from_str(&s)
+                                .map_err(|e| format!("invalid --routes-json: {e}"))?,
+                        ),
+                        None => None,
+                    };
+                    let idem_field = idempotency_template.map(|t| {
+                        let tr = t.trim();
+                        if let Some(inner) = tr.strip_prefix("{{").and_then(|s| s.strip_suffix("}}"))
+                        {
+                            inner.trim().to_string()
+                        } else {
+                            tr.to_string()
+                        }
+                    });
+                    let mut payload = json!({
+                        "slug": slug,
+                        "description": description,
+                        "enabled": !disabled,
+                        "auth_mode": auth_mode,
+                        "auth_format": hmac_format,
+                        "secret_name": secret_ref,
+                        "signature_header": signature_header,
+                        "delivery_id_header": replay_header,
+                        "max_skew_secs": max_skew_secs,
+                        "extract_path": extract_path,
+                        "split_array": split_array,
+                        "payload_schema": payload_schema,
+                        "filter": filter_val,
+                        "transform": transform_val,
+                        "target_queue": effective_target_queue,
+                        "idempotency_field": idem_field,
+                        "expose_via_hub": expose_via_hub,
+                        "allow_unauthenticated_remote": allow_unauthenticated_remote,
+                    });
+                    if let Some(rv) = routes_val
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("routes".to_string(), rv);
+                    }
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "webhook.create",
+                        payload,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                WebhookAction::List { all_machines } => {
+                    let method = if all_machines {
+                        "webhook.overview"
+                    } else {
+                        "webhook.list"
+                    };
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        method,
+                        json!({}),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                WebhookAction::Get { slug } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "webhook.get",
+                        json!({ "slug": slug }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                WebhookAction::Delete { slug } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "webhook.delete",
+                        json!({ "slug": slug }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                WebhookAction::Test {
+                    slug,
+                    payload,
+                    payload_file,
+                    headers,
+                    dry_run,
+                } => {
+                    let raw_payload = if let Some(fp) = payload_file {
+                        fs::read_to_string(fp)?
+                    } else if let Some(p) = payload {
+                        p
+                    } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        let mut buf = String::new();
+                        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+                        buf
+                    } else {
+                        "{}".to_string()
+                    };
+                    let parsed_payload: Value = if raw_payload.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&raw_payload)
+                            .unwrap_or_else(|_| Value::String(raw_payload))
+                    };
+                    let mut hdr_map = Map::new();
+                    for h in headers {
+                        let split = h.split_once(':').or_else(|| h.split_once('='));
+                        let Some((k, v)) = split else {
+                            return Err(format!(
+                                "invalid --header '{h}': expected Key:Value or Key=Value"
+                            )
+                            .into());
+                        };
+                        hdr_map.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                    }
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "webhook.test",
+                        json!({
+                            "slug": slug,
+                            "payload": parsed_payload,
+                            "headers": Value::Object(hdr_map),
+                            "dry_run": dry_run,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                WebhookAction::Status => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "webhook.status",
+                        json!({}),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+            }
+        }
+        Commands::Flow { action } => {
+            let remote_machine = normalize_remote_machine(cli.machine.as_deref());
+            let web_port = cli.web_port;
+            match action {
+                FlowAction::Apply { file, dry_run } => {
+                    let raw = if file == "-" {
+                        let mut buf = Vec::new();
+                        std::io::Read::take(std::io::stdin(), 5 * 1024 * 1024 + 1)
+                            .read_to_end(&mut buf)?;
+                        if buf.len() > 5 * 1024 * 1024 {
+                            return Err("flow manifest from stdin exceeded 5 MiB limit".into());
+                        }
+                        String::from_utf8(buf)?
+                    } else {
+                        fs::read_to_string(&file)?
+                    };
+                    let trimmed = raw.trim_start();
+                    let is_json = (file.to_ascii_lowercase().ends_with(".json")
+                        || trimmed.starts_with('{'))
+                        && serde_json::from_str::<Value>(&raw).is_ok();
+                    let params = if is_json {
+                        json!({ "manifest_json": raw, "dry_run": dry_run })
+                    } else {
+                        json!({ "manifest_yaml": raw, "dry_run": dry_run })
+                    };
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "flow.apply",
+                        params,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                FlowAction::List { all_machines } => {
+                    let method = if all_machines {
+                        "flow.overview"
+                    } else {
+                        "flow.list"
+                    };
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        method,
+                        json!({}),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                FlowAction::Get { name } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "flow.get",
+                        json!({ "name": name }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                FlowAction::Delete { name, cascade } => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "flow.delete",
+                        json!({ "name": name, "cascade": cascade }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+            }
+        }
+        Commands::Msg { action } => {
+            let remote_machine = normalize_remote_machine(cli.machine.as_deref());
+            let web_port = cli.web_port;
+            match action {
+                MsgAction::Send {
+                    to_seat,
+                    body,
+                    body_flag,
+                    to_machine,
+                    from,
+                    correlation_id,
+                    reply_to,
+                    priority,
+                    ttl_ms,
+                    no_wait_idle,
+                } => {
+                    let raw_body = if let Some(b) = body.or(body_flag) {
+                        b
+                    } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        let mut buf = String::new();
+                        std::io::Read::take(std::io::stdin(), 1024 * 1024 + 1)
+                            .read_to_string(&mut buf)?;
+                        if buf.len() > 1024 * 1024 {
+                            return Err("message body from stdin exceeded 1 MiB limit".into());
+                        }
+                        buf.trim_end_matches(['\r', '\n']).to_string()
+                    } else {
+                        return Err(
+                            "msg send requires a message body argument, --body <text>, or piped stdin"
+                                .into(),
+                        );
+                    };
+                    let body_val = match serde_json::from_str::<Value>(&raw_body) {
+                        Ok(v @ Value::Object(_)) | Ok(v @ Value::Array(_)) => v,
+                        _ => Value::String(raw_body),
+                    };
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "msg.send",
+                        json!({
+                            "to_seat": to_seat,
+                            "to_machine": to_machine,
+                            "from_seat": from,
+                            "body": body_val,
+                            "correlation_id": correlation_id,
+                            "reply_to": reply_to,
+                            "priority": priority,
+                            "ttl_ms": ttl_ms,
+                            "require_idle": !no_wait_idle,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                MsgAction::Inbox {
+                    seat,
+                    status,
+                    limit,
+                } => {
+                    let eff_seat = seat
+                        .or_else(|| {
+                            std::env::var("LATTICE_SEAT_ID")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    let eff_status = status.filter(|s| !s.eq_ignore_ascii_case("all"));
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "msg.inbox",
+                        json!({
+                            "seat_id": eff_seat,
+                            "status": eff_status,
+                            "limit": limit,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                MsgAction::Ack {
+                    msg_id,
+                    seat,
+                    result,
+                } => {
+                    let parsed_res = result.map(|r| {
+                        serde_json::from_str::<Value>(&r).unwrap_or_else(|_| Value::String(r))
+                    });
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "msg.ack",
+                        json!({
+                            "msg_id": msg_id,
+                            "seat_id": seat,
+                            "result": parsed_res,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                MsgAction::Reply {
+                    in_reply_to,
+                    body,
+                    from,
+                } => {
+                    let body_val = match serde_json::from_str::<Value>(&body) {
+                        Ok(v @ Value::Object(_)) | Ok(v @ Value::Array(_)) => v,
+                        _ => Value::String(body),
+                    };
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "msg.reply",
+                        json!({
+                            "in_reply_to": in_reply_to,
+                            "body": body_val,
+                            "from_seat": from,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                MsgAction::List {
+                    correlation_id,
+                    seat,
+                    status,
+                    limit,
+                    all_machines,
+                } => {
+                    let resp = if all_machines {
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "msg.overview",
+                            json!({}),
+                        )
+                        .await?
+                    } else {
+                        let eff_status = status.filter(|s| !s.eq_ignore_ascii_case("all"));
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "msg.list",
+                            json!({
+                                "correlation_id": correlation_id,
+                                "seat_id": seat,
+                                "status": eff_status,
+                                "limit": limit,
+                            }),
+                        )
+                        .await?
+                    };
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+            }
+        }
+        Commands::Tls { action } => {
+            let remote_machine = normalize_remote_machine(cli.machine.as_deref());
+            let web_port = cli.web_port;
+            match action {
+                TlsAction::Init {
+                    dir,
+                    alg,
+                    days,
+                    sans,
+                    force,
+                } => {
+                    let tls_dir = dir.unwrap_or_else(lattice_ipc::tls::default_tls_dir);
+                    let out = run_tls_init(&tls_dir, &alg, days, &sans, force)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        println!("Initialized Lattice TLS 1.3 mTLS PKI in {}", tls_dir.display());
+                        println!(
+                            "  CA     : {}",
+                            out["ca_fingerprint_sha256"].as_str().unwrap_or("")
+                        );
+                        println!(
+                            "  daemon : {}",
+                            out["daemon_fingerprint_sha256"].as_str().unwrap_or("")
+                        );
+                        println!(
+                            "  ui/hub : {}",
+                            out["ui_fingerprint_sha256"].as_str().unwrap_or("")
+                        );
+                        println!(
+                            "  cli    : {}",
+                            out["cli_fingerprint_sha256"].as_str().unwrap_or("")
+                        );
+                        println!("  note   : private keys written with mode 0600 (never printed)");
+                    }
+                }
+                TlsAction::Issue {
+                    role_pos,
+                    role_flag,
+                    name,
+                    dir,
+                    out_dir,
+                    sans,
+                    alg,
+                    days,
+                    force,
+                } => {
+                    let raw_role = role_pos
+                        .or(role_flag)
+                        .ok_or("tls issue requires a role: daemon | hub | cli | peer")?;
+                    let ca_dir = dir.unwrap_or_else(lattice_ipc::tls::default_tls_dir);
+                    let dest_dir = out_dir.unwrap_or_else(|| ca_dir.clone());
+                    let out = run_tls_issue(
+                        &ca_dir,
+                        &dest_dir,
+                        &raw_role,
+                        name.as_deref(),
+                        &sans,
+                        &alg,
+                        days,
+                        force,
+                    )?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        println!(
+                            "Issued {} certificate '{}' -> {}",
+                            out["role"].as_str().unwrap_or(""),
+                            out["subject_cn"].as_str().unwrap_or(""),
+                            out["cert_path"].as_str().unwrap_or("")
+                        );
+                        println!(
+                            "  sha256    : {}",
+                            out["fingerprint_sha256"].as_str().unwrap_or("")
+                        );
+                        println!(
+                            "  not_after : {}",
+                            out["not_after_rfc3339"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                TlsAction::Import {
+                    ca,
+                    cert,
+                    key,
+                    dir,
+                    role,
+                    to_vault,
+                } => {
+                    let tls_dir = dir.unwrap_or_else(lattice_ipc::tls::default_tls_dir);
+                    let (cert_role, stem) = parse_tls_role(&role)?;
+                    let ca_pem = read_regular_file_no_symlink(&ca)?;
+                    let cert_pem = read_regular_file_no_symlink(&cert)?;
+                    let key_bytes = ZeroizingBytes(read_regular_file_bytes_no_symlink(&key)?);
+                    let key_pem = ZeroizingString::new(
+                        std::str::from_utf8(key_bytes.as_slice())
+                            .map_err(|_| "private key file is not valid UTF-8 PEM")?
+                            .to_string(),
+                    );
+                    let meta = lattice_ipc::x509::validate_mtls_bundle(
+                        &ca_pem,
+                        &cert_pem,
+                        key_pem.as_str(),
+                        cert_role,
+                    )
+                    .map_err(|e| format!("mTLS bundle validation failed: {e}"))?;
+
+                    if to_vault {
+                        let ca_b64 = tui_clipboard::base64_encode(ca_pem.as_bytes());
+                        let cert_b64 = tui_clipboard::base64_encode(cert_pem.as_bytes());
+                        let key_b64 = ZeroizingString::new(tui_clipboard::base64_encode(
+                            key_bytes.as_slice(),
+                        ));
+                        drop(key_bytes);
+                        drop(key_pem);
+
+                        let (cert_kind, key_kind) = if stem == "cli" {
+                            ("client_cert", "client_key")
+                        } else {
+                            ("server_cert", "server_key")
+                        };
+                        let ca_secret = "mtls_ca".to_string();
+                        let cert_secret = format!("mtls_{stem}_cert");
+                        let key_secret = format!("mtls_{stem}_key");
+
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "vault.set",
+                            json!({
+                                "name": ca_secret,
+                                "kind": "ca_cert",
+                                "description": "Imported mTLS CA certificate",
+                                "value_b64": ca_b64,
+                            }),
+                        )
+                        .await?;
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "vault.set",
+                            json!({
+                                "name": cert_secret,
+                                "kind": cert_kind,
+                                "description": format!("Imported mTLS {stem} certificate"),
+                                "value_b64": cert_b64,
+                            }),
+                        )
+                        .await?;
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "vault.set",
+                            json!({
+                                "name": key_secret,
+                                "kind": key_kind,
+                                "description": format!("Imported mTLS {stem} private key"),
+                                "value_b64": key_b64.as_str(),
+                            }),
+                        )
+                        .await?;
+                        drop(key_b64);
+                        if stem == "daemon" {
+                            let _ = call_daemon_or_remote_rpc(
+                                &runtime_dir,
+                                remote_machine.as_deref(),
+                                web_port,
+                                "settings.update",
+                                json!({
+                                    "mtls_vault_ca": ca_secret,
+                                    "mtls_vault_cert": cert_secret,
+                                    "mtls_vault_key": key_secret,
+                                }),
+                            )
+                            .await;
+                        }
+                        let out = json!({
+                            "ok": true,
+                            "storage": "vault",
+                            "role": stem,
+                            "vault_secrets": [ca_secret, cert_secret, key_secret],
+                            "cert": meta,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        ensure_private_dir(&tls_dir)?;
+                        let ca_dest = tls_dir.join("ca.crt");
+                        let cert_dest = tls_dir.join(format!("{stem}.crt"));
+                        let key_dest = tls_dir.join(format!("{stem}.key"));
+                        lattice_ipc::x509::write_pem_atomic(&ca_dest, ca_pem.as_bytes(), 0o600)?;
+                        lattice_ipc::x509::write_pem_atomic(
+                            &cert_dest,
+                            cert_pem.as_bytes(),
+                            0o600,
+                        )?;
+                        let write_res = lattice_ipc::x509::write_pem_atomic(
+                            &key_dest,
+                            key_bytes.as_slice(),
+                            0o600,
+                        );
+                        drop(key_bytes);
+                        drop(key_pem);
+                        write_res?;
+                        let out = json!({
+                            "ok": true,
+                            "storage": "filesystem",
+                            "tls_dir": tls_dir.display().to_string(),
+                            "role": stem,
+                            "files": [
+                                ca_dest.display().to_string(),
+                                cert_dest.display().to_string(),
+                                key_dest.display().to_string(),
+                            ],
+                            "cert": meta,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    }
+                }
+                TlsAction::Enable {
+                    required,
+                    strict_web,
+                    dir,
+                } => {
+                    let tls_dir = dir.unwrap_or_else(lattice_ipc::tls::default_tls_dir);
+                    if remote_machine.is_none() {
+                        validate_local_pki_dir(&tls_dir)?;
+                    }
+                    let settings_resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "settings.update",
+                        json!({
+                            "mtls_enabled": true,
+                            "mtls_required": required,
+                            "mtls_strict_web": strict_web,
+                            "mtls_tls_dir": tls_dir.display().to_string(),
+                        }),
+                    )
+                    .await?;
+                    let reload_resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "tls.reload",
+                        json!({}),
+                    )
+                    .await
+                    .ok();
+                    let out = json!({
+                        "ok": settings_resp.get("error").is_none(),
+                        "mtls_enabled": true,
+                        "mtls_required": required,
+                        "mtls_strict_web": strict_web,
+                        "tls_dir": tls_dir.display().to_string(),
+                        "settings": settings_resp,
+                        "reload": reload_resp,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                TlsAction::Disable => {
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "settings.update",
+                        json!({
+                            "mtls_enabled": false,
+                            "mtls_required": false,
+                            "mtls_strict_web": false,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+                TlsAction::Rotate {
+                    role,
+                    dir,
+                    sans,
+                    days,
+                    alg,
+                    reload: _,
+                    no_reload,
+                } => {
+                    let should_reload = !no_reload;
+                    let tls_dir = dir.unwrap_or_else(lattice_ipc::tls::default_tls_dir);
+                    let roles_to_rotate: Vec<&str> = match role.trim().to_ascii_lowercase().as_str()
+                    {
+                        "all" => vec!["daemon", "hub", "cli"],
+                        "daemon" => vec!["daemon"],
+                        "hub" | "ui" => vec!["hub"],
+                        "cli" | "client" => vec!["cli"],
+                        other => {
+                            return Err(format!(
+                                "invalid --role '{other}': expected daemon | hub | cli | all"
+                            )
+                            .into());
+                        }
+                    };
+                    let mut rotated = Vec::new();
+                    for r in roles_to_rotate {
+                        let res = run_tls_issue(
+                            &tls_dir,
+                            &tls_dir,
+                            r,
+                            None,
+                            &sans,
+                            &alg,
+                            days,
+                            true,
+                        )?;
+                        rotated.push(res);
+                    }
+                    let daemon_reload = if should_reload {
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "tls.reload",
+                            json!({}),
+                        )
+                        .await
+                        .ok()
+                    } else {
+                        None
+                    };
+                    let hub_reload = if should_reload && remote_machine.is_none() {
+                        hub_http_post_json(&runtime_dir, web_port, "/api/tls/reload", b"{}")
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let out = json!({
+                        "ok": true,
+                        "tls_dir": tls_dir.display().to_string(),
+                        "rotated": rotated,
+                        "reloaded": should_reload,
+                        "daemon_reload": daemon_reload,
+                        "hub_reload": hub_reload,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                TlsAction::Status { dir } => {
+                    let tls_dir = dir.unwrap_or_else(lattice_ipc::tls::default_tls_dir);
+                    let local_status = collect_local_tls_status(&tls_dir, &runtime_dir);
+                    let daemon_status = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "tls.status",
+                        json!({}),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("result").cloned());
+                    let out = json!({
+                        "tls_dir": tls_dir.display().to_string(),
+                        "local_pki": local_status["certs"],
+                        "discovery": local_status["discovery"],
+                        "env": local_status["env"],
+                        "daemon": daemon_status,
+                    });
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        println!("Lattice TLS 1.3 mTLS Status");
+                        println!("  tls_dir   : {}", tls_dir.display());
+                        if let Some(d) = daemon_status.as_ref() {
+                            let en = d["enabled"].as_bool().unwrap_or(false);
+                            let req = d["required"].as_bool().unwrap_or(false);
+                            println!(
+                                "  daemon    : enabled={en} required={req} control_tls_port={}",
+                                d["control_tls_port"]
+                            );
+                        } else {
+                            println!("  daemon    : not running or unreachable");
+                        }
+                        if let Some(certs) = local_status["certs"].as_object() {
+                            for (label, info) in certs {
+                                if info.is_null() {
+                                    println!("  {label:<9} : not present");
+                                } else if let Some(err) = info.get("error").and_then(|e| e.as_str())
+                                {
+                                    println!("  {label:<9} : error ({err})");
+                                } else {
+                                    println!(
+                                        "  {label:<9} : cn={} days_left={} sha256={}",
+                                        info["subject_cn"].as_str().unwrap_or(""),
+                                        info["days_until_expiry"].as_i64().unwrap_or(0),
+                                        info["fingerprint_sha256"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .chars()
+                                            .take(16)
+                                            .collect::<String>(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                TlsAction::Test {
+                    host,
+                    port,
+                    fallback_port,
+                    ca,
+                    cert,
+                    key,
+                    server_name,
+                    fingerprint,
+                    dir,
+                    pqc_required,
+                } => {
+                    let machine_target = cli
+                        .machine
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let resp = if let Some(machine_id) = machine_target {
+                        run_hub_machine_test_mtls(
+                            &runtime_dir,
+                            web_port,
+                            machine_id,
+                            port,
+                            ca.as_deref(),
+                            cert.as_deref(),
+                            key.as_deref(),
+                            server_name.as_deref(),
+                            fingerprint.as_deref(),
+                        )
+                        .await?
+                    } else {
+                        let target_host = host
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("127.0.0.1")
+                            .to_string();
+                        let disc = lattice_ipc::tls::load_mtls_discovery(&runtime_dir);
+                        let target_port = port.unwrap_or_else(|| {
+                            disc.as_ref()
+                                .filter(|d| d.control_tls_port > 0)
+                                .map(|d| d.control_tls_port)
+                                .unwrap_or(DEFAULT_MTLS_PORT)
+                        });
+                        let effective_fallback_port = fallback_port.or_else(|| {
+                            let matches_web_mtls = disc
+                                .as_ref()
+                                .and_then(|d| d.web_mtls_port)
+                                .is_some_and(|p| p == target_port);
+                            if target_port == DEFAULT_MTLS_PORT || matches_web_mtls {
+                                Some(web_port)
+                            } else {
+                                None
+                            }
+                        });
+                        run_direct_mtls_test(DirectMtlsTestOpts {
+                            host: target_host,
+                            port: target_port,
+                            fallback_port: effective_fallback_port,
+                            ca,
+                            cert,
+                            key,
+                            dir,
+                            server_name,
+                            fingerprint,
+                            pqc_required,
+                        })
+                        .await?
+                    };
+                    let ok = print_mtls_test_result(&resp, cli.json)?;
+                    if !ok {
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        Commands::Policy { action } => {
+            let remote_machine = normalize_remote_machine(cli.machine.as_deref());
+            let web_port = cli.web_port;
+            match action {
+                PolicyAction::List { all_machines } => {
+                    let resp = if all_machines {
+                        let mut client =
+                            ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+                        client.call("policy.overview", json!({})).await?
+                    } else {
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            remote_machine.as_deref(),
+                            web_port,
+                            "policy.get",
+                            json!({}),
+                        )
+                        .await?
+                    };
+                    if let Some(err) = resp.get("error") {
+                        if cli.json {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        }
+                        return Err(err["message"]
+                            .as_str()
+                            .unwrap_or("policy query failed")
+                            .into());
+                    }
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+                    } else if all_machines {
+                        if let Some(local) = resp["result"].get("local") {
+                            print_policy_table(local);
+                        }
+                        if let Some(peers) = resp["result"]["peers"].as_array() {
+                            for peer in peers {
+                                println!();
+                                print_policy_table(peer);
+                            }
+                        }
+                        if let Some(statuses) = resp["result"]["peer_status"].as_array() {
+                            let issues: Vec<&Value> = statuses
+                                .iter()
+                                .filter(|s| s["status"].as_str() != Some("ok"))
+                                .collect();
+                            if !issues.is_empty() {
+                                println!("\nUnreachable peers:");
+                                for s in issues {
+                                    println!(
+                                        "  {} ({}): {}",
+                                        s["machine_id"].as_str().unwrap_or("?"),
+                                        s["status"].as_str().unwrap_or("error"),
+                                        s["error"].as_str().unwrap_or("unavailable"),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        print_policy_table(&resp["result"]);
+                    }
+                }
+                PolicyAction::Set { feature, value } => {
+                    if remote_machine.is_some() {
+                        return Err(
+                            "Mesh RBAC policies can only be changed locally via the lattice CLI; --machine is not allowed for 'lattice policy set'."
+                                .into(),
+                        );
+                    }
+                    let enabled = parse_policy_bool(&value)?;
+                    let mut client =
+                        ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+                    let resp = client
+                        .call(
+                            "policy.set",
+                            json!({
+                                "feature": feature,
+                                "enabled": enabled,
+                            }),
+                        )
+                        .await?;
+                    if let Some(err) = resp.get("error") {
+                        if cli.json {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        }
+                        return Err(err["message"]
+                            .as_str()
+                            .unwrap_or("policy.set failed")
+                            .into());
+                    }
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+                    } else {
+                        print_policy_table(&resp["result"]);
+                    }
+                }
+                PolicyAction::Reset => {
+                    if remote_machine.is_some() {
+                        return Err(
+                            "Mesh RBAC policies can only be changed locally via the lattice CLI; --machine is not allowed for 'lattice policy reset'."
+                                .into(),
+                        );
+                    }
+                    let mut client =
+                        ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+                    let resp = client.call("policy.reset", json!({})).await?;
+                    if let Some(err) = resp.get("error") {
+                        if cli.json {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        }
+                        return Err(err["message"]
+                            .as_str()
+                            .unwrap_or("policy.reset failed")
+                            .into());
+                    }
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+                    } else {
+                        print_policy_table(&resp["result"]);
+                    }
+                }
+            }
         }
         Commands::Settings { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
@@ -5241,6 +11791,21 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     animation,
                     default_bundle,
                     clear_default_bundle,
+                    semantic_memory,
+                    cron_scheduler,
+                    hotwash_enabled,
+                    hotwash_harness,
+                    hotwash_model,
+                    memory_hot_days,
+                    memory_cold_days,
+                    trace_retention_days,
+                    trace_max_spans,
+                    otlp_ingest_enabled,
+                    otlp_ingest_port,
+                    otlp_export_enabled,
+                    otlp_export_preset,
+                    otlp_export_endpoint,
+                    otlp_export_headers,
                 } => {
                     if let Some(ref db) = default_bundle {
                         let check = client
@@ -5273,6 +11838,51 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     }
                     if let Some(a) = animation {
                         patch.insert("animation_mode".to_string(), json!(a));
+                    }
+                    if let Some(sm) = semantic_memory {
+                        patch.insert("semantic_memory_enabled".to_string(), json!(sm));
+                    }
+                    if let Some(cs) = cron_scheduler {
+                        patch.insert("cron_scheduler_enabled".to_string(), json!(cs));
+                    }
+                    if let Some(he) = hotwash_enabled {
+                        patch.insert("hotwash_enabled".to_string(), json!(he));
+                    }
+                    if let Some(hh) = hotwash_harness {
+                        patch.insert("hotwash_harness".to_string(), json!(hh));
+                    }
+                    if let Some(hm) = hotwash_model {
+                        patch.insert("hotwash_model".to_string(), json!(hm));
+                    }
+                    if let Some(hd) = memory_hot_days {
+                        patch.insert("memory_hot_to_cold_days".to_string(), json!(hd));
+                    }
+                    if let Some(cd) = memory_cold_days {
+                        patch.insert("memory_cold_rolloff_days".to_string(), json!(cd));
+                    }
+                    if let Some(td) = trace_retention_days {
+                        patch.insert("trace_retention_days".to_string(), json!(td));
+                    }
+                    if let Some(tm) = trace_max_spans {
+                        patch.insert("trace_max_spans".to_string(), json!(tm));
+                    }
+                    if let Some(ie) = otlp_ingest_enabled {
+                        patch.insert("otlp_ingest_enabled".to_string(), json!(ie));
+                    }
+                    if let Some(ip) = otlp_ingest_port {
+                        patch.insert("otlp_ingest_port".to_string(), json!(ip));
+                    }
+                    if let Some(ee) = otlp_export_enabled {
+                        patch.insert("otlp_export_enabled".to_string(), json!(ee));
+                    }
+                    if let Some(ep) = otlp_export_preset {
+                        patch.insert("otlp_export_preset".to_string(), json!(ep));
+                    }
+                    if let Some(eu) = otlp_export_endpoint {
+                        patch.insert("otlp_export_endpoint".to_string(), json!(eu));
+                    }
+                    if let Some(eh) = otlp_export_headers {
+                        patch.insert("otlp_export_headers".to_string(), json!(eh));
                     }
                     if patch.is_empty() {
                         client.call("settings.get", json!({})).await?
@@ -5316,9 +11926,59 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Harness { action } => {
+            if matches!(action, HarnessAction::Detect) {
+                let detected = lattice_adapters::discover_installed_harnesses();
+                let active_orch = ControlClient::connect_and_auth_cli(&runtime_dir, "cli")
+                    .await
+                    .ok()
+                    .and_then(|mut c| {
+                        let rt = tokio::runtime::Handle::current();
+                        tokio::task::block_in_place(|| {
+                            rt.block_on(c.call("orchestrator.status", json!({})))
+                        })
+                        .ok()
+                    })
+                    .and_then(|v| v["result"]["harness"].as_str().map(String::from));
+                let installed_count = detected.iter().filter(|h| h.installed).count();
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "orchestrator_harness": active_orch,
+                            "installed_count": installed_count,
+                            "harnesses": detected,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Detected coding harnesses ({installed_count}/{} installed){}:",
+                        detected.len(),
+                        active_orch
+                            .as_deref()
+                            .map(|h| format!(" · active orchestrator: {h}"))
+                            .unwrap_or_default()
+                    );
+                    for h in &detected {
+                        let mark = if h.installed { "✓" } else { "·" };
+                        let path = h.binary_path.as_deref().unwrap_or("not found");
+                        let caps = if h.installed {
+                            format!(
+                                " [orch, pty, headless{}{}]",
+                                if h.supports_json_metrics { ", json" } else { "" },
+                                if h.supports_resume { ", resume" } else { "" }
+                            )
+                        } else {
+                            String::new()
+                        };
+                        println!("  {mark} {:<14} {path}{caps}", h.provider);
+                    }
+                }
+                return Ok(());
+            }
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {
                 HarnessAction::List => client.call("harness.list", json!({})).await?,
+                HarnessAction::Detect => unreachable!(),
                 HarnessAction::Add {
                     name,
                     provider,
@@ -5373,19 +12033,144 @@ fn load_bundle_import_sources(
     source: &str,
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     if source == "-" {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        return Ok(vec![("stdin".to_string(), buf)]);
+        let mut buf = Vec::new();
+        std::io::Read::take(std::io::stdin(), 5 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
+        if buf.len() > 5 * 1024 * 1024 {
+            return Err("bundle YAML from stdin exceeded 5 MiB limit".into());
+        }
+        return Ok(vec![("stdin".to_string(), String::from_utf8(buf)?)]);
     }
     if source.starts_with("https://") || source.starts_with("http://") {
-        let out = Command::new("curl")
-            .args(["-fsSL", "--max-time", "20", source])
-            .output()?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("failed to fetch bundle from '{source}': {err}").into());
+        if source.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err("bundle URL contains illegal whitespace or control characters".into());
         }
-        let yaml = String::from_utf8(out.stdout)?;
+        let rest = source
+            .strip_prefix("https://")
+            .or_else(|| source.strip_prefix("http://"))
+            .unwrap_or("");
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err("bundle URL must have a non-empty host and no userinfo ('@')".into());
+        }
+        let default_port = if source.starts_with("https://") { 443 } else { 80 };
+        let (raw_host, port_num): (&str, u16) = if let Some(after_lb) = authority.strip_prefix('[')
+        {
+            let Some((h, tail)) = after_lb.split_once(']') else {
+                return Err("malformed IPv6 host in bundle URL".into());
+            };
+            let p = if let Some(ps) = tail.strip_prefix(':') {
+                ps.parse::<u16>()
+                    .map_err(|_| "invalid port in bundle URL")?
+            } else if tail.is_empty() {
+                default_port
+            } else {
+                return Err("malformed IPv6 authority in bundle URL".into());
+            };
+            (h, p)
+        } else if let Some((h, ps)) = authority.rsplit_once(':') {
+            let p = ps
+                .parse::<u16>()
+                .map_err(|_| "invalid port in bundle URL")?;
+            (h, p)
+        } else {
+            (authority, default_port)
+        };
+        let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+        let is_blocked_ip = |ip: std::net::IpAddr| -> bool {
+            let is_blocked_v4 = |v4: std::net::Ipv4Addr| -> bool {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+            };
+            match ip {
+                std::net::IpAddr::V4(v4) => is_blocked_v4(v4),
+                std::net::IpAddr::V6(v6) => {
+                    if let Some(m) = v6.to_ipv4_mapped() {
+                        return is_blocked_v4(m);
+                    }
+                    let segs = v6.segments();
+                    if segs[0..6] == [0; 6] && !(segs[6] == 0 && segs[7] <= 1) {
+                        let compat = std::net::Ipv4Addr::new(
+                            (segs[6] >> 8) as u8,
+                            (segs[6] & 0xff) as u8,
+                            (segs[7] >> 8) as u8,
+                            (segs[7] & 0xff) as u8,
+                        );
+                        if is_blocked_v4(compat) {
+                            return true;
+                        }
+                    }
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.is_multicast()
+                        || (segs[0] & 0xfe00) == 0xfc00
+                        || (segs[0] & 0xffc0) == 0xfe80
+                }
+            }
+        };
+        if host.is_empty()
+            || host == "localhost"
+            || host == "metadata.google.internal"
+            || host.parse::<std::net::IpAddr>().ok().is_some_and(is_blocked_ip)
+        {
+            return Err(format!(
+                "refusing to fetch remote bundle from local/private/metadata host '{host}'"
+            )
+            .into());
+        }
+        let resolved: Vec<std::net::SocketAddr> =
+            std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port_num))
+                .map_err(|e| format!("DNS resolution failed for bundle host '{host}': {e}"))?
+                .collect();
+        if resolved.is_empty() {
+            return Err(format!("DNS resolution returned no addresses for bundle host '{host}'").into());
+        }
+        if resolved.iter().any(|sa| is_blocked_ip(sa.ip())) {
+            return Err(format!(
+                "refusing to fetch remote bundle: '{host}' resolved to private/loopback/metadata IP"
+            )
+            .into());
+        }
+        let mut curl_cmd = Command::new("curl");
+        curl_cmd.args([
+            "-fsSg",
+            "--proto",
+            "=https,http",
+            "--max-time",
+            "20",
+            "--max-filesize",
+            "5242880",
+        ]);
+        if host.parse::<std::net::IpAddr>().is_err() {
+            let pinned_ip = match resolved[0].ip() {
+                std::net::IpAddr::V4(v4) => v4.to_string(),
+                std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            };
+            curl_cmd.args(["--resolve", &format!("{raw_host}:{port_num}:{pinned_ip}")]);
+        }
+        let mut child = curl_cmd
+            .args(["--", source])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let mut stdout_bytes = Vec::new();
+        if let Some(out_stream) = child.stdout.take() {
+            std::io::Read::take(out_stream, 5 * 1024 * 1024 + 1)
+                .read_to_end(&mut stdout_bytes)?;
+        }
+        if stdout_bytes.len() > 5 * 1024 * 1024 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("remote bundle exceeded 5 MiB limit".into());
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(format!("failed to fetch bundle from '{source}' (exit {status})").into());
+        }
+        let yaml = String::from_utf8(stdout_bytes)?;
         return Ok(vec![(source.to_string(), yaml)]);
     }
     let path = Path::new(source);
@@ -5442,4 +12227,3697 @@ async fn connect_cli_or_seat(
         return Ok(ControlClient::connect_adapter(runtime_dir, &seat_id, &seat_tok).await?);
     }
     Ok(ControlClient::connect_and_auth_cli(runtime_dir, "cli").await?)
+}
+
+fn normalize_remote_machine(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+        .map(String::from)
+}
+
+fn split_peer_queue_target(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let p_low = prefix.trim().to_ascii_lowercase();
+        let is_local_ns = matches!(p_low.as_str(), "agent" | "run" | "seat");
+        if !is_local_ns && !p_low.is_empty() && !rest.trim().is_empty() {
+            return (Some(prefix.trim().to_string()), rest.trim().to_string());
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+fn lookup_dot_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = root;
+    for part in path.split('.') {
+        let p = part.trim();
+        if p.is_empty() {
+            return None;
+        }
+        cur = match cur {
+            Value::Object(map) => map.get(p)?,
+            Value::Array(arr) => arr.get(p.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn render_simple_template(template: &str, payload: &Value, job: &Value) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let key = after_start[..end].trim();
+        let resolved = lookup_dot_path(payload, key)
+            .or_else(|| lookup_dot_path(job, key));
+        match resolved {
+            Some(Value::String(s)) => out.push_str(s),
+            Some(Value::Null) | None => {}
+            Some(other) => out.push_str(&other.to_string()),
+        }
+        rest = &after_start[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_http_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("malformed HTTP response (missing CRLFCRLF header terminator)".to_string());
+    };
+    let header_str = std::str::from_utf8(&raw[..pos])
+        .map_err(|_| "non-UTF8 HTTP response headers".to_string())?;
+    let is_chunked = header_str.lines().any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+    let body = &raw[pos + 4..];
+    if !is_chunked {
+        return Ok(body.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(body.len());
+    let mut idx = 0usize;
+    while idx < body.len() {
+        let Some(line_rel) = body[idx..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked HTTP response size line".to_string());
+        };
+        let size_line = std::str::from_utf8(&body[idx..idx + line_rel])
+            .map_err(|_| "invalid UTF-8 in chunk size".to_string())?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid hex chunk size '{hex_part}'"))?;
+        idx += line_rel + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if idx + chunk_len > body.len() {
+            return Err("truncated chunked HTTP response payload".to_string());
+        }
+        out.extend_from_slice(&body[idx..idx + chunk_len]);
+        idx += chunk_len;
+        if body.get(idx..idx + 2) != Some(b"\r\n") {
+            return Err("malformed chunked HTTP response (missing trailing CRLF)".to_string());
+        }
+        idx += 2;
+    }
+    Ok(out)
+}
+
+fn decode_http_status_and_body(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("malformed HTTP response (missing CRLFCRLF header terminator)".to_string());
+    };
+    let header_str = std::str::from_utf8(&raw[..pos])
+        .map_err(|_| "non-UTF8 HTTP response headers".to_string())?;
+    let status = header_str
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "malformed HTTP status line".to_string())?;
+    let body = decode_http_body(raw)?;
+    Ok((status, body))
+}
+
+enum HubMtlsAttemptError {
+    /// Failed before any HTTP response bytes were received (TLS material load, TCP connect,
+    /// TLS 1.3 handshake, or post-handshake TLS alert before HTTP response).
+    /// Safe to fall back to primary loopback transport when `!fail_closed`.
+    HandshakeOrConnect(String),
+    /// Non-handshake failure after connection/response start (e.g., response timeout).
+    Other(String),
+}
+
+async fn hub_http_send_plain(
+    web_port: u16,
+    method: &str,
+    path: &str,
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<(String, Vec<u8>), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = format!("127.0.0.1:{web_port}");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| format!("timed out connecting to Lattice Hub at {addr}"))??;
+
+    stream.write_all(req.as_bytes()).await?;
+    if !payload.is_empty() {
+        stream.write_all(payload).await?;
+    }
+    stream.flush().await?;
+    let mut raw = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(35),
+        stream
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut raw),
+    )
+    .await
+    .map_err(|_| format!("timed out waiting for Hub response on {path}"))??;
+    Ok((addr, raw))
+}
+
+async fn hub_http_send_mtls(
+    target_port: u16,
+    method: &str,
+    path: &str,
+    payload: &[u8],
+    max_bytes: usize,
+    tls_dir_override: Option<&Path>,
+) -> Result<(String, Vec<u8>), HubMtlsAttemptError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = format!("127.0.0.1:{target_port}");
+    let (ca, cert, key) = lattice_ipc::tls::load_client_pem_triplet(tls_dir_override, "cli")
+        .map_err(|e| {
+            HubMtlsAttemptError::HandshakeOrConnect(format!("mTLS client PEM load failed: {e}"))
+        })?;
+    let tls_cfg = lattice_ipc::tls::build_mtls_client_config(&ca, &cert, &key).map_err(|e| {
+        HubMtlsAttemptError::HandshakeOrConnect(format!("mTLS client config build failed: {e}"))
+    })?;
+
+    let tcp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| {
+        HubMtlsAttemptError::HandshakeOrConnect(format!(
+            "timed out connecting to Lattice Hub mTLS listener at {addr}"
+        ))
+    })?
+    .map_err(|e| {
+        HubMtlsAttemptError::HandshakeOrConnect(format!("TCP connect to {addr} failed: {e}"))
+    })?;
+
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let server_name = rustls_pki_types::ServerName::try_from("localhost").map_err(|_| {
+        HubMtlsAttemptError::HandshakeOrConnect("invalid TLS ServerName 'localhost'".into())
+    })?;
+    let mut tls_stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| {
+        HubMtlsAttemptError::HandshakeOrConnect(format!(
+            "timed out during TLS 1.3 mTLS handshake with {addr}"
+        ))
+    })?
+    .map_err(|e| HubMtlsAttemptError::HandshakeOrConnect(format!("{e}")))?;
+
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    if let Err(e) = tls_stream.write_all(req.as_bytes()).await {
+        return Err(HubMtlsAttemptError::HandshakeOrConnect(format!(
+            "TLS write failed: {e}"
+        )));
+    }
+    if !payload.is_empty()
+        && let Err(e) = tls_stream.write_all(payload).await
+    {
+        return Err(HubMtlsAttemptError::HandshakeOrConnect(format!(
+            "TLS payload write failed: {e}"
+        )));
+    }
+    if let Err(e) = tls_stream.flush().await {
+        return Err(HubMtlsAttemptError::HandshakeOrConnect(format!(
+            "TLS flush failed: {e}"
+        )));
+    }
+
+    let mut raw = Vec::new();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(35),
+        tls_stream
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut raw),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            if raw.is_empty() {
+                return Err(HubMtlsAttemptError::HandshakeOrConnect(format!(
+                    "TLS connection to {addr} closed without HTTP response (possible client certificate alert)"
+                )));
+            }
+            Ok((addr, raw))
+        }
+        Ok(Err(e)) if raw.is_empty() => {
+            // In TLS 1.3, post-handshake client-auth alerts arrive on the first read.
+            Err(HubMtlsAttemptError::HandshakeOrConnect(format!("{e}")))
+        }
+        Ok(Err(e)) => Err(HubMtlsAttemptError::Other(e.to_string())),
+        Err(_) => Err(HubMtlsAttemptError::Other(format!(
+            "timed out waiting for mTLS Hub response on {path}"
+        ))),
+    }
+}
+
+async fn hub_http_request_json_with_tls(
+    runtime_dir: &Path,
+    web_port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    tls_dir_override: Option<&Path>,
+) -> Result<(u16, Value), Box<dyn std::error::Error>> {
+    const MAX_RPC_HTTP_BYTES: usize = 32 * 1024 * 1024;
+
+    if !matches!(method, "GET" | "POST" | "PATCH" | "PUT" | "DELETE") {
+        return Err(format!("unsupported HTTP method '{method}'").into());
+    }
+    if !path.starts_with('/')
+        || path.contains('\r')
+        || path.contains('\n')
+        || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(format!("invalid HTTP request path '{path}'").into());
+    }
+
+    let disc = lattice_ipc::tls::load_mtls_discovery(runtime_dir);
+    let env_enabled = lattice_ipc::tls::mtls_env_enabled();
+    let env_required = lattice_ipc::tls::mtls_env_required();
+    let disc_web_mtls = disc
+        .as_ref()
+        .and_then(|d| if d.enabled { d.web_mtls_port } else { None })
+        .filter(|&p| p > 0);
+    let disc_required = disc.as_ref().map(|d| d.required).unwrap_or(false);
+    let fail_closed = env_required || disc_required;
+    let use_mtls = disc_web_mtls.is_some() || env_enabled || fail_closed;
+
+    let mtls_target_port = if use_mtls {
+        disc_web_mtls
+            .or_else(|| {
+                std::env::var("LATTICE_WEB_MTLS_PORT")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+            })
+            .or_else(|| if env_enabled { Some(web_port) } else { None })
+    } else {
+        None
+    };
+
+    let payload = body.unwrap_or(&[]);
+    let (addr, raw) = if use_mtls {
+        match mtls_target_port {
+            Some(target_port) => {
+                match hub_http_send_mtls(
+                    target_port,
+                    method,
+                    path,
+                    payload,
+                    MAX_RPC_HTTP_BYTES,
+                    tls_dir_override,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(HubMtlsAttemptError::HandshakeOrConnect(reason)) => {
+                        if fail_closed {
+                            return Err(format!(
+                                "mTLS is required (fail-closed) and handshake with 127.0.0.1:{target_port} failed: {reason}"
+                            )
+                            .into());
+                        }
+                        eprintln!(
+                            "warning: mTLS handshake failed ({reason}); falling back to primary transport (127.0.0.1:{web_port})"
+                        );
+                        hub_http_send_plain(web_port, method, path, payload, MAX_RPC_HTTP_BYTES)
+                            .await?
+                    }
+                    Err(HubMtlsAttemptError::Other(err)) => return Err(err.into()),
+                }
+            }
+            None => {
+                if fail_closed {
+                    return Err(
+                        "mTLS is required but Hub web_mtls_port is not advertised in mtls.json"
+                            .into(),
+                    );
+                }
+                eprintln!(
+                    "warning: mTLS handshake failed (Hub web_mtls_port is not advertised in mtls.json); falling back to primary transport (127.0.0.1:{web_port})"
+                );
+                hub_http_send_plain(web_port, method, path, payload, MAX_RPC_HTTP_BYTES).await?
+            }
+        }
+    } else {
+        hub_http_send_plain(web_port, method, path, payload, MAX_RPC_HTTP_BYTES).await?
+    };
+
+    if raw.len() > MAX_RPC_HTTP_BYTES {
+        return Err(format!("remote RPC response exceeded {MAX_RPC_HTTP_BYTES} byte limit").into());
+    }
+    let (status, decoded) = decode_http_status_and_body(&raw)
+        .map_err(|e| format!("HTTP decode failed from {addr}{path}: {e}"))?;
+    if decoded.is_empty() {
+        return Ok((
+            status,
+            json!({
+                "ok": (200..300).contains(&status),
+                "status": status,
+            }),
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(&decoded).unwrap_or_else(|_| {
+        json!({
+            "ok": false,
+            "status": status,
+            "error": String::from_utf8_lossy(&decoded).trim().to_string(),
+        })
+    });
+    Ok((status, parsed))
+}
+
+async fn hub_http_request_json(
+    runtime_dir: &Path,
+    web_port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Value), Box<dyn std::error::Error>> {
+    hub_http_request_json_with_tls(runtime_dir, web_port, method, path, body, None).await
+}
+
+async fn hub_http_post_json(
+    runtime_dir: &Path,
+    web_port: u16,
+    path: &str,
+    body: &[u8],
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let (_, parsed) = hub_http_request_json(runtime_dir, web_port, "POST", path, Some(body)).await?;
+    Ok(parsed)
+}
+
+struct MtlsCertBundlePem {
+    ca_pem: String,
+    cert_pem: String,
+    key_pem: ZeroizingString,
+}
+
+fn read_mtls_pem_bytes_128k(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to read symlink: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_MTLS_UPLOAD_PEM_BYTES {
+        return Err(format!(
+            "file {} exceeds 128 KiB mTLS PEM limit ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_MTLS_UPLOAD_PEM_BYTES
+        ));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_MTLS_UPLOAD_PEM_BYTES {
+        return Err(format!(
+            "file {} exceeds 128 KiB mTLS PEM limit",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn load_optional_mtls_cert_bundle(
+    ca: Option<&Path>,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    flag_prefix: &str,
+) -> Result<Option<MtlsCertBundlePem>, String> {
+    match (ca, cert, key) {
+        (None, None, None) => Ok(None),
+        (Some(ca_p), Some(cert_p), Some(key_p)) => {
+            let ca_bytes = read_mtls_pem_bytes_128k(ca_p)?;
+            let ca_pem = String::from_utf8(ca_bytes)
+                .map_err(|_| format!("{} is not valid UTF-8 PEM", ca_p.display()))?;
+            let cert_bytes = read_mtls_pem_bytes_128k(cert_p)?;
+            let cert_pem = String::from_utf8(cert_bytes)
+                .map_err(|_| format!("{} is not valid UTF-8 PEM", cert_p.display()))?;
+            let key_bytes = ZeroizingBytes(read_mtls_pem_bytes_128k(key_p)?);
+            let key_pem = ZeroizingString::new(
+                std::str::from_utf8(key_bytes.as_slice())
+                    .map_err(|_| format!("{} is not valid UTF-8 PEM", key_p.display()))?
+                    .to_string(),
+            );
+            drop(key_bytes);
+            Ok(Some(MtlsCertBundlePem {
+                ca_pem,
+                cert_pem,
+                key_pem,
+            }))
+        }
+        _ => Err(format!(
+            "must supply all three of --{flag_prefix}ca, --{flag_prefix}cert, and --{flag_prefix}key together"
+        )),
+    }
+}
+
+fn validate_machine_id_segment(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.len() > 128
+        || id == "."
+        || id == ".."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "invalid machine id '{raw}': expected 'local' or ASCII [A-Za-z0-9._-]"
+        ));
+    }
+    Ok(id.to_string())
+}
+
+fn validate_mtls_port(port: u16) -> Result<u16, String> {
+    if port < 1024 || port == 22 {
+        return Err(format!(
+            "invalid mTLS port {port}: must be between 1024 and 65535 (and not 22)"
+        ));
+    }
+    Ok(port)
+}
+
+fn validate_mtls_server_name(raw: &str) -> Result<String, String> {
+    let sn = raw.trim();
+    if sn.is_empty()
+        || sn.len() > 253
+        || !sn
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "invalid mTLS server name '{raw}': expected DNS hostname [A-Za-z0-9._-]"
+        ));
+    }
+    Ok(sn.to_string())
+}
+
+fn normalize_sha256_fingerprint(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.len() != 64 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(
+            "invalid mTLS fingerprint: expected 64-hex SHA-256 certificate fingerprint".to_string(),
+        );
+    }
+    Ok(cleaned)
+}
+
+fn der_cert_to_pem(der: &[u8]) -> String {
+    let b64 = tui_clipboard::base64_encode(der);
+    let mut out = String::with_capacity(b64.len() + 64);
+    out.push_str("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+fn format_cipher_suite_name(suite: rustls::CipherSuite) -> String {
+    match suite {
+        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384 => "TLS_AES_256_GCM_SHA384".to_string(),
+        rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => {
+            "TLS_CHACHA20_POLY1305_SHA256".to_string()
+        }
+        rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 => "TLS_AES_128_GCM_SHA256".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn format_named_group_name(group: rustls::NamedGroup) -> String {
+    match group {
+        rustls::NamedGroup::X25519MLKEM768 => "X25519MLKEM768".to_string(),
+        rustls::NamedGroup::X25519 => "X25519".to_string(),
+        rustls::NamedGroup::secp256r1 => "secp256r1".to_string(),
+        rustls::NamedGroup::secp384r1 => "secp384r1".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_machine_add_mtls_body(
+    label: &str,
+    ssh: Option<&str>,
+    tailcat: Option<&str>,
+    remote_port: u16,
+    mtls: bool,
+    mtls_port: Option<u16>,
+    mtls_ca: Option<&Path>,
+    mtls_cert: Option<&Path>,
+    mtls_key: Option<&Path>,
+    mtls_server_name: Option<&str>,
+    mtls_fingerprint: Option<&str>,
+) -> Result<ZeroizingBytes, String> {
+    let mut obj = Map::new();
+    obj.insert("label".to_string(), json!(label));
+    if let Some(tc_addr) = tailcat {
+        obj.insert("mode".to_string(), json!("tailcat"));
+        obj.insert("tailcat".to_string(), json!(tc_addr));
+    } else if let Some(ssh_host) = ssh {
+        obj.insert("mode".to_string(), json!("ssh"));
+        obj.insert("ssh".to_string(), json!(ssh_host));
+    } else {
+        return Err("specify either --ssh <user@host> or --tailcat <tc-addr>".to_string());
+    }
+    obj.insert("remote_port".to_string(), json!(remote_port));
+
+    let bundle = load_optional_mtls_cert_bundle(mtls_ca, mtls_cert, mtls_key, "mtls-")?;
+    if mtls || bundle.is_some() {
+        obj.insert("mtls".to_string(), json!(true));
+    }
+    if let Some(p) = mtls_port {
+        obj.insert("mtls_port".to_string(), json!(validate_mtls_port(p)?));
+    }
+    if let Some(sn) = mtls_server_name {
+        obj.insert(
+            "mtls_server_name".to_string(),
+            json!(validate_mtls_server_name(sn)?),
+        );
+    }
+    if let Some(fp) = mtls_fingerprint {
+        obj.insert(
+            "mtls_fingerprint".to_string(),
+            json!(normalize_sha256_fingerprint(fp)?),
+        );
+    }
+    if let Some(b) = bundle {
+        obj.insert(
+            "mtls_certs".to_string(),
+            json!({
+                "ca_pem": b.ca_pem,
+                "cert_pem": b.cert_pem,
+                "key_pem": b.key_pem.as_str(),
+            }),
+        );
+        drop(b);
+    }
+
+    let bytes = ZeroizingBytes(
+        serde_json::to_vec(&Value::Object(obj))
+            .map_err(|e| format!("failed to serialize machine payload: {e}"))?,
+    );
+    Ok(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_hub_machine_add_mtls(
+    runtime_dir: &Path,
+    web_port: u16,
+    label: &str,
+    ssh: Option<&str>,
+    tailcat: Option<&str>,
+    remote_port: u16,
+    mtls: bool,
+    mtls_port: Option<u16>,
+    mtls_ca: Option<&Path>,
+    mtls_cert: Option<&Path>,
+    mtls_key: Option<&Path>,
+    mtls_server_name: Option<&str>,
+    mtls_fingerprint: Option<&str>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let body = build_machine_add_mtls_body(
+        label,
+        ssh,
+        tailcat,
+        remote_port,
+        mtls,
+        mtls_port,
+        mtls_ca,
+        mtls_cert,
+        mtls_key,
+        mtls_server_name,
+        mtls_fingerprint,
+    )?;
+    let (status, resp) =
+        hub_http_request_json(runtime_dir, web_port, "POST", "/api/machines", Some(body.as_slice()))
+            .await?;
+    drop(body);
+    if status >= 400 {
+        let msg = resp
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("failed to add machine");
+        return Err(format!("POST /api/machines failed (HTTP {status}): {msg}").into());
+    }
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hub_machine_add_mtls_sync(
+    runtime_dir: &Path,
+    web_port: u16,
+    label: &str,
+    ssh: Option<&str>,
+    tailcat: Option<&str>,
+    remote_port: u16,
+    mtls: bool,
+    mtls_port: Option<u16>,
+    mtls_ca: Option<&Path>,
+    mtls_cert: Option<&Path>,
+    mtls_key: Option<&Path>,
+    mtls_server_name: Option<&str>,
+    mtls_fingerprint: Option<&str>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_hub_machine_add_mtls(
+        runtime_dir,
+        web_port,
+        label,
+        ssh,
+        tailcat,
+        remote_port,
+        mtls,
+        mtls_port,
+        mtls_ca,
+        mtls_cert,
+        mtls_key,
+        mtls_server_name,
+        mtls_fingerprint,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_machine_mtls_patch_body(
+    enable: bool,
+    disable: bool,
+    port: Option<u16>,
+    ca: Option<&Path>,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    server_name: Option<&str>,
+    fingerprint: Option<&str>,
+    clear_certs: bool,
+) -> Result<ZeroizingBytes, String> {
+    if enable && disable {
+        return Err("cannot specify both --enable and --disable".to_string());
+    }
+    let bundle = load_optional_mtls_cert_bundle(ca, cert, key, "")?;
+    if clear_certs && bundle.is_some() {
+        return Err("cannot specify --clear-certs together with --ca/--cert/--key".to_string());
+    }
+
+    let mut obj = Map::new();
+    if enable {
+        obj.insert("mtls".to_string(), json!(true));
+    } else if disable {
+        obj.insert("mtls".to_string(), json!(false));
+    }
+    if let Some(p) = port {
+        obj.insert("mtls_port".to_string(), json!(validate_mtls_port(p)?));
+    }
+    if let Some(sn) = server_name {
+        obj.insert(
+            "mtls_server_name".to_string(),
+            json!(validate_mtls_server_name(sn)?),
+        );
+    }
+    if let Some(fp) = fingerprint {
+        obj.insert(
+            "mtls_fingerprint".to_string(),
+            json!(normalize_sha256_fingerprint(fp)?),
+        );
+    }
+    if let Some(b) = bundle {
+        obj.insert(
+            "mtls_certs".to_string(),
+            json!({
+                "ca_pem": b.ca_pem,
+                "cert_pem": b.cert_pem,
+                "key_pem": b.key_pem.as_str(),
+            }),
+        );
+        drop(b);
+    }
+    if clear_certs {
+        obj.insert("mtls_clear_certs".to_string(), json!(true));
+    }
+    if obj.is_empty() {
+        return Err(
+            "specify at least one mTLS option (--enable, --disable, --port, --ca/--cert/--key, --server-name, --fingerprint, or --clear-certs)"
+                .to_string(),
+        );
+    }
+    let bytes = ZeroizingBytes(
+        serde_json::to_vec(&Value::Object(obj))
+            .map_err(|e| format!("failed to serialize mTLS patch payload: {e}"))?,
+    );
+    Ok(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_hub_machine_mtls_patch(
+    runtime_dir: &Path,
+    web_port: u16,
+    id: &str,
+    enable: bool,
+    disable: bool,
+    port: Option<u16>,
+    ca: Option<&Path>,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    server_name: Option<&str>,
+    fingerprint: Option<&str>,
+    clear_certs: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let clean_id = validate_machine_id_segment(id)?;
+    let body = build_machine_mtls_patch_body(
+        enable,
+        disable,
+        port,
+        ca,
+        cert,
+        key,
+        server_name,
+        fingerprint,
+        clear_certs,
+    )?;
+    let path = format!("/api/machines/{clean_id}");
+    let (status, resp) =
+        hub_http_request_json(runtime_dir, web_port, "PATCH", &path, Some(body.as_slice()))
+            .await?;
+    drop(body);
+    if status >= 400 {
+        let msg = resp
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("failed to update machine mTLS settings");
+        return Err(format!("PATCH {path} failed (HTTP {status}): {msg}").into());
+    }
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hub_machine_mtls_patch_sync(
+    runtime_dir: &Path,
+    web_port: u16,
+    id: &str,
+    enable: bool,
+    disable: bool,
+    port: Option<u16>,
+    ca: Option<&Path>,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    server_name: Option<&str>,
+    fingerprint: Option<&str>,
+    clear_certs: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_hub_machine_mtls_patch(
+        runtime_dir,
+        web_port,
+        id,
+        enable,
+        disable,
+        port,
+        ca,
+        cert,
+        key,
+        server_name,
+        fingerprint,
+        clear_certs,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_hub_machine_test_mtls(
+    runtime_dir: &Path,
+    web_port: u16,
+    id: &str,
+    port: Option<u16>,
+    ca: Option<&Path>,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    server_name: Option<&str>,
+    fingerprint: Option<&str>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let clean_id = validate_machine_id_segment(id)?;
+    let bundle = load_optional_mtls_cert_bundle(ca, cert, key, "")?;
+    let mut obj = Map::new();
+    if let Some(p) = port {
+        if p == 0 {
+            return Err("invalid --port 0: must be 1-65535".into());
+        }
+        obj.insert("port".to_string(), json!(p));
+    }
+    if let Some(sn) = server_name {
+        obj.insert(
+            "server_name".to_string(),
+            json!(validate_mtls_server_name(sn)?),
+        );
+    }
+    if let Some(fp) = fingerprint {
+        obj.insert(
+            "fingerprint".to_string(),
+            json!(normalize_sha256_fingerprint(fp)?),
+        );
+    }
+    if let Some(b) = bundle {
+        obj.insert("ca_pem".to_string(), json!(b.ca_pem));
+        obj.insert("cert_pem".to_string(), json!(b.cert_pem));
+        obj.insert("key_pem".to_string(), json!(b.key_pem.as_str()));
+        drop(b);
+    }
+    let body = ZeroizingBytes(serde_json::to_vec(&Value::Object(obj))?);
+    let path = format!("/api/machines/{clean_id}/test-mtls");
+    let (status, mut resp) =
+        hub_http_request_json(runtime_dir, web_port, "POST", &path, Some(body.as_slice())).await?;
+    drop(body);
+    if status >= 400
+        && let Some(map) = resp.as_object_mut()
+    {
+        map.entry("ok".to_string()).or_insert(Value::Bool(false));
+        map.entry("status".to_string()).or_insert(json!(status));
+    }
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hub_machine_test_mtls_sync(
+    runtime_dir: &Path,
+    web_port: u16,
+    id: &str,
+    port: Option<u16>,
+    ca: Option<&Path>,
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    server_name: Option<&str>,
+    fingerprint: Option<&str>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_hub_machine_test_mtls(
+        runtime_dir,
+        web_port,
+        id,
+        port,
+        ca,
+        cert,
+        key,
+        server_name,
+        fingerprint,
+    ))
+}
+
+struct DirectMtlsTestOpts {
+    host: String,
+    port: u16,
+    fallback_port: Option<u16>,
+    ca: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    server_name: Option<String>,
+    fingerprint: Option<String>,
+    pqc_required: bool,
+}
+
+async fn probe_primary_fallback_http(host: &str, port: u16) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if port == 0 {
+        return false;
+    }
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    let req = format!("GET /api/health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stream.write_all(req.as_bytes()),
+    )
+    .await
+    .is_err()
+    {
+        return false;
+    }
+    let _ = stream.flush().await;
+    let mut buf = [0u8; 512];
+    match tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let status_code = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok());
+            matches!(status_code, Some(200..=299 | 401 | 403))
+        }
+        _ => false,
+    }
+}
+
+async fn probe_direct_fallback_status(
+    host: &str,
+    probe_fallback_port: Option<u16>,
+    effective_pqc_required: bool,
+) -> (bool, bool, Option<String>) {
+    if effective_pqc_required {
+        return (false, false, None);
+    }
+    let Some(fb_port) = probe_fallback_port.filter(|&p| p > 0) else {
+        return (false, false, None);
+    };
+    let healthy = probe_primary_fallback_http(host, fb_port).await;
+    let fallback_available = healthy && !lattice_ipc::tls::mtls_env_required();
+    (
+        healthy,
+        fallback_available,
+        Some(format!("http://{host}:{fb_port}")),
+    )
+}
+
+async fn run_direct_mtls_test(
+    opts: DirectMtlsTestOpts,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    use tokio::io::AsyncWriteExt;
+
+    if opts.port == 0 {
+        return Err("invalid --port 0: must be 1-65535".into());
+    }
+    let probe_fallback_port = opts.fallback_port.or_else(|| {
+        if opts.port == DEFAULT_MTLS_PORT {
+            Some(DEFAULT_LATTICE_PORT)
+        } else {
+            None
+        }
+    });
+    let expected_fp = match opts.fingerprint.as_deref() {
+        Some(raw) => Some(normalize_sha256_fingerprint(raw)?),
+        None => None,
+    };
+    if let Some(ref d) = opts.dir
+        && let Ok(meta) = fs::symlink_metadata(d)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing to use symlink directory: {}", d.display()).into());
+    }
+
+    let (ca_bytes, cert_bytes, key_bytes) =
+        if let Some(b) = load_optional_mtls_cert_bundle(
+            opts.ca.as_deref(),
+            opts.cert.as_deref(),
+            opts.key.as_deref(),
+            "",
+        )? {
+            let ca = b.ca_pem.into_bytes();
+            let cert = b.cert_pem.into_bytes();
+            let key = ZeroizingBytes(b.key_pem.as_str().as_bytes().to_vec());
+            (ca, cert, key)
+        } else {
+            let (ca, cert, key_z) =
+                lattice_ipc::tls::load_client_pem_triplet(opts.dir.as_deref(), "cli")
+                    .map_err(|e| format!("failed to load mTLS client certificates: {e}"))?;
+            let key = ZeroizingBytes(key_z.as_slice().to_vec());
+            (ca, cert, key)
+        };
+
+    let effective_pqc_required = opts.pqc_required || lattice_ipc::tls::pqc_env_required();
+    let provider = lattice_ipc::tls::pqc_crypto_provider(effective_pqc_required);
+    let client_cfg = lattice_ipc::tls::build_mtls_client_config_with_provider(
+        &ca_bytes,
+        &cert_bytes,
+        key_bytes.as_slice(),
+        provider,
+    )
+    .map_err(|e| format!("failed to build TLS 1.3 mTLS client config: {e}"))?;
+    drop(key_bytes);
+
+    let sni_str = match opts.server_name.as_deref() {
+        Some(sn) => validate_mtls_server_name(sn)?,
+        None => {
+            if opts.host == "127.0.0.1" || opts.host == "::1" || opts.host == "localhost" {
+                "localhost".to_string()
+            } else {
+                opts.host.clone()
+            }
+        }
+    };
+    let server_name = rustls_pki_types::ServerName::try_from(sni_str.clone())
+        .map_err(|e| format!("invalid TLS server name '{sni_str}': {e}"))?;
+
+    let target = format!("{}:{}", opts.host, opts.port);
+    let started = std::time::Instant::now();
+
+    let tcp = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect((opts.host.as_str(), opts.port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            let (primary_ok, fallback_available, fallback_transport) =
+                probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
+                    .await;
+            return Ok(json!({
+                "ok": false,
+                "mode": "direct",
+                "target": target,
+                "host": opts.host,
+                "port": opts.port,
+                "server_name": sni_str,
+                "pqc_required": effective_pqc_required,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "primary_transport_ok": primary_ok,
+                "fallback_available": fallback_available,
+                "fallback_transport": fallback_transport,
+                "error": format!("TCP connect failed: {e}"),
+            }));
+        }
+        Err(_) => {
+            let (primary_ok, fallback_available, fallback_transport) =
+                probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
+                    .await;
+            return Ok(json!({
+                "ok": false,
+                "mode": "direct",
+                "target": target,
+                "host": opts.host,
+                "port": opts.port,
+                "server_name": sni_str,
+                "pqc_required": effective_pqc_required,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "primary_transport_ok": primary_ok,
+                "fallback_available": fallback_available,
+                "fallback_transport": fallback_transport,
+                "error": "TCP connect timed out after 5s",
+            }));
+        }
+    };
+
+    let connector = tokio_rustls::TlsConnector::from(client_cfg);
+    let mut tls_stream = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            let (primary_ok, fallback_available, fallback_transport) =
+                probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
+                    .await;
+            return Ok(json!({
+                "ok": false,
+                "mode": "direct",
+                "target": target,
+                "host": opts.host,
+                "port": opts.port,
+                "server_name": sni_str,
+                "pqc_required": effective_pqc_required,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "primary_transport_ok": primary_ok,
+                "fallback_available": fallback_available,
+                "fallback_transport": fallback_transport,
+                "error": format!("TLS 1.3 mTLS handshake failed: {e}"),
+            }));
+        }
+        Err(_) => {
+            let (primary_ok, fallback_available, fallback_transport) =
+                probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
+                    .await;
+            return Ok(json!({
+                "ok": false,
+                "mode": "direct",
+                "target": target,
+                "host": opts.host,
+                "port": opts.port,
+                "server_name": sni_str,
+                "pqc_required": effective_pqc_required,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "primary_transport_ok": primary_ok,
+                "fallback_available": fallback_available,
+                "fallback_transport": fallback_transport,
+                "error": "TLS 1.3 mTLS handshake timed out after 5s",
+            }));
+        }
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let (_, conn) = tls_stream.get_ref();
+    let proto_ver = conn.protocol_version();
+    let protocol = match proto_ver {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3".to_string(),
+        Some(other) => format!("{other:?}"),
+        None => "unknown".to_string(),
+    };
+    let cipher = conn
+        .negotiated_cipher_suite()
+        .map(|s| format_cipher_suite_name(s.suite()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let kx_group = conn.negotiated_key_exchange_group().map(|g| g.name());
+    let key_exchange = kx_group
+        .map(format_named_group_name)
+        .unwrap_or_else(|| "unknown".to_string());
+    let pqc_active = kx_group == Some(rustls::NamedGroup::X25519MLKEM768);
+
+    let (peer_fp, peer_subject, peer_not_after) =
+        if let Some(leaf) = conn.peer_certificates().and_then(|c| c.first()) {
+            let fp = lattice_core::sha256_hex(leaf.as_ref());
+            let pem = der_cert_to_pem(leaf.as_ref());
+            let meta = lattice_ipc::x509::inspect_cert_pem(&pem).ok();
+            let subject = meta.as_ref().map(|m| m.subject_cn.clone());
+            let not_after = meta.as_ref().map(|m| m.not_after_rfc3339.clone());
+            (Some(fp), subject, not_after)
+        } else {
+            (None, None, None)
+        };
+
+    let _ = tls_stream.shutdown().await;
+
+    let mut ok = proto_ver == Some(rustls::ProtocolVersion::TLSv1_3);
+    let mut err_msg: Option<String> = if !ok {
+        Some(format!(
+            "expected TLSv1.3 protocol, negotiated {protocol}"
+        ))
+    } else {
+        None
+    };
+
+    if ok && effective_pqc_required && !pqc_active {
+        ok = false;
+        err_msg = Some(format!(
+            "hybrid PQC key exchange ({}) required, but peer negotiated {key_exchange}",
+            lattice_ipc::tls::PQC_PREFERRED_KX_GROUP
+        ));
+    }
+
+    let fingerprint_matched = match (&expected_fp, &peer_fp) {
+        (Some(exp), Some(actual)) => {
+            let matched = lattice_core::constant_time_eq(actual.as_bytes(), exp.as_bytes());
+            if !matched && ok {
+                ok = false;
+                err_msg = Some(format!(
+                    "peer certificate SHA-256 fingerprint mismatch (expected {exp}, got {actual})"
+                ));
+            }
+            Some(matched)
+        }
+        (Some(_), None) => {
+            if ok {
+                ok = false;
+                err_msg = Some("server presented no peer certificate for fingerprint verification".to_string());
+            }
+            Some(false)
+        }
+        (None, _) => None,
+    };
+
+    let mut out = json!({
+        "ok": ok,
+        "mode": "direct",
+        "target": target,
+        "host": opts.host,
+        "port": opts.port,
+        "server_name": sni_str,
+        "protocol": protocol,
+        "cipher": cipher,
+        "key_exchange": key_exchange,
+        "pqc": pqc_active,
+        "pqc_required": effective_pqc_required,
+        "latency_ms": latency_ms,
+        "peer_subject": peer_subject,
+        "peer_fingerprint_sha256": peer_fp,
+        "peer_not_after": peer_not_after,
+        "fingerprint_matched": fingerprint_matched,
+        "error": err_msg,
+    });
+    if !ok {
+        let (primary_ok, fallback_available, fallback_transport) =
+            probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
+                .await;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("primary_transport_ok".into(), json!(primary_ok));
+            obj.insert("fallback_available".into(), json!(fallback_available));
+            obj.insert("fallback_transport".into(), json!(fallback_transport));
+        }
+    }
+    Ok(out)
+}
+
+fn print_machine_add_mtls_summary(
+    resp: &Value,
+    json_mode: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(resp)?);
+        return Ok(());
+    }
+    let id = resp["id"].as_str().unwrap_or("unknown");
+    let label = resp["label"].as_str().unwrap_or("");
+    let mode = resp["mode"].as_str().unwrap_or("");
+    let mtls = resp["mtls"].as_bool().unwrap_or(false);
+    println!("Added machine '{label}' ({id})");
+    if !mode.is_empty() {
+        println!("  mode       : {mode}");
+    }
+    println!("  mtls       : {}", if mtls { "enabled" } else { "disabled" });
+    if let Some(p) = resp["mtls_port"].as_u64() {
+        println!("  mtls_port  : {p}");
+    }
+    if let Some(sn) = resp["mtls_server_name"].as_str() {
+        println!("  server_name: {sn}");
+    }
+    if let Some(fp) = resp["mtls_fingerprint"].as_str() {
+        println!("  fingerprint: {fp}");
+    }
+    Ok(())
+}
+
+fn print_machine_mtls_summary(
+    id: &str,
+    resp: &Value,
+    json_mode: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(resp)?);
+        return Ok(());
+    }
+    let machine_id = resp["id"].as_str().unwrap_or(id);
+    let label = resp["label"].as_str().unwrap_or("");
+    let mtls = resp["mtls"]
+        .as_bool()
+        .or_else(|| resp["enabled"].as_bool())
+        .unwrap_or(false);
+    if label.is_empty() {
+        println!("Updated mTLS configuration for '{machine_id}'");
+    } else {
+        println!("Updated mTLS configuration for '{machine_id}' ({label})");
+    }
+    println!("  mtls        : {}", if mtls { "enabled" } else { "disabled" });
+    if let Some(p) = resp["mtls_port"].as_u64() {
+        println!("  mtls_port   : {p}");
+    }
+    if let Some(sn) = resp["mtls_server_name"].as_str() {
+        println!("  server_name : {sn}");
+    }
+    if let Some(fp) = resp["mtls_fingerprint"].as_str() {
+        println!("  fingerprint : {fp}");
+    }
+    if let Some(custom) = resp["mtls_has_custom_certs"]
+        .as_bool()
+        .or_else(|| resp["has_custom_certs"].as_bool())
+    {
+        println!(
+            "  certs       : {}",
+            if custom {
+                "custom bundle uploaded"
+            } else {
+                "host PKI"
+            }
+        );
+    }
+    Ok(())
+}
+
+fn print_mtls_test_result(
+    resp: &Value,
+    json_mode: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(resp)?);
+        return Ok(ok);
+    }
+    let status = if ok { "PASS" } else { "FAIL" };
+    println!("mTLS Connection Test: {status}");
+    if let Some(target) = resp["target"]
+        .as_str()
+        .or_else(|| resp["endpoint"].as_str())
+        .or_else(|| resp["machine_id"].as_str())
+    {
+        println!("  target      : {target}");
+    } else if let (Some(h), Some(p)) = (resp["host"].as_str(), resp["port"].as_u64()) {
+        println!("  target      : {h}:{p}");
+    }
+    if let Some(proto) = resp["protocol"]
+        .as_str()
+        .or_else(|| resp["tls_version"].as_str())
+    {
+        println!("  protocol    : {proto}");
+    }
+    if let Some(cipher) = resp["cipher"]
+        .as_str()
+        .or_else(|| resp["cipher"]["standardName"].as_str())
+        .or_else(|| resp["cipher"]["name"].as_str())
+    {
+        println!("  cipher      : {cipher}");
+    }
+    let kx = resp["key_exchange"]
+        .as_str()
+        .or_else(|| resp["kx_group"].as_str())
+        .or_else(|| resp["pqc_group"].as_str());
+    let pqc = resp["pqc"]
+        .as_bool()
+        .or_else(|| resp["pqc_active"].as_bool())
+        .or_else(|| resp["hybrid_pqc"].as_bool());
+    if let Some(kx_str) = kx {
+        let tag = match pqc {
+            Some(true) => " (hybrid PQC)",
+            Some(false) => " (classical)",
+            None => "",
+        };
+        println!("  key_exchange: {kx_str}{tag}");
+    } else if let Some(pqc_bool) = pqc {
+        println!("  pqc         : {pqc_bool}");
+    }
+    if let Some(ms) = resp["latency_ms"].as_u64() {
+        println!("  latency     : {ms} ms");
+    } else if let Some(ms) = resp["latency_ms"].as_f64() {
+        println!("  latency     : {ms:.1} ms");
+    }
+    if let Some(subj) = resp["peer_subject"]
+        .as_str()
+        .or_else(|| resp["peer_cn"].as_str())
+        .or_else(|| resp["peer_cert"]["subject_cn"].as_str())
+        .or_else(|| resp["peer"]["subject"].as_str())
+    {
+        println!("  peer_subject: {subj}");
+    }
+    if let Some(fp) = resp["peer_fingerprint_sha256"]
+        .as_str()
+        .or_else(|| resp["peer_fingerprint"].as_str())
+        .or_else(|| resp["peer_cert"]["fingerprint_sha256"].as_str())
+        .or_else(|| resp["peer"]["fingerprint_sha256"].as_str())
+    {
+        println!("  fingerprint : {fp}");
+    }
+    if let Some(exp) = resp["peer_not_after"]
+        .as_str()
+        .or_else(|| resp["peer_cert"]["not_after_rfc3339"].as_str())
+    {
+        println!("  not_after   : {exp}");
+    }
+    if let Some(err) = resp["error"].as_str()
+        && !err.is_empty()
+    {
+        println!("  error       : {err}");
+    }
+    if !ok {
+        let primary_ok = resp["primary_transport_ok"].as_bool();
+        let fallback_avail = resp["fallback_available"].as_bool();
+        if primary_ok == Some(true)
+            || (fallback_avail == Some(true) && primary_ok != Some(false))
+        {
+            let fallback_transport = resp["fallback_transport"]
+                .as_str()
+                .or_else(|| resp["primary_transport"].as_str())
+                .or_else(|| resp["transport"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("primary");
+            println!(
+                "  fallback: primary transport healthy ({fallback_transport}) — safe fallback active"
+            );
+        }
+    }
+    Ok(ok)
+}
+
+/// Calls a JSON-RPC method either on the local daemon (over Unix socket or TLS 1.3 mTLS
+/// transparently via `ControlClient`) or forwarded through the local Lattice Hub
+/// (`POST /api/rpc?machine=<peer>`, speaking TLS 1.3 mTLS when active) to a remote peer.
+async fn call_daemon_or_remote_rpc(
+    runtime_dir: &Path,
+    remote_machine: Option<&str>,
+    web_port: u16,
+    method: &str,
+    params: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let Some(machine) = normalize_remote_machine(remote_machine) else {
+        let mut client = connect_cli_or_seat(runtime_dir).await?;
+        return Ok(client.call(method, params).await?);
+    };
+
+    if machine.len() > 128
+        || !machine
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "invalid --machine target '{machine}': only ASCII alphanumeric, '.', '_', '-' allowed"
+        )
+        .into());
+    }
+
+    let body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }))?;
+    let path = format!("/api/rpc?machine={machine}");
+    let (status, parsed) = hub_http_request_json(runtime_dir, web_port, "POST", &path, Some(&body)).await?;
+    if status >= 400 {
+        let msg = parsed
+            .get("error")
+            .and_then(|e| {
+                e.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| e.get("message").and_then(|m| m.as_str()).map(|s| s.to_string()))
+            })
+            .unwrap_or_else(|| parsed.to_string());
+        return Err(format!("HTTP {status}: {msg}").into());
+    }
+    Ok(parsed)
+}
+
+fn parse_key_alg(raw: &str) -> Result<lattice_ipc::x509::KeyAlg, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "p256" | "ecdsa" | "ecdsa-p256" => Ok(lattice_ipc::x509::KeyAlg::P256),
+        "ed25519" => Ok(lattice_ipc::x509::KeyAlg::Ed25519),
+        other => Err(format!("invalid --alg '{other}': expected p256 | ed25519")),
+    }
+}
+
+fn parse_tls_role(raw: &str) -> Result<(lattice_ipc::x509::CertRole, String), String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "daemon" => Ok((lattice_ipc::x509::CertRole::Peer, "daemon".to_string())),
+        "hub" | "ui" => Ok((lattice_ipc::x509::CertRole::Peer, "ui".to_string())),
+        "cli" | "client" => Ok((lattice_ipc::x509::CertRole::Client, "cli".to_string())),
+        "peer" => Ok((lattice_ipc::x509::CertRole::Peer, "peer".to_string())),
+        "server" => Ok((lattice_ipc::x509::CertRole::Server, "server".to_string())),
+        other => Err(format!(
+            "invalid TLS role '{other}': expected daemon | hub | cli | peer"
+        )),
+    }
+}
+
+fn parse_san_list(sans: &[String]) -> (Vec<String>, Vec<std::net::IpAddr>) {
+    let mut dns = Vec::new();
+    let mut ips = Vec::new();
+    for s in sans {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            ips.push(ip);
+        } else {
+            dns.push(trimmed.to_string());
+        }
+    }
+    (dns, ips)
+}
+
+fn read_regular_file_bytes_no_symlink(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to read symlink: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if meta.len() > 256 * 1024 {
+        return Err(format!(
+            "file {} exceeds 256 KiB PEM limit",
+            path.display()
+        ));
+    }
+    fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
+}
+
+fn read_regular_file_no_symlink(path: &Path) -> Result<String, String> {
+    let bytes = read_regular_file_bytes_no_symlink(path)?;
+    String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing to use symlink directory: {}", dir.display()));
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to stat directory {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to use symlink directory: {}", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to chmod 0700 {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn validate_local_pki_dir(tls_dir: &Path) -> Result<(), String> {
+    let ca_pem = read_regular_file_no_symlink(&tls_dir.join("ca.crt"))?;
+    let daemon_crt = read_regular_file_no_symlink(&tls_dir.join("daemon.crt"))?;
+    let daemon_key_bytes =
+        ZeroizingBytes(read_regular_file_bytes_no_symlink(&tls_dir.join("daemon.key"))?);
+    let daemon_key = ZeroizingString::new(
+        std::str::from_utf8(daemon_key_bytes.as_slice())
+            .map_err(|_| "daemon.key is not valid UTF-8 PEM".to_string())?
+            .to_string(),
+    );
+    let res = lattice_ipc::x509::validate_mtls_bundle(
+        &ca_pem,
+        &daemon_crt,
+        daemon_key.as_str(),
+        lattice_ipc::x509::CertRole::Peer,
+    );
+    drop(daemon_key);
+    drop(daemon_key_bytes);
+    res.map_err(|e| format!("daemon mTLS PKI invalid in {}: {e}", tls_dir.display()))?;
+    Ok(())
+}
+
+fn run_tls_init(
+    tls_dir: &Path,
+    alg: &str,
+    days: u32,
+    sans: &[String],
+    force: bool,
+) -> Result<Value, String> {
+    let key_alg = parse_key_alg(alg)?;
+    let ca_days = days.saturating_mul(10).max(3650);
+    let machine_id = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "local".to_string());
+    let mut init_res =
+        lattice_ipc::x509::init_pki_dir(tls_dir, &machine_id, ca_days, days, key_alg, force)?;
+
+    if !sans.is_empty() {
+        let (san_dns, san_ips) = parse_san_list(sans);
+        let d_issued = lattice_ipc::x509::issue_to_dir(
+            tls_dir,
+            "daemon",
+            lattice_ipc::x509::CertRole::Peer,
+            &san_dns,
+            &san_ips,
+            days,
+            key_alg,
+            tls_dir,
+        )?;
+        let u_issued = lattice_ipc::x509::issue_to_dir(
+            tls_dir,
+            "ui",
+            lattice_ipc::x509::CertRole::Peer,
+            &san_dns,
+            &san_ips,
+            days,
+            key_alg,
+            tls_dir,
+        )?;
+        init_res.daemon_fingerprint_sha256 = d_issued.fingerprint_sha256;
+        init_res.ui_fingerprint_sha256 = u_issued.fingerprint_sha256;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "tls_dir": init_res.tls_dir.display().to_string(),
+        "ca_fingerprint_sha256": init_res.ca_fingerprint_sha256,
+        "daemon_fingerprint_sha256": init_res.daemon_fingerprint_sha256,
+        "ui_fingerprint_sha256": init_res.ui_fingerprint_sha256,
+        "cli_fingerprint_sha256": init_res.cli_fingerprint_sha256,
+        "files": init_res.files,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tls_issue(
+    ca_dir: &Path,
+    out_dir: &Path,
+    role: &str,
+    name: Option<&str>,
+    sans: &[String],
+    alg: &str,
+    days: u32,
+    force: bool,
+) -> Result<Value, String> {
+    let key_alg = parse_key_alg(alg)?;
+    let (cert_role, default_stem) = parse_tls_role(role)?;
+    let stem = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_stem);
+    let cert_path = out_dir.join(format!("{stem}.crt"));
+    let key_path = out_dir.join(format!("{stem}.key"));
+    if !force && (cert_path.exists() || key_path.exists()) {
+        return Err(format!(
+            "certificate '{}' already exists in {} (pass --force to overwrite)",
+            stem,
+            out_dir.display()
+        ));
+    }
+    let (san_dns, san_ips) = parse_san_list(sans);
+    let issued = lattice_ipc::x509::issue_to_dir(
+        ca_dir, stem, cert_role, &san_dns, &san_ips, days, key_alg, out_dir,
+    )?;
+    Ok(json!({
+        "ok": true,
+        "role": role,
+        "stem": stem,
+        "subject_cn": issued.subject_cn,
+        "fingerprint_sha256": issued.fingerprint_sha256,
+        "not_after_rfc3339": issued.not_after_rfc3339,
+        "cert_path": cert_path.display().to_string(),
+        "key_path": key_path.display().to_string(),
+        "ca_path": out_dir.join("ca.crt").display().to_string(),
+    }))
+}
+
+fn collect_local_tls_status(tls_dir: &Path, runtime_dir: &Path) -> Value {
+    let inspect_one = |filename: &str| -> Value {
+        let p = tls_dir.join(filename);
+        if !p.exists() {
+            return Value::Null;
+        }
+        match read_regular_file_no_symlink(&p)
+            .and_then(|pem| lattice_ipc::x509::inspect_cert_pem(&pem))
+        {
+            Ok(meta) => serde_json::to_value(meta).unwrap_or(Value::Null),
+            Err(e) => json!({ "error": e }),
+        }
+    };
+    let discovery = lattice_ipc::tls::load_mtls_discovery(runtime_dir);
+    json!({
+        "tls_dir": tls_dir.display().to_string(),
+        "certs": {
+            "ca": inspect_one("ca.crt"),
+            "daemon": inspect_one("daemon.crt"),
+            "ui": inspect_one("ui.crt"),
+            "cli": inspect_one("cli.crt"),
+        },
+        "discovery": discovery,
+        "env": {
+            "mtls_enabled": lattice_ipc::tls::mtls_env_enabled(),
+            "mtls_required": lattice_ipc::tls::mtls_env_required(),
+        }
+    })
+}
+
+async fn run_doctor(runtime_dir: &Path, json_mode: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let detected = lattice_adapters::discover_installed_harnesses();
+    let installed: Vec<&lattice_adapters::DetectedHarness> =
+        detected.iter().filter(|h| h.installed).collect();
+
+    let (daemon_info, tls_daemon_status, webhook_status) =
+        match ControlClient::connect_and_auth_cli(runtime_dir, "cli").await {
+            Ok(mut c) => {
+                let info = c
+                    .call("system.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("result").cloned());
+                let tls = c
+                    .call("tls.status", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("result").cloned());
+                let wh = c
+                    .call("webhook.status", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("result").cloned());
+                (info, tls, wh)
+            }
+            Err(_) => (None, None, None),
+        };
+    let tls_dir = lattice_ipc::tls::default_tls_dir();
+    let local_tls = collect_local_tls_status(&tls_dir, runtime_dir);
+    let mtls_enabled = tls_daemon_status
+        .as_ref()
+        .and_then(|v| v["enabled"].as_bool())
+        .or_else(|| local_tls["discovery"]["enabled"].as_bool())
+        .unwrap_or_else(lattice_ipc::tls::mtls_env_enabled);
+    let mtls_required = tls_daemon_status
+        .as_ref()
+        .and_then(|v| v["required"].as_bool())
+        .or_else(|| local_tls["discovery"]["required"].as_bool())
+        .unwrap_or_else(lattice_ipc::tls::mtls_env_required);
+    let daemon_cert_days_left = local_tls["certs"]["daemon"]["days_until_expiry"].as_i64();
+    let ca_cert_days_left = local_tls["certs"]["ca"]["days_until_expiry"].as_i64();
+    let pki_present = local_tls["certs"]["ca"].is_object()
+        && local_tls["certs"]["ca"].get("error").is_none();
+
+    let bus_sock = runtime_dir.join("bus.sock");
+    let bus_present = bus_sock.exists();
+    let tc_key = lattice_tailcat::resolve_key_path("lattice", None);
+    let tc_key_exists = tc_key.exists();
+    let tc_ver = lattice_tailcat::version();
+
+    let git_ver = Command::new("git")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    let clip_tools: Vec<&str> = ["wl-paste", "xclip", "xsel", "pbpaste", "pngpaste"]
+        .into_iter()
+        .filter(|b| lattice_adapters::find_harness_binary(b).is_some())
+        .collect();
+
+    let report = json!({
+        "ok": true,
+        "runtime_dir": runtime_dir.display().to_string(),
+        "daemon": {
+            "connected": daemon_info.is_some(),
+            "pid": daemon_info.as_ref().and_then(|d| d["pid"].as_u64()),
+            "storage_engine": daemon_info.as_ref().and_then(|d| d["storage_engine"].as_str()),
+            "storage_schema_version": daemon_info.as_ref().and_then(|d| d["storage_schema_version"].as_u64()),
+            "orchestrator_harness": daemon_info.as_ref().and_then(|d| d["orchestrator_harness"].as_str()),
+            "transport": daemon_info.as_ref().map(|d| d["transport"].clone()).unwrap_or(Value::Null),
+            "memory_tiers": daemon_info.as_ref().map(|d| d["memory_tiers"].clone()).unwrap_or(Value::Null),
+            "hotwash": daemon_info.as_ref().map(|d| d["hotwash"].clone()).unwrap_or(Value::Null),
+            "optional_modules": daemon_info.as_ref().map(|d| d["optional_modules"].clone()).unwrap_or(Value::Null),
+        },
+        "web_bus": {
+            "socket": bus_sock.display().to_string(),
+            "present": bus_present,
+        },
+        "mtls": {
+            "enabled": mtls_enabled,
+            "required": mtls_required,
+            "pki_present": pki_present,
+            "tls_dir": tls_dir.display().to_string(),
+            "ca_days_remaining": ca_cert_days_left,
+            "daemon_cert_days_remaining": daemon_cert_days_left,
+            "daemon": tls_daemon_status,
+        },
+        "webhook": webhook_status,
+        "tailcat": {
+            "engine": tc_ver,
+            "default_key_path": tc_key.display().to_string(),
+            "has_identity": tc_key_exists,
+        },
+        "harnesses": {
+            "installed_count": installed.len(),
+            "installed": installed.iter().map(|h| json!({
+                "provider": h.provider,
+                "binary_path": h.binary_path,
+                "supports_orchestrator": h.supports_orchestrator,
+                "supports_json_metrics": h.supports_json_metrics,
+                "supports_resume": h.supports_resume,
+            })).collect::<Vec<_>>(),
+        },
+        "environment": {
+            "ssh_session": tui_clipboard::is_ssh_session(),
+            "term": std::env::var("TERM").ok(),
+            "clipboard_tools": clip_tools,
+            "osc5522_ready": tui_clipboard::supports_kitty_osc5522(),
+            "git": git_ver,
+        }
+    });
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("Lattice Doctor");
+    println!("  runtime dir : {}", runtime_dir.display());
+    if let Some(ref info) = daemon_info {
+        let tr = &info["transport"];
+        let mode = tr["mode"].as_str().unwrap_or("unknown");
+        let port = tr["port"]
+            .as_u64()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let orch = info["orchestrator_harness"].as_str().unwrap_or("codex");
+        let mem = info["optional_modules"]["semantic_memory"]
+            .as_bool()
+            .unwrap_or(false);
+        let cron = info["optional_modules"]["cron_scheduler"]
+            .as_bool()
+            .unwrap_or(false);
+        let engine = info["storage_engine"]
+            .as_str()
+            .unwrap_or("bundled-sqlite-wal-multiwriter");
+        let schema_v = info["storage_schema_version"].as_u64().unwrap_or(0);
+        let mt = &info["memory_tiers"];
+        let hot_c = mt["hot"].as_u64().unwrap_or(0);
+        let cold_c = mt["cold"].as_u64().unwrap_or(0);
+        let hot_d = mt["hot_to_cold_days"].as_u64().unwrap_or(30);
+        let cold_d = mt["cold_rolloff_days"].as_u64().unwrap_or(60);
+        let hw = &info["hotwash"];
+        let hw_active = hw["active"].as_bool().unwrap_or(false);
+        let hw_harness = hw["harness"].as_str().unwrap_or("");
+        let hw_model = hw["model"].as_str().unwrap_or("auto");
+        let trc = &info["traces"];
+        let trc_cnt = trc["span_count"].as_u64().unwrap_or(0);
+        let trc_days = trc["retention_days"].as_u64().unwrap_or(7);
+        let trc_in = trc["otlp_ingest_endpoint"]
+            .as_str()
+            .unwrap_or("disabled");
+        let trc_fwd = trc["otlp_export"]["active"].as_bool().unwrap_or(false);
+        let trc_fwd_ep = trc["otlp_export"]["endpoint"].as_str().unwrap_or("");
+        println!(
+            "  daemon      : ✓ running (pid={}) · transport={mode} (port={port}, port22=blocked)",
+            info["pid"].as_u64().unwrap_or(0)
+        );
+        println!("  storage     : {engine} (schema v{schema_v}, bundled — zero external sqlite binary)");
+        println!("  orchestrator: {orch}");
+        println!(
+            "  memory      : semantic_memory={mem} · hot={hot_c} · cold={cold_c} (demote={hot_d}d, rolloff=+{cold_d}d)"
+        );
+        println!(
+            "  traces      : spans={trc_cnt} · rolloff<={trc_days}d · otlp_ingest={trc_in} · forward={}",
+            if trc_fwd { trc_fwd_ep } else { "off" }
+        );
+        if hw_active {
+            println!("  hotwash     : ✓ active (harness={hw_harness}, model={hw_model}) · cron={cron}");
+        } else {
+            println!(
+                "  hotwash     : · disabled (set --hotwash-enabled true --hotwash-harness <harness|auto>) · cron={cron}"
+            );
+        }
+    } else {
+        println!("  daemon      : · not running (bare `lattice` auto-starts in --tui-only mode)");
+    }
+    println!(
+        "  web bus     : {} ({})",
+        if bus_present { "✓ active" } else { "· inactive" },
+        bus_sock.display()
+    );
+    let cert_days_str = match daemon_cert_days_left {
+        Some(d) => format!(" · daemon_cert_expiry={d}d"),
+        None if pki_present => " · ca=present".to_string(),
+        None => " · pki=not initialized".to_string(),
+    };
+    println!(
+        "  mtls        : enabled={mtls_enabled} · required={mtls_required}{cert_days_str} ({})",
+        tls_dir.display()
+    );
+    if let Some(ref wh) = webhook_status {
+        let wh_en = wh["enabled"].as_bool().unwrap_or(false);
+        let wh_bind = wh["bind_addr"].as_str().unwrap_or("");
+        let wh_rx = wh["total_received"].as_u64().unwrap_or(0);
+        let wh_ok = wh["total_accepted"].as_u64().unwrap_or(0);
+        let wh_rej = wh["total_rejected"].as_u64().unwrap_or(0);
+        if wh_en {
+            println!(
+                "  webhook     : ✓ listening ({wh_bind}) · received={wh_rx} accepted={wh_ok} rejected={wh_rej}"
+            );
+        } else {
+            println!("  webhook     : · disabled");
+        }
+    }
+    println!(
+        "  tailcat     : ✓ {tc_ver} · identity={} ({})",
+        if tc_key_exists { "present" } else { "not yet created" },
+        tc_key.display()
+    );
+    let names: Vec<&str> = installed.iter().map(|h| h.provider.as_str()).collect();
+    println!(
+        "  harnesses   : {} installed ({})",
+        installed.len(),
+        names.join(", ")
+    );
+    for h in &installed {
+        println!(
+            "                ✓ {:<14} {}",
+            h.provider,
+            h.binary_path.as_deref().unwrap_or("builtin")
+        );
+    }
+    println!(
+        "  clipboard   : ssh={} · osc5522={} · local_tools=[{}]",
+        tui_clipboard::is_ssh_session(),
+        tui_clipboard::supports_kitty_osc5522(),
+        clip_tools.join(", ")
+    );
+    println!(
+        "  git         : {}",
+        git_ver.as_deref().unwrap_or("not found")
+    );
+    Ok(())
+}
+
+/// Build the full clap `Command` tree for shell tab autocomplete, grafting the bundled
+/// `lattice daemon` subcommands (`start`, `stop`, `status`, `version` + flags) into `daemon`.
+fn build_completion_command() -> clap::Command {
+    let daemon_cmd = lattice_daemon::cli::build_command().name("daemon");
+    let mut root = Cli::command();
+    root = root.mut_subcommand("daemon", |_| daemon_cmd.clone());
+    root
+}
+
+fn detect_user_shell() -> Option<Shell> {
+    let shell_env = std::env::var("SHELL").ok()?;
+    let base = Path::new(&shell_env)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "bash" => Some(Shell::Bash),
+        "zsh" => Some(Shell::Zsh),
+        "fish" => Some(Shell::Fish),
+        "elvish" => Some(Shell::Elvish),
+        "pwsh" | "powershell" => Some(Shell::PowerShell),
+        _ => None,
+    }
+}
+
+fn generate_completions_string(shell: Shell) -> String {
+    let mut cmd = build_completion_command();
+    let mut buf = Vec::new();
+    generate(shell, &mut cmd, "lattice", &mut buf);
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+fn run_completions(
+    shell: Option<Shell>,
+    install: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let target_shell = match shell {
+        Some(s) => s,
+        None if install => detect_user_shell().ok_or(
+            "could not detect shell from $SHELL; pass one explicitly: bash | zsh | fish | powershell | elvish",
+        )?,
+        None => {
+            return Err(
+                "specify a shell (bash | zsh | fish | powershell | elvish) or pass --install to auto-detect $SHELL"
+                    .into(),
+            );
+        }
+    };
+
+    let script = generate_completions_string(target_shell);
+    if !install {
+        print!("{script}");
+        return Ok(());
+    }
+
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let xdg_data = std::env::var("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join(".local/share"));
+    let xdg_config = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join(".config"));
+
+    let (dest, hint) = match target_shell {
+        Shell::Bash => (
+            xdg_data.join("bash-completion/completions/lattice"),
+            "Open a new shell or run: source ~/.local/share/bash-completion/completions/lattice",
+        ),
+        Shell::Zsh => (
+            home.join(".zfunc/_lattice"),
+            "Ensure `fpath=(~/.zfunc $fpath); autoload -Uz compinit && compinit` is in ~/.zshrc",
+        ),
+        Shell::Fish => (
+            xdg_config.join("fish/completions/lattice.fish"),
+            "Fish automatically loads completions on next prompt (or `source ~/.config/fish/completions/lattice.fish`)",
+        ),
+        Shell::Elvish => (
+            xdg_config.join("elvish/lib/lattice.elv"),
+            "Add `use lattice` to ~/.config/elvish/rc.elv",
+        ),
+        Shell::PowerShell => (
+            xdg_config.join("powershell/lattice.ps1"),
+            "Dot-source this file from your PowerShell $PROFILE",
+        ),
+        _ => {
+            return Err(format!("unsupported shell for --install: {target_shell:?}").into());
+        }
+    };
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&dest, &script)?;
+    println!("Installed {target_shell} tab completions -> {}", dest.display());
+    println!("{hint}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod cli_completions_tests {
+    use super::*;
+
+    #[test]
+    fn completions_cover_top_level_tailcat_setkey_and_daemon_flags() {
+        // Large clap derive tree uses >2 MiB stack in unoptimized debug builds; run on an 8 MiB thread.
+        let handle = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+                    let out = generate_completions_string(shell);
+                    assert!(!out.is_empty(), "empty completion script for {shell:?}");
+                    assert!(out.contains("tailcat"), "{shell:?} missing tailcat");
+                    assert!(out.contains("setkey"), "{shell:?} missing tailcat setkey");
+                    assert!(out.contains("completions"), "{shell:?} missing completions");
+                    assert!(out.contains("tailcat-seed"), "{shell:?} missing daemon tailcat-seed");
+                    assert!(out.contains("tui-only"), "{shell:?} missing tui-only");
+                    assert!(out.contains("webhook"), "{shell:?} missing webhook");
+                    assert!(out.contains("flow"), "{shell:?} missing flow");
+                    assert!(out.contains("tls"), "{shell:?} missing tls");
+                }
+            })
+            .expect("spawn completion test thread");
+        handle.join().expect("completion test passed");
+    }
+
+    #[test]
+    fn clap_parses_automation_tls_and_no_alias_collisions() {
+        let handle = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                // Verify clap debug_assert passes (catches any alias or arg name collisions!)
+                Cli::command().debug_assert();
+
+                // 1. lattice loop create / upsert / list / run / logs / pause / resume / delete / status
+                let c = Cli::try_parse_from([
+                    "lattice",
+                    "loop",
+                    "create",
+                    "triage-loop",
+                    "--kind",
+                    "queue_consumer",
+                    "--queue",
+                    "tickets",
+                    "--source-machine",
+                    "peer1",
+                    "--concurrency",
+                    "4",
+                    "--rate-limit-per-min",
+                    "60",
+                    "--lease-ms",
+                    "45000",
+                    "--action-kind",
+                    "agent",
+                    "--action-seat",
+                    "seat-a",
+                    "--action-harness",
+                    "codex",
+                    "--action-model",
+                    "o3",
+                    "--action-prompt",
+                    "Fix {{id}}",
+                    "--output-queue",
+                    "done",
+                    "--machine",
+                    "peer2",
+                    "--json",
+                ])
+                .expect("parse loop create");
+                assert_eq!(c.machine.as_deref(), Some("peer2"));
+                assert!(c.json);
+                assert!(matches!(
+                    c.command,
+                    Some(Commands::Loop {
+                        action: LoopAction::Create { .. }
+                    })
+                ));
+
+                Cli::try_parse_from(["lattice", "loop", "list", "--all-machines", "--enabled-only"])
+                    .expect("parse loop list");
+                Cli::try_parse_from(["lattice", "loop", "run", "triage-loop", "--dry-run"])
+                    .expect("parse loop run");
+                Cli::try_parse_from(["lattice", "loop", "logs", "triage-loop", "--limit", "20"])
+                    .expect("parse loop logs");
+                Cli::try_parse_from(["lattice", "loop", "status"]).expect("parse loop status");
+
+                // 2. lattice watch still parses cleanly without alias collision
+                let cw = Cli::try_parse_from(["lattice", "watch", "status"]).expect("parse watch");
+                assert!(matches!(cw.command, Some(Commands::Watch { .. })));
+
+                // 3. lattice webhook create / test / list / status
+                let cwh = Cli::try_parse_from([
+                    "lattice",
+                    "webhook",
+                    "create",
+                    "gh-issues",
+                    "--target-queue",
+                    "peer1:issues",
+                    "--auth-mode",
+                    "hmac_sha256",
+                    "--secret-ref",
+                    "gh_secret",
+                    "--hmac-format",
+                    "github",
+                    "--signature-header",
+                    "X-Hub-Signature-256",
+                    "--replay-header",
+                    "X-GitHub-Delivery",
+                    "--max-skew-secs",
+                    "300",
+                    "--extract-path",
+                    "issue",
+                    "--expose-via-hub",
+                ])
+                .expect("parse webhook create");
+                assert!(matches!(
+                    cwh.command,
+                    Some(Commands::Webhook {
+                        action: WebhookAction::Create { .. }
+                    })
+                ));
+
+                Cli::try_parse_from([
+                    "lattice",
+                    "webhook",
+                    "test",
+                    "gh-issues",
+                    "--payload",
+                    "{\"ok\":true}",
+                    "--header",
+                    "X-GitHub-Event:issues",
+                    "--dry-run",
+                ])
+                .expect("parse webhook test");
+
+                // 4. lattice flow apply / list / get / delete
+                let cf = Cli::try_parse_from([
+                    "lattice",
+                    "flow",
+                    "apply",
+                    "-",
+                    "--dry-run",
+                    "--machine",
+                    "peer1",
+                ])
+                .expect("parse flow apply");
+                assert!(matches!(
+                    cf.command,
+                    Some(Commands::Flow {
+                        action: FlowAction::Apply { dry_run: true, .. }
+                    })
+                ));
+                Cli::try_parse_from(["lattice", "flow", "delete", "my-flow", "--cascade"])
+                    .expect("parse flow delete");
+
+                // 5. lattice msg send / inbox / ack / reply / list + lattice tell (no alias collision!)
+                let cm = Cli::try_parse_from([
+                    "lattice",
+                    "msg",
+                    "send",
+                    "seat-beta",
+                    "please run tests",
+                    "--to-machine",
+                    "peer1",
+                    "--from",
+                    "seat-alpha",
+                    "--correlation-id",
+                    "corr-1",
+                    "--reply-to",
+                    "seat-alpha",
+                    "--priority",
+                    "10",
+                    "--ttl-ms",
+                    "60000",
+                    "--no-wait-idle",
+                ])
+                .expect("parse msg send");
+                assert!(matches!(
+                    cm.command,
+                    Some(Commands::Msg {
+                        action: MsgAction::Send {
+                            no_wait_idle: true,
+                            ..
+                        }
+                    })
+                ));
+                Cli::try_parse_from(["lattice", "msg", "inbox", "--seat", "seat-beta"])
+                    .expect("parse msg inbox");
+                Cli::try_parse_from([
+                    "lattice",
+                    "msg",
+                    "ack",
+                    "am_123",
+                    "--result",
+                    "{\"ok\":true}",
+                ])
+                .expect("parse msg ack");
+                Cli::try_parse_from(["lattice", "msg", "reply", "am_123", "all green"])
+                    .expect("parse msg reply");
+                Cli::try_parse_from(["lattice", "msg", "list", "--all-machines"])
+                    .expect("parse msg list");
+                let ct = Cli::try_parse_from(["lattice", "tell", "codex", "hi"])
+                    .expect("parse tell");
+                assert!(matches!(ct.command, Some(Commands::Tell { .. })));
+
+                // 6. lattice tls init / issue / import / enable / disable / rotate / status
+                Cli::try_parse_from([
+                    "lattice",
+                    "tls",
+                    "init",
+                    "--alg",
+                    "ed25519",
+                    "--days",
+                    "90",
+                    "--san",
+                    "myhost.local",
+                    "--san",
+                    "10.0.0.5",
+                    "--force",
+                ])
+                .expect("parse tls init");
+                Cli::try_parse_from([
+                    "lattice",
+                    "tls",
+                    "issue",
+                    "peer",
+                    "--name",
+                    "worker-1",
+                    "--san",
+                    "worker-1.local",
+                ])
+                .expect("parse tls issue positional");
+                Cli::try_parse_from([
+                    "lattice",
+                    "tls",
+                    "issue",
+                    "--role",
+                    "cli",
+                    "--name",
+                    "ops-cli",
+                ])
+                .expect("parse tls issue --role");
+
+                // 7. lattice policy list / status / show / set / reset
+                let cp_list = Cli::try_parse_from([
+                    "lattice",
+                    "policy",
+                    "list",
+                    "--machine",
+                    "peer-a",
+                    "--json",
+                ])
+                .expect("parse policy list");
+                assert_eq!(cp_list.machine.as_deref(), Some("peer-a"));
+                assert!(cp_list.json);
+                assert!(matches!(
+                    cp_list.command,
+                    Some(Commands::Policy {
+                        action: PolicyAction::List { all_machines: false }
+                    })
+                ));
+
+                let cp_status = Cli::try_parse_from(["lattice", "policy", "status", "--all-machines"])
+                    .expect("parse policy status");
+                assert!(matches!(
+                    cp_status.command,
+                    Some(Commands::Policy {
+                        action: PolicyAction::List { all_machines: true }
+                    })
+                ));
+
+                Cli::try_parse_from(["lattice", "policy", "show"]).expect("parse policy show");
+
+                let cp_set = Cli::try_parse_from(["lattice", "policy", "set", "files_write", "off"])
+                    .expect("parse policy set");
+                assert!(matches!(
+                    cp_set.command,
+                    Some(Commands::Policy {
+                        action: PolicyAction::Set { ref feature, ref value }
+                    }) if feature == "files_write" && value == "off"
+                ));
+
+                let cp_set_all = Cli::try_parse_from(["lattice", "policy", "set", "all", "on"])
+                    .expect("parse policy set all");
+                assert!(matches!(
+                    cp_set_all.command,
+                    Some(Commands::Policy {
+                        action: PolicyAction::Set { ref feature, ref value }
+                    }) if feature == "all" && value == "on"
+                ));
+
+                let cp_reset = Cli::try_parse_from(["lattice", "policy", "reset", "--json"])
+                    .expect("parse policy reset");
+                assert!(cp_reset.json);
+                assert!(matches!(
+                    cp_reset.command,
+                    Some(Commands::Policy {
+                        action: PolicyAction::Reset
+                    })
+                ));
+
+                assert_eq!(parse_policy_bool("on").unwrap(), true);
+                assert_eq!(parse_policy_bool("true").unwrap(), true);
+                assert_eq!(parse_policy_bool("1").unwrap(), true);
+                assert_eq!(parse_policy_bool("off").unwrap(), false);
+                assert_eq!(parse_policy_bool("false").unwrap(), false);
+                assert_eq!(parse_policy_bool("0").unwrap(), false);
+                assert!(parse_policy_bool("maybe").is_err());
+
+                Cli::try_parse_from([
+                    "lattice",
+                    "tls",
+                    "import",
+                    "--ca",
+                    "ca.crt",
+                    "--cert",
+                    "daemon.crt",
+                    "--key",
+                    "daemon.key",
+                    "--role",
+                    "daemon",
+                    "--to-vault",
+                ])
+                .expect("parse tls import");
+                Cli::try_parse_from([
+                    "lattice",
+                    "tls",
+                    "enable",
+                    "--required",
+                    "--strict-web",
+                ])
+                .expect("parse tls enable");
+                Cli::try_parse_from(["lattice", "tls", "disable"]).expect("parse tls disable");
+                Cli::try_parse_from(["lattice", "tls", "rotate", "--role", "all", "--reload"])
+                    .expect("parse tls rotate --reload");
+                Cli::try_parse_from(["lattice", "tls", "rotate", "--role", "daemon", "--no-reload"])
+                    .expect("parse tls rotate --no-reload");
+                Cli::try_parse_from(["lattice", "tls", "status"]).expect("parse tls status");
+
+                // 7. Upgraded queue create / push / work & adapter create / call / cursor
+                Cli::try_parse_from([
+                    "lattice",
+                    "queue",
+                    "create",
+                    "jobs",
+                    "--max-depth",
+                    "1000",
+                    "--ttl-ms",
+                    "60000",
+                    "--completed-retention-ms",
+                    "86400000",
+                    "--idempotency-ttl-ms",
+                    "3600000",
+                    "--dlq",
+                    "jobs-dlq",
+                    "--dlq-alert",
+                    "seat-ops",
+                    "--namespace",
+                    "host",
+                    "--control-only",
+                ])
+                .expect("parse queue create upgraded");
+                Cli::try_parse_from([
+                    "lattice",
+                    "queue",
+                    "push",
+                    "jobs",
+                    "--ttl-ms",
+                    "30000",
+                    "--target-machine",
+                    "peer1",
+                ])
+                .expect("parse queue push upgraded");
+                let cqw = Cli::try_parse_from([
+                    "lattice",
+                    "queue",
+                    "work",
+                    "jobs",
+                    "--to-agent",
+                    "seat-worker",
+                    "--prompt-template",
+                    "Process {{id}}",
+                    "--from-machine",
+                    "peer1",
+                    "--concurrency",
+                    "4",
+                    "--once",
+                ])
+                .expect("parse queue work --to-agent");
+                assert!(matches!(
+                    cqw.command,
+                    Some(Commands::Queue {
+                        action: QueueAction::Work {
+                            exec_cmd: None,
+                            to_agent: Some(_),
+                            concurrency: 4,
+                            ..
+                        }
+                    })
+                ));
+                // Multi-lane queue & loop CLI flags
+                Cli::try_parse_from([
+                    "lattice",
+                    "queue",
+                    "push",
+                    "jobs",
+                    "--lane",
+                    "urgent",
+                    "--payload",
+                    "{\"k\":1}",
+                ])
+                .expect("parse queue push --lane");
+                Cli::try_parse_from([
+                    "lattice",
+                    "queue",
+                    "pull",
+                    "jobs",
+                    "--lane",
+                    "urgent",
+                    "--lane",
+                    "default,batch",
+                    "--strategy",
+                    "round_robin",
+                    "--limit",
+                    "3",
+                ])
+                .expect("parse queue pull --lane --strategy");
+                Cli::try_parse_from(["lattice", "queue", "pause", "jobs", "--lane", "batch"])
+                    .expect("parse queue pause --lane");
+                Cli::try_parse_from(["lattice", "queue", "resume", "jobs", "--lane", "batch"])
+                    .expect("parse queue resume --lane");
+                let cqw_multi = Cli::try_parse_from([
+                    "lattice",
+                    "queue",
+                    "work",
+                    "--queue",
+                    "jobs",
+                    "--queue",
+                    "emails,alerts",
+                    "--lane",
+                    "urgent",
+                    "--lane",
+                    "default",
+                    "--strategy",
+                    "strict",
+                    "--to-queue",
+                    "done-q",
+                    "--once",
+                ])
+                .expect("parse queue work multi-queue & multi-lane");
+                assert!(matches!(
+                    cqw_multi.command,
+                    Some(Commands::Queue {
+                        action: QueueAction::Work {
+                            ref extra_queues,
+                            ref lanes,
+                            ref strategy,
+                            ..
+                        }
+                    }) if extra_queues.len() == 3 && lanes.len() == 2 && strategy == "strict"
+                ));
+                let cl_lanes = Cli::try_parse_from([
+                    "lattice",
+                    "loop",
+                    "create",
+                    "rr-consumer",
+                    "--kind",
+                    "queue_consumer",
+                    "--queue",
+                    "jobs",
+                    "--lane",
+                    "urgent",
+                    "--lane",
+                    "batch",
+                    "--lane-strategy",
+                    "round_robin",
+                    "--action-kind",
+                    "enqueue",
+                    "--action-queue",
+                    "out-q",
+                ])
+                .expect("parse loop create --lane --lane-strategy");
+                assert!(matches!(
+                    cl_lanes.command,
+                    Some(Commands::Loop {
+                        action: LoopAction::Create {
+                            ref lanes,
+                            lane_strategy: Some(ref strat),
+                            ..
+                        }
+                    }) if lanes.len() == 2 && strat == "round_robin"
+                ));
+                let cac = Cli::try_parse_from([
+                    "lattice",
+                    "adapter",
+                    "create",
+                    "proto-svc",
+                    "--url",
+                    "https://api.example.com/v1/items",
+                    "--protocol",
+                    "protobuf",
+                    "--proto-field",
+                    "1=id",
+                    "--proto-field",
+                    "2=title",
+                    "--route-match-mode",
+                    "all",
+                    "--allow-adapter-invoke",
+                    "--target-machine",
+                    "peer1",
+                ])
+                .expect("parse adapter create --proto-field");
+                assert!(matches!(
+                    cac.command,
+                    Some(Commands::Adapter {
+                        action: ApiAdapterAction::Create {
+                            allow_adapter_invoke: Some(true),
+                            ..
+                        }
+                    })
+                ));
+                Cli::try_parse_from([
+                    "lattice",
+                    "adapter",
+                    "call",
+                    "proto-svc",
+                    "--use-cursor",
+                    "--cursor-scope",
+                    "tenant-a",
+                ])
+                .expect("parse adapter call --use-cursor");
+                Cli::try_parse_from([
+                    "lattice",
+                    "adapter",
+                    "cursor",
+                    "get",
+                    "proto-svc",
+                    "--scope",
+                    "tenant-a",
+                ])
+                .expect("parse adapter cursor get");
+                Cli::try_parse_from(["lattice", "adapter", "cursor", "reset", "proto-svc"])
+                    .expect("parse adapter cursor reset");
+
+                // Verify zero clap flag/alias collisions across the entire CLI
+                Cli::command().debug_assert();
+
+                // Machines mTLS add / mtls / test-mtls + tls test parsing
+                let fp64 = "a".repeat(64);
+                let cm_add = Cli::try_parse_from([
+                    "lattice",
+                    "machines",
+                    "add",
+                    "gpu-box",
+                    "--tailcat",
+                    "tc-demo-addr",
+                    "--mtls",
+                    "--mtls-port",
+                    "3479",
+                    "--mtls-ca",
+                    "/tmp/ca.crt",
+                    "--mtls-cert",
+                    "/tmp/cli.crt",
+                    "--mtls-key",
+                    "/tmp/cli.key",
+                    "--mtls-server-name",
+                    "gpu-box.local",
+                    "--mtls-fingerprint",
+                    &fp64,
+                ])
+                .expect("parse machines add --mtls");
+                assert!(matches!(
+                    cm_add.command,
+                    Some(Commands::Machines {
+                        action: MachinesAction::Add {
+                            mtls: true,
+                            mtls_port: Some(3479),
+                            mtls_ca: Some(_),
+                            mtls_cert: Some(_),
+                            mtls_key: Some(_),
+                            mtls_server_name: Some(_),
+                            mtls_fingerprint: Some(_),
+                            ..
+                        }
+                    })
+                ));
+
+                let cm_mtls = Cli::try_parse_from([
+                    "lattice",
+                    "machines",
+                    "mtls",
+                    "local",
+                    "--enable",
+                    "--port",
+                    "3479",
+                    "--server-name",
+                    "localhost",
+                    "--fingerprint",
+                    &fp64,
+                ])
+                .expect("parse machines mtls local --enable");
+                assert!(matches!(
+                    cm_mtls.command,
+                    Some(Commands::Machines {
+                        action: MachinesAction::Mtls {
+                            ref id,
+                            enable: true,
+                            disable: false,
+                            port: Some(3479),
+                            ..
+                        }
+                    }) if id == "local"
+                ));
+
+                let cm_mtls_clear = Cli::try_parse_from([
+                    "lattice",
+                    "machines",
+                    "mtls",
+                    "tc3",
+                    "--disable",
+                    "--clear-certs",
+                ])
+                .expect("parse machines mtls tc3 --disable --clear-certs");
+                assert!(matches!(
+                    cm_mtls_clear.command,
+                    Some(Commands::Machines {
+                        action: MachinesAction::Mtls {
+                            ref id,
+                            enable: false,
+                            disable: true,
+                            clear_certs: true,
+                            ..
+                        }
+                    }) if id == "tc3"
+                ));
+
+                assert!(
+                    Cli::try_parse_from([
+                        "lattice",
+                        "machines",
+                        "mtls",
+                        "local",
+                        "--enable",
+                        "--disable",
+                    ])
+                    .is_err(),
+                    "--enable and --disable must conflict"
+                );
+
+                let cm_test = Cli::try_parse_from([
+                    "lattice",
+                    "machines",
+                    "test-mtls",
+                    "local",
+                    "--port",
+                    "3479",
+                    "--server-name",
+                    "localhost",
+                ])
+                .expect("parse machines test-mtls local");
+                assert!(matches!(
+                    cm_test.command,
+                    Some(Commands::Machines {
+                        action: MachinesAction::TestMtls {
+                            ref id,
+                            port: Some(3479),
+                            ..
+                        }
+                    }) if id == "local"
+                ));
+
+                let ct_direct = Cli::try_parse_from([
+                    "lattice",
+                    "tls",
+                    "test",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "3479",
+                    "--pqc-required",
+                ])
+                .expect("parse tls test direct");
+                assert!(ct_direct.machine.is_none());
+                assert!(matches!(
+                    ct_direct.command,
+                    Some(Commands::Tls {
+                        action: TlsAction::Test {
+                            host: Some(ref h),
+                            port: Some(3479),
+                            pqc_required: true,
+                            ..
+                        }
+                    }) if h == "127.0.0.1"
+                ));
+
+                let ct_machine = Cli::try_parse_from([
+                    "lattice",
+                    "tls",
+                    "test",
+                    "--machine",
+                    "local",
+                    "--port",
+                    "3479",
+                ])
+                .expect("parse tls test --machine local");
+                assert_eq!(ct_machine.machine.as_deref(), Some("local"));
+                assert!(matches!(
+                    ct_machine.command,
+                    Some(Commands::Tls {
+                        action: TlsAction::Test {
+                            port: Some(3479),
+                            ..
+                        }
+                    })
+                ));
+            })
+            .expect("spawn clap test thread");
+        handle.join().expect("clap parse tests passed");
+    }
+
+    #[test]
+    fn mtls_pem_bundle_validation_all_or_none_symlink_and_size_cap() {
+        let unique = format!(
+            "lattice-mtls-bundle-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&root).unwrap();
+
+        let ca_p = root.join("ca.crt");
+        let cert_p = root.join("cli.crt");
+        let key_p = root.join("cli.key");
+        fs::write(&ca_p, "CA-PEM").unwrap();
+        fs::write(&cert_p, "CERT-PEM").unwrap();
+        fs::write(&key_p, "KEY-PEM").unwrap();
+
+        // All-or-none enforcement
+        assert!(load_optional_mtls_cert_bundle(None, None, None, "mtls-").unwrap().is_none());
+        let partial_err =
+            load_optional_mtls_cert_bundle(Some(&ca_p), None, None, "mtls-").err().unwrap();
+        assert!(partial_err.contains("--mtls-ca"));
+        assert!(load_optional_mtls_cert_bundle(Some(&ca_p), Some(&cert_p), None, "").is_err());
+
+        // Symlink rejection
+        let key_link = root.join("key-link.pem");
+        std::os::unix::fs::symlink(&key_p, &key_link).unwrap();
+        let sym_err = load_optional_mtls_cert_bundle(Some(&ca_p), Some(&cert_p), Some(&key_link), "")
+            .err()
+            .unwrap();
+        assert!(sym_err.contains("symlink"), "got: {sym_err}");
+
+        // 128 KiB size limit rejection
+        let huge_p = root.join("huge.pem");
+        fs::write(&huge_p, vec![b'A'; (MAX_MTLS_UPLOAD_PEM_BYTES as usize) + 1]).unwrap();
+        let size_err = load_optional_mtls_cert_bundle(Some(&huge_p), Some(&cert_p), Some(&key_p), "")
+            .err()
+            .unwrap();
+        assert!(size_err.contains("128 KiB"), "got: {size_err}");
+
+        // Valid bundle succeeds
+        let bundle = load_optional_mtls_cert_bundle(Some(&ca_p), Some(&cert_p), Some(&key_p), "")
+            .unwrap()
+            .unwrap();
+        assert_eq!(bundle.ca_pem, "CA-PEM");
+        assert_eq!(bundle.cert_pem, "CERT-PEM");
+        assert_eq!(bundle.key_pem.as_str(), "KEY-PEM");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_tls_test_roundtrip_pass_wrong_ca_and_wrong_fingerprint() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let unique = format!(
+            "lattice-tls-direct-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let pki_a = root.join("pki-a");
+        let pki_b = root.join("pki-b");
+
+        let init_a = run_tls_init(&pki_a, "p256", 30, &[], true).expect("init pki_a");
+        let _init_b = run_tls_init(&pki_b, "p256", 30, &[], true).expect("init pki_b");
+        let expected_daemon_fp = init_a["daemon_fingerprint_sha256"]
+            .as_str()
+            .expect("daemon fp")
+            .to_string();
+
+        let (ca_a, srv_cert_a, srv_key_a) =
+            lattice_ipc::tls::load_server_pem_triplet(Some(&pki_a), "daemon").expect("server pem");
+        let srv_cfg = lattice_ipc::tls::build_mtls_server_config(&ca_a, &srv_cert_a, &srv_key_a)
+            .expect("server tls cfg");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let acceptor = TlsAcceptor::from(srv_cfg);
+
+            // Spawn server accepting 3 sequential connections (pass, wrong CA, wrong fingerprint)
+            let srv = tokio::spawn(async move {
+                for _ in 0..3 {
+                    if let Ok((tcp, _)) = listener.accept().await
+                        && let Ok(mut tls) = acceptor.accept(tcp).await
+                    {
+                        let _ = tls.shutdown().await;
+                    }
+                }
+            });
+
+            // 1. PASS with valid PKI + matching fingerprint + pqc_required=true
+            let pass_res = run_direct_mtls_test(DirectMtlsTestOpts {
+                host: "127.0.0.1".to_string(),
+                port,
+                fallback_port: None,
+                ca: Some(pki_a.join("ca.crt")),
+                cert: Some(pki_a.join("cli.crt")),
+                key: Some(pki_a.join("cli.key")),
+                dir: None,
+                server_name: Some("localhost".to_string()),
+                fingerprint: Some(expected_daemon_fp.clone()),
+                pqc_required: true,
+            })
+            .await
+            .expect("direct test call ok");
+            let pass_json = serde_json::to_string(&pass_res).unwrap();
+            assert!(!pass_json.contains("PRIVATE KEY"), "never leak key");
+            assert_eq!(pass_res["ok"], json!(true), "expected PASS: {pass_res}");
+            assert_eq!(pass_res["protocol"], json!("TLSv1.3"));
+            assert_eq!(pass_res["key_exchange"], json!("X25519MLKEM768"));
+            assert_eq!(pass_res["pqc"], json!(true));
+            assert_eq!(pass_res["peer_fingerprint_sha256"], json!(expected_daemon_fp));
+            assert_eq!(pass_res["fingerprint_matched"], json!(true));
+
+            // 2. FAIL with wrong CA (pki_b trusts CA B, server presents CA A)
+            let wrong_ca_res = run_direct_mtls_test(DirectMtlsTestOpts {
+                host: "127.0.0.1".to_string(),
+                port,
+                fallback_port: None,
+                ca: Some(pki_b.join("ca.crt")),
+                cert: Some(pki_b.join("cli.crt")),
+                key: Some(pki_b.join("cli.key")),
+                dir: None,
+                server_name: Some("localhost".to_string()),
+                fingerprint: None,
+                pqc_required: false,
+            })
+            .await
+            .expect("wrong CA test returns structured failure");
+            assert_eq!(wrong_ca_res["ok"], json!(false), "wrong CA must fail");
+            assert!(
+                wrong_ca_res["error"]
+                    .as_str()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+            );
+
+            // 3. FAIL with wrong pinned fingerprint
+            let wrong_fp = "0".repeat(64);
+            let wrong_fp_res = run_direct_mtls_test(DirectMtlsTestOpts {
+                host: "127.0.0.1".to_string(),
+                port,
+                fallback_port: None,
+                ca: None,
+                cert: None,
+                key: None,
+                dir: Some(pki_a.clone()),
+                server_name: None,
+                fingerprint: Some(wrong_fp),
+                pqc_required: false,
+            })
+            .await
+            .expect("wrong fingerprint returns structured failure");
+            assert_eq!(wrong_fp_res["ok"], json!(false), "wrong fingerprint must fail");
+            assert_eq!(wrong_fp_res["fingerprint_matched"], json!(false));
+            assert!(
+                wrong_fp_res["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("fingerprint mismatch")
+            );
+
+            let _ = srv.await;
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_machine_mtls_endpoints_send_expected_methods_and_payloads() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let unique = format!(
+            "lattice-hub-mtls-http-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let rt_dir = root.join("rt");
+        fs::create_dir_all(&rt_dir).unwrap();
+        let ca_p = root.join("ca.crt");
+        let cert_p = root.join("cli.crt");
+        let key_p = root.join("cli.key");
+        fs::write(&ca_p, "TEST-CA-PEM").unwrap();
+        fs::write(&cert_p, "TEST-CERT-PEM").unwrap();
+        fs::write(&key_p, "TEST-PRIVATE-KEY-PEM").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind mock hub");
+            let port = listener.local_addr().expect("addr").port();
+
+            let srv = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                for _ in 0..3 {
+                    let (mut sock, _) = listener.accept().await.expect("accept");
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.expect("read");
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                            let content_len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= pos + 4 + content_len {
+                                let req_line = head.lines().next().unwrap_or("").to_string();
+                                let body_val: Value =
+                                    serde_json::from_slice(&buf[pos + 4..pos + 4 + content_len])
+                                        .unwrap_or(Value::Null);
+                                seen.push((req_line.clone(), body_val));
+                                let resp_body = if req_line.starts_with("POST /api/machines ") {
+                                    json!({"id":"tc9","label":"gpu","mode":"tailcat","mtls":true,"mtls_port":3479})
+                                } else if req_line.starts_with("PATCH /api/machines/tc9 ") {
+                                    json!({"id":"tc9","mtls":false,"mtls_has_custom_certs":false})
+                                } else {
+                                    json!({"ok":true,"target":"127.0.0.1:3479","protocol":"TLSv1.3","cipher":"TLS_AES_256_GCM_SHA384","key_exchange":"X25519MLKEM768","pqc":true,"latency_ms":3})
+                                };
+                                let s = serde_json::to_string(&resp_body).unwrap();
+                                let http = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    s.len(),
+                                    s
+                                );
+                                sock.write_all(http.as_bytes()).await.expect("write");
+                                break;
+                            }
+                        }
+                    }
+                }
+                seen
+            });
+
+            let fp = "b".repeat(64);
+            let add_resp = run_hub_machine_add_mtls(
+                &rt_dir,
+                port,
+                "gpu",
+                None,
+                Some("tc-gpu-addr"),
+                3478,
+                true,
+                Some(3479),
+                Some(&ca_p),
+                Some(&cert_p),
+                Some(&key_p),
+                Some("gpu.local"),
+                Some(&fp),
+            )
+            .await
+            .expect("POST /api/machines");
+            assert_eq!(add_resp["id"], json!("tc9"));
+
+            let patch_resp = run_hub_machine_mtls_patch(
+                &rt_dir,
+                port,
+                "tc9",
+                false,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
+            .expect("PATCH /api/machines/tc9");
+            assert_eq!(patch_resp["mtls"], json!(false));
+
+            let test_resp = run_hub_machine_test_mtls(
+                &rt_dir,
+                port,
+                "local",
+                Some(3479),
+                Some(&ca_p),
+                Some(&cert_p),
+                Some(&key_p),
+                Some("localhost"),
+                Some(&fp),
+            )
+            .await
+            .expect("POST /api/machines/local/test-mtls");
+            assert_eq!(test_resp["ok"], json!(true));
+
+            let seen = srv.await.expect("mock hub join");
+            assert_eq!(seen.len(), 3);
+            assert!(seen[0].0.starts_with("POST /api/machines "));
+            assert_eq!(seen[0].1["mtls"], json!(true));
+            assert_eq!(seen[0].1["mtls_port"], json!(3479));
+            assert_eq!(seen[0].1["mtls_server_name"], json!("gpu.local"));
+            assert_eq!(seen[0].1["mtls_fingerprint"], json!(fp));
+            assert_eq!(seen[0].1["mtls_certs"]["ca_pem"], json!("TEST-CA-PEM"));
+            assert_eq!(seen[0].1["mtls_certs"]["cert_pem"], json!("TEST-CERT-PEM"));
+            assert_eq!(seen[0].1["mtls_certs"]["key_pem"], json!("TEST-PRIVATE-KEY-PEM"));
+
+            assert!(seen[1].0.starts_with("PATCH /api/machines/tc9 "));
+            assert_eq!(seen[1].1["mtls"], json!(false));
+            assert_eq!(seen[1].1["mtls_clear_certs"], json!(true));
+
+            assert!(seen[2].0.starts_with("POST /api/machines/local/test-mtls "));
+            assert_eq!(seen[2].1["port"], json!(3479));
+            assert_eq!(seen[2].1["server_name"], json!("localhost"));
+            assert_eq!(seen[2].1["fingerprint"], json!(fp));
+            assert_eq!(seen[2].1["ca_pem"], json!("TEST-CA-PEM"));
+            assert_eq!(seen[2].1["cert_pem"], json!("TEST-CERT-PEM"));
+            assert_eq!(seen[2].1["key_pem"], json!("TEST-PRIVATE-KEY-PEM"));
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http_body_decoder_handles_plain_and_chunked() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+        assert_eq!(decode_http_body(plain).unwrap(), b"{\"ok\":true}");
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n";
+        assert_eq!(decode_http_body(chunked).unwrap(), b"{\"ok\":true}");
+    }
+
+    #[test]
+    fn tls_init_issue_and_status_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = format!(
+            "lattice-tls-cli-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let tls_dir = root.join("tls");
+        let rt_dir = root.join("rt");
+        fs::create_dir_all(&rt_dir).unwrap();
+
+        let init_out = run_tls_init(
+            &tls_dir,
+            "p256",
+            90,
+            &["test.local".to_string(), "127.0.0.1".to_string()],
+            false,
+        )
+        .expect("tls init succeeded");
+        let init_str = serde_json::to_string(&init_out).unwrap();
+        assert!(!init_str.contains("PRIVATE KEY"), "init must never print private keys");
+        assert!(init_out["ca_fingerprint_sha256"].as_str().unwrap().len() == 64);
+
+        // Verify 0600 permissions on private key files
+        for fname in ["ca.key", "daemon.key", "ui.key", "cli.key"] {
+            let mode = fs::metadata(tls_dir.join(fname)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{fname} must be mode 0600");
+        }
+
+        // Verify local PKI validation passes
+        validate_local_pki_dir(&tls_dir).expect("validate_local_pki_dir succeeded");
+
+        // Issue a peer certificate into a separate out-dir and verify ca.key is NOT copied
+        let peer_dir = root.join("peer-out");
+        let issue_out = run_tls_issue(
+            &tls_dir,
+            &peer_dir,
+            "peer",
+            Some("worker1"),
+            &["worker1.local".to_string()],
+            "ed25519",
+            60,
+            false,
+        )
+        .expect("tls issue succeeded");
+        let issue_str = serde_json::to_string(&issue_out).unwrap();
+        assert!(!issue_str.contains("PRIVATE KEY"), "issue must never print private keys");
+        assert!(peer_dir.join("ca.crt").exists());
+        assert!(peer_dir.join("worker1.crt").exists());
+        assert!(peer_dir.join("worker1.key").exists());
+        assert!(!peer_dir.join("ca.key").exists(), "ca.key must NEVER be copied to out_dir");
+
+        // Inspect status
+        let status = collect_local_tls_status(&tls_dir, &rt_dir);
+        let status_str = serde_json::to_string(&status).unwrap();
+        assert!(!status_str.contains("PRIVATE KEY"), "status must never print private keys");
+        assert_eq!(status["certs"]["ca"]["is_ca"], json!(true));
+        assert_eq!(status["certs"]["daemon"]["expired"], json!(false));
+        assert!(status["certs"]["daemon"]["days_until_expiry"].as_i64().unwrap() >= 88);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_0700_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = format!(
+            "lattice-priv-dir-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let priv_dir = root.join("tls-import-dir");
+        ensure_private_dir(&priv_dir).expect("ensure_private_dir creates dir");
+        let mode = fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "tls_dir must have 0o700 permissions");
+
+        let link_dir = root.join("tls-symlink");
+        std::os::unix::fs::symlink(&priv_dir, &link_dir).unwrap();
+        assert!(
+            ensure_private_dir(&link_dir).is_err(),
+            "ensure_private_dir must reject symlink"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_http_optional_mtls_safely_falls_back_to_primary_transport_on_handshake_failure() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let unique = format!(
+            "lattice-hub-mtls-fallback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let rt_dir = root.join("rt");
+        let pki_a = root.join("pki-a");
+        let pki_b = root.join("pki-b");
+        fs::create_dir_all(&rt_dir).unwrap();
+
+        let _ = run_tls_init(&pki_a, "p256", 30, &[], true).expect("init pki_a");
+        let _ = run_tls_init(&pki_b, "p256", 30, &[], true).expect("init pki_b");
+        let (ca_a, srv_cert_a, srv_key_a) =
+            lattice_ipc::tls::load_server_pem_triplet(Some(&pki_a), "ui").expect("ui server pem");
+        let srv_cfg_a = lattice_ipc::tls::build_mtls_server_config(&ca_a, &srv_cert_a, &srv_key_a)
+            .expect("server tls cfg");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            // Primary loopback HTTP server (stands in for 127.0.0.1:<web_port>)
+            let primary_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind primary http");
+            let primary_port = primary_listener.local_addr().expect("addr").port();
+            let primary_hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&primary_hits);
+
+            let primary_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = primary_listener.accept().await else {
+                        break;
+                    };
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"ok":true,"transport":"primary"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            // 1. Dead (connection-refused) web_mtls_port with required=false -> falls back via hub_http_request_json!
+            let dead_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind ephemeral dead port");
+            let dead_port = dead_listener.local_addr().expect("dead addr").port();
+            drop(dead_listener);
+
+            let disc_dead = lattice_ipc::tls::MtlsDiscovery {
+                version: 1,
+                enabled: true,
+                required: false,
+                pqc_required: false,
+                min_tls_version: "TLSv1.3".into(),
+                bind: "127.0.0.1".into(),
+                control_tls_port: dead_port,
+                pty_tls_port: dead_port,
+                web_mtls_port: Some(dead_port),
+                unix_sockets_enabled: true,
+                ca_fingerprint_sha256: "a".repeat(64),
+                daemon_cert_fingerprint_sha256: "b".repeat(64),
+                daemon_cert_not_after: "2099-01-01T00:00:00Z".into(),
+                pid: std::process::id(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            };
+            lattice_ipc::tls::write_mtls_discovery(&rt_dir, &disc_dead).unwrap();
+
+            let (status1, body1) =
+                hub_http_request_json(&rt_dir, primary_port, "GET", "/api/health", None)
+                    .await
+                    .expect("optional mTLS with dead web_mtls_port must safely fall back");
+            assert_eq!(status1, 200);
+            assert_eq!(body1["ok"], json!(true));
+            assert_eq!(body1["transport"], json!("primary"));
+
+            // 2. Live TLS 1.3 mTLS listener presenting CA A while CLI has CA B -> handshake fails, falls back!
+            let bad_tls_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind bad tls");
+            let bad_tls_port = bad_tls_listener.local_addr().expect("tls addr").port();
+            let acceptor = TlsAcceptor::from(srv_cfg_a);
+            let bad_tls_srv = tokio::spawn(async move {
+                if let Ok((tcp, _)) = bad_tls_listener.accept().await {
+                    let _ = acceptor.accept(tcp).await;
+                }
+            });
+
+            let disc_mismatch = lattice_ipc::tls::MtlsDiscovery {
+                web_mtls_port: Some(bad_tls_port),
+                ..disc_dead
+            };
+            lattice_ipc::tls::write_mtls_discovery(&rt_dir, &disc_mismatch).unwrap();
+
+            let (status2, body2) = hub_http_request_json_with_tls(
+                &rt_dir,
+                primary_port,
+                "GET",
+                "/api/health",
+                None,
+                Some(&pki_b),
+            )
+            .await
+            .expect("optional mTLS with mismatched CA must safely fall back");
+            assert_eq!(status2, 200);
+            assert_eq!(body2["ok"], json!(true));
+            assert_eq!(body2["transport"], json!("primary"));
+            assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+
+            let _ = bad_tls_srv.await;
+            primary_srv.abort();
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_http_required_mtls_never_falls_back_and_fails_closed() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let unique = format!(
+            "lattice-hub-mtls-failclosed-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let rt_dir = root.join("rt");
+        let pki_a = root.join("pki-a");
+        let pki_b = root.join("pki-b");
+        fs::create_dir_all(&rt_dir).unwrap();
+
+        let _ = run_tls_init(&pki_a, "p256", 30, &[], true).expect("init pki_a");
+        let _ = run_tls_init(&pki_b, "p256", 30, &[], true).expect("init pki_b");
+        let (ca_a, srv_cert_a, srv_key_a) =
+            lattice_ipc::tls::load_server_pem_triplet(Some(&pki_a), "ui").expect("ui server pem");
+        let srv_cfg_a = lattice_ipc::tls::build_mtls_server_config(&ca_a, &srv_cert_a, &srv_key_a)
+            .expect("server tls cfg");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let primary_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind primary http");
+            let primary_port = primary_listener.local_addr().expect("addr").port();
+            let primary_hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&primary_hits);
+
+            let primary_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = primary_listener.accept().await else {
+                        break;
+                    };
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"ok":true,"transport":"primary"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            // 1. Dead web_mtls_port with required=true -> MUST FAIL CLOSED, never touch primary_port
+            let dead_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind dead port");
+            let dead_port = dead_listener.local_addr().expect("dead addr").port();
+            drop(dead_listener);
+
+            let disc_req_dead = lattice_ipc::tls::MtlsDiscovery {
+                version: 1,
+                enabled: true,
+                required: true,
+                pqc_required: false,
+                min_tls_version: "TLSv1.3".into(),
+                bind: "127.0.0.1".into(),
+                control_tls_port: dead_port,
+                pty_tls_port: dead_port,
+                web_mtls_port: Some(dead_port),
+                unix_sockets_enabled: false,
+                ca_fingerprint_sha256: "a".repeat(64),
+                daemon_cert_fingerprint_sha256: "b".repeat(64),
+                daemon_cert_not_after: "2099-01-01T00:00:00Z".into(),
+                pid: std::process::id(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            };
+            lattice_ipc::tls::write_mtls_discovery(&rt_dir, &disc_req_dead).unwrap();
+
+            let err1 = hub_http_request_json(&rt_dir, primary_port, "GET", "/api/health", None).await;
+            assert!(
+                err1.is_err(),
+                "required mTLS with dead web_mtls_port must fail closed"
+            );
+            assert_eq!(
+                primary_hits.load(Ordering::SeqCst),
+                0,
+                "fail-closed mTLS must NEVER contact primary plaintext HTTP server"
+            );
+
+            // 2. Mismatched CA on live TLS listener with required=true -> MUST FAIL CLOSED
+            let bad_tls_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind bad tls");
+            let bad_tls_port = bad_tls_listener.local_addr().expect("tls addr").port();
+            let acceptor = TlsAcceptor::from(srv_cfg_a);
+            let bad_tls_srv = tokio::spawn(async move {
+                if let Ok((tcp, _)) = bad_tls_listener.accept().await {
+                    let _ = acceptor.accept(tcp).await;
+                }
+            });
+
+            let disc_req_mismatch = lattice_ipc::tls::MtlsDiscovery {
+                web_mtls_port: Some(bad_tls_port),
+                ..disc_req_dead
+            };
+            lattice_ipc::tls::write_mtls_discovery(&rt_dir, &disc_req_mismatch).unwrap();
+
+            let err2 = hub_http_request_json_with_tls(
+                &rt_dir,
+                primary_port,
+                "GET",
+                "/api/health",
+                None,
+                Some(&pki_b),
+            )
+            .await;
+            assert!(
+                err2.is_err(),
+                "required mTLS with mismatched CA must fail closed"
+            );
+            assert_eq!(
+                primary_hits.load(Ordering::SeqCst),
+                0,
+                "fail-closed mTLS must NEVER fall back to primary plaintext HTTP server"
+            );
+
+            let _ = bad_tls_srv.await;
+            primary_srv.abort();
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_tls_test_reports_primary_transport_fallback_health_when_mtls_fails() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let unique = format!(
+            "lattice-tls-direct-fallback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let pki_a = root.join("pki-a");
+        let pki_b = root.join("pki-b");
+
+        let _ = run_tls_init(&pki_a, "p256", 30, &[], true).expect("init pki_a");
+        let _ = run_tls_init(&pki_b, "p256", 30, &[], true).expect("init pki_b");
+        let (ca_a, srv_cert_a, srv_key_a) =
+            lattice_ipc::tls::load_server_pem_triplet(Some(&pki_a), "daemon").expect("server pem");
+        let srv_cfg_a = lattice_ipc::tls::build_mtls_server_config(&ca_a, &srv_cert_a, &srv_key_a)
+            .expect("server tls cfg");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            // Healthy primary HTTP server responding 200 OK to GET /api/health
+            let primary_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind primary");
+            let primary_port = primary_listener.local_addr().expect("primary addr").port();
+            let primary_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = primary_listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            // Live mTLS server with CA A
+            let mtls_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind mtls");
+            let mtls_port = mtls_listener.local_addr().expect("mtls addr").port();
+            let acceptor = TlsAcceptor::from(srv_cfg_a);
+            let mtls_srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    if let Ok((tcp, _)) = mtls_listener.accept().await {
+                        let _ = acceptor.accept(tcp).await;
+                    }
+                }
+            });
+
+            // 1. Handshake fails (CA B vs CA A) + healthy primary_port -> ok: false, primary_transport_ok: true, fallback_available: true
+            let mismatch_res = run_direct_mtls_test(DirectMtlsTestOpts {
+                host: "127.0.0.1".to_string(),
+                port: mtls_port,
+                fallback_port: Some(primary_port),
+                ca: Some(pki_b.join("ca.crt")),
+                cert: Some(pki_b.join("cli.crt")),
+                key: Some(pki_b.join("cli.key")),
+                dir: None,
+                server_name: Some("localhost".to_string()),
+                fingerprint: None,
+                pqc_required: false,
+            })
+            .await
+            .expect("direct test returns structured result");
+            assert_eq!(mismatch_res["ok"], json!(false));
+            assert_eq!(mismatch_res["primary_transport_ok"], json!(true));
+            assert_eq!(mismatch_res["fallback_available"], json!(true));
+            assert_eq!(
+                mismatch_res["fallback_transport"],
+                json!(format!("http://127.0.0.1:{primary_port}"))
+            );
+            assert!(
+                !print_mtls_test_result(&mismatch_res, false).expect("print_mtls_test_result"),
+                "failed mTLS test must still return ok=false for non-zero exit code"
+            );
+
+            // 2. Same handshake failure when pqc_required=true -> fallback_available MUST be false
+            let strict_pqc_res = run_direct_mtls_test(DirectMtlsTestOpts {
+                host: "127.0.0.1".to_string(),
+                port: mtls_port,
+                fallback_port: Some(primary_port),
+                ca: Some(pki_b.join("ca.crt")),
+                cert: Some(pki_b.join("cli.crt")),
+                key: Some(pki_b.join("cli.key")),
+                dir: None,
+                server_name: Some("localhost".to_string()),
+                fingerprint: None,
+                pqc_required: true,
+            })
+            .await
+            .expect("direct test strict pqc result");
+            assert_eq!(strict_pqc_res["ok"], json!(false));
+            assert_eq!(strict_pqc_res["fallback_available"], json!(false));
+
+            // 3. Port refused on mTLS port + healthy primary_port -> ok: false, primary_transport_ok: true, fallback_available: true
+            let dead_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind dead");
+            let dead_port = dead_listener.local_addr().expect("dead addr").port();
+            drop(dead_listener);
+
+            let refused_res = run_direct_mtls_test(DirectMtlsTestOpts {
+                host: "127.0.0.1".to_string(),
+                port: dead_port,
+                fallback_port: Some(primary_port),
+                ca: Some(pki_a.join("ca.crt")),
+                cert: Some(pki_a.join("cli.crt")),
+                key: Some(pki_a.join("cli.key")),
+                dir: None,
+                server_name: Some("localhost".to_string()),
+                fingerprint: None,
+                pqc_required: false,
+            })
+            .await
+            .expect("refused port returns structured result");
+            assert_eq!(refused_res["ok"], json!(false));
+            assert_eq!(refused_res["primary_transport_ok"], json!(true));
+            assert_eq!(refused_res["fallback_available"], json!(true));
+
+            // 4. Port refused on both mTLS and fallback port -> primary_transport_ok: false, fallback_available: false
+            let both_dead_res = run_direct_mtls_test(DirectMtlsTestOpts {
+                host: "127.0.0.1".to_string(),
+                port: dead_port,
+                fallback_port: Some(dead_port),
+                ca: Some(pki_a.join("ca.crt")),
+                cert: Some(pki_a.join("cli.crt")),
+                key: Some(pki_a.join("cli.key")),
+                dir: None,
+                server_name: Some("localhost".to_string()),
+                fingerprint: None,
+                pqc_required: false,
+            })
+            .await
+            .expect("both dead returns structured result");
+            assert_eq!(both_dead_res["ok"], json!(false));
+            assert_eq!(both_dead_res["primary_transport_ok"], json!(false));
+            assert_eq!(both_dead_res["fallback_available"], json!(false));
+
+            let _ = mtls_srv.await;
+            primary_srv.abort();
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use lattice_core::utc::UtcDateTime;
 use lattice_adapters::{
     ActivityTracker, AdapterInvocation, LATTICE_ORCHESTRATOR_SKILL, build_interactive_pty_command,
-    run_adapter_turn,
+    discover_installed_harnesses, run_adapter_turn,
 };
 use lattice_core::domain::BundleSummary;
 use lattice_pty::{PtyManager, PtySpawnSpec};
@@ -120,6 +120,11 @@ impl OrchestratorSeat {
         } else {
             st.status.as_str()
         };
+        let installed_harnesses: Vec<String> = discover_installed_harnesses()
+            .into_iter()
+            .filter(|h| h.installed)
+            .map(|h| h.provider)
+            .collect();
         json!({
             "seat_id": ORCHESTRATOR_SEAT_ID,
             "harness": st.harness,
@@ -130,6 +135,7 @@ impl OrchestratorSeat {
             "bootstrapped": st.bootstrapped,
             "native_session_id": st.native_session_id,
             "last_error": st.last_error,
+            "installed_harnesses": installed_harnesses,
             "live_activity": live_activity,
             "recent_tools": recent_tools,
             "messages": st.messages,

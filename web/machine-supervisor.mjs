@@ -91,15 +91,27 @@ export function createMachineSupervisor({
 	now = () => Date.now(),
 	// Optional: (address) => Promise<{ reachable: boolean, direct?: boolean, error?: string }>
 	// Used to tell "peer offline" apart from "peer online but no Lattice host".
-	pingTailcat = null
+	pingTailcat = null,
+	resolveRemotePort = null
 }) {
+	function effectiveRemotePortFor(machine) {
+		if (typeof resolveRemotePort === 'function') {
+			const p = Number(resolveRemotePort(machine))
+			if (Number.isInteger(p) && p >= 1 && p <= 65535) return p
+		}
+		if (machine?.mtls === true && Number.isInteger(Number(machine?.mtls_port)) && Number(machine.mtls_port) > 0) {
+			return Number(machine.mtls_port)
+		}
+		return Number(machine?.remote_port) || DEFAULT_LATTICE_PORT
+	}
+
 	/** @type {Map<string, { at: number, result: any }>} */
 	const tailcatPingCache = new Map()
 	const TAILCAT_PING_TTL_MS = 30_000
 
 	async function describeTailcatFailure(cfg) {
 		const addr = String(cfg.tailcat || cfg.endpoint || '').trim()
-		const port = Number(cfg.remote_port) || DEFAULT_LATTICE_PORT
+		const port = effectiveRemotePortFor(cfg)
 		const serveCmd =
 			port === DEFAULT_LATTICE_PORT ? 'lattice tailcat serve' : `lattice tailcat serve --port ${port}`
 		if (!pingTailcat || !addr) {
@@ -158,7 +170,8 @@ export function createMachineSupervisor({
 				peerEndpoint: null,
 				derpRegion: null,
 				runtimeLocalPort: null,
-				runtimeWebLocalPort: null
+				runtimeWebLocalPort: null,
+				activeRemotePort: null
 			}
 			runtimes.set(id, rt)
 		} else {
@@ -399,7 +412,8 @@ export function createMachineSupervisor({
 		}
 		if (stopped || rt.generation !== gen) return false
 		rt.runtimeLocalPort = localPort
-		const remotePort = Number(machine.remote_port) || DEFAULT_LATTICE_PORT
+		const remotePort = effectiveRemotePortFor(machine)
+		rt.activeRemotePort = remotePort
 		let webLocalPort = null
 		if (LEGACY_REMOTE_PORTS.has(remotePort) && remotePort !== DEFAULT_LATTICE_PORT) {
 			try {
@@ -434,7 +448,12 @@ export function createMachineSupervisor({
 		if (webLocalPort) {
 			sshArgs.push('-L', `127.0.0.1:${webLocalPort}:127.0.0.1:${DEFAULT_LATTICE_PORT}`)
 		}
-		sshArgs.push(machine.ssh)
+		if (!machine.ssh || String(machine.ssh).trim().startsWith('-')) {
+			rt.starting = false
+			recordFailure(rt, 'invalid ssh host target')
+			return false
+		}
+		sshArgs.push('--', String(machine.ssh).trim())
 
 		const child = spawnFn('ssh', sshArgs, { stdio: ['ignore', 'ignore', 'pipe'] })
 		rt.tunnelChild = child
@@ -474,7 +493,7 @@ export function createMachineSupervisor({
 
 	async function startTailcatTunnel(machine) {
 		const targetAddr = String(machine.tailcat || machine.endpoint || '').trim()
-		if (!targetAddr) return false
+		if (!targetAddr || !/^[A-Za-z0-9][A-Za-z0-9._:=+@/-]*$/.test(targetAddr)) return false
 
 		const rt = ensureRuntime(machine.id, 'tailcat')
 		rt.generation += 1
@@ -509,7 +528,8 @@ export function createMachineSupervisor({
 		if (stopped || rt.generation !== gen) return false
 		rt.runtimeLocalPort = localPort
 
-		const remotePort = Number(machine.remote_port) || DEFAULT_LATTICE_PORT
+		const remotePort = effectiveRemotePortFor(machine)
+		rt.activeRemotePort = remotePort
 		let webLocalPort = null
 		if (LEGACY_REMOTE_PORTS.has(remotePort) && remotePort !== DEFAULT_LATTICE_PORT) {
 			try {
@@ -626,7 +646,8 @@ export function createMachineSupervisor({
 		if (rt.probing && rt.probePromise) return rt.probePromise
 		const gen = rt.generation
 		rt.probing = true
-		const run = (async () => {
+		let run = null
+		run = (async () => {
 			try {
 				if ((cfg.mode === 'ssh' || cfg.mode === 'tailcat') && !rt.tunnelChild) {
 					if (!rt.starting) void startTunnel(cfg)
@@ -814,6 +835,11 @@ export function createMachineSupervisor({
 		noteProxyFailure,
 		onHostWake,
 		getState: (id) => (runtimes.has(id) ? serializeRuntime(runtimes.get(id)) : null),
+		getActiveRemotePort: (id) => runtimes.get(id)?.activeRemotePort ?? null,
+		hasActiveTunnel: (id) => {
+			const rt = runtimes.get(id)
+			return Boolean(rt?.tunnelChild && rt.tunnelChild.exitCode === null && rt.tunnelChild.signalCode === null)
+		},
 		getEffectiveLocalPort,
 		getEffectiveWebLocalPort,
 		snapshot,

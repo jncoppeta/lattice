@@ -106,6 +106,52 @@ export interface Computer {
 	retryInMs?: number | null;
 	retryDeadlineAt?: number | null;
 	lastSeenAt?: number | null;
+	neverAutoRemove?: boolean;
+	disconnectedSince?: number | null;
+	mtls?: boolean;
+	mtlsRequired?: boolean;
+	mtlsFallbackActive?: boolean;
+	mtlsFallbackReason?: string | null;
+	mtlsPort?: number | null;
+	mtlsServerName?: string | null;
+	mtlsFingerprint?: string | null;
+	mtlsHasCustomCerts?: boolean;
+	mtlsCaFingerprint?: string | null;
+	mtlsCertFingerprint?: string | null;
+	mtlsCertSubject?: string | null;
+	mtlsCertNotAfter?: string | null;
+}
+
+export interface MtlsCertUploadPayload {
+	ca_pem: string;
+	cert_pem: string;
+	key_pem: string;
+}
+
+export interface MtlsTestResult {
+	ok: boolean;
+	stage: 'certs' | 'connect' | 'handshake' | 'done';
+	certs_valid: boolean;
+	handshake_ok: boolean;
+	bridge_ok: boolean;
+	target: string | null;
+	protocol: string | null;
+	cipher: string | null;
+	key_exchange: string | null;
+	pqc: boolean;
+	latency_ms: number | null;
+	peer_subject: string | null;
+	peer_fingerprint: string | null;
+	peer_not_after: string | null;
+	client_subject: string | null;
+	client_fingerprint: string | null;
+	ca_fingerprint: string | null;
+	using_custom_certs: boolean;
+	primary_transport_ok?: boolean;
+	fallback_available?: boolean;
+	fallback_active?: boolean;
+	fallback_transport?: 'tailcat-wireguard' | 'ssh-tunnel' | 'local-loopback' | string;
+	error: string | null;
 }
 
 export interface HostTailcatStatus {
@@ -133,12 +179,35 @@ export interface ComputerStatus {
 	remote_port?: number | null;
 	connected_via: string;
 	browser_via?: string;
+	never_auto_remove?: boolean;
+	disconnected_since?: number | null;
 	tunnel_open?: boolean;
 	host_tailcat?: HostTailcatStatus;
 	reachable: boolean;
 	daemon_ok: boolean;
 	latency_ms: number | null;
 	runtime_dir?: string | null;
+	mtls?: boolean;
+	mtls_required?: boolean;
+	mtls_fallback_active?: boolean;
+	mtls_fallback_reason?: string | null;
+	mtls_port?: number | null;
+	mtls_server_name?: string | null;
+	mtls_fingerprint?: string | null;
+	mtls_has_custom_certs?: boolean;
+	mtls_ca_fingerprint?: string | null;
+	mtls_cert_fingerprint?: string | null;
+	mtls_cert_subject?: string | null;
+	mtls_cert_not_after?: string | null;
+	encryption?: {
+		outer_transport?: string;
+		inner_mtls?: boolean;
+		mtls_required?: boolean;
+		fallback_active?: boolean;
+		fallback_reason?: string | null;
+		tls_version?: string | null;
+		daemon_ipc_mtls?: boolean;
+	} | null;
 }
 
 export interface ContextMenuItem {
@@ -174,6 +243,31 @@ export interface PromptDialogState {
 	onConfirm: (value: string) => void | Promise<void>;
 }
 
+export interface SecretPromptItem {
+	id: string;
+	computerId?: string;
+	program: string;
+	caller_comm?: string | null;
+	caller_pid?: number | null;
+	title: string;
+	prompt: string;
+	hint?: string;
+	file?: string;
+	kind: 'open' | 'new' | 'confirm' | 'password';
+	cwd?: string;
+	seat_id?: string;
+	pane_id?: string;
+	workspace_id?: string;
+	workspace_name?: string;
+	tab_id?: string;
+	tab_title?: string;
+	pane_title?: string;
+	harness?: string;
+	created_at: number;
+	expires_at: number;
+	timeout_ms: number;
+}
+
 export interface ToastItem {
 	id: string;
 	title: string;
@@ -206,6 +300,17 @@ export interface AuthMeState {
 	device: EnrolledDevice | null;
 	gate_closed: boolean;
 	pairing_required: boolean;
+	revoked?: boolean;
+}
+
+export interface WebStorageInfo {
+	engine: string;
+	engine_version?: string;
+	sqlite_version: string;
+	dependencies: number;
+	path: string;
+	device_count: number;
+	settings_count: number;
 }
 
 export interface PresenceViewer {
@@ -278,9 +383,25 @@ export interface DagTemplateSummary {
 	id: string;
 	title: string;
 	description: string;
+	category?: string;
+	tags?: string[];
 	builtin: boolean;
 	node_count: number;
 	nodes: string[];
+	file?: string;
+	updated_at?: number;
+}
+
+export interface DagTemplateSearchResult {
+	templates: DagTemplateSummary[];
+	total: number;
+	library_total: number;
+	offset: number;
+	limit: number;
+	has_more: boolean;
+	query: string;
+	templates_dir?: string;
+	took_ms?: number;
 }
 
 export interface WatchRecord {

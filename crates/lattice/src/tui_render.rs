@@ -362,20 +362,21 @@ fn draw_expanded_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
         area.y + 1
     };
 
-    // === BOTTOM-LEFT ROW (row = area.height - 1): `menu  themes  msg` ===
+    // === BOTTOM-LEFT ROW (row = area.height - 1): `menu  themes  msg` (flush with `panel_bg`) ===
     let bottom_bar_y = area.y + area.height.saturating_sub(1);
+    let bar_bg = theme.panel_bg;
     fill_rect(
         buf,
         Rect::new(area.x, bottom_bar_y, inner_w, 1),
         ' ',
-        Style::default().bg(theme.surface),
+        Style::default().bg(bar_bg),
     );
     put_str(
         buf,
         div_x,
         bottom_bar_y,
         "│",
-        Style::default().fg(rail_col).bg(theme.surface),
+        Style::default().fg(rail_col).bg(bar_bg),
     );
     let mut bx = content_x;
     let menu_open = matches!(app.modal, ModalState::SidebarMenu { .. });
@@ -392,7 +393,7 @@ fn draw_expanded_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
                 .bg(if menu_open {
                     theme.selection_bg
                 } else {
-                    theme.surface
+                    bar_bg
                 })
                 .add_modifier(if menu_open {
                     Modifier::BOLD
@@ -411,7 +412,7 @@ fn draw_expanded_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
             bx,
             bottom_bar_y,
             themes_lbl,
-            Style::default().fg(theme.muted).bg(theme.surface),
+            Style::default().fg(theme.muted).bg(bar_bg),
         );
         app.footer_themes_rect = Some(Rect::new(bx, bottom_bar_y, themes_w, 1));
         bx += themes_w + 2;
@@ -424,7 +425,7 @@ fn draw_expanded_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
             bx,
             bottom_bar_y,
             msg_lbl,
-            Style::default().fg(theme.muted).bg(theme.surface),
+            Style::default().fg(theme.muted).bg(bar_bg),
         );
         app.sidebar_msg_rect = Some(Rect::new(bx, bottom_bar_y, msg_w, 1));
     }
@@ -1098,21 +1099,22 @@ fn draw_compact_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
     );
     app.sidebar_collapse_rect = Some(Rect::new(area.x, area.y, inner_w.max(exp_w), 1));
 
-    // Align bottom row surface flush with the right-hand thin info bar
+    // Align bottom row flush with `panel_bg` and the right-hand thin info bar
     if area.height >= 2 {
         let bot_y = area.y + area.height - 1;
+        let bar_bg = theme.panel_bg;
         fill_rect(
             buf,
             Rect::new(area.x, bot_y, inner_w, 1),
             ' ',
-            Style::default().bg(theme.surface),
+            Style::default().bg(bar_bg),
         );
         put_str(
             buf,
             div_x,
             bot_y,
             "│",
-            Style::default().fg(theme.divider).bg(theme.surface),
+            Style::default().fg(theme.divider).bg(bar_bg),
         );
     }
 }
@@ -1566,7 +1568,8 @@ fn draw_shared_split_seams(
 /// Right: compact key hints (`^b space new · ^b v/- split · ^b ? keys · ^q quit`)
 fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemePalette) {
     let buf = f.buffer_mut();
-    fill_rect(buf, area, ' ', Style::default().bg(theme.surface));
+    let bar_bg = theme.panel_bg;
+    fill_rect(buf, area, ' ', Style::default().bg(bar_bg));
 
     // Right-aligned compact key hints (leave generous room for host latency + target + agent state!)
     let hints = if area.width >= 136 {
@@ -1587,7 +1590,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
             hx,
             area.y,
             hints,
-            Style::default().fg(theme.muted).bg(theme.surface),
+            Style::default().fg(theme.muted).bg(bar_bg),
         );
         hx.saturating_sub(2)
     } else {
@@ -1627,7 +1630,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
                 &host_txt,
                 Style::default()
                     .fg(theme.text)
-                    .bg(theme.surface)
+                    .bg(bar_bg)
                     .add_modifier(Modifier::BOLD),
             );
             lx += host_w;
@@ -1645,7 +1648,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
                     } else {
                         theme.danger
                     })
-                    .bg(theme.surface),
+                    .bg(bar_bg),
             );
             lx += lat_w;
         }
@@ -1673,7 +1676,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
             lx,
             area.y,
             " · ",
-            Style::default().fg(theme.divider).bg(theme.surface),
+            Style::default().fg(theme.divider).bg(bar_bg),
         );
         lx += 3;
         put_str(
@@ -1687,7 +1690,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
                 } else {
                     theme.muted
                 })
-                .bg(theme.surface),
+                .bg(bar_bg),
         );
         peer_hits.push((peer.id.clone(), Rect::new(lx, area.y, cw, 1)));
         lx += cw;
@@ -1703,7 +1706,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
                 lx,
                 area.y,
                 " │ ",
-                Style::default().fg(theme.divider).bg(theme.surface),
+                Style::default().fg(theme.divider).bg(bar_bg),
             );
             lx += 3;
             put_str(
@@ -1711,7 +1714,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
                 lx,
                 area.y,
                 &meta.short_target,
-                Style::default().fg(theme.subtext).bg(theme.surface),
+                Style::default().fg(theme.subtext).bg(bar_bg),
             );
             lx += target_w;
         }
@@ -1738,7 +1741,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
                 lx,
                 area.y,
                 " · ",
-                Style::default().fg(theme.divider).bg(theme.surface),
+                Style::default().fg(theme.divider).bg(bar_bg),
             );
             lx += 3;
             let drawn = truncate_str(&full_prog, rem);
@@ -1749,7 +1752,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
             } else {
                 theme.muted
             };
-            put_str(buf, lx, area.y, &drawn, Style::default().fg(fg).bg(theme.surface));
+            put_str(buf, lx, area.y, &drawn, Style::default().fg(fg).bg(bar_bg));
         }
     } else if !app.daemon_connected && lx + 14 < rx {
         put_str(
@@ -1757,7 +1760,7 @@ fn draw_status_footer(f: &mut Frame, area: Rect, app: &mut TuiApp, theme: ThemeP
             lx + 2,
             area.y,
             "reconnecting…",
-            Style::default().fg(theme.warning).bg(theme.surface),
+            Style::default().fg(theme.warning).bg(bar_bg),
         );
     }
 }
@@ -4153,9 +4156,15 @@ fn draw_platform_hub(
     match tab {
         PlatformTab::Memory => {
             banner_left = if app.platform.memory_enabled {
-                format!("● semantic memory: ON   ({} memories)", app.platform.memories.len())
+                format!(
+                    "● semantic memory: ON   (hot: {} · cold: {})",
+                    app.platform.memory_hot_count, app.platform.memory_cold_count
+                )
             } else {
-                "○ semantic memory: OFF   (press [e] to enable opt-in long-term memory)".into()
+                format!(
+                    "○ semantic memory: OFF   (hot: {} · cold: {} · press [e] to enable)",
+                    app.platform.memory_hot_count, app.platform.memory_cold_count
+                )
             };
             banner_col = if app.platform.memory_enabled {
                 theme.text
@@ -4177,6 +4186,7 @@ fn draw_platform_hub(
                         || m["title"].as_str().unwrap_or("").to_ascii_lowercase().contains(&q)
                         || m["content"].as_str().unwrap_or("").to_ascii_lowercase().contains(&q)
                         || m["scope"].as_str().unwrap_or("").to_ascii_lowercase().contains(&q)
+                        || m["tier"].as_str().unwrap_or("").to_ascii_lowercase().contains(&q)
                 })
                 .collect();
             for (i, m) in filtered.iter().enumerate() {
@@ -4184,10 +4194,12 @@ fn draw_platform_hub(
                 let title = m["title"].as_str().unwrap_or("untitled");
                 let scope = m["scope"].as_str().unwrap_or("global");
                 let cat = m["category"].as_str().unwrap_or("lesson");
+                let tier = m["tier"].as_str().unwrap_or("hot");
+                let tier_tag = if tier == "cold" { " [cold]" } else { "" };
                 rows.push(HubRow {
                     left: format!("{pin}{title}"),
-                    right: format!("{scope} · {cat}"),
-                    badge_col: theme.muted,
+                    right: format!("{scope} · {cat}{tier_tag}"),
+                    badge_col: if tier == "cold" { theme.subtext } else { theme.muted },
                     selectable: true,
                     item_idx: i,
                 });
@@ -4484,15 +4496,39 @@ fn draw_platform_hub(
                     });
                 }
             }
+            if let Some(by_h) = app.platform.metrics["by_harness"].as_array() {
+                for (i, h) in by_h.iter().enumerate() {
+                    let hname = h["harness"].as_str().unwrap_or("harness");
+                    let sp_cnt = h["spans"].as_u64().unwrap_or(0);
+                    let tok = h["input_tokens"].as_u64().unwrap_or(0)
+                        + h["output_tokens"].as_u64().unwrap_or(0);
+                    rows.push(HubRow {
+                        left: format!("▸ harness {hname}"),
+                        right: format!("{sp_cnt} spans · {tok} tok"),
+                        badge_col: theme.subtext,
+                        selectable: true,
+                        item_idx: i,
+                    });
+                }
+            }
             for (i, sp) in app.platform.traces.iter().take(20).enumerate() {
                 let name = sp["name"]
                     .as_str()
                     .or_else(|| sp["span_name"].as_str())
                     .unwrap_or("span");
-                let dur = sp["duration_ms"].as_u64().unwrap_or(0);
+                let hname = sp["harness"].as_str().unwrap_or("");
+                let dur = sp["latency_ms"]
+                    .as_u64()
+                    .or_else(|| sp["duration_ms"].as_u64())
+                    .unwrap_or(0);
                 let st = sp["status"].as_str().unwrap_or("ok");
+                let left = if hname.is_empty() {
+                    format!("· {name}")
+                } else {
+                    format!("· [{hname}] {name}")
+                };
                 rows.push(HubRow {
-                    left: format!("· {name}"),
+                    left,
                     right: format!("{st} · {dur}ms"),
                     badge_col: theme.muted,
                     selectable: true,
@@ -4537,12 +4573,35 @@ fn draw_platform_hub(
             }
             for h_prof in &app.platform.harnesses {
                 let name = h_prof["name"].as_str().unwrap_or("harness");
-                let prov = h_prof["provider"].as_str().unwrap_or("");
+                let prov = h_prof["provider"].as_str().unwrap_or(name);
                 let auth = h_prof["auth_mode"].as_str().unwrap_or("subscription");
+                let is_orch = name == orch_h;
+                let installed = prov == "mock"
+                    || lattice_adapters::find_harness_binary(prov).is_some();
+                let marker = if is_orch {
+                    "★"
+                } else if installed {
+                    "✓"
+                } else {
+                    "·"
+                };
+                let badge = if is_orch {
+                    format!("ORCH · {auth}")
+                } else if installed {
+                    format!("installed · {auth}")
+                } else {
+                    format!("not found · {auth}")
+                };
                 rows.push(HubRow {
-                    left: format!("● [harness] {name}   provider: {prov}"),
-                    right: auth.to_string(),
-                    badge_col: theme.muted,
+                    left: format!("{marker} [harness] {name}   provider: {prov}"),
+                    right: badge,
+                    badge_col: if is_orch {
+                        theme.accent
+                    } else if installed {
+                        theme.success
+                    } else {
+                        theme.muted
+                    },
                     selectable: true,
                     item_idx: idx,
                 });
@@ -4557,6 +4616,12 @@ fn draw_platform_hub(
                     item_idx: 0,
                 });
             }
+            actions = vec![
+                ('s', "s orchestrator"),
+                ('w', "w worker"),
+                ('b', "b restart orch"),
+                ('r', "r refresh"),
+            ];
         }
         PlatformTab::EvalsSystem => {
             let ver = app.platform.system_info["version"]

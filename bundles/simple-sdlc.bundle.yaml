@@ -62,8 +62,8 @@ escalation_policy:
 roles:
   researcher:
     description: Fast, parallelizable read-only recon worker for broad codebase, API, and test discovery.
-    harness: CPE
-    model: gcp.gemini-4-hydrogen
+    harness: auto
+    model: auto
     reasoning_effort: low
     instructions: |
       Perform rapid, read-only reconnaissance on the assigned codebase slice.
@@ -78,8 +78,8 @@ roles:
 
   planner:
     description: Synthesizes recon findings and authors a concrete, file-level implementation and test plan.
-    harness: CPE
-    model: gcp.gemini-4-neon
+    harness: auto
+    model: auto
     reasoning_effort: high
     delegates:
       researcher:
@@ -99,8 +99,8 @@ roles:
 
   coder:
     description: Implements the plan inside an isolated Git worktree, runs tests, and commits cleanly.
-    harness: CPE
-    model: gcp.gemini-4-neon
+    harness: auto
+    model: auto
     reasoning_effort: high
     instructions: |
       Implement the approved plan inside your assigned isolated Git worktree.
@@ -116,8 +116,8 @@ roles:
 
   reviewer:
     description: Performs independent high-reasoning review of the diff, plan adherence, and test evidence.
-    harness: codex
-    model: gpt-6.2-astra
+    harness: auto
+    model: auto
     reasoning_effort: high
     instructions: |
       Independently inspect the Coder's commit/diff and test report against the

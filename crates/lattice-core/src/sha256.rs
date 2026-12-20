@@ -14,47 +14,141 @@ const K: [u32; 64] = [
 ];
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let mut block = [0u8; 64];
-    let mut filled = 0usize;
-    let bit_len = (data.len() as u64).saturating_mul(8);
-    for &byte in data {
-        block[filled] = byte;
-        filled += 1;
-        if filled == 64 {
-            compress(&mut state, &block);
-            filled = 0;
-        }
-    }
-    block[filled] = 0x80;
-    filled += 1;
-    if filled > 56 {
-        block[filled..].fill(0);
-        compress(&mut state, &block);
-        block = [0u8; 64];
-    } else {
-        block[filled..].fill(0);
-    }
-    block[56..].copy_from_slice(&bit_len.to_be_bytes());
-    compress(&mut state, &block);
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
+struct Sha256Hasher {
+    state: [u32; 8],
+    block: [u8; 64],
+    filled: usize,
+    total_len: u64,
+}
+
+impl Sha256Hasher {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0u8; 64],
+            filled: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.saturating_add(data.len() as u64);
+        for &byte in data {
+            self.block[self.filled] = byte;
+            self.filled += 1;
+            if self.filled == 64 {
+                compress(&mut self.state, &self.block);
+                self.filled = 0;
+            }
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.saturating_mul(8);
+        self.block[self.filled] = 0x80;
+        self.filled += 1;
+        if self.filled > 56 {
+            self.block[self.filled..].fill(0);
+            compress(&mut self.state, &self.block);
+            self.block = [0u8; 64];
+        } else {
+            self.block[self.filled..].fill(0);
+        }
+        self.block[56..].copy_from_slice(&bit_len.to_be_bytes());
+        compress(&mut self.state, &self.block);
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        clear_bytes(&mut self.block);
+        out
+    }
+}
+
+fn clear_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(&*buf);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn bytes_to_hex(dig: [u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let dig = sha256(data);
     let mut out = String::with_capacity(64);
     for byte in dig {
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0xf) as usize] as char);
     }
     out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    bytes_to_hex(sha256(data))
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 using `sha256()`.
+/// Clears key, ipad, opad, and intermediate hash buffers before returning.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut hashed = sha256(key);
+        key_block[..32].copy_from_slice(&hashed);
+        clear_bytes(&mut hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner_hasher = Sha256Hasher::new();
+    inner_hasher.update(&ipad);
+    inner_hasher.update(msg);
+    let mut inner = inner_hasher.finalize();
+
+    let mut outer_hasher = Sha256Hasher::new();
+    outer_hasher.update(&opad);
+    outer_hasher.update(&inner);
+    let out = outer_hasher.finalize();
+
+    clear_bytes(&mut key_block);
+    clear_bytes(&mut ipad);
+    clear_bytes(&mut opad);
+    clear_bytes(&mut inner);
+    out
+}
+
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    bytes_to_hex(hmac_sha256(key, msg))
+}
+
+/// Constant-time byte slice comparison (prevents timing side-channels on tokens/MACs).
+/// Compares both length and fixed-length keyed HMAC-SHA256 digests using `std::hint::black_box`
+/// accumulation to prevent LLVM short-circuiting and variable-length early-exit timing leaks.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    const CT_EQ_DOMAIN: &[u8] = b"lattice-ct-eq-v1";
+    let mut ha = hmac_sha256(CT_EQ_DOMAIN, a);
+    let mut hb = hmac_sha256(CT_EQ_DOMAIN, b);
+    let mut diff: usize = std::hint::black_box(a.len() ^ b.len());
+    for i in 0..32 {
+        let x = std::hint::black_box(ha[i]);
+        let y = std::hint::black_box(hb[i]);
+        diff |= std::hint::black_box((x ^ y) as usize);
+    }
+    clear_bytes(&mut ha);
+    clear_bytes(&mut hb);
+    std::hint::black_box(diff) == 0
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
@@ -126,5 +220,42 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn rfc4231_hmac_sha256_vectors() {
+        // RFC 4231 Test Case 1
+        assert_eq!(
+            hmac_sha256_hex(&[0x0bu8; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 2
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 Test Case 3
+        assert_eq!(
+            hmac_sha256_hex(&[0xaau8; 20], &[0xddu8; 50]),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        // RFC 4231 Test Case 6 (key longer than 64-byte block size)
+        assert_eq!(
+            hmac_sha256_hex(
+                &[0xaau8; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_behaves_correctly() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secret1"));
+        assert!(!constant_time_eq(b"", b"nonempty"));
+        assert!(!constant_time_eq(b"a", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(constant_time_eq(b"", b""));
     }
 }

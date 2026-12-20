@@ -1,101 +1,113 @@
+pub mod adapter_store;
+pub mod agent_msg_store;
+pub mod eval_langfuse;
+pub mod eval_store;
+pub mod loop_store;
 pub mod memory;
+pub mod mesh_policy;
+pub mod queue_store;
 pub mod schedule;
+pub mod transform;
+pub mod vault_store;
 
-use std::fs::{self, File};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::SystemTime;
 
-use lattice_core::utc::UtcDateTime;
+use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use lattice_core::domain::{
     ArtifactRef, BUILTIN_HARNESS_PROFILES, BundleGraphCycleGuard, BundleGraphEdge,
     BundleGraphNode, BundleGraphSnapshot, BundleSummary, DurableMessage, HarnessProfile,
     InferenceEndpoint, ResolvedHarnessConfig, SUPPORTED_HARNESS_PROVIDERS, SUPPORTED_WIRE_APIS,
     default_builtin_harness_profiles, resolve_harness_profile,
 };
+use lattice_core::utc::UtcDateTime;
 use lattice_core::{STORAGE_SCHEMA_VERSION, sha256_hex};
-pub use memory::{MEMORY_CATEGORIES, MEMORY_SCOPES, MemoryInput, MemoryRecord, MemoryStore};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+pub use eval_langfuse::{
+    AnnotationQueue, AnnotationQueueInput, AnnotationQueueItem, EVAL_TEMPLATE_KINDS,
+    EvalJobConfig, EvalJobConfigInput, EvalJobExecution, EvalTemplate, EvalTemplateInput,
+    SCORE_DATA_TYPES, SCORE_SOURCES, ScoreCategory, ScoreConfig, ScoreConfigInput, ScoreFilter,
+    ScoreRecord, ScoreStatsEntry, ScoreUpsertInput, TraceEnvelope, TrajectoryStep,
+    is_internal_eval_judge_span, normalize_score_data_type, normalize_score_source,
+    normalize_template_kind, percentile_sorted, reconstruct_trace_envelopes,
+};
+pub use eval_store::{
+    EVAL_DECISION_MODES, EvalDataset, EvalDatasetCreateInput, EvalDatasetItem,
+    EvalDatasetItemInput, EvalDatasetItemUpdateInput, EvalFlagRecord, EvalJudgeConfig,
+    EvalJudgeFallbackEntry, EvalJudgeStatusSnapshot, EvalResultRecord, EvalRunRecord, EvalTarget,
+    EvalTargetInput, normalize_decision_mode, normalize_flag_on, normalize_target_scope,
+};
+pub use memory::{
+    DEFAULT_COLD_ROLLOFF_DAYS, DEFAULT_HOT_TO_COLD_DAYS, MEMORY_CATEGORIES, MEMORY_SCOPES,
+    MEMORY_TIERS, MemoryInput, MemoryMaintenanceReport, MemoryRecord, MemorySearchOutcome,
+    MemoryStore,
+};
+pub use mesh_policy::{
+    MESH_POLICY_DESCRIPTORS, MESH_POLICY_STORAGE_KEY, MeshPolicyDescriptor, MeshRbacPolicy,
+};
+pub use adapter_store::{
+    ADAPTER_PAGINATION_MODES, ADAPTER_PROTOCOLS, AdapterPaginationConfig, AdapterRedirectPolicy,
+    AdapterRetryConfig, ApiAdapterAuth, ApiAdapterConfig, ApiAdapterTls, ApiAdapterUpsertInput,
+    MAX_ADAPTER_PROTO_FIELDS, normalize_adapter_name, normalize_adapter_protocol,
+};
+pub use agent_msg_store::{
+    AGENT_MSG_TERMINAL_RETENTION_MS, AGENT_MSG_TERMINAL_RETENTION_SECS,
+    AgentMessageEnqueueInput, AgentMessageMaintenanceReport, DEFAULT_AGENT_MSG_LEASE_MS,
+    DEFAULT_AGENT_MSG_TTL_MS, MAX_ACTIVE_AGENT_MESSAGES_PER_SEAT, MAX_AGENT_MSG_PAYLOAD_BYTES,
+    MAX_AGENT_MSG_TEXT_BYTES, MAX_AGENT_MSG_TTL_MS, QueuedAgentMessage,
+};
+pub use loop_store::{
+    AdapterCursorState, FlowSpec, FlowUpsertInput, LOOP_RUN_LOG_TTL_MS, LoopActionConfig,
+    LoopSourceConfig, MAX_CURSOR_CHECKPOINT_BYTES, MAX_FLOW_MANIFEST_BYTES,
+    MAX_LOOP_RUN_LOGS_GLOBAL, MAX_LOOP_RUN_LOGS_PER_LOOP, MAX_WEBHOOK_BODY_BYTES_CAP,
+    NATIVE_LOOP_KINDS, NativeLoopConfig, NativeLoopRunLog, NativeLoopUpsertInput,
+    WEBHOOK_AUTH_FORMATS, WEBHOOK_AUTH_MODES, WebhookConfig, WebhookUpsertInput,
+    normalize_flow_name, normalize_loop_name, normalize_webhook_slug,
+};
+pub use queue_store::{
+    DEFAULT_COMPLETED_RETENTION_MS, DEFAULT_IDEMPOTENCY_TTL_MS, MAX_QUEUE_DEPTH_HARD_CAP,
+    MAX_QUEUES_PER_SEAT, MAX_WORK_QUEUE_PAYLOAD_BYTES, QueueMaintenanceReport, SeatScope,
+    WorkQueueConfig, WorkQueueCreateInput, WorkQueueJob, WorkQueuePushInput, WorkQueueStats,
+    adapter_owns_namespace, can_adapter_access_queue, canonical_seat_slug, normalize_queue_name,
+    now_epoch_ms,
+};
+pub use transform::{
+    FilterExpr, FilterOp, FilterRule, MAX_FILTER_DEPTH, MAX_FILTER_PREDICATES,
+    MAX_REGEX_PATTERN_BYTES, MAX_ROUTE_RULES, MAX_TRANSFORM_OPS, RouteMatchMode, RouteRule,
+    TransformSpec, validate_dot_path, validate_filter_expr, validate_route_rules,
+    validate_target_queue_ref, validate_transform_spec,
+};
+pub use vault_store::{
+    VAULT_SECRET_KINDS, VaultSecretMeta, VaultSecretWriteInput, normalize_secret_kind,
+    normalize_secret_name,
+};
 pub use schedule::{CronSchedule, CronScheduleInput, ParsedCron};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SQLITE_V1_DDL: &str =
-    include_str!("../../../documentation/reference/schemas/storage.v1.sqlite.sql");
-
-pub const SQLITE_V2_MIGRATION_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS semantic_memories (
-    memory_id        TEXT PRIMARY KEY,
-    scope            TEXT NOT NULL CHECK (scope IN ('global','bundle','repo')),
-    scope_key        TEXT NOT NULL DEFAULT '',
-    category         TEXT NOT NULL CHECK (category IN ('episodic','semantic','procedural')),
-    title            TEXT NOT NULL,
-    content          TEXT NOT NULL,
-    tags_json        TEXT NOT NULL DEFAULT '[]',
-    importance       INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
-    pinned           INTEGER NOT NULL DEFAULT 0,
-    source_run_id    TEXT,
-    source_bundle_id TEXT,
-    embedding_json   TEXT,
-    access_count     INTEGER NOT NULL DEFAULT 0,
-    created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL,
-    expires_at       TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_memories_scope ON semantic_memories (scope, scope_key, pinned DESC, importance DESC);
-CREATE INDEX IF NOT EXISTS idx_memories_expires ON semantic_memories (expires_at);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS semantic_memories_fts USING fts5(
-    title,
-    content,
-    tags_json,
-    content='semantic_memories',
-    content_rowid='rowid',
-    tokenize='porter unicode61'
-);
-
-CREATE TRIGGER IF NOT EXISTS trg_semantic_memories_ai AFTER INSERT ON semantic_memories BEGIN
-    INSERT INTO semantic_memories_fts(rowid, title, content, tags_json)
-    VALUES (new.rowid, new.title, new.content, new.tags_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_semantic_memories_ad AFTER DELETE ON semantic_memories BEGIN
-    INSERT INTO semantic_memories_fts(semantic_memories_fts, rowid, title, content, tags_json)
-    VALUES ('delete', old.rowid, old.title, old.content, old.tags_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_semantic_memories_au AFTER UPDATE ON semantic_memories BEGIN
-    INSERT INTO semantic_memories_fts(semantic_memories_fts, rowid, title, content, tags_json)
-    VALUES ('delete', old.rowid, old.title, old.content, old.tags_json);
-    INSERT INTO semantic_memories_fts(rowid, title, content, tags_json)
-    VALUES (new.rowid, new.title, new.content, new.tags_json);
-END;
-
-CREATE TABLE IF NOT EXISTS cron_schedules (
-    schedule_id      TEXT PRIMARY KEY,
-    name             TEXT NOT NULL,
-    bundle_id        TEXT NOT NULL,
-    bundle_version   TEXT,
-    cron_expr        TEXT NOT NULL,
-    enabled          INTEGER NOT NULL DEFAULT 0,
-    inputs_json      TEXT NOT NULL DEFAULT '{}',
-    harness_override TEXT,
-    last_run_at      TEXT,
-    last_run_id      TEXT,
-    next_run_at      TEXT,
-    created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_cron_schedules_due ON cron_schedules (enabled, next_run_at);
-"#;
+/// Pure-Rust embedded LSM-tree storage engine (`fjall`), zero C/SQLite dependencies,
+/// with physically separated `memories_hot` and `memories_cold` keyspaces and native
+/// concurrent multi-writer + MVCC read snapshots.
+pub const STORAGE_ENGINE_ID: &str = "fjall-lsm-pure-rust";
+/// Default and hard maximum retention for local traces (7 days max for aggressive roll-off).
+pub const DEFAULT_TRACE_RETENTION_DAYS: u32 = 7;
+pub const MAX_TRACE_RETENTION_DAYS: u32 = 7;
+/// Hard ceiling on stored trace spans so high-volume coding harnesses cannot bloat disk.
+pub const DEFAULT_TRACE_MAX_SPANS: usize = 50_000;
+/// Default loopback port for the built-in OTLP/HTTP-JSON trace ingest receiver.
+pub const DEFAULT_OTLP_INGEST_PORT: u16 = 4318;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    #[error("storage engine error: {0}")]
+    Engine(#[from] fjall::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -108,99 +120,686 @@ pub enum StorageError {
     Conflict(String),
     #[error("invalid artifact name: {0}")]
     InvalidArtifactName(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("capacity exceeded: {0}")]
+    CapacityExceeded(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutomationMaintenanceReport {
+    pub queues: QueueMaintenanceReport,
+    pub pruned_loop_runs: usize,
+    pub pruned_webhook_nonces: usize,
+    pub agent_messages: AgentMessageMaintenanceReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredBundle {
+    bundle_id: String,
+    version: String,
+    name: String,
+    description: String,
+    invocation_criteria: String,
+    tags: Vec<String>,
+    source_yaml: String,
+    canonical_doc: Value,
+    content_sha256: String,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRun {
+    run_id: String,
+    bundle_id: String,
+    bundle_version: String,
+    parent_run_id: Option<String>,
+    parent_step_id: Option<String>,
+    status: String,
+    inputs: Value,
+    outputs: Option<Value>,
+    error: Option<Value>,
+    created_at: String,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSeat {
+    seat_id: String,
+    run_id: String,
+    role: String,
+    current_instance_id: Option<String>,
+    current_harness: Option<String>,
+    worktree_path: Option<String>,
+    status: String,
+    display_status: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredAgentInstance {
+    instance_id: String,
+    seat_id: String,
+    harness: String,
+    seat_token_sha256: String,
+    native_session_id: Option<String>,
+    status: String,
+    token_revoked_at: Option<String>,
+    started_at: String,
+    ended_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredStepExecution {
+    run_id: String,
+    step_id: String,
+    branch_id: String,
+    kind: String,
+    status: String,
+    seat_id: Option<String>,
+    worktree_path: Option<String>,
+    child_run_id: Option<String>,
+    attempt_count: i64,
+    outputs: Option<Value>,
+    last_error: Option<Value>,
+    order: u64,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCycleCounter {
+    run_id: String,
+    source_step_id: String,
+    trigger: String,
+    target_step_id: String,
+    iterations: i64,
+    max_iterations: i64,
+    on_exhausted: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCheckpoint {
+    checkpoint_id: String,
+    run_id: String,
+    seq: i64,
+    current_step_id: Option<String>,
+    run_status: String,
+    state: Value,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredMessage {
+    message_id: String,
+    run_id: String,
+    correlation_id: String,
+    source_seat_id: String,
+    destination_seat_id: String,
+    msg_type: String,
+    delivery_status: String,
+    idempotency_key: Option<String>,
+    parts: Value,
+    artifacts: Value,
+    created_at: String,
+    acked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredTranscript {
+    run_id: String,
+    seat_id: String,
+    instance_id: Option<String>,
+    seq: i64,
+    role: String,
+    content_text: String,
+    structured: Value,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredArtifact {
+    artifact_id: String,
+    run_id: String,
+    step_id: Option<String>,
+    name: String,
+    relative_path: String,
+    mime_type: String,
+    sha256: String,
+    size_bytes: i64,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRecord {
+    record_id: String,
+    kind: String,
+    run_id: String,
+    step_id: Option<String>,
+    seat_id: Option<String>,
+    correlation_id: String,
+    target_scope: String,
+    status: String,
+    prompt: Value,
+    resolution: Option<Value>,
+    created_at: String,
+    resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredTrace {
+    span_id: String,
+    trace_id: String,
+    parent_span_id: Option<String>,
+    bundle_id: Option<String>,
+    bundle_version: Option<String>,
+    run_id: Option<String>,
+    seat_id: Option<String>,
+    agent: Option<String>,
+    correlation_id: Option<String>,
+    kind: String,
+    name: String,
+    status: String,
+    latency_ms: Option<i64>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cost_usd: Option<f64>,
+    attributes: Value,
+    started_at: String,
+    ended_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SettingsFileStamp {
+    exists: bool,
+    mtime: Option<SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+struct CachedSettings {
+    stamp: SettingsFileStamp,
+    value: Value,
+}
+
+fn settings_file_stamp(path: &Path) -> SettingsFileStamp {
+    match fs::metadata(path) {
+        Ok(meta) => SettingsFileStamp {
+            exists: true,
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+            ino: meta.ino(),
+        },
+        Err(_) => SettingsFileStamp {
+            exists: false,
+            mtime: None,
+            len: 0,
+            ino: 0,
+        },
+    }
+}
+
+struct StorageGuard {
+    db: Database,
+    meta: Keyspace,
+    bundles: Keyspace,
+    runs: Keyspace,
+    seats: Keyspace,
+    instances: Keyspace,
+    steps: Keyspace,
+    cycles: Keyspace,
+    checkpoints: Keyspace,
+    messages: Keyspace,
+    transcripts: Keyspace,
+    artifacts: Keyspace,
+    records: Keyspace,
+    traces: Keyspace,
+    memories_hot: Keyspace,
+    memories_cold: Keyspace,
+    schedules: Keyspace,
+    eval_datasets: Keyspace,
+    eval_dataset_items: Keyspace,
+    eval_dataset_item_versions: Keyspace,
+    eval_runs: Keyspace,
+    eval_results: Keyspace,
+    eval_targets: Keyspace,
+    eval_flags: Keyspace,
+    score_configs: Keyspace,
+    scores: Keyspace,
+    scores_by_trace: Keyspace,
+    scores_by_run: Keyspace,
+    eval_templates: Keyspace,
+    eval_job_configs: Keyspace,
+    eval_job_executions: Keyspace,
+    annotation_queues: Keyspace,
+    annotation_queue_items: Keyspace,
+    work_queues: Keyspace,
+    work_queue_jobs: Keyspace,
+    work_queue_idempotency: Keyspace,
+    vault_secrets: Keyspace,
+    api_adapters: Keyspace,
+    native_loops: Keyspace,
+    native_loop_runs: Keyspace,
+    adapter_cursors: Keyspace,
+    webhooks: Keyspace,
+    webhook_replay_nonces: Keyspace,
+    flow_specs: Keyspace,
+    agent_messages: Keyspace,
+    agent_messages_inbox: Keyspace,
+    agent_messages_by_corr: Keyspace,
+    settings_cache: Mutex<Option<CachedSettings>>,
+    unacked_outbox_count: AtomicI64,
+}
+
+static OPEN_STORES: OnceLock<Mutex<HashMap<PathBuf, Weak<StorageGuard>>>> = OnceLock::new();
+
+#[derive(Clone)]
 pub struct Storage {
-    conn: Connection,
+    _guard: Arc<StorageGuard>,
+    db: Database,
+    meta: Keyspace,
+    bundles: Keyspace,
+    runs: Keyspace,
+    seats: Keyspace,
+    instances: Keyspace,
+    steps: Keyspace,
+    cycles: Keyspace,
+    checkpoints: Keyspace,
+    messages: Keyspace,
+    transcripts: Keyspace,
+    artifacts: Keyspace,
+    records: Keyspace,
+    traces: Keyspace,
+    memories_hot: Keyspace,
+    memories_cold: Keyspace,
+    schedules: Keyspace,
+    eval_datasets: Keyspace,
+    eval_dataset_items: Keyspace,
+    eval_dataset_item_versions: Keyspace,
+    eval_runs: Keyspace,
+    eval_results: Keyspace,
+    eval_targets: Keyspace,
+    eval_flags: Keyspace,
+    score_configs: Keyspace,
+    scores: Keyspace,
+    scores_by_trace: Keyspace,
+    scores_by_run: Keyspace,
+    eval_templates: Keyspace,
+    eval_job_configs: Keyspace,
+    eval_job_executions: Keyspace,
+    annotation_queues: Keyspace,
+    annotation_queue_items: Keyspace,
+    work_queues: Keyspace,
+    work_queue_jobs: Keyspace,
+    work_queue_idempotency: Keyspace,
+    vault_secrets: Keyspace,
+    api_adapters: Keyspace,
+    native_loops: Keyspace,
+    native_loop_runs: Keyspace,
+    adapter_cursors: Keyspace,
+    webhooks: Keyspace,
+    webhook_replay_nonces: Keyspace,
+    flow_specs: Keyspace,
+    agent_messages: Keyspace,
+    agent_messages_inbox: Keyspace,
+    agent_messages_by_corr: Keyspace,
     data_dir: PathBuf,
 }
 
 impl Storage {
-    /// Opens `<data_dir>/state/lattice.db` with WAL + `synchronous=FULL` + `foreign_keys=ON`,
-    /// taking an automatic `VACUUM INTO` pre-migration backup when upgrading (ADR-0014).
+    fn from_guard(guard: Arc<StorageGuard>, data_dir: PathBuf) -> Self {
+        Self {
+            db: guard.db.clone(),
+            meta: guard.meta.clone(),
+            bundles: guard.bundles.clone(),
+            runs: guard.runs.clone(),
+            seats: guard.seats.clone(),
+            instances: guard.instances.clone(),
+            steps: guard.steps.clone(),
+            cycles: guard.cycles.clone(),
+            checkpoints: guard.checkpoints.clone(),
+            messages: guard.messages.clone(),
+            transcripts: guard.transcripts.clone(),
+            artifacts: guard.artifacts.clone(),
+            records: guard.records.clone(),
+            traces: guard.traces.clone(),
+            memories_hot: guard.memories_hot.clone(),
+            memories_cold: guard.memories_cold.clone(),
+            schedules: guard.schedules.clone(),
+            eval_datasets: guard.eval_datasets.clone(),
+            eval_dataset_items: guard.eval_dataset_items.clone(),
+            eval_dataset_item_versions: guard.eval_dataset_item_versions.clone(),
+            eval_runs: guard.eval_runs.clone(),
+            eval_results: guard.eval_results.clone(),
+            eval_targets: guard.eval_targets.clone(),
+            eval_flags: guard.eval_flags.clone(),
+            score_configs: guard.score_configs.clone(),
+            scores: guard.scores.clone(),
+            scores_by_trace: guard.scores_by_trace.clone(),
+            scores_by_run: guard.scores_by_run.clone(),
+            eval_templates: guard.eval_templates.clone(),
+            eval_job_configs: guard.eval_job_configs.clone(),
+            eval_job_executions: guard.eval_job_executions.clone(),
+            annotation_queues: guard.annotation_queues.clone(),
+            annotation_queue_items: guard.annotation_queue_items.clone(),
+            work_queues: guard.work_queues.clone(),
+            work_queue_jobs: guard.work_queue_jobs.clone(),
+            work_queue_idempotency: guard.work_queue_idempotency.clone(),
+            vault_secrets: guard.vault_secrets.clone(),
+            api_adapters: guard.api_adapters.clone(),
+            native_loops: guard.native_loops.clone(),
+            native_loop_runs: guard.native_loop_runs.clone(),
+            adapter_cursors: guard.adapter_cursors.clone(),
+            webhooks: guard.webhooks.clone(),
+            webhook_replay_nonces: guard.webhook_replay_nonces.clone(),
+            flow_specs: guard.flow_specs.clone(),
+            agent_messages: guard.agent_messages.clone(),
+            agent_messages_inbox: guard.agent_messages_inbox.clone(),
+            agent_messages_by_corr: guard.agent_messages_by_corr.clone(),
+            _guard: guard,
+            data_dir,
+        }
+    }
+}
+
+fn bundle_key(bundle_id: &str, version: &str) -> String {
+    format!("{bundle_id}\0{version}")
+}
+
+fn step_key(run_id: &str, step_id: &str, branch_id: &str) -> String {
+    format!("{run_id}\0{step_id}\0{branch_id}")
+}
+
+fn cycle_key(run_id: &str, source_step_id: &str, trigger: &str, target_step_id: &str) -> String {
+    format!("{run_id}\0{source_step_id}\0{trigger}\0{target_step_id}")
+}
+
+fn checkpoint_key(run_id: &str, seq: i64) -> String {
+    format!("{run_id}\0{seq:020}")
+}
+
+fn transcript_key(seat_id: &str, seq: i64) -> String {
+    format!("{seat_id}\0{seq:020}")
+}
+
+fn artifact_key(run_id: &str, relative_path: &str) -> String {
+    format!("{run_id}\0{relative_path}")
+}
+
+fn decode_ks_all<T: for<'de> Deserialize<'de>>(ks: &Keyspace) -> Result<Vec<T>, StorageError> {
+    let mut out = Vec::new();
+    for guard in ks.iter() {
+        let bytes = guard.value()?;
+        if let Ok(item) = serde_json::from_slice::<T>(&bytes) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_ks_prefix<T: for<'de> Deserialize<'de>>(
+    ks: &Keyspace,
+    prefix: &str,
+) -> Result<Vec<T>, StorageError> {
+    let mut out = Vec::new();
+    for guard in ks.prefix(prefix) {
+        let bytes = guard.value()?;
+        if let Ok(item) = serde_json::from_slice::<T>(&bytes) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+impl Storage {
+    /// Opens `<data_dir>/state/lattice.fjall` (pure-Rust embedded Fjall LSM-tree, zero C/SQLite
+    /// dependencies, native concurrent multi-writer + MVCC snapshots, physically separate
+    /// `memories_hot` and `memories_cold` keyspaces).
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let data_dir = data_dir.as_ref().to_path_buf();
         let state_dir = data_dir.join("state");
-        let backup_dir = state_dir.join("backups");
         let runs_dir = data_dir.join("runs");
         fs::create_dir_all(&state_dir)?;
         fs::create_dir_all(&runs_dir)?;
         fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))?;
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))?;
 
-        let db_path = state_dir.join("lattice.db");
-        let existed = db_path.exists();
-        let conn = Connection::open(&db_path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
-        )?;
+        let db_dir = state_dir.join("lattice.fjall");
+        let canon_key = fs::canonicalize(&state_dir)
+            .unwrap_or_else(|_| state_dir.clone())
+            .join("lattice.fjall");
 
-        let has_ledger: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
-            [],
-            |r| r.get(0),
-        )?;
-        let current_ver: i64 = if has_ledger == 0 {
-            0
-        } else {
-            conn.query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                [],
-                |r| r.get(0),
-            )?
+        let registry = OPEN_STORES.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut reg = registry.lock().unwrap();
+        reg.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = reg.get(&canon_key).and_then(Weak::upgrade) {
+            return Ok(Self::from_guard(existing, data_dir));
+        }
+
+        let db = {
+            let mut last_err = None;
+            let mut opened = None;
+            for attempt in 0..40 {
+                match Database::builder(&db_dir).open() {
+                    Ok(db) => {
+                        opened = Some(db);
+                        break;
+                    }
+                    Err(fjall::Error::Locked) if attempt < 39 => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            match opened {
+                Some(db) => db,
+                None => return Err(StorageError::Engine(last_err.unwrap_or(fjall::Error::Locked))),
+            }
         };
+        let _ = fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o700));
 
-        if current_ver < STORAGE_SCHEMA_VERSION {
-            if existed && current_ver > 0 {
-                fs::create_dir_all(&backup_dir)?;
-                let ts = UtcDateTime::now().to_compact();
-                let backup_file = backup_dir.join(format!("lattice-v{current_ver}-{ts}.db"));
-                conn.execute(&format!("VACUUM INTO '{}'", backup_file.display()), [])?;
-                fs::set_permissions(&backup_file, fs::Permissions::from_mode(0o600))?;
-            }
-            if current_ver < 1 {
-                conn.execute_batch(SQLITE_V1_DDL)?;
-                conn.execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, name, checksum_sha256, applied_at)
-                     VALUES (1, '0001_initial', ?1, ?2)",
-                    params![sha256_hex(SQLITE_V1_DDL.as_bytes()), now_rfc3339()],
-                )?;
-            }
-            if current_ver < 2 {
-                conn.execute_batch(SQLITE_V2_MIGRATION_DDL)?;
-                conn.execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, name, checksum_sha256, applied_at)
-                     VALUES (2, '0002_memory_and_schedules', ?1, ?2)",
-                    params![
-                        sha256_hex(SQLITE_V2_MIGRATION_DDL.as_bytes()),
-                        now_rfc3339()
-                    ],
-                )?;
-            }
+        let open_ks = |name: &str| db.keyspace(name, KeyspaceCreateOptions::default);
+        let meta = open_ks("meta")?;
+        let bundles = open_ks("agent_bundles")?;
+        let runs = open_ks("bundle_runs")?;
+        let seats = open_ks("seats")?;
+        let instances = open_ks("agent_instances")?;
+        let steps = open_ks("step_executions")?;
+        let cycles = open_ks("step_cycle_counters")?;
+        let checkpoints = open_ks("checkpoints")?;
+        let messages = open_ks("durable_messages")?;
+        let transcripts = open_ks("transcript_entries")?;
+        let artifacts = open_ks("artifacts")?;
+        let records = open_ks("approvals_and_escalations")?;
+        let traces = open_ks("local_traces")?;
+        let memories_hot = open_ks("memories_hot")?;
+        let memories_cold = open_ks("memories_cold")?;
+        let schedules = open_ks("cron_schedules")?;
+        let eval_datasets = open_ks("eval_datasets")?;
+        let eval_dataset_items = open_ks("eval_dataset_items")?;
+        let eval_dataset_item_versions = open_ks("eval_dataset_item_versions")?;
+        let eval_runs = open_ks("eval_runs")?;
+        let eval_results = open_ks("eval_results")?;
+        let eval_targets = open_ks("eval_targets")?;
+        let eval_flags = open_ks("eval_flags")?;
+        let score_configs = open_ks("score_configs")?;
+        let scores = open_ks("scores")?;
+        let scores_by_trace = open_ks("scores_by_trace")?;
+        let scores_by_run = open_ks("scores_by_run")?;
+        let eval_templates = open_ks("eval_templates")?;
+        let eval_job_configs = open_ks("eval_job_configs")?;
+        let eval_job_executions = open_ks("eval_job_executions")?;
+        let annotation_queues = open_ks("annotation_queues")?;
+        let annotation_queue_items = open_ks("annotation_queue_items")?;
+        let work_queues = open_ks("work_queues")?;
+        let work_queue_jobs = open_ks("work_queue_jobs")?;
+        let work_queue_idempotency = open_ks("work_queue_idempotency")?;
+        let vault_secrets = open_ks("vault_secrets")?;
+        let api_adapters = open_ks("api_adapters")?;
+        let native_loops = open_ks("native_loops")?;
+        let native_loop_runs = open_ks("native_loop_runs")?;
+        let adapter_cursors = open_ks("adapter_cursors")?;
+        let webhooks = open_ks("webhooks")?;
+        let webhook_replay_nonces = open_ks("webhook_replay_nonces")?;
+        let flow_specs = open_ks("flow_specs")?;
+        let agent_messages = open_ks("agent_messages")?;
+        let agent_messages_inbox = open_ks("agent_messages_inbox")?;
+        let agent_messages_by_corr = open_ks("agent_messages_by_corr")?;
+
+        // Record schema version & engine provenance in `meta`
+        let schema_key = "schema_version";
+        let cur_ver: i64 = meta
+            .get(schema_key)?
+            .and_then(|b| std::str::from_utf8(&b).ok()?.parse::<i64>().ok())
+            .unwrap_or(0);
+        if cur_ver < STORAGE_SCHEMA_VERSION {
+            let mut batch = db.batch();
+            batch.insert(&meta, schema_key, STORAGE_SCHEMA_VERSION.to_string());
+            batch.insert(&meta, "storage_engine", STORAGE_ENGINE_ID);
+            batch.insert(&meta, "migrated_at", now_rfc3339());
+            batch.commit()?;
         }
 
-        if db_path.exists() {
-            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
+        let guard = Arc::new(StorageGuard {
+            db,
+            meta,
+            bundles,
+            runs,
+            seats,
+            instances,
+            steps,
+            cycles,
+            checkpoints,
+            messages,
+            transcripts,
+            artifacts,
+            records,
+            traces,
+            memories_hot,
+            memories_cold,
+            schedules,
+            eval_datasets,
+            eval_dataset_items,
+            eval_dataset_item_versions,
+            eval_runs,
+            eval_results,
+            eval_targets,
+            eval_flags,
+            score_configs,
+            scores,
+            scores_by_trace,
+            scores_by_run,
+            eval_templates,
+            eval_job_configs,
+            eval_job_executions,
+            annotation_queues,
+            annotation_queue_items,
+            work_queues,
+            work_queue_jobs,
+            work_queue_idempotency,
+            vault_secrets,
+            api_adapters,
+            native_loops,
+            native_loop_runs,
+            adapter_cursors,
+            webhooks,
+            webhook_replay_nonces,
+            flow_specs,
+            agent_messages,
+            agent_messages_inbox,
+            agent_messages_by_corr,
+            settings_cache: Mutex::new(None),
+            unacked_outbox_count: AtomicI64::new(-1),
+        });
+        reg.insert(canon_key, Arc::downgrade(&guard));
+
+        Ok(Self::from_guard(guard, data_dir))
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("state").join("lattice.fjall")
+    }
+
+    /// Returns a concurrent multi-writer / MVCC snapshot handle to the same embedded Fjall DB.
+    /// Multiple threads can read & write simultaneously without blocking on a global write lock.
+    pub fn concurrent_handle(&self) -> Self {
+        self.clone()
+    }
+
+    /// Returns a consistent MVCC point-in-time read snapshot of the embedded Fjall database.
+    pub fn snapshot(&self) -> fjall::Snapshot {
+        self.db.snapshot()
+    }
+
+    /// Syncs the Fjall WAL journal to disk and runs compaction on cold memory and trace tables.
+    pub fn compact_and_checkpoint(&mut self) -> Result<Value, StorageError> {
+        self.db.persist(PersistMode::SyncAll)?;
+        if self.memories_cold.table_count() > 0 {
+            let _ = self.memories_cold.major_compact();
         }
-        Ok(Self { conn, data_dir })
+        if self.traces.table_count() > 0 {
+            let _ = self.traces.major_compact();
+        }
+        Ok(json!({
+            "engine": STORAGE_ENGINE_ID,
+            "disk_space_bytes": self.db.disk_space().unwrap_or(0),
+            "hot_disk_bytes": self.memories_hot.disk_space(),
+            "cold_disk_bytes": self.memories_cold.disk_space(),
+            "traces_disk_bytes": self.traces.disk_space(),
+            "journal_count": self.db.journal_count(),
+            "compactions_completed": self.db.compactions_completed(),
+        }))
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
 
+    /// Flushes Fjall to disk and writes a consistent JSON snapshot backup to `dest` (`0o600`).
     pub fn backup_to(&self, dest: &Path) -> Result<(), StorageError> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        if dest.exists() {
-            fs::remove_file(dest)?;
+        self.db.persist(PersistMode::SyncAll)?;
+        let snapshot_doc = json!({
+            "engine": STORAGE_ENGINE_ID,
+            "schema_version": STORAGE_SCHEMA_VERSION,
+            "backed_up_at": now_rfc3339(),
+            "bundles": decode_ks_all::<StoredBundle>(&self.bundles)?,
+            "runs": decode_ks_all::<StoredRun>(&self.runs)?,
+            "seats": decode_ks_all::<StoredSeat>(&self.seats)?,
+            "schedules": schedule::list_schedules_ks(&self.schedules)?,
+            "memories_hot": memory::list_memories_by_tier_ks(&self.memories_hot, &self.memories_cold, None, None, None, Some("hot"), usize::MAX)?,
+            "memories_cold": memory::list_memories_by_tier_ks(&self.memories_hot, &self.memories_cold, None, None, None, Some("cold"), usize::MAX)?,
+        });
+        let tmp = dest.with_file_name(format!(
+            ".{}.tmp.{}",
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backup"),
+            Uuid::new_v4().simple()
+        ));
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&serde_json::to_vec_pretty(&snapshot_doc)?)?;
+            f.sync_all()?;
         }
-        self.conn
-            .execute(&format!("VACUUM INTO '{}'", dest.display()), [])?;
+        fs::rename(&tmp, dest)?;
         fs::set_permissions(dest, fs::Permissions::from_mode(0o600))?;
         Ok(())
     }
@@ -240,34 +839,26 @@ impl Storage {
             })
             .unwrap_or_default();
 
-        let canonical_json = serde_json::to_string(canonical_doc)?;
-        let digest = sha256_hex(canonical_json.as_bytes());
-        let tags_json = serde_json::to_string(&tags)?;
-        let ts = now_rfc3339();
-
-        let res = self.conn.execute(
-            "INSERT INTO agent_bundles
-             (bundle_id, version, name, description, invocation_criteria, tags_json, source_yaml, canonical_json, content_sha256, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![
-                bundle_id,
-                version,
-                name,
-                description,
-                invocation_criteria,
-                tags_json,
-                source_yaml,
-                canonical_json,
-                digest,
-                ts
-            ],
-        );
-        if let Err(rusqlite::Error::SqliteFailure(err, _)) = &res
-            && err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
-        {
+        let key = bundle_key(&bundle_id, &version);
+        if self.bundles.contains_key(&key)? {
             return Err(StorageError::VersionImmutable(bundle_id, version));
         }
-        res?;
+
+        let canonical_json = serde_json::to_string(canonical_doc)?;
+        let digest = sha256_hex(canonical_json.as_bytes());
+        let stored = StoredBundle {
+            bundle_id: bundle_id.clone(),
+            version: version.clone(),
+            name: name.clone(),
+            description: description.clone(),
+            invocation_criteria: invocation_criteria.clone(),
+            tags: tags.clone(),
+            source_yaml: source_yaml.to_string(),
+            canonical_doc: canonical_doc.clone(),
+            content_sha256: digest,
+            created_at: now_rfc3339(),
+        };
+        self.bundles.insert(key, serde_json::to_vec(&stored)?)?;
 
         Ok(BundleSummary {
             bundle_id,
@@ -280,27 +871,48 @@ impl Storage {
     }
 
     pub fn list_bundles(&self) -> Result<Vec<BundleSummary>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT bundle_id, version, name, description, invocation_criteria, tags_json
-             FROM agent_bundles ORDER BY bundle_id, created_at DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let tags_raw: String = r.get(5)?;
-            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
-            Ok(BundleSummary {
-                bundle_id: r.get(0)?,
-                version: r.get(1)?,
-                name: r.get(2)?,
-                description: r.get(3)?,
-                invocation_criteria: r.get(4)?,
-                tags,
+        let mut all = decode_ks_all::<StoredBundle>(&self.bundles)?;
+        all.sort_by(|a, b| {
+            a.bundle_id
+                .cmp(&b.bundle_id)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.version.cmp(&a.version))
+        });
+        Ok(all
+            .into_iter()
+            .map(|b| BundleSummary {
+                bundle_id: b.bundle_id,
+                version: b.version,
+                name: b.name,
+                description: b.description,
+                invocation_criteria: b.invocation_criteria,
+                tags: b.tags,
             })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+            .collect())
+    }
+
+    fn get_stored_bundle(
+        &self,
+        bundle_id: &str,
+        version: Option<&str>,
+    ) -> Result<StoredBundle, StorageError> {
+        if let Some(ver) = version {
+            let key = bundle_key(bundle_id, ver);
+            let bytes = self.bundles.get(key)?.ok_or_else(|| {
+                StorageError::NotFound(format!("bundle '{bundle_id}' (version {:?})", version))
+            })?;
+            return Ok(serde_json::from_slice(&bytes)?);
         }
-        Ok(out)
+        let prefix = format!("{bundle_id}\0");
+        let mut versions = decode_ks_prefix::<StoredBundle>(&self.bundles, &prefix)?;
+        versions.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.version.cmp(&a.version))
+        });
+        versions.into_iter().next().ok_or_else(|| {
+            StorageError::NotFound(format!("bundle '{bundle_id}' (version {:?})", version))
+        })
     }
 
     pub fn get_bundle(
@@ -308,30 +920,8 @@ impl Storage {
         bundle_id: &str,
         version: Option<&str>,
     ) -> Result<(String, Value), StorageError> {
-        let row: Option<(String, String)> = if let Some(ver) = version {
-            self.conn
-                .query_row(
-                    "SELECT version, canonical_json FROM agent_bundles WHERE bundle_id = ?1 AND version = ?2",
-                    params![bundle_id, ver],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-        } else {
-            self.conn
-                .query_row(
-                    "SELECT version, canonical_json FROM agent_bundles WHERE bundle_id = ?1 ORDER BY created_at DESC LIMIT 1",
-                    params![bundle_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-        };
-        match row {
-            Some((ver, raw)) => Ok((ver, serde_json::from_str(&raw)?)),
-            None => Err(StorageError::NotFound(format!(
-                "bundle '{bundle_id}' (version {:?})",
-                version
-            ))),
-        }
+        let b = self.get_stored_bundle(bundle_id, version)?;
+        Ok((b.version, b.canonical_doc))
     }
 
     /// Atomically creates a pinned Bundle Run, populates step_executions & step_cycle_counters,
@@ -348,11 +938,10 @@ impl Storage {
         let run_id = format!("run_{}", Uuid::now_v7().simple());
         let ts = now_rfc3339();
         let entry_step = doc["graph"]["entry"].as_str().unwrap_or_default().to_string();
-        let steps = doc["graph"]["steps"]
+        let steps_map = doc["graph"]["steps"]
             .as_object()
             .cloned()
             .unwrap_or_default();
-        let inputs_json = serde_json::to_string(inputs)?;
 
         let coord_harness = doc["escalation_policy"]["coordinator"]["harness"]
             .as_str()
@@ -364,25 +953,45 @@ impl Storage {
                     .unwrap_or_else(|| "codex".to_string())
             });
         let coord_seat_id = format!("{run_id}:coordinator");
-        let repo_cwd = inputs.get("repo").and_then(|v| v.as_str());
+        let repo_cwd = inputs.get("repo").and_then(|v| v.as_str()).map(String::from);
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO bundle_runs
-             (run_id, bundle_id, bundle_version, parent_run_id, parent_step_id, status, inputs_json, created_at, started_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,'queued',?6,?7,NULL,?7)",
-            params![run_id, bundle_id, pinned_ver, parent_run_id, parent_step_id, inputs_json, ts],
-        )?;
-        // Dedicated per-run Bundle Coordinator Seat (mediation layer — watches bundle execution instead of the Orchestrator)
-        tx.execute(
-            "INSERT OR IGNORE INTO seats (seat_id, run_id, role, current_harness, worktree_path, status, created_at, updated_at)
-             VALUES (?1,?2,'coordinator',?3,?4,'running',?5,?5)",
-            params![coord_seat_id, run_id, coord_harness, repo_cwd, ts],
-        )?;
+        let mut batch = self.db.batch();
 
-        for (step_id, step) in &steps {
+        let run = StoredRun {
+            run_id: run_id.clone(),
+            bundle_id: bundle_id.to_string(),
+            bundle_version: pinned_ver.clone(),
+            parent_run_id: parent_run_id.map(String::from),
+            parent_step_id: parent_step_id.map(String::from),
+            status: "queued".to_string(),
+            inputs: inputs.clone(),
+            outputs: None,
+            error: None,
+            created_at: ts.clone(),
+            started_at: None,
+            ended_at: None,
+            updated_at: ts.clone(),
+        };
+        batch.insert(&self.runs, &run_id, serde_json::to_vec(&run)?);
+
+        let mut inserted_seats: HashSet<String> = HashSet::new();
+        let coord_seat = StoredSeat {
+            seat_id: coord_seat_id.clone(),
+            run_id: run_id.clone(),
+            role: "coordinator".to_string(),
+            current_instance_id: None,
+            current_harness: Some(coord_harness),
+            worktree_path: repo_cwd,
+            status: "running".to_string(),
+            display_status: None,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+        };
+        batch.insert(&self.seats, &coord_seat_id, serde_json::to_vec(&coord_seat)?);
+        inserted_seats.insert(coord_seat_id);
+
+        let mut order_counter = 0u64;
+        for (step_id, step) in &steps_map {
             let kind = step["kind"].as_str().unwrap_or("agent");
             let status = if step_id == &entry_step {
                 "queued"
@@ -395,23 +1004,50 @@ impl Storage {
                     .and_then(|v| v.as_str())
                     .unwrap_or(step_id.as_str());
                 let sid = format!("{run_id}:{seat_key}");
-                let role = step["role"].as_str().unwrap_or("default");
-                tx.execute(
-                    "INSERT OR IGNORE INTO seats (seat_id, run_id, role, status, created_at, updated_at)
-                     VALUES (?1,?2,?3,'idle',?4,?4)",
-                    params![sid, run_id, role, ts],
-                )?;
+                let role = step["role"].as_str().unwrap_or("default").to_string();
+                if inserted_seats.insert(sid.clone()) {
+                    let seat = StoredSeat {
+                        seat_id: sid.clone(),
+                        run_id: run_id.clone(),
+                        role,
+                        current_instance_id: None,
+                        current_harness: None,
+                        worktree_path: None,
+                        status: "idle".to_string(),
+                        display_status: None,
+                        created_at: ts.clone(),
+                        updated_at: ts.clone(),
+                    };
+                    batch.insert(&self.seats, &sid, serde_json::to_vec(&seat)?);
+                }
                 Some(sid)
             } else {
                 None
             };
 
-            tx.execute(
-                "INSERT INTO step_executions
-                 (run_id, step_id, branch_id, kind, status, seat_id, attempt_count, updated_at)
-                 VALUES (?1,?2,'',?3,?4,?5,0,?6)",
-                params![run_id, step_id, kind, status, seat_id, ts],
-            )?;
+            order_counter += 1;
+            let se = StoredStepExecution {
+                run_id: run_id.clone(),
+                step_id: step_id.clone(),
+                branch_id: String::new(),
+                kind: kind.to_string(),
+                status: status.to_string(),
+                seat_id,
+                worktree_path: None,
+                child_run_id: None,
+                attempt_count: 0,
+                outputs: None,
+                last_error: None,
+                order: order_counter,
+                started_at: None,
+                ended_at: None,
+                updated_at: ts.clone(),
+            };
+            batch.insert(
+                &self.steps,
+                step_key(&run_id, step_id, ""),
+                serde_json::to_vec(&se)?,
+            );
 
             if kind == "parallel"
                 && let Some(branches) = step["branches"].as_object()
@@ -424,22 +1060,49 @@ impl Storage {
                             .and_then(|v| v.as_str())
                             .unwrap_or(branch_id.as_str());
                         let sid = format!("{run_id}:{sk}");
-                        let role = br["role"].as_str().unwrap_or("default");
-                        tx.execute(
-                            "INSERT OR IGNORE INTO seats (seat_id, run_id, role, status, created_at, updated_at)
-                             VALUES (?1,?2,?3,'idle',?4,?4)",
-                            params![sid, run_id, role, ts],
-                        )?;
+                        let role = br["role"].as_str().unwrap_or("default").to_string();
+                        if inserted_seats.insert(sid.clone()) {
+                            let seat = StoredSeat {
+                                seat_id: sid.clone(),
+                                run_id: run_id.clone(),
+                                role,
+                                current_instance_id: None,
+                                current_harness: None,
+                                worktree_path: None,
+                                status: "idle".to_string(),
+                                display_status: None,
+                                created_at: ts.clone(),
+                                updated_at: ts.clone(),
+                            };
+                            batch.insert(&self.seats, &sid, serde_json::to_vec(&seat)?);
+                        }
                         Some(sid)
                     } else {
                         None
                     };
-                    tx.execute(
-                        "INSERT INTO step_executions
-                         (run_id, step_id, branch_id, kind, status, seat_id, attempt_count, updated_at)
-                         VALUES (?1,?2,?3,?4,'pending',?5,0,?6)",
-                        params![run_id, step_id, branch_id, bkind, bseat, ts],
-                    )?;
+                    order_counter += 1;
+                    let bse = StoredStepExecution {
+                        run_id: run_id.clone(),
+                        step_id: step_id.clone(),
+                        branch_id: branch_id.clone(),
+                        kind: bkind.to_string(),
+                        status: "pending".to_string(),
+                        seat_id: bseat,
+                        worktree_path: None,
+                        child_run_id: None,
+                        attempt_count: 0,
+                        outputs: None,
+                        last_error: None,
+                        order: order_counter,
+                        started_at: None,
+                        ended_at: None,
+                        updated_at: ts.clone(),
+                    };
+                    batch.insert(
+                        &self.steps,
+                        step_key(&run_id, step_id, branch_id),
+                        serde_json::to_vec(&bse)?,
+                    );
                 }
             }
 
@@ -452,137 +1115,144 @@ impl Storage {
                             obj.get("on_exhausted").and_then(|v| v.as_str()),
                         )
                     {
-                        tx.execute(
-                            "INSERT INTO step_cycle_counters
-                             (run_id, source_step_id, trigger, target_step_id, iterations, max_iterations, on_exhausted, updated_at)
-                             VALUES (?1,?2,?3,?4,0,?5,?6,?7)",
-                            params![run_id, step_id, trigger, target, max_it, on_ex, ts],
-                        )?;
+                        let cc = StoredCycleCounter {
+                            run_id: run_id.clone(),
+                            source_step_id: step_id.clone(),
+                            trigger: trigger.clone(),
+                            target_step_id: target.to_string(),
+                            iterations: 0,
+                            max_iterations: max_it,
+                            on_exhausted: on_ex.to_string(),
+                            updated_at: ts.clone(),
+                        };
+                        batch.insert(
+                            &self.cycles,
+                            cycle_key(&run_id, step_id, trigger, target),
+                            serde_json::to_vec(&cc)?,
+                        );
                     }
                 }
             }
         }
 
         // Atomic checkpoint seq=1 + initial outbox delegation message
-        let chk_id = format!("chk_{}", Uuid::now_v7().simple());
-        let state_json = json!({ "entry_step": entry_step, "pinned_version": pinned_ver }).to_string();
-        tx.execute(
-            "INSERT INTO checkpoints (checkpoint_id, run_id, seq, current_step_id, run_status, state_json, created_at)
-             VALUES (?1,?2,1,?3,'queued',?4,?5)",
-            params![chk_id, run_id, entry_step, state_json, ts],
-        )?;
+        let chk = StoredCheckpoint {
+            checkpoint_id: format!("chk_{}", Uuid::now_v7().simple()),
+            run_id: run_id.clone(),
+            seq: 1,
+            current_step_id: Some(entry_step.clone()),
+            run_status: "queued".to_string(),
+            state: json!({ "entry_step": entry_step, "pinned_version": pinned_ver }),
+            created_at: ts.clone(),
+        };
+        batch.insert(
+            &self.checkpoints,
+            checkpoint_key(&run_id, 1),
+            serde_json::to_vec(&chk)?,
+        );
 
-        let entry_dest = steps
+        let entry_dest = steps_map
             .get(&entry_step)
             .and_then(|s| s.get("seat").and_then(|v| v.as_str()).or(Some(entry_step.as_str())))
             .map(|sk| format!("{run_id}:{sk}"))
             .unwrap_or_else(|| "$runtime".to_string());
         let msg_id = format!("msg_{}", Uuid::now_v7().simple());
-        let corr_id = format!("corr_{}", Uuid::now_v7().simple());
-        let parts_json = json!([{
-            "kind": "data",
-            "schema": "lattice.delegation.v1",
-            "data": { "step_id": entry_step, "inputs": inputs }
-        }])
-        .to_string();
-        tx.execute(
-            "INSERT INTO durable_messages
-             (message_id, run_id, correlation_id, source_seat_id, destination_seat_id, type, delivery_status, parts_json, artifacts_json, created_at)
-             VALUES (?1,?2,?3,'$runtime',?4,'delegation','queued',?5,'[]',?6)",
-            params![msg_id, run_id, corr_id, entry_dest, parts_json, ts],
-        )?;
-        tx.commit()?;
+        let msg = StoredMessage {
+            message_id: msg_id.clone(),
+            run_id: run_id.clone(),
+            correlation_id: format!("corr_{}", Uuid::now_v7().simple()),
+            source_seat_id: "$runtime".to_string(),
+            destination_seat_id: entry_dest,
+            msg_type: "delegation".to_string(),
+            delivery_status: "queued".to_string(),
+            idempotency_key: None,
+            parts: json!([{
+                "kind": "data",
+                "schema": "lattice.delegation.v1",
+                "data": { "step_id": entry_step, "inputs": inputs }
+            }]),
+            artifacts: json!([]),
+            created_at: ts,
+            acked_at: None,
+        };
+        batch.insert(&self.messages, msg_id, serde_json::to_vec(&msg)?);
+        batch.commit()?;
+        let _ = self._guard.unacked_outbox_count.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |v| (v >= 0).then_some(v + 1),
+        );
 
         Ok((run_id, pinned_ver))
     }
 
+    fn get_stored_run(&self, run_id: &str) -> Result<StoredRun, StorageError> {
+        let bytes = self
+            .runs
+            .get(run_id)?
+            .ok_or_else(|| StorageError::NotFound(format!("run '{run_id}'")))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     pub fn get_run_summary(&self, run_id: &str) -> Result<Value, StorageError> {
-        let row: Option<(String, String, String, Option<String>, String, Option<String>)> = self
-            .conn
-            .query_row(
-                "SELECT bundle_id, bundle_version, status, parent_run_id, inputs_json, outputs_json
-                 FROM bundle_runs WHERE run_id = ?1",
-                params![run_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
-            .optional()?;
-        match row {
-            Some((bundle_id, bundle_version, status, parent_run_id, inputs_raw, outputs_raw)) => {
-                Ok(json!({
-                    "run_id": run_id,
-                    "bundle_id": bundle_id,
-                    "bundle_version": bundle_version,
-                    "status": status,
-                    "parent_run_id": parent_run_id,
-                    "inputs": serde_json::from_str::<Value>(&inputs_raw).unwrap_or(json!({})),
-                    "outputs": outputs_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-                }))
-            }
-            None => Err(StorageError::NotFound(format!("run '{run_id}'"))),
-        }
+        let r = self.get_stored_run(run_id)?;
+        Ok(json!({
+            "run_id": r.run_id,
+            "bundle_id": r.bundle_id,
+            "bundle_version": r.bundle_version,
+            "status": r.status,
+            "parent_run_id": r.parent_run_id,
+            "inputs": r.inputs,
+            "outputs": r.outputs,
+        }))
     }
 
     /// Returns live Bundle Graph snapshot for `bundle.graph.get` (`AT-10`).
     pub fn get_bundle_graph(&self, run_id: &str) -> Result<BundleGraphSnapshot, StorageError> {
-        let header: Option<(String, String, String)> = self
-            .conn
-            .query_row(
-                "SELECT bundle_id, bundle_version, status FROM bundle_runs WHERE run_id = ?1",
-                params![run_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let (bundle_id, bundle_version, run_status) =
-            header.ok_or_else(|| StorageError::NotFound(format!("run '{run_id}'")))?;
+        let run = self.get_stored_run(run_id)?;
+        let prefix = format!("{run_id}\0");
 
-        let mut stmt = self.conn.prepare(
-            "SELECT step_id, branch_id, kind, status, seat_id, child_run_id, attempt_count
-             FROM step_executions WHERE run_id = ?1 ORDER BY step_id, branch_id",
-        )?;
-        let nodes = stmt
-            .query_map(params![run_id], |r| {
-                Ok(BundleGraphNode {
-                    step_id: r.get(0)?,
-                    branch_id: r.get(1)?,
-                    kind: r.get(2)?,
-                    status: r.get(3)?,
-                    seat_id: r.get(4)?,
-                    child_run_id: r.get(5)?,
-                    attempt_count: r.get(6)?,
-                    live_activity: None,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut step_rows = decode_ks_prefix::<StoredStepExecution>(&self.steps, &prefix)?;
+        step_rows.sort_by(|a, b| {
+            a.step_id
+                .cmp(&b.step_id)
+                .then_with(|| a.branch_id.cmp(&b.branch_id))
+        });
+        let nodes: Vec<BundleGraphNode> = step_rows
+            .into_iter()
+            .map(|r| BundleGraphNode {
+                step_id: r.step_id,
+                branch_id: r.branch_id,
+                kind: r.kind,
+                status: r.status,
+                seat_id: r.seat_id,
+                child_run_id: r.child_run_id,
+                attempt_count: r.attempt_count,
+                live_activity: None,
+            })
+            .collect();
 
-        let mut cstmt = self.conn.prepare(
-            "SELECT source_step_id, trigger, target_step_id, iterations, max_iterations, on_exhausted
-             FROM step_cycle_counters WHERE run_id = ?1 ORDER BY source_step_id, trigger",
-        )?;
-        let cycle_guards = cstmt
-            .query_map(params![run_id], |r| {
-                Ok(BundleGraphCycleGuard {
-                    source_step_id: r.get(0)?,
-                    trigger: r.get(1)?,
-                    target_step_id: r.get(2)?,
-                    iterations: r.get(3)?,
-                    max_iterations: r.get(4)?,
-                    on_exhausted: r.get(5)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut cycle_rows = decode_ks_prefix::<StoredCycleCounter>(&self.cycles, &prefix)?;
+        cycle_rows.sort_by(|a, b| {
+            a.source_step_id
+                .cmp(&b.source_step_id)
+                .then_with(|| a.trigger.cmp(&b.trigger))
+        });
+        let cycle_guards: Vec<BundleGraphCycleGuard> = cycle_rows
+            .into_iter()
+            .map(|c| BundleGraphCycleGuard {
+                source_step_id: c.source_step_id,
+                trigger: c.trigger,
+                target_step_id: c.target_step_id,
+                iterations: c.iterations,
+                max_iterations: c.max_iterations,
+                on_exhausted: c.on_exhausted,
+            })
+            .collect();
 
         let mut entry_step_id = String::new();
         let mut edges = Vec::new();
-        if let Ok((_, doc)) = self.get_bundle(&bundle_id, Some(&bundle_version)) {
+        if let Ok((_, doc)) = self.get_bundle(&run.bundle_id, Some(&run.bundle_version)) {
             entry_step_id = doc["graph"]["entry"]
                 .as_str()
                 .unwrap_or_default()
@@ -616,9 +1286,9 @@ impl Storage {
 
         Ok(BundleGraphSnapshot {
             run_id: run_id.to_string(),
-            bundle_id,
-            bundle_version,
-            run_status,
+            bundle_id: run.bundle_id,
+            bundle_version: run.bundle_version,
+            run_status: run.status,
             entry_step_id,
             nodes,
             edges,
@@ -628,144 +1298,161 @@ impl Storage {
 
     /// Cancels a Bundle Run and cascades cancellation to all active child Bundle Runs (`ADR-0012`).
     pub fn cancel_bundle_run(&mut self, run_id: &str) -> Result<Vec<String>, StorageError> {
+        let _ = self.get_stored_run(run_id)?;
         let ts = now_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let all_runs = decode_ks_all::<StoredRun>(&self.runs)?;
+        let all_records = decode_ks_all::<StoredRecord>(&self.records)?;
+
         let mut to_cancel = vec![run_id.to_string()];
         let mut cancelled = Vec::new();
+        let mut batch = self.db.batch();
 
         while let Some(cur) = to_cancel.pop() {
-            let exists: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM bundle_runs WHERE run_id = ?1",
-                params![cur],
-                |r| r.get(0),
-            )?;
-            if exists == 0 {
-                if cur == run_id {
-                    return Err(StorageError::NotFound(format!("run '{run_id}'")));
-                }
+            let Some(mut run) = all_runs.iter().find(|r| r.run_id == cur).cloned() else {
                 continue;
+            };
+            for ch in all_runs.iter().filter(|r| {
+                r.parent_run_id.as_deref() == Some(cur.as_str())
+                    && matches!(r.status.as_str(), "queued" | "running" | "waiting")
+            }) {
+                to_cancel.push(ch.run_id.clone());
             }
-            let mut cstmt = tx.prepare(
-                "SELECT run_id FROM bundle_runs WHERE parent_run_id = ?1 AND status IN ('queued','running','waiting')",
-            )?;
-            let children: Vec<String> = cstmt
-                .query_map(params![cur], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(cstmt);
-            to_cancel.extend(children);
 
-            tx.execute(
-                "UPDATE bundle_runs SET status = 'cancelled', ended_at = ?2, updated_at = ?2
-                 WHERE run_id = ?1 AND status IN ('queued','running','waiting')",
-                params![cur, ts],
-            )?;
-            tx.execute(
-                "UPDATE step_executions SET status = 'cancelled', ended_at = ?2, updated_at = ?2
-                 WHERE run_id = ?1 AND status IN ('pending','queued','running','waiting')",
-                params![cur, ts],
-            )?;
-            tx.execute(
-                "UPDATE approvals_and_escalations SET status = 'cancelled', resolved_at = ?2
-                 WHERE run_id = ?1 AND status = 'pending'",
-                params![cur, ts],
-            )?;
+            if matches!(run.status.as_str(), "queued" | "running" | "waiting") {
+                run.status = "cancelled".to_string();
+                run.ended_at = Some(ts.clone());
+                run.updated_at = ts.clone();
+                batch.insert(&self.runs, &cur, serde_json::to_vec(&run)?);
+            }
+
+            let prefix = format!("{cur}\0");
+            for mut st in decode_ks_prefix::<StoredStepExecution>(&self.steps, &prefix)? {
+                if matches!(
+                    st.status.as_str(),
+                    "pending" | "queued" | "running" | "waiting"
+                ) {
+                    st.status = "cancelled".to_string();
+                    st.ended_at = Some(ts.clone());
+                    st.updated_at = ts.clone();
+                    batch.insert(
+                        &self.steps,
+                        step_key(&st.run_id, &st.step_id, &st.branch_id),
+                        serde_json::to_vec(&st)?,
+                    );
+                }
+            }
+
+            for mut rec in all_records
+                .iter()
+                .filter(|r| r.run_id == cur && r.status == "pending")
+                .cloned()
+            {
+                rec.status = "cancelled".to_string();
+                rec.resolved_at = Some(ts.clone());
+                batch.insert(&self.records, &rec.record_id, serde_json::to_vec(&rec)?);
+            }
+
             cancelled.push(cur);
         }
-        tx.commit()?;
+
+        batch.commit()?;
         Ok(cancelled)
     }
 
-    /// Permanently deletes a Bundle Run and all nested child runs + dependent SQLite records
-    /// (seats, instances, steps, transcripts/FTS5, messages, checkpoints, artifacts, escalations, traces).
+    /// Permanently deletes a Bundle Run and all nested child runs + dependent records.
     /// Returns `(deleted_run_ids, seat_ids)`.
     pub fn delete_bundle_run(
         &mut self,
         run_id: &str,
     ) -> Result<(Vec<String>, Vec<String>), StorageError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = self.get_stored_run(run_id)?;
+        let all_runs = decode_ks_all::<StoredRun>(&self.runs)?;
 
-        let exists: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM bundle_runs WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )?;
-        if exists == 0 {
-            return Err(StorageError::NotFound(format!("run '{run_id}'")));
-        }
-
-        // Collect target run + all descendant child runs in BFS order, then delete in reverse (children first)
         let mut ordered = Vec::new();
-        let mut queue = std::collections::VecDeque::from([run_id.to_string()]);
+        let mut queue = VecDeque::from([run_id.to_string()]);
         while let Some(cur) = queue.pop_front() {
             ordered.push(cur.clone());
-            let mut cstmt =
-                tx.prepare("SELECT run_id FROM bundle_runs WHERE parent_run_id = ?1")?;
-            let children: Vec<String> = cstmt
-                .query_map(params![cur], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(cstmt);
-            for ch in children {
-                if !ordered.contains(&ch) {
-                    queue.push_back(ch);
+            for ch in all_runs
+                .iter()
+                .filter(|r| r.parent_run_id.as_deref() == Some(cur.as_str()))
+            {
+                if !ordered.contains(&ch.run_id) {
+                    queue.push_back(ch.run_id.clone());
                 }
             }
         }
         ordered.reverse();
+        let target_set: HashSet<&str> = ordered.iter().map(String::as_str).collect();
 
+        let mut batch = self.db.batch();
         let mut all_seats = Vec::new();
-        // Pass 1: delete all dependent rows across the entire run subtree FIRST so
-        // cross-run FKs (like parent `step_executions.child_run_id -> child bundle_runs.run_id`)
-        // never block child deletion under `PRAGMA foreign_keys = ON`.
-        for rid in &ordered {
-            let mut sstmt = tx.prepare("SELECT seat_id FROM seats WHERE run_id = ?1")?;
-            let seats: Vec<String> = sstmt
-                .query_map(params![rid], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(sstmt);
-            all_seats.extend(seats);
+        let mut seat_set = HashSet::new();
 
-            tx.execute(
-                "UPDATE step_executions SET child_run_id = NULL WHERE child_run_id = ?1",
-                params![rid],
-            )?;
-            tx.execute("DELETE FROM local_traces WHERE run_id = ?1", params![rid])?;
-            tx.execute(
-                "DELETE FROM approvals_and_escalations WHERE run_id = ?1",
-                params![rid],
-            )?;
-            tx.execute("DELETE FROM artifacts WHERE run_id = ?1", params![rid])?;
-            tx.execute(
-                "DELETE FROM transcript_entries WHERE run_id = ?1",
-                params![rid],
-            )?;
-            tx.execute(
-                "DELETE FROM durable_messages WHERE run_id = ?1",
-                params![rid],
-            )?;
-            tx.execute("DELETE FROM checkpoints WHERE run_id = ?1", params![rid])?;
-            tx.execute(
-                "DELETE FROM step_cycle_counters WHERE run_id = ?1",
-                params![rid],
-            )?;
-            tx.execute(
-                "DELETE FROM step_executions WHERE run_id = ?1",
-                params![rid],
-            )?;
-            tx.execute(
-                "DELETE FROM agent_instances WHERE seat_id IN (SELECT seat_id FROM seats WHERE run_id = ?1)",
-                params![rid],
-            )?;
-            tx.execute("DELETE FROM seats WHERE run_id = ?1", params![rid])?;
+        for seat in decode_ks_all::<StoredSeat>(&self.seats)? {
+            if target_set.contains(seat.run_id.as_str()) {
+                seat_set.insert(seat.seat_id.clone());
+                all_seats.push(seat.seat_id.clone());
+                batch.remove(&self.seats, &seat.seat_id);
+            }
         }
-        // Pass 2: delete `bundle_runs` rows in child-before-parent order
+        for inst in decode_ks_all::<StoredAgentInstance>(&self.instances)? {
+            if seat_set.contains(&inst.seat_id) {
+                batch.remove(&self.instances, &inst.instance_id);
+            }
+        }
+        for tr in decode_ks_all::<StoredTrace>(&self.traces)? {
+            if tr.run_id.as_deref().is_some_and(|r| target_set.contains(r)) {
+                batch.remove(&self.traces, &tr.span_id);
+            }
+        }
+        for rec in decode_ks_all::<StoredRecord>(&self.records)? {
+            if target_set.contains(rec.run_id.as_str()) {
+                batch.remove(&self.records, &rec.record_id);
+            }
+        }
+        for msg in decode_ks_all::<StoredMessage>(&self.messages)? {
+            if target_set.contains(msg.run_id.as_str()) {
+                batch.remove(&self.messages, &msg.message_id);
+            }
+        }
+        // Clear any parent step_executions pointing to a deleted child_run_id
+        for mut st in decode_ks_all::<StoredStepExecution>(&self.steps)? {
+            if target_set.contains(st.run_id.as_str()) {
+                batch.remove(&self.steps, step_key(&st.run_id, &st.step_id, &st.branch_id));
+            } else if st
+                .child_run_id
+                .as_deref()
+                .is_some_and(|cr| target_set.contains(cr))
+            {
+                st.child_run_id = None;
+                batch.insert(
+                    &self.steps,
+                    step_key(&st.run_id, &st.step_id, &st.branch_id),
+                    serde_json::to_vec(&st)?,
+                );
+            }
+        }
+        for sid in &all_seats {
+            let sp = format!("{sid}\0");
+            for guard in self.transcripts.prefix(&sp) {
+                batch.remove(&self.transcripts, guard.key()?);
+            }
+        }
         for rid in &ordered {
-            tx.execute("DELETE FROM bundle_runs WHERE run_id = ?1", params![rid])?;
+            let rp = format!("{rid}\0");
+            for guard in self.artifacts.prefix(&rp) {
+                batch.remove(&self.artifacts, guard.key()?);
+            }
+            for guard in self.checkpoints.prefix(&rp) {
+                batch.remove(&self.checkpoints, guard.key()?);
+            }
+            for guard in self.cycles.prefix(&rp) {
+                batch.remove(&self.cycles, guard.key()?);
+            }
+            batch.remove(&self.runs, rid);
         }
-        tx.commit()?;
+        batch.commit()?;
+        self._guard.unacked_outbox_count.store(-1, Ordering::Release);
 
         for rid in &ordered {
             let run_dir = self.data_dir.join("runs").join(rid);
@@ -786,105 +1473,164 @@ impl Storage {
         let instance_id = format!("inst_{}", Uuid::now_v7().simple());
         let token_hash = sha256_hex(raw_seat_token.as_bytes());
         let ts = now_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO agent_instances
-             (instance_id, seat_id, harness, seat_token_sha256, status, started_at)
-             VALUES (?1,?2,?3,?4,'running',?5)",
-            params![instance_id, seat_id, harness, token_hash, ts],
-        )?;
-        tx.execute(
-            "UPDATE seats SET current_instance_id = ?2, current_harness = ?3, status = 'running', updated_at = ?4
-             WHERE seat_id = ?1",
-            params![seat_id, instance_id, harness, ts],
-        )?;
-        tx.commit()?;
+        let inst = StoredAgentInstance {
+            instance_id: instance_id.clone(),
+            seat_id: seat_id.to_string(),
+            harness: harness.to_string(),
+            seat_token_sha256: token_hash,
+            native_session_id: None,
+            status: "running".to_string(),
+            token_revoked_at: None,
+            started_at: ts.clone(),
+            ended_at: None,
+        };
+        let mut batch = self.db.batch();
+        batch.insert(&self.instances, &instance_id, serde_json::to_vec(&inst)?);
+        if let Some(bytes) = self.seats.get(seat_id)? {
+            let mut seat: StoredSeat = serde_json::from_slice(&bytes)?;
+            seat.current_instance_id = Some(instance_id.clone());
+            seat.current_harness = Some(harness.to_string());
+            seat.status = "running".to_string();
+            seat.updated_at = ts;
+            batch.insert(&self.seats, seat_id, serde_json::to_vec(&seat)?);
+        }
+        batch.commit()?;
         Ok(instance_id)
     }
 
-    pub fn verify_seat_token(&self, seat_id: &str, raw_seat_token: &str) -> Result<Option<String>, StorageError> {
+    pub fn verify_seat_token(
+        &self,
+        seat_id: &str,
+        raw_seat_token: &str,
+    ) -> Result<Option<String>, StorageError> {
         let token_hash = sha256_hex(raw_seat_token.as_bytes());
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT instance_id FROM agent_instances
-                 WHERE seat_id = ?1 AND seat_token_sha256 = ?2 AND token_revoked_at IS NULL AND status IN ('starting','running')",
-                params![seat_id, token_hash],
-                |r| r.get(0),
-            )
-            .optional()?)
+        let expected = token_hash.as_bytes();
+        for inst in decode_ks_all::<StoredAgentInstance>(&self.instances)? {
+            let actual = inst.seat_token_sha256.as_bytes();
+            let mut diff = actual.len() ^ expected.len();
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                diff |= (*a ^ *b) as usize;
+            }
+            if inst.seat_id == seat_id
+                && diff == 0
+                && inst.token_revoked_at.is_none()
+                && matches!(inst.status.as_str(), "starting" | "running")
+            {
+                return Ok(Some(inst.instance_id));
+            }
+        }
+        Ok(None)
     }
 
-    /// Persists a durable message idempotently (`true` if already recorded / deduplicated).
+    pub fn is_seat_instance_active(&self, instance_id: &str) -> Result<bool, StorageError> {
+        let Some(raw) = self.instances.get(instance_id)? else {
+            return Ok(false);
+        };
+        let inst: StoredAgentInstance = serde_json::from_slice(&raw)?;
+        Ok(inst.token_revoked_at.is_none()
+            && matches!(inst.status.as_str(), "starting" | "running"))
+    }
     pub fn record_message(&mut self, msg: &DurableMessage) -> Result<bool, StorageError> {
-        let parts_json = serde_json::to_string(&msg.parts)?;
-        let artifacts_json = serde_json::to_string(&msg.artifacts)?;
-        let inserted = self.conn.execute(
-            "INSERT OR IGNORE INTO durable_messages
-             (message_id, run_id, correlation_id, source_seat_id, destination_seat_id, type, delivery_status, idempotency_key, parts_json, artifacts_json, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
-                msg.message_id,
-                msg.run_id,
-                msg.correlation_id,
-                msg.source_seat_id,
-                msg.destination_seat_id,
-                msg.msg_type.as_str(),
-                msg.delivery_status.as_str(),
-                msg.idempotency_key,
-                parts_json,
-                artifacts_json,
-                msg.timestamp
-            ],
-        )?;
-        Ok(inserted == 0)
+        if self.messages.contains_key(&msg.message_id)? {
+            return Ok(true);
+        }
+        if let Some(ref ik) = msg.idempotency_key {
+            for existing in decode_ks_all::<StoredMessage>(&self.messages)? {
+                if existing.idempotency_key.as_deref() == Some(ik.as_str()) {
+                    return Ok(true);
+                }
+            }
+        }
+        let stored = StoredMessage {
+            message_id: msg.message_id.clone(),
+            run_id: msg.run_id.clone(),
+            correlation_id: msg.correlation_id.clone(),
+            source_seat_id: msg.source_seat_id.clone(),
+            destination_seat_id: msg.destination_seat_id.clone(),
+            msg_type: msg.msg_type.as_str().to_string(),
+            delivery_status: msg.delivery_status.as_str().to_string(),
+            idempotency_key: msg.idempotency_key.clone(),
+            parts: serde_json::to_value(&msg.parts)?,
+            artifacts: serde_json::to_value(&msg.artifacts)?,
+            created_at: msg.timestamp.clone(),
+            acked_at: None,
+        };
+        self.messages
+            .insert(&msg.message_id, serde_json::to_vec(&stored)?)?;
+        let _ = self._guard.unacked_outbox_count.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |v| (v >= 0).then_some(v + 1),
+        );
+        Ok(false)
     }
 
     pub fn poll_mailbox(&self, seat_id: &str) -> Result<Vec<Value>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT message_id, run_id, correlation_id, source_seat_id, destination_seat_id, type, delivery_status, parts_json, artifacts_json, created_at
-             FROM durable_messages
-             WHERE destination_seat_id = ?1 AND acked_at IS NULL
-             ORDER BY created_at",
-        )?;
-        let rows = stmt.query_map(params![seat_id], |r| {
-            let parts: Value = serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or(json!([]));
-            let artifacts: Value =
-                serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or(json!([]));
-            Ok(json!({
-                "message_id": r.get::<_, String>(0)?,
-                "run_id": r.get::<_, String>(1)?,
-                "correlation_id": r.get::<_, String>(2)?,
-                "source_seat_id": r.get::<_, String>(3)?,
-                "destination_seat_id": r.get::<_, String>(4)?,
-                "type": r.get::<_, String>(5)?,
-                "delivery_status": r.get::<_, String>(6)?,
-                "parts": parts,
-                "artifacts": artifacts,
-                "timestamp": r.get::<_, String>(9)?,
-            }))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut msgs: Vec<StoredMessage> = decode_ks_all::<StoredMessage>(&self.messages)?
+            .into_iter()
+            .filter(|m| m.destination_seat_id == seat_id && m.acked_at.is_none())
+            .collect();
+        msgs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(msgs
+            .into_iter()
+            .map(|m| {
+                json!({
+                    "message_id": m.message_id,
+                    "run_id": m.run_id,
+                    "correlation_id": m.correlation_id,
+                    "source_seat_id": m.source_seat_id,
+                    "destination_seat_id": m.destination_seat_id,
+                    "type": m.msg_type,
+                    "delivery_status": m.delivery_status,
+                    "parts": m.parts,
+                    "artifacts": m.artifacts,
+                    "timestamp": m.created_at,
+                })
+            })
+            .collect())
     }
 
     pub fn ack_message(&mut self, seat_id: &str, message_id: &str) -> Result<bool, StorageError> {
-        let ts = now_rfc3339();
-        let updated = self.conn.execute(
-            "UPDATE durable_messages SET delivery_status = 'acknowledged', acked_at = ?3
-             WHERE message_id = ?1 AND destination_seat_id = ?2 AND acked_at IS NULL",
-            params![message_id, seat_id, ts],
-        )?;
-        Ok(updated > 0)
+        let Some(bytes) = self.messages.get(message_id)? else {
+            return Ok(false);
+        };
+        let mut msg: StoredMessage = serde_json::from_slice(&bytes)?;
+        if msg.destination_seat_id != seat_id || msg.acked_at.is_some() {
+            return Ok(false);
+        }
+        msg.delivery_status = "acknowledged".to_string();
+        msg.acked_at = Some(now_rfc3339());
+        self.messages.insert(message_id, serde_json::to_vec(&msg)?)?;
+        let _ = self._guard.unacked_outbox_count.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |v| (v > 0).then_some(v - 1),
+        );
+        Ok(true)
     }
 
     pub fn recover_unacked_outbox_count(&self) -> Result<i64, StorageError> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM durable_messages WHERE acked_at IS NULL",
-            [],
-            |r| r.get(0),
-        )?)
+        let cached = self._guard.unacked_outbox_count.load(Ordering::Acquire);
+        if cached >= 0 {
+            return Ok(cached);
+        }
+        #[derive(Deserialize)]
+        struct MsgAckOnly {
+            acked_at: Option<String>,
+        }
+        let mut cnt: i64 = 0;
+        for guard in self.messages.iter() {
+            let bytes = guard.value()?;
+            if let Ok(item) = serde_json::from_slice::<MsgAckOnly>(&bytes)
+                && item.acked_at.is_none()
+            {
+                cnt += 1;
+            }
+        }
+        self._guard
+            .unacked_outbox_count
+            .store(cnt, Ordering::Release);
+        Ok(cnt)
     }
 
     pub fn append_transcript(
@@ -897,76 +1643,71 @@ impl Storage {
         structured: &Value,
     ) -> Result<i64, StorageError> {
         let ts = now_rfc3339();
-        let structured_json = serde_json::to_string(structured)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let next_seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM transcript_entries WHERE seat_id = ?1",
-            params![seat_id],
-            |r| r.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO transcript_entries
-             (run_id, seat_id, instance_id, seq, role, content_text, structured_json, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![run_id, seat_id, instance_id, next_seq, role, content_text, structured_json, ts],
-        )?;
-        tx.commit()?;
+        let prefix = format!("{seat_id}\0");
+        let last_seq = self
+            .transcripts
+            .prefix(&prefix)
+            .rev()
+            .next()
+            .and_then(|g| g.value().ok())
+            .and_then(|b| serde_json::from_slice::<StoredTranscript>(&b).ok())
+            .map(|t| t.seq)
+            .unwrap_or(0);
+        let next_seq = last_seq + 1;
+        let entry = StoredTranscript {
+            run_id: run_id.to_string(),
+            seat_id: seat_id.to_string(),
+            instance_id: instance_id.map(String::from),
+            seq: next_seq,
+            role: role.to_string(),
+            content_text: content_text.to_string(),
+            structured: structured.clone(),
+            created_at: ts,
+        };
+        self.transcripts
+            .insert(transcript_key(seat_id, next_seq), serde_json::to_vec(&entry)?)?;
         Ok(next_seq)
     }
 
-    /// Always-on SQLite FTS5 keyword search (`CON-10`, `AT-08`).
+    /// Always-on pure-Rust full-text keyword search over transcripts (`CON-10`, `AT-08`).
     pub fn search_transcripts(
         &self,
         query: &str,
         run_id: Option<&str>,
     ) -> Result<Vec<Value>, StorageError> {
-        let mut results = Vec::new();
-        if let Some(rid) = run_id {
-            let mut stmt = self.conn.prepare(
-                "SELECT te.run_id, te.seat_id, te.seq, te.role, te.content_text, te.created_at
-                 FROM transcript_entries_fts f
-                 JOIN transcript_entries te ON te.entry_id = f.rowid
-                 WHERE transcript_entries_fts MATCH ?1 AND te.run_id = ?2
-                 ORDER BY te.created_at DESC LIMIT 50",
-            )?;
-            let rows = stmt.query_map(params![query, rid], |r| {
-                Ok(json!({
-                    "run_id": r.get::<_, String>(0)?,
-                    "seat_id": r.get::<_, String>(1)?,
-                    "seq": r.get::<_, i64>(2)?,
-                    "role": r.get::<_, String>(3)?,
-                    "content_text": r.get::<_, String>(4)?,
-                    "timestamp": r.get::<_, String>(5)?,
-                }))
-            })?;
-            for row in rows {
-                results.push(row?);
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT te.run_id, te.seat_id, te.seq, te.role, te.content_text, te.created_at
-                 FROM transcript_entries_fts f
-                 JOIN transcript_entries te ON te.entry_id = f.rowid
-                 WHERE transcript_entries_fts MATCH ?1
-                 ORDER BY te.created_at DESC LIMIT 50",
-            )?;
-            let rows = stmt.query_map(params![query], |r| {
-                Ok(json!({
-                    "run_id": r.get::<_, String>(0)?,
-                    "seat_id": r.get::<_, String>(1)?,
-                    "seq": r.get::<_, i64>(2)?,
-                    "role": r.get::<_, String>(3)?,
-                    "content_text": r.get::<_, String>(4)?,
-                    "timestamp": r.get::<_, String>(5)?,
-                }))
-            })?;
-            for row in rows {
-                results.push(row?);
-            }
-        }
-        Ok(results)
+        let trimmed = query.trim().to_ascii_lowercase();
+        let tokens = memory::tokenize_keywords(&trimmed);
+        let mut hits: Vec<StoredTranscript> = decode_ks_all::<StoredTranscript>(&self.transcripts)?
+            .into_iter()
+            .filter(|t| {
+                if let Some(rid) = run_id
+                    && t.run_id != rid
+                {
+                    return false;
+                }
+                if trimmed.is_empty() {
+                    return true;
+                }
+                let text_l = t.content_text.to_ascii_lowercase();
+                text_l.contains(&trimmed)
+                    || (!tokens.is_empty() && tokens.iter().all(|tok| text_l.contains(tok)))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        hits.truncate(50);
+        Ok(hits
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "run_id": t.run_id,
+                    "seat_id": t.seat_id,
+                    "seq": t.seq,
+                    "role": t.role,
+                    "content_text": t.content_text,
+                    "timestamp": t.created_at,
+                })
+            })
+            .collect())
     }
 
     /// Atomic write-then-rename artifact persistence (`runs/<run_id>/artifacts/<name>`, `ADR-0014`).
@@ -978,7 +1719,27 @@ impl Storage {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<ArtifactRef, StorageError> {
-        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        if run_id.is_empty()
+            || run_id.len() > 128
+            || run_id == "."
+            || run_id == ".."
+            || !run_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || run_id.contains("..")
+        {
+            return Err(StorageError::InvalidInput(format!(
+                "invalid run_id '{run_id}'"
+            )));
+        }
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
             return Err(StorageError::InvalidArtifactName(name.to_string()));
         }
         let artifact_id = format!("art_{}", Uuid::now_v7().simple());
@@ -989,7 +1750,12 @@ impl Storage {
         let tmp_path = tmp_dir.join(format!("{artifact_id}.tmp"));
         let final_path = artifacts_dir.join(name);
         {
-            let mut f = File::create(&tmp_path)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
             f.write_all(bytes)?;
             f.sync_all()?;
         }
@@ -997,30 +1763,19 @@ impl Storage {
 
         let digest = sha256_hex(bytes);
         let size_bytes = bytes.len() as u64;
-        let ts = now_rfc3339();
-        self.conn.execute(
-            "INSERT INTO artifacts
-             (artifact_id, run_id, step_id, name, relative_path, mime_type, sha256, size_bytes, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(run_id, relative_path) DO UPDATE SET
-               artifact_id = excluded.artifact_id,
-               step_id = excluded.step_id,
-               mime_type = excluded.mime_type,
-               sha256 = excluded.sha256,
-               size_bytes = excluded.size_bytes,
-               created_at = excluded.created_at",
-            params![
-                artifact_id,
-                run_id,
-                step_id,
-                name,
-                name,
-                mime_type,
-                digest,
-                size_bytes as i64,
-                ts
-            ],
-        )?;
+        let stored = StoredArtifact {
+            artifact_id: artifact_id.clone(),
+            run_id: run_id.to_string(),
+            step_id: step_id.map(String::from),
+            name: name.to_string(),
+            relative_path: name.to_string(),
+            mime_type: mime_type.to_string(),
+            sha256: digest.clone(),
+            size_bytes: size_bytes as i64,
+            created_at: now_rfc3339(),
+        };
+        self.artifacts
+            .insert(artifact_key(run_id, name), serde_json::to_vec(&stored)?)?;
 
         Ok(ArtifactRef {
             artifact_id,
@@ -1033,118 +1788,92 @@ impl Storage {
     }
 
     pub fn list_runs(&self, limit: i64) -> Result<Vec<Value>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT r.run_id, r.bundle_id, r.bundle_version, r.parent_run_id, r.status,
-                    r.created_at, r.ended_at, COALESCE(b.name, r.bundle_id), r.inputs_json
-             FROM bundle_runs r
-             LEFT JOIN agent_bundles b
-               ON b.bundle_id = r.bundle_id AND b.version = r.bundle_version
-             ORDER BY r.created_at DESC LIMIT ?1",
-        )?;
-        let base_runs: Vec<(String, String, String, Option<String>, String, String, Option<String>, String, String)> = stmt
-            .query_map(params![limit], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+        let mut all_runs = decode_ks_all::<StoredRun>(&self.runs)?;
+        all_runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        all_runs.truncate(limit.max(0) as usize);
 
-        let mut step_stmt = self.conn.prepare(
-            "SELECT step_id, branch_id, kind, status, seat_id, child_run_id, last_error_json
-             FROM step_executions
-             WHERE run_id = ?1 AND kind != 'parallel'
-             ORDER BY rowid ASC",
-        )?;
+        let bundle_names: HashMap<(String, String), String> =
+            decode_ks_all::<StoredBundle>(&self.bundles)?
+                .into_iter()
+                .map(|b| ((b.bundle_id, b.version), b.name))
+                .collect();
 
-        let mut out = Vec::with_capacity(base_runs.len());
-        for (run_id, bundle_id, bundle_version, parent_run_id, status, created_at, ended_at, bundle_name, inputs_json) in base_runs {
-            let inputs_val: Value = serde_json::from_str(&inputs_json).unwrap_or_else(|_| json!({}));
-            let task_summary = summarize_run_task_short(&inputs_val);
+        let mut out = Vec::with_capacity(all_runs.len());
+        for r in all_runs {
+            let bundle_name = bundle_names
+                .get(&(r.bundle_id.clone(), r.bundle_version.clone()))
+                .cloned()
+                .unwrap_or_else(|| r.bundle_id.clone());
+            let task_summary = summarize_run_task_short(&r.inputs);
             let mut tasks: Vec<Value> = Vec::new();
             let mut interactive_seat_id: Option<String> = None;
             let mut interactive_step_id: Option<String> = None;
-            let coord_sid = format!("{run_id}:coordinator");
-            let coord_status: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT status FROM seats WHERE seat_id = ?1",
-                    params![&coord_sid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(cstatus) = coord_status {
+
+            let coord_sid = format!("{}:coordinator", r.run_id);
+            if let Some(bytes) = self.seats.get(&coord_sid)?
+                && let Ok(cseat) = serde_json::from_slice::<StoredSeat>(&bytes)
+            {
                 tasks.push(json!({
                     "step_id": "coordinator",
                     "branch_id": "",
                     "label": "★ coordinator",
                     "kind": "coordinator",
-                    "status": cstatus,
+                    "status": cseat.status,
                     "seat_id": coord_sid,
                     "child_run_id": Value::Null,
                     "interactive": false,
                 }));
             }
-            let step_tasks: Vec<Value> = step_stmt
-                .query_map(params![&run_id], |r| {
-                    let step_id: String = r.get(0)?;
-                    let branch_id: String = r.get(1)?;
-                    let kind: String = r.get(2)?;
-                    let sstatus: String = r.get(3)?;
-                    let seat_id: Option<String> = r.get(4)?;
-                    let child_run_id: Option<String> = r.get(5)?;
-                    let err_json: Option<String> = r.get(6)?;
-                    let interactive = err_json
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .and_then(|v| v.get("interactive").and_then(|b| b.as_bool()))
-                        .unwrap_or(false)
-                        && sstatus == "waiting";
-                    let label = if branch_id.is_empty() {
-                        step_id.clone()
-                    } else {
-                        branch_id.clone()
-                    };
-                    Ok(json!({
-                        "step_id": step_id,
-                        "branch_id": branch_id,
-                        "label": label,
-                        "kind": kind,
-                        "status": sstatus,
-                        "seat_id": seat_id,
-                        "child_run_id": child_run_id,
-                        "interactive": interactive,
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            for t in &step_tasks {
-                if t["interactive"].as_bool() == Some(true) && interactive_seat_id.is_none() {
-                    interactive_seat_id = t["seat_id"].as_str().map(String::from);
-                    interactive_step_id = t["step_id"].as_str().map(String::from);
+
+            let prefix = format!("{}\0", r.run_id);
+            let mut step_rows: Vec<StoredStepExecution> =
+                decode_ks_prefix::<StoredStepExecution>(&self.steps, &prefix)?
+                    .into_iter()
+                    .filter(|s| s.kind != "parallel")
+                    .collect();
+            step_rows.sort_by_key(|s| s.order);
+
+            for s in step_rows {
+                let interactive = s
+                    .last_error
+                    .as_ref()
+                    .and_then(|v| v.get("interactive").and_then(|b| b.as_bool()))
+                    .unwrap_or(false)
+                    && s.status == "waiting";
+                let label = if s.branch_id.is_empty() {
+                    s.step_id.clone()
+                } else {
+                    s.branch_id.clone()
+                };
+                if interactive && interactive_seat_id.is_none() {
+                    interactive_seat_id = s.seat_id.clone();
+                    interactive_step_id = Some(s.step_id.clone());
                 }
+                tasks.push(json!({
+                    "step_id": s.step_id,
+                    "branch_id": s.branch_id,
+                    "label": label,
+                    "kind": s.kind,
+                    "status": s.status,
+                    "seat_id": s.seat_id,
+                    "child_run_id": s.child_run_id,
+                    "interactive": interactive,
+                }));
             }
-            tasks.extend(step_tasks);
+
             out.push(json!({
-                "run_id": run_id,
-                "bundle_id": bundle_id,
+                "run_id": r.run_id,
+                "bundle_id": r.bundle_id,
                 "bundle_name": bundle_name,
-                "bundle_version": bundle_version,
-                "parent_run_id": parent_run_id,
-                "status": status,
+                "bundle_version": r.bundle_version,
+                "parent_run_id": r.parent_run_id,
+                "status": r.status,
                 "task_summary": task_summary,
                 "interactive": interactive_seat_id.is_some(),
                 "interactive_seat_id": interactive_seat_id,
                 "interactive_step_id": interactive_step_id,
-                "created_at": created_at,
-                "ended_at": ended_at,
+                "created_at": r.created_at,
+                "ended_at": r.ended_at,
                 "tasks": tasks,
             }));
         }
@@ -1156,24 +1885,8 @@ impl Storage {
         bundle_id: &str,
         version: Option<&str>,
     ) -> Result<(String, String), StorageError> {
-        let row: Option<(String, String)> = if let Some(v) = version {
-            self.conn
-                .query_row(
-                    "SELECT version, source_yaml FROM agent_bundles WHERE bundle_id = ?1 AND version = ?2",
-                    params![bundle_id, v],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-        } else {
-            self.conn
-                .query_row(
-                    "SELECT version, source_yaml FROM agent_bundles WHERE bundle_id = ?1 ORDER BY created_at DESC LIMIT 1",
-                    params![bundle_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-        };
-        row.ok_or_else(|| StorageError::NotFound(format!("bundle '{bundle_id}'")))
+        let b = self.get_stored_bundle(bundle_id, version)?;
+        Ok((b.version, b.source_yaml))
     }
 
     pub fn update_run_status(
@@ -1183,26 +1896,27 @@ impl Storage {
         outputs: Option<&Value>,
         error: Option<&Value>,
     ) -> Result<(), StorageError> {
+        let Some(bytes) = self.runs.get(run_id)? else {
+            return Ok(());
+        };
+        let mut r: StoredRun = serde_json::from_slice(&bytes)?;
         let ts = now_rfc3339();
-        let outputs_json = outputs.map(serde_json::to_string).transpose()?;
-        let error_json = error.map(serde_json::to_string).transpose()?;
-        let is_terminal = matches!(status, "completed" | "failed" | "cancelled");
+        r.status = status.to_string();
+        r.updated_at = ts.clone();
         if status == "running" {
-            self.conn.execute(
-                "UPDATE bundle_runs SET status = ?2, started_at = COALESCE(started_at, ?3), updated_at = ?3 WHERE run_id = ?1",
-                params![run_id, status, ts],
-            )?;
-        } else if is_terminal {
-            self.conn.execute(
-                "UPDATE bundle_runs SET status = ?2, outputs_json = COALESCE(?3, outputs_json), error_json = COALESCE(?4, error_json), ended_at = ?5, updated_at = ?5 WHERE run_id = ?1",
-                params![run_id, status, outputs_json, error_json, ts],
-            )?;
-        } else {
-            self.conn.execute(
-                "UPDATE bundle_runs SET status = ?2, updated_at = ?3 WHERE run_id = ?1",
-                params![run_id, status, ts],
-            )?;
+            if r.started_at.is_none() {
+                r.started_at = Some(ts);
+            }
+        } else if matches!(status, "completed" | "failed" | "cancelled") {
+            if let Some(o) = outputs {
+                r.outputs = Some(o.clone());
+            }
+            if let Some(e) = error {
+                r.error = Some(e.clone());
+            }
+            r.ended_at = Some(ts);
         }
+        self.runs.insert(run_id, serde_json::to_vec(&r)?)?;
         Ok(())
     }
 
@@ -1219,40 +1933,36 @@ impl Storage {
         outputs: Option<&Value>,
         error: Option<&Value>,
     ) -> Result<(), StorageError> {
-        let ts = now_rfc3339();
-        let outputs_json = outputs.map(serde_json::to_string).transpose()?;
-        let error_json = error.map(serde_json::to_string).transpose()?;
-        let ended = if matches!(status, "passed" | "rejected" | "failed" | "cancelled") {
-            Some(ts.clone())
-        } else {
-            None
+        let key = step_key(run_id, step_id, branch_id);
+        let Some(bytes) = self.steps.get(&key)? else {
+            return Ok(());
         };
-        self.conn.execute(
-            "UPDATE step_executions
-             SET status = ?4,
-                 attempt_count = COALESCE(?5, attempt_count),
-                 worktree_path = COALESCE(?6, worktree_path),
-                 child_run_id = COALESCE(?7, child_run_id),
-                 outputs_json = COALESCE(?8, outputs_json),
-                 last_error_json = COALESCE(?9, last_error_json),
-                 started_at = CASE WHEN ?4 = 'running' THEN COALESCE(started_at, ?10) ELSE started_at END,
-                 ended_at = COALESCE(?11, ended_at),
-                 updated_at = ?10
-             WHERE run_id = ?1 AND step_id = ?2 AND branch_id = ?3",
-            params![
-                run_id,
-                step_id,
-                branch_id,
-                status,
-                attempt_count,
-                worktree_path,
-                child_run_id,
-                outputs_json,
-                error_json,
-                ts,
-                ended
-            ],
-        )?;
+        let mut s: StoredStepExecution = serde_json::from_slice(&bytes)?;
+        let ts = now_rfc3339();
+        s.status = status.to_string();
+        if let Some(a) = attempt_count {
+            s.attempt_count = a;
+        }
+        if let Some(w) = worktree_path {
+            s.worktree_path = Some(w.to_string());
+        }
+        if let Some(c) = child_run_id {
+            s.child_run_id = Some(c.to_string());
+        }
+        if let Some(o) = outputs {
+            s.outputs = Some(o.clone());
+        }
+        if let Some(e) = error {
+            s.last_error = Some(e.clone());
+        }
+        if status == "running" && s.started_at.is_none() {
+            s.started_at = Some(ts.clone());
+        }
+        if matches!(status, "passed" | "rejected" | "failed" | "cancelled") {
+            s.ended_at = Some(ts.clone());
+        }
+        s.updated_at = ts;
+        self.steps.insert(key, serde_json::to_vec(&s)?)?;
         Ok(())
     }
 
@@ -1263,23 +1973,28 @@ impl Storage {
         run_status: &str,
         state: &Value,
     ) -> Result<i64, StorageError> {
-        let ts = now_rfc3339();
-        let chk_id = format!("chk_{}", Uuid::now_v7().simple());
-        let state_json = serde_json::to_string(state)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let next_seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM checkpoints WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO checkpoints (checkpoint_id, run_id, seq, current_step_id, run_status, state_json, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![chk_id, run_id, next_seq, current_step_id, run_status, state_json, ts],
-        )?;
-        tx.commit()?;
+        let prefix = format!("{run_id}\0");
+        let last_seq = self
+            .checkpoints
+            .prefix(&prefix)
+            .rev()
+            .next()
+            .and_then(|g| g.value().ok())
+            .and_then(|b| serde_json::from_slice::<StoredCheckpoint>(&b).ok())
+            .map(|c| c.seq)
+            .unwrap_or(0);
+        let next_seq = last_seq + 1;
+        let chk = StoredCheckpoint {
+            checkpoint_id: format!("chk_{}", Uuid::now_v7().simple()),
+            run_id: run_id.to_string(),
+            seq: next_seq,
+            current_step_id: current_step_id.map(String::from),
+            run_status: run_status.to_string(),
+            state: state.clone(),
+            created_at: now_rfc3339(),
+        };
+        self.checkpoints
+            .insert(checkpoint_key(run_id, next_seq), serde_json::to_vec(&chk)?)?;
         Ok(next_seq)
     }
 
@@ -1292,65 +2007,56 @@ impl Storage {
         trigger: &str,
         target_step_id: &str,
     ) -> Result<(i64, i64, String), StorageError> {
-        let ts = now_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE step_cycle_counters
-             SET iterations = iterations + 1, updated_at = ?5
-             WHERE run_id = ?1 AND source_step_id = ?2 AND trigger = ?3 AND target_step_id = ?4",
-            params![run_id, source_step_id, trigger, target_step_id, ts],
-        )?;
-        let res: (i64, i64, String) = tx.query_row(
-            "SELECT iterations, max_iterations, on_exhausted FROM step_cycle_counters
-             WHERE run_id = ?1 AND source_step_id = ?2 AND trigger = ?3 AND target_step_id = ?4",
-            params![run_id, source_step_id, trigger, target_step_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        tx.commit()?;
-        Ok(res)
+        let key = cycle_key(run_id, source_step_id, trigger, target_step_id);
+        let bytes = self.cycles.get(&key)?.ok_or_else(|| {
+            StorageError::NotFound(format!(
+                "cycle counter '{run_id}:{source_step_id}:{trigger}->{target_step_id}'"
+            ))
+        })?;
+        let mut cc: StoredCycleCounter = serde_json::from_slice(&bytes)?;
+        cc.iterations += 1;
+        cc.updated_at = now_rfc3339();
+        self.cycles.insert(key, serde_json::to_vec(&cc)?)?;
+        Ok((cc.iterations, cc.max_iterations, cc.on_exhausted))
     }
 
     pub fn list_seats(&self, run_id: &str) -> Result<Vec<Value>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seat_id, role, current_instance_id, current_harness, worktree_path, status, display_status
-             FROM seats WHERE run_id = ?1 ORDER BY seat_id",
-        )?;
-        let rows = stmt.query_map(params![run_id], |r| {
-            Ok(json!({
-                "seat_id": r.get::<_, String>(0)?,
-                "role": r.get::<_, String>(1)?,
-                "current_instance_id": r.get::<_, Option<String>>(2)?,
-                "current_harness": r.get::<_, Option<String>>(3)?,
-                "worktree_path": r.get::<_, Option<String>>(4)?,
-                "status": r.get::<_, String>(5)?,
-                "display_status": r.get::<_, Option<String>>(6)?,
-            }))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut seats: Vec<StoredSeat> = decode_ks_all::<StoredSeat>(&self.seats)?
+            .into_iter()
+            .filter(|s| s.run_id == run_id)
+            .collect();
+        seats.sort_by(|a, b| a.seat_id.cmp(&b.seat_id));
+        Ok(seats
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "seat_id": s.seat_id,
+                    "role": s.role,
+                    "current_instance_id": s.current_instance_id,
+                    "current_harness": s.current_harness,
+                    "worktree_path": s.worktree_path,
+                    "status": s.status,
+                    "display_status": s.display_status,
+                })
+            })
+            .collect())
     }
 
     pub fn get_seat(&self, seat_id: &str) -> Result<Value, StorageError> {
-        self.conn
-            .query_row(
-                "SELECT run_id, role, current_instance_id, current_harness, worktree_path, status
-                 FROM seats WHERE seat_id = ?1",
-                params![seat_id],
-                |r| {
-                    Ok(json!({
-                        "seat_id": seat_id,
-                        "run_id": r.get::<_, String>(0)?,
-                        "role": r.get::<_, String>(1)?,
-                        "current_instance_id": r.get::<_, Option<String>>(2)?,
-                        "current_harness": r.get::<_, Option<String>>(3)?,
-                        "worktree_path": r.get::<_, Option<String>>(4)?,
-                        "status": r.get::<_, String>(5)?,
-                    }))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| StorageError::NotFound(format!("seat '{seat_id}'")))
+        let bytes = self
+            .seats
+            .get(seat_id)?
+            .ok_or_else(|| StorageError::NotFound(format!("seat '{seat_id}'")))?;
+        let s: StoredSeat = serde_json::from_slice(&bytes)?;
+        Ok(json!({
+            "seat_id": s.seat_id,
+            "run_id": s.run_id,
+            "role": s.role,
+            "current_instance_id": s.current_instance_id,
+            "current_harness": s.current_harness,
+            "worktree_path": s.worktree_path,
+            "status": s.status,
+        }))
     }
 
     pub fn ensure_delegate_seat(
@@ -1361,12 +2067,23 @@ impl Storage {
         harness: &str,
         worktree_path: Option<&str>,
     ) -> Result<(), StorageError> {
+        if self.seats.contains_key(seat_id)? {
+            return Ok(());
+        }
         let ts = now_rfc3339();
-        self.conn.execute(
-            "INSERT OR IGNORE INTO seats (seat_id, run_id, role, current_harness, worktree_path, status, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,'running',?6,?6)",
-            params![seat_id, run_id, role, harness, worktree_path, ts],
-        )?;
+        let seat = StoredSeat {
+            seat_id: seat_id.to_string(),
+            run_id: run_id.to_string(),
+            role: role.to_string(),
+            current_instance_id: None,
+            current_harness: Some(harness.to_string()),
+            worktree_path: worktree_path.map(String::from),
+            status: "running".to_string(),
+            display_status: None,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        self.seats.insert(seat_id, serde_json::to_vec(&seat)?)?;
         Ok(())
     }
 
@@ -1377,16 +2094,19 @@ impl Storage {
         harness: Option<&str>,
         worktree_path: Option<&str>,
     ) -> Result<(), StorageError> {
-        let ts = now_rfc3339();
-        self.conn.execute(
-            "UPDATE seats
-             SET status = ?2,
-                 current_harness = COALESCE(?3, current_harness),
-                 worktree_path = COALESCE(?4, worktree_path),
-                 updated_at = ?5
-             WHERE seat_id = ?1",
-            params![seat_id, status, harness, worktree_path, ts],
-        )?;
+        let Some(bytes) = self.seats.get(seat_id)? else {
+            return Ok(());
+        };
+        let mut seat: StoredSeat = serde_json::from_slice(&bytes)?;
+        seat.status = status.to_string();
+        if let Some(h) = harness {
+            seat.current_harness = Some(h.to_string());
+        }
+        if let Some(w) = worktree_path {
+            seat.worktree_path = Some(w.to_string());
+        }
+        seat.updated_at = now_rfc3339();
+        self.seats.insert(seat_id, serde_json::to_vec(&seat)?)?;
         Ok(())
     }
 
@@ -1396,20 +2116,21 @@ impl Storage {
         native_session_id: Option<&str>,
         status: &str,
     ) -> Result<(), StorageError> {
-        let ts = now_rfc3339();
-        let ended = if matches!(status, "exited" | "crashed" | "terminated" | "swapped") {
-            Some(ts.clone())
-        } else {
-            None
+        let Some(bytes) = self.instances.get(instance_id)? else {
+            return Ok(());
         };
-        self.conn.execute(
-            "UPDATE agent_instances
-             SET native_session_id = COALESCE(?2, native_session_id),
-                 status = ?3,
-                 ended_at = COALESCE(?4, ended_at)
-             WHERE instance_id = ?1",
-            params![instance_id, native_session_id, status, ended],
-        )?;
+        let mut inst: StoredAgentInstance = serde_json::from_slice(&bytes)?;
+        if let Some(sid) = native_session_id {
+            inst.native_session_id = Some(sid.to_string());
+        }
+        inst.status = status.to_string();
+        if matches!(status, "exited" | "crashed" | "terminated" | "swapped")
+            && inst.ended_at.is_none()
+        {
+            inst.ended_at = Some(now_rfc3339());
+        }
+        self.instances
+            .insert(instance_id, serde_json::to_vec(&inst)?)?;
         Ok(())
     }
 
@@ -1420,79 +2141,87 @@ impl Storage {
         new_harness: &str,
         new_raw_token: &str,
     ) -> Result<(Option<String>, String), StorageError> {
-        let ts = now_rfc3339();
-        let new_inst = format!("inst_{}", Uuid::now_v7().simple());
-        let token_hash = sha256_hex(new_raw_token.as_bytes());
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prev_harness: Option<String> = tx
-            .query_row(
-                "SELECT current_harness FROM seats WHERE seat_id = ?1",
-                params![seat_id],
-                |r| r.get(0),
-            )
-            .optional()?
+        let bytes = self
+            .seats
+            .get(seat_id)?
             .ok_or_else(|| StorageError::NotFound(format!("seat '{seat_id}'")))?;
+        let mut seat: StoredSeat = serde_json::from_slice(&bytes)?;
+        let prev_harness = seat.current_harness.clone();
+        let ts = now_rfc3339();
+        let new_inst_id = format!("inst_{}", Uuid::now_v7().simple());
+        let token_hash = sha256_hex(new_raw_token.as_bytes());
 
-        tx.execute(
-            "UPDATE agent_instances
-             SET status = 'swapped', token_revoked_at = ?2, ended_at = COALESCE(ended_at, ?2)
-             WHERE seat_id = ?1 AND token_revoked_at IS NULL",
-            params![seat_id, ts],
-        )?;
-        tx.execute(
-            "INSERT INTO agent_instances
-             (instance_id, seat_id, harness, seat_token_sha256, status, started_at)
-             VALUES (?1,?2,?3,?4,'running',?5)",
-            params![new_inst, seat_id, new_harness, token_hash, ts],
-        )?;
-        tx.execute(
-            "UPDATE seats SET current_instance_id = ?2, current_harness = ?3, status = 'idle', updated_at = ?4
-             WHERE seat_id = ?1",
-            params![seat_id, new_inst, new_harness, ts],
-        )?;
-        tx.commit()?;
-        Ok((prev_harness, new_inst))
+        let mut batch = self.db.batch();
+        for mut inst in decode_ks_all::<StoredAgentInstance>(&self.instances)? {
+            if inst.seat_id == seat_id && inst.token_revoked_at.is_none() {
+                inst.status = "swapped".to_string();
+                inst.token_revoked_at = Some(ts.clone());
+                if inst.ended_at.is_none() {
+                    inst.ended_at = Some(ts.clone());
+                }
+                batch.insert(&self.instances, &inst.instance_id, serde_json::to_vec(&inst)?);
+            }
+        }
+        let new_inst = StoredAgentInstance {
+            instance_id: new_inst_id.clone(),
+            seat_id: seat_id.to_string(),
+            harness: new_harness.to_string(),
+            seat_token_sha256: token_hash,
+            native_session_id: None,
+            status: "running".to_string(),
+            token_revoked_at: None,
+            started_at: ts.clone(),
+            ended_at: None,
+        };
+        batch.insert(&self.instances, &new_inst_id, serde_json::to_vec(&new_inst)?);
+
+        seat.current_instance_id = Some(new_inst_id.clone());
+        seat.current_harness = Some(new_harness.to_string());
+        seat.status = "idle".to_string();
+        seat.updated_at = ts;
+        batch.insert(&self.seats, seat_id, serde_json::to_vec(&seat)?);
+        batch.commit()?;
+
+        Ok((prev_harness, new_inst_id))
     }
 
     pub fn list_seat_transcripts(&self, seat_id: &str) -> Result<Vec<Value>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, role, content_text, structured_json, created_at
-             FROM transcript_entries WHERE seat_id = ?1 ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(params![seat_id], |r| {
-            let structured: Value =
-                serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(json!({}));
-            Ok(json!({
-                "seq": r.get::<_, i64>(0)?,
-                "role": r.get::<_, String>(1)?,
-                "content_text": r.get::<_, String>(2)?,
-                "structured": structured,
-                "timestamp": r.get::<_, String>(4)?,
-            }))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let prefix = format!("{seat_id}\0");
+        let mut rows = decode_ks_prefix::<StoredTranscript>(&self.transcripts, &prefix)?;
+        rows.sort_by_key(|t| t.seq);
+        Ok(rows
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "seq": t.seq,
+                    "role": t.role,
+                    "content_text": t.content_text,
+                    "structured": t.structured,
+                    "timestamp": t.created_at,
+                })
+            })
+            .collect())
     }
 
     pub fn list_artifacts(&self, run_id: &str) -> Result<Vec<Value>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT artifact_id, step_id, name, relative_path, mime_type, sha256, size_bytes, created_at
-             FROM artifacts WHERE run_id = ?1 ORDER BY created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], |r| {
-            Ok(json!({
-                "artifact_id": r.get::<_, String>(0)?,
-                "step_id": r.get::<_, Option<String>>(1)?,
-                "name": r.get::<_, String>(2)?,
-                "relative_path": r.get::<_, String>(3)?,
-                "mime_type": r.get::<_, String>(4)?,
-                "sha256": r.get::<_, String>(5)?,
-                "size_bytes": r.get::<_, i64>(6)?,
-                "created_at": r.get::<_, String>(7)?,
-            }))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let prefix = format!("{run_id}\0");
+        let mut rows = decode_ks_prefix::<StoredArtifact>(&self.artifacts, &prefix)?;
+        rows.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(rows
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "artifact_id": a.artifact_id,
+                    "step_id": a.step_id,
+                    "name": a.name,
+                    "relative_path": a.relative_path,
+                    "mime_type": a.mime_type,
+                    "sha256": a.sha256,
+                    "size_bytes": a.size_bytes,
+                    "created_at": a.created_at,
+                })
+            })
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1511,24 +2240,21 @@ impl Storage {
             if kind == "approval" { "appr" } else { "esc" },
             Uuid::now_v7().simple()
         );
-        let ts = now_rfc3339();
-        let prompt_json = serde_json::to_string(prompt)?;
-        self.conn.execute(
-            "INSERT INTO approvals_and_escalations
-             (record_id, kind, run_id, step_id, seat_id, correlation_id, target_scope, status, prompt_json, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9)",
-            params![
-                record_id,
-                kind,
-                run_id,
-                step_id,
-                seat_id,
-                correlation_id,
-                target_scope,
-                prompt_json,
-                ts
-            ],
-        )?;
+        let rec = StoredRecord {
+            record_id: record_id.clone(),
+            kind: kind.to_string(),
+            run_id: run_id.to_string(),
+            step_id: step_id.map(String::from),
+            seat_id: seat_id.map(String::from),
+            correlation_id: correlation_id.to_string(),
+            target_scope: target_scope.to_string(),
+            status: "pending".to_string(),
+            prompt: prompt.clone(),
+            resolution: None,
+            created_at: now_rfc3339(),
+            resolved_at: None,
+        };
+        self.records.insert(&record_id, serde_json::to_vec(&rec)?)?;
         Ok(record_id)
     }
 
@@ -1537,33 +2263,33 @@ impl Storage {
         kind: Option<&str>,
         status: Option<&str>,
     ) -> Result<Vec<Value>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT record_id, kind, run_id, step_id, seat_id, correlation_id, target_scope, status, prompt_json, resolution_json, created_at, resolved_at
-             FROM approvals_and_escalations
-             WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR status = ?2)
-             ORDER BY created_at DESC LIMIT 100",
-        )?;
-        let rows = stmt.query_map(params![kind, status], |r| {
-            let prompt: Value = serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or(json!({}));
-            let res: Option<Value> = r
-                .get::<_, Option<String>>(9)?
-                .and_then(|s| serde_json::from_str(&s).ok());
-            Ok(json!({
-                "record_id": r.get::<_, String>(0)?,
-                "kind": r.get::<_, String>(1)?,
-                "run_id": r.get::<_, String>(2)?,
-                "step_id": r.get::<_, Option<String>>(3)?,
-                "seat_id": r.get::<_, Option<String>>(4)?,
-                "correlation_id": r.get::<_, String>(5)?,
-                "target_scope": r.get::<_, String>(6)?,
-                "status": r.get::<_, String>(7)?,
-                "prompt": prompt,
-                "resolution": res,
-                "created_at": r.get::<_, String>(10)?,
-                "resolved_at": r.get::<_, Option<String>>(11)?,
-            }))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut recs: Vec<StoredRecord> = decode_ks_all::<StoredRecord>(&self.records)?
+            .into_iter()
+            .filter(|r| {
+                kind.is_none_or(|k| r.kind == k) && status.is_none_or(|s| r.status == s)
+            })
+            .collect();
+        recs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        recs.truncate(100);
+        Ok(recs
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "record_id": r.record_id,
+                    "kind": r.kind,
+                    "run_id": r.run_id,
+                    "step_id": r.step_id,
+                    "seat_id": r.seat_id,
+                    "correlation_id": r.correlation_id,
+                    "target_scope": r.target_scope,
+                    "status": r.status,
+                    "prompt": r.prompt,
+                    "resolution": r.resolution,
+                    "created_at": r.created_at,
+                    "resolved_at": r.resolved_at,
+                })
+            })
+            .collect())
     }
 
     pub fn resolve_record(
@@ -1572,38 +2298,31 @@ impl Storage {
         new_status: &str,
         resolution: &Value,
     ) -> Result<Value, StorageError> {
-        let ts = now_rfc3339();
-        let res_json = serde_json::to_string(resolution)?;
-        let updated = self.conn.execute(
-            "UPDATE approvals_and_escalations
-             SET status = ?2, resolution_json = ?3, resolved_at = ?4
-             WHERE record_id = ?1 AND status = 'pending'",
-            params![record_id, new_status, res_json, ts],
-        )?;
-        if updated == 0 {
+        let bytes = self
+            .records
+            .get(record_id)?
+            .ok_or_else(|| StorageError::NotFound(format!("pending record '{record_id}'")))?;
+        let mut rec: StoredRecord = serde_json::from_slice(&bytes)?;
+        if rec.status != "pending" {
             return Err(StorageError::NotFound(format!(
                 "pending record '{record_id}'"
             )));
         }
-        let rec: Value = self.conn.query_row(
-            "SELECT kind, run_id, step_id, seat_id, correlation_id, prompt_json
-             FROM approvals_and_escalations WHERE record_id = ?1",
-            params![record_id],
-            |r| {
-                Ok(json!({
-                    "record_id": record_id,
-                    "kind": r.get::<_, String>(0)?,
-                    "run_id": r.get::<_, String>(1)?,
-                    "step_id": r.get::<_, Option<String>>(2)?,
-                    "seat_id": r.get::<_, Option<String>>(3)?,
-                    "correlation_id": r.get::<_, String>(4)?,
-                    "prompt": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(json!({})),
-                    "status": new_status,
-                    "resolution": resolution,
-                }))
-            },
-        )?;
-        Ok(rec)
+        rec.status = new_status.to_string();
+        rec.resolution = Some(resolution.clone());
+        rec.resolved_at = Some(now_rfc3339());
+        self.records.insert(record_id, serde_json::to_vec(&rec)?)?;
+        Ok(json!({
+            "record_id": rec.record_id,
+            "kind": rec.kind,
+            "run_id": rec.run_id,
+            "step_id": rec.step_id,
+            "seat_id": rec.seat_id,
+            "correlation_id": rec.correlation_id,
+            "prompt": rec.prompt,
+            "status": new_status,
+            "resolution": resolution,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1626,35 +2345,101 @@ impl Storage {
         cost_usd: Option<f64>,
         attributes: &Value,
     ) -> Result<String, StorageError> {
-        let span_id = format!("sp_{}", Uuid::now_v7().simple());
+        self.record_trace_span_with_id(
+            None,
+            trace_id,
+            parent_span_id,
+            bundle_id,
+            bundle_version,
+            run_id,
+            seat_id,
+            agent,
+            correlation_id,
+            kind,
+            name,
+            status,
+            latency_ms,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            attributes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_trace_span_with_id(
+        &mut self,
+        explicit_span_id: Option<&str>,
+        trace_id: &str,
+        parent_span_id: Option<&str>,
+        bundle_id: Option<&str>,
+        bundle_version: Option<&str>,
+        run_id: Option<&str>,
+        seat_id: Option<&str>,
+        agent: Option<&str>,
+        correlation_id: Option<&str>,
+        kind: &str,
+        name: &str,
+        status: &str,
+        latency_ms: Option<i64>,
+        input_tokens: Option<i64>,
+        output_tokens: Option<i64>,
+        cost_usd: Option<f64>,
+        attributes: &Value,
+    ) -> Result<String, StorageError> {
+        let span_id = explicit_span_id
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("sp_{}", Uuid::now_v7().simple()));
         let ts = now_rfc3339();
-        let attr_json = serde_json::to_string(attributes)?;
-        self.conn.execute(
-            "INSERT INTO local_traces
-             (span_id, trace_id, parent_span_id, bundle_id, bundle_version, run_id, seat_id, agent, correlation_id, kind, name, status, latency_ms, input_tokens, output_tokens, cost_usd, attributes_json, started_at, ended_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?18)",
-            params![
-                span_id,
-                trace_id,
-                parent_span_id,
-                bundle_id,
-                bundle_version,
-                run_id,
-                seat_id,
-                agent,
-                correlation_id,
-                kind,
-                name,
-                status,
-                latency_ms,
-                input_tokens,
-                output_tokens,
-                cost_usd,
-                attr_json,
-                ts
-            ],
-        )?;
+        let tr = StoredTrace {
+            span_id: span_id.clone(),
+            trace_id: trace_id.to_string(),
+            parent_span_id: parent_span_id.map(String::from),
+            bundle_id: bundle_id.map(String::from),
+            bundle_version: bundle_version.map(String::from),
+            run_id: run_id.map(String::from),
+            seat_id: seat_id.map(String::from),
+            agent: agent.map(String::from),
+            correlation_id: correlation_id.map(String::from),
+            kind: kind.to_string(),
+            name: name.to_string(),
+            status: status.to_string(),
+            latency_ms,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            attributes: attributes.clone(),
+            started_at: ts.clone(),
+            ended_at: ts,
+        };
+        self.traces.insert(&span_id, serde_json::to_vec(&tr)?)?;
         Ok(span_id)
+    }
+
+    /// Marks an earlier in-flight parent span (e.g. `PreInvocation` or `PreToolUse`) as completed
+    /// when its matching `PostInvocation` / `PostToolUse` finishes, updating `status`, `ended_at`,
+    /// and `latency_ms` in Fjall so completed parents never remain stuck at `status = "running"`.
+    pub fn complete_trace_span(
+        &mut self,
+        span_id: &str,
+        status: &str,
+        latency_ms: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        let Some(bytes) = self.traces.get(span_id)? else {
+            return Ok(false);
+        };
+        let mut tr: StoredTrace = serde_json::from_slice(&bytes)?;
+        if tr.status != "running" && tr.latency_ms.is_some() {
+            return Ok(false);
+        }
+        tr.status = status.to_string();
+        tr.ended_at = now_rfc3339();
+        if let Some(lat) = latency_ms {
+            tr.latency_ms = Some(lat);
+        }
+        self.traces.insert(span_id, serde_json::to_vec(&tr)?)?;
+        Ok(true)
     }
 
     pub fn list_traces(
@@ -1662,74 +2447,276 @@ impl Storage {
         run_id: Option<&str>,
         bundle_id: Option<&str>,
     ) -> Result<Vec<Value>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT span_id, trace_id, bundle_id, bundle_version, run_id, seat_id, agent, kind, name, status, latency_ms, input_tokens, output_tokens, cost_usd, attributes_json, started_at
-             FROM local_traces
-             WHERE (?1 IS NULL OR run_id = ?1) AND (?2 IS NULL OR bundle_id = ?2)
-             ORDER BY started_at DESC LIMIT 1000",
+        let (rows, _) = self.list_traces_filtered(
+            run_id, bundle_id, None, None, None, None, None, None, 1000,
         )?;
-        let rows = stmt.query_map(params![run_id, bundle_id], |r| {
-            Ok(json!({
-                "span_id": r.get::<_, String>(0)?,
-                "trace_id": r.get::<_, String>(1)?,
-                "bundle_id": r.get::<_, Option<String>>(2)?,
-                "bundle_version": r.get::<_, Option<String>>(3)?,
-                "run_id": r.get::<_, Option<String>>(4)?,
-                "seat_id": r.get::<_, Option<String>>(5)?,
-                "agent": r.get::<_, Option<String>>(6)?,
-                "kind": r.get::<_, String>(7)?,
-                "name": r.get::<_, String>(8)?,
-                "status": r.get::<_, String>(9)?,
-                "latency_ms": r.get::<_, Option<i64>>(10)?,
-                "input_tokens": r.get::<_, Option<i64>>(11)?,
-                "output_tokens": r.get::<_, Option<i64>>(12)?,
-                "cost_usd": r.get::<_, Option<f64>>(13)?,
-                "attributes": serde_json::from_str::<Value>(&r.get::<_, String>(14)?).unwrap_or(json!({})),
-                "started_at": r.get::<_, String>(15)?,
-            }))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_traces_filtered(
+        &self,
+        run_id: Option<&str>,
+        bundle_id: Option<&str>,
+        harness: Option<&str>,
+        seat_id: Option<&str>,
+        trace_id: Option<&str>,
+        kind: Option<&str>,
+        status: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Value>, usize), StorageError> {
+        let harness_l = harness
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(|s| s.to_ascii_lowercase());
+        let query_l = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        let mut traces: Vec<StoredTrace> = decode_ks_all::<StoredTrace>(&self.traces)?
+            .into_iter()
+            .filter(|t| {
+                if let Some(r) = run_id
+                    && t.run_id.as_deref() != Some(r)
+                {
+                    return false;
+                }
+                if let Some(b) = bundle_id
+                    && t.bundle_id.as_deref() != Some(b)
+                {
+                    return false;
+                }
+                if let Some(sid) = seat_id
+                    && !seat_id_matches(t.seat_id.as_deref(), sid)
+                {
+                    return false;
+                }
+                if let Some(tid) = trace_id
+                    && t.trace_id != tid
+                {
+                    return false;
+                }
+                if let Some(k) = kind
+                    && !k.eq_ignore_ascii_case("all")
+                    && !t.kind.eq_ignore_ascii_case(k)
+                {
+                    return false;
+                }
+                if let Some(st) = status
+                    && !st.eq_ignore_ascii_case("all")
+                    && !t.status.eq_ignore_ascii_case(st)
+                {
+                    return false;
+                }
+                if let Some(ref hl) = harness_l {
+                    let derived = trace_harness_name(t).to_ascii_lowercase();
+                    if derived != *hl {
+                        return false;
+                    }
+                }
+                if let Some(ref q) = query_l {
+                    let hay = format!(
+                        "{} {} {} {} {} {}",
+                        t.name,
+                        t.kind,
+                        t.agent.as_deref().unwrap_or(""),
+                        t.seat_id.as_deref().unwrap_or(""),
+                        t.trace_id,
+                        t.attributes
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        let total = traces.len();
+        traces.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        traces.truncate(limit.clamp(1, 2000));
+        let rows = traces
+            .into_iter()
+            .map(|t| {
+                let h = trace_harness_name(&t);
+                let model = t
+                    .attributes
+                    .get("gen_ai.request.model")
+                    .or_else(|| t.attributes.get("model"))
+                    .and_then(|v| v.as_str());
+                let cache_read_tokens = t
+                    .attributes
+                    .get("cache_read_tokens")
+                    .or_else(|| t.attributes.get("cached_input_tokens"))
+                    .and_then(|v| v.as_i64());
+                let prompt = t.attributes.get("prompt").and_then(|v| v.as_str());
+                let output = t.attributes.get("output").and_then(|v| v.as_str());
+                json!({
+                    "span_id": t.span_id,
+                    "trace_id": t.trace_id,
+                    "parent_span_id": t.parent_span_id,
+                    "bundle_id": t.bundle_id,
+                    "bundle_version": t.bundle_version,
+                    "run_id": t.run_id,
+                    "seat_id": t.seat_id,
+                    "agent": t.agent,
+                    "harness": h,
+                    "model": model,
+                    "kind": t.kind,
+                    "name": t.name,
+                    "status": t.status,
+                    "latency_ms": t.latency_ms,
+                    "input_tokens": t.input_tokens,
+                    "cache_read_tokens": cache_read_tokens,
+                    "output_tokens": t.output_tokens,
+                    "cost_usd": t.cost_usd,
+                    "prompt": prompt,
+                    "output": output,
+                    "attributes": t.attributes,
+                    "started_at": t.started_at,
+                    "ended_at": t.ended_at,
+                })
+            })
+            .collect();
+        Ok((rows, total))
+    }
+
+    pub fn trace_stats(&self) -> Result<(usize, u64), StorageError> {
+        Ok((self.traces.len()?, self.traces.disk_space()))
+    }
+
+    /// Aggressive trace roll-off: enforces `1..=7` day maximum retention AND `max_spans` hard cap,
+    /// deleting expired/overflow spans in a `WriteBatch` and compacting Fjall's `local_traces`
+    /// LSM tree immediately so high-volume agent traces never bloat disk.
+    pub fn prune_old_traces(
+        &mut self,
+        retention_days: Option<u32>,
+        max_spans: Option<usize>,
+    ) -> Result<Value, StorageError> {
+        let days = retention_days
+            .unwrap_or_else(|| self.trace_retention_days())
+            .clamp(1, MAX_TRACE_RETENTION_DAYS);
+        let cap = max_spans
+            .unwrap_or_else(|| self.trace_max_spans())
+            .clamp(100, 100_000);
+        let now_dt = UtcDateTime::now();
+        let cutoff = now_dt
+            .checked_add_days(-(days as i64))
+            .unwrap_or(now_dt)
+            .to_rfc3339();
+
+        let all = decode_ks_all::<StoredTrace>(&self.traces)?;
+        let mut kept: Vec<(String, String)> = Vec::with_capacity(all.len());
+        let mut to_remove: Vec<String> = Vec::new();
+        for t in all {
+            if t.started_at <= cutoff {
+                to_remove.push(t.span_id);
+            } else {
+                kept.push((t.started_at, t.span_id));
+            }
+        }
+        if kept.len() > cap {
+            // Sort oldest first and evict overflow beyond hard `max_spans` ceiling
+            kept.sort_by(|a, b| a.0.cmp(&b.0));
+            let overflow = kept.len() - cap;
+            for (_, sid) in kept.drain(0..overflow) {
+                to_remove.push(sid);
+            }
+        }
+
+        let pruned = to_remove.len();
+        let mut compacted = false;
+        if pruned > 0 {
+            let mut batch = self.db.batch();
+            for sid in to_remove {
+                batch.remove(&self.traces, sid);
+            }
+            batch.commit()?;
+            if self.traces.table_count() > 0 {
+                let _ = self.traces.major_compact();
+                compacted = true;
+            }
+        }
+        let (remaining, disk_bytes) = self.trace_stats()?;
+        Ok(json!({
+            "pruned": pruned,
+            "remaining": remaining,
+            "retention_days": days,
+            "max_retention_days": MAX_TRACE_RETENTION_DAYS,
+            "max_spans": cap,
+            "compacted": compacted,
+            "disk_bytes": disk_bytes,
+        }))
+    }
+
+    /// Purges every span from `self.traces`, compacts the keyspace, and returns
+    /// `{ pruned, remaining: 0, compacted, disk_bytes, purged: true }`.
+    pub fn purge_all_traces(&mut self) -> Result<Value, StorageError> {
+        let keys: Vec<Vec<u8>> = self
+            .traces
+            .iter()
+            .filter_map(|g| g.key().ok().map(|k| k.to_vec()))
+            .collect();
+        let pruned = keys.len();
+        let mut compacted = false;
+        if pruned > 0 {
+            let mut batch = self.db.batch();
+            for k in keys {
+                batch.remove(&self.traces, k);
+            }
+            batch.commit()?;
+            if self.traces.table_count() > 0 {
+                let _ = self.traces.major_compact();
+                compacted = true;
+            }
+        }
+        let (remaining, disk_bytes) = self.trace_stats()?;
+        Ok(json!({
+            "pruned": pruned,
+            "remaining": remaining,
+            "compacted": compacted,
+            "disk_bytes": disk_bytes,
+            "purged": true,
+        }))
     }
 
     pub fn get_step_executions_full(&self, run_id: &str) -> Result<Vec<Value>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT step_id, branch_id, kind, status, seat_id, worktree_path, child_run_id, attempt_count, outputs_json, last_error_json
-             FROM step_executions WHERE run_id = ?1 ORDER BY step_id, branch_id",
-        )?;
-        let rows = stmt.query_map(params![run_id], |r| {
-            let outputs: Option<Value> = r
-                .get::<_, Option<String>>(8)?
-                .and_then(|s| serde_json::from_str(&s).ok());
-            let last_error: Option<Value> = r
-                .get::<_, Option<String>>(9)?
-                .and_then(|s| serde_json::from_str(&s).ok());
-            Ok(json!({
-                "step_id": r.get::<_, String>(0)?,
-                "branch_id": r.get::<_, String>(1)?,
-                "kind": r.get::<_, String>(2)?,
-                "status": r.get::<_, String>(3)?,
-                "seat_id": r.get::<_, Option<String>>(4)?,
-                "worktree_path": r.get::<_, Option<String>>(5)?,
-                "child_run_id": r.get::<_, Option<String>>(6)?,
-                "attempt_count": r.get::<_, i64>(7)?,
-                "outputs": outputs,
-                "last_error": last_error,
-            }))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let prefix = format!("{run_id}\0");
+        let mut rows = decode_ks_prefix::<StoredStepExecution>(&self.steps, &prefix)?;
+        rows.sort_by(|a, b| {
+            a.step_id
+                .cmp(&b.step_id)
+                .then_with(|| a.branch_id.cmp(&b.branch_id))
+        });
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "step_id": r.step_id,
+                    "branch_id": r.branch_id,
+                    "kind": r.kind,
+                    "status": r.status,
+                    "seat_id": r.seat_id,
+                    "worktree_path": r.worktree_path,
+                    "child_run_id": r.child_run_id,
+                    "attempt_count": r.attempt_count,
+                    "outputs": r.outputs,
+                    "last_error": r.last_error,
+                })
+            })
+            .collect())
     }
 
     pub fn get_latest_native_session(&self, seat_id: &str) -> Result<Option<String>, StorageError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT native_session_id FROM agent_instances
-                 WHERE seat_id = ?1 AND native_session_id IS NOT NULL
-                 ORDER BY started_at DESC LIMIT 1",
-                params![seat_id],
-                |r| r.get(0),
-            )
-            .optional()?)
+        let mut insts: Vec<StoredAgentInstance> =
+            decode_ks_all::<StoredAgentInstance>(&self.instances)?
+                .into_iter()
+                .filter(|i| i.seat_id == seat_id && i.native_session_id.is_some())
+                .collect();
+        insts.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        Ok(insts.into_iter().next().and_then(|i| i.native_session_id))
     }
 
     /// Renames an Agent Bundle's display name in the local Bundle Registry while preserving
@@ -1741,37 +2728,18 @@ impl Storage {
         new_name: &str,
     ) -> Result<BundleSummary, StorageError> {
         let trimmed = new_name.trim();
-        let target_ver = match version {
-            Some(v) => v.to_string(),
-            None => self.get_bundle(bundle_id, None)?.0,
-        };
-        let updated = self.conn.execute(
-            "UPDATE agent_bundles SET name = ?3 WHERE bundle_id = ?1 AND version = ?2",
-            params![bundle_id, target_ver, trimmed],
-        )?;
-        if updated == 0 {
-            return Err(StorageError::NotFound(format!(
-                "bundle '{bundle_id}@{target_ver}'"
-            )));
-        }
-        let row = self.conn.query_row(
-            "SELECT bundle_id, version, name, description, invocation_criteria, tags_json
-             FROM agent_bundles WHERE bundle_id = ?1 AND version = ?2",
-            params![bundle_id, target_ver],
-            |r| {
-                let tags_raw: String = r.get(5)?;
-                let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
-                Ok(BundleSummary {
-                    bundle_id: r.get(0)?,
-                    version: r.get(1)?,
-                    name: r.get(2)?,
-                    description: r.get(3)?,
-                    invocation_criteria: r.get(4)?,
-                    tags,
-                })
-            },
-        )?;
-        Ok(row)
+        let mut b = self.get_stored_bundle(bundle_id, version)?;
+        b.name = trimmed.to_string();
+        let key = bundle_key(&b.bundle_id, &b.version);
+        self.bundles.insert(key, serde_json::to_vec(&b)?)?;
+        Ok(BundleSummary {
+            bundle_id: b.bundle_id,
+            version: b.version,
+            name: b.name,
+            description: b.description,
+            invocation_criteria: b.invocation_criteria,
+            tags: b.tags,
+        })
     }
 
     /// Deletes a registered Agent Bundle (either a specific version or all versions of `bundle_id`).
@@ -1784,38 +2752,31 @@ impl Storage {
         force: bool,
     ) -> Result<(Vec<String>, Vec<String>), StorageError> {
         let versions: Vec<String> = if let Some(v) = version {
-            let exists: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM agent_bundles WHERE bundle_id = ?1 AND version = ?2",
-                params![bundle_id, v],
-                |r| r.get(0),
-            )?;
-            if exists == 0 {
+            let key = bundle_key(bundle_id, v);
+            if !self.bundles.contains_key(&key)? {
                 return Err(StorageError::NotFound(format!("bundle '{bundle_id}@{v}'")));
             }
             vec![v.to_string()]
         } else {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT version FROM agent_bundles WHERE bundle_id = ?1")?;
-            let list: Vec<String> = stmt
-                .query_map(params![bundle_id], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
+            let prefix = format!("{bundle_id}\0");
+            let list: Vec<String> = decode_ks_prefix::<StoredBundle>(&self.bundles, &prefix)?
+                .into_iter()
+                .map(|b| b.version)
+                .collect();
             if list.is_empty() {
                 return Err(StorageError::NotFound(format!("bundle '{bundle_id}'")));
             }
             list
         };
 
+        let all_runs = decode_ks_all::<StoredRun>(&self.runs)?;
         let mut deleted_runs = Vec::new();
         for ver in &versions {
-            let mut rstmt = self.conn.prepare(
-                "SELECT run_id FROM bundle_runs WHERE bundle_id = ?1 AND bundle_version = ?2",
-            )?;
-            let run_ids: Vec<String> = rstmt
-                .query_map(params![bundle_id, ver], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(rstmt);
-
+            let run_ids: Vec<String> = all_runs
+                .iter()
+                .filter(|r| r.bundle_id == bundle_id && r.bundle_version == *ver)
+                .map(|r| r.run_id.clone())
+                .collect();
             if !run_ids.is_empty() {
                 if !force {
                     return Err(StorageError::Conflict(format!(
@@ -1833,22 +2794,13 @@ impl Storage {
 
         let mut deleted_bundles = Vec::new();
         for ver in &versions {
-            self.conn.execute(
-                "DELETE FROM agent_bundles WHERE bundle_id = ?1 AND version = ?2",
-                params![bundle_id, ver],
-            )?;
+            self.bundles.remove(bundle_key(bundle_id, ver))?;
             deleted_bundles.push(format!("{bundle_id}@{ver}"));
         }
 
-        // If no versions of this bundle remain and it was the default bundle, clear `default_bundle`.
-        let remaining: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM agent_bundles WHERE bundle_id = ?1",
-            params![bundle_id],
-            |r| r.get(0),
-        )?;
-        if remaining == 0
-            && self.get_default_bundle()?.as_deref() == Some(bundle_id)
-        {
+        let prefix = format!("{bundle_id}\0");
+        let remaining = self.bundles.prefix(&prefix).count();
+        if remaining == 0 && self.get_default_bundle()?.as_deref() == Some(bundle_id) {
             let _ = self.save_settings(&json!({ "default_bundle": Value::Null }));
         }
 
@@ -1860,18 +2812,15 @@ impl Storage {
         &mut self,
         force: bool,
     ) -> Result<(Vec<String>, Vec<String>), StorageError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT bundle_id FROM agent_bundles ORDER BY bundle_id ASC")?;
-        let ids: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+        let mut ids: Vec<String> = decode_ks_all::<StoredBundle>(&self.bundles)?
+            .into_iter()
+            .map(|b| b.bundle_id)
+            .collect();
+        ids.sort();
+        ids.dedup();
 
         if !force {
-            let run_count: i64 =
-                self.conn
-                    .query_row("SELECT COUNT(*) FROM bundle_runs", [], |r| r.get(0))?;
+            let run_count = self.runs.len()?;
             if run_count > 0 {
                 return Err(StorageError::Conflict(format!(
                     "catalog has {run_count} persisted run(s); delete runs first or pass --force"
@@ -1905,7 +2854,6 @@ impl Storage {
     ) -> Result<Option<String>, StorageError> {
         match bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(bid) => {
-                // Validate bundle exists in registry
                 let _ = self.get_bundle(bid, None)?;
                 self.save_settings(&json!({ "default_bundle": bid }))?;
                 Ok(Some(bid.to_string()))
@@ -1918,6 +2866,13 @@ impl Storage {
     }
 
     pub fn load_settings(&self) -> Result<Value, StorageError> {
+        let path = self.data_dir.join("settings.json");
+        let stamp = settings_file_stamp(&path);
+        if let Some(ref cached) = *self._guard.settings_cache.lock().unwrap()
+            && cached.stamp == stamp
+        {
+            return Ok(cached.value.clone());
+        }
         let mut defaults = json!({
             "theme": "midnight_cyan",
             "orchestrator_harness": "codex",
@@ -1928,12 +2883,24 @@ impl Storage {
             "default_bundle": Value::Null,
             "semantic_memory_enabled": false,
             "memory_retention_days": 90,
+            "memory_hot_to_cold_days": DEFAULT_HOT_TO_COLD_DAYS,
+            "memory_cold_rolloff_days": DEFAULT_COLD_ROLLOFF_DAYS,
+            "hotwash_enabled": false,
+            "hotwash_harness": "",
+            "hotwash_model": "auto",
+            "trace_retention_days": DEFAULT_TRACE_RETENTION_DAYS,
+            "trace_max_spans": DEFAULT_TRACE_MAX_SPANS,
+            "otlp_ingest_enabled": true,
+            "otlp_ingest_port": DEFAULT_OTLP_INGEST_PORT,
+            "otlp_export_enabled": false,
+            "otlp_export_preset": "none",
+            "otlp_export_endpoint": "",
+            "otlp_export_headers": "",
             "cron_scheduler_enabled": false,
             "endpoints": [],
             "harness_profiles": default_builtin_harness_profiles(),
         });
-        let path = self.data_dir.join("settings.json");
-        if path.exists() {
+        if stamp.exists {
             let raw = fs::read_to_string(&path)?;
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw)
                 && let (Some(def_map), Some(parsed_map)) =
@@ -1944,8 +2911,6 @@ impl Storage {
                 }
             }
         }
-        // Ensure built-in profiles (`codex`, `opencode`, `mock`) are always available
-        // alongside any user-defined profiles (while preserving user overrides of built-ins).
         let mut profiles: Vec<HarnessProfile> = defaults
             .get("harness_profiles")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1959,6 +2924,10 @@ impl Storage {
         if !defaults["endpoints"].is_array() {
             defaults["endpoints"] = json!([]);
         }
+        *self._guard.settings_cache.lock().unwrap() = Some(CachedSettings {
+            stamp,
+            value: defaults.clone(),
+        });
         Ok(defaults)
     }
 
@@ -1973,8 +2942,47 @@ impl Storage {
     ) -> Result<InferenceEndpoint, StorageError> {
         ep.id = ep.id.trim().to_string();
         ep.base_url = ep.base_url.trim().to_string();
-        if ep.id.is_empty() {
-            return Err(StorageError::Conflict("endpoint id cannot be empty".into()));
+        if ep.id.is_empty()
+            || ep.id.len() > 64
+            || !ep
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(StorageError::Conflict(
+                "endpoint id must be 1..64 ASCII alphanumeric, '-', or '_' characters".into(),
+            ));
+        }
+        if !(ep.base_url.starts_with("https://") || ep.base_url.starts_with("http://"))
+            || ep.base_url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(StorageError::Conflict(
+                "endpoint base_url must start with http:// or https:// and contain no whitespace/control chars".into(),
+            ));
+        }
+        if let Some(ref key_env) = ep.api_key_env {
+            let trimmed = key_env.trim();
+            if !trimmed.is_empty() {
+                let valid_ident = trimmed
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| {
+                        if i == 0 {
+                            b.is_ascii_uppercase() || b == b'_'
+                        } else {
+                            b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+                        }
+                    });
+                let forbidden = trimmed.starts_with("LATTICE_")
+                    || trimmed.starts_with("LD_")
+                    || trimmed.starts_with("DYLD_")
+                    || matches!(trimmed, "PATH" | "HOME" | "SHELL" | "USER");
+                if !valid_ident || forbidden {
+                    return Err(StorageError::Conflict(format!(
+                        "invalid or forbidden api_key_env '{trimmed}'"
+                    )));
+                }
+            }
         }
         if ep.label.trim().is_empty() {
             ep.label = ep.id.clone();
@@ -2034,10 +3042,60 @@ impl Storage {
         profile.name = profile.name.trim().to_string();
         profile.provider = profile.provider.trim().to_string();
         profile.auth_mode = profile.auth_mode.trim().to_string();
-        if profile.name.is_empty() || profile.name == "default" {
+        if profile.name.is_empty()
+            || profile.name == "default"
+            || profile.name.len() > 96
+            || !profile
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        {
             return Err(StorageError::Conflict(
-                "harness profile name cannot be empty or 'default'".into(),
+                "harness profile name must be 1..96 ASCII [A-Za-z0-9._:-] characters and cannot be 'default'".into(),
             ));
+        }
+        if let Some(ref np) = profile.native_profile {
+            let trimmed = np.trim();
+            if !trimmed.is_empty()
+                && (trimmed.len() > 96
+                    || trimmed.starts_with('-')
+                    || trimmed.contains("..")
+                    || !trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+            {
+                return Err(StorageError::Conflict(
+                    "native_profile must contain only ASCII [A-Za-z0-9._-] without leading '-' or '..'".into(),
+                ));
+            }
+        }
+        if let Some(ref m) = profile.model {
+            let trimmed = m.trim();
+            if !trimmed.is_empty()
+                && (trimmed.len() > 160
+                    || trimmed.starts_with('-')
+                    || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f))
+            {
+                return Err(StorageError::Conflict(
+                    "model must be <= 160 printable chars and cannot start with '-'".into(),
+                ));
+            }
+        }
+        if profile.extra_args.len() > 32 {
+            return Err(StorageError::Conflict(
+                "extra_args cannot exceed 32 entries".into(),
+            ));
+        }
+        for arg in &profile.extra_args {
+            if arg.is_empty()
+                || arg == "--"
+                || arg.len() > 256
+                || arg.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(StorageError::Conflict(
+                    "extra_args entries must be non-empty, <= 256 printable chars, and cannot be '--'".into(),
+                ));
+            }
         }
         if !SUPPORTED_HARNESS_PROVIDERS.contains(&profile.provider.as_str()) {
             return Err(StorageError::Conflict(format!(
@@ -2105,21 +3163,33 @@ impl Storage {
         let mut current = self.load_settings()?;
         if let (Some(cur_map), Some(patch_map)) = (current.as_object_mut(), patch.as_object()) {
             for (k, v) in patch_map {
+                if k == MESH_POLICY_STORAGE_KEY || k == "mesh_policy" {
+                    continue;
+                }
                 cur_map.insert(k.clone(), v.clone());
             }
         }
         let path = self.data_dir.join("settings.json");
-        let tmp = self.data_dir.join(".settings.json.tmp");
+        let tmp = self
+            .data_dir
+            .join(format!(".settings.json.tmp.{}", Uuid::new_v4().simple()));
         let bytes = serde_json::to_vec_pretty(&current)?;
         {
-            let mut f = File::create(&tmp)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
         }
         fs::rename(&tmp, &path)?;
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        *self._guard.settings_cache.lock().unwrap() = None;
         Ok(current)
     }
+
     pub fn semantic_memory_enabled(&self) -> bool {
         self.load_settings()
             .ok()
@@ -2134,6 +3204,196 @@ impl Storage {
             .unwrap_or(90) as u32
     }
 
+    pub fn memory_hot_to_cold_days(&self) -> u32 {
+        self.load_settings()
+            .ok()
+            .and_then(|s| s["memory_hot_to_cold_days"].as_u64())
+            .unwrap_or(DEFAULT_HOT_TO_COLD_DAYS as u64) as u32
+    }
+
+    pub fn memory_cold_rolloff_days(&self) -> u32 {
+        self.load_settings()
+            .ok()
+            .and_then(|s| s["memory_cold_rolloff_days"].as_u64())
+            .unwrap_or(DEFAULT_COLD_ROLLOFF_DAYS as u64) as u32
+    }
+
+    pub fn hotwash_enabled(&self) -> bool {
+        self.load_settings()
+            .ok()
+            .and_then(|s| s["hotwash_enabled"].as_bool())
+            .unwrap_or(false)
+    }
+
+    /// Configured Hotwash harness (`""` when unset, `"auto"` to pick an installed harness, or an explicit harness name).
+    pub fn hotwash_harness(&self) -> String {
+        self.load_settings()
+            .ok()
+            .and_then(|s| {
+                s["hotwash_harness"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(String::from)
+            })
+            .unwrap_or_default()
+    }
+
+    /// True only when Hotwash is explicitly enabled AND a harness (`auto` or named) is configured.
+    pub fn hotwash_active(&self) -> bool {
+        self.hotwash_enabled() && !self.hotwash_harness().is_empty()
+    }
+
+    pub fn hotwash_model(&self) -> String {
+        self.load_settings()
+            .ok()
+            .and_then(|s| {
+                s["hotwash_model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| "auto".to_string())
+    }
+
+    pub fn trace_retention_days(&self) -> u32 {
+        self.load_settings()
+            .ok()
+            .and_then(|s| s["trace_retention_days"].as_u64())
+            .map(|v| (v as u32).clamp(1, MAX_TRACE_RETENTION_DAYS))
+            .unwrap_or(DEFAULT_TRACE_RETENTION_DAYS)
+    }
+
+    pub fn trace_max_spans(&self) -> usize {
+        self.load_settings()
+            .ok()
+            .and_then(|s| s["trace_max_spans"].as_u64())
+            .map(|v| (v as usize).clamp(500, 100_000))
+            .unwrap_or(DEFAULT_TRACE_MAX_SPANS)
+    }
+
+    pub fn otlp_ingest_enabled(&self) -> bool {
+        self.load_settings()
+            .ok()
+            .and_then(|s| s["otlp_ingest_enabled"].as_bool())
+            .unwrap_or(true)
+    }
+
+    pub fn otlp_ingest_port(&self) -> u16 {
+        self.load_settings()
+            .ok()
+            .and_then(|s| s["otlp_ingest_port"].as_u64())
+            .map(|v| v.clamp(1024, 65535) as u16)
+            .unwrap_or(DEFAULT_OTLP_INGEST_PORT)
+    }
+
+    pub fn otlp_export_enabled(&self) -> bool {
+        self.load_settings()
+            .ok()
+            .and_then(|s| s["otlp_export_enabled"].as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn otlp_export_preset(&self) -> String {
+        self.load_settings()
+            .ok()
+            .and_then(|s| s["otlp_export_preset"].as_str().map(String::from))
+            .unwrap_or_else(|| "none".to_string())
+    }
+
+    pub fn otlp_export_endpoint(&self) -> String {
+        self.load_settings()
+            .ok()
+            .and_then(|s| {
+                s["otlp_export_endpoint"]
+                    .as_str()
+                    .map(str::trim)
+                    .map(String::from)
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn otlp_export_headers(&self) -> String {
+        self.load_settings()
+            .ok()
+            .and_then(|s| {
+                s["otlp_export_headers"]
+                    .as_str()
+                    .map(str::trim)
+                    .map(String::from)
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn list_memories_by_tier(
+        &self,
+        scope: Option<&str>,
+        scope_key: Option<&str>,
+        kind: Option<&str>,
+        tier: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, StorageError> {
+        memory::list_memories_by_tier_ks(
+            &self.memories_hot,
+            &self.memories_cold,
+            scope,
+            scope_key,
+            kind,
+            tier,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_memories_tiered(
+        &mut self,
+        query: &str,
+        scope: Option<&str>,
+        scope_key: Option<&str>,
+        kind: Option<&str>,
+        tier_filter: Option<&str>,
+        allow_cold_fallback: bool,
+        query_embedding: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<MemorySearchOutcome, StorageError> {
+        memory::search_memories_tiered_ks(
+            &self.db,
+            &self.memories_hot,
+            &self.memories_cold,
+            query,
+            scope,
+            scope_key,
+            kind,
+            tier_filter,
+            allow_cold_fallback,
+            query_embedding,
+            limit,
+        )
+    }
+
+    pub fn maintain_memory_tiers(
+        &mut self,
+        hot_to_cold_days: Option<u32>,
+        cold_rolloff_days: Option<u32>,
+        batch_limit: usize,
+    ) -> Result<MemoryMaintenanceReport, StorageError> {
+        let hot_days = hot_to_cold_days.unwrap_or_else(|| self.memory_hot_to_cold_days());
+        let cold_days = cold_rolloff_days.unwrap_or_else(|| self.memory_cold_rolloff_days());
+        memory::maintain_memory_tiers_ks(
+            &self.db,
+            &self.memories_hot,
+            &self.memories_cold,
+            hot_days,
+            cold_days,
+            batch_limit,
+        )
+    }
+
+    pub fn memory_tier_counts(&self) -> Result<(usize, usize), StorageError> {
+        memory::memory_tier_counts_ks(&self.memories_hot, &self.memories_cold)
+    }
+
     pub fn cron_scheduler_enabled(&self) -> bool {
         self.load_settings()
             .ok()
@@ -2143,15 +3403,15 @@ impl Storage {
 
     // ── Optional Cron Schedules (Stage 7) ───────────────────────────────────
     pub fn upsert_schedule(&mut self, input: CronScheduleInput) -> Result<CronSchedule, StorageError> {
-        schedule::upsert_schedule_conn(&self.conn, input)
+        schedule::upsert_schedule_ks(&self.schedules, input)
     }
 
     pub fn get_schedule(&self, schedule_id: &str) -> Result<CronSchedule, StorageError> {
-        schedule::get_schedule_conn(&self.conn, schedule_id)
+        schedule::get_schedule_ks(&self.schedules, schedule_id)
     }
 
     pub fn list_schedules(&self) -> Result<Vec<CronSchedule>, StorageError> {
-        schedule::list_schedules_conn(&self.conn)
+        schedule::list_schedules_ks(&self.schedules)
     }
 
     pub fn set_schedule_enabled(
@@ -2159,15 +3419,15 @@ impl Storage {
         schedule_id: &str,
         enabled: bool,
     ) -> Result<CronSchedule, StorageError> {
-        schedule::set_schedule_enabled_conn(&self.conn, schedule_id, enabled)
+        schedule::set_schedule_enabled_ks(&self.schedules, schedule_id, enabled)
     }
 
     pub fn delete_schedule(&mut self, schedule_id: &str) -> Result<bool, StorageError> {
-        schedule::delete_schedule_conn(&self.conn, schedule_id)
+        schedule::delete_schedule_ks(&self.schedules, schedule_id)
     }
 
     pub fn list_due_schedules(&self, now: UtcDateTime) -> Result<Vec<CronSchedule>, StorageError> {
-        schedule::list_due_schedules_conn(&self.conn, now)
+        schedule::list_due_schedules_ks(&self.schedules, now)
     }
 
     pub fn mark_schedule_triggered(
@@ -2176,7 +3436,15 @@ impl Storage {
         run_id: &str,
         now: UtcDateTime,
     ) -> Result<(), StorageError> {
-        schedule::mark_schedule_triggered_conn(&self.conn, schedule_id, run_id, now)
+        schedule::mark_schedule_triggered_ks(&self.schedules, schedule_id, run_id, now)
+    }
+
+    pub fn advance_schedule_next_run(
+        &mut self,
+        schedule_id: &str,
+        now: UtcDateTime,
+    ) -> Result<(), StorageError> {
+        schedule::advance_schedule_next_run_ks(&self.schedules, schedule_id, now)
     }
 }
 
@@ -2185,7 +3453,7 @@ impl MemoryStore for Storage {
         if input.retention_days.is_none() {
             input.retention_days = Some(self.memory_retention_days());
         }
-        memory::upsert_memory_conn(&self.conn, input)
+        memory::upsert_memory_ks(&self.db, &self.memories_hot, &self.memories_cold, input)
     }
 
     fn list_memories(
@@ -2195,7 +3463,14 @@ impl MemoryStore for Storage {
         kind: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, StorageError> {
-        memory::list_memories_conn(&self.conn, scope, scope_key, kind, limit)
+        memory::list_memories_ks(
+            &self.memories_hot,
+            &self.memories_cold,
+            scope,
+            scope_key,
+            kind,
+            limit,
+        )
     }
 
     fn search_memories(
@@ -2207,8 +3482,9 @@ impl MemoryStore for Storage {
         query_embedding: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, StorageError> {
-        memory::search_memories_conn(
-            &self.conn,
+        memory::search_memories_readonly_ks(
+            &self.memories_hot,
+            &self.memories_cold,
             query,
             scope,
             scope_key,
@@ -2226,8 +3502,10 @@ impl MemoryStore for Storage {
         query_embedding: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, StorageError> {
-        memory::recall_for_step_conn(
-            &self.conn,
+        memory::recall_for_step_ks(
+            &self.db,
+            &self.memories_hot,
+            &self.memories_cold,
             repo,
             bundle_id,
             query_text,
@@ -2241,16 +3519,1300 @@ impl MemoryStore for Storage {
         memory_id: &str,
         pinned: bool,
     ) -> Result<MemoryRecord, StorageError> {
-        memory::set_memory_pinned_conn(&self.conn, memory_id, pinned)
+        memory::set_memory_pinned_ks(
+            &self.db,
+            &self.memories_hot,
+            &self.memories_cold,
+            memory_id,
+            pinned,
+        )
     }
 
     fn delete_memory(&mut self, memory_id: &str) -> Result<bool, StorageError> {
-        memory::delete_memory_conn(&self.conn, memory_id)
+        memory::delete_memory_ks(&self.memories_hot, &self.memories_cold, memory_id)
     }
 
     fn prune_expired_memories(&mut self) -> Result<usize, StorageError> {
-        memory::prune_expired_memories_conn(&self.conn)
+        memory::prune_expired_memories_ks(&self.db, &self.memories_hot, &self.memories_cold)
     }
+}
+
+impl Storage {
+    pub fn eval_judge_config(&self) -> EvalJudgeConfig {
+        let Ok(Some(bytes)) = self.records.get("eval_judge_config") else {
+            return EvalJudgeConfig::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    pub fn save_eval_judge_config(&mut self, cfg: &EvalJudgeConfig) -> Result<(), StorageError> {
+        self.records
+            .insert("eval_judge_config", serde_json::to_vec(cfg)?)?;
+        Ok(())
+    }
+
+    pub fn eval_judge_status_cached(&self) -> Option<EvalJudgeStatusSnapshot> {
+        let Ok(Some(bytes)) = self.records.get("eval_judge_status") else {
+            return None;
+        };
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn save_eval_judge_status(
+        &mut self,
+        snap: &EvalJudgeStatusSnapshot,
+    ) -> Result<(), StorageError> {
+        self.records
+            .insert("eval_judge_status", serde_json::to_vec(snap)?)?;
+        Ok(())
+    }
+
+    pub fn create_eval_dataset(
+        &mut self,
+        input: &EvalDatasetCreateInput,
+    ) -> Result<EvalDataset, StorageError> {
+        eval_store::create_dataset(&self.eval_datasets, input)
+    }
+
+    pub fn get_eval_dataset(&self, dataset_id: &str) -> Result<EvalDataset, StorageError> {
+        eval_store::get_dataset(&self.eval_datasets, dataset_id)
+    }
+
+    pub fn list_eval_datasets(&self) -> Result<Vec<EvalDataset>, StorageError> {
+        eval_store::list_datasets(&self.eval_datasets)
+    }
+
+    pub fn local_machine_id(&self) -> String {
+        if let Ok(mid) = std::env::var("LATTICE_MACHINE_ID")
+            && !mid.trim().is_empty()
+        {
+            return mid.trim().to_string();
+        }
+        if let Ok(h) = std::fs::read_to_string("/etc/hostname")
+            && !h.trim().is_empty()
+        {
+            return h.trim().to_string();
+        }
+        "local".to_string()
+    }
+
+    pub fn add_eval_dataset_items(
+        &mut self,
+        dataset_id: &str,
+        items: &[EvalDatasetItemInput],
+    ) -> Result<(EvalDataset, Vec<EvalDatasetItem>), StorageError> {
+        let mid = self.local_machine_id();
+        let (ds, created, _dupes) = eval_store::add_dataset_items_versioned(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            dataset_id,
+            items,
+            true,
+            &mid,
+        )?;
+        Ok((ds, created))
+    }
+
+    pub fn add_eval_dataset_items_dedup(
+        &mut self,
+        dataset_id: &str,
+        items: &[EvalDatasetItemInput],
+        dedupe: bool,
+    ) -> Result<(EvalDataset, Vec<EvalDatasetItem>, usize), StorageError> {
+        let mid = self.local_machine_id();
+        eval_store::add_dataset_items_versioned(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            dataset_id,
+            items,
+            dedupe,
+            &mid,
+        )
+    }
+
+    pub fn update_eval_dataset_item(
+        &mut self,
+        dataset_id: &str,
+        item_id: &str,
+        patch: &EvalDatasetItemUpdateInput,
+    ) -> Result<EvalDatasetItem, StorageError> {
+        eval_store::update_dataset_item(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            dataset_id,
+            item_id,
+            patch,
+        )
+    }
+
+    pub fn archive_eval_dataset_item(
+        &mut self,
+        dataset_id: &str,
+        item_id: &str,
+        archived: bool,
+    ) -> Result<EvalDatasetItem, StorageError> {
+        eval_store::archive_dataset_item(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            dataset_id,
+            item_id,
+            archived,
+        )
+    }
+
+    pub fn delete_eval_dataset_item(
+        &mut self,
+        dataset_id: &str,
+        item_id: &str,
+    ) -> Result<bool, StorageError> {
+        eval_store::delete_dataset_item(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            dataset_id,
+            item_id,
+        )
+    }
+
+    pub fn list_eval_dataset_items(
+        &self,
+        dataset_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<EvalDatasetItem>, usize), StorageError> {
+        eval_store::list_dataset_items_at_version(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            dataset_id,
+            None,
+            false,
+            offset,
+            limit,
+        )
+    }
+
+    pub fn list_eval_dataset_items_at_version(
+        &self,
+        dataset_id: &str,
+        version: Option<u64>,
+        include_archived: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<EvalDatasetItem>, usize), StorageError> {
+        eval_store::list_dataset_items_at_version(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            dataset_id,
+            version,
+            include_archived,
+            offset,
+            limit,
+        )
+    }
+
+    pub fn all_eval_dataset_items(
+        &self,
+        dataset_id: &str,
+    ) -> Result<(EvalDataset, Vec<EvalDatasetItem>), StorageError> {
+        eval_store::all_dataset_items_at_version(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            dataset_id,
+            None,
+        )
+    }
+
+    pub fn all_eval_dataset_items_at_version(
+        &self,
+        dataset_id: &str,
+        version: Option<u64>,
+    ) -> Result<(EvalDataset, Vec<EvalDatasetItem>), StorageError> {
+        eval_store::all_dataset_items_at_version(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            dataset_id,
+            version,
+        )
+    }
+
+    pub fn delete_eval_dataset(&mut self, dataset_id: &str) -> Result<bool, StorageError> {
+        eval_store::delete_dataset(
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            dataset_id,
+        )
+    }
+
+    /// Snapshots canonical whole-trace `TraceEnvelope`s (local or merged multi-machine) into
+    /// a persistent EvalDataset with default `(origin_machine_id, trace_id, span_id)` deduplication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_trace_envelopes_into_eval_dataset(
+        &mut self,
+        envelopes: &[TraceEnvelope],
+        dataset_id: Option<&str>,
+        name: Option<&str>,
+        description: Option<&str>,
+        tags: Vec<String>,
+        dedupe: bool,
+    ) -> Result<(EvalDataset, usize, usize), StorageError> {
+        let mut items = Vec::with_capacity(envelopes.len());
+        for env in envelopes {
+            items.push(EvalDatasetItemInput {
+                input: env.root_input.clone(),
+                check: None,
+                expected_output: None,
+                actual_output: env.final_output.clone(),
+                reference_context: Some(format!(
+                    "machine={} harness={} model={} tool_calls={} tool_errors={} latency_ms={} cost_usd={:.6}",
+                    env.origin_machine_name,
+                    env.harness,
+                    env.model.as_deref().unwrap_or("unknown"),
+                    env.tool_call_count,
+                    env.tool_error_count,
+                    env.total_latency_ms,
+                    env.total_cost_usd
+                )),
+                origin_machine_id: Some(env.origin_machine_id.clone()),
+                trace_id: Some(env.trace_id.clone()),
+                span_id: if env.root_span_id.is_empty() {
+                    None
+                } else {
+                    Some(env.root_span_id.clone())
+                },
+                trajectory: serde_json::to_value(env).ok(),
+                harness: Some(env.harness.clone()),
+                model: env.model.clone(),
+                metadata: json!({
+                    "origin_machine_id": env.origin_machine_id,
+                    "origin_machine_name": env.origin_machine_name,
+                    "seat_id": env.seat_id,
+                    "status": env.status,
+                    "tool_call_count": env.tool_call_count,
+                    "tool_error_count": env.tool_error_count,
+                    "total_latency_ms": env.total_latency_ms,
+                    "total_input_tokens": env.total_input_tokens,
+                    "total_output_tokens": env.total_output_tokens,
+                    "total_cost_usd": env.total_cost_usd,
+                    "started_at": env.started_at,
+                    "ended_at": env.ended_at,
+                }),
+            });
+        }
+        let target_ds_id = if let Some(existing) = dataset_id.filter(|s| !s.trim().is_empty()) {
+            existing.to_string()
+        } else {
+            let ds_name = name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| "Traces snapshot".to_string());
+            let ds = self.create_eval_dataset(&EvalDatasetCreateInput {
+                name: ds_name,
+                description: description
+                    .unwrap_or("Imported whole-trace envelopes from Lattice")
+                    .to_string(),
+                source: Some("traces".to_string()),
+                tags,
+                ..Default::default()
+            })?;
+            ds.dataset_id
+        };
+        let (ds, created, skipped_dupes) =
+            self.add_eval_dataset_items_dedup(&target_ds_id, &items, dedupe)?;
+        Ok((ds, created.len(), skipped_dupes))
+    }
+
+    /// Snapshots matching local captured traces grouped into canonical `TraceEnvelope`s
+    /// (excluding internal `eval_judge` self-traces, deduplicated by `(origin_machine_id, trace_id, span_id)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_traces_into_eval_dataset(
+        &mut self,
+        dataset_id: Option<&str>,
+        name: Option<&str>,
+        description: Option<&str>,
+        harness: Option<&str>,
+        seat_id: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<(EvalDataset, usize), StorageError> {
+        let (rows, _) = self.list_traces_filtered(
+            None,
+            None,
+            harness,
+            seat_id,
+            None,
+            None,
+            None,
+            query,
+            limit.clamp(1, 4000),
+        )?;
+        let mid = self.local_machine_id();
+        let mut envelopes = eval_langfuse::reconstruct_trace_envelopes(&rows, &mid, &mid);
+        envelopes.truncate(limit.clamp(1, 2000));
+        let (ds, added, _skipped) = self.import_trace_envelopes_into_eval_dataset(
+            &envelopes,
+            dataset_id,
+            name.or(harness),
+            description,
+            harness.map(|h| vec![h.to_string()]).unwrap_or_default(),
+            true,
+        )?;
+        Ok((ds, added))
+    }
+
+    pub fn mark_interrupted_eval_runs(&mut self) -> Result<usize, StorageError> {
+        eval_store::mark_interrupted_eval_runs(&self.eval_runs)
+    }
+
+    pub fn completed_eval_result_keys(
+        &self,
+        eval_run_id: &str,
+    ) -> Result<std::collections::HashSet<(String, String)>, StorageError> {
+        eval_store::completed_eval_result_keys(&self.eval_results, eval_run_id)
+    }
+
+    pub fn create_score_config(
+        &mut self,
+        input: &ScoreConfigInput,
+    ) -> Result<ScoreConfig, StorageError> {
+        eval_langfuse::create_score_config(&self.score_configs, input)
+    }
+
+    pub fn list_score_configs(
+        &self,
+        include_archived: bool,
+    ) -> Result<Vec<ScoreConfig>, StorageError> {
+        eval_langfuse::list_score_configs(&self.score_configs, include_archived)
+    }
+
+    pub fn archive_score_config(
+        &mut self,
+        config_id: &str,
+        archived: bool,
+    ) -> Result<ScoreConfig, StorageError> {
+        eval_langfuse::archive_score_config(&self.score_configs, config_id, archived)
+    }
+
+    pub fn upsert_score(&mut self, input: &ScoreUpsertInput) -> Result<ScoreRecord, StorageError> {
+        let mid = self.local_machine_id();
+        eval_langfuse::upsert_score(
+            &self.scores,
+            &self.scores_by_trace,
+            &self.scores_by_run,
+            &self.score_configs,
+            &mid,
+            input,
+        )
+    }
+
+    pub fn delete_score(&mut self, score_id: &str) -> Result<bool, StorageError> {
+        eval_langfuse::delete_score(
+            &self.scores,
+            &self.scores_by_trace,
+            &self.scores_by_run,
+            score_id,
+        )
+    }
+
+    pub fn list_scores(
+        &self,
+        filter: &ScoreFilter,
+    ) -> Result<(Vec<ScoreRecord>, usize), StorageError> {
+        eval_langfuse::list_scores(
+            &self.scores,
+            &self.scores_by_trace,
+            &self.scores_by_run,
+            filter,
+        )
+    }
+
+    pub fn compute_score_stats(
+        &self,
+        filter: &ScoreFilter,
+    ) -> Result<Vec<ScoreStatsEntry>, StorageError> {
+        eval_langfuse::compute_score_stats(
+            &self.scores,
+            &self.scores_by_trace,
+            &self.scores_by_run,
+            filter,
+        )
+    }
+
+    pub fn create_eval_template(
+        &mut self,
+        input: &EvalTemplateInput,
+    ) -> Result<EvalTemplate, StorageError> {
+        eval_langfuse::create_eval_template(&self.eval_templates, input)
+    }
+
+    pub fn get_eval_template(&self, template_id: &str) -> Result<EvalTemplate, StorageError> {
+        eval_langfuse::get_eval_template(&self.eval_templates, template_id)
+    }
+
+    pub fn list_eval_templates(
+        &self,
+        name_filter: Option<&str>,
+        kind_filter: Option<&str>,
+    ) -> Result<Vec<EvalTemplate>, StorageError> {
+        eval_langfuse::list_eval_templates(&self.eval_templates, name_filter, kind_filter)
+    }
+
+    pub fn upsert_eval_job(
+        &mut self,
+        input: &EvalJobConfigInput,
+    ) -> Result<EvalJobConfig, StorageError> {
+        eval_langfuse::upsert_eval_job(&self.eval_job_configs, &self.eval_templates, input)
+    }
+
+    pub fn get_eval_job(&self, job_id: &str) -> Result<EvalJobConfig, StorageError> {
+        eval_langfuse::get_eval_job(&self.eval_job_configs, job_id)
+    }
+
+    pub fn list_eval_jobs(&self, active_only: bool) -> Result<Vec<EvalJobConfig>, StorageError> {
+        eval_langfuse::list_eval_jobs(&self.eval_job_configs, active_only)
+    }
+
+    pub fn delete_eval_job(&mut self, job_id: &str) -> Result<bool, StorageError> {
+        eval_langfuse::delete_eval_job(&self.eval_job_configs, job_id)
+    }
+
+    pub fn save_eval_job_execution(
+        &mut self,
+        exec: &EvalJobExecution,
+    ) -> Result<(), StorageError> {
+        eval_langfuse::save_eval_job_execution(&self.eval_job_executions, exec)
+    }
+
+    pub fn list_eval_job_executions(
+        &self,
+        job_id: Option<&str>,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EvalJobExecution>, StorageError> {
+        eval_langfuse::list_eval_job_executions(
+            &self.eval_job_executions,
+            job_id,
+            status_filter,
+            limit,
+        )
+    }
+
+    pub fn create_annotation_queue(
+        &mut self,
+        input: &AnnotationQueueInput,
+    ) -> Result<AnnotationQueue, StorageError> {
+        eval_langfuse::create_annotation_queue(&self.annotation_queues, input)
+    }
+
+    pub fn list_annotation_queues(&self) -> Result<Vec<AnnotationQueue>, StorageError> {
+        eval_langfuse::list_annotation_queues(&self.annotation_queues)
+    }
+
+    pub fn enqueue_annotation_item(
+        &mut self,
+        queue_id: &str,
+        object_type: &str,
+        object_id: &str,
+        origin_machine_id: Option<&str>,
+        payload: Value,
+        assigned_to: Option<&str>,
+    ) -> Result<AnnotationQueueItem, StorageError> {
+        let mid = origin_machine_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| self.local_machine_id());
+        eval_langfuse::enqueue_annotation_item(
+            &self.annotation_queues,
+            &self.annotation_queue_items,
+            queue_id,
+            object_type,
+            object_id,
+            &mid,
+            payload,
+            assigned_to,
+        )
+    }
+
+    pub fn list_annotation_queue_items(
+        &self,
+        queue_id: &str,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AnnotationQueueItem>, StorageError> {
+        eval_langfuse::list_annotation_queue_items(
+            &self.annotation_queues,
+            &self.annotation_queue_items,
+            queue_id,
+            status_filter,
+            limit,
+        )
+    }
+
+    pub fn complete_annotation_item(
+        &mut self,
+        queue_id: &str,
+        queue_item_id: &str,
+        completed_by: Option<&str>,
+        score_ids: Vec<String>,
+        promoted_dataset_id: Option<String>,
+    ) -> Result<AnnotationQueueItem, StorageError> {
+        eval_langfuse::complete_annotation_item(
+            &self.annotation_queues,
+            &self.annotation_queue_items,
+            queue_id,
+            queue_item_id,
+            completed_by,
+            score_ids,
+            promoted_dataset_id,
+        )
+    }
+
+    pub fn save_eval_run(&mut self, run: &EvalRunRecord) -> Result<(), StorageError> {
+        eval_store::save_eval_run(&self.eval_runs, run)
+    }
+
+    pub fn get_eval_run(&self, eval_run_id: &str) -> Result<EvalRunRecord, StorageError> {
+        eval_store::get_eval_run(&self.eval_runs, eval_run_id)
+    }
+
+    pub fn list_eval_runs(
+        &self,
+        dataset_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EvalRunRecord>, StorageError> {
+        eval_store::list_eval_runs(&self.eval_runs, dataset_id, limit)
+    }
+
+    pub fn record_eval_result(
+        &mut self,
+        result: &EvalResultRecord,
+    ) -> Result<EvalRunRecord, StorageError> {
+        eval_store::record_eval_result(&self.eval_runs, &self.eval_results, result)
+    }
+
+    pub fn list_eval_results(
+        &self,
+        eval_run_id: &str,
+        decision_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<EvalResultRecord>, usize), StorageError> {
+        eval_store::list_eval_results(
+            &self.eval_runs,
+            &self.eval_results,
+            eval_run_id,
+            decision_filter,
+            offset,
+            limit,
+        )
+    }
+
+    pub fn upsert_eval_target(
+        &mut self,
+        input: &EvalTargetInput,
+    ) -> Result<EvalTarget, StorageError> {
+        eval_store::upsert_eval_target(&self.eval_targets, input)
+    }
+
+    pub fn get_eval_target(&self, target_id: &str) -> Result<EvalTarget, StorageError> {
+        eval_store::get_eval_target(&self.eval_targets, target_id)
+    }
+
+    pub fn list_eval_targets(&self, enabled_only: bool) -> Result<Vec<EvalTarget>, StorageError> {
+        eval_store::list_eval_targets(&self.eval_targets, enabled_only)
+    }
+
+    pub fn set_eval_target_enabled(
+        &mut self,
+        target_id: &str,
+        enabled: bool,
+    ) -> Result<EvalTarget, StorageError> {
+        eval_store::set_eval_target_enabled(&self.eval_targets, target_id, enabled)
+    }
+
+    pub fn delete_eval_target(&mut self, target_id: &str) -> Result<bool, StorageError> {
+        eval_store::delete_eval_target(&self.eval_targets, target_id)
+    }
+
+    pub fn bump_eval_target_stats(
+        &mut self,
+        target_id: &str,
+        passed: bool,
+        flagged: bool,
+        errored: bool,
+    ) -> Result<EvalTarget, StorageError> {
+        eval_store::bump_eval_target_stats(&self.eval_targets, target_id, passed, flagged, errored)
+    }
+
+    pub fn record_eval_flag(&mut self, flag: &EvalFlagRecord) -> Result<(), StorageError> {
+        eval_store::record_eval_flag(&self.eval_flags, flag)
+    }
+
+    pub fn get_eval_flag(&self, flag_id: &str) -> Result<EvalFlagRecord, StorageError> {
+        eval_store::get_eval_flag(&self.eval_flags, flag_id)
+    }
+
+    pub fn list_eval_flags(
+        &self,
+        source: Option<&str>,
+        target_id: Option<&str>,
+        eval_run_id: Option<&str>,
+        acknowledged: Option<bool>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<EvalFlagRecord>, usize), StorageError> {
+        eval_store::list_eval_flags(
+            &self.eval_flags,
+            source,
+            target_id,
+            eval_run_id,
+            acknowledged,
+            offset,
+            limit,
+        )
+    }
+
+    pub fn count_unacknowledged_eval_flags(&self) -> usize {
+        eval_store::count_unacknowledged_flags(&self.eval_flags)
+    }
+
+    pub fn resolve_eval_flag(
+        &mut self,
+        flag_id: &str,
+        acknowledged: bool,
+        resolution_note: Option<&str>,
+    ) -> Result<EvalFlagRecord, StorageError> {
+        eval_store::resolve_eval_flag(&self.eval_flags, flag_id, acknowledged, resolution_note)
+    }
+
+    pub fn delete_eval_flag(&mut self, flag_id: &str) -> Result<bool, StorageError> {
+        eval_store::delete_eval_flag(&self.eval_flags, flag_id)
+    }
+
+    pub fn export_eval_flags_to_dataset(
+        &mut self,
+        flag_ids: Option<&[String]>,
+        target_id: Option<&str>,
+        eval_run_id: Option<&str>,
+        dataset_id: Option<&str>,
+        dataset_name: Option<&str>,
+    ) -> Result<(EvalDataset, usize), StorageError> {
+        let mid = self.local_machine_id();
+        eval_store::export_flags_to_dataset(
+            &self.eval_flags,
+            &self.eval_datasets,
+            &self.eval_dataset_items,
+            &self.eval_dataset_item_versions,
+            &mid,
+            flag_ids,
+            target_id,
+            eval_run_id,
+            dataset_id,
+            dataset_name,
+        )
+    }
+
+    // ── Built-In Embedded Work Queue Service (Zero External Deps, Fjall-Backed) ──
+
+    pub fn create_work_queue(
+        &mut self,
+        input: &WorkQueueCreateInput,
+    ) -> Result<WorkQueueConfig, StorageError> {
+        let mid = self.local_machine_id();
+        queue_store::create_or_update_queue(&self.work_queues, &mid, input)
+    }
+
+    pub fn get_work_queue(&self, name: &str) -> Result<WorkQueueConfig, StorageError> {
+        queue_store::get_queue(&self.work_queues, name)
+    }
+
+    pub fn list_work_queues(&self) -> Result<Vec<WorkQueueConfig>, StorageError> {
+        queue_store::list_queues(&self.work_queues)
+    }
+
+    pub fn set_work_queue_paused(
+        &mut self,
+        name: &str,
+        paused: bool,
+    ) -> Result<WorkQueueConfig, StorageError> {
+        queue_store::set_queue_paused(&self.work_queues, name, paused)
+    }
+
+    pub fn purge_work_queue(
+        &mut self,
+        name: &str,
+        status_filter: Option<&str>,
+    ) -> Result<usize, StorageError> {
+        queue_store::purge_queue(
+            &self.work_queues,
+            &self.work_queue_jobs,
+            &self.work_queue_idempotency,
+            name,
+            status_filter,
+        )
+    }
+
+    pub fn delete_work_queue(&mut self, name: &str) -> Result<bool, StorageError> {
+        queue_store::delete_queue(
+            &self.work_queues,
+            &self.work_queue_jobs,
+            &self.work_queue_idempotency,
+            name,
+        )
+    }
+
+    pub fn push_work_queue_job(
+        &mut self,
+        input: &WorkQueuePushInput,
+    ) -> Result<(WorkQueueJob, bool), StorageError> {
+        let mid = self.local_machine_id();
+        queue_store::push_job(
+            &self.db,
+            &self.work_queues,
+            &self.work_queue_jobs,
+            &self.work_queue_idempotency,
+            &mid,
+            input,
+        )
+    }
+
+    pub fn pull_work_queue_jobs(
+        &mut self,
+        queue: &str,
+        limit: usize,
+        worker_id: &str,
+        worker_machine_id: Option<&str>,
+        lease_ms: Option<u64>,
+    ) -> Result<Vec<WorkQueueJob>, StorageError> {
+        let mid = worker_machine_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| self.local_machine_id());
+        queue_store::pull_jobs(
+            &self.db,
+            &self.work_queues,
+            &self.work_queue_jobs,
+            queue,
+            limit,
+            worker_id,
+            &mid,
+            lease_ms,
+        )
+    }
+
+    pub fn heartbeat_work_queue_job(
+        &mut self,
+        queue_hint: Option<&str>,
+        job_id: &str,
+        worker_id: Option<&str>,
+        extend_ms: Option<u64>,
+    ) -> Result<WorkQueueJob, StorageError> {
+        queue_store::heartbeat_job(
+            &self.work_queues,
+            &self.work_queue_jobs,
+            queue_hint,
+            job_id,
+            worker_id,
+            extend_ms,
+        )
+    }
+
+    pub fn ack_work_queue_job(
+        &mut self,
+        queue_hint: Option<&str>,
+        job_id: &str,
+        worker_id: Option<&str>,
+        result: Option<Value>,
+    ) -> Result<WorkQueueJob, StorageError> {
+        queue_store::ack_job(&self.work_queue_jobs, queue_hint, job_id, worker_id, result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nack_work_queue_job(
+        &mut self,
+        queue_hint: Option<&str>,
+        job_id: &str,
+        worker_id: Option<&str>,
+        error: Option<&str>,
+        retry_delay_ms: Option<u64>,
+        force_dead: bool,
+    ) -> Result<WorkQueueJob, StorageError> {
+        queue_store::nack_job(
+            &self.db,
+            &self.work_queues,
+            &self.work_queue_jobs,
+            queue_hint,
+            job_id,
+            worker_id,
+            error,
+            retry_delay_ms,
+            force_dead,
+        )
+    }
+
+    pub fn get_work_queue_job(
+        &self,
+        queue_hint: Option<&str>,
+        job_id: &str,
+    ) -> Result<WorkQueueJob, StorageError> {
+        queue_store::find_job(&self.work_queue_jobs, queue_hint, job_id)
+    }
+
+    pub fn list_work_queue_jobs(
+        &self,
+        queue: &str,
+        status_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<WorkQueueJob>, usize), StorageError> {
+        queue_store::list_jobs(&self.work_queues, &self.work_queue_jobs, queue, status_filter, offset, limit)
+    }
+
+    pub fn replay_work_queue_dlq(
+        &mut self,
+        queue: &str,
+        job_id_opt: Option<&str>,
+    ) -> Result<usize, StorageError> {
+        queue_store::replay_dlq(&self.work_queues, &self.work_queue_jobs, queue, job_id_opt)
+    }
+
+    pub fn reclaim_all_work_queue_leases(&mut self) -> Result<usize, StorageError> {
+        queue_store::reclaim_all_expired_leases(&self.db, &self.work_queues, &self.work_queue_jobs)
+    }
+
+    pub fn maintain_work_queues(&mut self) -> Result<QueueMaintenanceReport, StorageError> {
+        queue_store::maintain_work_queues(
+            &self.db,
+            &self.work_queues,
+            &self.work_queue_jobs,
+            &self.work_queue_idempotency,
+        )
+    }
+
+    pub fn work_queue_stats(&self, queue: &str) -> Result<WorkQueueStats, StorageError> {
+        queue_store::queue_stats(&self.work_queues, &self.work_queue_jobs, queue)
+    }
+
+    pub fn all_work_queues_stats(&self) -> Result<Vec<WorkQueueStats>, StorageError> {
+        queue_store::all_queues_stats(&self.work_queues, &self.work_queue_jobs)
+    }
+
+    // ── Mesh RBAC Policy (Simple Local-Only Boolean Exposure Toggles) ──
+
+    pub fn get_mesh_policy(&self) -> Result<MeshRbacPolicy, StorageError> {
+        mesh_policy::load_mesh_policy_ks(&self.meta)
+    }
+
+    pub fn set_mesh_policy(&self, policy: &MeshRbacPolicy) -> Result<(), StorageError> {
+        mesh_policy::save_mesh_policy_ks(&self.meta, policy)
+    }
+
+    pub fn reset_mesh_policy(&self) -> Result<MeshRbacPolicy, StorageError> {
+        mesh_policy::reset_mesh_policy_ks(&self.meta)
+    }
+
+    // ── Write-Only Encrypted Secret Vault (ChaCha20-Poly1305 AEAD) ──
+
+    pub fn vault_set_secret(
+        &mut self,
+        input: &VaultSecretWriteInput,
+    ) -> Result<VaultSecretMeta, StorageError> {
+        let mid = self.local_machine_id();
+        vault_store::set_secret(&self.vault_secrets, &self.data_dir, &mid, input)
+    }
+
+    pub fn vault_list_secrets(&self) -> Result<Vec<VaultSecretMeta>, StorageError> {
+        vault_store::list_secrets_meta(&self.vault_secrets)
+    }
+
+    pub fn vault_get_secret_meta(&self, name: &str) -> Result<VaultSecretMeta, StorageError> {
+        vault_store::get_secret_meta(&self.vault_secrets, name)
+    }
+
+    pub fn vault_delete_secret(&mut self, name: &str) -> Result<bool, StorageError> {
+        vault_store::delete_secret(&self.vault_secrets, name)
+    }
+
+    /// INTERNAL-ONLY secret decryption for outbound Adapter execution inside the daemon.
+    /// Never exposed by any JSON-RPC method or CLI subcommand.
+    pub fn vault_decrypt_internal_only(
+        &self,
+        name: &str,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
+        vault_store::decrypt_secret_internal_only(&self.vault_secrets, &self.data_dir, name)
+    }
+
+    // ── Multi-Protocol Outbound API Adapters (REST / GraphQL / Protobuf -> Queue) ──
+
+    pub fn upsert_api_adapter(
+        &mut self,
+        input: &ApiAdapterUpsertInput,
+    ) -> Result<ApiAdapterConfig, StorageError> {
+        let mid = self.local_machine_id();
+        adapter_store::upsert_adapter(&self.api_adapters, &mid, input)
+    }
+
+    pub fn get_api_adapter(&self, name: &str) -> Result<ApiAdapterConfig, StorageError> {
+        adapter_store::get_adapter(&self.api_adapters, name)
+    }
+
+    pub fn list_api_adapters(&self) -> Result<Vec<ApiAdapterConfig>, StorageError> {
+        adapter_store::list_adapters(&self.api_adapters)
+    }
+
+    pub fn delete_api_adapter(&mut self, name: &str) -> Result<bool, StorageError> {
+        adapter_store::delete_adapter(&self.api_adapters, name)
+    }
+
+    // ── Native Automation Loops, Run Logs, Adapter Cursors, Webhooks & Flow Specs ──
+
+    pub fn upsert_native_loop(
+        &mut self,
+        input: &NativeLoopUpsertInput,
+    ) -> Result<NativeLoopConfig, StorageError> {
+        let mid = self.local_machine_id();
+        loop_store::upsert_native_loop(&self.native_loops, &mid, input)
+    }
+
+    pub fn save_native_loop(&mut self, cfg: &NativeLoopConfig) -> Result<(), StorageError> {
+        loop_store::save_native_loop(&self.native_loops, cfg)
+    }
+
+    pub fn get_native_loop(&self, name: &str) -> Result<NativeLoopConfig, StorageError> {
+        loop_store::get_native_loop(&self.native_loops, name)
+    }
+
+    pub fn list_native_loops(&self) -> Result<Vec<NativeLoopConfig>, StorageError> {
+        loop_store::list_native_loops(&self.native_loops)
+    }
+
+    pub fn set_native_loop_paused(
+        &mut self,
+        name: &str,
+        paused: bool,
+    ) -> Result<NativeLoopConfig, StorageError> {
+        loop_store::set_native_loop_paused(&self.native_loops, name, paused)
+    }
+
+    pub fn set_native_loop_enabled(
+        &mut self,
+        name: &str,
+        enabled: bool,
+    ) -> Result<NativeLoopConfig, StorageError> {
+        loop_store::set_native_loop_enabled(&self.native_loops, name, enabled)
+    }
+
+    pub fn delete_native_loop(&mut self, name: &str) -> Result<bool, StorageError> {
+        loop_store::delete_native_loop(&self.native_loops, name)
+    }
+
+    pub fn pause_loops_for_owner_seat(&mut self, seat_id: &str) -> Result<usize, StorageError> {
+        loop_store::pause_loops_for_owner_seat(&self.native_loops, seat_id)
+    }
+
+    pub fn record_loop_run_log(
+        &mut self,
+        log: &NativeLoopRunLog,
+    ) -> Result<NativeLoopRunLog, StorageError> {
+        loop_store::record_loop_run_log(&self.native_loop_runs, log)
+    }
+
+    pub fn list_loop_run_logs(
+        &self,
+        loop_name_opt: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NativeLoopRunLog>, StorageError> {
+        loop_store::list_loop_run_logs(&self.native_loop_runs, loop_name_opt, limit)
+    }
+
+    pub fn prune_loop_run_logs(&mut self) -> Result<usize, StorageError> {
+        loop_store::prune_loop_run_logs(&self.native_loop_runs)
+    }
+
+    pub fn get_adapter_cursor(
+        &self,
+        adapter_name: &str,
+        scope_key: &str,
+    ) -> Result<Option<AdapterCursorState>, StorageError> {
+        loop_store::get_adapter_cursor(&self.adapter_cursors, adapter_name, scope_key)
+    }
+
+    pub fn upsert_adapter_cursor(
+        &mut self,
+        state: &AdapterCursorState,
+    ) -> Result<AdapterCursorState, StorageError> {
+        let mid = self.local_machine_id();
+        loop_store::upsert_adapter_cursor(&self.adapter_cursors, &mid, state)
+    }
+
+    pub fn reset_adapter_cursor(
+        &mut self,
+        adapter_name: &str,
+        scope_key: &str,
+    ) -> Result<bool, StorageError> {
+        loop_store::reset_adapter_cursor(&self.adapter_cursors, adapter_name, scope_key)
+    }
+
+    pub fn upsert_webhook(
+        &mut self,
+        input: &WebhookUpsertInput,
+    ) -> Result<WebhookConfig, StorageError> {
+        let mid = self.local_machine_id();
+        loop_store::upsert_webhook(&self.webhooks, &mid, input)
+    }
+
+    pub fn get_webhook(&self, slug: &str) -> Result<WebhookConfig, StorageError> {
+        loop_store::get_webhook(&self.webhooks, slug)
+    }
+
+    pub fn list_webhooks(&self) -> Result<Vec<WebhookConfig>, StorageError> {
+        loop_store::list_webhooks(&self.webhooks)
+    }
+
+    pub fn delete_webhook(&mut self, slug: &str) -> Result<bool, StorageError> {
+        loop_store::delete_webhook(&self.webhooks, slug)
+    }
+
+    pub fn check_and_record_webhook_nonce(
+        &mut self,
+        slug: &str,
+        nonce: &str,
+        ttl_secs: u64,
+    ) -> Result<bool, StorageError> {
+        loop_store::check_and_record_webhook_nonce(&self.webhook_replay_nonces, slug, nonce, ttl_secs)
+    }
+
+    pub fn prune_webhook_nonces(&mut self) -> Result<usize, StorageError> {
+        loop_store::prune_webhook_nonces(&self.webhook_replay_nonces)
+    }
+
+    pub fn upsert_flow_spec(
+        &mut self,
+        input: &FlowUpsertInput,
+    ) -> Result<FlowSpec, StorageError> {
+        let mid = self.local_machine_id();
+        loop_store::upsert_flow_spec(&self.flow_specs, &mid, input)
+    }
+
+    pub fn get_flow_spec(&self, name: &str) -> Result<FlowSpec, StorageError> {
+        loop_store::get_flow_spec(&self.flow_specs, name)
+    }
+
+    pub fn list_flow_specs(&self) -> Result<Vec<FlowSpec>, StorageError> {
+        loop_store::list_flow_specs(&self.flow_specs)
+    }
+
+    pub fn delete_flow_spec(&mut self, name: &str) -> Result<bool, StorageError> {
+        loop_store::delete_flow_spec(&self.flow_specs, name)
+    }
+
+    // ── Durable Inter-Agent Message Queue & Inbox ──
+
+    pub fn enqueue_agent_message(
+        &mut self,
+        input: &AgentMessageEnqueueInput,
+        enforce_seat_limit: bool,
+    ) -> Result<(QueuedAgentMessage, bool), StorageError> {
+        let mid = self.local_machine_id();
+        agent_msg_store::enqueue_agent_message(
+            &self.db,
+            &self.agent_messages,
+            &self.agent_messages_inbox,
+            &self.agent_messages_by_corr,
+            &mid,
+            input,
+            enforce_seat_limit,
+        )
+    }
+
+    pub fn poll_pending_agent_messages_for_target(
+        &self,
+        to_machine: Option<&str>,
+        to_target: &str,
+        is_idle: bool,
+        limit: usize,
+    ) -> Result<Vec<QueuedAgentMessage>, StorageError> {
+        agent_msg_store::poll_pending_messages_for_target(
+            &self.agent_messages,
+            &self.agent_messages_inbox,
+            to_machine,
+            to_target,
+            is_idle,
+            limit,
+        )
+    }
+
+    pub fn list_agent_inbox_messages(
+        &self,
+        recipient: &str,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<QueuedAgentMessage>, StorageError> {
+        agent_msg_store::list_inbox_messages(
+            &self.agent_messages,
+            &self.agent_messages_inbox,
+            recipient,
+            status,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_agent_messages(
+        &self,
+        recipient: Option<&str>,
+        from_seat: Option<&str>,
+        thread_id: Option<&str>,
+        status: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<QueuedAgentMessage>, usize), StorageError> {
+        agent_msg_store::list_agent_messages(
+            &self.agent_messages,
+            &self.agent_messages_inbox,
+            &self.agent_messages_by_corr,
+            recipient,
+            from_seat,
+            thread_id,
+            status,
+            offset,
+            limit,
+        )
+    }
+
+    pub fn get_agent_message(&self, msg_id: &str) -> Result<QueuedAgentMessage, StorageError> {
+        agent_msg_store::get_agent_message(&self.agent_messages, msg_id)
+    }
+
+    pub fn mark_agent_message_delivered(
+        &mut self,
+        msg_id: &str,
+        lease_ms: Option<u64>,
+    ) -> Result<QueuedAgentMessage, StorageError> {
+        agent_msg_store::mark_message_delivered(&self.db, &self.agent_messages, msg_id, lease_ms)
+    }
+
+    pub fn ack_agent_message(
+        &mut self,
+        msg_id: &str,
+        caller_seat_opt: Option<&str>,
+        result: Option<Value>,
+    ) -> Result<QueuedAgentMessage, StorageError> {
+        agent_msg_store::ack_agent_message(
+            &self.db,
+            &self.agent_messages,
+            msg_id,
+            caller_seat_opt,
+            result,
+        )
+    }
+
+    pub fn fail_or_retry_agent_message(
+        &mut self,
+        msg_id: &str,
+        err: &str,
+        force_fail: bool,
+    ) -> Result<QueuedAgentMessage, StorageError> {
+        agent_msg_store::fail_or_retry_agent_message(
+            &self.db,
+            &self.agent_messages,
+            msg_id,
+            err,
+            force_fail,
+        )
+    }
+
+    pub fn maintain_agent_messages(
+        &mut self,
+    ) -> Result<AgentMessageMaintenanceReport, StorageError> {
+        agent_msg_store::maintain_agent_messages(
+            &self.db,
+            &self.agent_messages,
+            &self.agent_messages_inbox,
+            &self.agent_messages_by_corr,
+        )
+    }
+
+    /// Runs periodic maintenance across all automation keyspaces (work queues, loop run logs,
+    /// webhook replay nonces, and inter-agent messages).
+    pub fn maintain_automation_stores(
+        &mut self,
+    ) -> Result<AutomationMaintenanceReport, StorageError> {
+        let queues = self.maintain_work_queues()?;
+        let pruned_loop_runs = self.prune_loop_run_logs()?;
+        let pruned_webhook_nonces = self.prune_webhook_nonces()?;
+        let agent_messages = self.maintain_agent_messages()?;
+        Ok(AutomationMaintenanceReport {
+            queues,
+            pruned_loop_runs,
+            pruned_webhook_nonces,
+            agent_messages,
+        })
+    }
+}
+
+/// Matches `seat_id` across both `pane-x3m` and `m:w:t:px3m` / `w:t:px3m` / `px3m` aliases.
+pub fn seat_id_matches(stored: Option<&str>, filter: &str) -> bool {
+    let Some(st) = stored else {
+        return false;
+    };
+    let f = filter.trim();
+    if f.is_empty() || f.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    if st.eq_ignore_ascii_case(f) {
+        return true;
+    }
+    let slug = |raw: &str| -> String {
+        let tail = raw.trim().rsplit(':').next().unwrap_or(raw.trim());
+        let s = tail
+            .strip_prefix("pane-")
+            .or_else(|| {
+                if tail.len() >= 2
+                    && tail.starts_with('p')
+                    && tail.as_bytes()[1].is_ascii_alphanumeric()
+                {
+                    Some(&tail[1..])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(tail);
+        s.to_ascii_lowercase()
+    };
+    let s1 = slug(st);
+    let s2 = slug(f);
+    !s1.is_empty() && s1 == s2
+}
+
+fn trace_harness_name(t: &StoredTrace) -> String {
+    if let Some(h) = t
+        .attributes
+        .get("harness")
+        .or_else(|| t.attributes.get("gen_ai.system"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return h.to_string();
+    }
+    if let Some(ref a) = t.agent {
+        let base = a.split(':').next().unwrap_or(a).trim();
+        if !base.is_empty() {
+            return base.to_string();
+        }
+    }
+    "lattice".to_string()
 }
 
 fn now_rfc3339() -> String {
@@ -2258,8 +4820,6 @@ fn now_rfc3339() -> String {
 }
 
 /// Derives a crisp 1-2 word task description from a Bundle Run's inputs for sidebar display.
-/// Prefers an explicit `task_label`/`title`/`label` input; otherwise extracts the first 2
-/// meaningful topic words from `question`/`requirements`/`task`/`prompt`.
 fn summarize_run_task_short(inputs: &Value) -> Option<String> {
     let obj = inputs.as_object()?;
     for key in ["task_label", "title", "label"] {
@@ -2271,11 +4831,18 @@ fn summarize_run_task_short(inputs: &Value) -> Option<String> {
             }
         }
     }
-    let raw = ["question", "requirements", "task", "prompt", "backend_spec", "audit_question"]
-        .iter()
-        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+    let raw = [
+        "question",
+        "requirements",
+        "task",
+        "prompt",
+        "backend_spec",
+        "audit_question",
+    ]
+    .iter()
+    .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?;
 
     const STOP: &[&str] = &[
         "a", "an", "the", "in", "of", "for", "to", "on", "and", "or", "is", "are", "was", "were",
@@ -2320,6 +4887,7 @@ fn summarize_run_task_short(inputs: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fjall::Readable;
     use lattice_core::validate::SchemaRegistry;
 
     #[test]
@@ -2340,7 +4908,13 @@ mod tests {
             ));
 
             let (rid, ver) = store
-                .start_bundle_run("lattice.coding-pcr", Some("1.0.0"), &json!({"repo": "/r"}), None, None)
+                .start_bundle_run(
+                    "lattice.coding-pcr",
+                    Some("1.0.0"),
+                    &json!({"repo": "/r"}),
+                    None,
+                    None,
+                )
                 .unwrap();
             assert_eq!(ver, "1.0.0");
             run_id = rid;
@@ -2375,13 +4949,21 @@ mod tests {
                 .write_artifact(&run_id, Some("plan"), "plan.md", "text/markdown", b"# Plan\n")
                 .unwrap();
             assert_eq!(art.size_bytes, Some(7));
-            assert!(tmp.path().join("runs").join(&run_id).join("artifacts/plan.md").exists());
+            assert!(
+                tmp.path()
+                    .join("runs")
+                    .join(&run_id)
+                    .join("artifacts/plan.md")
+                    .exists()
+            );
         }
 
         // Simulate daemon restart against the same data_dir
         let store2 = Storage::open(tmp.path()).unwrap();
         assert!(store2.recover_unacked_outbox_count().unwrap() >= 1);
-        let hits = store2.search_transcripts("checkpoint", Some(&run_id)).unwrap();
+        let hits = store2
+            .search_transcripts("checkpoint", Some(&run_id))
+            .unwrap();
         assert_eq!(hits.len(), 1);
     }
 
@@ -2390,18 +4972,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = Storage::open(tmp.path()).unwrap();
 
-        // Both Stage 7 modules are strictly opt-in OFF by default (AT-08 / CON-10)
         assert!(!store.cron_scheduler_enabled());
         assert!(!store.semantic_memory_enabled());
+        assert!(!store.hotwash_enabled());
+        assert!(!store.hotwash_active());
 
-        // Add semantic, procedural, and episodic memories + cosine vector embeddings
         let m1 = store
             .upsert_memory(MemoryInput {
                 scope: "repo".into(),
-                scope_key: "/repos/ravix".into(),
+                scope_key: "/repos/demo".into(),
                 category: "semantic".into(),
                 title: "Use pnpm workspace".into(),
-                content: "Always run pnpm test instead of npm in the Ravix repo.".into(),
+                content: "Always run pnpm test instead of npm in the demo repo.".into(),
                 tags: vec!["build".into(), "pnpm".into()],
                 importance: Some(4),
                 embedding: Some(vec![0.9, 0.1, 0.0]),
@@ -2422,14 +5004,13 @@ mod tests {
             })
             .unwrap();
 
-        // Deduplication updates in place when (scope, scope_key, title) matches (legacy alias 'convention' -> 'semantic')
         let m1_dup = store
             .upsert_memory(MemoryInput {
                 scope: "repo".into(),
-                scope_key: "/repos/ravix".into(),
+                scope_key: "/repos/demo".into(),
                 category: "convention".into(),
                 title: "use pnpm workspace".into(),
-                content: "Always run pnpm test --filter in Ravix.".into(),
+                content: "Always run pnpm test --filter in demo.".into(),
                 importance: Some(5),
                 ..Default::default()
             })
@@ -2445,10 +5026,9 @@ mod tests {
             1
         );
 
-        // Hybrid recall matches keyword + vector + scope boost
         let recalled = store
             .recall_for_step(
-                Some("/repos/ravix"),
+                Some("/repos/demo"),
                 None,
                 "how to run pnpm tests",
                 Some(&[0.95, 0.05, 0.0]),
@@ -2458,12 +5038,10 @@ mod tests {
         assert!(!recalled.is_empty());
         assert_eq!(recalled[0].memory_id, m1.memory_id);
 
-        // Pin/unpin + delete
         let unpinned = store.set_memory_pinned(&m2.memory_id, false).unwrap();
         assert!(!unpinned.pinned);
         assert!(store.delete_memory(&m2.memory_id).unwrap());
 
-        // Cron parser & schedule CRUD
         let parsed = ParsedCron::parse("0 */6 * * *").unwrap();
         let next = parsed.next_after(UtcDateTime::now()).unwrap();
         assert_eq!(next.minute(), 0);
@@ -2474,7 +5052,7 @@ mod tests {
                 schedule_id: None,
                 name: "Nightly Hotwash".into(),
                 bundle_id: "lattice.hotwash".into(),
-                bundle_version: Some("1.0.0".into()),
+                bundle_version: Some("1.1.0".into()),
                 cron_expr: "0 2 * * *".into(),
                 enabled: false,
                 inputs: json!({ "window_hours": 24 }),
@@ -2486,5 +5064,1275 @@ mod tests {
         assert!(enabled.enabled);
         assert_eq!(store.list_schedules().unwrap().len(), 1);
         assert!(store.delete_schedule(&sch.schedule_id).unwrap());
+    }
+
+    #[test]
+    fn fjall_hot_cold_memory_partitions_and_concurrent_multiwriter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(dir.path()).unwrap();
+
+        let m_hot = store
+            .upsert_memory(MemoryInput {
+                scope: "global".into(),
+                category: "semantic".into(),
+                title: "Active Redis cache rule".into(),
+                content: "Redis lives on port 6379 for sessions.".into(),
+                importance: Some(4),
+                ..Default::default()
+            })
+            .unwrap();
+        let m_stale = store
+            .upsert_memory(MemoryInput {
+                scope: "global".into(),
+                category: "episodic".into(),
+                title: "Legacy Kafka topic".into(),
+                content: "Old Kafka migration note from last quarter.".into(),
+                importance: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        let m_ancient = store
+            .upsert_memory(MemoryInput {
+                scope: "global".into(),
+                category: "episodic".into(),
+                title: "Ancient unused note".into(),
+                content: "Unrecalled ancient log line.".into(),
+                importance: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let m_pinned = store
+            .upsert_memory(MemoryInput {
+                scope: "global".into(),
+                category: "procedural".into(),
+                title: "Pinned deployment guard".into(),
+                content: "Never force push main.".into(),
+                pinned: true,
+                importance: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Backdate timestamps directly in Fjall keyspaces to simulate 35d & 120d inactivity
+        let d35 = UtcDateTime::now().checked_add_days(-35).unwrap().to_rfc3339();
+        let d120 = UtcDateTime::now().checked_add_days(-120).unwrap().to_rfc3339();
+
+        // 1. m_stale -> 35 days unused in hot (should demote to cold)
+        {
+            let mut sm: memory::StoredMemory =
+                serde_json::from_slice(&store.memories_hot.get(&m_stale.memory_id).unwrap().unwrap())
+                    .unwrap();
+            sm.record.last_accessed_at = d35.clone();
+            sm.record.updated_at = d35;
+            store
+                .memories_hot
+                .insert(&m_stale.memory_id, serde_json::to_vec(&sm).unwrap())
+                .unwrap();
+        }
+        // 2. m_ancient -> 120 days in physical cold keyspace (should roll off permanently)
+        {
+            let mut sm: memory::StoredMemory = serde_json::from_slice(
+                &store.memories_hot.get(&m_ancient.memory_id).unwrap().unwrap(),
+            )
+            .unwrap();
+            sm.record.tier = "cold".to_string();
+            sm.record.last_accessed_at = d120.clone();
+            sm.record.updated_at = d120.clone();
+            sm.record.cold_since = Some(d120.clone());
+            let mut batch = store.db.batch();
+            batch.remove(&store.memories_hot, &m_ancient.memory_id);
+            batch.insert(
+                &store.memories_cold,
+                &m_ancient.memory_id,
+                serde_json::to_vec(&sm).unwrap(),
+            );
+            batch.commit().unwrap();
+        }
+        // 3. m_pinned -> 120 days old in hot, pinned (must stay hot & never demote or roll off)
+        {
+            let mut sm: memory::StoredMemory = serde_json::from_slice(
+                &store.memories_hot.get(&m_pinned.memory_id).unwrap().unwrap(),
+            )
+            .unwrap();
+            sm.record.last_accessed_at = d120.clone();
+            sm.record.updated_at = d120;
+            store
+                .memories_hot
+                .insert(&m_pinned.memory_id, serde_json::to_vec(&sm).unwrap())
+                .unwrap();
+        }
+
+        let rep = store.maintain_memory_tiers(Some(30), Some(60), 100).unwrap();
+        assert_eq!(rep.demoted_to_cold, 1);
+        assert_eq!(rep.rolled_off_cold, 1);
+        assert_eq!(rep.hot_count, 2);
+        assert_eq!(rep.cold_count, 1);
+        assert!(store.memories_cold.contains_key(&m_stale.memory_id).unwrap());
+        assert!(!store.memories_hot.contains_key(&m_stale.memory_id).unwrap());
+        assert!(!store.memories_cold.contains_key(&m_ancient.memory_id).unwrap());
+
+        // Hot hit returns without touching cold keyspace
+        let hit_hot = store
+            .search_memories_tiered("Redis cache", None, None, None, None, true, None, 5)
+            .unwrap();
+        assert_eq!(hit_hot.tier_used, "hot");
+        assert!(!hit_hot.checked_cold);
+        assert_eq!(hit_hot.memories[0].memory_id, m_hot.memory_id);
+
+        // Hot miss + skip_cold skips cold cleanly
+        let skip = store
+            .search_memories_tiered("Legacy Kafka", None, None, None, None, false, None, 5)
+            .unwrap();
+        assert_eq!(skip.tier_used, "none");
+        assert!(!skip.checked_cold);
+        assert!(skip.skipped_cold);
+
+        // Hot miss + cold miss -> checked_cold=true, skipped_cold=true
+        let miss_all = store
+            .search_memories_tiered(
+                "totally_nonexistent_token_xyz",
+                None,
+                None,
+                None,
+                None,
+                true,
+                None,
+                5,
+            )
+            .unwrap();
+        assert_eq!(miss_all.tier_used, "none");
+        assert!(miss_all.checked_cold);
+        assert!(miss_all.skipped_cold);
+
+        // Hot miss + cold hit -> returns cold memory AND promotes it atomically back to hot
+        let hit_cold = store
+            .search_memories_tiered("Legacy Kafka", None, None, None, None, true, None, 5)
+            .unwrap();
+        assert_eq!(hit_cold.tier_used, "cold");
+        assert!(hit_cold.checked_cold);
+        assert_eq!(hit_cold.promoted_from_cold, 1);
+        assert_eq!(hit_cold.memories[0].tier, "hot");
+        assert!(store.memories_hot.contains_key(&m_stale.memory_id).unwrap());
+        assert!(!store.memories_cold.contains_key(&m_stale.memory_id).unwrap());
+
+        // Native Fjall concurrent multi-writer + MVCC snapshots across 4 threads simultaneously
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let mut h = store.concurrent_handle();
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        let rec = h
+                            .upsert_memory(MemoryInput {
+                                scope: "global".into(),
+                                category: "episodic".into(),
+                                title: format!("fjall-mw-{tid}-{i}"),
+                                content: "Pure-Rust Fjall concurrent multi-writer test".into(),
+                                importance: Some(2),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        assert_eq!(rec.tier, "hot");
+                        let snap = h.snapshot();
+                        assert!(snap.get(&h.memories_hot, &rec.memory_id).unwrap().is_some());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (hot_final, cold_final) = store.memory_tier_counts().unwrap();
+        assert_eq!(hot_final, 3 + 40);
+        assert_eq!(cold_final, 0);
+
+        let ckpt = store.compact_and_checkpoint().unwrap();
+        assert_eq!(ckpt["engine"].as_str(), Some(STORAGE_ENGINE_ID));
+    }
+
+    #[test]
+    fn fjall_embedded_work_queue_priority_idempotency_leases_backoff_dlq_and_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(dir.path()).unwrap();
+
+        let q = store
+            .create_work_queue(&WorkQueueCreateInput {
+                name: "tickets".into(),
+                description: "Support ticket ingestion".into(),
+                default_max_attempts: Some(2),
+                backoff_base_ms: Some(100),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(q.name, "tickets");
+
+        // Push low + high priority + idempotent duplicate + delayed job
+        let (j_low, dup1) = store
+            .push_work_queue_job(&WorkQueuePushInput {
+                queue: "tickets".into(),
+                job_type: Some("triage".into()),
+                payload: json!({ "ticket": 101 }),
+                priority: Some(1),
+                idempotency_key: Some("tk-101".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!dup1);
+
+        let (j_dup, dup2) = store
+            .push_work_queue_job(&WorkQueuePushInput {
+                queue: "tickets".into(),
+                job_type: Some("triage".into()),
+                payload: json!({ "ticket": 101 }),
+                idempotency_key: Some("tk-101".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(dup2);
+        assert_eq!(j_dup.job_id, j_low.job_id);
+
+        let (j_hi, _) = store
+            .push_work_queue_job(&WorkQueuePushInput {
+                queue: "tickets".into(),
+                job_type: Some("urgent".into()),
+                payload: json!({ "ticket": 999 }),
+                priority: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (_j_delayed, _) = store
+            .push_work_queue_job(&WorkQueuePushInput {
+                queue: "tickets".into(),
+                job_type: Some("followup".into()),
+                payload: json!({ "ticket": 202 }),
+                delay_ms: Some(60_000),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Highest priority dequeued first; delayed job skipped
+        let pulled = store
+            .pull_work_queue_jobs("tickets", 1, "agent-1", Some("laptop"), Some(30_000))
+            .unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].job_id, j_hi.job_id);
+        assert_eq!(pulled[0].attempts, 1);
+        assert_eq!(pulled[0].leased_by_machine_id.as_deref(), Some("laptop"));
+
+        // Heartbeat & Ack with structured result
+        let hb = store
+            .heartbeat_work_queue_job(Some("tickets"), &j_hi.job_id, Some("agent-1"), Some(45_000))
+            .unwrap();
+        assert_eq!(hb.status, "leased");
+        let acked = store
+            .ack_work_queue_job(
+                Some("tickets"),
+                &j_hi.job_id,
+                Some("agent-1"),
+                Some(json!({ "resolved": true })),
+            )
+            .unwrap();
+        assert_eq!(acked.status, "completed");
+
+        // Pull low priority, nack twice -> moves to DLQ ("dead")
+        let p2 = store
+            .pull_work_queue_jobs("tickets", 1, "agent-2", None, None)
+            .unwrap();
+        assert_eq!(p2[0].job_id, j_low.job_id);
+        let n1 = store
+            .nack_work_queue_job(Some("tickets"), &j_low.job_id, Some("agent-2"), Some("timeout"), Some(0), false)
+            .unwrap();
+        assert_eq!(n1.status, "pending");
+        let p3 = store
+            .pull_work_queue_jobs("tickets", 1, "agent-2", None, None)
+            .unwrap();
+        assert_eq!(p3[0].attempts, 2);
+        let n2 = store
+            .nack_work_queue_job(Some("tickets"), &j_low.job_id, Some("agent-2"), Some("still failing"), None, false)
+            .unwrap();
+        assert_eq!(n2.status, "dead");
+
+        let stats = store.work_queue_stats("tickets").unwrap();
+        assert_eq!(stats.completed, 1);
+        assert_eq!(stats.dead, 1);
+        assert_eq!(stats.delayed, 1);
+
+        // Replay DLQ -> returns to ready pending with attempts=0
+        let replayed = store.replay_work_queue_dlq("tickets", None).unwrap();
+        assert_eq!(replayed, 1);
+        let j_replayed = store.get_work_queue_job(Some("tickets"), &j_low.job_id).unwrap();
+        assert_eq!(j_replayed.status, "pending");
+        assert_eq!(j_replayed.attempts, 0);
+
+        // Pause prevents pulls
+        store.set_work_queue_paused("tickets", true).unwrap();
+        assert!(store.pull_work_queue_jobs("tickets", 5, "agent-1", None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn write_only_aead_vault_encrypts_at_rest_validates_pem_and_never_exposes_plaintext_in_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(dir.path()).unwrap();
+
+        let meta1 = store
+            .vault_set_secret(&VaultSecretWriteInput {
+                name: "stripe_live_token".into(),
+                kind: Some("token".into()),
+                description: "Billing API bearer token".into(),
+                secret_bytes: zeroize::Zeroizing::new(b"sk_live_super_secret_987654".to_vec()),
+            })
+            .unwrap();
+        assert_eq!(meta1.version, 1);
+        assert_eq!(meta1.kind, "token");
+        // Serialized metadata MUST NOT contain plaintext!
+        let meta_json = serde_json::to_string(&meta1).unwrap();
+        assert!(!meta_json.contains("sk_live_super_secret"));
+
+        // Raw Fjall value MUST NOT contain plaintext!
+        let raw_bytes = store.vault_secrets.get("stripe_live_token").unwrap().unwrap();
+        assert!(!String::from_utf8_lossy(&raw_bytes).contains("sk_live_super_secret"));
+
+        // Internal-only decryption succeeds and matches exact bytes
+        let dec = store.vault_decrypt_internal_only("stripe_live_token").unwrap();
+        assert_eq!(dec.as_slice(), b"sk_live_super_secret_987654");
+
+        // Rotating bumps version and changes fingerprint
+        let meta2 = store
+            .vault_set_secret(&VaultSecretWriteInput {
+                name: "stripe_live_token".into(),
+                kind: Some("token".into()),
+                description: String::new(),
+                secret_bytes: zeroize::Zeroizing::new(b"sk_live_rotated_new_secret".to_vec()),
+            })
+            .unwrap();
+        assert_eq!(meta2.version, 2);
+        assert_ne!(meta1.fingerprint, meta2.fingerprint);
+
+        // PEM kind rejects non-PEM garbage
+        assert!(
+            store
+                .vault_set_secret(&VaultSecretWriteInput {
+                    name: "corp_ca".into(),
+                    kind: Some("ca_cert".into()),
+                    description: String::new(),
+                    secret_bytes: zeroize::Zeroizing::new(b"not a pem".to_vec()),
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn security_vault_key_perms_symlink_rejection_size_caps_and_adapter_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(dir.path()).unwrap();
+
+        // 1. Trigger vault.key creation and verify strict 0600 permissions on Unix
+        store
+            .vault_set_secret(&VaultSecretWriteInput {
+                name: "k1".into(),
+                kind: Some("token".into()),
+                description: String::new(),
+                secret_bytes: zeroize::Zeroizing::new(b"secret_value_ok".to_vec()),
+            })
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(dir.path().join("state/vault.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "vault.key must be 0600");
+        }
+
+        // 2. Reject oversized Vault secret (> 1 MiB)
+        assert!(
+            store
+                .vault_set_secret(&VaultSecretWriteInput {
+                    name: "huge_secret".into(),
+                    kind: Some("secret".into()),
+                    description: String::new(),
+                    secret_bytes: zeroize::Zeroizing::new(vec![b'A'; 1024 * 1024 + 1]),
+                })
+                .is_err()
+        );
+
+        // 3. Reject oversized Work Queue payload (> 2 MiB)
+        let big_str = "x".repeat(2 * 1024 * 1024 + 64);
+        assert!(
+            store
+                .push_work_queue_job(&WorkQueuePushInput {
+                    queue: "sec-q".into(),
+                    payload: json!({ "blob": big_str }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+
+        // 4. Reject adapter with template in URL authority, @ userinfo, or CRLF headers
+        assert!(
+            store
+                .upsert_api_adapter(&ApiAdapterUpsertInput {
+                    name: "bad-host-tpl".into(),
+                    url: "https://{{evil_host}}/api".into(),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .upsert_api_adapter(&ApiAdapterUpsertInput {
+                    name: "bad-userinfo".into(),
+                    url: "https://good.com@evil.com/api".into(),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        let mut bad_hdrs = std::collections::BTreeMap::new();
+        bad_hdrs.insert("X-Test".into(), "ok\r\nX-Injected: evil".into());
+        assert!(
+            store
+                .upsert_api_adapter(&ApiAdapterUpsertInput {
+                    name: "bad-crlf-hdr".into(),
+                    url: "https://api.example.com/v1".into(),
+                    headers: bad_hdrs,
+                    ..Default::default()
+                })
+                .is_err()
+        );
+
+        // 5. Reject symlinked vault.key file
+        #[cfg(unix)]
+        {
+            let dir2 = tempfile::tempdir().unwrap();
+            let state2 = dir2.path().join("state");
+            std::fs::create_dir_all(&state2).unwrap();
+            let decoy = dir2.path().join("decoy.key");
+            std::fs::write(&decoy, [0x42u8; 32]).unwrap();
+            std::os::unix::fs::symlink(&decoy, state2.join("vault.key")).unwrap();
+            let mut store2 = Storage::open(dir2.path()).unwrap();
+            let err = store2
+                .vault_set_secret(&VaultSecretWriteInput {
+                    name: "sym_test".into(),
+                    kind: Some("token".into()),
+                    description: String::new(),
+                    secret_bytes: zeroize::Zeroizing::new(b"value".to_vec()),
+                })
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink error, got: {err}"
+            );
+        }
+
+        // 6. Work queue ack/nack require leased status + matching worker_id; cron rejects huge step overflow
+        let (job, _) = store
+            .push_work_queue_job(&WorkQueuePushInput {
+                queue: "sec-q".into(),
+                payload: json!({"task": "x"}),
+                ..Default::default()
+            })
+            .unwrap();
+        // Cannot ack or force-dead an unleased pending job
+        assert!(
+            store
+                .ack_work_queue_job(Some("sec-q"), &job.job_id, Some("attacker"), None)
+                .is_err()
+        );
+        assert!(
+            store
+                .nack_work_queue_job(Some("sec-q"), &job.job_id, Some("attacker"), Some("x"), None, true)
+                .is_err()
+        );
+        let leased = store
+            .pull_work_queue_jobs("sec-q", 1, "worker-a", None, Some(30_000))
+            .unwrap();
+        assert_eq!(leased.len(), 1);
+        // Impersonating worker cannot ack or nack worker-a's leased job
+        assert!(
+            store
+                .ack_work_queue_job(Some("sec-q"), &job.job_id, Some("worker-b"), None)
+                .is_err()
+        );
+        assert!(
+            store
+                .ack_work_queue_job(Some("sec-q"), &job.job_id, Some("worker-a"), None)
+                .is_ok()
+        );
+        // Cron step overflow is rejected cleanly without panic
+        assert!(ParsedCron::parse("1-5/18446744073709551615 * * * *").is_err());
+        // Adapter auth.header_name rejects HTTP framing headers
+        assert!(
+            store
+                .upsert_api_adapter(&ApiAdapterUpsertInput {
+                    name: "bad-framing-auth".into(),
+                    url: "https://api.example.com/v1".into(),
+                    auth: Some(ApiAdapterAuth {
+                        kind: "header".into(),
+                        secret_name: Some("tok".into()),
+                        header_name: Some("Transfer-Encoding".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn transform_ast_validation_enforces_depth_counts_paths_regex_and_targets() {
+        // Valid nested filter
+        let good_filter = FilterExpr::All {
+            rules: vec![
+                FilterExpr::Rule(FilterRule {
+                    path: "event.type".into(),
+                    op: FilterOp::Eq,
+                    value: json!("issue.opened"),
+                    case_insensitive: true,
+                }),
+                FilterExpr::Not {
+                    rule: Box::new(FilterExpr::Rule(FilterRule {
+                        path: "labels".into(),
+                        op: FilterOp::In,
+                        value: json!(["wontfix", "duplicate"]),
+                        case_insensitive: false,
+                    })),
+                },
+            ],
+        };
+        assert!(validate_filter_expr(&good_filter).is_ok());
+
+        // Exceeds MAX_FILTER_DEPTH (8)
+        let mut deep = FilterExpr::Rule(FilterRule {
+            path: "a".into(),
+            op: FilterOp::Exists,
+            value: Value::Null,
+            case_insensitive: false,
+        });
+        for _ in 0..MAX_FILTER_DEPTH {
+            deep = FilterExpr::Not {
+                rule: Box::new(deep),
+            };
+        }
+        assert!(validate_filter_expr(&deep).is_err());
+
+        // Exceeds MAX_FILTER_PREDICATES (32)
+        let many_rules: Vec<FilterExpr> = (0..=MAX_FILTER_PREDICATES)
+            .map(|i| {
+                FilterExpr::Rule(FilterRule {
+                    path: format!("f{i}"),
+                    op: FilterOp::Exists,
+                    value: Value::Null,
+                    case_insensitive: false,
+                })
+            })
+            .collect();
+        assert!(validate_filter_expr(&FilterExpr::Any { rules: many_rules }).is_err());
+
+        // Bad dot-paths (`..`, leading `.`, control char)
+        assert!(validate_dot_path("a..b").is_err());
+        assert!(validate_dot_path(".leading").is_err());
+        assert!(validate_dot_path("bad\npath").is_err());
+        assert!(validate_dot_path("").is_err());
+
+        // Regex pattern > 1024 bytes rejected
+        let long_regex = FilterExpr::Rule(FilterRule {
+            path: "msg".into(),
+            op: FilterOp::Regex,
+            value: json!("a".repeat(MAX_REGEX_PATTERN_BYTES + 1)),
+            case_insensitive: false,
+        });
+        assert!(validate_filter_expr(&long_regex).is_err());
+
+        // TransformSpec exceeding MAX_TRANSFORM_OPS (64) rejected
+        let big_transform = TransformSpec {
+            pick: (0..=MAX_TRANSFORM_OPS).map(|i| format!("field_{i}")).collect(),
+            ..Default::default()
+        };
+        assert!(validate_transform_spec(&big_transform).is_err());
+
+        // Valid routes with machine:queue slug prefix
+        let routes = vec![RouteRule {
+            name: "gpu-route".into(),
+            when: Some(good_filter),
+            transform: Some(TransformSpec {
+                pick: vec!["event.id".into(), "event.type".into()],
+                ..Default::default()
+            }),
+            target_queue: Some("gpu-box:agent:x3m:jobs".into()),
+            priority: Some(10),
+            ..Default::default()
+        }];
+        assert!(validate_route_rules(&routes).is_ok());
+        assert!(validate_target_queue_ref("laptop:tickets").is_ok());
+        assert!(validate_target_queue_ref("bad::queue").is_err());
+
+        // Exceeds MAX_ROUTE_RULES (32) rejected
+        let too_many_routes: Vec<RouteRule> = (0..=MAX_ROUTE_RULES)
+            .map(|i| RouteRule {
+                name: format!("r{i}"),
+                drop: true,
+                ..Default::default()
+            })
+            .collect();
+        assert!(validate_route_rules(&too_many_routes).is_err());
+    }
+
+    #[test]
+    fn vault_new_secret_kinds_and_adapter_extended_config_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(dir.path()).unwrap();
+
+        assert_eq!(normalize_secret_kind("hmac"), "webhook_secret");
+        assert_eq!(normalize_secret_kind("signing_secret"), "webhook_secret");
+        assert_eq!(normalize_secret_kind("server_cert"), "server_cert");
+        assert_eq!(normalize_secret_kind("server_key"), "server_key");
+        assert_eq!(normalize_secret_kind("ca_key"), "ca_key");
+
+        let wh_meta = store
+            .vault_set_secret(&VaultSecretWriteInput {
+                name: "gh_hook".into(),
+                kind: Some("hmac".into()),
+                description: "GitHub webhook HMAC".into(),
+                secret_bytes: zeroize::Zeroizing::new(b"whsec_abc123".to_vec()),
+            })
+            .unwrap();
+        assert_eq!(wh_meta.kind, "webhook_secret");
+
+        // PEM kinds server_cert / server_key / ca_key reject non-PEM and accept PEM
+        for kind in ["server_cert", "server_key", "ca_key"] {
+            assert!(
+                store
+                    .vault_set_secret(&VaultSecretWriteInput {
+                        name: format!("bad_{kind}"),
+                        kind: Some(kind.into()),
+                        description: String::new(),
+                        secret_bytes: zeroize::Zeroizing::new(b"raw bytes".to_vec()),
+                    })
+                    .is_err()
+            );
+            let ok = store
+                .vault_set_secret(&VaultSecretWriteInput {
+                    name: format!("good_{kind}"),
+                    kind: Some(kind.into()),
+                    description: String::new(),
+                    secret_bytes: zeroize::Zeroizing::new(
+                        b"-----BEGIN TEST-----\nAAAA\n-----END TEST-----\n".to_vec(),
+                    ),
+                })
+                .unwrap();
+            assert_eq!(ok.kind, kind);
+        }
+
+        // Adapter pagination, retry, redirect, proto_fields, allow_adapter_invoke default true
+        let mut proto_fields = std::collections::BTreeMap::new();
+        proto_fields.insert(1, "ticket_id".into());
+        proto_fields.insert(2, "title".into());
+        let adp = store
+            .upsert_api_adapter(&ApiAdapterUpsertInput {
+                name: "jira-poller".into(),
+                url: "https://api.example.com/v1/issues".into(),
+                pagination: Some(AdapterPaginationConfig {
+                    mode: "cursor".into(),
+                    next_cursor_path: Some("meta.next_cursor".into()),
+                    max_pages: 99, // clamped to 50
+                    cursor_param: Some("cursor".into()),
+                    cursor_location: "query".into(),
+                    stop_on_empty: true,
+                    ..Default::default()
+                }),
+                retry: Some(AdapterRetryConfig {
+                    max_retries: 25, // clamped to 10
+                    retry_base_ms: 250,
+                    retry_max_ms: 5_000,
+                    retry_statuses: vec![429, 503],
+                    respect_retry_after: true,
+                }),
+                redirect: Some(AdapterRedirectPolicy {
+                    follow_redirects: true,
+                    max_redirects: 9, // clamped to 5
+                    same_origin_only: true,
+                }),
+                proto_fields,
+                target_machine: Some("build-box".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(adp.pagination.max_pages, 50);
+        assert_eq!(adp.retry.max_retries, 10);
+        assert_eq!(adp.redirect.max_redirects, 5);
+        assert!(adp.allow_adapter_invoke);
+        assert_eq!(adp.target_machine.as_deref(), Some("build-box"));
+
+        // Reserved protobuf tag 19000 rejected
+        let mut bad_proto = std::collections::BTreeMap::new();
+        bad_proto.insert(19_000, "reserved_field".into());
+        assert!(
+            store
+                .upsert_api_adapter(&ApiAdapterUpsertInput {
+                    name: "bad-proto".into(),
+                    url: "https://api.example.com/rpc".into(),
+                    proto_fields: bad_proto,
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn queue_store_backpressure_ttl_expiry_one_hop_dlq_maintenance_and_seat_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(dir.path()).unwrap();
+
+        // Self-DLQ rejected
+        assert!(
+            store
+                .create_work_queue(&WorkQueueCreateInput {
+                    name: "self-loop".into(),
+                    dead_letter_queue: Some("self-loop".into()),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+
+        // Configure primary -> dlq1 -> dlq2 (1-hop guard must stop at dlq1!)
+        store
+            .create_work_queue(&WorkQueueCreateInput {
+                name: "dlq2".into(),
+                default_max_attempts: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .create_work_queue(&WorkQueueCreateInput {
+                name: "dlq1".into(),
+                default_max_attempts: Some(1),
+                dead_letter_queue: Some("dlq2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .create_work_queue(&WorkQueueCreateInput {
+                name: "primary".into(),
+                max_depth: Some(2),
+                default_max_attempts: Some(1),
+                dead_letter_queue: Some("dlq1".into()),
+                completed_retention_ms: Some(60_000),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Push 2 jobs -> ok; 3rd hits CapacityExceeded
+        let (j1, _) = store
+            .push_work_queue_job(&WorkQueuePushInput {
+                queue: "primary".into(),
+                payload: json!({ "n": 1 }),
+                idempotency_key: Some("k1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_j2, _) = store
+            .push_work_queue_job(&WorkQueuePushInput {
+                queue: "primary".into(),
+                payload: json!({ "n": 2 }),
+                ttl_ms: Some(1), // expires immediately
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(matches!(
+            store.push_work_queue_job(&WorkQueuePushInput {
+                queue: "primary".into(),
+                payload: json!({ "n": 3 }),
+                ..Default::default()
+            }),
+            Err(StorageError::CapacityExceeded(_))
+        ));
+
+        // Legacy plain-string idempotency entry still deduplicates cleanly
+        store
+            .work_queue_idempotency
+            .insert("primary\0legacy-key", j1.job_id.as_bytes())
+            .unwrap();
+        let (dedup_job, was_dup) = store
+            .push_work_queue_job(&WorkQueuePushInput {
+                queue: "primary".into(),
+                payload: json!({ "n": 99 }),
+                idempotency_key: Some("legacy-key".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(was_dup);
+        assert_eq!(dedup_job.job_id, j1.job_id);
+
+        // Wait briefly so j2 TTL expires, then pull -> only j1 is pulled, j2 marked expired
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let pulled = store
+            .pull_work_queue_jobs("primary", 10, "w1", None, Some(30_000))
+            .unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].job_id, j1.job_id);
+
+        let stats_after_pull = store.work_queue_stats("primary").unwrap();
+        assert_eq!(stats_after_pull.expired, 1);
+        assert_eq!(stats_after_pull.max_depth, Some(2));
+
+        // Nack j1 at max_attempts=1 -> status="dead" AND atomically routed to dlq1 (1-hop)
+        let dead_j1 = store
+            .nack_work_queue_job(Some("primary"), &j1.job_id, Some("w1"), Some("boom"), None, false)
+            .unwrap();
+        assert_eq!(dead_j1.status, "dead");
+
+        let (dlq1_jobs, _) = store.list_work_queue_jobs("dlq1", None, 0, 10).unwrap();
+        assert_eq!(dlq1_jobs.len(), 1);
+        assert_eq!(dlq1_jobs[0].dead_lettered_from.as_deref(), Some("primary"));
+
+        // Pull and nack the job in dlq1 -> MUST NOT route a 2nd hop to dlq2!
+        let p_dlq = store
+            .pull_work_queue_jobs("dlq1", 1, "w-dlq", None, Some(30_000))
+            .unwrap();
+        assert_eq!(p_dlq.len(), 1);
+        let dead_dlq = store
+            .nack_work_queue_job(
+                Some("dlq1"),
+                &p_dlq[0].job_id,
+                Some("w-dlq"),
+                Some("dlq fail"),
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(dead_dlq.status, "dead");
+        let (dlq2_jobs, _) = store.list_work_queue_jobs("dlq2", None, 0, 10).unwrap();
+        assert!(dlq2_jobs.is_empty(), "1-hop DLQ guard must prevent 2nd hop");
+
+        // Maintenance prunes old expired job and old idempotency key
+        let old_ts = UtcDateTime::now()
+            .checked_add_days(-2)
+            .unwrap()
+            .to_rfc3339();
+        let (exp_jobs, _) = store
+            .list_work_queue_jobs("primary", Some("expired"), 0, 10)
+            .unwrap();
+        assert_eq!(exp_jobs.len(), 1);
+        let mut ej = exp_jobs[0].clone();
+        ej.updated_at = old_ts;
+        store
+            .work_queue_jobs
+            .insert(
+                format!("primary\0{}", ej.job_id),
+                serde_json::to_vec(&ej).unwrap(),
+            )
+            .unwrap();
+        store
+            .work_queue_idempotency
+            .insert(
+                "primary\0expired-idem",
+                serde_json::to_vec(&json!({ "job_id": "jq_old", "expires_at_ms": 1 })).unwrap(),
+            )
+            .unwrap();
+        let maint = store.maintain_work_queues().unwrap();
+        assert_eq!(maint.pruned_completed, 1);
+        assert!(maint.pruned_idem >= 1);
+
+        // SeatScope isolation checks
+        assert_eq!(canonical_seat_slug("pane-x3m"), "x3m");
+        assert_eq!(canonical_seat_slug("mv48v:wvrg:tq8z:px3m"), "x3m");
+        assert_eq!(canonical_seat_slug("run_42:planner"), "planner");
+
+        let scope_a = SeatScope {
+            seat_id: "pane-x3m".into(),
+            seat_slug: "x3m".into(),
+            run_id: Some("run_99".into()),
+        };
+        let scope_b = SeatScope {
+            seat_id: "pane-y7k".into(),
+            seat_slug: "y7k".into(),
+            run_id: None,
+        };
+        assert!(adapter_owns_namespace(&scope_a, "agent:x3m:scratch").is_some());
+        assert!(adapter_owns_namespace(&scope_a, "seat.x3m.tasks").is_some());
+        assert!(adapter_owns_namespace(&scope_a, "run:run_99:items").is_some());
+        assert!(adapter_owns_namespace(&scope_b, "agent:x3m:scratch").is_none());
+
+        let q_own = store
+            .create_work_queue(&WorkQueueCreateInput {
+                name: "agent:x3m:scratch".into(),
+                namespace: Some("agent:x3m".into()),
+                owner_seat_id: Some("pane-x3m".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let q_host = store.get_work_queue("primary").unwrap();
+        let q_ctrl = store
+            .create_work_queue(&WorkQueueCreateInput {
+                name: "admin-ctl".into(),
+                control_only: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!(can_adapter_access_queue(&scope_a, &q_own, true));
+        assert!(!can_adapter_access_queue(&scope_b, &q_own, false));
+        assert!(can_adapter_access_queue(&scope_a, &q_host, false));
+        assert!(!can_adapter_access_queue(&scope_a, &q_host, true));
+        assert!(!can_adapter_access_queue(&scope_a, &q_ctrl, false));
+    }
+
+    #[test]
+    fn loop_store_crud_run_log_rolloff_cursors_webhooks_nonces_and_flows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(dir.path()).unwrap();
+
+        // Native loops CRUD + pause_loops_for_owner_seat
+        let lp = store
+            .upsert_native_loop(&NativeLoopUpsertInput {
+                name: "agent:x3m:poller".into(),
+                kind: "adapter_poll".into(),
+                owner_seat_id: Some("pane-x3m".into()),
+                interval_ms: Some(5_000),
+                max_concurrency: Some(99), // clamped to 32
+                batch_size: Some(99),      // clamped to 50
+                source: LoopSourceConfig {
+                    adapter: Some("jira-poller".into()),
+                    ..Default::default()
+                },
+                action: LoopActionConfig {
+                    target_queue: Some("agent:x3m:inbox".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(lp.max_concurrency, 32);
+        assert_eq!(lp.batch_size, 50);
+        assert!(!lp.paused);
+
+        let paused_n = store.pause_loops_for_owner_seat("mv48v:w:t:px3m").unwrap();
+        assert_eq!(paused_n, 1);
+        assert!(store.get_native_loop("agent:x3m:poller").unwrap().paused);
+
+        // Run logs roll-off at 200 per loop
+        let base_ms = now_epoch_ms();
+        for i in 0..205 {
+            store
+                .record_loop_run_log(&NativeLoopRunLog {
+                    run_id: format!("r_{i:04}"),
+                    loop_name: lp.name.clone(),
+                    loop_id: lp.loop_id.clone(),
+                    kind: lp.kind.clone(),
+                    origin_machine_id: "m1".into(),
+                    started_at: now_rfc3339(),
+                    started_at_ms: base_ms + i,
+                    ended_at: now_rfc3339(),
+                    duration_ms: 12,
+                    outcome: "ok".into(),
+                    items_in: 1,
+                    items_out: 1,
+                    jobs_enqueued: 1,
+                    jobs_acked: 0,
+                    jobs_nacked: 0,
+                    error: None,
+                    summary: None,
+                })
+                .unwrap();
+        }
+        let logs = store
+            .list_loop_run_logs(Some("agent:x3m:poller"), 500)
+            .unwrap();
+        assert_eq!(logs.len(), MAX_LOOP_RUN_LOGS_PER_LOOP);
+        assert_eq!(logs[0].run_id, "r_0204");
+
+        // Adapter cursor upsert/get/reset + 32 KiB cap
+        let cur = store
+            .upsert_adapter_cursor(&AdapterCursorState {
+                adapter_name: "jira-poller".into(),
+                scope_key: "default".into(),
+                cursor: Some("cur_42".into()),
+                etag: Some("\"v1\"".into()),
+                checkpoint_data: json!({ "page": 3 }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cur.cursor.as_deref(), Some("cur_42"));
+        assert!(
+            store
+                .get_adapter_cursor("jira-poller", "default")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .upsert_adapter_cursor(&AdapterCursorState {
+                    adapter_name: "jira-poller".into(),
+                    scope_key: "default".into(),
+                    checkpoint_data: json!({ "big": "x".repeat(MAX_CURSOR_CHECKPOINT_BYTES + 64) }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(store.reset_adapter_cursor("jira-poller", "default").unwrap());
+        assert!(
+            store
+                .get_adapter_cursor("jira-poller", "default")
+                .unwrap()
+                .is_none()
+        );
+
+        // Webhook CRUD + slug validation + replay nonces
+        assert!(
+            store
+                .upsert_webhook(&WebhookUpsertInput {
+                    slug: "-bad-slug".into(),
+                    auth_mode: Some("none".into()),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .upsert_webhook(&WebhookUpsertInput {
+                    slug: "gh_events".into(),
+                    auth_mode: Some("hmac_sha256".into()),
+                    secret_name: None, // required when auth_mode != none
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        let wh = store
+            .upsert_webhook(&WebhookUpsertInput {
+                slug: "gh_events".into(),
+                auth_mode: Some("hmac_sha256".into()),
+                auth_format: Some("github".into()),
+                secret_name: Some("gh_hook".into()),
+                target_queue: Some("tickets".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(wh.slug, "gh_events");
+        assert!(
+            store
+                .check_and_record_webhook_nonce("gh_events", "delivery-1", 60)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .check_and_record_webhook_nonce("gh_events", "delivery-1", 60)
+                .unwrap(),
+            "replayed nonce must be rejected"
+        );
+
+        // Flow specs CRUD + version bump
+        let fl1 = store
+            .upsert_flow_spec(&FlowUpsertInput {
+                name: "triage-flow".into(),
+                manifest: json!({ "version": 1 }),
+                managed_queues: vec!["tickets".into()],
+                managed_webhooks: vec!["gh_events".into()],
+                managed_loops: vec!["agent:x3m:poller".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fl1.version, 1);
+        let fl2 = store
+            .upsert_flow_spec(&FlowUpsertInput {
+                name: "triage-flow".into(),
+                manifest: json!({ "version": 2 }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fl2.version, 2);
+        assert_eq!(fl2.flow_id, fl1.flow_id);
+        assert!(store.delete_flow_spec("triage-flow").unwrap());
+    }
+
+    #[test]
+    fn agent_msg_store_enqueue_idle_poll_deliver_ack_threads_and_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(dir.path()).unwrap();
+
+        // Enqueue idle-only message + immediate high-priority message
+        let (m_idle, dup1) = store
+            .enqueue_agent_message(
+                &AgentMessageEnqueueInput {
+                    from_seat: "pane-a1".into(),
+                    to_target: "mv48v:w:t:px3m".into(),
+                    correlation_id: Some("thr-1".into()),
+                    subject: Some("Review PR".into()),
+                    priority: Some(5),
+                    deliver_when_idle: true,
+                    idempotency_key: Some("idem-1".into()),
+                    text: "Please review PR #42 when idle".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert!(!dup1);
+        assert_eq!(m_idle.to_target_slug, "x3m");
+
+        // Idempotent duplicate returns existing message
+        let (m_dup, dup2) = store
+            .enqueue_agent_message(
+                &AgentMessageEnqueueInput {
+                    from_seat: "pane-a1".into(),
+                    to_target: "pane-x3m".into(),
+                    idempotency_key: Some("idem-1".into()),
+                    text: "duplicate".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert!(dup2);
+        assert_eq!(m_dup.msg_id, m_idle.msg_id);
+
+        // Reply message inherits thread correlation_id automatically
+        let (m_reply, _) = store
+            .enqueue_agent_message(
+                &AgentMessageEnqueueInput {
+                    from_seat: "pane-x3m".into(),
+                    to_target: "pane-a1".into(),
+                    reply_to: Some(m_idle.msg_id.clone()),
+                    priority: Some(20),
+                    text: "LGTM!".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(m_reply.correlation_id.as_deref(), Some("thr-1"));
+
+        // Poll when busy (is_idle=false) skips deliver_when_idle message
+        let busy_poll = store
+            .poll_pending_agent_messages_for_target(None, "pane-x3m", false, 10)
+            .unwrap();
+        assert!(busy_poll.is_empty());
+
+        // Poll when idle returns m_idle
+        let idle_poll = store
+            .poll_pending_agent_messages_for_target(None, "pane-x3m", true, 10)
+            .unwrap();
+        assert_eq!(idle_poll.len(), 1);
+        assert_eq!(idle_poll[0].msg_id, m_idle.msg_id);
+
+        // Deliver & Ack: wrong seat returns Forbidden; right seat succeeds
+        let delivered = store
+            .mark_agent_message_delivered(&m_idle.msg_id, Some(30_000))
+            .unwrap();
+        assert_eq!(delivered.status, "delivered");
+        assert_eq!(delivered.attempts, 1);
+
+        assert!(matches!(
+            store.ack_agent_message(&m_idle.msg_id, Some("pane-other"), None),
+            Err(StorageError::Forbidden(_))
+        ));
+        let acked = store
+            .ack_agent_message(
+                &m_idle.msg_id,
+                Some("pane-x3m"),
+                Some(json!({ "ok": true })),
+            )
+            .unwrap();
+        assert_eq!(acked.status, "acked");
+
+        // Thread query returns both messages in chronological order
+        let (thread_msgs, total) = store
+            .list_agent_messages(None, None, Some("thr-1"), None, 0, 10)
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(thread_msgs[0].msg_id, m_idle.msg_id);
+        assert_eq!(thread_msgs[1].msg_id, m_reply.msg_id);
+
+        // Expiring message + stale >72h terminal pruning
+        let (m_exp, _) = store
+            .enqueue_agent_message(
+                &AgentMessageEnqueueInput {
+                    from_seat: "pane-a1".into(),
+                    to_target: "pane-x3m".into(),
+                    ttl_ms: Some(1),
+                    text: "ephemeral".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        // Backdate acked message > 72h so maintenance prunes it across all 3 keyspaces
+        let mut stale = store.get_agent_message(&m_idle.msg_id).unwrap();
+        stale.updated_at = UtcDateTime::now()
+            .checked_add_days(-5)
+            .unwrap()
+            .to_rfc3339();
+        store
+            .agent_messages
+            .insert(&stale.msg_id, serde_json::to_vec(&stale).unwrap())
+            .unwrap();
+
+        let maint = store.maintain_automation_stores().unwrap();
+        assert_eq!(maint.agent_messages.expired, 1);
+        assert_eq!(maint.agent_messages.pruned_terminal, 1);
+        assert_eq!(store.get_agent_message(&m_exp.msg_id).unwrap().status, "expired");
+        assert!(store.get_agent_message(&m_idle.msg_id).is_err());
+
+        // Per-seat active limit (200) for adapter callers returns CapacityExceeded on 201st
+        for i in 0..MAX_ACTIVE_AGENT_MESSAGES_PER_SEAT {
+            store
+                .enqueue_agent_message(
+                    &AgentMessageEnqueueInput {
+                        from_seat: "pane-spammer".into(),
+                        to_target: "pane-x3m".into(),
+                        text: format!("msg {i}"),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            store.enqueue_agent_message(
+                &AgentMessageEnqueueInput {
+                    from_seat: "pane-spammer".into(),
+                    to_target: "pane-x3m".into(),
+                    text: "overflow".into(),
+                    ..Default::default()
+                },
+                true,
+            ),
+            Err(StorageError::CapacityExceeded(_))
+        ));
+
+        // Backward-compatibility: legacy JSON without any new fields deserializes cleanly
+        let legacy_q: WorkQueueConfig = serde_json::from_value(json!({
+            "name": "legacy-q",
+            "origin_machine_id": "m1",
+            "default_max_attempts": 5,
+            "default_visibility_timeout_ms": 30000,
+            "backoff_base_ms": 1000,
+            "backoff_max_ms": 300000,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(legacy_q.namespace, "host");
+        assert_eq!(legacy_q.completed_retention_ms, DEFAULT_COMPLETED_RETENTION_MS);
+        assert_eq!(legacy_q.idempotency_ttl_ms, DEFAULT_IDEMPOTENCY_TTL_MS);
+        assert!(!legacy_q.control_only);
+
+        let legacy_adp: ApiAdapterConfig = serde_json::from_value(json!({
+            "name": "legacy-adp",
+            "origin_machine_id": "m1",
+            "protocol": "rest",
+            "method": "GET",
+            "url": "https://api.example.com/v1",
+            "timeout_ms": 15000,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(legacy_adp.allow_adapter_invoke);
+        assert_eq!(legacy_adp.pagination.mode, "none");
+        assert!(legacy_adp.redirect.same_origin_only);
     }
 }

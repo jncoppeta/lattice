@@ -9,6 +9,7 @@
 		formatResetAt,
 		formatResetIn,
 		formatUpdatedAgo,
+		pickGlanceWindow,
 		problemMessage,
 		shownPercent,
 		shownText,
@@ -111,12 +112,17 @@
 		};
 	}
 
+	let visibleProviders = $derived.by(() => {
+		const hidden = latticeSettings.data.hiddenUsageProviders || [];
+		return (report?.providers ?? []).filter((p) => !hidden.includes(p.id) && !hidden.includes(p.key));
+	});
+
 	let installedWithoutUsage = $derived(
 		(report?.installed_harnesses ?? []).filter((h) => h.installed && !h.has_usage)
 	);
 
 	let hasReportData = $derived(
-		Boolean(report && (report.providers.length > 0 || report.installed_harnesses.length > 0))
+		Boolean(report && (visibleProviders.length > 0 || report.installed_harnesses.length > 0))
 	);
 
 	let updatedAgoText = $derived(formatUpdatedAgo(report?.server_time, now));
@@ -246,7 +252,7 @@
 				Checking installed harnesses &amp; usage…
 			</div>
 		{:else if loadError && !hasReportData}
-			<div class="border-t border-border-subtle px-3 py-3 text-[11px] {lattice.theme === 'light' ? 'text-amber-700' : 'text-amber-400'}">
+			<div class="border-t border-border-subtle px-3 py-3 text-[11px] text-status-warn">
 				{loadError}
 			</div>
 		{:else if report && report.providers.length === 0 && installedWithoutUsage.length === 0}
@@ -256,9 +262,13 @@
 		{/if}
 
 		<!-- Per-harness usage providers, cleanly separated by horizontal dividers -->
-		{#if report && report.providers.length > 0}
-			{#each report.providers as provider (provider.key)}
+		{#if report && visibleProviders.length > 0}
+			{#each visibleProviders as provider (provider.key)}
 				{@const prob = problemMessage(provider)}
+				{@const glanceWin = pickGlanceWindow(provider.windows, latticeSettings.data.usageGlance)}
+				{@const orderedWindows = glanceWin
+					? [glanceWin, ...provider.windows.filter((w) => w !== glanceWin)]
+					: provider.windows}
 				<section
 					aria-label={provider.account ? `${provider.name} · ${provider.account}` : provider.name}
 					data-usage-provider={provider.id}
@@ -288,9 +298,7 @@
 					{#if prob}
 						<p
 							class="m-0 text-[11px] leading-snug {provider.problem === 'expired' || provider.problem === 'failed'
-								? lattice.theme === 'light'
-									? 'text-amber-700'
-									: 'text-amber-400'
+								? 'text-status-warn'
 								: 'text-ink-dim'}"
 						>
 							{prob}
@@ -298,25 +306,24 @@
 					{/if}
 
 					<!-- Quota window rows (Session / Daily / Weekly / Monthly / model scopes) -->
-					{#if provider.windows.length > 0 || provider.credits || provider.resets}
+					{#if orderedWindows.length > 0 || provider.credits || provider.resets}
 						<div class="flex flex-col gap-2.5" data-usage-rows={provider.id}>
-							{#each provider.windows as win, idx (idx)}
+							{#each orderedWindows as win, idx (idx)}
 								{@const over = startedOver(win, now)}
 								{@const high = !over && win.used_percent >= HIGH_USAGE_PERCENT}
 								{@const fill = shownPercent(win, countMode, now)}
 								{@const label = windowLabel(win)}
 								{@const valueText = shownText(win, countMode, now)}
 								{@const resetIn = formatResetIn(win.resets_at, now)}
-								<div class="flex flex-col gap-1" data-usage-window={win.kind}>
+								{@const isGlance = glanceWin === win}
+								<div class="flex flex-col gap-1" data-usage-window={win.kind} data-usage-glance={isGlance ? 'true' : undefined}>
 									<div class="flex items-baseline justify-between gap-2 text-[11px]">
-										<span class="min-w-0 break-words text-ink-muted">{label}</span>
+										<span class="min-w-0 break-words {isGlance ? 'font-medium text-ink' : 'text-ink-muted'}">{label}</span>
 										<span
 											class="shrink-0 font-mono text-[11px] font-medium tabular-nums {over
 												? 'text-ink-dim'
 												: high
-													? lattice.theme === 'light'
-														? 'text-amber-700'
-														: 'text-amber-400'
+													? 'text-status-warn'
 													: 'text-ink'}"
 										>
 											{valueText}
@@ -335,9 +342,7 @@
 											class="h-full rounded-full transition-[width] duration-200 {over
 												? 'bg-ink-dim/40'
 												: high
-													? lattice.theme === 'light'
-														? 'bg-amber-600'
-														: 'bg-amber-400'
+													? 'bg-status-warn'
 													: 'bg-ink-muted'}"
 											style="width: {fill > 0 ? `max(4px, ${fill}%)` : '0%'};"
 										></div>
@@ -365,14 +370,14 @@
 										<span class="text-ink-muted">
 											{provider.credits.kind === 'spend' ? 'Usage credits' : 'Credits'}
 										</span>
-										<span class="font-mono text-[11px] font-medium tabular-nums {cHigh ? (lattice.theme === 'light' ? 'text-amber-700' : 'text-amber-400') : 'text-ink'}">
+										<span class="font-mono text-[11px] font-medium tabular-nums {cHigh ? 'text-status-warn' : 'text-ink'}">
 											{cText}
 										</span>
 									</div>
 									{#if cVal !== null}
 										<div class="h-1 w-full overflow-hidden rounded-full bg-border-strong">
 											<div
-												class="h-full rounded-full {cHigh ? (lattice.theme === 'light' ? 'bg-amber-600' : 'bg-amber-400') : 'bg-ink-muted'}"
+												class="h-full rounded-full {cHigh ? 'bg-status-warn' : 'bg-ink-muted'}"
 												style="width: {cVal > 0 ? `max(4px, ${cVal}%)` : '0%'};"
 											></div>
 										</div>

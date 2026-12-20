@@ -784,8 +784,20 @@ export function createWatchStore({
 		const maxTicksVal = max_ticks !== null && max_ticks !== undefined ? Math.max(1, Number(max_ticks) || 0) : null
 		const maxMissesVal = Math.max(1, Number(max_misses) || DEFAULT_MAX_MISSES)
 		if (stop_on_regex) {
-			// Validate regex up front
-			new RegExp(String(stop_on_regex), 'm')
+			const pat = String(stop_on_regex)
+			if (pat.length > 256) {
+				throw new Error('stop_on_regex exceeds 256-character limit')
+			}
+			// Reject nested quantifiers, alternations inside quantified groups, lookarounds, and backreferences (ReDoS)
+			if (
+				/\\[1-9]/.test(pat) ||
+				/\(\?[=!<]/.test(pat) ||
+				/\([^)]*[+*?{|][^)]*\)[+*?{]/.test(pat) ||
+				/\([^)]*\([^)]*\)[+*?{]/.test(pat)
+			) {
+				throw new Error('stop_on_regex rejected: unsafe backtracking / lookaround / backreference construct')
+			}
+			new RegExp(pat, 'm')
 		}
 		const cleanMode = String(mode || 'interval').toLowerCase() === 'on-idle' ? 'on-idle' : 'interval'
 		const cleanStepLoop = ['once', 'hold', 'cycle'].includes(String(step_loop || '').toLowerCase())
@@ -1224,13 +1236,18 @@ export function createWatchStore({
 	}
 
 	function readLogs(watchId, { lines = 50 } = {}) {
-		if (!watches.has(watchId) && (!eventsDir || !fs.existsSync(path.join(eventsDir, `${watchId}.jsonl`)))) {
+		if (!validWatchId(watchId)) {
+			throw new Error(`invalid watch id: ${watchId}`)
+		}
+		const safeFp = eventsDir ? path.resolve(eventsDir, `${watchId}.jsonl`) : null
+		if (safeFp && !safeFp.startsWith(`${path.resolve(eventsDir)}${path.sep}`)) {
+			throw new Error(`invalid watch id: ${watchId}`)
+		}
+		if (!watches.has(watchId) && (!safeFp || !fs.existsSync(safeFp))) {
 			throw new Error(`watch not found: ${watchId}`)
 		}
-		if (!eventsDir) return []
-		const fp = path.join(eventsDir, `${watchId}.jsonl`)
-		if (!fs.existsSync(fp)) return []
-		const rawLines = fs.readFileSync(fp, 'utf8').trim().split('\n').filter(Boolean)
+		if (!safeFp || !fs.existsSync(safeFp)) return []
+		const rawLines = fs.readFileSync(safeFp, 'utf8').trim().split('\n').filter(Boolean)
 		const sliced = lines > 0 ? rawLines.slice(-lines) : rawLines
 		return sliced.map((l) => {
 			try {

@@ -284,6 +284,7 @@ export interface TouchScrollOptions {
 	sendInput: (data: string) => void;
 	isActive: () => boolean;
 	getProgram?: () => string;
+	onScrollSteps?: (route: TouchScrollRoute, steps: number) => void;
 }
 
 export interface TouchScrollController {
@@ -370,6 +371,7 @@ export function attachTerminalTouchScroll(
 		if (steps === 0) return;
 		if (route === 'buffer') {
 			term.scrollLines(steps);
+			opts.onScrollSteps?.(route, steps);
 			return;
 		}
 		const col = touchCol;
@@ -386,6 +388,7 @@ export function attachTerminalTouchScroll(
 						const seq = dir < 0 ? (appCursor ? '\x1bOA' : '\x1b[A') : appCursor ? '\x1bOB' : '\x1b[B';
 						opts.sendInput(seq);
 					}
+					opts.onScrollSteps?.(route, dir);
 				}
 			},
 			immediateFirst

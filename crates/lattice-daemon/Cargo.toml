@@ -8,6 +8,7 @@ description = "Lattice daemon library. It ships only inside the `lattice` binary
 
 [dependencies]
 clap.workspace = true
+jsonschema.workspace = true
 lattice-adapters.workspace = true
 lattice-core.workspace = true
 lattice-ipc.workspace = true
@@ -15,10 +16,14 @@ lattice-pty.workspace = true
 lattice-runtime.workspace = true
 lattice-storage.workspace = true
 libc.workspace = true
+rustls.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
