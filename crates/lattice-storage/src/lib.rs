@@ -13,7 +13,6 @@ pub mod vault_store;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -339,7 +338,13 @@ fn settings_file_stamp(path: &Path) -> SettingsFileStamp {
             exists: true,
             mtime: meta.modified().ok(),
             len: meta.len(),
-            ino: meta.ino(),
+            #[cfg(unix)]
+            ino: {
+                use std::os::unix::fs::MetadataExt;
+                meta.ino()
+            },
+            #[cfg(not(unix))]
+            ino: 0,
         },
         Err(_) => SettingsFileStamp {
             exists: false,
@@ -572,8 +577,8 @@ impl Storage {
         let runs_dir = data_dir.join("runs");
         fs::create_dir_all(&state_dir)?;
         fs::create_dir_all(&runs_dir)?;
-        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))?;
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))?;
+        lattice_core::platform::set_private_dir_perms(&data_dir)?;
+        lattice_core::platform::set_private_dir_perms(&state_dir)?;
 
         let db_dir = state_dir.join("lattice.fjall");
         let canon_key = fs::canonicalize(&state_dir)
@@ -610,7 +615,7 @@ impl Storage {
                 None => return Err(StorageError::Engine(last_err.unwrap_or(fjall::Error::Locked))),
             }
         };
-        let _ = fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o700));
+        let _ = lattice_core::platform::set_private_dir_perms(&db_dir);
 
         let open_ks = |name: &str| db.keyspace(name, KeyspaceCreateOptions::default);
         let meta = open_ks("meta")?;
@@ -786,25 +791,8 @@ impl Storage {
             "memories_hot": memory::list_memories_by_tier_ks(&self.memories_hot, &self.memories_cold, None, None, None, Some("hot"), usize::MAX)?,
             "memories_cold": memory::list_memories_by_tier_ks(&self.memories_hot, &self.memories_cold, None, None, None, Some("cold"), usize::MAX)?,
         });
-        let tmp = dest.with_file_name(format!(
-            ".{}.tmp.{}",
-            dest.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("backup"),
-            Uuid::new_v4().simple()
-        ));
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(&snapshot_doc)?)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, dest)?;
-        fs::set_permissions(dest, fs::Permissions::from_mode(0o600))?;
+        let bytes = serde_json::to_vec_pretty(&snapshot_doc)?;
+        lattice_core::platform::write_private_atomic(dest, &bytes)?;
         Ok(())
     }
 
@@ -1754,15 +1742,18 @@ impl Storage {
         let tmp_path = tmp_dir.join(format!("{artifact_id}.tmp"));
         let final_path = artifacts_dir.join(name);
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
+            let mut f = lattice_core::platform::open_private_new(&tmp_path)?;
             f.write_all(bytes)?;
             f.sync_all()?;
         }
+        #[cfg(windows)]
+        {
+            if fs::rename(&tmp_path, &final_path).is_err() {
+                let _ = fs::remove_file(&final_path);
+                fs::rename(&tmp_path, &final_path)?;
+            }
+        }
+        #[cfg(not(windows))]
         fs::rename(&tmp_path, &final_path)?;
 
         let digest = sha256_hex(bytes);
@@ -3177,22 +3168,8 @@ impl Storage {
             }
         }
         let path = self.data_dir.join("settings.json");
-        let tmp = self
-            .data_dir
-            .join(format!(".settings.json.tmp.{}", Uuid::new_v4().simple()));
         let bytes = serde_json::to_vec_pretty(&current)?;
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, &path)?;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        lattice_core::platform::write_private_atomic(&path, &bytes)?;
         *self._guard.settings_cache.lock().unwrap() = None;
         Ok(current)
     }
@@ -3611,6 +3588,10 @@ impl Storage {
                     }
                 }
             }
+        }
+        #[cfg(not(unix))]
+        if let Some(h) = lattice_core::system_hostname() {
+            return h;
         }
         if let Ok(h) = std::fs::read_to_string("/etc/hostname")
             && !h.trim().is_empty()

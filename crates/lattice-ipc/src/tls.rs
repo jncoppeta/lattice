@@ -23,20 +23,9 @@ pub fn default_tls_dir() -> PathBuf {
     {
         return PathBuf::from(v.trim());
     }
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg.trim()).join("lattice").join("tls");
-    }
-    if let Ok(home) = env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home.trim())
-            .join(".config")
-            .join("lattice")
-            .join("tls");
-    }
-    PathBuf::from(".lattice-tls")
+    lattice_core::platform::config_dir()
+        .join("lattice")
+        .join("tls")
 }
 
 /// Discovery manifest written atomically (`0o600`) to `<runtime_dir>/mtls.json`.

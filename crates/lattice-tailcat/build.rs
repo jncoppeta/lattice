@@ -38,6 +38,12 @@ fn main() {
         .env("GOARCH", goarch)
         .env("GOPROXY", "https://proxy.golang.org,direct");
 
+    if target_os == "windows" && env::consts::OS != "windows" {
+        if env::var("CC").is_err() {
+            cmd.env("CC", "x86_64-w64-mingw32-gcc");
+        }
+    }
+
     if target_os == "macos" {
         let apple_arch = match target_arch.as_str() {
             "aarch64" => Some("arm64"),
@@ -95,6 +101,25 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=Security");
             println!("cargo:rustc-link-lib=framework=SystemConfiguration");
             println!("cargo:rustc-link-lib=dylib=resolv");
+        }
+        "windows" => {
+            for lib in [
+                "ws2_32",
+                "iphlpapi",
+                "ntdll",
+                "userenv",
+                "winmm",
+                "crypt32",
+                "secur32",
+                "bcrypt",
+                "ole32",
+                "advapi32",
+                "dnsapi",
+                "shell32",
+                "rpcrt4",
+            ] {
+                println!("cargo:rustc-link-lib=dylib={lib}");
+            }
         }
         _ => {}
     }

@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub mod domain;
+pub mod platform;
 pub mod sha256;
 pub mod terminal;
 pub mod utc;
@@ -42,6 +43,15 @@ pub fn system_hostname() -> Option<String> {
     static CACHED: OnceLock<Option<String>> = OnceLock::new();
     CACHED
         .get_or_init(|| {
+            #[cfg(windows)]
+            {
+                if let Ok(name) = std::env::var("COMPUTERNAME") {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
             if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
@@ -64,28 +74,44 @@ pub fn system_hostname() -> Option<String> {
         .clone()
 }
 
-/// Returns a portable path to `bash` (checking `/bin/bash`, `/usr/bin/bash`,
-/// `/opt/homebrew/bin/bash`, `/usr/local/bin/bash`, falling back to `"/bin/sh"`).
+/// Returns a portable path to `bash` on Unix, or `cmd.exe` / Git Bash on Windows.
 pub fn default_bash_path() -> &'static str {
     static CACHED: OnceLock<&'static str> = OnceLock::new();
     CACHED.get_or_init(|| {
-        const CANDIDATES: &[&str] = &[
-            "/bin/bash",
-            "/usr/bin/bash",
-            "/opt/homebrew/bin/bash",
-            "/usr/local/bin/bash",
-        ];
-        for &candidate in CANDIDATES {
-            if is_executable_file(Path::new(candidate)) {
-                return candidate;
+        #[cfg(windows)]
+        {
+            const WIN_CANDIDATES: &[&str] = &[
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+                r"C:\Windows\System32\cmd.exe",
+            ];
+            for &candidate in WIN_CANDIDATES {
+                if is_executable_file(Path::new(candidate)) {
+                    return candidate;
+                }
             }
+            "cmd.exe"
         }
-        "/bin/sh"
+        #[cfg(not(windows))]
+        {
+            const CANDIDATES: &[&str] = &[
+                "/bin/bash",
+                "/usr/bin/bash",
+                "/opt/homebrew/bin/bash",
+                "/usr/local/bin/bash",
+            ];
+            for &candidate in CANDIDATES {
+                if is_executable_file(Path::new(candidate)) {
+                    return candidate;
+                }
+            }
+            "/bin/sh"
+        }
     })
 }
 
-/// Returns the user's preferred interactive shell (`$SHELL` if executable ->
-/// `/bin/zsh` on macOS or `/bin/bash` -> `/bin/sh`).
+/// Returns the user's preferred interactive shell (`$SHELL` -> `/bin/zsh` on macOS or
+/// `/bin/bash` -> `/bin/sh` on Unix; `pwsh.exe` -> `powershell.exe` -> `%COMSPEC%` on Windows).
 pub fn default_shell_path() -> String {
     if let Ok(shell) = std::env::var("SHELL") {
         let trimmed = shell.trim();
@@ -93,13 +119,34 @@ pub fn default_shell_path() -> String {
             return trimmed.to_string();
         }
     }
+    #[cfg(windows)]
+    {
+        for candidate in [
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ] {
+            if is_executable_file(Path::new(candidate)) {
+                return candidate.to_string();
+            }
+        }
+        if let Ok(comspec) = std::env::var("COMSPEC") {
+            let trimmed = comspec.trim();
+            if !trimmed.is_empty() && is_executable_file(Path::new(trimmed)) {
+                return trimmed.to_string();
+            }
+        }
+        return "powershell.exe".to_string();
+    }
     #[cfg(target_os = "macos")]
     {
         if is_executable_file(Path::new("/bin/zsh")) {
             return "/bin/zsh".to_string();
         }
     }
-    default_bash_path().to_string()
+    #[cfg(not(windows))]
+    {
+        default_bash_path().to_string()
+    }
 }
 
 #[cfg(test)]
@@ -109,18 +156,25 @@ mod tests {
     #[test]
     fn default_bash_path_resolves_to_existing_shell() {
         let bash = default_bash_path();
-        assert!(
-            matches!(
-                bash,
-                "/bin/bash"
-                    | "/usr/bin/bash"
-                    | "/opt/homebrew/bin/bash"
-                    | "/usr/local/bin/bash"
-                    | "/bin/sh"
-            ),
-            "unexpected bash path: {bash}"
-        );
-        assert!(Path::new(bash).exists());
+        #[cfg(unix)]
+        {
+            assert!(
+                matches!(
+                    bash,
+                    "/bin/bash"
+                        | "/usr/bin/bash"
+                        | "/opt/homebrew/bin/bash"
+                        | "/usr/local/bin/bash"
+                        | "/bin/sh"
+                ),
+                "unexpected bash path: {bash}"
+            );
+            assert!(Path::new(bash).exists());
+        }
+        #[cfg(windows)]
+        {
+            assert!(!bash.is_empty());
+        }
     }
 
     #[test]

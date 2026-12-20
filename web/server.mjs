@@ -122,6 +122,7 @@ import {
 	resolveMtlsPolicy,
 	storePeerCertBundle,
 	testMtlsHandshake,
+	updateLocalEndpoints,
 	validatePeerCertBundle
 } from './tls-config.mjs'
 
@@ -8958,6 +8959,12 @@ if (!noListen) {
 			} catch {
 				/* ignore */
 			}
+		}
+	} else if (process.platform === 'win32') {
+		try {
+			updateLocalEndpoints(defaultRuntimeDir(), { web_port: Number(port) || 0 })
+		} catch {
+			/* ignore */
 		}
 	} else if (effectiveWebSocketPath && !isUnixSocketPathTooLong(effectiveWebSocketPath)) {
 		try {

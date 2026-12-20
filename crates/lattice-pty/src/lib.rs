@@ -1,8 +1,12 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,13 +25,16 @@ use lattice_core::terminal::{
 };
 use lattice_ipc::{
     PtyFrame, PtyFrameType, encode_row_binary, encode_screen_diff_binary,
-    encode_screen_snapshot_binary, verify_same_user_peer,
+    encode_screen_snapshot_binary,
 };
+#[cfg(unix)]
+use lattice_ipc::verify_same_user_peer;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, watch};
 
@@ -1314,22 +1321,30 @@ fn terminate_pty_process(pid: u32) {
     if pid <= 1 {
         return;
     }
-    let Ok(raw_pid) = i32::try_from(pid) else {
-        return;
-    };
-    unsafe {
-        // Send SIGHUP + SIGTERM to the PTY process group first so child processes holding
-        // the slave PTY fd (especially on macOS/BSD) terminate and release the master fd for EOF.
-        for sig in [libc::SIGHUP, libc::SIGTERM] {
-            if libc::kill(-raw_pid, sig) != 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                libc::kill(raw_pid, sig);
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return;
+        };
+        unsafe {
+            // Send SIGHUP + SIGTERM to the PTY process group first so child processes holding
+            // the slave PTY fd (especially on macOS/BSD) terminate and release the master fd for EOF.
+            for sig in [libc::SIGHUP, libc::SIGTERM] {
+                if libc::kill(-raw_pid, sig) != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    libc::kill(raw_pid, sig);
+                }
             }
         }
     }
+    #[cfg(not(unix))]
+    {
+        let _ = lattice_core::platform::terminate_pid(pid, true);
+    }
 }
 
+#[cfg(unix)]
 pub fn spawn_pty_socket_server(
     runtime_dir: &Path,
     control_token: String,
@@ -1374,6 +1389,47 @@ pub fn spawn_pty_socket_server(
         }
         let _ = fs::remove_file(cleanup);
     }))
+}
+
+/// Spawns a token-authenticated loopback TCP PTY binary stream server (used on Windows
+/// where Unix domain sockets are unavailable).
+pub fn spawn_pty_tcp_server(
+    control_token: String,
+    pty_manager: PtyManager,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(u16, tokio::task::JoinHandle<()>), std::io::Error> {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    std_listener.set_nonblocking(true)?;
+    let port = std_listener.local_addr()?.port();
+    let listener = tokio::net::TcpListener::from_std(std_listener)?;
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        let _ = stream.set_nodelay(true);
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let tok = control_token.clone();
+                        let mgr = pty_manager.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = handle_pty_client_io(stream, tok, mgr).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+    Ok((port, handle))
 }
 
 fn encode_cert_der_to_pem(der: &[u8]) -> String {
@@ -1898,8 +1954,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use tokio::net::UnixStream;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn pty_attach_detach_reattach_without_interrupting_process() {
         let tmp = tempfile::tempdir().unwrap();

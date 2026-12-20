@@ -344,7 +344,8 @@ impl ExecutionEngine {
                 }
             }
             if !path_parts.is_empty() {
-                env_map.insert("PATH".to_string(), path_parts.join(":"));
+                let sep = if cfg!(windows) { ";" } else { ":" };
+                env_map.insert("PATH".to_string(), path_parts.join(sep));
             }
             for (k, v) in pty_cmd.env_set {
                 env_map.insert(k, v);
@@ -1790,7 +1791,8 @@ impl ExecutionEngine {
                     let new_path = if cur_path.is_empty() {
                         dir.display().to_string()
                     } else {
-                        format!("{}:{cur_path}", dir.display())
+                        let sep = if cfg!(windows) { ";" } else { ":" };
+                        format!("{}{sep}{cur_path}", dir.display())
                     };
                     step_extra_env.insert("PATH".to_string(), new_path);
                 }
@@ -2691,7 +2693,6 @@ impl ExecutionEngine {
                             && !file_name.bytes().any(|b| b < 0x20 || b == 0x7f);
                         let read_safe_artifact = |p: &Path| -> Option<Vec<u8>> {
                             use std::io::Read;
-                            use std::os::unix::fs::OpenOptionsExt;
                             let meta = fs::symlink_metadata(p).ok()?;
                             if meta.file_type().is_symlink()
                                 || !meta.is_file()
@@ -2699,11 +2700,7 @@ impl ExecutionEngine {
                             {
                                 return None;
                             }
-                            let f = fs::OpenOptions::new()
-                                .read(true)
-                                .custom_flags(libc::O_NOFOLLOW)
-                                .open(p)
-                                .ok()?;
+                            let f = lattice_core::platform::open_read_no_follow(p).ok()?;
                             let mut buf = Vec::new();
                             let mut limited = f.take(MAX_ARTIFACT_BYTES + 1);
                             limited.read_to_end(&mut buf).ok()?;

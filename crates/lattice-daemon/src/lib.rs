@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,13 +26,20 @@ use lattice_ipc::tls::{
     remove_mtls_discovery, write_mtls_discovery,
 };
 use lattice_ipc::x509::{CertMeta, CertRole, inspect_cert_pem, validate_mtls_bundle};
+#[cfg(not(unix))]
+use lattice_ipc::{LocalEndpointsDiscovery, write_local_endpoints};
+#[cfg(unix)]
+use lattice_ipc::verify_same_user_peer;
 use lattice_ipc::{
     ERR_BUNDLE_VALIDATION_FAILED, ERR_CONFLICT, ERR_FORBIDDEN_SCOPE, ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND, ERR_NOT_FOUND, ERR_PARSE, ERR_PAYLOAD_TOO_LARGE, ERR_SEAT_TOKEN_REVOKED,
     ERR_UNAUTHENTICATED, ERR_VERSION_IMMUTABLE, MAX_JSONRPC_LINE_BYTES, jsonrpc_err, jsonrpc_ok,
-    verify_same_user_peer,
 };
-use lattice_pty::{PtyManager, PtySpawnSpec, spawn_pty_socket_server, spawn_pty_tls_server};
+#[cfg(unix)]
+use lattice_pty::spawn_pty_socket_server;
+#[cfg(not(unix))]
+use lattice_pty::spawn_pty_tcp_server;
+use lattice_pty::{PtyManager, PtySpawnSpec, spawn_pty_tls_server};
 use lattice_runtime::{
     AdapterInvokeRequest, EvalError, EvalLoopStartRequest, EvalRunner, EvaluatorSpec,
     ExecutionEngine, FederationClient, GuardrailDecision, LoopRuntimeContext,
@@ -66,7 +74,9 @@ pub mod trace_bridge;
 pub mod updater;
 pub mod webhook_server;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
@@ -671,8 +681,7 @@ impl RunningDaemon {
         disable_webhooks: bool,
         tui_only: bool,
     ) -> Result<(Self, Option<PendingWebhookBind>), Box<dyn std::error::Error>> {
-        fs::create_dir_all(runtime_dir)?;
-        fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700))?;
+        lattice_core::platform::ensure_private_dir(runtime_dir)?;
 
         let store = Storage::open(data_dir)?;
         let _unacked = store.recover_unacked_outbox_count()?;
@@ -697,39 +706,21 @@ impl RunningDaemon {
         let control_token = sha256_hex(token_seed.as_bytes());
 
         let token_path = runtime_dir.join("control.token");
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let tmp = runtime_dir.join(format!(".control.token.tmp.{}", Uuid::new_v4().simple()));
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(format!("{control_token}\n").as_bytes())?;
-            f.sync_all()?;
-            fs::rename(&tmp, &token_path)?;
-            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600))?;
-        }
+        lattice_core::platform::write_private_atomic(
+            &token_path,
+            format!("{control_token}\n").as_bytes(),
+        )?;
 
         let pid_path = runtime_dir.join("daemon.pid");
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let tmp = runtime_dir.join(format!(".daemon.pid.tmp.{}", Uuid::new_v4().simple()));
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(format!("{}\n", std::process::id()).as_bytes())?;
-            f.sync_all()?;
-            fs::rename(&tmp, &pid_path)?;
-            fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o600))?;
-        }
+        lattice_core::platform::write_private_atomic(
+            &pid_path,
+            format!("{}\n", std::process::id()).as_bytes(),
+        )?;
 
         let sock_path = runtime_dir.join("control.sock");
+        #[cfg(unix)]
         let pty_sock_path = runtime_dir.join("pty.sock");
+        #[cfg(unix)]
         let unix_listener = if effective_mtls.required {
             // Strict mTLS-only mode: remove any stale Unix sockets and do NOT bind them.
             remove_path_no_symlink(&sock_path);
@@ -742,6 +733,16 @@ impl RunningDaemon {
             let l = UnixListener::bind(&sock_path)?;
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
             Some(l)
+        };
+        #[cfg(not(unix))]
+        let local_tcp_listener = if effective_mtls.required {
+            remove_path_no_symlink(&runtime_dir.join("endpoints.json"));
+            None
+        } else {
+            let std_l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            std_l.set_nonblocking(true)?;
+            let port = std_l.local_addr()?.port();
+            Some((TcpListener::from_std(std_l)?, port))
         };
 
         let store_arc = Arc::new(Mutex::new(store));
@@ -815,6 +816,7 @@ impl RunningDaemon {
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        #[cfg(unix)]
         let pty_task = if effective_mtls.required {
             None
         } else {
@@ -824,6 +826,27 @@ impl RunningDaemon {
                 pty.clone(),
                 shutdown_rx.clone(),
             )?)
+        };
+        #[cfg(not(unix))]
+        let pty_task = if let Some((_, ctrl_port)) = local_tcp_listener.as_ref() {
+            let (pty_port, handle) = spawn_pty_tcp_server(
+                control_token.clone(),
+                pty.clone(),
+                shutdown_rx.clone(),
+            )?;
+            write_local_endpoints(
+                runtime_dir,
+                &LocalEndpointsDiscovery {
+                    control_port: *ctrl_port,
+                    pty_port,
+                    bus_port: 0,
+                    web_port: 0,
+                    pid: std::process::id(),
+                },
+            )?;
+            Some(handle)
+        } else {
+            None
         };
 
         let mut control_tls_task = None;
@@ -877,7 +900,10 @@ impl RunningDaemon {
             let tls_rt_cleanup = runtime_dir.to_path_buf();
             let tls_pid_cleanup = pid_path.clone();
             let remove_pid_here = effective_mtls.required;
+            #[cfg(unix)]
             let my_uid = unsafe { libc::geteuid() };
+            #[cfg(not(unix))]
+            let my_uid = 0u32;
 
             control_tls_task = Some(tokio::spawn(async move {
                 loop {
@@ -1067,6 +1093,7 @@ impl RunningDaemon {
         });
 
         let mut cap_shutdown = shutdown_rx.clone();
+        #[cfg(unix)]
         let control_task = if let Some(listener) = unix_listener {
             let mut unix_shutdown_rx = shutdown_rx.clone();
             let control_conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
@@ -1094,6 +1121,48 @@ impl RunningDaemon {
                     }
                 }
                 let _ = fs::remove_file(sock_cleanup);
+                let _ = fs::remove_file(pid_cleanup);
+            }))
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let control_task = if let Some((listener, _)) = local_tcp_listener {
+            let mut tcp_shutdown_rx = shutdown_rx.clone();
+            let control_conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
+            let ep_cleanup = runtime_dir.join("endpoints.json");
+            let _ = sock_cleanup;
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tcp_shutdown_rx.changed() => {
+                            if *tcp_shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accepted = listener.accept() => {
+                            if let Ok((stream, _)) = accepted {
+                                let _ = stream.set_nodelay(true);
+                                let Ok(permit) = control_conn_sem.clone().try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                let st = loop_state.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    handle_control_client_io(
+                                        stream,
+                                        0,
+                                        TransportProvenance::LoopbackToken,
+                                        st,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_file(ep_cleanup);
                 let _ = fs::remove_file(pid_cleanup);
             }))
         } else {
@@ -1468,10 +1537,18 @@ pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std
         }
     }
 
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = sigterm.recv() => {}
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 
     if let Some(mut tc) = managed_tailcat {
@@ -1596,6 +1673,8 @@ const ALLOWED_SETTINGS_KEYS: &[&str] = &[
 pub enum TransportProvenance {
     /// Local Unix domain socket connection verified to share the daemon's UID.
     UnixSameUid(u32),
+    /// Local loopback TCP connection (Windows non-mTLS local IPC) authenticated via user-private `control.token`.
+    LoopbackToken,
     /// Loopback TLS 1.3 mTLS connection presenting a verified local CLI/TUI client certificate.
     LoopbackMtlsCli(String),
     /// Loopback TLS 1.3 mTLS connection presenting a verified local Web UI / Hub certificate.
@@ -1677,6 +1756,7 @@ fn classify_mtls_provenance(is_loopback: bool, peer_cert_der: Option<&[u8]>) -> 
     }
 }
 
+#[cfg(unix)]
 async fn handle_connection(stream: UnixStream, state: DaemonState) {
     let peer_uid = match verify_same_user_peer(&stream) {
         Ok(uid) => uid,
@@ -1810,7 +1890,9 @@ pub fn is_local_cli_control(
     }
     if !matches!(
         provenance,
-        TransportProvenance::UnixSameUid(_) | TransportProvenance::LoopbackMtlsCli(_)
+        TransportProvenance::UnixSameUid(_)
+            | TransportProvenance::LoopbackToken
+            | TransportProvenance::LoopbackMtlsCli(_)
     ) {
         return false;
     }
@@ -3774,7 +3856,10 @@ async fn dispatch(
                 Ok(c) => c,
                 Err(e) => return jsonrpc_err(id, -32603, e, None),
             };
-            let mut env_map = HashMap::from([("SHELL".to_string(), "/usr/bin/bash".to_string())]);
+            let mut env_map = HashMap::from([(
+                "SHELL".to_string(),
+                lattice_core::default_shell_path().to_string(),
+            )]);
             if is_coordinator {
                 env_map.insert("LATTICE_ENV".to_string(), "1".to_string());
                 env_map.insert("LATTICE_ROLE".to_string(), "coordinator".to_string());
@@ -3785,13 +3870,12 @@ async fn dispatch(
                 if let Ok(exe) = std::env::current_exe()
                     && let Some(dir) = exe.parent()
                 {
-                    let cur_path = std::env::var("PATH").unwrap_or_default();
-                    let new_path = if cur_path.is_empty() {
-                        dir.display().to_string()
-                    } else {
-                        format!("{}:{cur_path}", dir.display())
-                    };
-                    env_map.insert("PATH".to_string(), new_path);
+                    let cur = std::env::var_os("PATH");
+                    let new_path = lattice_core::platform::prepend_to_path_env(
+                        &[dir.to_path_buf()],
+                        cur.as_deref(),
+                    );
+                    env_map.insert("PATH".to_string(), new_path.to_string_lossy().into_owned());
                 }
             }
             for (k, v) in pty_cmd.env_set {
@@ -11721,7 +11805,18 @@ fn pid_runs_harness(pid: u32, harness_name: &str) -> bool {
     false
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "windows")]
+fn pid_runs_harness(pid: u32, harness_name: &str) -> bool {
+    let needle = harness_name.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    lattice_core::platform::descendant_process_names(pid)
+        .into_iter()
+        .any(|name| name.to_ascii_lowercase().contains(&needle))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn pid_runs_harness(_pid: u32, _harness_name: &str) -> bool {
     false
 }
@@ -12396,17 +12491,20 @@ mod tests {
         assert!(!updater::is_semver_newer("0.0.9", "0.1.0"));
 
         // Verify atomic rollback helper restores previous executable cleanly
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let live_bin = bin_dir.join("lattice");
-        let bak_bin = updater::backup_path_for(&live_bin);
-        fs::write(&live_bin, "#!/bin/sh\necho broken\nexit 1\n").unwrap();
-        fs::write(&bak_bin, "#!/bin/sh\necho 'lattice 0.1.0'\n").unwrap();
-        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&bak_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let rb = updater::rollback_binary(Some(&live_bin), false).unwrap();
-        assert!(rb.contains("rolled back"));
-        assert!(fs::read_to_string(&live_bin).unwrap().contains("lattice 0.1.0"));
+        #[cfg(unix)]
+        {
+            let bin_dir = tmp.path().join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let live_bin = bin_dir.join("lattice");
+            let bak_bin = updater::backup_path_for(&live_bin);
+            fs::write(&live_bin, "#!/bin/sh\necho broken\nexit 1\n").unwrap();
+            fs::write(&bak_bin, "#!/bin/sh\necho 'lattice 0.1.0'\n").unwrap();
+            fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&bak_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let rb = updater::rollback_binary(Some(&live_bin), false).unwrap();
+            assert!(rb.contains("rolled back"));
+            assert!(fs::read_to_string(&live_bin).unwrap().contains("lattice 0.1.0"));
+        }
 
         drop(cli);
         daemon.shutdown().await;
@@ -15146,16 +15244,19 @@ loops:
                 "expected denylist rejection for {denied}"
             );
         }
-        let sym_to_etc = tmp.path().join("etc_link");
-        std::os::unix::fs::symlink("/etc", &sym_to_etc).unwrap();
-        assert!(
-            validate_control_file_watch_paths(
-                &[sym_to_etc.join("nonexistent_future_file").display().to_string()],
-                &data_dir
-            )
-            .is_err(),
-            "non-existent file under symlinked /etc parent must be rejected"
-        );
+        #[cfg(unix)]
+        {
+            let sym_to_etc = tmp.path().join("etc_link");
+            std::os::unix::fs::symlink("/etc", &sym_to_etc).unwrap();
+            assert!(
+                validate_control_file_watch_paths(
+                    &[sym_to_etc.join("nonexistent_future_file").display().to_string()],
+                    &data_dir
+                )
+                .is_err(),
+                "non-existent file under symlinked /etc parent must be rejected"
+            );
+        }
 
         // 5. macOS ps parser handles arbitrary whitespace padding
         let (p, pp, cmd) = parse_ps_pid_ppid_cmd("  1024   512 /opt/homebrew/bin/opencode run").unwrap();

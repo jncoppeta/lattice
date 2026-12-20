@@ -3492,18 +3492,24 @@ async fn post_otlp_json(
 pub const TRACE_HARNESSES: &[&str] = &["claude", "codex", "opencode", "agy", "grok", "cursor-agent"];
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    lattice_core::platform::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn lattice_bin_quoted() -> String {
     let bin = std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "lattice".to_string());
-    let escaped = bin.replace('\'', "'\\''");
-    format!("'{escaped}'")
+        .unwrap_or_else(|| lattice_core::platform::executable_name("lattice"));
+    #[cfg(windows)]
+    {
+        let escaped = bin.replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+    #[cfg(not(windows))]
+    {
+        let escaped = bin.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    }
 }
 
 fn read_json_object(path: &Path) -> Value {
@@ -3515,38 +3521,12 @@ fn read_json_object(path: &Path) -> Value {
 }
 
 fn write_bytes_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
         return Err(format!("refusing to overwrite symlink '{}'", path.display()));
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("invalid path '{}'", path.display()))?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("config");
-    let tmp = parent.join(format!(".{fname}.tmp.{}", uuid::Uuid::new_v4().simple()));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
-    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    drop(f);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })?;
-    Ok(())
+    lattice_core::platform::write_private_atomic(path, bytes).map_err(|e| e.to_string())
 }
 
 fn write_json_atomic(path: &Path, val: &Value) -> Result<(), String> {

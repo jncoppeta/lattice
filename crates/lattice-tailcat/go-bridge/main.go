@@ -1181,11 +1181,10 @@ func lattice_tc_forward(addrC *C.char, bindC *C.char, specsCSVC *C.char, errOut 
 		return fresh, true
 	}
 
-	// SIGUSR1 triggers non-destructive liveness verification + direct-path
+	// SIGUSR1 (Unix) triggers non-destructive liveness verification + direct-path
 	// discovery, falling back to a fresh client ONLY if the live tunnel is dead.
-	wakeCh := make(chan os.Signal, 2)
-	signal.Notify(wakeCh, syscall.SIGUSR1)
-	defer signal.Stop(wakeCh)
+	wakeCh, stopWake := registerWakeSignal()
+	defer stopWake()
 
 	var listeners []net.Listener
 	var wg sync.WaitGroup

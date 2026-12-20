@@ -271,38 +271,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if pid <= 1 {
                 return Err(format!("refusing to signal invalid daemon pid={pid}").into());
             }
-            #[cfg(target_os = "linux")]
-            if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm"))
-                && !comm.trim().starts_with("lattice")
-            {
-                return Err(format!(
-                    "refusing to signal pid={pid} (process '{}' is not lattice)",
-                    comm.trim()
-                )
-                .into());
-            }
-            #[cfg(target_os = "macos")]
-            if let Ok(out) = std::process::Command::new("ps")
-                .args(["-o", "comm=", "-p", &pid.to_string()])
-                .output()
-                && out.status.success()
-            {
-                let comm = String::from_utf8_lossy(&out.stdout);
-                let trimmed = comm.trim();
-                let base = std::path::Path::new(trimmed)
+            if let Some(comm) = lattice_core::platform::process_image_name(pid as u32) {
+                let base = std::path::Path::new(&comm)
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or(trimmed);
-                if !base.is_empty() && !base.starts_with("lattice") {
+                    .unwrap_or(&comm);
+                let lower = base.to_ascii_lowercase();
+                if !lower.is_empty() && !lower.starts_with("lattice") {
                     return Err(format!(
-                        "refusing to signal pid={pid} (process '{trimmed}' is not lattice)"
+                        "refusing to signal pid={pid} (process '{comm}' is not lattice)"
                     )
                     .into());
                 }
             }
-            let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-            if rc == 0 {
-                println!("sent SIGTERM to the Lattice daemon (pid={pid})");
+            if lattice_core::platform::terminate_pid(pid as u32, false) {
+                println!("sent stop signal to the Lattice daemon (pid={pid})");
             } else {
                 eprintln!("failed to signal the Lattice daemon (pid={pid})");
             }

@@ -514,6 +514,37 @@ export function createMtlsHttpsAgent({
 	})
 }
 
+export function readLocalEndpoints(runtimeDir) {
+	if (!runtimeDir) return null
+	try {
+		const raw = fs.readFileSync(path.join(runtimeDir, 'endpoints.json'), 'utf8')
+		const parsed = JSON.parse(raw)
+		return parsed && typeof parsed === 'object' ? parsed : null
+	} catch {
+		return null
+	}
+}
+
+export function updateLocalEndpoints(runtimeDir, patch = {}) {
+	if (!runtimeDir) return null
+	const epPath = path.join(runtimeDir, 'endpoints.json')
+	let cur = readLocalEndpoints(runtimeDir) || { control_port: 0, pty_port: 0, bus_port: 0, web_port: 0, pid: 0 }
+	const next = { ...cur, ...patch }
+	const tmpPath = path.join(runtimeDir, `.endpoints.json.tmp.${process.pid}.${Date.now()}`)
+	try {
+		fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 })
+		fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+		fs.renameSync(tmpPath, epPath)
+	} catch {
+		try {
+			fs.unlinkSync(tmpPath)
+		} catch {
+			/* ignore */
+		}
+	}
+	return next
+}
+
 function connectDaemonChannel(kind, runtimeDir, opts = {}) {
 	const disc = readMtlsDiscovery(runtimeDir)
 	const envMtls = envFlagTrue('LATTICE_MTLS')
@@ -533,6 +564,18 @@ function connectDaemonChannel(kind, runtimeDir, opts = {}) {
 			: Boolean(opts.mtls || envMtls || required || (port && Number.isInteger(port) && port > 0))
 
 	if (!useMtls) {
+		if (process.platform === 'win32') {
+			const ep = readLocalEndpoints(runtimeDir)
+			const localPort = kind === 'control' ? ep?.control_port : ep?.pty_port
+			if (!localPort || !Number.isInteger(localPort) || localPort <= 0) {
+				throw new Error(
+					`Windows daemon ${kind}_port missing in ${path.join(runtimeDir, 'endpoints.json')}`
+				)
+			}
+			const sock = net.connect({ host: '127.0.0.1', port: localPort, noDelay: true })
+			sock.setNoDelay?.(true)
+			return sock
+		}
 		const sockName = kind === 'control' ? 'control.sock' : 'pty.sock'
 		return net.connect(path.join(runtimeDir, sockName))
 	}

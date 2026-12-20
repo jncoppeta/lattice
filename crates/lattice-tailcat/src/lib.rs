@@ -449,16 +449,30 @@ pub fn key_file_path(key_name: &str) -> PathBuf {
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
+            #[cfg(windows)]
+            if let Ok(ad) = std::env::var("APPDATA")
+                && !ad.trim().is_empty()
+            {
+                return PathBuf::from(ad.trim());
+            }
             if let Ok(home) = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
                 && !home.trim().is_empty()
             {
                 PathBuf::from(home).join(".config")
             } else {
-                unsafe extern "C" {
-                    fn geteuid() -> u32;
+                #[cfg(unix)]
+                {
+                    unsafe extern "C" {
+                        fn geteuid() -> u32;
+                    }
+                    let uid = unsafe { geteuid() };
+                    std::env::temp_dir().join(format!("lattice-config-{uid}"))
                 }
-                let uid = unsafe { geteuid() };
-                std::env::temp_dir().join(format!("lattice-config-{uid}"))
+                #[cfg(not(unix))]
+                {
+                    std::env::temp_dir().join("lattice-config")
+                }
             }
         });
     let safe: String = clean

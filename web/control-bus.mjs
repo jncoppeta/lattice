@@ -26,7 +26,8 @@ import {
 	buildMtlsServerOptions,
 	connectDaemonControl,
 	resolveMtlsPolicy,
-	socketReadyEvent
+	socketReadyEvent,
+	updateLocalEndpoints
 } from './tls-config.mjs'
 import {
 	closeSeatHub,
@@ -5169,6 +5170,21 @@ export function createControlBus({
 			busSockDisabled = true
 			busSockActivePath = ''
 			busServer = null
+		} else if (process.platform === 'win32') {
+			busSockDisabled = false
+			busSockActivePath = ''
+			busServer = net.createServer(attachSocketHandler(true))
+			busServer.listen(0, '127.0.0.1', () => {
+				const addr = busServer?.address?.()
+				const port = addr && typeof addr === 'object' ? addr.port : 0
+				if (port > 0) {
+					busSockActivePath = `127.0.0.1:${port}`
+					updateLocalEndpoints(runtimeDir, { bus_port: port })
+				}
+			})
+			busServer.on('error', () => {
+				/* ignore non-fatal socket error */
+			})
 		} else {
 			busSockDisabled = false
 			busSockActivePath = sockPath

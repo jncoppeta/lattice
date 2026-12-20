@@ -14,47 +14,17 @@ on:
 permissions:
   contents: write
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  build-and-publish:
-    name: Build & Publish (${{ matrix.asset }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            asset: lattice-linux-x86_64
-            target: x86_64-unknown-linux-gnu
-            native: true
-          - os: macos-15
-            asset: lattice-darwin-aarch64
-            target: aarch64-apple-darwin
-            native: true
-          - os: macos-15
-            asset: lattice-darwin-x86_64
-            target: x86_64-apple-darwin
-            native: false
+  prepare-release:
+    name: Prepare GitHub Release
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install Go (for native Tailcat bridge)
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-
-      - name: Install Node.js (for Web UI production build)
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Install Bun (for embedded host runtime)
-        uses: oven-sh/setup-bun@v2
 
       - name: Vulnerability & CVE scan (Rust + Web UI)
         run: |
@@ -66,18 +36,95 @@ jobs:
             grype file:web/package-lock.json --fail-on medium
           fi
 
-      - name: Run workspace tests
-        if: ${{ matrix.native }}
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          cargo test --workspace --exclude lattice-pty
-          cargo test -p lattice-pty --no-default-features
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "Lattice $TAG" \
+              --generate-notes
+          fi
 
-      - name: Build Web UI & host bundle
+  build-and-publish:
+    name: Build & Publish (${{ matrix.asset }})
+    needs: prepare-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: lattice-linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            native: true
+            ext: ''
+            is_windows: false
+          - os: macos-15
+            asset: lattice-darwin-aarch64
+            target: aarch64-apple-darwin
+            native: true
+            ext: ''
+            is_windows: false
+          - os: macos-15
+            asset: lattice-darwin-x86_64
+            target: x86_64-apple-darwin
+            native: false
+            ext: ''
+            is_windows: false
+          - os: windows-latest
+            asset: lattice-windows-x86_64.exe
+            target: x86_64-pc-windows-gnu
+            native: true
+            ext: '.exe'
+            is_windows: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure MinGW-w64 toolchain (Windows)
+        if: ${{ matrix.is_windows }}
+        run: |
+          for d in "/c/msys64/mingw64/bin" "/c/ProgramData/mingw64/mingw64/bin"; do
+            if [ -x "$d/gcc.exe" ]; then
+              echo "$(cygpath -w "$d")" >> "$GITHUB_PATH"
+              echo "CC=$d/gcc.exe" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+          export PATH="/c/msys64/mingw64/bin:/c/ProgramData/mingw64/mingw64/bin:$PATH"
+          gcc --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Go (for native Tailcat bridge)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/lattice-tailcat/go-bridge/go.mod
+
+      - name: Install Bun (for Web UI & embedded host runtime)
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run workspace tests
+        if: ${{ matrix.native && !matrix.is_windows }}
+        run: |
+          cargo test --workspace --exclude lattice-pty --target ${{ matrix.target }}
+          cargo test -p lattice-pty --no-default-features --target ${{ matrix.target }}
+
+      - name: Run Windows core tests
+        if: ${{ matrix.is_windows }}
+        run: |
+          cargo test -p lattice-core -p lattice-ipc -p lattice-adapters -p lattice-pty --no-default-features --target ${{ matrix.target }}
+
+      - name: Build Web UI
         run: |
           cd web
-          npm ci
-          npm run build
-          npm run build:host
+          bun install
+          bun run build
 
       - name: Build release binary
         run: cargo build --release -p lattice --target ${{ matrix.target }}
@@ -85,8 +132,8 @@ jobs:
       - name: Package binary and SHA-256 checksum
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/lattice" "dist/${{ matrix.asset }}"
-          chmod 755 "dist/${{ matrix.asset }}"
+          cp "target/${{ matrix.target }}/release/lattice${{ matrix.ext }}" "dist/${{ matrix.asset }}"
+          chmod 755 "dist/${{ matrix.asset }}" || true
           if [ "${{ matrix.native }}" = "true" ]; then
             "dist/${{ matrix.asset }}" --version
           fi
@@ -101,10 +148,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/${{ matrix.asset }}" "dist/${{ matrix.asset }}.sha256" --clobber
-          else
-            gh release create "$TAG" "dist/${{ matrix.asset }}" "dist/${{ matrix.asset }}.sha256" \
-              --title "Lattice $TAG" \
-              --generate-notes
-          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "dist/${{ matrix.asset }}" "dist/${{ matrix.asset }}.sha256" --clobber; then
+              exit 0
+            fi
+            sleep $((attempt * 3))
+          done
+          exit 1

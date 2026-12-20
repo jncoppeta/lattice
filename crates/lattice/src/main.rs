@@ -4182,15 +4182,8 @@ fn resolve_bind_context(cli: &Cli) -> Result<BindContext, Box<dyn std::error::Er
         {
             return Err(format!("invalid session name: '{sess}'").into());
         }
-        let state_base = std::env::var("XDG_STATE_HOME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
-                    .join(".local/state")
-            });
-        let candidate = state_base.join("lattice/sessions").join(sess).join("run");
+        let state_base = lattice_core::platform::state_dir();
+        let candidate = state_base.join("sessions").join(sess).join("run");
         if cfg!(target_os = "macos") {
             compact_session_runtime_dir_for_sun_path(&candidate, &default_runtime_dir(), sess, 103)
         } else {
@@ -4206,8 +4199,15 @@ fn resolve_bind_context(cli: &Cli) -> Result<BindContext, Box<dyn std::error::Er
             {
                 return Err(format!("invalid LATTICE_TEST_SESSION value: '{ts}'").into());
             }
-            let uid = unsafe { libc::geteuid() };
-            PathBuf::from(format!("/tmp/lattice-test-{uid}-{ts}"))
+            #[cfg(unix)]
+            {
+                let uid = unsafe { libc::geteuid() };
+                PathBuf::from(format!("/tmp/lattice-test-{uid}-{ts}"))
+            }
+            #[cfg(not(unix))]
+            {
+                std::env::temp_dir().join(format!("lattice-test-{ts}"))
+            }
         } else {
             default_runtime_dir()
         }
@@ -4247,13 +4247,39 @@ fn is_cannot_close_last_error(resp: &Value) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(unix)]
+type SyncBusStream = std::os::unix::net::UnixStream;
+
+#[cfg(not(unix))]
+type SyncBusStream = std::net::TcpStream;
+
+fn connect_bus_sync(bind: &BindContext) -> std::io::Result<SyncBusStream> {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(&bind.bus_sock)
+    }
+    #[cfg(not(unix))]
+    {
+        let ep = lattice_ipc::load_local_endpoints(&bind.runtime_dir)
+            .filter(|e| e.bus_port > 0)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "bus endpoint unavailable (endpoints.json missing bus_port)",
+                )
+            })?;
+        let s = std::net::TcpStream::connect(("127.0.0.1", ep.bus_port))?;
+        let _ = s.set_nodelay(true);
+        Ok(s)
+    }
+}
+
 fn call_session_rpc_sync_once(
     bind: &BindContext,
     method: &str,
     mut params: Value,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
 
     if let Some(obj) = params.as_object_mut() {
         if let Some(ref m) = bind.machine {
@@ -4285,8 +4311,8 @@ fn call_session_rpc_sync_once(
         }
     }
 
-    // Zero-Tokio-overhead synchronous UDS fast path (<1ms cold CLI startup!)
-    if let Ok(mut stream) = UnixStream::connect(&bind.bus_sock) {
+    // Zero-Tokio-overhead synchronous local bus fast path (<1ms cold CLI startup!)
+    if let Ok(mut stream) = connect_bus_sync(bind) {
         let mut wire = Vec::with_capacity(256);
         let req = json!({
             "jsonrpc": "2.0",
@@ -4411,10 +4437,9 @@ fn run_secret_prompt(
     status_only: bool,
 ) -> i32 {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
-    let mut stream = match UnixStream::connect(&bind.bus_sock) {
+    let mut stream = match connect_bus_sync(bind) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("lattice secret-prompt: cannot connect to {}: {e}", bind.bus_sock.display());
@@ -4483,7 +4508,7 @@ fn run_secret_prompt(
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.display().to_string());
-    let caller_pid = std::os::unix::process::parent_id();
+    let caller_pid = lattice_core::platform::parent_pid();
 
     let mut params = serde_json::Map::new();
     if let Some(p) = prompt {
@@ -4614,8 +4639,7 @@ fn run_secret_prompt(
 
 fn run_events_stream(bind: &BindContext) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(&bind.bus_sock)?;
+    let mut stream = connect_bus_sync(bind)?;
     let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "events.subscribe", "params": {} });
     let mut wire = serde_json::to_string(&req)?;
     wire.push('\n');
@@ -4633,8 +4657,7 @@ fn run_events_stream(bind: &BindContext) -> Result<(), Box<dyn std::error::Error
 
 fn run_rpc_stdio_bridge(bind: &BindContext) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    let mut write_sock = UnixStream::connect(&bind.bus_sock)?;
+    let mut write_sock = connect_bus_sync(bind)?;
     let read_sock = write_sock.try_clone()?;
     let reader_handle = std::thread::spawn(move || {
         let reader = BufReader::new(read_sock);
@@ -4670,7 +4693,6 @@ fn run_rust_mcp_stdio(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
 
     let all_tools: Vec<(&str, &str, bool, Value)> = vec![
         ("lattice_list_panes", "session.pane.list", true, json!({
@@ -4859,8 +4881,8 @@ fn run_rust_mcp_stdio(
         .map(|(n, m, _, schema)| (n, m, schema))
         .collect();
 
-    // ONE persistent warm bus.sock connection for the entire MCP server lifetime!
-    let mut bus = UnixStream::connect(&bind.bus_sock)?;
+    // ONE persistent warm bus connection for the entire MCP server lifetime!
+    let mut bus = connect_bus_sync(bind)?;
     let mut bus_reader = BufReader::new(bus.try_clone()?);
     let mut seq: u64 = 0;
 
@@ -5117,8 +5139,15 @@ fn compact_session_runtime_dir_for_sun_path(
     if under_rt.join("control.sock").as_os_str().len() <= max_sun_path_bytes {
         return under_rt;
     }
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/lattice-{uid}/s/{short_hash}"))
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/lattice-{uid}/s/{short_hash}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("lattice-s").join(short_hash)
+    }
 }
 
 fn is_policy_denial_error(err: &str) -> bool {
@@ -14115,10 +14144,17 @@ async fn run_doctor(runtime_dir: &Path, json_mode: bool) -> Result<(), Box<dyn s
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
-    let clip_tools: Vec<&str> = ["wl-paste", "xclip", "xsel", "pbpaste", "pngpaste"]
-        .into_iter()
-        .filter(|b| lattice_adapters::find_harness_binary(b).is_some())
-        .collect();
+    let clip_tools: Vec<&str> = if cfg!(windows) {
+        ["clip.exe", "powershell.exe"]
+            .into_iter()
+            .filter(|b| lattice_adapters::find_harness_binary(b).is_some())
+            .collect()
+    } else {
+        ["wl-paste", "xclip", "xsel", "pbpaste", "pngpaste"]
+            .into_iter()
+            .filter(|b| lattice_adapters::find_harness_binary(b).is_some())
+            .collect()
+    };
 
     let report = json!({
         "ok": true,
@@ -14352,9 +14388,7 @@ fn run_completions(
         return Ok(());
     }
 
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let home = lattice_core::platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let xdg_data = std::env::var("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| home.join(".local/share"));
@@ -15146,12 +15180,15 @@ mod cli_completions_tests {
         assert!(load_optional_mtls_cert_bundle(Some(&ca_p), Some(&cert_p), None, "").is_err());
 
         // Symlink rejection
-        let key_link = root.join("key-link.pem");
-        std::os::unix::fs::symlink(&key_p, &key_link).unwrap();
-        let sym_err = load_optional_mtls_cert_bundle(Some(&ca_p), Some(&cert_p), Some(&key_link), "")
-            .err()
-            .unwrap();
-        assert!(sym_err.contains("symlink"), "got: {sym_err}");
+        #[cfg(unix)]
+        {
+            let key_link = root.join("key-link.pem");
+            std::os::unix::fs::symlink(&key_p, &key_link).unwrap();
+            let sym_err = load_optional_mtls_cert_bundle(Some(&ca_p), Some(&cert_p), Some(&key_link), "")
+                .err()
+                .unwrap();
+            assert!(sym_err.contains("symlink"), "got: {sym_err}");
+        }
 
         // 128 KiB size limit rejection
         let huge_p = root.join("huge.pem");
@@ -15483,6 +15520,7 @@ mod cli_completions_tests {
 
     #[test]
     fn tls_init_issue_and_status_end_to_end() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         let unique = format!(
@@ -15511,6 +15549,7 @@ mod cli_completions_tests {
         assert!(init_out["ca_fingerprint_sha256"].as_str().unwrap().len() == 64);
 
         // Verify 0600 permissions on private key files
+        #[cfg(unix)]
         for fname in ["ca.key", "daemon.key", "ui.key", "cli.key"] {
             let mode = fs::metadata(tls_dir.join(fname)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{fname} must be mode 0600");
@@ -15550,6 +15589,7 @@ mod cli_completions_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ensure_private_dir_creates_0700_and_rejects_symlink() {
         use std::os::unix::fs::PermissionsExt;

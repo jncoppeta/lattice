@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 use lattice_core::terminal::{ScreenSnapshot, TerminalCell, TerminalColor};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(not(unix))]
+use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc};
 
@@ -66,14 +69,22 @@ pub fn slugify_machine(raw: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 struct BusConn {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: tokio::net::unix::OwnedWriteHalf,
     next_id: u64,
 }
 
-/// Lightweight persistent `bus.sock` client with automatic same-user peer verification
-/// (`verify_same_user_peer`) on connect and transparent 1-retry reconnect on stale EOF.
+#[cfg(not(unix))]
+struct BusConn {
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    next_id: u64,
+}
+
+/// Lightweight persistent `bus.sock` (Unix) / loopback `bus_port` (Windows) client with
+/// automatic same-user peer verification on Unix and transparent 1-retry reconnect on stale EOF.
 pub struct BusClient {
     sock_path: PathBuf,
     conn: Option<BusConn>,
@@ -87,6 +98,7 @@ impl BusClient {
         }
     }
 
+    #[cfg(unix)]
     async fn connect_verified(sock_path: &Path, timeout: Duration) -> Result<BusConn, String> {
         let connect_timeout = timeout.min(Duration::from_millis(400));
         let stream = tokio::time::timeout(connect_timeout, UnixStream::connect(sock_path))
@@ -95,6 +107,29 @@ impl BusClient {
             .map_err(|e| format!("bus.sock connect failed: {e}"))?;
         lattice_ipc::verify_same_user_peer(&stream)
             .map_err(|e| format!("bus.sock peer verification failed: {e}"))?;
+        let (rd, wr) = stream.into_split();
+        Ok(BusConn {
+            reader: BufReader::new(rd),
+            writer: wr,
+            next_id: 1,
+        })
+    }
+
+    #[cfg(not(unix))]
+    async fn connect_verified(sock_path: &Path, timeout: Duration) -> Result<BusConn, String> {
+        let runtime_dir = sock_path.parent().unwrap_or_else(|| Path::new("."));
+        let ep = lattice_ipc::load_local_endpoints(runtime_dir)
+            .filter(|e| e.bus_port > 0)
+            .ok_or_else(|| "bus endpoint unavailable (endpoints.json missing bus_port)".to_string())?;
+        let connect_timeout = timeout.min(Duration::from_millis(400));
+        let stream = tokio::time::timeout(
+            connect_timeout,
+            TcpStream::connect(("127.0.0.1", ep.bus_port)),
+        )
+        .await
+        .map_err(|_| "bus connect timeout".to_string())?
+        .map_err(|e| format!("bus connect failed: {e}"))?;
+        let _ = stream.set_nodelay(true);
         let (rd, wr) = stream.into_split();
         Ok(BusConn {
             reader: BufReader::new(rd),

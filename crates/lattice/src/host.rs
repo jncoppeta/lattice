@@ -11,9 +11,10 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -133,8 +134,18 @@ pub fn has_embedded_host() -> bool {
 // ── Daemon ──────────────────────────────────────────────────────────────────
 
 pub fn daemon_running(runtime_dir: &Path) -> bool {
+    #[cfg(unix)]
     if UnixStream::connect(runtime_dir.join("control.sock")).is_ok() {
         return true;
+    }
+    #[cfg(not(unix))]
+    if let Some(ep) = lattice_ipc::load_local_endpoints(runtime_dir)
+        && ep.control_port > 0
+    {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ep.control_port);
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
+            return true;
+        }
     }
     if let Some(disc) = load_mtls_discovery(runtime_dir)
         && let Some(addr) = discovery_control_addr(&disc)
@@ -182,19 +193,10 @@ pub fn ensure_daemon(opts: &HostOptions) -> HostResult<bool> {
     if daemon_running(&opts.runtime_dir) {
         return Ok(false);
     }
-    fs::create_dir_all(&opts.runtime_dir)?;
-    let _ = fs::set_permissions(&opts.runtime_dir, fs::Permissions::from_mode(0o700));
+    lattice_core::platform::ensure_private_dir(&opts.runtime_dir)?;
     let log_path = opts.runtime_dir.join("lattice-daemon.log");
-    let log = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&log_path)?
-    };
-    let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+    let log = open_private_log_append(&log_path)?;
+    let _ = lattice_core::platform::set_private_file_perms(&log_path);
     // When `ensure_host` starts the daemon (for SSH `host start` or `tailcat serve`),
     // run the daemon in `--tui-only` socket mode so only one transport is active at a time.
     let mut cmd = daemon_command(
@@ -225,15 +227,25 @@ pub fn ensure_daemon(opts: &HostOptions) -> HostResult<bool> {
 
 // ── Host runtime ────────────────────────────────────────────────────────────
 
+fn open_private_log_append(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new().create(true).append(true).open(path)
+    }
+}
+
 fn cache_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("lattice/host");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".cache/lattice/host");
-    }
-    let uid = unsafe { libc::geteuid() };
-    std::env::temp_dir().join(format!("lattice-host-{uid}"))
+    lattice_core::platform::cache_dir().join("host")
 }
 
 /// Resolve an executable host runtime: `LATTICE_HOST_BIN`, then the embedded
@@ -247,67 +259,78 @@ pub fn host_binary() -> HostResult<PathBuf> {
         }
         return Err(format!("LATTICE_HOST_BIN={} does not exist", p.display()).into());
     }
+    let host_exe_name = lattice_core::platform::executable_name("lattice-host");
     if has_embedded_host() {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let base_cache = cache_dir();
         let dir = base_cache.join(embed::HOST_HASH);
-        let bin = dir.join("lattice-host");
-        let my_uid = unsafe { libc::geteuid() };
+        let bin = dir.join(&host_exe_name);
         let expected_sha = lattice_core::sha256_hex(embed::HOST_BIN);
         let fresh = fs::symlink_metadata(&bin)
             .ok()
             .filter(|m| {
-                !m.file_type().is_symlink()
-                    && m.is_file()
-                    && m.uid() == my_uid
-                    && (m.permissions().mode() & 0o022) == 0
-                    && m.len() == embed::HOST_BIN.len() as u64
+                if m.file_type().is_symlink() || !m.is_file() || m.len() != embed::HOST_BIN.len() as u64 {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let my_uid = unsafe { libc::geteuid() };
+                    m.uid() == my_uid && (m.permissions().mode() & 0o022) == 0
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
             })
             .and_then(|_| fs::read(&bin).ok())
             .is_some_and(|bytes| lattice_core::sha256_hex(&bytes) == expected_sha);
         if !fresh {
-            if let Ok(bm) = fs::symlink_metadata(&base_cache)
-                && (bm.file_type().is_symlink() || bm.uid() != my_uid)
+            #[cfg(unix)]
             {
-                return Err(format!(
-                    "refusing untrusted host cache directory {}",
-                    base_cache.display()
-                )
-                .into());
-            }
-            if let Ok(dm) = fs::symlink_metadata(&dir)
-                && (dm.file_type().is_symlink() || dm.uid() != my_uid)
-            {
-                return Err(format!(
-                    "refusing untrusted host version directory {}",
-                    dir.display()
-                )
-                .into());
+                use std::os::unix::fs::MetadataExt;
+                let my_uid = unsafe { libc::geteuid() };
+                if let Ok(bm) = fs::symlink_metadata(&base_cache)
+                    && (bm.file_type().is_symlink() || bm.uid() != my_uid)
+                {
+                    return Err(format!(
+                        "refusing untrusted host cache directory {}",
+                        base_cache.display()
+                    )
+                    .into());
+                }
+                if let Ok(dm) = fs::symlink_metadata(&dir)
+                    && (dm.file_type().is_symlink() || dm.uid() != my_uid)
+                {
+                    return Err(format!(
+                        "refusing untrusted host version directory {}",
+                        dir.display()
+                    )
+                    .into());
+                }
             }
             fs::create_dir_all(&dir)?;
-            let _ = fs::set_permissions(&base_cache, fs::Permissions::from_mode(0o700));
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let _ = lattice_core::platform::set_private_dir_perms(&base_cache);
+            let _ = lattice_core::platform::set_private_dir_perms(&dir);
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let tmp = dir.join(format!("lattice-host.{}.{nonce}.tmp", std::process::id()));
             {
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o700)
-                    .open(&tmp)?;
+                let mut f = lattice_core::platform::open_private_new(&tmp)?;
                 f.write_all(embed::HOST_BIN)?;
                 f.sync_all()?;
             }
+            let _ = lattice_core::platform::set_executable_perms(&tmp, true);
+            #[cfg(windows)]
+            let _ = fs::remove_file(&bin);
             fs::rename(&tmp, &bin)?;
         }
         return Ok(bin);
     }
     if let Some(sibling) = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("lattice-host")))
+        .and_then(|p| p.parent().map(|d| d.join(&host_exe_name)))
         .filter(|p| p.is_file())
     {
         return Ok(sibling);
@@ -758,7 +781,7 @@ fn read_pid(runtime_dir: &Path) -> Option<i32> {
     fs::read_to_string(pid_path(runtime_dir))
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .filter(|pid: &i32| *pid > 0 && unsafe { libc::kill(*pid, 0) } == 0)
+        .filter(|pid: &i32| *pid > 0 && lattice_core::platform::pid_is_alive(*pid as u32))
 }
 
 /// Make sure the daemon and a host runtime are serving `bind:port`.
@@ -818,15 +841,7 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
 
     let bin = host_binary()?;
     let log_path = opts.runtime_dir.join("host.log");
-    let log = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&log_path)?
-    };
+    let log = open_private_log_append(&log_path)?;
     let lattice_bin = std::env::current_exe()?;
     let mut cmd = Command::new(&bin);
     cmd.env("PORT", opts.port.to_string())
@@ -864,22 +879,10 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
         .spawn()
         .map_err(|e| format!("failed to start host runtime {}: {e}", bin.display()))?;
     let pid = child.id() as i32;
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let p_tmp = opts
-            .runtime_dir
-            .join(format!(".host.pid.{}.tmp", std::process::id()));
-        if let Ok(mut pf) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&p_tmp)
-        {
-            let _ = pf.write_all(format!("{pid}\n").as_bytes());
-            let _ = pf.sync_all();
-            let _ = fs::rename(&p_tmp, pid_path(&opts.runtime_dir));
-        }
-    }
+    let _ = lattice_core::platform::write_private_atomic(
+        &pid_path(&opts.runtime_dir),
+        format!("{pid}\n").as_bytes(),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
@@ -1005,17 +1008,24 @@ pub fn stop_host(opts: &HostOptions) -> HostResult<Value> {
             }));
         }
     }
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
+    #[cfg(target_os = "windows")]
+    if let Some(comm) = lattice_core::platform::process_image_name(pid as u32) {
+        let lower = comm.to_ascii_lowercase();
+        if !lower.is_empty() && !lower.contains("lattice-host") && !lower.contains("bun") && !lower.contains("node") {
+            let _ = fs::remove_file(pid_path(&opts.runtime_dir));
+            return Ok(json!({
+                "stopped": false,
+                "reason": format!("pid {pid} ({comm}) is no longer a lattice-host process (stale host.pid cleaned)")
+            }));
+        }
     }
+    let _ = lattice_core::platform::terminate_pid(pid as u32, false);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && unsafe { libc::kill(pid, 0) } == 0 {
+    while Instant::now() < deadline && lattice_core::platform::pid_is_alive(pid as u32) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
+    if lattice_core::platform::pid_is_alive(pid as u32) {
+        let _ = lattice_core::platform::terminate_pid(pid as u32, true);
     }
     let _ = fs::remove_file(pid_path(&opts.runtime_dir));
     Ok(json!({ "stopped": true, "pid": pid }))
@@ -1023,12 +1033,7 @@ pub fn stop_host(opts: &HostOptions) -> HostResult<Value> {
 
 fn detach(cmd: &mut Command) {
     // Own session: the host/daemon outlive the terminal that started them.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    lattice_core::platform::detach_std_command(cmd);
 }
 
 #[cfg(test)]

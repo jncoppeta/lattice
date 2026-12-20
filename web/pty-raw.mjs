@@ -137,23 +137,37 @@ export function defaultRuntimeDir(opts = {}) {
 	if (process.env.HOME) {
 		candidates.push(path.join(process.env.HOME, '.local', 'state', 'lattice', 'run'))
 	}
-	if (process.env.XDG_RUNTIME_DIR) {
-		candidates.push(path.join(process.env.XDG_RUNTIME_DIR, 'lattice'))
-	}
-	// On macOS, Rust `default_runtime_dir()` falls back to `env::temp_dir().join("lattice-<uid>")`
-	// and our short sun_path fallback uses `/tmp/lattice-<uid>` or `/tmp/lt-<uid>-<hash>`.
-	const sysTmp = os.tmpdir()
-	if (sysTmp) {
-		candidates.push(path.join(sysTmp, `lattice-${uid}`))
-	}
-	candidates.push(path.join('/tmp', `lattice-${uid}`))
-	if (candidates.length > 0) {
-		const primarySafe = ensureSafeUnixRuntimeDir(candidates[0], { platform, uid })
-		if (!candidates.includes(primarySafe)) candidates.push(primarySafe)
+	if (platform === 'win32') {
+		const localAppData = process.env.LOCALAPPDATA
+		if (localAppData) {
+			candidates.push(path.join(localAppData, 'lattice', 'run'))
+		}
+		const sysTmp = os.tmpdir()
+		if (sysTmp) {
+			candidates.push(path.join(sysTmp, 'lattice'))
+		}
+	} else {
+		if (process.env.XDG_RUNTIME_DIR) {
+			candidates.push(path.join(process.env.XDG_RUNTIME_DIR, 'lattice'))
+		}
+		// On macOS, Rust `default_runtime_dir()` falls back to `env::temp_dir().join("lattice-<uid>")`
+		// and our short sun_path fallback uses `/tmp/lattice-<uid>` or `/tmp/lt-<uid>-<hash>`.
+		const sysTmp = os.tmpdir()
+		if (sysTmp) {
+			candidates.push(path.join(sysTmp, `lattice-${uid}`))
+		}
+		candidates.push(path.join('/tmp', `lattice-${uid}`))
+		if (candidates.length > 0) {
+			const primarySafe = ensureSafeUnixRuntimeDir(candidates[0], { platform, uid })
+			if (!candidates.includes(primarySafe)) candidates.push(primarySafe)
+		}
 	}
 
 	const testGuard = Boolean(process.env.LATTICE_TEST_SESSION && process.env.LATTICE_ALLOW_LIVE !== '1')
 	if (testGuard) {
+		if (platform === 'win32') {
+			return path.join(os.tmpdir(), `lattice-test-${process.env.LATTICE_TEST_SESSION}`)
+		}
 		return ensureSafeUnixRuntimeDir(path.join('/tmp', `lattice-test-${uid}-${process.env.LATTICE_TEST_SESSION}`), {
 			platform,
 			uid,
@@ -166,6 +180,7 @@ export function defaultRuntimeDir(opts = {}) {
 			if (
 				fs.existsSync(path.join(dir, 'control.sock')) ||
 				fs.existsSync(path.join(dir, 'bus.sock')) ||
+				fs.existsSync(path.join(dir, 'endpoints.json')) ||
 				fs.existsSync(path.join(dir, 'mtls.json'))
 			) {
 				return dir
@@ -175,9 +190,9 @@ export function defaultRuntimeDir(opts = {}) {
 		}
 	}
 	if (deduped.length > 0) {
-		return ensureSafeUnixRuntimeDir(deduped[0], { platform, uid })
+		return platform === 'win32' ? deduped[0] : ensureSafeUnixRuntimeDir(deduped[0], { platform, uid })
 	}
-	return path.join('/tmp', `lattice-${uid}`)
+	return platform === 'win32' ? path.join(os.tmpdir(), 'lattice') : path.join('/tmp', `lattice-${uid}`)
 }
 
 const tokenCache = new Map()

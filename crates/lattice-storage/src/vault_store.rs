@@ -1,6 +1,7 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use fjall::Keyspace;
@@ -167,7 +168,7 @@ fn load_or_create_master_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, Sto
         ));
     }
     fs::create_dir_all(&state_dir)?;
-    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))?;
+    lattice_core::platform::set_private_dir_perms(&state_dir)?;
     let key_path = state_dir.join("vault.key");
     let read_existing = |kp: &Path| -> Result<Zeroizing<[u8; 32]>, StorageError> {
         let meta = fs::symlink_metadata(kp)?;
@@ -176,6 +177,7 @@ fn load_or_create_master_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, Sto
                 "refusing to load vault.key: symlink detected".into(),
             ));
         }
+        #[cfg(unix)]
         if meta.permissions().mode() & 0o077 != 0 {
             fs::set_permissions(kp, fs::Permissions::from_mode(0o600))?;
         }
@@ -203,11 +205,7 @@ fn load_or_create_master_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, Sto
     let hex_str = Zeroizing::new(hex_encode(arr.as_slice()));
     let tmp_path = state_dir.join(format!("vault.key.tmp.{}", Uuid::new_v4().simple()));
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
+        let mut f = lattice_core::platform::open_private_new(&tmp_path)?;
         let line = Zeroizing::new(format!("{}\n", hex_str.as_str()));
         f.write_all(line.as_bytes())?;
         f.sync_all()?;
@@ -215,7 +213,7 @@ fn load_or_create_master_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, Sto
     match fs::hard_link(&tmp_path, &key_path) {
         Ok(()) => {
             let _ = fs::remove_file(&tmp_path);
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+            let _ = lattice_core::platform::set_private_file_perms(&key_path);
             Ok(arr)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

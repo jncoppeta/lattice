@@ -1,8 +1,10 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports, unreachable_code))]
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, IsTerminal, Read, Write};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -194,7 +196,7 @@ pub fn write_clipboard(text: &str) -> Result<(), &'static str> {
 fn mirror_to_native_os_clipboard(text: &str) {
     let candidates: Vec<(&str, &[&str])> = if cfg!(target_os = "macos") {
         vec![("pbcopy", &[])]
-    } else if env::var_os("WSL_DISTRO_NAME").is_some() {
+    } else if cfg!(target_os = "windows") || env::var_os("WSL_DISTRO_NAME").is_some() {
         vec![("clip.exe", &[])]
     } else if env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
         vec![("wl-copy", &[])]
@@ -420,6 +422,22 @@ fn read_local_gui_clipboard() -> ClipboardContent {
             }
         }
         let _ = fs::remove_file(&tmp_png);
+        return ClipboardContent::Empty;
+    }
+
+    // 1b. Native Windows (PowerShell Get-Clipboard)
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(bytes) = run_cmd_bounded(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"],
+            Duration::from_millis(800),
+            MAX_OSC52_BYTES * 4,
+        ) && let Ok(text) = String::from_utf8(bytes)
+            && !text.is_empty()
+        {
+            return ClipboardContent::Text(text);
+        }
         return ClipboardContent::Empty;
     }
 
@@ -763,6 +781,7 @@ fn find_osc_terminator_with_len(buf: &[u8]) -> Option<(usize, usize)> {
 
 /// Poll raw stdin fd (`0`) for terminal-protocol clipboard response bytes without blocking.
 /// Aborts immediately if the user hits Ctrl+C (`0x03`) while a permission prompt is open.
+#[cfg(unix)]
 fn read_tty_until<F>(initial_timeout: Duration, active_timeout: Duration, mut check: F) -> Vec<u8>
 where
     F: FnMut(&[u8]) -> bool,
@@ -821,6 +840,14 @@ where
     collected
 }
 
+#[cfg(not(unix))]
+fn read_tty_until<F>(_initial_timeout: Duration, _active_timeout: Duration, _check: F) -> Vec<u8>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    Vec::new()
+}
+
 fn format_osc5522_read(payload_b64: &str, in_tmux: bool) -> String {
     if in_tmux {
         format!("\x1bPtmux;\x1b\x1b]5522;type=read;{payload_b64}\x1b\x1b\\\x1b\\")
@@ -834,23 +861,32 @@ static OSC5522_PROBED_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 /// Query the user's outer terminal directly over the TTY (works over SSH in Ghostty 1.4+, Kitty,
 /// WezTerm, iTerm2, Alacritty, and Windows Terminal — including PNG images via Kitty OSC 5522!).
 fn query_terminal_clipboard(pause: &InputPauseHandle) -> ClipboardReadOutcome {
-    // Only query if stdin is a real TTY and crossterm parked cleanly
-    // SAFETY: isatty on fd 0
-    if unsafe { libc::isatty(io::stdin().as_raw_fd()) } == 0 {
+    #[cfg(not(unix))]
+    {
+        let _ = pause;
         return ClipboardReadOutcome::Unavailable {
             osc5522_supported: false,
         };
     }
-    if !pause.pause(Duration::from_millis(60)) {
-        pause.resume();
-        return ClipboardReadOutcome::Unavailable {
-            osc5522_supported: false,
-        };
-    }
+    #[cfg(unix)]
+    {
+        // Only query if stdin is a real TTY and crossterm parked cleanly
+        if !io::stdin().is_terminal() {
+            return ClipboardReadOutcome::Unavailable {
+                osc5522_supported: false,
+            };
+        }
+        if !pause.pause(Duration::from_millis(60)) {
+            pause.resume();
+            return ClipboardReadOutcome::Unavailable {
+                osc5522_supported: false,
+            };
+        }
 
-    let result = query_terminal_clipboard_inner();
-    pause.resume();
-    result
+        let result = query_terminal_clipboard_inner();
+        pause.resume();
+        result
+    }
 }
 
 fn query_terminal_clipboard_inner() -> ClipboardReadOutcome {
@@ -1067,8 +1103,8 @@ pub fn stage_clipboard_image_local(
     {
         return Err("refusing symlinked pasted-images directory".to_string());
     }
-    fs::create_dir_all(&dir).map_err(|e| format!("create pasted-images dir: {e}"))?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    lattice_core::platform::ensure_private_dir(&dir)
+        .map_err(|e| format!("create pasted-images dir: {e}"))?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1076,12 +1112,7 @@ pub fn stage_clipboard_image_local(
     let ext = mime_to_ext(mime);
     let path = dir.join(format!("paste-{ts}-{}.{ext}", std::process::id()));
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
+        let mut f = lattice_core::platform::open_private_new(&path)
             .map_err(|e| format!("create staged image: {e}"))?;
         f.write_all(bytes)
             .map_err(|e| format!("write staged image: {e}"))?;

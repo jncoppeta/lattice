@@ -413,7 +413,8 @@ impl OrchestratorSeat {
             }
         }
         if !path_parts.is_empty() {
-            env_map.insert("PATH".into(), path_parts.join(":"));
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            env_map.insert("PATH".into(), path_parts.join(sep));
         }
         env_map
     }

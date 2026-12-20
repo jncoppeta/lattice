@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -101,33 +100,42 @@ impl UpdaterRuntime {
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+    lattice_core::platform::is_dir_writable(dir)
 }
 
 pub fn default_install_bin_path() -> PathBuf {
+    let exe_name = lattice_core::platform::executable_name("lattice");
     // Prefer the running `lattice` binary when installed in a writable user-managed bin dir
     // (e.g. `/opt/homebrew/bin/lattice`, `/usr/local/bin/lattice`, `~/.cargo/bin/lattice`),
     // skipping dev/test builds under `target/`.
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
-        && exe.file_name().and_then(|n| n.to_str()) == Some("lattice")
+        && exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(&exe_name))
         && !exe.components().any(|c| c.as_os_str() == "target")
         && is_dir_writable(parent)
     {
         return exe;
     }
+    #[cfg(windows)]
+    {
+        let preferred = lattice_core::platform::data_dir()
+            .join("bin")
+            .join(&exe_name);
+        if preferred.exists() || preferred.parent().is_some_and(|p| p.exists()) {
+            return preferred;
+        }
+    }
+    #[cfg(not(windows))]
     if let Ok(home) = std::env::var("HOME") {
         let preferred = PathBuf::from(home).join(".local/bin/lattice");
         if preferred.exists() || preferred.parent().is_some_and(|p| p.exists()) {
             return preferred;
         }
     }
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lattice"))
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from(exe_name))
 }
 
 pub fn backup_path_for(target: &Path) -> PathBuf {
@@ -172,6 +180,8 @@ pub fn is_semver_newer(latest: &str, current: &str) -> bool {
 fn platform_asset_keywords() -> (&'static str, &'static str) {
     let os = if cfg!(target_os = "macos") {
         "darwin"
+    } else if cfg!(target_os = "windows") {
+        "windows"
     } else {
         "linux"
     };
@@ -269,6 +279,7 @@ fn curl_with_stdin_config(
             escape_updater_curl_value("accept", accept)?,
             escape_updater_curl_value("token", tok)?,
         );
+        let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut probe = Command::new("curl")
             .args([
                 "-sS",
@@ -278,7 +289,7 @@ fn curl_with_stdin_config(
                 "--max-time",
                 "15",
                 "-o",
-                "/dev/null",
+                null_sink,
                 "-w",
                 "%{redirect_url}",
                 "--config",
@@ -384,7 +395,11 @@ fn fetch_github_latest_release() -> Option<GitHubReleaseInfo> {
     let release_url = doc["html_url"].as_str().map(String::from);
 
     let (os_kw, arch_kw) = platform_asset_keywords();
-    let os_alt = if os_kw == "darwin" { "macos" } else { os_kw };
+    let os_alt = match os_kw {
+        "darwin" => "macos",
+        "windows" => "win",
+        other => other,
+    };
     let arch_alt = if arch_kw == "aarch64" { "arm64" } else { "amd64" };
     let assets = doc["assets"].as_array();
     let asset_url = assets.and_then(|arr| {
@@ -629,7 +644,7 @@ fn download_release_asset(
         ));
     }
 
-    fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    lattice_core::platform::set_executable_perms(dest, false).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -710,12 +725,14 @@ fn build_from_source(repo_dir: &Path, allow_dirty: bool, dest: &Path) -> Result<
         return Err(format!("cargo build --release failed:\n{tail}"));
     }
 
-    let built = repo_dir.join("target/release/lattice");
+    let built = repo_dir
+        .join("target/release")
+        .join(lattice_core::platform::executable_name("lattice"));
     if !built.is_file() {
         return Err(format!("built binary missing at {}", built.display()));
     }
     fs::copy(&built, dest).map_err(|e| format!("failed to stage built binary: {e}"))?;
-    fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    lattice_core::platform::set_executable_perms(dest, false).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -738,7 +755,7 @@ fn service_active() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn service_active() -> bool {
     let sys_active = Command::new("systemctl")
         .args(["is-active", "--quiet", "lattice.service"])
@@ -753,6 +770,11 @@ fn service_active() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn service_active() -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -771,7 +793,7 @@ fn restart_lattice_service_cmd() -> Result<(), String> {
     ))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn restart_lattice_service_cmd() -> Result<(), String> {
     let out = Command::new("sudo")
         .args(["-n", "systemctl", "restart", "lattice.service"])
@@ -790,6 +812,11 @@ fn restart_lattice_service_cmd() -> Result<(), String> {
         return Ok(());
     }
     Err("could not restart lattice.service (neither sudo -n systemctl nor systemctl --user succeeded)".to_string())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn restart_lattice_service_cmd() -> Result<(), String> {
+    Err("service restart is not configured on this platform; restart `lattice daemon` manually".to_string())
 }
 
 fn health_check_daemon(bin: &Path, runtime_dir: Option<&Path>) -> bool {
@@ -849,22 +876,8 @@ pub fn record_standalone_tailcat_state(
         runtime_dir: runtime_dir.display().to_string(),
     };
     let dest = standalone_tailcat_state_path(runtime_dir);
-    let tmp = runtime_dir.join(format!(".tailcat-serve.{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(&st).map_err(|e| e.to_string())?;
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, &dest).map_err(|e| e.to_string())
+    lattice_core::platform::write_private_atomic(&dest, &bytes).map_err(|e| e.to_string())
 }
 
 pub fn load_standalone_tailcat_state(runtime_dir: &Path) -> Option<StandaloneTailcatState> {
@@ -894,11 +907,7 @@ pub fn build_tailcat_rejoin_args(st: &StandaloneTailcatState) -> Vec<String> {
 }
 
 fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let res = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    res == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    lattice_core::platform::pid_is_alive(pid)
 }
 
 /// If a standalone `lattice tailcat serve` was running in `runtime_dir` prior to upgrade,
@@ -916,7 +925,7 @@ pub fn restart_standalone_tailcat_if_running(target: &Path, runtime_dir: Option<
         return false;
     }
     // Gracefully stop the old tailcat serve process + its standalone host/daemon
-    let _ = unsafe { libc::kill(st.pid as libc::pid_t, libc::SIGTERM) };
+    let _ = lattice_core::platform::terminate_pid(st.pid, false);
     let _ = Command::new(target)
         .env("LATTICE_RUNTIME_DIR", rt_dir)
         .args(["host", "stop"])
@@ -955,15 +964,7 @@ pub fn restart_standalone_tailcat_if_running(target: &Path, runtime_dir: Option<
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
     }
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-    }
+    lattice_core::platform::detach_std_command(&mut cmd);
     cmd.spawn().is_ok()
 }
 
@@ -981,24 +982,37 @@ pub fn rollback_binary(
         return Err(format!("refusing rollback from non-regular file {}", bak.display()));
     }
     let staged = target.with_file_name(format!(
-        ".lattice.rollback.{}.tmp",
-        uuid::Uuid::new_v4().simple()
+        ".lattice.rollback.{}.tmp{}",
+        uuid::Uuid::new_v4().simple(),
+        if cfg!(windows) { ".exe" } else { "" }
     ));
     {
-        use std::os::unix::fs::OpenOptionsExt;
         let data = fs::read(&bak).map_err(|e| format!("failed to read rollback backup: {e}"))?;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&staged)
+        let mut f = lattice_core::platform::open_private_new(&staged)
             .map_err(|e| format!("failed to stage rollback binary: {e}"))?;
         use std::io::Write;
         f.write_all(&data).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
-    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    lattice_core::platform::set_executable_perms(&staged, false).map_err(|e| e.to_string())?;
     verify_candidate_binary(&staged)?;
+    #[cfg(windows)]
+    {
+        // On Windows, a running .exe cannot be overwritten directly, so rename it aside first.
+        let displaced = target.with_file_name(format!(
+            ".lattice.old.{}.bak",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if target.exists() {
+            let _ = fs::rename(&target, &displaced);
+        }
+        if let Err(e) = fs::rename(&staged, &target) {
+            let _ = fs::rename(&displaced, &target);
+            return Err(format!("atomic rollback rename failed: {e}"));
+        }
+        let _ = fs::remove_file(&displaced);
+    }
+    #[cfg(not(windows))]
     fs::rename(&staged, &target).map_err(|e| format!("atomic rollback rename failed: {e}"))?;
     if restart_service && service_active() {
         let _ = restart_lattice_service_cmd();
@@ -1047,24 +1061,17 @@ pub fn perform_upgrade(
     }
 
     let staged = parent.join(format!(
-        ".lattice.upgrade.{}.tmp",
-        uuid::Uuid::new_v4().simple()
+        ".lattice.upgrade.{}.tmp{}",
+        uuid::Uuid::new_v4().simple(),
+        if cfg!(windows) { ".exe" } else { "" }
     ));
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Err(e) = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&staged)
-        {
-            state.phase = "failed".to_string();
-            state.error = Some(format!("failed to create staging file: {e}"));
-            if let Some(rt) = runtime {
-                rt.update_from_check(state.clone());
-            }
-            return state;
+    if let Err(e) = lattice_core::platform::open_private_new(&staged) {
+        state.phase = "failed".to_string();
+        state.error = Some(format!("failed to create staging file: {e}"));
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
         }
+        return state;
     }
 
     // 1. Acquire candidate binary (GitHub release asset or local git source build)
@@ -1117,47 +1124,72 @@ pub fn perform_upgrade(
         rt.update_from_check(state.clone());
     }
     let bak = backup_path_for(&target);
-    if target.is_file() {
-        let bak_tmp = parent.join(format!(
-            ".lattice.bak.{}.tmp",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let copy_res: Result<(), String> = (|| {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let bytes = fs::read(&target).map_err(|e| e.to_string())?;
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o700)
-                .open(&bak_tmp)
-                .map_err(|e| e.to_string())?;
-            f.write_all(&bytes).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-            fs::set_permissions(&bak_tmp, fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
-            fs::rename(&bak_tmp, &bak).map_err(|e| e.to_string())
-        })();
-        if let Err(e) = copy_res {
-            let _ = fs::remove_file(&bak_tmp);
+    #[cfg(windows)]
+    {
+        // Windows locks running .exe files against direct overwrite, but DOES allow renaming
+        // a running .exe aside (`target -> bak`) and then renaming `staged -> target`!
+        if target.is_file() {
+            let _ = fs::remove_file(&bak);
+            if let Err(e) = fs::rename(&target, &bak) {
+                let _ = fs::remove_file(&staged);
+                state.phase = "failed".to_string();
+                state.error = Some(format!("failed to move current binary to backup {}: {e}", bak.display()));
+                if let Some(rt) = runtime {
+                    rt.update_from_check(state.clone());
+                }
+                return state;
+            }
+        }
+        if let Err(e) = fs::rename(&staged, &target) {
+            let _ = fs::rename(&bak, &target);
             let _ = fs::remove_file(&staged);
             state.phase = "failed".to_string();
-            state.error = Some(format!("failed to create rollback backup {}: {e}", bak.display()));
+            state.error = Some(format!("binary swap failed: {e}"));
             if let Some(rt) = runtime {
                 rt.update_from_check(state.clone());
             }
             return state;
         }
     }
-
-    if let Err(e) = fs::rename(&staged, &target) {
-        let _ = fs::remove_file(&staged);
-        state.phase = "failed".to_string();
-        state.error = Some(format!("atomic binary swap failed: {e}"));
-        if let Some(rt) = runtime {
-            rt.update_from_check(state.clone());
+    #[cfg(not(windows))]
+    {
+        if target.is_file() {
+            let bak_tmp = parent.join(format!(
+                ".lattice.bak.{}.tmp",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let copy_res: Result<(), String> = (|| {
+                use std::io::Write;
+                let bytes = fs::read(&target).map_err(|e| e.to_string())?;
+                let mut f = lattice_core::platform::open_private_new(&bak_tmp)
+                    .map_err(|e| e.to_string())?;
+                f.write_all(&bytes).map_err(|e| e.to_string())?;
+                f.sync_all().map_err(|e| e.to_string())?;
+                lattice_core::platform::set_executable_perms(&bak_tmp, false)
+                    .map_err(|e| e.to_string())?;
+                fs::rename(&bak_tmp, &bak).map_err(|e| e.to_string())
+            })();
+            if let Err(e) = copy_res {
+                let _ = fs::remove_file(&bak_tmp);
+                let _ = fs::remove_file(&staged);
+                state.phase = "failed".to_string();
+                state.error = Some(format!("failed to create rollback backup {}: {e}", bak.display()));
+                if let Some(rt) = runtime {
+                    rt.update_from_check(state.clone());
+                }
+                return state;
+            }
         }
-        return state;
+
+        if let Err(e) = fs::rename(&staged, &target) {
+            let _ = fs::remove_file(&staged);
+            state.phase = "failed".to_string();
+            state.error = Some(format!("atomic binary swap failed: {e}"));
+            if let Some(rt) = runtime {
+                rt.update_from_check(state.clone());
+            }
+            return state;
+        }
     }
     state.rollback_available = bak.exists();
 
@@ -1170,7 +1202,7 @@ pub fn perform_upgrade(
         }
 
         if detached_restart {
-            let rt_arg = opts
+            let _rt_arg = opts
                 .runtime_dir
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -1178,6 +1210,7 @@ pub fn perform_upgrade(
             // Spawn a detached watchdog shell using positional argv — zero string interpolation!
             #[cfg(target_os = "macos")]
             {
+                let rt_arg = _rt_arg;
                 let launchd_target = launchd_service_target();
                 let script = "sleep 0.3; \
                      ok=0; \
@@ -1206,8 +1239,9 @@ pub fn perform_upgrade(
                     .stderr(std::process::Stdio::null())
                     .spawn();
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             {
+                let rt_arg = _rt_arg;
                 let script = "sleep 0.3; \
                      ok=0; \
                      if (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service); then \
@@ -1323,8 +1357,10 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn detached_watchdog_shell_rolls_back_on_failed_restart_and_refuses_symlink_backup() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("lattice");
         let bak = dir.path().join("lattice.bak");

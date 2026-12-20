@@ -9,6 +9,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -138,6 +139,7 @@ pub fn percent_encode_query(s: &str) -> String {
 }
 
 enum WebStream {
+    #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
@@ -146,6 +148,7 @@ enum WebStream {
 impl Read for WebStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
+            #[cfg(unix)]
             WebStream::Unix(s) => s.read(buf),
             WebStream::Tcp(s) => s.read(buf),
             WebStream::Tls(s) => s.read(buf),
@@ -156,6 +159,7 @@ impl Read for WebStream {
 impl Write for WebStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
+            #[cfg(unix)]
             WebStream::Unix(s) => s.write(buf),
             WebStream::Tcp(s) => s.write(buf),
             WebStream::Tls(s) => s.write(buf),
@@ -164,6 +168,7 @@ impl Write for WebStream {
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
+            #[cfg(unix)]
             WebStream::Unix(s) => s.flush(),
             WebStream::Tcp(s) => s.flush(),
             WebStream::Tls(s) => s.flush(),
@@ -171,6 +176,7 @@ impl Write for WebStream {
     }
 }
 
+#[cfg(unix)]
 fn verify_same_user_std_unix(stream: &UnixStream) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -322,23 +328,39 @@ fn connect_web_api_with(
         }
     }
 
-    let web_sock = runtime_dir.join("web.sock");
-    if web_sock.exists()
-        && let Ok(s) = UnixStream::connect(&web_sock)
+    #[cfg(unix)]
     {
-        verify_same_user_std_unix(&s)?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
-        let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
-        return Ok((WebStream::Unix(s), web_port));
+        let web_sock = runtime_dir.join("web.sock");
+        if web_sock.exists()
+            && let Ok(s) = UnixStream::connect(&web_sock)
+        {
+            verify_same_user_std_unix(&s)?;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
+            return Ok((WebStream::Unix(s), web_port));
+        }
     }
-    let addr = format!("127.0.0.1:{web_port}");
+    let eff_port = {
+        #[cfg(not(unix))]
+        {
+            lattice_ipc::load_local_endpoints(runtime_dir)
+                .filter(|e| e.web_port > 0)
+                .map(|e| e.web_port)
+                .unwrap_or(web_port)
+        }
+        #[cfg(unix)]
+        {
+            web_port
+        }
+    };
+    let addr = format!("127.0.0.1:{eff_port}");
     let s = TcpStream::connect(&addr).map_err(|e| {
-        format!("cannot connect to Lattice Web API ({web_sock:?} or {addr}): {e}")
+        format!("cannot connect to Lattice Web API ({addr}): {e}")
     })?;
     let _ = s.set_nodelay(true);
     let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
-    Ok((WebStream::Tcp(s), web_port))
+    Ok((WebStream::Tcp(s), eff_port))
 }
 
 fn connect_web_api(runtime_dir: &Path, web_port: u16) -> Result<(WebStream, u16), String> {
@@ -752,24 +774,40 @@ impl KeepAliveHttpClient {
     }
 
     fn connect_primary(&self) -> Result<(BufReader<WebStream>, u16), String> {
-        let web_sock = self.runtime_dir.join("web.sock");
-        if web_sock.exists()
-            && let Ok(s) = UnixStream::connect(&web_sock)
+        #[cfg(unix)]
         {
-            verify_same_user_std_unix(&s)?;
-            let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
-            let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
-            return Ok((BufReader::new(WebStream::Unix(s)), self.web_port));
+            let web_sock = self.runtime_dir.join("web.sock");
+            if web_sock.exists()
+                && let Ok(s) = UnixStream::connect(&web_sock)
+            {
+                verify_same_user_std_unix(&s)?;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
+                return Ok((BufReader::new(WebStream::Unix(s)), self.web_port));
+            }
         }
+        let eff_port = {
+            #[cfg(not(unix))]
+            {
+                lattice_ipc::load_local_endpoints(&self.runtime_dir)
+                    .filter(|e| e.web_port > 0)
+                    .map(|e| e.web_port)
+                    .unwrap_or(self.web_port)
+            }
+            #[cfg(unix)]
+            {
+                self.web_port
+            }
+        };
 
-        let addr = format!("127.0.0.1:{}", self.web_port);
+        let addr = format!("127.0.0.1:{eff_port}");
         let s = TcpStream::connect(&addr).map_err(|e| {
-            format!("cannot connect to Lattice Web API ({web_sock:?} or {addr}): {e}")
+            format!("cannot connect to Lattice Web API ({addr}): {e}")
         })?;
         let _ = s.set_nodelay(true);
         let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
-        Ok((BufReader::new(WebStream::Tcp(s)), self.web_port))
+        Ok((BufReader::new(WebStream::Tcp(s)), eff_port))
     }
 
     fn connect_mtls_cached(&mut self, port: u16) -> Result<WebStream, String> {
@@ -1440,18 +1478,15 @@ pub fn download_fs_file(
         std::process::id()
     ));
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
+        let mut f = lattice_core::platform::open_private_new(&tmp)
             .map_err(|e| format!("failed to create temp file for '{}': {e}", local_dest.display()))?;
         if let Err(e) = f.write_all(&resp.body) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("failed to write '{}': {e}", local_dest.display()));
         }
     }
+    #[cfg(windows)]
+    let _ = fs::remove_file(local_dest);
     fs::rename(&tmp, local_dest).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("failed to move downloaded file to '{}': {e}", local_dest.display())

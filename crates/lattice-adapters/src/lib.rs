@@ -318,17 +318,25 @@ pub fn find_harness_binary(bin: &str) -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         search_dirs.extend(std::env::split_paths(&path_var));
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(home);
+    if let Some(h) = lattice_core::platform::home_dir() {
         search_dirs.push(h.join(".local/bin"));
         search_dirs.push(h.join(".cargo/bin"));
         search_dirs.push(h.join(".grok/bin"));
         search_dirs.push(h.join(".bun/bin"));
     }
-    search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
-    search_dirs.push(PathBuf::from("/opt/homebrew/sbin"));
-    search_dirs.push(PathBuf::from("/usr/local/bin"));
-    search_dirs.push(PathBuf::from("/usr/bin"));
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA")
+        && !appdata.trim().is_empty()
+    {
+        search_dirs.push(PathBuf::from(appdata.trim()).join("npm"));
+    }
+    #[cfg(not(windows))]
+    {
+        search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        search_dirs.push(PathBuf::from("/opt/homebrew/sbin"));
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+        search_dirs.push(PathBuf::from("/usr/bin"));
+    }
 
     for dir in search_dirs {
         let candidate = dir.join(trimmed);
@@ -345,6 +353,15 @@ pub fn find_harness_binary(bin: &str) -> Option<PathBuf> {
             #[cfg(not(unix))]
             {
                 return Some(candidate);
+            }
+        }
+        #[cfg(windows)]
+        if Path::new(trimmed).extension().is_none() {
+            for ext in [".exe", ".cmd", ".bat", ".com"] {
+                let win_cand = dir.join(format!("{trimmed}{ext}"));
+                if win_cand.is_file() {
+                    return Some(win_cand);
+                }
             }
         }
     }
@@ -1213,6 +1230,7 @@ impl IsolatedJudgeTempDir {
                 .unwrap_or(0);
             let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let candidate = base.join(format!("lattice-judge-{pid}-{nanos}-{seq}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {

@@ -826,17 +826,30 @@ pub async fn run_sandbox_verifier_with_origin(
 
     // Use non-login, non-rc bash (`--noprofile --norc -c`) with isolated HOME so user
     // shell init scripts (~/.profile, ~/.bashrc) cannot re-introduce API keys or secrets.
-    let bash_bin = lattice_core::default_bash_path();
     #[cfg(target_os = "macos")]
     const SANDBOX_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     const SANDBOX_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
-    let mut cmd = tokio::process::Command::new(bash_bin);
-    if bash_bin.ends_with("bash") {
-        cmd.args(["--noprofile", "--norc", "-c", cmd_str]);
-    } else {
-        cmd.args(["-c", cmd_str]);
-    }
+    #[cfg(windows)]
+    const SANDBOX_PATH: &str = r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0";
+
+    #[cfg(unix)]
+    let mut cmd = {
+        let bash_bin = lattice_core::default_bash_path();
+        let mut c = tokio::process::Command::new(bash_bin);
+        if bash_bin.ends_with("bash") {
+            c.args(["--noprofile", "--norc", "-c", cmd_str]);
+        } else {
+            c.args(["-c", cmd_str]);
+        }
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str]);
+        c
+    };
     cmd.current_dir(cwd)
         .env_clear()
         .env("PATH", SANDBOX_PATH)
@@ -850,6 +863,7 @@ pub async fn run_sandbox_verifier_with_origin(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
             let _ = libc::setpgid(0, 0);
@@ -938,6 +952,7 @@ pub async fn run_sandbox_verifier_with_origin(
             lat,
         ),
         Err(_) => {
+            #[cfg(unix)]
             if let Some(pid) = child_pid
                 && pid > 1
             {
@@ -945,6 +960,8 @@ pub async fn run_sandbox_verifier_with_origin(
                     let _ = libc::kill(-(pid as i32), libc::SIGKILL);
                 }
             }
+            #[cfg(not(unix))]
+            let _ = child_pid;
             let _ = child.kill().await;
             (
                 ParsedJudgeDecision {

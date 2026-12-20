@@ -72,14 +72,17 @@ fn find_bun() -> Option<PathBuf> {
     if let Some(b) = env::var_os("BUN").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(b));
     }
+    let bin_name = if cfg!(windows) { "bun.exe" } else { "bun" };
     let mut candidates: Vec<PathBuf> = env::var_os("PATH")
-        .map(|p| env::split_paths(&p).map(|d| d.join("bun")).collect())
+        .map(|p| env::split_paths(&p).map(|d| d.join(bin_name)).collect())
         .unwrap_or_default();
-    if let Some(home) = env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".bun/bin/bun"));
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        candidates.push(PathBuf::from(home).join(".bun").join("bin").join(bin_name));
     }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/bun"));
-    candidates.push(PathBuf::from("/usr/local/bin/bun"));
+    if !cfg!(windows) {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/bun"));
+        candidates.push(PathBuf::from("/usr/local/bin/bun"));
+    }
     candidates.into_iter().find(|p| p.is_file())
 }
 
@@ -91,6 +94,8 @@ fn bun_compile_target() -> Option<&'static str> {
         ("macos", "x86_64") => Some("bun-darwin-x64"),
         ("linux", "x86_64") => Some("bun-linux-x64"),
         ("linux", "aarch64") => Some("bun-linux-arm64"),
+        ("windows", "x86_64") => Some("bun-windows-x64"),
+        ("windows", "aarch64") => Some("bun-windows-arm64"),
         _ => None,
     }
 }
@@ -119,7 +124,12 @@ fn compile_with_bun(web_dir: &Path, out_bin: &Path) -> Result<Vec<u8>, String> {
     }
     let bun = find_bun().ok_or_else(|| "bun not found".to_string())?;
     check_bun_version(&bun)?;
-    let tmp = out_bin.with_extension("tmp");
+    let target_is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let tmp = if target_is_windows {
+        out_bin.with_extension("tmp.exe")
+    } else {
+        out_bin.with_extension("tmp")
+    };
     let mut cmd = Command::new(&bun);
     cmd.current_dir(web_dir)
         .args(["build", "--compile", "--minify"]);
@@ -138,8 +148,11 @@ fn compile_with_bun(web_dir: &Path, out_bin: &Path) -> Result<Vec<u8>, String> {
             stderr.lines().last().unwrap_or("unknown error")
         ));
     }
-    let bytes = fs::read(&tmp).map_err(|e| format!("read compiled host: {e}"))?;
+    let bytes = fs::read(&tmp)
+        .or_else(|_| fs::read(tmp.with_extension("exe")))
+        .map_err(|e| format!("read compiled host: {e}"))?;
     let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(tmp.with_extension("exe"));
     Ok(bytes)
 }
 

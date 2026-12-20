@@ -6,6 +6,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1329,6 +1330,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(&check_dir)
         .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
     reject_if_symlink(&check_dir)?;
+    #[cfg(unix)]
     fs::set_permissions(&check_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("failed to chmod 0700 {}: {e}", dir.display()))?;
     Ok(())
@@ -1354,10 +1356,13 @@ pub fn write_pem_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Strin
     let target_path = parent.join(file_name);
 
     let write_res = (|| -> Result<(), String> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut f = opts
             .open(&tmp_path)
             .map_err(|e| format!("failed to create temp file {}: {e}", tmp_path.display()))?;
         f.write_all(data)
@@ -1367,6 +1372,20 @@ pub fn write_pem_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Strin
         drop(f);
         reject_if_symlink(&target_path)?;
         reject_if_symlink(path)?;
+        #[cfg(windows)]
+        {
+            if fs::rename(&tmp_path, &target_path).is_err() {
+                let _ = fs::remove_file(&target_path);
+                fs::rename(&tmp_path, &target_path).map_err(|e| {
+                    format!(
+                        "failed to rename {} -> {}: {e}",
+                        tmp_path.display(),
+                        target_path.display()
+                    )
+                })?;
+            }
+        }
+        #[cfg(not(windows))]
         fs::rename(&tmp_path, &target_path).map_err(|e| {
             format!(
                 "failed to rename {} -> {}: {e}",
@@ -1662,6 +1681,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_pem_atomic_writes_0600_and_rejects_target_or_parent_symlinks() {
         let tmp = tempfile::tempdir().unwrap();

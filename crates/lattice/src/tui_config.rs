@@ -95,16 +95,7 @@ pub fn config_path() -> PathBuf {
     {
         return PathBuf::from(explicit);
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("lattice").join("tui.json");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".config")
-        .join("lattice")
-        .join("tui.json")
+    lattice_core::platform::config_dir().join("tui.json")
 }
 
 pub fn load_tui_config() -> TuiConfig {

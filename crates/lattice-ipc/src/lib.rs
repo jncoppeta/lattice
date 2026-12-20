@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio_rustls::TlsConnector;
 
 pub const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -431,7 +433,40 @@ pub fn jsonrpc_err(id: Value, code: i32, message: impl Into<String>, data: Optio
     })
 }
 
+/// Local loopback TCP endpoint discovery written atomically to `<runtime_dir>/endpoints.json`
+/// on non-Unix platforms (Windows) where Unix domain sockets are unavailable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalEndpointsDiscovery {
+    #[serde(default)]
+    pub control_port: u16,
+    #[serde(default)]
+    pub pty_port: u16,
+    #[serde(default)]
+    pub bus_port: u16,
+    #[serde(default)]
+    pub web_port: u16,
+    #[serde(default)]
+    pub pid: u32,
+}
+
+pub fn load_local_endpoints(runtime_dir: &Path) -> Option<LocalEndpointsDiscovery> {
+    let path = runtime_dir.join("endpoints.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn write_local_endpoints(
+    runtime_dir: &Path,
+    endpoints: &LocalEndpointsDiscovery,
+) -> std::io::Result<()> {
+    let path = runtime_dir.join("endpoints.json");
+    let bytes = serde_json::to_vec_pretty(endpoints)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    lattice_core::platform::write_private_atomic(&path, &bytes)
+}
+
 /// Verifies kernel peer credentials (`SO_PEERCRED` on Linux, `getpeereid` on macOS).
+#[cfg(unix)]
 pub fn verify_same_user_peer(stream: &UnixStream) -> Result<u32, IpcError> {
     let cred = stream.peer_cred()?;
     let my_uid = unsafe { libc::geteuid() };
@@ -444,9 +479,12 @@ pub fn verify_same_user_peer(stream: &UnixStream) -> Result<u32, IpcError> {
     Ok(cred.uid())
 }
 
-/// Unified local IPC stream supporting either same-user Unix domain sockets or strict TLS 1.3 mTLS over loopback TCP.
+/// Unified local IPC stream supporting same-user Unix domain sockets (Unix),
+/// token-authenticated loopback TCP (Windows), or strict TLS 1.3 mTLS over loopback TCP.
 pub enum IpcStream {
+    #[cfg(unix)]
     Unix(UnixStream),
+    Tcp(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
@@ -463,7 +501,9 @@ impl AsyncRead for IpcStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
+            #[cfg(unix)]
             IpcStream::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            IpcStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             IpcStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
@@ -476,21 +516,27 @@ impl AsyncWrite for IpcStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
+            #[cfg(unix)]
             IpcStream::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            IpcStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             IpcStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
+            #[cfg(unix)]
             IpcStream::Unix(s) => Pin::new(s).poll_flush(cx),
+            IpcStream::Tcp(s) => Pin::new(s).poll_flush(cx),
             IpcStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
+            #[cfg(unix)]
             IpcStream::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            IpcStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             IpcStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
@@ -565,10 +611,41 @@ async fn connect_ipc_endpoint(
         return connect_mtls_loopback_with_triplet(port_of(d), &ca, &cert, &key).await;
     }
 
-    let sock_path = runtime_dir.join(sock_name);
-    let stream = UnixStream::connect(&sock_path).await?;
-    verify_same_user_peer(&stream)?;
-    Ok(IpcStream::Unix(stream))
+    #[cfg(unix)]
+    {
+        let sock_path = runtime_dir.join(sock_name);
+        let stream = UnixStream::connect(&sock_path).await?;
+        verify_same_user_peer(&stream)?;
+        Ok(IpcStream::Unix(stream))
+    }
+    #[cfg(not(unix))]
+    {
+        let eps = load_local_endpoints(runtime_dir).ok_or_else(|| {
+            IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "daemon endpoints.json not found in {}",
+                    runtime_dir.display()
+                ),
+            ))
+        })?;
+        let port = match sock_name {
+            "pty.sock" => eps.pty_port,
+            _ => eps.control_port,
+        };
+        if port == 0 {
+            return Err(IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                format!("no active loopback port for {sock_name} in endpoints.json"),
+            )));
+        }
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+            .await
+            .map_err(|_| IpcError::Timeout(5_000))??;
+        let _ = tcp.set_nodelay(true);
+        Ok(IpcStream::Tcp(tcp))
+    }
 }
 
 /// Connects to the daemon PTY binary stream using the fail-closed mTLS / Unix socket decision matrix.
@@ -651,9 +728,22 @@ impl ControlClient {
         Ok(client)
     }
 
+    #[cfg(unix)]
     pub async fn connect_raw(sock_path: &Path) -> Result<Self, IpcError> {
         let stream = UnixStream::connect(sock_path).await?;
         let (r, w) = IpcStream::Unix(stream).into_split();
+        Ok(Self {
+            reader: BufReader::new(r),
+            writer: w,
+            next_id: 1,
+        })
+    }
+
+    pub async fn connect_raw_tcp(port: u16) -> Result<Self, IpcError> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let stream = TcpStream::connect(addr).await?;
+        let _ = stream.set_nodelay(true);
+        let (r, w) = IpcStream::Tcp(stream).into_split();
         Ok(Self {
             reader: BufReader::new(r),
             writer: w,
@@ -725,22 +815,27 @@ pub const MAX_UNIX_SOCKET_PATH_LEN: usize = 108;
 /// Validates that `path` fits strictly within the OS `sockaddr_un.sun_path` limit
 /// (`< 104` bytes on macOS, `< 108` bytes on Linux, leaving space for the NUL terminator).
 pub fn validate_unix_socket_path(path: &Path) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
-    let len = path.as_os_str().as_bytes().len();
-    if len >= MAX_UNIX_SOCKET_PATH_LEN {
-        return Err(format!(
-            "Unix socket path '{}' is {} bytes, which exceeds the OS sun_path limit (< {} bytes); set LATTICE_RUNTIME_DIR to a shorter directory (e.g. /tmp/lattice-<uid>)",
-            path.display(),
-            len,
-            MAX_UNIX_SOCKET_PATH_LEN
-        ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let len = path.as_os_str().as_bytes().len();
+        if len >= MAX_UNIX_SOCKET_PATH_LEN {
+            return Err(format!(
+                "Unix socket path '{}' is {} bytes, which exceeds the OS sun_path limit (< {} bytes); set LATTICE_RUNTIME_DIR to a shorter directory (e.g. /tmp/lattice-<uid>)",
+                path.display(),
+                len,
+                MAX_UNIX_SOCKET_PATH_LEN
+            ));
+        }
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
 /// Verifies that `dir` (if it already exists) is a real directory (not a symlink),
 /// owned by `uid`, and has `0o700` permissions (tightening mode to `0o700` if needed).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 fn verify_runtime_dir_safety(dir: &Path, uid: u32, must_exist: bool) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     match std::fs::symlink_metadata(dir) {
@@ -772,13 +867,13 @@ fn dir_has_live_daemon_pid(dir: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(dir.join("daemon.pid")) else {
         return false;
     };
-    let Ok(pid) = raw.trim().parse::<i32>() else {
+    let Ok(pid) = raw.trim().parse::<u32>() else {
         return false;
     };
     if pid <= 1 {
         return false;
     }
-    unsafe { libc::kill(pid, 0) == 0 }
+    lattice_core::platform::pid_is_alive(pid)
 }
 
 pub fn default_runtime_dir() -> PathBuf {
@@ -790,33 +885,41 @@ pub fn default_runtime_dir() -> PathBuf {
     if let Some(dir) = live_runtime_dir() {
         return dir;
     }
-    let uid = unsafe { libc::geteuid() };
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
-        // Short, deterministic across Terminal, SSH, and launchd, safely under macOS's 104-byte sun_path limit.
-        let candidate = PathBuf::from(format!("/tmp/lattice-{uid}"));
-        if verify_runtime_dir_safety(&candidate, uid, false) {
-            return candidate;
-        }
-        return env::temp_dir().join(format!("lattice-{uid}"));
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
-            && !xdg.is_empty()
+        let uid = unsafe { libc::geteuid() };
+        #[cfg(target_os = "macos")]
         {
-            return PathBuf::from(xdg).join("lattice");
+            // Short, deterministic across Terminal, SSH, and launchd, safely under macOS's 104-byte sun_path limit.
+            let candidate = PathBuf::from(format!("/tmp/lattice-{uid}"));
+            if verify_runtime_dir_safety(&candidate, uid, false) {
+                return candidate;
+            }
+            return env::temp_dir().join(format!("lattice-{uid}"));
         }
-        env::temp_dir().join(format!("lattice-{uid}"))
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
+                && !xdg.is_empty()
+            {
+                return PathBuf::from(xdg).join("lattice");
+            }
+            env::temp_dir().join(format!("lattice-{uid}"))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        lattice_core::platform::state_dir()
+            .join("lattice")
+            .join("run")
     }
 }
 
 /// A runtime directory that already has a live daemon, so a bare `lattice`
 /// attaches to the daemon the web UI / service is using instead of spawning another one.
-/// Prefers a directory whose `control.sock` (or mTLS port) actually connects over bare `.exists()`,
+/// Prefers a directory whose `control.sock` (or loopback/mTLS port) actually connects over bare `.exists()`,
 /// falling back to a directory with a live `daemon.pid`.
 fn live_runtime_dir() -> Option<PathBuf> {
-    let uid = unsafe { libc::geteuid() };
     let mut candidates = Vec::new();
     let mut push_unique = |p: PathBuf| {
         if !candidates.contains(&p) {
@@ -828,35 +931,63 @@ fn live_runtime_dir() -> Option<PathBuf> {
     {
         push_unique(PathBuf::from(state).join("lattice/run"));
     }
-    if let Ok(home) = env::var("HOME")
-        && !home.is_empty()
-    {
-        push_unique(PathBuf::from(home).join(".local/state/lattice/run"));
+    push_unique(lattice_core::platform::state_dir().join("lattice").join("run"));
+    if let Some(home) = lattice_core::platform::home_dir() {
+        push_unique(home.join(".local/state/lattice/run"));
     }
-    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
-        && !xdg.is_empty()
+    #[cfg(unix)]
     {
-        push_unique(PathBuf::from(xdg).join("lattice"));
+        let uid = unsafe { libc::geteuid() };
+        if let Ok(xdg) = env::var("XDG_RUNTIME_DIR")
+            && !xdg.is_empty()
+        {
+            push_unique(PathBuf::from(xdg).join("lattice"));
+        }
+        push_unique(PathBuf::from(format!("/tmp/lattice-{uid}")));
+        push_unique(env::temp_dir().join(format!("lattice-{uid}")));
     }
-    push_unique(PathBuf::from(format!("/tmp/lattice-{uid}")));
-    push_unique(env::temp_dir().join(format!("lattice-{uid}")));
+    #[cfg(not(unix))]
+    {
+        push_unique(env::temp_dir().join("lattice-run"));
+    }
 
-    // Only inspect existing, non-symlink directories owned by the current user.
+    // Only inspect existing, non-symlink directories (owned by current user on Unix).
     let safe_candidates: Vec<PathBuf> = candidates
         .into_iter()
         .filter(|dir| {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(dir)
-                .map(|m| !m.file_type().is_symlink() && m.is_dir() && m.uid() == uid)
-                .unwrap_or(false)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let uid = unsafe { libc::geteuid() };
+                std::fs::symlink_metadata(dir)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir() && m.uid() == uid)
+                    .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::symlink_metadata(dir)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(false)
+            }
         })
         .collect();
 
-    // Pass 1: prefer a directory whose control.sock or mTLS control port actually connects.
+    // Pass 1: prefer a directory whose control.sock, endpoints.json, or mTLS control port actually connects.
     for dir in &safe_candidates {
-        let sock = dir.join("control.sock");
-        if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-            return Some(dir.clone());
+        #[cfg(unix)]
+        {
+            let sock = dir.join("control.sock");
+            if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+                return Some(dir.clone());
+            }
+        }
+        if let Some(eps) = load_local_endpoints(dir)
+            && eps.control_port > 0
+        {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, eps.control_port));
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+                return Some(dir.clone());
+            }
         }
         if let Some(disc) = tls::load_mtls_discovery(dir)
             && disc.enabled
@@ -872,6 +1003,7 @@ fn live_runtime_dir() -> Option<PathBuf> {
     // Pass 2: fall back to a directory with a socket/discovery file and a live daemon PID.
     safe_candidates.into_iter().find(|dir| {
         let has_endpoint = dir.join("control.sock").exists()
+            || load_local_endpoints(dir).is_some_and(|e| e.control_port > 0)
             || tls::load_mtls_discovery(dir).is_some_and(|d| d.enabled && d.control_tls_port > 0);
         has_endpoint && dir_has_live_daemon_pid(dir)
     })
@@ -888,13 +1020,11 @@ pub fn default_data_dir() -> PathBuf {
     {
         return PathBuf::from(xdg).join("lattice");
     }
-    if let Ok(home) = env::var("HOME") {
-        #[cfg(target_os = "macos")]
-        return PathBuf::from(home).join("Library/Application Support/Lattice");
-        #[cfg(not(target_os = "macos"))]
-        return PathBuf::from(home).join(".local/share/lattice");
+    #[cfg(target_os = "macos")]
+    if let Some(home) = lattice_core::platform::home_dir() {
+        return home.join("Library/Application Support/Lattice");
     }
-    PathBuf::from(".lattice-data")
+    lattice_core::platform::data_dir().join("lattice")
 }
 
 #[cfg(test)]
@@ -990,6 +1120,7 @@ mod tests {
 
     #[test]
     fn x509_p256_and_ed25519_pki_init_inspect_validate_and_issue_to_dir() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         use x509::{
             CertRole, KeyAlg, generate_ca, init_pki_dir, inspect_cert_pem, issue_leaf,
@@ -1064,18 +1195,21 @@ mod tests {
             let pki_dir = tmp.path().join("pki");
             let res = init_pki_dir(&pki_dir, "node-1", 3650, 365, alg, false).unwrap();
             assert_eq!(res.files.len(), 8);
-            assert_eq!(
-                std::fs::metadata(&pki_dir).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            assert_eq!(
-                std::fs::metadata(pki_dir.join("ca.key"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    std::fs::metadata(&pki_dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                assert_eq!(
+                    std::fs::metadata(pki_dir.join("ca.key"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
             // Re-init without force must fail
             assert!(init_pki_dir(&pki_dir, "node-1", 3650, 365, alg, false).is_err());
 
@@ -1303,7 +1437,6 @@ mod tests {
 
     #[test]
     fn mtls_discovery_roundtrip_and_symlink_rejection() {
-        use std::os::unix::fs::PermissionsExt;
         use tls::{MtlsDiscovery, load_mtls_discovery, remove_mtls_discovery, write_mtls_discovery};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1326,12 +1459,16 @@ mod tests {
         };
 
         write_mtls_discovery(tmp.path(), &disc).unwrap();
-        let mode = std::fs::metadata(tmp.path().join("mtls.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(tmp.path().join("mtls.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let loaded = load_mtls_discovery(tmp.path()).unwrap();
         assert_eq!(loaded, disc);
@@ -1353,17 +1490,20 @@ mod tests {
         assert!(load_mtls_discovery(tmp.path()).is_none());
 
         // Symlink rejection on mtls.json
-        let target = tmp.path().join("target.json");
-        std::fs::write(&target, serde_json::to_vec(&disc).unwrap()).unwrap();
-        std::os::unix::fs::symlink(&target, tmp.path().join("mtls.json")).unwrap();
-        assert!(
-            load_mtls_discovery(tmp.path()).is_none(),
-            "load_mtls_discovery must reject symlinks"
-        );
-        assert!(
-            write_mtls_discovery(tmp.path(), &disc).is_err(),
-            "write_mtls_discovery must reject symlinks"
-        );
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target.json");
+            std::fs::write(&target, serde_json::to_vec(&disc).unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, tmp.path().join("mtls.json")).unwrap();
+            assert!(
+                load_mtls_discovery(tmp.path()).is_none(),
+                "load_mtls_discovery must reject symlinks"
+            );
+            assert!(
+                write_mtls_discovery(tmp.path(), &disc).is_err(),
+                "write_mtls_discovery must reject symlinks"
+            );
+        }
     }
 
     #[test]
@@ -1381,6 +1521,7 @@ mod tests {
         assert!(validate_unix_socket_path(&under_limit).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_runtime_dir_safety_rejects_symlink_and_enforces_0700() {
         use std::os::unix::fs::PermissionsExt;

@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -24,6 +23,9 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(not(unix))]
+use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::{Notify, mpsc};
@@ -2089,41 +2091,41 @@ async fn connect_or_autostart(
         return Err("the Lattice daemon is not running".into());
     }
 
-    fs::create_dir_all(&opts.runtime_dir)?;
-    let _ = fs::set_permissions(&opts.runtime_dir, fs::Permissions::from_mode(0o700));
+    lattice_core::platform::ensure_private_dir(&opts.runtime_dir)?;
     let log_path = opts.runtime_dir.join("lattice-daemon.log");
     let log_out = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&log_path)?
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&log_path)?
+        }
+        #[cfg(not(unix))]
+        {
+            OpenOptions::new().create(true).append(true).open(&log_path)?
+        }
     };
-    let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+    let _ = lattice_core::platform::set_private_file_perms(&log_path);
     let log_err = log_out.try_clone()?;
 
     // Bare `lattice` / TUI auto-start ALWAYS launches the daemon in TUI-only mode
-    // (local Unix sockets only — zero Tailcat, SSH, host API, or network ports).
-    let std_cmd = crate::host::daemon_command(
+    // (local IPC only — zero Tailcat, SSH, host API, or external network ports).
+    let mut std_cmd = crate::host::daemon_command(
         &opts.runtime_dir,
         opts.data_dir.as_deref(),
         opts.orchestrator_harness.as_deref(),
         true,
     );
+    lattice_core::platform::detach_std_command(&mut std_cmd);
     let daemon_bin = PathBuf::from(std_cmd.get_program());
     let mut cmd = Command::from(std_cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
-
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
 
     cmd.spawn().map_err(|e| {
         format!(
@@ -2428,13 +2430,36 @@ async fn run_event_loop(
     let sync_notify = std::sync::Arc::new(Notify::new());
 
     let bus_notify = sync_notify.clone();
+    #[cfg(unix)]
     let bus_sock_path = runtime_dir.join("bus.sock");
+    #[cfg(not(unix))]
+    let bus_runtime_dir = runtime_dir.to_path_buf();
     let bus_task = tokio::spawn(async move {
         if tui_only {
             return;
         }
         loop {
+            #[cfg(unix)]
             if let Ok(stream) = UnixStream::connect(&bus_sock_path).await {
+                let (rd, mut wr) = stream.into_split();
+                let sub = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.subscribe\",\"params\":{}}\n";
+                if wr.write_all(sub.as_bytes()).await.is_ok() {
+                    let mut lines = BufReader::new(rd).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.contains("session.event")
+                            || line.contains("agent")
+                            || line.contains("machine")
+                        {
+                            bus_notify.notify_one();
+                        }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            if let Some(ep) = lattice_ipc::load_local_endpoints(&bus_runtime_dir)
+                && ep.bus_port > 0
+                && let Ok(stream) = TcpStream::connect(("127.0.0.1", ep.bus_port)).await
+            {
                 let (rd, mut wr) = stream.into_split();
                 let sub = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.subscribe\",\"params\":{}}\n";
                 if wr.write_all(sub.as_bytes()).await.is_ok() {
@@ -8472,7 +8497,18 @@ fn find_agent_in_process_tree(root_pid: u32) -> Option<String> {
         return None;
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        for name in lattice_core::platform::descendant_process_names(root_pid) {
+            let base = name.strip_suffix(".exe").unwrap_or(&name);
+            if is_known_agent_program(base) {
+                return Some(canonical_agent_kind(base).to_string());
+            }
+        }
+        return None;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let mut queue = std::collections::VecDeque::new();
         let mut visited = HashSet::new();
@@ -8795,7 +8831,11 @@ fn probe_git_for_cwds(cwds: &[String]) -> HashMap<String, GitInfo> {
         "-c",
         "core.sshCommand=false",
         "-c",
-        "core.hooksPath=/dev/null",
+        if cfg!(windows) {
+            "core.hooksPath=NUL"
+        } else {
+            "core.hooksPath=/dev/null"
+        },
         "-c",
         "protocol.ext.allow=never",
     ];
@@ -8943,21 +8983,37 @@ fn default_cwd_str() -> String {
     std::env::current_dir()
         .ok()
         .map(|p| p.display().to_string())
-        .or_else(|| std::env::var("HOME").ok())
-        .unwrap_or_else(|| "/".into())
+        .or_else(|| lattice_core::platform::home_dir().map(|p| p.display().to_string()))
+        .unwrap_or_else(|| if cfg!(windows) { "C:\\".into() } else { "/".into() })
 }
 
 fn default_shell_name() -> String {
-    std::env::var("SHELL")
-        .ok()
-        .and_then(|s| {
-            Path::new(&s)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(String::from)
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "bash".into())
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC")
+            .ok()
+            .and_then(|s| {
+                Path::new(&s)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "powershell.exe".into())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .and_then(|s| {
+                Path::new(&s)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bash".into())
+    }
 }
 
 fn detect_hostname() -> String {

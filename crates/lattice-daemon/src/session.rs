@@ -8,7 +8,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -101,7 +102,10 @@ pub fn load(data_dir: &Path) -> SessionDoc {
     };
     let mtime = meta.modified().ok();
     let len = meta.len();
+    #[cfg(unix)]
     let ino = meta.ino();
+    #[cfg(not(unix))]
+    let ino = 0u64;
     if mtime.is_some()
         && let Ok(guard) = session_cache().lock()
         && let Some(cached) = guard.get(&path)
@@ -130,32 +134,33 @@ pub fn load(data_dir: &Path) -> SessionDoc {
 }
 
 fn save_internal(data_dir: &Path, doc: &SessionDoc, sync_disk: bool) {
-    use std::os::unix::fs::OpenOptionsExt;
     let _ = fs::create_dir_all(data_dir);
     let path = session_path(data_dir);
     let text = serde_json::to_string_pretty(doc).unwrap_or_else(|_| "{}".into());
     let tmp = data_dir.join(format!(".session.json.tmp.{}", uuid::Uuid::new_v4().simple()));
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-    {
+    if let Ok(mut file) = lattice_core::platform::open_private_new(&tmp) {
         let _ = file.write_all(text.as_bytes());
         if sync_disk {
             let _ = file.sync_all();
         }
+        drop(file);
+        #[cfg(windows)]
+        let _ = fs::remove_file(&path);
         let _ = fs::rename(&tmp, &path);
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        let _ = lattice_core::platform::set_private_file_perms(&path);
         if let Ok(meta) = fs::metadata(&path)
             && let Ok(mut guard) = session_cache().lock()
         {
+            #[cfg(unix)]
+            let ino = meta.ino();
+            #[cfg(not(unix))]
+            let ino = 0u64;
             guard.insert(
                 path,
                 CachedSession {
                     mtime: meta.modified().ok(),
                     len: meta.len(),
-                    ino: meta.ino(),
+                    ino,
                     doc: doc.clone(),
                 },
             );
@@ -552,25 +557,48 @@ fn row_text(cells: &[TerminalCell]) -> String {
 }
 
 fn default_cwd() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/".into())
+    lattice_core::platform::home_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| if cfg!(windows) { "C:\\".into() } else { "/".into() })
 }
 
 fn default_shell_program() -> String {
-    std::env::var("SHELL")
-        .ok()
-        .and_then(|s| {
-            Path::new(&s)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(String::from)
-        })
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 64
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        })
-        .unwrap_or_else(|| "sh".into())
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC")
+            .ok()
+            .and_then(|s| {
+                Path::new(&s)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+            })
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
+            .unwrap_or_else(|| "powershell.exe".into())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .and_then(|s| {
+                Path::new(&s)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+            })
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
+            .unwrap_or_else(|| "sh".into())
+    }
 }
 
 fn new_tab(doc: &SessionDoc, cwd: &str) -> Tab {

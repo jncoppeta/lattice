@@ -15,7 +15,6 @@ lattice-ipc.workspace = true
 lattice-pty.workspace = true
 lattice-runtime.workspace = true
 lattice-storage.workspace = true
-libc.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
@@ -24,6 +23,9 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
