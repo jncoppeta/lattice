@@ -77,7 +77,7 @@ AGENTS, DAGS, WATCHES & FILES (add --json for structured agent output):
   lattice flow apply | list | get | delete          One-shot declarative YAML/JSON automation flow compiler
   lattice msg send | inbox | ack | reply | list     Durable queued agent-to-agent messaging (local & multi-machine)
   lattice tls init | issue | enable | rotate        Zero-CVE pure-Rust TLS 1.3 mTLS PKI & zero-downtime cert rotation
-  lattice policy list | set <feat> on|off | reset   Local-only Mesh RBAC boolean exposure toggles (16 features)
+  lattice policy list | set <feat> on|off | reset   Local-only Mesh RBAC boolean exposure toggles (17 features)
   lattice orchestrator harnesses | switch <h>       Inspect or switch Orchestrator Seat harness
   lattice doctor [--json]                           Full health check (daemon, mTLS, webhooks, Tailcat, harnesses)
 
@@ -4058,7 +4058,7 @@ enum PolicyAction {
     },
     /// Toggle a Mesh RBAC feature ON or OFF (local CLI always allowed; --machine <peer> requires policy_remote_update=on on target)
     Set {
-        /// Feature key (policy_read, policy_remote_update, panes_view, panes_spawn, panes_input, files_read, files_write, files_upload, files_download, dags_templates, queues_expose, messaging_expose, loops_expose, adapters_expose, traces_evals_expose, memory_expose, or 'all')
+        /// Feature key (policy_read, policy_remote_update, system_remote_upgrade, panes_view, panes_spawn, panes_input, files_read, files_write, files_upload, files_download, dags_templates, queues_expose, messaging_expose, loops_expose, adapters_expose, traces_evals_expose, memory_expose, or 'all')
         feature: String,
         /// Toggle value: on | off | true | false | 1 | 0
         value: String,
@@ -4080,7 +4080,7 @@ fn parse_policy_bool(raw: &str) -> Result<bool, String> {
 fn print_policy_table(payload: &Value) {
     let mid = payload["machine_id"].as_str().unwrap_or("local");
     let entries = payload["entries"].as_array();
-    let total = entries.map(|e| e.len()).unwrap_or(16);
+    let total = entries.map(|e| e.len()).unwrap_or(17);
     let enabled = payload["enabled_count"].as_u64().unwrap_or_else(|| {
         entries
             .map(|arr| {
@@ -16120,7 +16120,7 @@ mod cli_completions_tests {
             .spawn(|| {
                 let mut root = Cli::command();
                 let root_help = root.render_long_help().to_string();
-                assert!(root_help.contains("(16 features)"));
+                assert!(root_help.contains("(17 features)"));
                 assert!(!root_help.contains("(14 features)"));
 
                 let adapter_cmd = root

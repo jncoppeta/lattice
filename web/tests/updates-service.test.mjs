@@ -83,10 +83,11 @@ test('detectJustUpdated and buildUpdateNotices track unread and ack state', () =
 		recentNotices: notices,
 		ackedKeys: [notices[0].key]
 	})
-	assert.equal(built.length, 3)
+	// Acknowledged notices are removed from the visible queue
+	assert.equal(built.length, 2)
 	assert.equal(built[0].kind, 'update_available')
 	assert.equal(built[0].unread, true)
-	assert.equal(built.find((n) => n.key === notices[0].key)?.unread, false)
+	assert.equal(built.find((n) => n.key === notices[0].key), undefined)
 	assert.equal(built.find((n) => n.key === notices[1].key)?.unread, true)
 
 	// Duplicate persisted notices with different mtime keys but identical component+title collapse to one
@@ -169,9 +170,10 @@ test('createUpdatesService detects behind/ahead commits, blocks dirty install, a
 	assert.equal(blockedRes.ok, false)
 	assert.equal(blockedRes.status, 409)
 
-	// 2. Ack clears unread count
+	// 2. Ack clears unread count AND removes messages from queue
 	const acked = svc.ack({})
 	assert.equal(acked.unreadCount, 0)
+	assert.equal(acked.notices.length, 0)
 
 	// 3. Unpushed local commits ahead of origin/main should NOT falsely claim updateAvailable
 	remoteIsAncestor = true
@@ -243,6 +245,80 @@ test('createUpdatesService integrates daemon system.update.* RPCs when supported
 	const res = await svc.install({ target: 'cli' })
 	assert.equal(res.ok, true)
 	assert.equal(installedViaRpc, true)
+
+	fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('createUpdatesService fans out CLI upgrades across linked machines and respects system_remote_upgrade policy', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-updates-fleet-'))
+	const webDir = path.join(tmpDir, 'web')
+	fs.mkdirSync(webDir, { recursive: true })
+	fs.writeFileSync(path.join(webDir, 'package.json'), JSON.stringify({ version: '0.2.8' }))
+
+	const remoteCalls = []
+	const svc = createUpdatesService({
+		stateFile: path.join(tmpDir, 'update-state.json'),
+		repoDir: tmpDir,
+		webDir,
+		execCmd: async (cmd, args) => {
+			if (cmd === 'lattice' && args[0] === '--version') return { stdout: 'lattice 0.2.7\n', stderr: '' }
+			throw new Error('not a git repo')
+		},
+		dispatchRpc: async (method) => {
+			if (method === 'system.update.check' || method === 'system.update.status') {
+				return { current_version: '0.2.7', latest_version: '0.2.8', available: true }
+			}
+			if (method === 'system.update.install') {
+				return { ok: true, phase: 'installed' }
+			}
+			throw new Error(`unexpected local rpc ${method}`)
+		},
+		listLinkedMachines: () => [
+			{ id: 'tc1', name: 'laptop-outdated', online: true },
+			{ id: 'tc2', name: 'server-locked', online: true },
+			{ id: 'tc3', name: 'mac-uptodate', online: true }
+		],
+		dispatchMachineRpc: async (machineId, method) => {
+			remoteCalls.push(`${machineId}:${method}`)
+			if (machineId === 'tc2') {
+				const err = new Error('Remote CLI upgrades are disabled (system_remote_upgrade=off)')
+				err.policy_key = 'system_remote_upgrade'
+				throw err
+			}
+			if (machineId === 'tc3') {
+				if (method === 'system.update.check' || method === 'system.update.status') {
+					return { current_version: '0.2.8', latest_version: '0.2.8', available: false }
+				}
+				throw new Error('up-to-date machine tc3 must NOT receive system.update.install!')
+			}
+			if (method === 'system.update.check' || method === 'system.update.status') {
+				return { current_version: '0.2.7', latest_version: '0.2.8', available: true }
+			}
+			if (method === 'system.update.install') {
+				return { ok: true, phase: 'installed' }
+			}
+			throw new Error(`unexpected remote rpc ${machineId}:${method}`)
+		}
+	})
+
+	const snap = await svc.check({ force: true })
+	assert.equal(snap.cli.fleetUpdateAvailable, true)
+	assert.equal(snap.cli.updatableMachineCount, 2)
+	assert.equal(snap.cli.linkedMachines.length, 3)
+	assert.equal(snap.cli.linkedMachines[0].status, 'available')
+	assert.equal(snap.cli.linkedMachines[1].blockedByPolicy, true)
+	assert.equal(snap.cli.linkedMachines[1].status, 'blocked_by_policy')
+	assert.equal(snap.cli.linkedMachines[2].status, 'up_to_date')
+
+	const res = await svc.install({ target: 'cli' })
+	assert.equal(res.ok, true)
+	assert.ok(remoteCalls.includes('tc1:system.update.install'))
+	assert.ok(!remoteCalls.includes('tc2:system.update.install'), 'policy-blocked tc2 must not receive install')
+	assert.ok(!remoteCalls.includes('tc3:system.update.install'), 'already-up-to-date tc3 must not receive install')
+	assert.equal(res.machineResults.find((m) => m.id === 'tc1')?.status, 'updated')
+	assert.equal(res.machineResults.find((m) => m.id === 'tc2')?.status, 'blocked_by_policy')
+	assert.match(res.install.message || '', /1 linked updated/)
+	assert.match(res.install.message || '', /1 skipped by policy/)
 
 	fs.rmSync(tmpDir, { recursive: true, force: true })
 })

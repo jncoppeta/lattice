@@ -22,7 +22,7 @@ pub struct MeshPolicyDescriptor {
     pub description: &'static str,
 }
 
-/// All 16 Mesh RBAC feature policy descriptors in canonical display order.
+/// All 17 Mesh RBAC feature policy descriptors in canonical display order.
 pub const MESH_POLICY_DESCRIPTORS: &[MeshPolicyDescriptor] = &[
     MeshPolicyDescriptor {
         key: "policy_read",
@@ -35,6 +35,12 @@ pub const MESH_POLICY_DESCRIPTORS: &[MeshPolicyDescriptor] = &[
         label: "Allow Remote Policy Updates",
         category: "Policy Access",
         description: "Allow Web UI and remote mesh peers to toggle policies on this machine (off by default; enable locally via CLI)",
+    },
+    MeshPolicyDescriptor {
+        key: "system_remote_upgrade",
+        label: "Allow Remote CLI Upgrades",
+        category: "Policy Access",
+        description: "Allow linked Hub and Web UI peers to check and trigger automatic Lattice CLI upgrades on this machine",
     },
     MeshPolicyDescriptor {
         key: "panes_view",
@@ -137,6 +143,9 @@ pub struct MeshRbacPolicy {
     /// Allow Web UI and remote mesh peers to toggle policies on this machine (ONLY toggle defaulting OFF)
     #[serde(default)]
     pub policy_remote_update: bool,
+    /// Allow linked Hub and Web UI peers to check and trigger automatic Lattice CLI upgrades on this machine (default ON)
+    #[serde(default = "default_true")]
+    pub system_remote_upgrade: bool,
     /// Allow remote mesh peers to view workspaces, tabs, panes, and attach terminal streams
     #[serde(default = "default_true")]
     pub panes_view: bool,
@@ -188,12 +197,13 @@ impl Default for MeshRbacPolicy {
 }
 
 impl MeshRbacPolicy {
-    /// Returns the canonical default policy: 15 feature toggles enabled (`true`),
+    /// Returns the canonical default policy: 16 feature toggles enabled (`true`),
     /// with `policy_remote_update` strictly OFF (`false`).
     pub const fn all_enabled() -> Self {
         Self {
             policy_read: true,
             policy_remote_update: false,
+            system_remote_upgrade: true,
             panes_view: true,
             panes_spawn: true,
             panes_input: true,
@@ -229,6 +239,7 @@ impl MeshRbacPolicy {
         match key.trim() {
             "policy_read" => Some(self.policy_read),
             "policy_remote_update" => Some(self.policy_remote_update),
+            "system_remote_upgrade" => Some(self.system_remote_upgrade),
             "panes_view" => Some(self.panes_view),
             "panes_spawn" => Some(self.panes_spawn),
             "panes_input" => Some(self.panes_input),
@@ -249,9 +260,9 @@ impl MeshRbacPolicy {
 
     /// Set a single feature key (or `"all"`).
     ///
-    /// Note: `"all"` with `enabled = true` enables all 15 regular toggles while leaving
+    /// Note: `"all"` with `enabled = true` enables all 16 regular toggles while leaving
     /// `policy_remote_update` unchanged (OFF unless explicitly enabled via `policy_remote_update on`).
-    /// `"all"` with `enabled = false` locks down all 16 toggles including `policy_remote_update`.
+    /// `"all"` with `enabled = false` locks down all 17 toggles including `policy_remote_update`.
     pub fn set_feature(&mut self, key: &str, enabled: bool) -> Result<(), String> {
         match key.trim() {
             "all" | "ALL" => {
@@ -259,6 +270,7 @@ impl MeshRbacPolicy {
                 if !enabled {
                     self.policy_remote_update = false;
                 }
+                self.system_remote_upgrade = enabled;
                 self.panes_view = enabled;
                 self.panes_spawn = enabled;
                 self.panes_input = enabled;
@@ -281,6 +293,10 @@ impl MeshRbacPolicy {
             }
             "policy_remote_update" => {
                 self.policy_remote_update = enabled;
+                Ok(())
+            }
+            "system_remote_upgrade" => {
+                self.system_remote_upgrade = enabled;
                 Ok(())
             }
             "panes_view" => {
@@ -468,7 +484,6 @@ impl MeshRbacPolicy {
         ) || m.ends_with(".overview")
             || m.starts_with("vault.")
             || m.starts_with("tls.")
-            || m.starts_with("system.update.")
             || m.starts_with("secret.")
             || m.starts_with("devices.")
             || m.starts_with("machines.")
@@ -675,12 +690,18 @@ impl MeshRbacPolicy {
             return Some("files_read");
         }
 
-        // Policy Access: reading & remote updating of machine policies
+        // Policy Access: reading & remote updating of machine policies + remote CLI upgrades
         if m == "policy.get" {
             return Some("policy_read");
         }
         if matches!(m, "policy.set" | "policy.reset") {
             return Some("policy_remote_update");
+        }
+        if matches!(
+            m,
+            "system.update.status" | "system.update.check" | "system.update.install"
+        ) {
+            return Some("system_remote_upgrade");
         }
 
         // Files: upload / send into machine
@@ -822,6 +843,7 @@ impl MeshRbacPolicy {
             Some("memory_expose") => &["memory_expose"],
             Some("policy_read") => &["policy_read"],
             Some("policy_remote_update") => &["policy_remote_update"],
+            Some("system_remote_upgrade") => &["system_remote_upgrade"],
             _ => &[],
         }
     }
@@ -1002,10 +1024,11 @@ mod tests {
     fn default_policy_enables_fifteen_features_and_keeps_remote_update_off() {
         let p = MeshRbacPolicy::default();
         assert_eq!(p, MeshRbacPolicy::all_enabled());
-        assert_eq!(MeshRbacPolicy::total_count(), 16);
-        assert_eq!(p.enabled_count(), 15);
-        assert_eq!(MESH_POLICY_DESCRIPTORS.len(), 16);
+        assert_eq!(MeshRbacPolicy::total_count(), 17);
+        assert_eq!(p.enabled_count(), 16);
+        assert_eq!(MESH_POLICY_DESCRIPTORS.len(), 17);
         assert!(p.policy_read);
+        assert!(p.system_remote_upgrade);
         assert!(!p.policy_remote_update);
         for d in MESH_POLICY_DESCRIPTORS {
             let expected = d.key != "policy_remote_update";
@@ -1023,6 +1046,7 @@ mod tests {
         assert!(!p.files_write);
         assert!(!p.queues_expose);
         assert!(p.policy_read);
+        assert!(p.system_remote_upgrade);
         assert!(!p.policy_remote_update);
         assert!(p.panes_view);
         assert!(p.panes_spawn);
@@ -1036,7 +1060,7 @@ mod tests {
         assert!(p.adapters_expose);
         assert!(p.traces_evals_expose);
         assert!(p.memory_expose);
-        assert_eq!(p.enabled_count(), 13);
+        assert_eq!(p.enabled_count(), 14);
     }
 
     #[test]
@@ -1048,15 +1072,16 @@ mod tests {
             assert_eq!(p.get_feature(d.key), Some(false));
         }
 
-        // Setting `all on` enables all 15 regular toggles but MUST keep policy_remote_update OFF
+        // Setting `all on` enables all 16 regular toggles but MUST keep policy_remote_update OFF
         p.set_feature("all", true).unwrap();
-        assert_eq!(p.enabled_count(), 15);
+        assert_eq!(p.enabled_count(), 16);
         assert!(!p.policy_remote_update);
         assert!(p.policy_read);
+        assert!(p.system_remote_upgrade);
 
-        // Explicit toggle turns policy_remote_update ON, and `all off` turns all 16 OFF
+        // Explicit toggle turns policy_remote_update ON, and `all off` turns all 17 OFF
         p.set_feature("policy_remote_update", true).unwrap();
-        assert_eq!(p.enabled_count(), 16);
+        assert_eq!(p.enabled_count(), 17);
         assert!(p.policy_remote_update);
         p.set_feature("all", false).unwrap();
         assert_eq!(p.enabled_count(), 0);
@@ -1074,7 +1099,7 @@ mod tests {
         assert!(err.contains("unknown mesh policy feature"));
 
         let entries = p.to_entries();
-        assert_eq!(entries.len(), 16);
+        assert_eq!(entries.len(), 17);
         let q = entries.iter().find(|e| e["key"] == "queues_expose").unwrap();
         assert_eq!(q["enabled"], true);
         assert!(q["label"].as_str().unwrap().len() > 2);
@@ -1125,6 +1150,9 @@ mod tests {
         assert_eq!(MeshRbacPolicy::required_policy_for_rpc("policy.get"), Some("policy_read"));
         assert_eq!(MeshRbacPolicy::required_policy_for_rpc("policy.set"), Some("policy_remote_update"));
         assert_eq!(MeshRbacPolicy::required_policy_for_rpc("policy.reset"), Some("policy_remote_update"));
+        assert_eq!(MeshRbacPolicy::required_policy_for_rpc("system.update.status"), Some("system_remote_upgrade"));
+        assert_eq!(MeshRbacPolicy::required_policy_for_rpc("system.update.check"), Some("system_remote_upgrade"));
+        assert_eq!(MeshRbacPolicy::required_policy_for_rpc("system.update.install"), Some("system_remote_upgrade"));
 
         // Always forbidden remote RPCs (including policy.overview, mesh.peers, and all *.overview fan-out RPCs)
         for m in [
@@ -1143,8 +1171,6 @@ mod tests {
             "tls.reload",
             "settings.update",
             "settings.set",
-            "system.update.status",
-            "system.update.install",
             "secret.get",
             "bindings.info",
             "devices.list",

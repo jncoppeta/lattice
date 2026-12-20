@@ -2043,6 +2043,9 @@ async fn dispatch(
                         "policy_remote_update" => {
                             "Remote policy updates are disabled for this machine (policy_remote_update=off). Run `lattice policy set policy_remote_update on` locally to allow.".to_string()
                         }
+                        "system_remote_upgrade" => {
+                            "Remote CLI upgrades are disabled for this machine (system_remote_upgrade=off). Run `lattice policy set system_remote_upgrade on` locally to allow.".to_string()
+                        }
                         _ => format!(
                             "FORBIDDEN_SCOPE: remote mesh access to '{method}' is disabled by local policy '{policy_key}' (enable locally via: lattice policy set {policy_key} on)"
                         ),
@@ -14107,16 +14110,16 @@ loops:
         assert_eq!(got["result"]["local_only_mutation"], true);
         assert_eq!(got["result"]["can_remote_update"], false);
         assert_eq!(got["result"]["policy_read"], true);
-        assert_eq!(got["result"]["enabled_count"], 15);
-        assert_eq!(got["result"]["total_count"], 16);
-        assert_eq!(got["result"]["entries"].as_array().unwrap().len(), 16);
+        assert_eq!(got["result"]["enabled_count"], 16);
+        assert_eq!(got["result"]["total_count"], 17);
+        assert_eq!(got["result"]["entries"].as_array().unwrap().len(), 17);
 
         let info = cli.call("system.info", json!({})).await.unwrap();
         assert_eq!(info["result"]["mesh_policy"]["local_only_mutation"], true);
         assert_eq!(info["result"]["mesh_policy"]["can_remote_update"], false);
         assert_eq!(info["result"]["mesh_policy"]["policy_read"], true);
-        assert_eq!(info["result"]["mesh_policy"]["enabled_count"], 15);
-        assert_eq!(info["result"]["mesh_policy"]["total_count"], 16);
+        assert_eq!(info["result"]["mesh_policy"]["enabled_count"], 16);
+        assert_eq!(info["result"]["mesh_policy"]["total_count"], 17);
 
         let updated = cli
             .call(
@@ -14126,7 +14129,7 @@ loops:
             .await
             .unwrap();
         assert_eq!(updated["result"]["policy"]["files_write"], false);
-        assert_eq!(updated["result"]["enabled_count"], 14);
+        assert_eq!(updated["result"]["enabled_count"], 15);
 
         let batch_updated = cli
             .call(
@@ -14137,7 +14140,7 @@ loops:
             .unwrap();
         assert_eq!(batch_updated["result"]["policy"]["queues_expose"], false);
         assert_eq!(batch_updated["result"]["policy"]["panes_input"], false);
-        assert_eq!(batch_updated["result"]["enabled_count"], 12);
+        assert_eq!(batch_updated["result"]["enabled_count"], 13);
 
         // settings.update MUST NOT be able to mutate mesh_policy
         let bad_settings = cli
@@ -14323,13 +14326,13 @@ loops:
         let ov = cli.call("policy.overview", json!({})).await.unwrap();
         assert_eq!(ov["result"]["ok"], true);
         assert_eq!(ov["result"]["local_only_mutation"], true);
-        assert_eq!(ov["result"]["local"]["enabled_count"], 12);
+        assert_eq!(ov["result"]["local"]["enabled_count"], 13);
         assert!(ov["result"]["peer_status"].as_array().unwrap().len() >= 1);
 
-        // 6. Local CLI can reset to canonical defaults (15 ON + policy_remote_update=false), after which remote queue.list succeeds
+        // 6. Local CLI can reset to canonical defaults (16 ON + policy_remote_update=false), after which remote queue.list succeeds
         let reset = cli.call("policy.reset", json!({})).await.unwrap();
         assert_eq!(reset["result"]["ok"], true);
-        assert_eq!(reset["result"]["enabled_count"], 15);
+        assert_eq!(reset["result"]["enabled_count"], 16);
         assert_eq!(reset["result"]["policy"]["files_write"], true);
         assert_eq!(reset["result"]["policy"]["policy_read"], true);
         assert_eq!(reset["result"]["policy"]["policy_remote_update"], false);

@@ -17,12 +17,28 @@ export interface WebUpdateInfo {
 	checkedAt: string | null;
 }
 
+export interface LinkedMachineUpdateInfo {
+	id: string;
+	name: string;
+	online: boolean;
+	currentVersion: string | null;
+	revision: string | null;
+	latestVersion: string | null;
+	updateAvailable: boolean;
+	blockedByPolicy: boolean;
+	blockedReason: string | null;
+	status: 'available' | 'up_to_date' | 'blocked_by_policy' | 'offline' | 'unreachable';
+}
+
 export interface CliUpdateInfo {
 	currentVersion: string;
 	revision: string | null;
 	latestVersion: string;
 	latestRevision: string | null;
 	updateAvailable: boolean;
+	fleetUpdateAvailable?: boolean;
+	updatableMachineCount?: number;
+	linkedMachines?: LinkedMachineUpdateInfo[];
 	canAutoUpdate: boolean;
 	rpcSupported: boolean;
 	source?: string | null;
@@ -42,6 +58,13 @@ export interface UpdateInstallState {
 	error: string | null;
 	startedAt: string | null;
 	finishedAt: string | null;
+	machineResults?: Array<{
+		id: string;
+		name: string;
+		status: string;
+		policy_key?: string;
+		message?: string;
+	}>;
 }
 
 export interface UpdateNotice {
@@ -189,7 +212,7 @@ class UpdatesStore {
 
 	async ackAll(): Promise<void> {
 		if (typeof window === 'undefined') return;
-		if (!this.snapshot || this.snapshot.unreadCount === 0) return;
+		if (!this.snapshot || (this.snapshot.unreadCount === 0 && this.snapshot.notices.length === 0)) return;
 		try {
 			const res = await fetch('/api/updates/ack', {
 				method: 'POST',

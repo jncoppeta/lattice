@@ -1040,8 +1040,6 @@ test('CRITICAL-2: REMOTE_FORBIDDEN_RPC_PREFIXES & assertAllowedRemoteRpcPayload 
 		'eval.target.create',
 		'eval.target.upsert',
 		'eval.target.delete',
-		'system.update.check',
-		'system.update.install',
 		'secret.prompt',
 		'secret.prompt.respond'
 	]

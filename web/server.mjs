@@ -1928,6 +1928,15 @@ export const MESH_RBAC_POLICY_DESCRIPTORS = Object.freeze([
 			'Allow updating policy toggles from the Web UI or remote peers. Can ONLY be turned ON locally via the Lattice CLI (`lattice policy set policy_remote_update on`).'
 	},
 	{
+		key: 'system_remote_upgrade',
+		label: 'Allow Remote CLI Upgrades',
+		category: 'Policy Access',
+		group: 'Policy Access',
+		defaultEnabled: true,
+		description:
+			'Allow linked Hub and Web UI peers to check and trigger automatic Lattice CLI upgrades on this machine'
+	},
+	{
 		key: 'panes_view',
 		label: 'View Panes & Terminals',
 		category: 'Terminals & Panes',
@@ -2494,6 +2503,9 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 	if (RPC_EXEMPT_READ_ONLY_METHODS.has(rpc)) return []
 	if (rpc === 'policy.get') return ['policy_read']
 	if (rpc === 'policy.set' || rpc === 'policy.reset') return ['policy_remote_update']
+	if (rpc === 'system.update.status' || rpc === 'system.update.check' || rpc === 'system.update.install') {
+		return ['system_remote_upgrade']
+	}
 	// Fail closed immediately for any always-forbidden remote RPC (defense-in-depth parity with Rust)
 	if (!isAllowedRemoteRpcMethod(rpc)) return ['unknown_rpc']
 
@@ -2930,6 +2942,15 @@ function transferPolicyBlockedPayload(policyKey) {
 	if (policyKey === 'policy_remote_update') {
 		return policyRemoteUpdateBlockedPayload('disabled')
 	}
+	if (policyKey === 'system_remote_upgrade') {
+		return {
+			ok: false,
+			error:
+				'Remote CLI upgrades are disabled for this machine (system_remote_upgrade=off). Run `lattice policy set system_remote_upgrade on` locally to allow.',
+			code: 'MESH_POLICY_DENIED',
+			policy_key: 'system_remote_upgrade'
+		}
+	}
 	if (policyKey === 'files_upload') {
 		return {
 			ok: false,
@@ -2962,6 +2983,9 @@ function meshPolicyBlockedPayload(requiredKey, detail = null) {
 	}
 	if (requiredKey === 'policy_remote_update' && !detail) {
 		return policyRemoteUpdateBlockedPayload('disabled')
+	}
+	if (requiredKey === 'system_remote_upgrade' && !detail) {
+		return transferPolicyBlockedPayload('system_remote_upgrade')
 	}
 	if (ALWAYS_ENFORCED_TRANSFER_POLICIES.has(requiredKey) && !detail) {
 		return transferPolicyBlockedPayload(requiredKey)
@@ -3182,7 +3206,6 @@ export const REMOTE_FORBIDDEN_RPC_PREFIXES = [
 	'mesh.peers',
 	'devices.',
 	'machines.',
-	'system.update.',
 	'secret.',
 	'bindings.info',
 	'watch.global',
@@ -4301,6 +4324,37 @@ const updatesService = createUpdatesService({
 	dispatchRpc: (method, params) => {
 		if (!controlBusRef) return Promise.reject(new Error('Daemon control bus unavailable'))
 		return controlBusRef.dispatch(method, params)
+	},
+	listLinkedMachines: () => {
+		const self = localIdentity()
+		const out = []
+		const seen = new Set([self.machine_id])
+		for (const t of readTunnels()) {
+			const ident = meshLinks?.getIdentity(t.id) || t.mesh_identity || null
+			const mid = ident?.machine_id || null
+			if (mid) seen.add(mid)
+			out.push({
+				id: t.id,
+				name: t.label || ident?.label || ident?.name || t.id,
+				online: tunnelIsOpen(t.id)
+			})
+		}
+		for (const p of meshListMachines()) {
+			if (p.kind !== 'relay') continue
+			if (p.machine_id && seen.has(p.machine_id)) continue
+			if (p.machine_id) seen.add(p.machine_id)
+			const relayId = p.machine_id || p.name
+			out.push({
+				id: relayId,
+				name: p.label || p.name || relayId,
+				online: p.online !== false
+			})
+		}
+		return out
+	},
+	dispatchMachineRpc: (machineId, method, params = {}) => {
+		if (!controlBusRef) return Promise.reject(new Error('Daemon control bus unavailable'))
+		return controlBusRef.dispatch(method, { ...(params || {}), _machine: machineId })
 	}
 })
 const alertWebhook = createAlertWebhookDispatcher({

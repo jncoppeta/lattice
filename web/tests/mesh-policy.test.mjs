@@ -150,11 +150,11 @@ test('requiredMeshPolicyForRequest maps all 16 categories accurately across HTTP
 		requiredMeshPolicyForRequest
 	} = await loadServerExports()
 
-	assert.equal(MESH_RBAC_POLICY_KEYS.length, 16)
+	assert.equal(MESH_RBAC_POLICY_KEYS.length, 17)
 	assert.deepEqual([...ALWAYS_ENFORCED_TRANSFER_POLICIES].sort(), ['files_download', 'files_upload'])
 
 	const defaults = defaultMeshRbacPolicy()
-	assert.equal(Object.keys(defaults).length, 16)
+	assert.equal(Object.keys(defaults).length, 17)
 	for (const k of MESH_RBAC_POLICY_KEYS) {
 		assert.equal(
 			defaults[k],
@@ -328,6 +328,7 @@ test('requiredMeshPolicyForRequest maps all 16 categories accurately across HTTP
 		['GET', '/api/transcripts', null, 'memory_expose'],
 		['POST', '/api/rpc', 'memory.search', 'memory_expose'],
 		['POST', '/api/rpc', 'transcript.list', 'memory_expose'],
+		['POST', '/api/rpc', 'system.update.install', 'system_remote_upgrade'],
 
 		// Always-readable status & identity probes -> null
 		['GET', '/api/health', null, null],
@@ -571,7 +572,7 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		assert.equal(polRes.json.policy.dags_templates, false)
 		assert.equal(polRes.json.policy.panes_spawn, false)
 		assert.equal(polRes.json.policy.panes_view, true)
-		assert.equal(polRes.json.entries.length, 16)
+		assert.equal(polRes.json.entries.length, 17)
 
 		// 2. Hard block policy mutation via POST /api/policy, POST /api/rpc, JSON-RPC array, session.batch, and /api/batch EVEN FROM LOCALHOST while policy_remote_update=false!
 		const postPolicy = await httpRequestJson(`${base}/api/policy`, {
@@ -898,7 +899,7 @@ test('server.mjs end-to-end: policy.set/reset always 403 (even localhost + batch
 		assert.ok(localNode)
 		assert.equal(localNode.kind, 'local')
 		assert.equal(localNode.online, true)
-		assert.equal(localNode.total_count, 16)
+		assert.equal(localNode.total_count, 17)
 		assert.equal(typeof localNode.enabled_count, 'number')
 		assert.ok(localNode.entries.every((e) => typeof e.label === 'string' && e.label.length > 0))
 		const categories = new Set(localNode.entries.map((e) => e.category))
@@ -3661,9 +3662,9 @@ test('16-toggle Policy Access: policy_read=off redacts reads without breaking en
 		assert.equal(local0.online, true)
 		assert.equal(local0.read_disabled, false)
 		assert.equal(local0.can_remote_update, false)
-		assert.equal(local0.feature_enabled_count, 15)
-		assert.equal(local0.feature_total_count, 15)
-		assert.equal(local0.total_count, 16)
+		assert.equal(local0.feature_enabled_count, 16)
+		assert.equal(local0.feature_total_count, 16)
+		assert.equal(local0.total_count, 17)
 		assert.equal(local0.policy.policy_read, true)
 		assert.equal(local0.policy.policy_remote_update, false)
 
@@ -3745,7 +3746,7 @@ test('16-toggle Policy Access: policy_read=off redacts reads without breaking en
 		assert.equal(setOff.json.ok, true)
 		assert.equal(daemonPolicy.files_write, false)
 		assert.equal(setOff.json.node.policy.files_write, false)
-		assert.equal(setOff.json.node.feature_enabled_count, 14)
+		assert.equal(setOff.json.node.feature_enabled_count, 15)
 
 		// Gap 8 live HTTP: attachment upload with extract_zip=1 MUST be blocked with 403 files_write when files_write=false!
 		const zipRawBlocked = await httpRequestJson(`${base}/api/attachments/raw?name=a.zip&extract_zip=1`, {
@@ -3822,7 +3823,7 @@ test('16-toggle Policy Access: policy_read=off redacts reads without breaking en
 		assert.equal(daemonPolicy.files_write, true)
 		assert.equal(daemonPolicy.policy_remote_update, false)
 		assert.equal(resetRes.json.node.can_remote_update, false)
-		assert.equal(resetRes.json.node.feature_enabled_count, 15)
+		assert.equal(resetRes.json.node.feature_enabled_count, 16)
 	} finally {
 		child.kill('SIGTERM')
 		await new Promise((r) => child.once('exit', r))

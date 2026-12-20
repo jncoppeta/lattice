@@ -171,6 +171,7 @@ export function detectJustUpdated(prevState, currentWeb, currentCli, nowIso) {
 
 /**
  * Build unified user-facing update & info notices with unread state.
+ * Acknowledged messages are removed from the visible queue (newest on top).
  */
 export function buildUpdateNotices({ web, cli, recentNotices = [], ackedKeys = [] }) {
 	const ackSet = new Set(Array.isArray(ackedKeys) ? ackedKeys : [])
@@ -184,49 +185,59 @@ export function buildUpdateNotices({ web, cli, recentNotices = [], ackedKeys = [
 				? `${web.latestRevision}`
 				: 'latest'
 		const key = `available:web:${web.latestVersion || ''}:${web.latestRevision || ''}`
-		seen.add(key)
-		out.push({
-			key,
-			kind: 'update_available',
-			component: 'web',
-			title: `Lattice Web UI ${target} is available`,
-			detail: web.canAutoUpdate
-				? 'Click Update automatically to pull, rebuild, and restart Lattice Web UI.'
-				: web.blockedReason || 'Manual update required.',
-			unread: !ackSet.has(key),
-			actionable: Boolean(web.canAutoUpdate),
-			createdAt: web.checkedAt || null
-		})
+		if (!ackSet.has(key)) {
+			seen.add(key)
+			out.push({
+				key,
+				kind: 'update_available',
+				component: 'web',
+				title: `Lattice Web UI ${target} is available`,
+				detail: web.canAutoUpdate
+					? 'Click Update automatically to pull, rebuild, and restart Lattice Web UI.'
+					: web.blockedReason || 'Manual update required.',
+				unread: true,
+				actionable: Boolean(web.canAutoUpdate),
+				createdAt: web.checkedAt || null
+			})
+		}
 	}
 
-	if (cli?.updateAvailable) {
+	if (cli?.fleetUpdateAvailable || cli?.updateAvailable) {
 		const target = cli.latestVersion ? `v${cli.latestVersion}` : 'a newer version'
 		const key = `available:cli:${cli.latestVersion || ''}:${cli.latestRevision || ''}`
-		seen.add(key)
-		out.push({
-			key,
-			kind: 'update_available',
-			component: 'cli',
-			title: `Lattice CLI ${target} is available`,
-			detail: cli.canAutoUpdate
-				? 'Click Update CLI or run `lattice upgrade` to update the CLI & daemon.'
-				: cli.blockedReason || 'Run `lattice upgrade` on this host to update.',
-			unread: !ackSet.has(key),
-			actionable: Boolean(cli.canAutoUpdate),
-			createdAt: cli.checkedAt || null
-		})
+		if (!ackSet.has(key)) {
+			seen.add(key)
+			out.push({
+				key,
+				kind: 'update_available',
+				component: 'cli',
+				title: `Lattice CLI ${target} is available`,
+				detail: cli.canAutoUpdate
+					? 'Click Update CLI to update this host and all allowed linked machines.'
+					: cli.blockedReason || 'Run `lattice upgrade` on this host to update.',
+				unread: true,
+				actionable: Boolean(cli.canAutoUpdate),
+				createdAt: cli.checkedAt || null
+			})
+		}
 	}
 
+	const sortedRecent = [...(Array.isArray(recentNotices) ? recentNotices : [])].sort((a, b) => {
+		const ta = a?.createdAt ? Date.parse(a.createdAt) : 0
+		const tb = b?.createdAt ? Date.parse(b.createdAt) : 0
+		return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0)
+	})
+
 	const seenSignature = new Set()
-	for (const notice of recentNotices) {
-		if (!notice || !notice.key || seen.has(notice.key)) continue
+	for (const notice of sortedRecent) {
+		if (!notice || !notice.key || seen.has(notice.key) || ackSet.has(notice.key)) continue
 		const sig = `${notice.kind || ''}:${notice.component || ''}:${notice.title || ''}`
 		if (seenSignature.has(sig)) continue
 		seen.add(notice.key)
 		seenSignature.add(sig)
 		out.push({
 			...notice,
-			unread: !ackSet.has(notice.key),
+			unread: true,
 			actionable: false
 		})
 	}
@@ -283,6 +294,8 @@ export function createUpdatesService({
 	webDir,
 	resolveCliBinary = () => 'lattice',
 	dispatchRpc = null,
+	listLinkedMachines = () => [],
+	dispatchMachineRpc = null,
 	execCmd = defaultExec,
 	onRestart = () => {
 		// Exit non-zero so systemd `Restart=on-failure` relaunches onto the freshly built UI.
@@ -467,6 +480,98 @@ export function createUpdatesService({
 		return null
 	}
 
+	function isRemoteUpgradePolicyDenied(err) {
+		if (!err) return false
+		if (err.policy_key === 'system_remote_upgrade') return true
+		const msg = String(err instanceof Error ? err.message : err || '')
+		return (
+			msg.includes('system_remote_upgrade') ||
+			/remote cli upgrades are disabled/i.test(msg) ||
+			/mesh_policy_denied/i.test(msg) ||
+			/forbidden.*system\.update/i.test(msg)
+		)
+	}
+
+	async function inspectLinkedMachines(force, upstream) {
+		const linked = typeof listLinkedMachines === 'function' ? listLinkedMachines() || [] : []
+		if (linked.length === 0 || typeof dispatchMachineRpc !== 'function') return []
+		const method = force ? 'system.update.check' : 'system.update.status'
+		const results = await Promise.all(
+			linked.map(async (m) => {
+				if (m.online === false) {
+					return {
+						id: m.id,
+						name: m.name || m.id,
+						online: false,
+						currentVersion: null,
+						revision: null,
+						latestVersion: upstream?.latestTag || null,
+						updateAvailable: false,
+						blockedByPolicy: false,
+						blockedReason: 'Machine offline',
+						status: 'offline'
+					}
+				}
+				try {
+					let res = await dispatchMachineRpc(m.id, method, {})
+					if (
+						!force &&
+						res &&
+						res.available === false &&
+						upstream?.latestTag &&
+						res.current_version &&
+						compareSemver(upstream.latestTag, res.current_version) > 0
+					) {
+						try {
+							res = await dispatchMachineRpc(m.id, 'system.update.check', {})
+						} catch {
+							/* keep status response */
+						}
+					}
+					const curVer = res?.current_version || null
+					let latestVer = res?.latest_version || null
+					if (upstream?.latestTag && (!latestVer || compareSemver(upstream.latestTag, latestVer) > 0)) {
+						latestVer = upstream.latestTag
+					}
+					const avail =
+						Boolean(res?.available) ||
+						Boolean(curVer && latestVer && compareSemver(latestVer, curVer) > 0)
+					return {
+						id: m.id,
+						name: m.name || m.id,
+						online: true,
+						currentVersion: curVer,
+						revision: res?.current_revision || null,
+						latestVersion: latestVer || curVer,
+						updateAvailable: avail,
+						blockedByPolicy: false,
+						blockedReason: null,
+						status: avail ? 'available' : 'up_to_date'
+					}
+				} catch (err) {
+					const blocked = isRemoteUpgradePolicyDenied(err)
+					return {
+						id: m.id,
+						name: m.name || m.id,
+						online: true,
+						currentVersion: null,
+						revision: null,
+						latestVersion: upstream?.latestTag || null,
+						updateAvailable: false,
+						blockedByPolicy: blocked,
+						blockedReason: blocked
+							? 'Blocked by local policy (system_remote_upgrade=off)'
+							: err instanceof Error
+								? err.message
+								: 'Unable to check linked machine',
+						status: blocked ? 'blocked_by_policy' : 'unreachable'
+					}
+				}
+			})
+		)
+		return results
+	}
+
 	async function buildSnapshot({ force = false, skipRemote = false } = {}) {
 		const nowMs = nowFn()
 		const nowIso = new Date(nowMs).toISOString()
@@ -474,6 +579,9 @@ export function createUpdatesService({
 
 		let upstream = { remoteMainFull: null, remoteMainShort: null, latestTag: null, checkError: null }
 		let daemonCli = null
+		let linkedMachines = Array.isArray(cachedSnapshot?.cli?.linkedMachines)
+			? cachedSnapshot.cli.linkedMachines
+			: []
 
 		if (!skipRemote) {
 			;[upstream, daemonCli] = await Promise.all([
@@ -501,6 +609,7 @@ export function createUpdatesService({
 					daemonCli = refreshed
 				}
 			}
+			linkedMachines = await inspectLinkedMachines(force, upstream)
 		} else if (cachedSnapshot) {
 			upstream = {
 				remoteMainFull: cachedSnapshot.web?.latestHeadFull || null,
@@ -570,13 +679,20 @@ export function createUpdatesService({
 				(daemonCli.can_auto_update !== false || daemonCli.supported !== false)
 		)
 
+		const linkedUpdatable = linkedMachines.filter((m) => m.online && !m.blockedByPolicy && m.updateAvailable)
+		const fleetUpdateAvailable = cliUpdateAvailable || linkedUpdatable.length > 0
+		const updatableMachineCount = (cliUpdateAvailable ? 1 : 0) + linkedUpdatable.length
+
 		const cliInfo = {
 			currentVersion: cliCurrentVersion,
 			revision: cliRevision,
 			latestVersion: cliLatestTag || cliCurrentVersion,
 			latestRevision: daemonCli?.latest_revision || upstream.remoteMainShort || null,
 			updateAvailable: cliUpdateAvailable,
-			canAutoUpdate: daemonSupportsCliAutoUpdate,
+			fleetUpdateAvailable,
+			updatableMachineCount,
+			linkedMachines,
+			canAutoUpdate: daemonSupportsCliAutoUpdate || linkedUpdatable.length > 0,
 			rpcSupported: Boolean(daemonCli && !daemonCli.error),
 			source: daemonCli?.source || null,
 			phase: daemonCli?.phase || null,
@@ -644,7 +760,7 @@ export function createUpdatesService({
 			install: { ...installState },
 			notices,
 			unreadCount: notices.filter((n) => n.unread).length,
-			hasUpdate: Boolean(webInfo.updateAvailable || cliInfo.updateAvailable),
+			hasUpdate: Boolean(webInfo.updateAvailable || cliInfo.fleetUpdateAvailable || cliInfo.updateAvailable),
 			checkedAt: nextPersisted.lastCheckedAt
 		}
 		cachedSnapshot = snapshot
@@ -686,13 +802,17 @@ export function createUpdatesService({
 		for (const k of toAck) {
 			if (k) ackSet.add(String(k))
 		}
-		const ackedNoticeKeys = Array.from(ackSet).slice(-64)
-		writePersistedState({ ...persisted, ackedNoticeKeys })
+		const ackedNoticeKeys = Array.from(ackSet).slice(-128)
+		// Marking read removes all acknowledged messages from the queue cleanly!
+		const remainingRecent = (Array.isArray(persisted.recentNotices) ? persisted.recentNotices : []).filter(
+			(n) => n && n.key && !ackSet.has(String(n.key))
+		)
+		writePersistedState({ ...persisted, recentNotices: remainingRecent, ackedNoticeKeys })
 		if (cachedSnapshot) {
 			const notices = buildUpdateNotices({
 				web: cachedSnapshot.web,
 				cli: cachedSnapshot.cli,
-				recentNotices: persisted.recentNotices || [],
+				recentNotices: remainingRecent,
 				ackedKeys: ackedNoticeKeys
 			})
 			cachedSnapshot = {
@@ -801,64 +921,213 @@ export function createUpdatesService({
 		}
 	}
 
+	async function upgradeLinkedMachines(linkedStates = null) {
+		const states = Array.isArray(linkedStates) ? linkedStates : []
+		if (states.length === 0 || typeof dispatchMachineRpc !== 'function') return []
+		// Only target connected linked machines that actually need a CLI update!
+		const targets = states.filter((m) => m.online && (m.updateAvailable || m.blockedByPolicy))
+		if (targets.length === 0) return []
+		return Promise.all(
+			targets.map(async (m) => {
+				if (m.blockedByPolicy) {
+					return {
+						id: m.id,
+						name: m.name || m.id,
+						status: 'blocked_by_policy',
+						policy_key: 'system_remote_upgrade',
+						message: m.blockedReason || 'Blocked by local policy (system_remote_upgrade=off)'
+					}
+				}
+				try {
+					const res = await dispatchMachineRpc(m.id, 'system.update.install', {})
+					if (res?.phase === 'failed' || res?.phase === 'rolled_back') {
+						return {
+							id: m.id,
+							name: m.name || m.id,
+							status: 'failed',
+							message: res?.error || `Update ${res.phase}`
+						}
+					}
+					return {
+						id: m.id,
+						name: m.name || m.id,
+						status: res?.phase === 'restarting' ? 'restarting' : res?.available === false ? 'up_to_date' : 'updated',
+						message:
+							res?.phase === 'restarting'
+								? 'Restarting upgraded CLI…'
+								: res?.available === false
+									? 'Up to date'
+									: 'CLI upgraded'
+					}
+				} catch (err) {
+					if (isRemoteUpgradePolicyDenied(err)) {
+						return {
+							id: m.id,
+							name: m.name || m.id,
+							status: 'blocked_by_policy',
+							policy_key: 'system_remote_upgrade',
+							message: 'Blocked by local policy (system_remote_upgrade=off)'
+						}
+					}
+					return {
+						id: m.id,
+						name: m.name || m.id,
+						status: 'failed',
+						message: err instanceof Error ? err.message : 'Remote upgrade failed'
+					}
+				}
+			})
+		)
+	}
+
 	async function runCliAutoUpdate() {
 		if (typeof dispatchRpc === 'function') {
+			const snap = cachedSnapshot || (await check({ force: false }))
+			const localNeedsUpdate = Boolean(snap?.cli?.updateAvailable)
+			const linkedStates = Array.isArray(snap?.cli?.linkedMachines) ? snap.cli.linkedMachines : []
+			const linkedUpdatableCount = linkedStates.filter(
+				(m) => m.online && !m.blockedByPolicy && m.updateAvailable
+			).length
+			if (!localNeedsUpdate && linkedUpdatableCount === 0) {
+				return {
+					ok: true,
+					status: 200,
+					install: {
+						active: false,
+						target: 'cli',
+						phase: 'up_to_date',
+						message: 'All allowed connected machines are already up to date.',
+						error: null,
+						startedAt: new Date(nowFn()).toISOString(),
+						finishedAt: new Date(nowFn()).toISOString(),
+						machineResults: linkedStates
+							.filter((m) => m.blockedByPolicy)
+							.map((m) => ({
+								id: m.id,
+								name: m.name,
+								status: 'blocked_by_policy',
+								policy_key: 'system_remote_upgrade',
+								message: m.blockedReason || 'Blocked by local policy (system_remote_upgrade=off)'
+							}))
+					},
+					machineResults: []
+				}
+			}
+			const totalTargets = (localNeedsUpdate ? 1 : 0) + linkedUpdatableCount
 			installState = {
 				active: true,
 				target: 'cli',
 				phase: 'installing',
-				message: 'Updating Lattice CLI & daemon…',
+				message:
+					totalTargets > 1
+						? `Updating Lattice CLI on ${totalTargets} outdated machines…`
+						: linkedUpdatableCount === 1 && !localNeedsUpdate
+							? 'Updating Lattice CLI on 1 linked machine…'
+							: 'Updating Lattice CLI & daemon…',
 				error: null,
 				startedAt: new Date(nowFn()).toISOString(),
-				finishedAt: null
+				finishedAt: null,
+				machineResults: []
 			}
 			try {
-				const res = await dispatchRpc('system.update.install', {})
+				const [localRes, linkedResults] = await Promise.all([
+					localNeedsUpdate
+						? dispatchRpc('system.update.install', {}).catch((err) => ({ __rpcError: err }))
+						: Promise.resolve({ skipped_up_to_date: true }),
+					upgradeLinkedMachines(linkedStates)
+				])
 				lastCheckedMs = 0
-				if (res?.phase === 'failed' || res?.phase === 'rolled_back') {
+				if (localRes?.__rpcError) {
+					const err = localRes.__rpcError
+					if (isRpcMethodMissing(err) && linkedResults.length === 0) {
+						installState = { ...installState, active: false, phase: 'idle', message: null }
+					} else {
+						installState = {
+							...installState,
+							active: false,
+							phase: 'failed',
+							message: null,
+							error: err instanceof Error ? err.message : 'CLI update failed',
+							finishedAt: new Date(nowFn()).toISOString(),
+							machineResults: linkedResults
+						}
+						return {
+							ok: false,
+							status: 409,
+							error: installState.error,
+							install: { ...installState },
+							machineResults: linkedResults
+						}
+					}
+				}
+				if (!localRes?.__rpcError) {
+					if (localRes?.phase === 'failed' || localRes?.phase === 'rolled_back') {
+						installState = {
+							...installState,
+							active: false,
+							phase: 'failed',
+							message: null,
+							error: localRes?.error || `CLI update ${localRes.phase}`,
+							finishedAt: new Date(nowFn()).toISOString(),
+							machineResults: linkedResults
+						}
+						return {
+							ok: false,
+							status: 409,
+							error: installState.error,
+							install: { ...installState },
+							result: localRes,
+							machineResults: linkedResults
+						}
+					}
+					const restarting =
+						localRes?.phase === 'restarting' ||
+						linkedResults.some((r) => r.status === 'restarting')
+					const blockedCount = linkedResults.filter((r) => r.status === 'blocked_by_policy').length
+					const updatedLinkedCount = linkedResults.filter(
+						(r) => r.status === 'updated' || r.status === 'restarting'
+					).length
+					const parts = []
+					if (restarting) parts.push('Restarting upgraded CLI…')
+					else parts.push('Lattice CLI upgraded.')
+					if (updatedLinkedCount > 0) {
+						parts.push(`${updatedLinkedCount} linked updated`)
+					}
+					if (blockedCount > 0) {
+						parts.push(`${blockedCount} skipped by policy`)
+					}
 					installState = {
 						...installState,
-						active: false,
-						phase: 'failed',
-						message: null,
-						error: res?.error || `CLI update ${res.phase}`,
-						finishedAt: new Date(nowFn()).toISOString()
+						active: restarting,
+						phase: restarting ? 'restarting' : 'up_to_date',
+						message: parts.join(' · '),
+						finishedAt: restarting ? null : new Date(nowFn()).toISOString(),
+						machineResults: linkedResults
+					}
+					if (restarting) {
+						setTimeout(() => {
+							if (installState.target === 'cli' && installState.phase === 'restarting') {
+								installState = {
+									...installState,
+									active: false,
+									phase: 'up_to_date',
+									message: parts.join(' · ').replace('Restarting upgraded CLI…', 'Lattice CLI upgraded.'),
+									finishedAt: new Date(nowFn()).toISOString()
+								}
+							}
+							void check({ force: true }).catch(() => {})
+						}, 4500)
+					} else {
+						void check({ force: true }).catch(() => {})
 					}
 					return {
-						ok: false,
-						status: 409,
-						error: installState.error,
+						ok: true,
+						status: restarting ? 202 : 200,
 						install: { ...installState },
-						result: res
+						result: localRes,
+						machineResults: linkedResults
 					}
 				}
-				const restarting = res?.phase === 'restarting'
-				installState = {
-					...installState,
-					active: restarting,
-					phase: restarting ? 'restarting' : 'up_to_date',
-					message: restarting
-						? 'Restarting Lattice CLI daemon…'
-						: 'Lattice CLI upgraded successfully.',
-					finishedAt: restarting ? null : new Date(nowFn()).toISOString()
-				}
-				if (restarting) {
-					setTimeout(() => {
-						if (installState.target === 'cli' && installState.phase === 'restarting') {
-							installState = {
-								...installState,
-								active: false,
-								phase: 'up_to_date',
-								message: 'Lattice CLI upgraded successfully.',
-								finishedAt: new Date(nowFn()).toISOString()
-							}
-						}
-						void check({ force: true }).catch(() => {})
-					}, 4500)
-				} else {
-					void check({ force: true }).catch(() => {})
-				}
-				return { ok: true, status: restarting ? 202 : 200, install: { ...installState }, result: res }
 			} catch (err) {
 				if (!isRpcMethodMissing(err)) {
 					installState = {

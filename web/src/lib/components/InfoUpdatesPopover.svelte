@@ -94,10 +94,10 @@
 		role="dialog"
 		aria-label="Lattice Updates and Info"
 		data-info-updates-popover
-		class="absolute inset-x-2 bottom-11 z-50 flex max-h-[min(78dvh,560px)] flex-col overflow-y-auto overscroll-contain rounded-lg border border-border-strong bg-elevated text-xs shadow-2xl"
+		class="absolute inset-x-2 bottom-11 z-50 flex max-h-[min(82dvh,580px)] flex-col overflow-hidden rounded-lg border border-border-strong bg-elevated text-xs shadow-2xl"
 	>
-		<!-- Header -->
-		<header class="sticky top-0 z-10 flex items-center justify-between gap-2 bg-elevated px-3 py-2.5">
+		<!-- Static Header -->
+		<header class="flex shrink-0 items-center justify-between gap-2 bg-elevated px-3 py-2.5">
 			<div class="min-w-0">
 				<div class="text-[10px] font-semibold tracking-wider text-ink-dim uppercase">
 					Updates &amp; Info
@@ -109,13 +109,13 @@
 				{/if}
 			</div>
 			<div class="flex shrink-0 items-center gap-1">
-				{#if (snap?.unreadCount ?? 0) > 0}
+				{#if (snap?.notices?.length ?? 0) > 0}
 					<button
 						type="button"
 						onclick={() => void updatesStore.ackAll()}
 						data-updates-ack-btn
 						class="rounded border border-border-subtle bg-panel px-1.5 py-0.5 text-[10px] text-ink-muted transition-colors hover:border-border-strong hover:text-ink"
-						title="Mark notices as read"
+						title="Mark all messages as read and clear queue"
 					>
 						Mark read
 					</button>
@@ -136,7 +136,7 @@
 
 		<!-- Reload ready banner after automatic Web UI restart -->
 		{#if updatesStore.readyToReload || updatesStore.reloading}
-			<section class="border-t border-border-subtle bg-panel/80 px-3 py-2.5" data-updates-reload-banner>
+			<section class="shrink-0 border-t border-border-subtle bg-panel/80 px-3 py-2.5" data-updates-reload-banner>
 				<div class="flex items-center justify-between gap-2">
 					<div class="flex min-w-0 items-center gap-1.5 text-ink">
 						{#if updatesStore.reloading}
@@ -163,7 +163,7 @@
 
 		<!-- Active install progress banner -->
 		{#if installActive && !updatesStore.reloading}
-			<section class="border-t border-border-subtle bg-panel/60 px-3 py-2.5" data-updates-progress>
+			<section class="shrink-0 border-t border-border-subtle bg-panel/60 px-3 py-2.5" data-updates-progress>
 				<div class="flex items-center gap-2 text-ink">
 					<Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-ink-muted" />
 					<div class="min-w-0">
@@ -182,7 +182,7 @@
 
 		<!-- Action error -->
 		{#if updatesStore.actionError}
-			<section class="border-t border-border-subtle bg-status-err/10 px-3 py-2 text-[11px] text-status-err" data-updates-error>
+			<section class="shrink-0 border-t border-border-subtle bg-status-err/10 px-3 py-2 text-[11px] text-status-err" data-updates-error>
 				<div class="flex items-start gap-1.5">
 					<AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
 					<span class="min-w-0 break-words">{updatesStore.actionError}</span>
@@ -190,19 +190,22 @@
 			</section>
 		{/if}
 
-		<!-- Notices / Messages feed -->
-		<section class="border-t border-border-subtle px-3 py-2.5" data-updates-notices>
+		<!-- Messages feed: THE ONLY SCROLL AREA (shows ~4 newest messages at a time, scroll down for rest) -->
+		<section
+			class="min-h-0 max-h-[248px] overflow-y-auto overscroll-contain border-t border-border-subtle px-3 py-2.5"
+			data-updates-notices
+		>
 			{#if !snap && updatesStore.loading}
 				<div class="flex items-center gap-2 py-1 text-ink-dim">
 					<Loader2 class="h-3.5 w-3.5 animate-spin" />
 					<span>Checking Lattice versions…</span>
 				</div>
 			{:else if snap && snap.notices.length > 0}
-				<div class="flex flex-col gap-2">
+				<div class="flex flex-col gap-1.5">
 					{#each snap.notices as notice (notice.key)}
 						<div
 							data-update-notice={notice.kind}
-							class="rounded-md border px-2.5 py-2 {notice.unread
+							class="rounded-md border px-2.5 py-1.5 {notice.unread
 								? 'border-border-strong bg-panel'
 								: 'border-border-subtle bg-panel/50'}"
 						>
@@ -216,13 +219,13 @@
 								{/if}
 								<div class="min-w-0 flex-1">
 									<div class="flex items-center justify-between gap-1.5">
-										<span class="font-medium text-ink">{notice.title}</span>
+										<span class="truncate font-medium text-ink">{notice.title}</span>
 										{#if notice.unread}
 											<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ink" aria-label="Unread"></span>
 										{/if}
 									</div>
 									{#if notice.detail}
-										<p class="mt-0.5 text-[11px] leading-snug text-ink-dim">{notice.detail}</p>
+										<p class="mt-0.5 truncate text-[11px] leading-snug text-ink-dim">{notice.detail}</p>
 									{/if}
 								</div>
 							</div>
@@ -232,7 +235,7 @@
 			{:else if snap}
 				<div class="flex items-center gap-2 text-ink-muted">
 					<CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
-					<span>Lattice Web UI and CLI are up to date.</span>
+					<span>No unread messages.</span>
 				</div>
 			{:else if !updatesStore.actionError}
 				<div class="flex items-center gap-2 text-ink-muted">
@@ -242,10 +245,12 @@
 			{/if}
 		</section>
 
+		<!-- Static Info Footer (always pinned, never scrolls) -->
+		<div class="shrink-0 bg-elevated" data-updates-static-footer>
 		<!-- Lattice Web UI version & auto-update section -->
 		{#if snap?.web}
 			{@const web = snap.web}
-			<section class="border-t border-border-subtle px-3 py-2.5" data-updates-web-section>
+			<section class="border-t border-border-subtle px-3 py-2" data-updates-web-section>
 				<div class="flex items-center justify-between gap-2">
 					<span class="font-medium text-ink">Lattice Web UI</span>
 					<span
@@ -256,7 +261,7 @@
 						{web.updateAvailable ? 'Update available' : 'Up to date'}
 					</span>
 				</div>
-				<div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-ink-dim">
+				<div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-ink-dim">
 					<span>v{web.currentVersion}{web.revision ? ` (${web.revision})` : ''}</span>
 					{#if web.branch}
 						<span>· {web.branch}</span>
@@ -292,7 +297,7 @@
 								<span>Updating…</span>
 							{:else}
 								<Download class="h-3 w-3" />
-								<span>Update automatically</span>
+								<span>Update Web UI</span>
 							{/if}
 						</button>
 					</div>
@@ -300,33 +305,60 @@
 			</section>
 		{/if}
 
-		<!-- Lattice CLI / Daemon version & auto-update section -->
+		<!-- Lattice CLI / Daemon version & fleet auto-update section -->
 		{#if snap?.cli}
 			{@const cli = snap.cli}
-			<section class="border-t border-border-subtle px-3 py-2.5" data-updates-cli-section>
+			{@const linked = cli.linkedMachines ?? []}
+			{@const blockedLinked = linked.filter((m) => m.blockedByPolicy)}
+			{@const updatableLinked = linked.filter((m) => m.online && !m.blockedByPolicy && m.updateAvailable)}
+			{@const showCliUpdateBtn = Boolean(cli.fleetUpdateAvailable || cli.updateAvailable)}
+			<section class="border-t border-border-subtle px-3 py-2" data-updates-cli-section>
 				<div class="flex items-center justify-between gap-2">
 					<span class="flex items-center gap-1.5 font-medium text-ink">
 						<Terminal class="h-3 w-3 text-ink-dim" />
 						<span>Lattice CLI</span>
 					</span>
 					<span
-						class="rounded-full border px-1.5 py-0.5 font-mono text-[10px] {cli.updateAvailable
+						class="rounded-full border px-1.5 py-0.5 font-mono text-[10px] {showCliUpdateBtn
 							? 'border-border-strong bg-panel font-medium text-ink'
 							: 'border-border-subtle text-ink-dim'}"
 					>
-						{cli.updateAvailable ? `v${cli.latestVersion} available` : 'Up to date'}
+						{showCliUpdateBtn ? `v${cli.latestVersion} available` : 'Up to date'}
 					</span>
 				</div>
-				<div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-ink-dim">
+				<div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-ink-dim">
 					<span>v{cli.currentVersion}{cli.revision ? ` (${cli.revision})` : ''}</span>
 					{#if cli.source}
 						<span>· {cli.source === 'github_release' ? 'GitHub Release' : cli.source}</span>
 					{/if}
-					{#if cli.updateAvailable && cli.latestVersion !== cli.currentVersion}
+					{#if showCliUpdateBtn && cli.latestVersion !== cli.currentVersion}
 						<span class="text-ink">→ v{cli.latestVersion}</span>
 					{/if}
 				</div>
-				{#if cli.updateAvailable}
+				{#if linked.length > 0}
+					<div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-ink-dim">
+						<span>{linked.length} linked machine{linked.length === 1 ? '' : 's'}</span>
+						{#if updatableLinked.length > 0}
+							<span class="text-ink">· {updatableLinked.length} updatable</span>
+						{/if}
+						{#if blockedLinked.length > 0}
+							<span class="text-ink-muted">· {blockedLinked.length} blocked by policy</span>
+						{/if}
+					</div>
+				{/if}
+				{#if install?.machineResults && install.machineResults.length > 0 && !installActive}
+					<div class="mt-1 flex flex-col gap-0.5 text-[10px] text-ink-dim">
+						{#each install.machineResults as mr (mr.id)}
+							<div class="flex items-center justify-between gap-2">
+								<span class="truncate font-mono">{mr.name}</span>
+								<span class="shrink-0 {mr.status === 'blocked_by_policy' ? 'text-status-warn' : mr.status === 'failed' ? 'text-status-err' : 'text-ink-muted'}">
+									{mr.status === 'blocked_by_policy' ? 'Policy blocked' : mr.message || mr.status}
+								</span>
+							</div>
+						{/each}
+					</div>
+				{/if}
+				{#if showCliUpdateBtn}
 					{#if cli.blockedReason && !cli.canAutoUpdate}
 						<p class="mt-1.5 text-[10.5px] leading-snug text-ink-dim">{cli.blockedReason}</p>
 					{/if}
@@ -345,7 +377,11 @@
 								<span>Updating CLI…</span>
 							{:else}
 								<Download class="h-3 w-3" />
-								<span>Update CLI</span>
+								<span>
+									{(cli.updatableMachineCount ?? 1) > 1
+										? `Update CLI (${cli.updatableMachineCount} machines)`
+										: 'Update CLI'}
+								</span>
 							{/if}
 						</button>
 						<button
@@ -366,5 +402,6 @@
 				{/if}
 			</section>
 		{/if}
+		</div>
 	</div>
 {/if}
