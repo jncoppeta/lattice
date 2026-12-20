@@ -13,6 +13,18 @@ fn main() {
     let git_head = repo_root.join(".git/HEAD");
     if git_head.exists() {
         println!("cargo:rerun-if-changed={}", git_head.display());
+        if let Ok(head_contents) = std::fs::read_to_string(&git_head)
+            && let Some(ref_rel) = head_contents.trim().strip_prefix("ref: ")
+        {
+            let ref_path = repo_root.join(".git").join(ref_rel.trim());
+            if ref_path.exists() {
+                println!("cargo:rerun-if-changed={}", ref_path.display());
+            }
+        }
+        let packed_refs = repo_root.join(".git/packed-refs");
+        if packed_refs.exists() {
+            println!("cargo:rerun-if-changed={}", packed_refs.display());
+        }
     }
 
     let short_sha = Command::new("git")
