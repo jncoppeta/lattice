@@ -1721,15 +1721,44 @@ mod tests {
 
         let srv_cfg_c = srv_cfg.clone();
         let server_thread = std::thread::spawn(move || {
+            let read_http_req = |tls: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>| {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = tls.read(&mut tmp).unwrap();
+                    assert!(n > 0, "unexpected EOF while reading test HTTP request");
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                        for line in hdrs.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && req_buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+            };
+
             // Connection 1: serves 2 keep-alive requests (Content-Length + chunked), then closes to simulate stale EOF
             {
                 let (tcp, _) = listener.accept().unwrap();
                 accepted_c.fetch_add(1, Ordering::SeqCst);
                 let conn = rustls::ServerConnection::new(srv_cfg_c.clone()).unwrap();
                 let mut tls = rustls::StreamOwned::new(conn, tcp);
-                let mut buf = [0u8; 4096];
 
-                let _ = tls.read(&mut buf).unwrap();
+                read_http_req(&mut tls);
                 let b1 = r#"{"ok":true,"seq":1}"#;
                 let r1 = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{b1}",
@@ -1738,7 +1767,7 @@ mod tests {
                 tls.write_all(r1.as_bytes()).unwrap();
                 tls.flush().unwrap();
 
-                let _ = tls.read(&mut buf).unwrap();
+                read_http_req(&mut tls);
                 let c1 = r#"{"ok":true,"#;
                 let c2 = r#""seq":2}"#;
                 let r2 = format!(
@@ -1760,8 +1789,7 @@ mod tests {
                 accepted_c.fetch_add(1, Ordering::SeqCst);
                 let conn = rustls::ServerConnection::new(srv_cfg_c).unwrap();
                 let mut tls = rustls::StreamOwned::new(conn, tcp);
-                let mut buf = [0u8; 4096];
-                let _ = tls.read(&mut buf).unwrap();
+                read_http_req(&mut tls);
                 let b3 = r#"{"ok":true,"seq":3}"#;
                 let r3 = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b3}",

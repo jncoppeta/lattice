@@ -120,12 +120,6 @@ jobs:
         run: |
           cargo test -p lattice-core -p lattice-ipc -p lattice-adapters -p lattice-pty --no-default-features --target ${{ matrix.target }}
 
-      - name: Build Web UI
-        run: |
-          cd web
-          bun install
-          bun run build
-
       - name: Build release binary
         run: cargo build --release -p lattice --target ${{ matrix.target }}
 

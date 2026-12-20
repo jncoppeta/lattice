@@ -2177,6 +2177,7 @@ mod tests {
         assert!(SCRUBBED_SECRET_ENVS.contains(&"LATTICE_VAULT_MASTER_KEY"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn pty_tls13_mtls_attach_input_output_and_osc7501_tracking() {
         use lattice_ipc::tls::{build_mtls_client_config, build_mtls_server_config};
@@ -2396,6 +2397,7 @@ mod tests {
         let _ = handle.await;
     }
 
+    #[cfg(unix)]
     #[test]
     fn kill_and_natural_exit_release_master_fd_writer_and_scrollback() {
         let tmp = tempfile::tempdir().unwrap();

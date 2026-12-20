@@ -1506,6 +1506,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn validate_unix_socket_path_enforces_os_sun_path_limit() {
         let short = PathBuf::from("/tmp/lattice-1000/control.sock");
