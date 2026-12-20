@@ -6,87 +6,162 @@
 </p>
 
 <p align="center">
-  Local-first seats for coding agents. One daemon owns the terminals.<br>
-  The TUI and the web UI attach to the same sessions.
+  <strong>Local-first seats, multi-machine mesh, and native automation for coding agents.</strong><br>
+  One Rust daemon owns every terminal, queue, trace, and policy. The TUI, Web UI, and CLI attach to the same live sessions.
 </p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/version-v0.2.7-111827?style=flat-square" alt="v0.2.7">
+  <img src="https://img.shields.io/badge/rust-1.90%2B-111827?style=flat-square" alt="Rust 1.90+">
+  <img src="https://img.shields.io/badge/storage-Fjall%20LSM%20(pure%20Rust)-111827?style=flat-square" alt="Fjall LSM">
+  <img src="https://img.shields.io/badge/transport-PQC%20TLS%201.3%20%C2%B7%20X25519MLKEM768-0f766e?style=flat-square" alt="PQC TLS 1.3">
+  <img src="https://img.shields.io/badge/CVEs-0%20(Grype%20gated)-15803d?style=flat-square" alt="0 CVEs">
+  <img src="https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS-111827?style=flat-square" alt="Linux & macOS">
+</p>
+
+<p align="center">
+  <a href="#tui">TUI</a> &middot;
+  <a href="#web-ui">Web UI</a> &middot;
+  <a href="#what-makes-lattice-unique">What Makes It Unique</a> &middot;
+  <a href="#features">Features</a> &middot;
+  <a href="#quick-start">Quick Start</a> &middot;
+  <a href="#multi-machine-mesh">Multi-Machine Mesh</a> &middot;
+  <a href="#security--policy-controls">Security</a>
+</p>
+
+---
 
 ## TUI
 
-![Lattice TUI, Settings tab with the orchestrator harness and theme](docs/images/tui.png)
+![Lattice TUI with left workspace sidebar, split panes, and Mesh RBAC Policy table](docs/images/tui.png)
 
-`lattice` opens the detachable terminal. `Ctrl-b d` leaves it. The daemon keeps the seats.
+`lattice` attaches directly to the daemon with a collapsible workspace sidebar, draggable 1-cell split borders, mouse & right-click pane actions, agent status tracking, and themes. Detach with `Ctrl-b d` — every seat keeps running.
 
-## Web
+---
 
-![Lattice web UI with the sidebar, a shell, and the file explorer](docs/images/web.png)
+## Web UI
 
-The optional web client joins that same session from a browser: panes, files, paste, and the task graph.
+![Lattice Web UI showing workspaces sidebar, live terminal, and integrated File Explorer](docs/images/web.png)
 
-## Capabilities
+The browser client joins the **exact same daemon session** from desktop or mobile — bringing split terminals, drag-and-drop File Explorer, live metrics, Traces & Evals, and one-click upgrades, tuned for fast reconnects even on Slow 4G.
 
-- Workspaces, tabs, and split panes
-- Seats that stay up when the TUI or browser disconnects
-- Harnesses in a pane, including Codex and OpenCode
-- Agents that can find, ask, and answer each other
-- Files, images, and folders dropped or pasted into a pane
-- SSH and Tailcat links to other machines
-- Watches, usage metrics, and a live task DAG
+![Lattice Web UI showing a live per-pane Task DAG alongside the 16-toggle Mesh RBAC Policy CLI](docs/images/web-dag.png)
 
-## Components
+Per-pane **Live Task DAGs** (`lattice dag`) render real-time progress, dependencies, and rework states side-by-side with your shells and coding agents.
 
-Lattice has two parts:
+---
 
-| Part | What it is |
+## What Makes Lattice Unique
+
+| Pillar | How Lattice Does It |
 | --- | --- |
-| **`lattice`** | One executable: the CLI, the TUI, **and the daemon** (`lattice daemon`). It also carries the Tailcat engine and the host API that remote Web UIs connect to. |
-| **Web UI** ([`web/`](web/)) | The browser client. It talks to the local `lattice` daemon and connects to other computers over Tailcat or SSH. |
+| **One Daemon, Every Surface** | TUI, Desktop Web, Mobile Web, and CLI attach to the same live PTY seats. Disconnect, reboot the browser, or switch devices without dropping a running agent. |
+| **Zero-Script Agent Infrastructure** | Multi-lane durable queues, automation loops, declarative flows, signed HTTP webhooks, API adapters (REST / GraphQL / Protobuf), and an encrypted Vault are built directly into `lattice` — no Redis, Postgres, or glue scripts required. |
+| **Post-Quantum Multi-Machine Mesh** | Connect laptops, servers, and cloud nodes behind NAT/CGNAT over outbound-only Tailcat WireGuard tunnels with optional double-wrapped **mTLS (TLS 1.3 · X25519MLKEM768)** and automatic safe fallback. |
+| **16-Toggle Local Mesh RBAC** | Fine-grained boolean policies per machine (`panes_*`, `files_read/write`, separated anti-exfil `files_upload/download`, `queues`, `messaging`, `dags`, `traces`, `memory`). Mutations stay strictly local unless explicitly unlocked via CLI. |
+| **Langfuse-Grade Agent Tracing & Evals** | Auto-detects installed harnesses (`lattice trace enable --auto`) across Claude Code, Codex, OpenCode, AGY, Grok, and Cursor — capturing latency, exact token/cache costs, OTLP export, datasets, and LLM-as-a-Judge evals with 7-day rolloff. |
+| **Pure-Rust Embedded Storage · 0 CVEs** | Persists all state in embedded pure-Rust **Fjall LSM** (zero C SQLite, zero external brokers). Every release is SemVer-locked and gated by Grype + `cargo-audit` for zero medium/high/critical CVEs. |
 
-## Install
+---
+
+## Features
+
+### Terminals & Harnesses
+- **Workspaces, Tabs & Split Panes** — arbitrary horizontal/vertical splits with persistent layout state across restarts
+- **Multi-Harness Detection** — first-class support for Claude Code, Codex, OpenCode, AGY, Grok, Cursor, Gemini, Aider, Amp, and Goose
+- **Cross-Agent Messaging** — durable inbox, reply, ack, and agent discovery across panes and machines
+- **File Explorer & Attachments** — browse, preview, drag-drop, paste images/ZIPs, and upload/download with anti-exfiltration policy gates
+- **Mobile-First Controls** — Ovis-style bottom sheets, swipe-down dismiss, touch scrollback, and translucent jump-to-bottom button
+
+### Multi-Machine Mesh & Security
+- **Tailcat & SSH Transports** — zero-config outbound peer-to-peer tunnels with automatic reconnect and post-upgrade auto-rejoin
+- **Double-Wrapped PQC mTLS** — toggleable per node from CLI or Web UI with custom CA/cert upload, live handshake tester, and automatic fallback
+- **Device Pairing Gate** — optional 6-digit single-use device enrollment with per-device settings, presence badges, and instant revocation
+- **16-Toggle Mesh RBAC** — independent local switches for every surface, with read-only multi-node policy overview in Settings
+
+### Built-In Automation & Storage
+- **Multi-Lane Durable Queues** — priorities, leases, retries, dead-letter replay, and fan-out lanes backed by Fjall LSM
+- **Encrypted Secret Vault** — write-only secret injection for adapters, webhooks, and flows (secrets are never returned in plaintext)
+- **Adapters, Webhooks & Flows** — REST / GraphQL / Protobuf adapters with pagination/mTLS/SSRF guards, HMAC-verified webhooks, and declarative YAML/JSON flows
+- **Timed Watches & Loops** — idle-gated reminder watches (`lattice watch`) and event-driven loops with circuit breakers
+
+### Observability, DAGs & Memory
+- **Live Per-Pane Task DAGs** — `lattice dag set/start/pass/fail/rework/batch` with interactive pan/zoom graph rendering
+- **Traces, Costs & Evals** — per-seat and global full-screen trace explorer, accurate cached-token pricing, OTLP ingest/forwarding, versioned datasets, and judge eval runs
+- **Tiered Agent Memory** — hot/cold Fjall memory store with automatic rolloff and scoping
+
+---
+
+## Architecture
+
+Lattice ships as **two synchronized components**:
+
+| Component | Role |
+| --- | --- |
+| **`lattice`** ([`crates/`](crates/)) | Single static Rust binary containing the CLI, TUI, daemon (`lattice daemon`), Tailcat engine, and embedded host API for remote peers. |
+| **Web UI** ([`web/`](web/)) | SvelteKit + Node browser client connecting to the local `lattice` daemon and proxying connected remote machines over Tailcat or SSH. |
+
+---
+
+## Quick Start
+
+### Install
 
 ```bash
-scripts/install.sh              # builds and installs ~/.local/bin/lattice (needs cargo, go, and bun)
-sudo scripts/install-host.sh    # this machine: systemd daemon + Web UI on 3478
+scripts/install.sh              # builds and installs ~/.local/bin/lattice (requires cargo, go, bun)
+sudo scripts/install-host.sh    # installs systemd services: lattice.service + lattice-ui.service (port 3478)
 ```
 
-Web UI:
+Or run the Web UI directly:
 
 ```bash
-cd web && npm ci && npm run build && npm start     # http://127.0.0.1:3478
+cd web && npm ci && npm run build && npm start   # http://127.0.0.1:3478
 ```
 
-## Run
+### Everyday Commands
 
 ```bash
-lattice
+lattice                         # open the TUI (auto-starts the daemon)
+lattice daemon status           # inspect daemon, storage, policies, and transport state
+lattice policy list             # view all 16 local Mesh RBAC toggles
+lattice trace enable --auto     # auto-wire tracing hooks/OTLP for installed coding harnesses
+lattice upgrade                 # self-upgrade CLI + daemon with health check & safe rollback
 ```
 
-`lattice` starts the daemon for you. To manage it directly:
+---
+
+## Multi-Machine Mesh
+
+On any remote computer (Linux or macOS), only the `lattice` binary is needed:
 
 ```bash
-lattice daemon status
-lattice daemon stop
+lattice tailcat serve           # starts daemon + host API + Tailcat; prints a tc... address
 ```
 
-## Reach a computer from anywhere
+In the Web UI (**Settings → PCs & devices → Add computer**), choose **Tailcat** and paste the address. Peers persist across upgrades and automatically rejoin.
 
-On the computer you want to reach, only `lattice` is needed:
+### Ports
 
-```bash
-lattice tailcat serve     # starts the daemon, host API, and Tailcat; prints a tc… address
-```
-
-In the Web UI, open **Add computer**, choose **Tailcat**, and paste the address. It works through NAT and CGNAT (for example Starlink) using only outbound connections.
-
-## Ports
-
-Both sides use **3478** by default.
-
-| What | Default | Change it |
+| Surface | Default | Override |
 | --- | --- | --- |
-| Web UI / host API listening port | 3478 | Web UI: gear menu → **Network & ports**. CLI: `lattice tailcat serve --port N` or `lattice host start --port N`. After changing the Web UI's port, pass `--web-port N` (or `LATTICE_WEB_PORT`) to the CLI on that computer. |
-| Port of a remote computer | 3478 | Web UI: **Add computer** (per connection) or **Network & ports** (default). CLI: `--remote-port N`. |
-| Tailcat UDP | 3478 (random if busy) | `LATTICE_TAILCAT_UDP_PORT` (`0` = random) |
+| Web UI / Host API | `3478` | Web UI: **Settings → Network & ports** · CLI: `lattice tailcat serve --port N` / `LATTICE_WEB_PORT` |
+| Remote peer port | `3478` | Web UI: **Add computer** (per machine) · CLI: `--remote-port N` |
+| Split mTLS listener | `3479` | Web UI: **Machine Details → mTLS** · CLI: `lattice tls init` |
+| OTLP trace ingest | `4318` | Localhost loopback (`http://127.0.0.1:4318/v1/traces`) |
+| Tailcat UDP | `3478` | `LATTICE_TAILCAT_UDP_PORT` (`0` = random) |
 
-Run `lattice --help`, `lattice tailcat serve --help`, or `lattice host --help` for every flag. `lattice --skill` prints the agent manual.
+---
 
-The engineering manual is in [`documentation/`](documentation/README.md). The web client lives in [`web/`](web/).
+## Security & Policy Controls
+
+- **Local-only policy mutation:** All 15 capability toggles default `ON`; `policy_remote_update` defaults `OFF` and can only be enabled from the local CLI (`lattice policy set policy_remote_update on`).
+- **Separated file transfer gates:** `files_read` / `files_write` are decoupled from `files_upload` / `files_download` so you can browse remote trees while blocking data exfiltration.
+- **Zero-CVE release gate:** `./scripts/release.sh` scans `Cargo.lock`, `web/package-lock.json`, and the compiled binary with Grype before tagging any release.
+
+---
+
+## Documentation
+
+- CLI reference: `lattice --help`, `lattice tailcat serve --help`, `lattice policy --help`, `lattice trace --help`
+- Agent skill manual: `lattice --skill`
+- Engineering docs: [`documentation/`](documentation/README.md) · Web client: [`web/`](web/)
