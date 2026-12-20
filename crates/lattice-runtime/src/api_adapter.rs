@@ -3916,9 +3916,9 @@ mod tests {
                 let _ = tls.read(&mut buf).await;
                 let loc = if idx == 0 {
                     assert!(had_client_cert, "origin must receive mTLS client cert");
-                    format!("https://localhost:{target_port}/cross")
+                    format!("https://127.0.0.1:{target_port}/cross")
                 } else {
-                    format!("http://localhost:{target_port}/downgraded")
+                    format!("http://127.0.0.1:{target_port}/downgraded")
                 };
                 let resp = format!(
                     "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -3941,7 +3941,7 @@ mod tests {
             .unwrap()
             .upsert_api_adapter(&ApiAdapterUpsertInput {
                 name: "mtls-cross-origin".into(),
-                url: format!("https://localhost:{origin_port}/start"),
+                url: format!("https://127.0.0.1:{origin_port}/start"),
                 headers: hdrs,
                 tls: Some(ApiAdapterTls {
                     ca_cert_secret: Some("test_ca".into()),
@@ -3981,7 +3981,7 @@ mod tests {
             .unwrap()
             .upsert_api_adapter(&ApiAdapterUpsertInput {
                 name: "https-downgrade-no-secrets".into(),
-                url: format!("https://localhost:{origin_port}/downgrade"),
+                url: format!("https://127.0.0.1:{origin_port}/downgrade"),
                 tls: Some(ApiAdapterTls {
                     ca_cert_secret: Some("test_ca".into()),
                     client_cert_secret: None,

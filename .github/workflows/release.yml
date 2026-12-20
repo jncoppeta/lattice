@@ -26,11 +26,11 @@ jobs:
             asset: lattice-linux-x86_64
             target: x86_64-unknown-linux-gnu
             native: true
-          - os: macos-14
+          - os: macos-15
             asset: lattice-darwin-aarch64
             target: aarch64-apple-darwin
             native: true
-          - os: macos-14
+          - os: macos-15
             asset: lattice-darwin-x86_64
             target: x86_64-apple-darwin
             native: false
