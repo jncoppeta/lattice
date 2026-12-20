@@ -3187,14 +3187,31 @@ mod security_tests {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 2048];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
                 loop {
                     let n = sock.read(&mut tmp).await.unwrap();
                     if n == 0 {
                         break;
                     }
                     buf.extend_from_slice(&tmp[..n]);
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let hdr = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        let hdr = String::from_utf8_lossy(&buf[..end - 4]).to_string();
                         let peer_hdr = hdr.lines().find_map(|line| {
                             let (k, v) = line.split_once(':')?;
                             k.trim()
@@ -3210,6 +3227,7 @@ mod security_tests {
                             }),
                         )
                         .await;
+                        let _ = sock.shutdown().await;
                         break;
                     }
                 }
