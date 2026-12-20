@@ -345,6 +345,7 @@ export class LatticeStore {
 	networkSettingsOpen = $state(false);
 	settingsModalOpen = $state(false);
 	settingsInitialPage = $state<SettingsPageId>('appearance');
+	settingsStartAtList = $state(false);
 	hostMetrics = $state<
 		Record<
 			string,
@@ -3613,8 +3614,9 @@ export class LatticeStore {
 		}
 	}
 
-	openSettings(page: SettingsPageId = 'appearance') {
-		this.settingsInitialPage = page;
+	openSettings(page?: SettingsPageId) {
+		this.settingsInitialPage = page ?? 'appearance';
+		this.settingsStartAtList = page === undefined;
 		this.settingsModalOpen = true;
 	}
 

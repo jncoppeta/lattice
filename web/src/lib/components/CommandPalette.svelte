@@ -90,7 +90,7 @@
 				hint: 'Ctrl+Shift+,',
 				group: 'Settings',
 				icon: 'workspace',
-				run: () => lattice.openSettings('appearance')
+				run: () => lattice.openSettings()
 			},
 			{
 				id: 'act-settings-appearance',

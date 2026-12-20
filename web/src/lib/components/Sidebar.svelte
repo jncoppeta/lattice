@@ -1312,7 +1312,7 @@
 				onclick={() => {
 					metricsOpen = false;
 					infoOpen = false;
-					lattice.openSettings('appearance');
+					lattice.openSettings();
 				}}
 				data-settings-btn
 				class="flex h-7 w-7 items-center justify-center rounded-md transition-colors {lattice.settingsModalOpen

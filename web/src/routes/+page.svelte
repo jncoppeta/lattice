@@ -193,7 +193,7 @@
 				break;
 			case 'settings':
 				if (lattice.settingsModalOpen) lattice.closeSettings();
-				else lattice.openSettings('appearance');
+				else lattice.openSettings();
 				break;
 			case 'toggle-sidebar':
 				toggleSidebarAnimated();
@@ -555,6 +555,7 @@
 			<SettingsModal
 				open={lattice.settingsModalOpen}
 				initialPage={lattice.settingsInitialPage}
+				startAtList={lattice.settingsStartAtList}
 				onClose={() => lattice.closeSettings()}
 			/>
 		{:catch}

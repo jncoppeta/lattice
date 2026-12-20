@@ -1,9 +1,11 @@
 <script lang="ts">
 	import {
+		ArrowLeft,
 		Bell,
 		Bot,
 		Check,
 		ChevronDown,
+		ChevronLeft,
 		ChevronRight,
 		Copy,
 		Cpu,
@@ -19,6 +21,7 @@
 		Palette,
 		Plus,
 		RefreshCw,
+		RotateCcw,
 		Search,
 		Server,
 		ShieldCheck,
@@ -56,6 +59,8 @@
 	} from '$lib/state/settings.svelte';
 	import { MESH_POLICY_CATALOG, MESH_POLICY_CATEGORIES } from '$lib/mesh-policy';
 	import { formatRecordedChord } from '$lib/shortcuts';
+	import { attachSheetSwipe } from '$lib/sheet-swipe';
+	import { updatesStore } from '$lib/state/updates.svelte';
 
 	interface MeshPolicyEntry {
 		key: string;
@@ -92,14 +97,125 @@
 	let {
 		open = false,
 		initialPage = 'appearance' as SettingsPageId,
+		startAtList = false,
 		onClose
 	}: {
 		open: boolean;
 		initialPage?: SettingsPageId;
+		startAtList?: boolean;
 		onClose: () => void;
 	} = $props();
 
 	let activePage = $state<SettingsPageId>('appearance');
+	let isNarrow = $state(false);
+	let mobileDetailOpen = $state(false);
+	let backdropEl = $state<HTMLDivElement | null>(null);
+	let dialogEl = $state<HTMLDivElement | null>(null);
+	let bodyScrollEl = $state<HTMLDivElement | null>(null);
+	let paletteStripEl = $state<HTMLDivElement | null>(null);
+	let paletteCanScrollLeft = $state(false);
+	let paletteCanScrollRight = $state(false);
+	let pushedMobileHistory = false;
+
+	let showingMobileList = $derived(isNarrow && !mobileDetailOpen);
+	let showingDetailPane = $derived(!isNarrow || mobileDetailOpen);
+	let currentPageLabel = $derived(
+		NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === activePage)?.label ?? 'Settings'
+	);
+
+	function measurePaletteStrip() {
+		const el = paletteStripEl;
+		if (!el) return;
+		paletteCanScrollLeft = el.scrollLeft > 4;
+		paletteCanScrollRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+	}
+
+	function scrollPaletteStrip(dir: -1 | 1) {
+		const el = paletteStripEl;
+		if (!el) return;
+		el.scrollBy({ left: dir * Math.max(160, Math.round(el.clientWidth * 0.72)), behavior: 'smooth' });
+	}
+
+	function openSettingsPage(id: SettingsPageId) {
+		activePage = id;
+		searchQuery = '';
+		if (isNarrow) {
+			if (!mobileDetailOpen && typeof window !== 'undefined') {
+				try {
+					window.history.pushState({ ...(window.history.state || {}), latticeSettingsMobile: id }, '');
+					pushedMobileHistory = true;
+				} catch {
+					/* ignore */
+				}
+			}
+			mobileDetailOpen = true;
+		}
+		requestAnimationFrame(() => {
+			if (bodyScrollEl) bodyScrollEl.scrollTop = 0;
+		});
+	}
+
+	function goBackToMobileList() {
+		mobileDetailOpen = false;
+		if (pushedMobileHistory && typeof window !== 'undefined') {
+			pushedMobileHistory = false;
+			try {
+				if ((window.history.state as { latticeSettingsMobile?: unknown } | null)?.latticeSettingsMobile) {
+					window.history.back();
+				}
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+
+	// Track Ovis's exact <=640px narrow mobile sheet breakpoint reactively
+	$effect(() => {
+		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+		const mq = window.matchMedia('(max-width: 640px)');
+		const sync = () => {
+			isNarrow = mq.matches;
+		};
+		sync();
+		mq.addEventListener?.('change', sync);
+		return () => mq.removeEventListener?.('change', sync);
+	});
+
+	// Attach Ovis-style touch swipe-down-to-dismiss on mobile bottom sheet
+	$effect(() => {
+		if (!open || !dialogEl) return;
+		return attachSheetSwipe(dialogEl, {
+			backdrop: backdropEl,
+			isEnabled: () => isNarrow,
+			onDismiss: onClose
+		});
+	});
+
+	// Hardware Android Back / iOS edge swipe steps cleanly from Detail -> Root List on mobile
+	$effect(() => {
+		if (!open || !isNarrow || typeof window === 'undefined') return;
+		const onPopState = () => {
+			if (mobileDetailOpen) {
+				pushedMobileHistory = false;
+				mobileDetailOpen = false;
+			}
+		};
+		window.addEventListener('popstate', onPopState);
+		return () => window.removeEventListener('popstate', onPopState);
+	});
+
+	// Keep horizontal palette strip scroll-arrow visibility in sync on mobile
+	$effect(() => {
+		if (!open || !showingDetailPane || activePage !== 'appearance') return;
+		const el = paletteStripEl;
+		if (!el) return;
+		const run = () => measurePaletteStrip();
+		requestAnimationFrame(run);
+		if (typeof ResizeObserver === 'undefined') return;
+		const ro = new ResizeObserver(run);
+		ro.observe(el);
+		return () => ro.disconnect();
+	});
 	let searchQuery = $state('');
 	let showLightThemes = $state(false);
 	let appearanceMoreOpen = $state(false);
@@ -726,6 +842,8 @@
 			wasOpen = true;
 			lastInitialPage = requestedPage;
 			activePage = requestedPage;
+			mobileDetailOpen = !startAtList;
+			pushedMobileHistory = false;
 			searchQuery = '';
 			consumePendingMeshPolicyNode();
 			untrack(() => {
@@ -742,6 +860,7 @@
 		if (requestedPage !== lastInitialPage) {
 			lastInitialPage = requestedPage;
 			activePage = requestedPage;
+			mobileDetailOpen = !startAtList;
 			searchQuery = '';
 			consumePendingMeshPolicyNode();
 		}
@@ -752,6 +871,7 @@
 		const onJumpPolicyNode = (ev: Event) => {
 			const detail = (ev as CustomEvent<{ nodeId?: string }>).detail;
 			activePage = 'mesh-policies';
+			mobileDetailOpen = true;
 			searchQuery = '';
 			if (detail?.nodeId) {
 				policySelectedNodeId = detail.nodeId;
@@ -1157,144 +1277,238 @@
 {#if open}
 	<!-- Backdrop -->
 	<div
+		bind:this={backdropEl}
 		role="presentation"
-		class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 backdrop-blur-[2px]"
+		class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-0 backdrop-blur-[2px] sm:items-center sm:p-3"
 		onclick={(e) => {
 			if (e.target === e.currentTarget) onClose();
 		}}
 		data-settings-modal-backdrop
 	>
-		<!-- Ovis-parity Settings Dialog -->
+		<!-- Ovis-parity Responsive Settings Dialog (Bottom Sheet + 2-level stack on mobile, 2-col modal on desktop) -->
 		<div
+			bind:this={dialogEl}
 			role="dialog"
 			aria-modal="true"
-			aria-label="Settings"
+			aria-label={showingDetailPane && isNarrow ? currentPageLabel : 'Settings'}
 			data-settings-modal
-			class="flex h-[min(86vh,720px)] w-[min(95vw,920px)] overflow-hidden rounded-xl border border-border-strong bg-canvas text-ink shadow-[0_24px_80px_rgba(0,0,0,0.55)]"
+			data-settings-mobile-view={isNarrow ? (mobileDetailOpen ? 'detail' : 'list') : 'desktop'}
+			class="flex h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-border-strong bg-canvas text-ink shadow-[0_24px_80px_rgba(0,0,0,0.55)] sm:h-[min(86vh,720px)] sm:w-[min(95vw,920px)] sm:flex-row sm:rounded-xl sm:border"
 		>
-			<!-- Left Nav Rail -->
-			<nav
-				aria-label="Settings sections"
-				class="flex w-[224px] shrink-0 flex-col border-r border-border-subtle bg-panel"
-			>
-				<div class="px-4 pt-4 pb-2.5">
-					<h2 class="text-[15px] font-semibold tracking-tight text-ink">Settings</h2>
-					<div class="relative mt-2.5">
-						<Search
-							class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink-dim"
-						/>
-						<input
-							type="text"
-							bind:value={searchQuery}
-							placeholder="Search settings"
-							data-settings-search
-							class="h-8 w-full rounded-lg border border-border-strong bg-canvas/80 pr-7 pl-8 text-[12px] text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
-						/>
-						{#if searchQuery}
+			<!-- Mobile Sheet Grab Handle -->
+			{#if isNarrow}
+				<div class="flex shrink-0 justify-center bg-canvas pt-2 pb-0.5" aria-hidden="true">
+					<span class="h-1 w-9 rounded-full bg-border-strong/80"></span>
+				</div>
+			{/if}
+
+			<!-- Mobile Header (shared across Root List and Detail View, matching Ovis) -->
+			{#if isNarrow}
+				<header
+					data-settings-mobile-header
+					class="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-border-subtle bg-canvas px-3"
+				>
+					<div class="flex min-w-0 flex-1 items-center gap-1.5">
+						{#if mobileDetailOpen}
 							<button
 								type="button"
-								onclick={() => (searchQuery = '')}
-								class="absolute top-1/2 right-2 -translate-y-1/2 text-ink-dim hover:text-ink"
-								aria-label="Clear search"
+								onclick={goBackToMobileList}
+								data-settings-back
+								aria-label="Back to settings"
+								title="Back to settings"
+								class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-hover hover:text-ink active:bg-hover"
 							>
-								<X class="h-3 w-3" />
+								<ArrowLeft class="h-5 w-5" />
 							</button>
+							<h2
+								class="truncate text-[16.5px] font-semibold tracking-tight text-ink"
+								data-settings-page-title
+							>
+								{currentPageLabel}
+							</h2>
+						{:else}
+							<h2
+								class="pl-1.5 text-[17px] font-semibold tracking-tight text-ink"
+								data-settings-page-title
+							>
+								Settings
+							</h2>
 						{/if}
 					</div>
-				</div>
-
-				<div class="flex-1 overflow-y-auto px-2.5 pb-4">
-					{#each NAV_GROUPS as group, gi (group.id)}
-						{@const visibleItems = matchingPages
-							? group.items.filter((it) => matchingPages.some((m) => m.id === it.id))
-							: group.items}
-						{#if visibleItems.length > 0}
-							{#if group.heading}
-								<div
-									class="mt-3.5 mb-1 px-2.5 text-[11px] font-medium text-ink-dim"
-								>
-									{group.heading}
-								</div>
-							{:else if gi > 0}
-								<div class="my-2.5 border-t border-border-subtle"></div>
-							{/if}
-							<div class="flex flex-col gap-0.5">
-								{#each visibleItems as item (item.id)}
-									{@const selected = activePage === item.id}
-									<button
-										type="button"
-										onclick={() => {
-											activePage = item.id;
-											searchQuery = '';
-										}}
-										data-settings-nav={item.id}
-										class="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors {selected
-											? 'bg-hover font-medium text-ink'
-											: 'text-ink-muted hover:bg-hover/60 hover:text-ink'}"
-									>
-										{#if item.id === 'appearance'}
-											<Palette class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'chat'}
-											<MessageSquare class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'terminal'}
-											<Terminal class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'alerts'}
-											<Bell class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'shortcuts'}
-											<Keyboard class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'agents'}
-											<Bot class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'permissions'}
-											<ShieldCheck class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'models'}
-											<Cpu class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'usage'}
-											<Gauge class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'runtime'}
-											<Layers class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'environments'}
-											<Server class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'mesh-policies'}
-											<Lock class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else if item.id === 'experimental'}
-											<FlaskConical class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{:else}
-											<Info class="h-4 w-4 shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
-										{/if}
-										<span class="truncate">{item.label}</span>
-									</button>
-								{/each}
-							</div>
-						{/if}
-					{/each}
-				</div>
-			</nav>
-
-			<!-- Right Content Pane -->
-			<div class="flex min-w-0 flex-1 flex-col bg-canvas">
-				<!-- Content Header -->
-				<header class="flex h-13 shrink-0 items-center justify-between border-b border-border-subtle px-6">
-					<h3 class="text-[15px] font-semibold text-ink" data-settings-page-title>
-						{NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === activePage)?.label ?? 'Settings'}
-					</h3>
 					<button
 						type="button"
 						onclick={onClose}
 						data-settings-close
-						class="flex h-7 w-7 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-hover hover:text-ink active:bg-hover"
 						aria-label="Close settings"
 					>
-						<X class="h-4 w-4" />
+						<X class="h-5 w-5" />
 					</button>
 				</header>
+			{/if}
+
+			<!-- Navigation Rail (Desktop Left Rail OR Mobile Root Grouped Card List) -->
+			{#if !isNarrow || showingMobileList}
+				<nav
+					aria-label="Settings sections"
+					data-settings-nav-container
+					class={isNarrow
+						? 'flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain bg-canvas px-4 pt-3.5 pb-[max(1.5rem,env(safe-area-inset-bottom))]'
+						: 'flex w-[224px] shrink-0 flex-col border-r border-border-subtle bg-panel'}
+					style={isNarrow ? '-webkit-overflow-scrolling: touch;' : undefined}
+				>
+					<div class={isNarrow ? 'mb-3.5' : 'px-4 pt-4 pb-2.5'}>
+						{#if !isNarrow}
+							<h2 class="text-[15px] font-semibold tracking-tight text-ink">Settings</h2>
+						{/if}
+						<div class="relative {isNarrow ? '' : 'mt-2.5'}">
+							<Search
+								class="pointer-events-none absolute top-1/2 -translate-y-1/2 text-ink-dim {isNarrow
+									? 'left-3.5 h-4 w-4'
+									: 'left-2.5 h-3.5 w-3.5'}"
+							/>
+							<input
+								type="text"
+								bind:value={searchQuery}
+								placeholder="Search settings"
+								data-settings-search
+								class={isNarrow
+									? 'h-11 w-full rounded-xl border border-border-strong bg-panel/75 pr-9 pl-10 text-[15px] text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none'
+									: 'h-8 w-full rounded-lg border border-border-strong bg-canvas/80 pr-7 pl-8 text-[12px] text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none'}
+							/>
+							{#if searchQuery}
+								<button
+									type="button"
+									onclick={() => (searchQuery = '')}
+									class="absolute top-1/2 -translate-y-1/2 text-ink-dim hover:text-ink {isNarrow
+										? 'right-2.5 flex h-7 w-7 items-center justify-center rounded-md'
+										: 'right-2'}"
+									aria-label="Clear search"
+								>
+									<X class={isNarrow ? 'h-4 w-4' : 'h-3 w-3'} />
+								</button>
+							{/if}
+						</div>
+					</div>
+
+					<div class={isNarrow ? 'flex flex-col gap-4' : 'flex-1 overflow-y-auto px-2.5 pb-4'}>
+						{#if matchingPages && matchingPages.length === 0}
+							<div class="rounded-xl border border-border-subtle bg-panel/60 px-4 py-6 text-center text-[13px] text-ink-dim">
+								No settings match "{searchQuery.trim()}".
+							</div>
+						{/if}
+						{#each NAV_GROUPS as group, gi (group.id)}
+							{@const visibleItems = matchingPages
+								? group.items.filter((it) => matchingPages.some((m) => m.id === it.id))
+								: group.items}
+							{#if visibleItems.length > 0}
+								<div class={isNarrow ? 'flex flex-col gap-1.5' : ''}>
+									{#if group.heading}
+										<div
+											class={isNarrow
+												? 'px-1 text-[12px] font-medium text-ink-dim'
+												: 'mt-3.5 mb-1 px-2.5 text-[11px] font-medium text-ink-dim'}
+										>
+											{group.heading}
+										</div>
+									{:else if gi > 0 && !isNarrow}
+										<div class="my-2.5 border-t border-border-subtle"></div>
+									{/if}
+									<div
+										class={isNarrow
+											? 'divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/75'
+											: 'flex flex-col gap-0.5'}
+									>
+										{#each visibleItems as item (item.id)}
+											{@const selected = !isNarrow && activePage === item.id}
+											<button
+												type="button"
+												onclick={() => openSettingsPage(item.id)}
+												data-settings-nav={item.id}
+												class={isNarrow
+													? 'flex min-h-[48px] w-full items-center gap-3 px-4 py-2.5 text-left text-[15px] font-normal text-ink transition-colors active:bg-hover'
+													: `flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors ${
+															selected
+																? 'bg-hover font-medium text-ink'
+																: 'text-ink-muted hover:bg-hover/60 hover:text-ink'
+														}`}
+											>
+												{#if item.id === 'appearance'}
+													<Palette class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'chat'}
+													<MessageSquare class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'terminal'}
+													<Terminal class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'alerts'}
+													<Bell class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'shortcuts'}
+													<Keyboard class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'agents'}
+													<Bot class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'permissions'}
+													<ShieldCheck class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'models'}
+													<Cpu class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'usage'}
+													<Gauge class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'runtime'}
+													<Layers class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'environments'}
+													<Server class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'mesh-policies'}
+													<Lock class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else if item.id === 'experimental'}
+													<FlaskConical class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{:else}
+													<Info class="{isNarrow ? 'h-[18px] w-[18px]' : 'h-4 w-4'} shrink-0 {selected ? 'text-ink' : 'text-ink-dim'}" />
+												{/if}
+												<span class="min-w-0 flex-1 truncate">{item.label}</span>
+												{#if item.id === 'mesh-policies' && restrictedMachineCount > 0}
+													<span class="shrink-0 rounded-full border border-status-warn/45 bg-status-warn/15 px-1.5 py-0.2 font-mono text-[10px] font-medium text-status-warn">
+														{restrictedMachineCount}
+													</span>
+												{/if}
+												{#if isNarrow}
+													<ChevronRight class="h-4 w-4 shrink-0 text-ink-dim" aria-hidden="true" />
+												{/if}
+											</button>
+										{/each}
+									</div>
+								</div>
+							{/if}
+						{/each}
+					</div>
+				</nav>
+			{/if}
+
+			<!-- Right Content Pane (Always visible on desktop; full-width Detail View on mobile) -->
+			{#if showingDetailPane}
+			<div class="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+				<!-- Desktop Content Header -->
+				{#if !isNarrow}
+					<header class="flex h-13 shrink-0 items-center justify-between border-b border-border-subtle px-6">
+						<h3 class="text-[15px] font-semibold text-ink" data-settings-page-title>
+							{currentPageLabel}
+						</h3>
+						<button
+							type="button"
+							onclick={onClose}
+							data-settings-close
+							class="flex h-7 w-7 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+							aria-label="Close settings"
+						>
+							<X class="h-4 w-4" />
+						</button>
+					</header>
+				{/if}
 
 				{#if latticeSettings.saveError}
-					<div class="flex items-center justify-between border-b border-border-subtle bg-elevated px-6 py-2 text-xs text-ink-muted">
-						<span>Could not sync preferences: {latticeSettings.saveError}</span>
+					<div class="flex items-center justify-between gap-2 border-b border-border-subtle bg-elevated px-4 py-2 text-xs text-ink-muted sm:px-6">
+						<span class="min-w-0 truncate">Could not sync preferences: {latticeSettings.saveError}</span>
 						<button
 							type="button"
 							onclick={() => void latticeSettings.pushSharedPreferences()}
-							class="rounded border border-border-strong px-2 py-0.5 text-[11px] text-ink hover:bg-hover"
+							class="shrink-0 rounded border border-border-strong px-2 py-0.5 text-[11px] text-ink hover:bg-hover"
 						>
 							Retry
 						</button>
@@ -1302,20 +1516,39 @@
 				{/if}
 
 				<!-- Scrollable Page Body -->
-				<div class="flex-1 overflow-y-auto px-6 py-5" data-settings-body>
+				<div
+					bind:this={bodyScrollEl}
+					class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5"
+					style="-webkit-overflow-scrolling: touch;"
+					data-settings-body
+				>
 					{#if activePage === 'appearance'}
 						<div class="flex flex-col gap-4">
-							<!-- Theme & Palette Group -->
+							<!-- Theme & Palette Group (Ovis-parity stacked mobile cards + horizontal palette strip) -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between gap-4 border-b border-border-subtle px-4 py-3">
-									<span class="text-[13px] font-medium text-ink">Theme</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
+								<div class="flex flex-col gap-2.5 border-b border-border-subtle px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+									<div class="flex items-center gap-2">
+										<Palette class="h-4 w-4 shrink-0 text-ink-dim sm:hidden" />
+										<span class="text-[13.5px] font-medium text-ink sm:text-[13px]">Theme</span>
+										{#if latticeSettings.data.themeMode !== DEFAULT_SETTINGS.themeMode}
+											<button
+												type="button"
+												onclick={() => setThemeMode(DEFAULT_SETTINGS.themeMode)}
+												title="Reset theme mode"
+												aria-label="Reset theme mode"
+												class="flex h-6 w-6 items-center justify-center rounded-md text-ink-dim hover:bg-hover hover:text-ink"
+											>
+												<RotateCcw class="h-3.5 w-3.5" />
+											</button>
+										{/if}
+									</div>
+									<div class="grid w-full grid-cols-3 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12.5px] sm:inline-flex sm:w-auto sm:text-[12px]">
 										{#each (['dark', 'light', 'system'] as const) as m (m)}
 											<button
 												type="button"
 												onclick={() => setThemeMode(m)}
 												data-theme-mode={m}
-												class="rounded-md px-3 py-1 capitalize transition-colors {latticeSettings.data.themeMode === m
+												class="min-h-[36px] rounded-md px-3 py-1.5 capitalize transition-colors sm:min-h-0 sm:py-1 {latticeSettings.data.themeMode === m
 													? 'bg-elevated font-medium text-ink shadow-xs'
 													: 'text-ink-muted hover:text-ink'}"
 											>
@@ -1325,64 +1558,115 @@
 									</div>
 								</div>
 
-								<!-- Palette Cards -->
+								<!-- Palette Cards (Horizontal snap-scroll strip on mobile with arrow, 4-col grid on desktop) -->
 								<div class="border-b border-border-subtle px-4 py-3">
-									<div class="mb-2.5 flex items-center justify-between">
-										<span class="text-[12.5px] text-ink-muted">
-											{showLightThemes ? 'Light themes' : 'Dark themes'}
-										</span>
+									<div class="mb-2.5 flex items-center justify-between gap-2">
+										<div class="flex items-center gap-2">
+											<span class="text-[13px] font-medium text-ink sm:text-[12.5px] sm:font-normal sm:text-ink-muted">
+												{showLightThemes ? 'Light theme' : 'Dark theme'}
+											</span>
+											{#if (showLightThemes ? latticeSettings.data.lightTheme !== DEFAULT_SETTINGS.lightTheme : latticeSettings.data.darkTheme !== DEFAULT_SETTINGS.darkTheme)}
+												<button
+													type="button"
+													onclick={() =>
+														latticeSettings.pickPalette(
+															showLightThemes
+																? DEFAULT_SETTINGS.lightTheme
+																: DEFAULT_SETTINGS.darkTheme
+														)}
+													title="Reset palette"
+													aria-label="Reset palette"
+													class="flex h-6 w-6 items-center justify-center rounded-md text-ink-dim hover:bg-hover hover:text-ink"
+												>
+													<RotateCcw class="h-3.5 w-3.5" />
+												</button>
+											{/if}
+										</div>
 										<button
 											type="button"
 											onclick={() => (showLightThemes = !showLightThemes)}
-											class="text-[11.5px] text-ink-muted underline-offset-2 hover:text-ink hover:underline"
+											class="text-[12px] text-ink-muted underline-offset-2 hover:text-ink hover:underline sm:text-[11.5px]"
 										>
 											{showLightThemes ? 'Show dark themes' : 'Show light themes'}
 										</button>
 									</div>
-									<div class="grid grid-cols-3 gap-2 sm:grid-cols-4" role="radiogroup" aria-label="Color palette">
-										{#each visiblePalettes as pal (pal.id)}
-											{@const isPicked =
-												(showLightThemes
-													? latticeSettings.data.lightTheme
-													: latticeSettings.data.darkTheme) === pal.id}
+									<div class="relative min-w-0">
+										<div
+											bind:this={paletteStripEl}
+											onscroll={measurePaletteStrip}
+											data-sheet-no-drag
+											class="flex snap-x snap-proximity gap-2.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:grid sm:grid-cols-4 sm:gap-2 sm:overflow-visible sm:pb-0"
+											role="radiogroup"
+											aria-label="Color palette"
+										>
+											{#each visiblePalettes as pal (pal.id)}
+												{@const isPicked =
+													(showLightThemes
+														? latticeSettings.data.lightTheme
+														: latticeSettings.data.darkTheme) === pal.id}
+												<button
+													type="button"
+													role="radio"
+													aria-checked={isPicked}
+													onclick={() => {
+														latticeSettings.pickPalette(pal.id);
+														if (showLightThemes && latticeSettings.effectiveTheme !== 'light') {
+															setThemeMode('light');
+														} else if (!showLightThemes && latticeSettings.effectiveTheme !== 'dark') {
+															setThemeMode('dark');
+														}
+													}}
+													data-palette-card={pal.id}
+													class="flex w-[114px] shrink-0 snap-start flex-col gap-1.5 rounded-xl border p-2 text-left transition-all sm:w-auto sm:rounded-lg {isPicked
+														? 'border-ink bg-elevated'
+														: 'border-border-subtle bg-canvas/50 hover:border-border-strong'}"
+												>
+													<div
+														class="relative flex h-12 w-full overflow-hidden rounded-md border sm:h-9 sm:rounded"
+														style="background:{pal.canvas}; border-color:{pal.border};"
+													>
+														<div class="w-4 shrink-0 border-r" style="background:{pal.panel}; border-color:{pal.borderSubtle};"></div>
+														<div class="flex flex-1 flex-col justify-center gap-1 px-1.5">
+															<div class="h-1.5 w-3/4 rounded-full" style="background:{pal.ink}; opacity:0.85;"></div>
+															<div class="h-1 w-1/2 rounded-full" style="background:{pal.accent};"></div>
+														</div>
+														<span
+															class="absolute right-1.5 bottom-1.5 h-2 w-2 rounded-full"
+															style="background:{pal.accent};"
+														></span>
+													</div>
+													<div class="flex items-center justify-between gap-1">
+														<span class="truncate text-[11.5px] font-medium text-ink sm:text-[11px]">{pal.name}</span>
+														{#if isPicked}
+															<Check class="h-3 w-3 shrink-0 text-ink" />
+														{/if}
+													</div>
+												</button>
+											{/each}
+										</div>
+										{#if isNarrow && paletteCanScrollLeft}
 											<button
 												type="button"
-												role="radio"
-												aria-checked={isPicked}
-												onclick={() => {
-													latticeSettings.pickPalette(pal.id);
-													if (showLightThemes && latticeSettings.effectiveTheme !== 'light') {
-														setThemeMode('light');
-													} else if (!showLightThemes && latticeSettings.effectiveTheme !== 'dark') {
-														setThemeMode('dark');
-													}
-												}}
-												data-palette-card={pal.id}
-												class="flex flex-col gap-1.5 rounded-lg border p-2 text-left transition-all {isPicked
-													? 'border-ink bg-elevated'
-													: 'border-border-subtle bg-canvas/50 hover:border-border-strong'}"
+												onclick={() => scrollPaletteStrip(-1)}
+												aria-label="Scroll earlier themes"
+												class="absolute top-[30px] -left-2 z-10 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-border-strong bg-elevated text-ink shadow-md"
 											>
-												<div
-													class="flex h-9 w-full overflow-hidden rounded border"
-													style="background:{pal.canvas}; border-color:{pal.border};"
-												>
-													<div class="w-4 shrink-0 border-r" style="background:{pal.panel}; border-color:{pal.borderSubtle};"></div>
-													<div class="flex flex-1 flex-col justify-center gap-1 px-1.5">
-														<div class="h-1.5 w-3/4 rounded-full" style="background:{pal.ink}; opacity:0.85;"></div>
-														<div class="h-1 w-1/2 rounded-full" style="background:{pal.accent};"></div>
-													</div>
-												</div>
-												<div class="flex items-center justify-between gap-1">
-													<span class="truncate text-[11px] font-medium text-ink">{pal.name}</span>
-													{#if isPicked}
-														<Check class="h-3 w-3 shrink-0 text-ink" />
-													{/if}
-												</div>
+												<ChevronLeft class="h-4 w-4" />
 											</button>
-										{/each}
+										{/if}
+										{#if isNarrow && paletteCanScrollRight}
+											<button
+												type="button"
+												onclick={() => scrollPaletteStrip(1)}
+												aria-label="Scroll more themes"
+												class="absolute top-[30px] -right-2 z-10 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-border-strong bg-elevated text-ink shadow-md"
+											>
+												<ChevronRight class="h-4 w-4" />
+											</button>
+										{/if}
 									</div>
 									<!-- Custom Base16 / JSON theme import -->
-									<div class="mt-2.5 flex items-center justify-between gap-2 pt-1">
+									<div class="mt-3 flex items-center justify-between gap-2 border-t border-border-subtle/70 pt-2.5">
 										<input
 											bind:this={themeFileInput}
 											type="file"
@@ -1390,11 +1674,11 @@
 											class="hidden"
 											onchange={handleThemeFileSelect}
 										/>
-										<span class="text-[11.5px] text-ink-dim">Import custom JSON / Base16 palette</span>
+										<span class="text-[12px] text-ink-dim sm:text-[11.5px]">Theme file (JSON / Base16)</span>
 										<button
 											type="button"
 											onclick={() => themeFileInput?.click()}
-											class="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-canvas px-2.5 py-1 text-[11.5px] text-ink hover:bg-hover"
+											class="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-border-strong bg-canvas px-3 py-1 text-[12px] text-ink hover:bg-hover sm:min-h-0 sm:rounded-md sm:px-2.5 sm:text-[11.5px]"
 										>
 											<Upload class="h-3 w-3" />
 											Import
@@ -1425,13 +1709,13 @@
 
 							<!-- Typography Group -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between gap-4 border-b border-border-subtle px-4 py-2.5">
-									<span class="text-[13px] font-medium text-ink">Interface font size</span>
+								<div class="flex items-center justify-between gap-4 border-b border-border-subtle px-4 py-3 sm:py-2.5">
+									<span class="text-[13.5px] font-medium text-ink sm:text-[13px]">Interface font size</span>
 									<div class="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-canvas px-1 py-0.5">
 										<button
 											type="button"
 											onclick={() => latticeSettings.update('uiFontSize', Math.max(9, latticeSettings.data.uiFontSize - 1))}
-											class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+											class="flex h-8 w-8 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink sm:h-6 sm:w-6"
 											aria-label="Decrease interface font size"
 										>
 											<Minus class="h-3.5 w-3.5" />
@@ -1440,7 +1724,7 @@
 										<button
 											type="button"
 											onclick={() => latticeSettings.update('uiFontSize', Math.min(20, latticeSettings.data.uiFontSize + 1))}
-											class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+											class="flex h-8 w-8 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink sm:h-6 sm:w-6"
 											aria-label="Increase interface font size"
 										>
 											<Plus class="h-3.5 w-3.5" />
@@ -1448,13 +1732,13 @@
 									</div>
 								</div>
 
-								<div class="flex items-center justify-between gap-4 border-b border-border-subtle px-4 py-2.5">
-									<span class="text-[13px] font-medium text-ink">Interface font</span>
-									<div class="flex items-center gap-2">
+								<div class="flex flex-col gap-2 border-b border-border-subtle px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:py-2.5">
+									<span class="text-[13.5px] font-medium text-ink sm:text-[13px]">Interface font</span>
+									<div class="flex w-full items-center gap-2 sm:w-auto">
 										<select
 											value={latticeSettings.data.uiFontFamily}
 											onchange={(e) => latticeSettings.update('uiFontFamily', e.currentTarget.value)}
-											class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+											class="h-10 min-w-0 flex-1 rounded-lg border border-border-strong bg-canvas px-2.5 text-[13px] text-ink focus:outline-none sm:h-8 sm:flex-none sm:text-[12.5px]"
 										>
 											<option value="">Default (Geist)</option>
 											<option value="system-ui">System</option>
@@ -1464,36 +1748,36 @@
 										<button
 											type="button"
 											onclick={() => void openFontBrowser('ui')}
-											class="inline-flex h-8 items-center gap-1 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12px] text-ink-muted hover:bg-hover hover:text-ink"
+											class="inline-flex h-10 shrink-0 items-center gap-1 rounded-lg border border-border-strong bg-canvas px-3 text-[12.5px] text-ink-muted hover:bg-hover hover:text-ink sm:h-8 sm:px-2.5 sm:text-[12px]"
 										>
-											<Search class="h-3 w-3" />
+											<Search class="h-3.5 w-3.5 sm:h-3 sm:w-3" />
 											Browse
 										</button>
 									</div>
 								</div>
 
-								<div class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-									<span class="text-[13px] font-medium text-ink">Terminal font</span>
-									<div class="flex items-center gap-1.5">
+								<div class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3 sm:py-2.5">
+									<span class="text-[13.5px] font-medium text-ink sm:text-[13px]">Terminal font</span>
+									<div class="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:gap-1.5">
 										<input
 											type="text"
 											value={latticeSettings.data.terminalFontFamily}
 											onchange={(e) => latticeSettings.update('terminalFontFamily', e.currentTarget.value)}
-											class="h-8 w-44 rounded-lg border border-border-strong bg-canvas px-2.5 font-mono text-[11.5px] text-ink focus:outline-none"
+											class="h-10 min-w-0 flex-1 rounded-lg border border-border-strong bg-canvas px-2.5 font-mono text-[12px] text-ink focus:outline-none sm:h-8 sm:w-44 sm:flex-none sm:text-[11.5px]"
 										/>
 										<button
 											type="button"
 											onclick={() => void openFontBrowser('terminal')}
-											class="inline-flex h-8 items-center gap-1 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12px] text-ink-muted hover:bg-hover hover:text-ink"
+											class="inline-flex h-10 shrink-0 items-center gap-1 rounded-lg border border-border-strong bg-canvas px-3 text-[12.5px] text-ink-muted hover:bg-hover hover:text-ink sm:h-8 sm:px-2.5 sm:text-[12px]"
 										>
-											<Search class="h-3 w-3" />
+											<Search class="h-3.5 w-3.5 sm:h-3 sm:w-3" />
 											Browse
 										</button>
-										<div class="inline-flex items-center gap-0.5 rounded-lg border border-border-subtle bg-canvas px-1 py-0.5">
+										<div class="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border-subtle bg-canvas px-1 py-0.5">
 											<button
 												type="button"
 												onclick={() => setTerminalSize(latticeSettings.data.terminalFontSize - 1)}
-												class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+												class="flex h-8 w-8 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink sm:h-6 sm:w-6"
 												aria-label="Decrease terminal font size"
 											>
 												<Minus class="h-3.5 w-3.5" />
@@ -1502,7 +1786,7 @@
 											<button
 												type="button"
 												onclick={() => setTerminalSize(latticeSettings.data.terminalFontSize + 1)}
-												class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink"
+												class="flex h-8 w-8 items-center justify-center rounded text-ink-muted hover:bg-hover hover:text-ink sm:h-6 sm:w-6"
 												aria-label="Increase terminal font size"
 											>
 												<Plus class="h-3.5 w-3.5" />
@@ -1550,15 +1834,15 @@
 
 							<!-- Density -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between gap-4 px-4 py-2.5">
-									<span class="text-[13px] font-medium text-ink">Density</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
+								<div class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:py-2.5">
+									<span class="text-[13.5px] font-medium text-ink sm:text-[13px]">Density</span>
+									<div class="grid w-full grid-cols-2 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12.5px] sm:inline-flex sm:w-auto sm:text-[12px]">
 										{#each (['comfortable', 'compact'] as const) as d (d)}
 											<button
 												type="button"
 												onclick={() => latticeSettings.update('density', d)}
 												data-density-btn={d}
-												class="rounded-md px-3 py-1 capitalize transition-colors {latticeSettings.data.density === d
+												class="min-h-[36px] rounded-md px-3 py-1.5 capitalize transition-colors sm:min-h-0 sm:py-1 {latticeSettings.data.density === d
 													? 'bg-elevated font-medium text-ink'
 													: 'text-ink-muted hover:text-ink'}"
 											>
@@ -1571,13 +1855,13 @@
 
 							<!-- Sidebar Rows & Agents Order -->
 							<div class="overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between gap-4 border-b border-border-subtle px-4 py-2.5">
-									<span class="text-[13px] font-medium text-ink">Sidebar rows</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
+								<div class="flex flex-col gap-2 border-b border-border-subtle px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:py-2.5">
+									<span class="text-[13.5px] font-medium text-ink sm:text-[13px]">Sidebar rows</span>
+									<div class="grid w-full grid-cols-2 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12.5px] sm:inline-flex sm:w-auto sm:text-[12px]">
 										<button
 											type="button"
 											onclick={() => latticeSettings.update('sidebarRows', 'one')}
-											class="rounded-md px-3 py-1 transition-colors {latticeSettings.data.sidebarRows === 'one'
+											class="min-h-[36px] rounded-md px-3 py-1.5 transition-colors sm:min-h-0 sm:py-1 {latticeSettings.data.sidebarRows === 'one'
 												? 'bg-elevated font-medium text-ink'
 												: 'text-ink-muted hover:text-ink'}"
 										>
@@ -1586,7 +1870,7 @@
 										<button
 											type="button"
 											onclick={() => latticeSettings.update('sidebarRows', 'two')}
-											class="rounded-md px-3 py-1 transition-colors {latticeSettings.data.sidebarRows === 'two'
+											class="min-h-[36px] rounded-md px-3 py-1.5 transition-colors sm:min-h-0 sm:py-1 {latticeSettings.data.sidebarRows === 'two'
 												? 'bg-elevated font-medium text-ink'
 												: 'text-ink-muted hover:text-ink'}"
 										>
@@ -1595,14 +1879,14 @@
 									</div>
 								</div>
 
-								<div class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-									<span class="text-[13px] font-medium text-ink">Agents order</span>
-									<div class="inline-flex flex-wrap rounded-lg border border-border-subtle bg-canvas p-0.5 text-[11.5px]">
+								<div class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3 sm:py-2.5">
+									<span class="text-[13.5px] font-medium text-ink sm:text-[13px]">Agents order</span>
+									<div class="grid w-full grid-cols-2 gap-0.5 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px] sm:inline-flex sm:w-auto sm:flex-wrap sm:text-[11.5px]">
 										{#each ([['waiting', 'Waiting first'], ['workspace', 'Workspaces'], ['activity', 'Activity'], ['name', 'Name'], ['state', 'By state']] as const) as [val, lbl] (val)}
 											<button
 												type="button"
 												onclick={() => latticeSettings.update('agentOrder', val)}
-												class="rounded-md px-2.5 py-1 transition-colors {latticeSettings.data.agentOrder === val
+												class="min-h-[34px] rounded-md px-2.5 py-1 transition-colors sm:min-h-0 {latticeSettings.data.agentOrder === val
 													? 'bg-elevated font-medium text-ink'
 													: 'text-ink-muted hover:text-ink'}"
 											>
@@ -1651,45 +1935,45 @@
 												/>
 											</label>
 										{/each}
-										<div class="flex items-center justify-between px-4 py-2.5 text-[12.5px]">
+										<div class="flex flex-col gap-2 px-4 py-3 text-[12.5px] sm:flex-row sm:items-center sm:justify-between sm:py-2.5">
 											<span class="text-ink">Agent logos</span>
-											<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[11.5px]">
+											<div class="grid w-full grid-cols-2 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px] sm:inline-flex sm:w-auto sm:text-[11.5px]">
 												{#each ([['color', 'Color'], ['mono', 'Monochrome']] as const) as [v, l] (v)}
 													<button
 														type="button"
 														onclick={() => latticeSettings.update('agentMarks', v)}
 														data-agent-marks-btn={v}
-														class="rounded-md px-2.5 py-0.5 {latticeSettings.data.agentMarks === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
+														class="min-h-[34px] rounded-md px-2.5 py-1 sm:min-h-0 sm:py-0.5 {latticeSettings.data.agentMarks === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
 													>
 														{l}
 													</button>
 												{/each}
 											</div>
 										</div>
-										<div class="flex items-center justify-between px-4 py-2.5 text-[12.5px]">
+										<div class="flex flex-col gap-2 px-4 py-3 text-[12.5px] sm:flex-row sm:items-center sm:justify-between sm:py-2.5">
 											<span class="text-ink">Status indicators</span>
-											<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[11.5px]">
+											<div class="grid w-full grid-cols-3 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px] sm:inline-flex sm:w-auto sm:text-[11.5px]">
 												{#each (['classic', 'dots', 'symbols'] as const) as v (v)}
 													<button
 														type="button"
 														onclick={() => latticeSettings.update('statusIndicators', v)}
 														data-status-indicators-btn={v}
-														class="rounded-md px-2.5 py-0.5 capitalize {latticeSettings.data.statusIndicators === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
+														class="min-h-[34px] rounded-md px-2.5 py-1 capitalize sm:min-h-0 sm:py-0.5 {latticeSettings.data.statusIndicators === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
 													>
 														{v}
 													</button>
 												{/each}
 											</div>
 										</div>
-										<div class="flex items-center justify-between px-4 py-2.5 text-[12.5px]">
+										<div class="flex flex-col gap-2 px-4 py-3 text-[12.5px] sm:flex-row sm:items-center sm:justify-between sm:py-2.5">
 											<span class="text-ink">Working indicator</span>
-											<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[11.5px]">
+											<div class="grid w-full grid-cols-4 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px] sm:inline-flex sm:w-auto sm:text-[11.5px]">
 												{#each (['wool', 'spark', 'minimal', 'dot'] as const) as v (v)}
 													<button
 														type="button"
 														onclick={() => latticeSettings.update('workingStyle', v)}
 														data-working-style-btn={v}
-														class="rounded-md px-2.5 py-0.5 capitalize {latticeSettings.data.workingStyle === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
+														class="min-h-[34px] rounded-md px-2 py-1 capitalize sm:min-h-0 sm:px-2.5 sm:py-0.5 {latticeSettings.data.workingStyle === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
 													>
 														{v}
 													</button>
@@ -1725,20 +2009,20 @@
 					{:else if activePage === 'terminal' || activePage === 'chat'}
 						<div class="flex flex-col gap-4">
 							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+								<div class="flex flex-col gap-2 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 									<span class="font-medium text-ink">Terminal drawing</span>
 									<select
 										value={latticeSettings.data.terminalRenderer}
 										onchange={(e) => latticeSettings.update('terminalRenderer', e.currentTarget.value as typeof latticeSettings.data.terminalRenderer)}
 										data-terminal-renderer-select
-										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+										class="h-10 w-full rounded-lg border border-border-strong bg-canvas px-2.5 text-[13px] text-ink focus:outline-none sm:h-8 sm:w-auto sm:text-[12.5px]"
 									>
 										<option value="auto">Auto (GPU WebGL2 with fallback)</option>
 										<option value="webgl2">GPU (WebGL2)</option>
 										<option value="dom">Page text (DOM)</option>
 									</select>
 								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+								<div class="flex flex-col gap-2 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 									<div>
 										<div class="font-medium text-ink">Terminal input mode</div>
 										<div class="text-[11.5px] text-ink-dim">Direct typing into PTY, or a composable input line with history</div>
@@ -1747,45 +2031,45 @@
 										value={latticeSettings.data.terminalInputMode}
 										onchange={(e) => latticeSettings.update('terminalInputMode', e.currentTarget.value as 'direct' | 'line')}
 										data-terminal-input-mode-select
-										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+										class="h-10 w-full rounded-lg border border-border-strong bg-canvas px-2.5 text-[13px] text-ink focus:outline-none sm:h-8 sm:w-auto sm:text-[12.5px]"
 									>
 										<option value="direct">Direct typing</option>
 										<option value="line">Input line</option>
 									</select>
 								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+								<div class="flex items-center justify-between gap-3 px-4 py-3 text-[13px]">
 									<span class="font-medium text-ink">Wheel scroll speed</span>
 									<div class="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-canvas px-1 py-0.5">
-										<button type="button" onclick={() => latticeSettings.update('terminalWheelSpeed', Math.max(1, latticeSettings.data.terminalWheelSpeed - 1))} aria-label="Decrease wheel scroll speed" class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink"><Minus class="h-3.5 w-3.5" /></button>
+										<button type="button" onclick={() => latticeSettings.update('terminalWheelSpeed', Math.max(1, latticeSettings.data.terminalWheelSpeed - 1))} aria-label="Decrease wheel scroll speed" class="flex h-8 w-8 items-center justify-center rounded text-ink-muted hover:text-ink sm:h-6 sm:w-6"><Minus class="h-3.5 w-3.5" /></button>
 										<span class="min-w-9 text-center font-mono text-[12px]" data-wheel-speed-val>{latticeSettings.data.terminalWheelSpeed}×</span>
-										<button type="button" onclick={() => latticeSettings.update('terminalWheelSpeed', Math.min(10, latticeSettings.data.terminalWheelSpeed + 1))} aria-label="Increase wheel scroll speed" class="flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink"><Plus class="h-3.5 w-3.5" /></button>
+										<button type="button" onclick={() => latticeSettings.update('terminalWheelSpeed', Math.min(10, latticeSettings.data.terminalWheelSpeed + 1))} aria-label="Increase wheel scroll speed" class="flex h-8 w-8 items-center justify-center rounded text-ink-muted hover:text-ink sm:h-6 sm:w-6"><Plus class="h-3.5 w-3.5" /></button>
 									</div>
 								</div>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+								<div class="flex flex-col gap-2 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 									<span class="font-medium text-ink">Scrollback buffer</span>
 									<select
 										value={latticeSettings.data.terminalScrollbackMb}
 										onchange={(e) => latticeSettings.update('terminalScrollbackMb', Number(e.currentTarget.value) as typeof latticeSettings.data.terminalScrollbackMb)}
 										data-terminal-scrollback-select
-										class="h-8 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+										class="h-10 w-full rounded-lg border border-border-strong bg-canvas px-2.5 text-[13px] text-ink focus:outline-none sm:h-8 sm:w-auto sm:text-[12.5px]"
 									>
 										{#each ([2, 5, 10, 20, 50] as const) as mb (mb)}
 											<option value={mb}>{mb} MB ({mb * 1000} lines)</option>
 										{/each}
 									</select>
 								</div>
-								<label class="flex cursor-pointer items-center justify-between px-4 py-3 text-[13px]">
-									<div>
+								<label class="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-[13px]">
+									<div class="min-w-0 flex-1">
 										<div class="font-medium text-ink">Attach long pastes</div>
 										<div class="text-[11.5px] text-ink-dim">Convert pastes over 1,500 chars or 25 lines to file attachments</div>
 									</div>
-									<input type="checkbox" checked={latticeSettings.data.composerAttachLongPaste} onchange={(e) => latticeSettings.update('composerAttachLongPaste', e.currentTarget.checked)} data-setting-toggle="composerAttachLongPaste" class="h-4 w-4 accent-ink" />
+									<input type="checkbox" checked={latticeSettings.data.composerAttachLongPaste} onchange={(e) => latticeSettings.update('composerAttachLongPaste', e.currentTarget.checked)} data-setting-toggle="composerAttachLongPaste" class="h-4 w-4 shrink-0 accent-ink" />
 								</label>
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+								<div class="flex flex-col gap-2 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 									<span class="font-medium text-ink">Mobile key bar layout</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
+									<div class="grid w-full grid-cols-2 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12.5px] sm:inline-flex sm:w-auto sm:text-[12px]">
 										{#each ([['lean', 'Lean'], ['full', 'Full']] as const) as [v, l] (v)}
-											<button type="button" onclick={() => latticeSettings.update('keyBarLayout', v)} data-key-bar-layout-btn={v} class="rounded-md px-2.5 py-1 {latticeSettings.data.keyBarLayout === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}">{l}</button>
+											<button type="button" onclick={() => latticeSettings.update('keyBarLayout', v)} data-key-bar-layout-btn={v} class="min-h-[36px] rounded-md px-2.5 py-1.5 sm:min-h-0 sm:py-1 {latticeSettings.data.keyBarLayout === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}">{l}</button>
 										{/each}
 									</div>
 								</div>
@@ -1812,7 +2096,7 @@
 												</span>
 											{/each}
 										</div>
-										<div class="mt-2.5 flex items-center gap-2">
+										<div class="mt-2.5 flex flex-wrap items-center gap-2">
 											<input
 												type="text"
 												bind:value={newQuickReply}
@@ -1824,15 +2108,15 @@
 														addQuickReply();
 													}
 												}}
-												class="h-8 flex-1 rounded-lg border border-border-strong bg-canvas px-2.5 text-xs text-ink focus:outline-none"
+												class="h-10 min-w-[160px] flex-1 rounded-lg border border-border-strong bg-canvas px-2.5 text-xs text-ink focus:outline-none sm:h-8"
 											/>
-											<button type="button" onclick={addQuickReply} class="h-8 rounded-lg border border-border-strong bg-elevated px-3 text-xs text-ink hover:bg-hover">
+											<button type="button" onclick={addQuickReply} class="h-10 rounded-lg border border-border-strong bg-elevated px-3 text-xs text-ink hover:bg-hover sm:h-8">
 												Add
 											</button>
 											<button
 												type="button"
 												onclick={() => latticeSettings.update('quickReplies', [...DEFAULT_SETTINGS.quickReplies])}
-												class="h-8 rounded-lg border border-border-subtle px-2.5 text-xs text-ink-muted hover:text-ink"
+												class="h-10 rounded-lg border border-border-subtle px-2.5 text-xs text-ink-muted hover:text-ink sm:h-8"
 											>
 												Restore defaults
 											</button>
@@ -2042,12 +2326,12 @@
 									{@const hasOverride = sc.id in latticeSettings.data.shortcutOverrides}
 									{@const bound = hasOverride ? latticeSettings.data.shortcutOverrides[sc.id] : sc.defaultKey}
 									{@const isRec = recordingShortcutId === sc.id}
-									<div class="flex items-center justify-between gap-3 px-4 py-2 text-[12.5px]" data-shortcut-row={sc.id}>
+									<div class="flex flex-col items-start gap-2 px-4 py-2.5 text-[12.5px] sm:flex-row sm:items-center sm:justify-between sm:gap-3 sm:py-2" data-shortcut-row={sc.id}>
 										<div>
 											<span class="text-ink">{sc.label}</span>
 											<span class="ml-2 text-[10.5px] text-ink-dim">{sc.category}</span>
 										</div>
-										<div class="flex items-center gap-1.5">
+										<div class="flex flex-wrap items-center gap-1.5">
 											<kbd class="rounded border border-border-strong bg-canvas px-2 py-0.5 font-mono text-[11px] {bound ? 'text-ink' : 'text-ink-dim italic'}">
 												{isRec ? 'Press keys…' : bound || 'Disabled'}
 											</kbd>
@@ -2241,7 +2525,7 @@
 							<div class="divide-y divide-border-subtle overflow-visible rounded-xl border border-border-subtle bg-panel/70">
 								{#each AGENT_HARNESS_CATALOG as h (h.id)}
 									{@const installedHosts = hostsWithHarnessInstalled(h.id)}
-									<div class="flex items-center justify-between gap-4 px-4 py-3 text-[13px]">
+									<div class="flex flex-col gap-2 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between sm:gap-4">
 										<div class="flex min-w-0 items-center gap-2">
 											<HarnessIcon harness={h.id as import('$lib/types').UsageHarnessKind} class="h-3.5 w-3.5 shrink-0" />
 											<span class="font-medium text-ink">{h.name}</span>
@@ -2270,7 +2554,7 @@
 													...latticeSettings.data.agentPermissions,
 													[h.id]: e.currentTarget.value
 												})}
-											class="h-8 w-44 shrink-0 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none"
+											class="h-10 w-full shrink-0 rounded-lg border border-border-strong bg-canvas px-2.5 text-[13px] text-ink focus:outline-none sm:h-8 sm:w-44 sm:text-[12.5px]"
 										>
 											{#each h.permissionModes as pm (pm.value)}
 												<option value={pm.value}>{pm.label}</option>
@@ -2306,7 +2590,7 @@
 											{/if}
 										{/if}
 									</div>
-									<div class="flex items-center gap-2">
+									<div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
 										<select
 											value={latticeSettings.data.agentModels[h.id] || ''}
 											onchange={(e) =>
@@ -2314,7 +2598,7 @@
 													...latticeSettings.data.agentModels,
 													[h.id]: e.currentTarget.value
 												})}
-											class="h-8 w-40 shrink-0 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12px] text-ink focus:outline-none"
+											class="h-10 w-full min-w-0 rounded-lg border border-border-strong bg-canvas px-2.5 text-[12.5px] text-ink focus:outline-none sm:h-8 sm:w-40 sm:shrink-0 sm:text-[12px]"
 										>
 											<option value="">Agent default</option>
 											{#each h.defaultModels as m (m)}
@@ -2328,7 +2612,7 @@
 													...latticeSettings.data.agentEfforts,
 													[h.id]: e.currentTarget.value
 												})}
-											class="h-8 w-36 shrink-0 rounded-lg border border-border-strong bg-canvas px-2 text-[12px] text-ink focus:outline-none"
+											class="h-10 w-full min-w-0 rounded-lg border border-border-strong bg-canvas px-2 text-[12.5px] text-ink focus:outline-none sm:h-8 sm:w-36 sm:shrink-0 sm:text-[12px]"
 										>
 											<option value="">Default effort</option>
 											{#each h.efforts as ef (ef)}
@@ -2342,14 +2626,14 @@
 					{:else if activePage === 'usage'}
 						<div class="flex flex-col gap-4">
 							<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-								<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+								<div class="flex flex-col gap-2 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 									<span class="font-medium text-ink">Plan limits in sidebar</span>
-									<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
+									<div class="grid w-full grid-cols-3 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12.5px] sm:inline-flex sm:w-auto sm:text-[12px]">
 										{#each ([['off', 'Off'], ['used', 'Used'], ['left', 'Remaining']] as const) as [v, l] (v)}
 											<button
 												type="button"
 												onclick={() => latticeSettings.update('showUsage', v)}
-												class="rounded-md px-2.5 py-1 {latticeSettings.data.showUsage === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
+												class="min-h-[36px] rounded-md px-2.5 py-1 sm:min-h-0 {latticeSettings.data.showUsage === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
 											>
 												{l}
 											</button>
@@ -2357,14 +2641,14 @@
 									</div>
 								</div>
 								{#if latticeSettings.data.showUsage !== 'off'}
-									<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+									<div class="flex flex-col gap-2 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 										<span class="font-medium text-ink">Limit shown at a glance</span>
-										<div class="inline-flex rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12px]">
+										<div class="grid w-full grid-cols-2 rounded-lg border border-border-subtle bg-canvas p-0.5 text-[12.5px] sm:inline-flex sm:w-auto sm:text-[12px]">
 											{#each ([['session', 'Session'], ['week', 'Weekly']] as const) as [v, l] (v)}
 												<button
 													type="button"
 													onclick={() => latticeSettings.update('usageGlance', v)}
-													class="rounded-md px-2.5 py-1 {latticeSettings.data.usageGlance === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
+													class="min-h-[36px] rounded-md px-2.5 py-1 sm:min-h-0 {latticeSettings.data.usageGlance === v ? 'bg-elevated font-medium text-ink' : 'text-ink-muted'}"
 												>
 													{l}
 												</button>
@@ -3442,15 +3726,17 @@
 						</div>
 					{:else if activePage === 'about'}
 						<div class="divide-y divide-border-subtle overflow-hidden rounded-xl border border-border-subtle bg-panel/70">
-							<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+							<div class="flex flex-col gap-1 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 								<span class="font-medium text-ink">Lattice</span>
-								<span class="font-mono text-[12px] text-ink-muted">v0.1.0 · Mesh m:w:t:p</span>
+								<span class="font-mono text-[12px] text-ink-muted">
+									v{updatesStore.snapshot?.web?.currentVersion || '0.2.2'} · Mesh m:w:t:p
+								</span>
 							</div>
-							<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+							<div class="flex flex-col gap-1 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 								<span class="font-medium text-ink">Tailcat transport</span>
-								<span class="font-mono text-[12px] text-ink-muted">tailcat-native/0.8.0 (pooled 256 KiB + fast-reconnect)</span>
+								<span class="font-mono text-[12px] break-words text-ink-muted">tailcat-native/0.8.0 (pooled 256 KiB + fast-reconnect)</span>
 							</div>
-							<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+							<div class="flex flex-col gap-1 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 								<span class="font-medium text-ink">This device's load speed</span>
 								<div class="flex items-center gap-2">
 									<span class="font-mono text-[12px] text-ink-muted">
@@ -3467,9 +3753,9 @@
 									{/if}
 								</div>
 							</div>
-							<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+							<div class="flex flex-col gap-1 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 								<span class="font-medium text-ink">Web storage engine</span>
-								<span class="font-mono text-[12px] text-ink-muted" data-about-storage-engine>
+								<span class="font-mono text-[12px] break-words text-ink-muted" data-about-storage-engine>
 									{#if lattice.storageInfo}
 										Turso {lattice.storageInfo.engine_version || '0.8.4'} (pure Rust · SQLite {lattice.storageInfo.sqlite_version} compat)
 									{:else}
@@ -3477,7 +3763,7 @@
 									{/if}
 								</span>
 							</div>
-							<div class="flex items-center justify-between px-4 py-3 text-[13px]">
+							<div class="flex flex-col gap-1 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 								<span class="font-medium text-ink">Terminal renderer</span>
 								<span class="font-mono text-[12px] text-ink-muted">
 									{latticeSettings.data.terminalRenderer === 'dom' ? 'DOM' : 'GPU WebGL2 (auto fallback)'}
@@ -3487,6 +3773,7 @@
 					{/if}
 				</div>
 			</div>
+			{/if}
 		</div>
 	</div>
 {/if}
