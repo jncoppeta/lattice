@@ -289,28 +289,59 @@ export interface TouchScrollOptions {
 
 export interface TouchScrollController {
 	cancel(): void;
+	scrollToBottom(remoteScrollUpSteps: number): boolean;
 	dispose(): void;
 }
 
-const KNOWN_WHEEL_TUIS = new Set(['opencode', 'codex', 'claude', 'grok', 'agy']);
+const PLAIN_SHELL_PROGRAMS = new Set(['', 'sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'csh', 'tcsh', 'shell']);
+
+export function isPlainShellProgram(program = ''): boolean {
+	return PLAIN_SHELL_PROGRAMS.has(String(program || '').trim().toLowerCase());
+}
 
 export function resolveTouchScrollRoute(term: Terminal, program = ''): TouchScrollRoute {
+	const bufType = term.buffer?.active?.type ?? 'normal';
+	// Never inject SGR mouse wheel sequences into a plain shell on the normal screen,
+	// even if a recently exited TUI left stale mouse tracking enabled for a frame.
+	if (bufType === 'normal' && isPlainShellProgram(program)) {
+		return 'buffer';
+	}
 	if (term.modes.mouseTrackingMode !== 'none') {
 		return 'mouse-wheel';
 	}
-	if (term.buffer.active.type === 'alternate') {
-		// Reattached TUIs may be on alt screen before mouse mode was re-sent; prefer SGR wheel for known coding TUIs
-		if (KNOWN_WHEEL_TUIS.has(program.trim().toLowerCase())) {
-			return 'mouse-wheel';
-		}
+	if (bufType === 'alternate') {
 		return 'alt-keys';
 	}
-	// If there is no local scrollback yet on a known full-screen coding TUI (e.g. reattached Codex/OpenCode),
-	// forward SGR wheel so the TUI itself scrolls smoothly instead of stalling at ybase=0!
-	if (term.buffer.active.baseY === 0 && KNOWN_WHEEL_TUIS.has(program.trim().toLowerCase())) {
-		return 'mouse-wheel';
-	}
 	return 'buffer';
+}
+
+export interface JumpToBottomPlan {
+	scrollLocalBuffer: boolean;
+	sendMode: 'none' | 'mouse-wheel' | 'alt-keys';
+	steps: number;
+}
+
+/**
+ * Decide safely what "Jump to bottom" should do given the terminal's LIVE state at click time.
+ * Re-validates `resolveTouchScrollRoute` so exiting a TUI back to a shell can NEVER blast
+ * raw SGR wheel bytes (`\x1b[<65;col;rowM`) into a shell prompt.
+ */
+export function resolveJumpToBottomPlan(
+	term: Terminal,
+	program = '',
+	remoteScrollUpSteps = 0
+): JumpToBottomPlan {
+	const buf = term.buffer?.active;
+	const scrollLocalBuffer = Boolean(buf && buf.viewportY < buf.baseY);
+	const route = resolveTouchScrollRoute(term, program);
+	if (route === 'buffer' || remoteScrollUpSteps <= 0) {
+		return { scrollLocalBuffer, sendMode: 'none', steps: 0 };
+	}
+	const steps =
+		route === 'mouse-wheel'
+			? Math.min(48, Math.max(6, Math.trunc(remoteScrollUpSteps) + 4))
+			: Math.min(32, Math.max(6, Math.trunc(remoteScrollUpSteps) + 4));
+	return { scrollLocalBuffer, sendMode: route, steps };
 }
 
 export function attachTerminalTouchScroll(
@@ -529,8 +560,24 @@ export function attachTerminalTouchScroll(
 	host.addEventListener('touchend', onTouchEnd, { passive: true });
 	host.addEventListener('touchcancel', onTouchEnd, { passive: true });
 
+	const scrollToBottom = (remoteScrollUpSteps: number): boolean => {
+		cancel();
+		const plan = resolveJumpToBottomPlan(term, opts.getProgram?.() || '', remoteScrollUpSteps);
+		if (plan.scrollLocalBuffer) {
+			term.scrollToBottom();
+		}
+		if (plan.sendMode === 'none' || plan.steps <= 0) {
+			return false;
+		}
+		touchCol = Math.max(0, Math.floor(term.cols / 2));
+		touchRow = Math.max(0, Math.floor(term.rows / 2));
+		dispatchSteps(plan.sendMode, plan.steps, true);
+		return true;
+	};
+
 	return {
 		cancel,
+		scrollToBottom,
 		dispose: () => {
 			cancel();
 			fling.dispose();

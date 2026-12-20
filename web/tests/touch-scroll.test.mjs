@@ -7,6 +7,7 @@ import {
 	createVelocityTracker,
 	encodeSgrWheel,
 	flingStep,
+	resolveJumpToBottomPlan,
 	resolveTouchScrollRoute
 } from '../src/lib/terminal/touch-scroll.ts';
 
@@ -114,21 +115,92 @@ test('createTouchFling decays smoothly with UIScrollView physics and stops clean
 	assert.ok(totalTravel > 500, `expected smooth momentum travel > 500px, got ${totalTravel}`);
 });
 
-test('resolveTouchScrollRoute chooses buffer, mouse-wheel, or alt-keys accurately', () => {
-	assert.equal(
-		resolveTouchScrollRoute({ modes: { mouseTrackingMode: 'any' }, buffer: { active: { type: 'alternate', baseY: 0 } } }, 'opencode'),
-		'mouse-wheel'
+test('resolveTouchScrollRoute and resolveJumpToBottomPlan never leak SGR mouse bytes into shells or non-mouse buffers', () => {
+	// Active mouse-tracked TUI on alternate screen -> mouse-wheel
+	const activeTui = {
+		modes: { mouseTrackingMode: 'any' },
+		buffer: { active: { type: 'alternate', baseY: 0, viewportY: 0 } }
+	};
+	assert.equal(resolveTouchScrollRoute(activeTui, 'opencode'), 'mouse-wheel');
+	assert.deepEqual(resolveJumpToBottomPlan(activeTui, 'opencode', 12), {
+		scrollLocalBuffer: false,
+		sendMode: 'mouse-wheel',
+		steps: 16
+	});
+
+	// Normal buffer with scrollback on shell -> buffer only
+	const shellScrolled = {
+		modes: { mouseTrackingMode: 'none' },
+		buffer: { active: { type: 'normal', baseY: 120, viewportY: 40 } }
+	};
+	assert.equal(resolveTouchScrollRoute(shellScrolled, 'sh'), 'buffer');
+	assert.deepEqual(resolveJumpToBottomPlan(shellScrolled, 'sh', 25), {
+		scrollLocalBuffer: true,
+		sendMode: 'none',
+		steps: 0
+	});
+
+	// Alternate screen without mouse tracking (e.g. less) -> alt-keys
+	const altNoMouse = {
+		modes: { mouseTrackingMode: 'none' },
+		buffer: { active: { type: 'alternate', baseY: 0, viewportY: 0 } }
+	};
+	assert.equal(resolveTouchScrollRoute(altNoMouse, 'less'), 'alt-keys');
+	assert.deepEqual(resolveJumpToBottomPlan(altNoMouse, 'less', 10), {
+		scrollLocalBuffer: false,
+		sendMode: 'alt-keys',
+		steps: 14
+	});
+
+	// Regression: Codex exiting to bash (normal buffer, mouseTrackingMode === 'none', baseY === 0)
+	// MUST NEVER synthesize SGR mouse wheel (`65;col;rowM`), even if pane.agent still says 'codex'!
+	const codexNormalNoMouse = {
+		modes: { mouseTrackingMode: 'none' },
+		buffer: { active: { type: 'normal', baseY: 0, viewportY: 0 } }
+	};
+	assert.equal(resolveTouchScrollRoute(codexNormalNoMouse, 'codex'), 'buffer');
+	assert.deepEqual(resolveJumpToBottomPlan(codexNormalNoMouse, 'codex', 30), {
+		scrollLocalBuffer: false,
+		sendMode: 'none',
+		steps: 0
+	});
+
+	// Regression: stale mouseTrackingMode on a plain shell prompt MUST still refuse SGR injection!
+	const staleShellMouse = {
+		modes: { mouseTrackingMode: 'drag' },
+		buffer: { active: { type: 'normal', baseY: 0, viewportY: 0 } }
+	};
+	assert.equal(resolveTouchScrollRoute(staleShellMouse, 'bash'), 'buffer');
+	assert.deepEqual(resolveJumpToBottomPlan(staleShellMouse, 'bash', 20), {
+		scrollLocalBuffer: false,
+		sendMode: 'none',
+		steps: 0
+	});
+
+	// Regression: paced Jump-to-Bottom aborts immediately if TUI exits mid-burst
+	const callbacks = [];
+	const clock = {
+		request: (cb) => {
+			callbacks.push(cb);
+			return callbacks.length;
+		},
+		cancel: () => {}
+	};
+	let tuiStillAlive = true;
+	const sent = [];
+	const pacer = createTouchWheelPacer(clock);
+	pacer.push(
+		24,
+		{
+			allowed: () => tuiStillAlive,
+			emit: (dir) => sent.push(dir)
+		},
+		true
 	);
-	assert.equal(
-		resolveTouchScrollRoute({ modes: { mouseTrackingMode: 'none' }, buffer: { active: { type: 'normal', baseY: 120 } } }, 'sh'),
-		'buffer'
-	);
-	assert.equal(
-		resolveTouchScrollRoute({ modes: { mouseTrackingMode: 'none' }, buffer: { active: { type: 'alternate', baseY: 0 } } }, 'less'),
-		'alt-keys'
-	);
-	assert.equal(
-		resolveTouchScrollRoute({ modes: { mouseTrackingMode: 'none' }, buffer: { active: { type: 'normal', baseY: 0 } } }, 'codex'),
-		'mouse-wheel'
-	);
+	assert.equal(sent.length, 1);
+	// TUI exits to bash before next animation frame -> remaining 23 SGR events MUST be dropped!
+	tuiStillAlive = false;
+	callbacks.shift()();
+	assert.equal(sent.length, 1);
+	assert.equal(pacer.pending, 0);
 });

@@ -36,7 +36,7 @@
 	} from '$lib/terminal/selection';
 	import {
 		attachTerminalTouchScroll,
-		encodeSgrWheel,
+		isPlainShellProgram,
 		resolveTouchScrollRoute,
 		type TouchScrollController
 	} from '$lib/terminal/touch-scroll';
@@ -444,16 +444,19 @@
 		 */
 		const syncClientMouseModes = (program: string) => {
 			if (!term || disposed) return;
-			if (usesNativeTuiSelection(program)) {
+			const onAltScreen = term.buffer.active.type === 'alternate';
+			if (usesNativeTuiSelection(program) && onAltScreen) {
 				if (term.modes.mouseTrackingMode === 'none') {
 					term.write('\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h');
 				}
-			} else if (program === 'sh' || program === 'bash' || program === 'zsh') {
-				if (term.modes.mouseTrackingMode !== 'none') {
+			} else if (isPlainShellProgram(program) || !onAltScreen) {
+				if (term.modes.mouseTrackingMode !== 'none' && isPlainShellProgram(program)) {
 					term.write('\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l');
 				}
 			}
 		};
+
+		let resetRemoteScrollFn: (() => void) | null = null;
 
 		const sendJson = (payload: Record<string, unknown>) => {
 			return wsClient?.sendJson(payload) ?? false;
@@ -866,6 +869,12 @@
 							pendingGeometry = null;
 							binaryDecoder = new TextDecoder('utf-8', { fatal: false });
 							outputCoalescer?.reset();
+							// Clear any stale mouse-tracking or remote scroll state left over from a previous
+							// TUI before replaying a fresh snapshot (e.g. daemon restart / Codex exit -> bash).
+							resetRemoteScrollFn?.();
+							if (term.modes.mouseTrackingMode !== 'none') {
+								term.write('\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l');
+							}
 							const initOwner = Boolean(msg.owner);
 							const initViewers = typeof msg.viewers === 'number' ? msg.viewers : 1;
 							if (typeof msg.cols === 'number' && typeof msg.rows === 'number' && msg.cols >= 10 && msg.rows >= 4) {
@@ -926,6 +935,9 @@
 						} else if (msg.type === 'harness' && typeof msg.program === 'string') {
 							lattice.updatePaneLiveProgram(pane.id, msg.program);
 							syncClientMouseModes(msg.program);
+							if (isPlainShellProgram(msg.program)) {
+								resetRemoteScrollFn?.();
+							}
 						} else if (msg.type === 'status' && msg.status) {
 							lattice.updatePaneOscStatus(pane.id, msg.status);
 						} else if (msg.type === 'eof') {
@@ -1110,12 +1122,11 @@
 			});
 
 			let remoteScrollUpSteps = 0;
-			let remoteScrollRoute: 'mouse-wheel' | 'alt-keys' = 'mouse-wheel';
 
 			const syncScrollPosition = () => {
 				if (!term || disposed) return;
 				const buf = term.buffer.active;
-				if (buf.type === 'normal' && buf.baseY > 0) {
+				if (resolveTouchScrollRoute(term, pane.agent) === 'buffer') {
 					remoteScrollUpSteps = 0;
 				}
 				const localRowsAbove = Math.max(0, buf.baseY - buf.viewportY);
@@ -1137,25 +1148,21 @@
 				}
 			});
 
+			resetRemoteScrollFn = () => {
+				touchScroll?.cancel();
+				remoteScrollUpSteps = 0;
+				syncScrollPosition();
+			};
+
 			jumpToBottomFn = () => {
 				if (!term || disposed) return;
-				touchScroll?.cancel();
-				const buf = term.buffer.active;
-				if (buf.viewportY < buf.baseY) {
-					term.scrollToBottom();
-				}
-				if (remoteScrollUpSteps > 0) {
-					const steps = Math.min(48, Math.max(6, remoteScrollUpSteps + 4));
-					const col = Math.max(0, Math.floor(term.cols / 2));
-					const row = Math.max(0, Math.floor(term.rows / 2));
-					if (remoteScrollRoute === 'mouse-wheel') {
-						sendInput(encodeSgrWheel(col, row, 1).repeat(steps));
-					} else {
-						const appCursor = term.modes.applicationCursorKeysMode;
-						const seq = appCursor ? '\x1bOB' : '\x1b[B';
-						sendInput(seq.repeat(Math.min(32, steps)));
-					}
-					remoteScrollUpSteps = 0;
+				const stepsToSend = remoteScrollUpSteps;
+				remoteScrollUpSteps = 0;
+				if (touchScroll) {
+					touchScroll.scrollToBottom(stepsToSend);
+				} else {
+					const buf = term.buffer.active;
+					if (buf.viewportY < buf.baseY) term.scrollToBottom();
 				}
 				scrolledUp = false;
 			};
@@ -1171,7 +1178,6 @@
 						syncScrollPosition();
 						return;
 					}
-					remoteScrollRoute = route;
 					if (steps < 0) {
 						remoteScrollUpSteps = Math.min(200, remoteScrollUpSteps + Math.abs(steps));
 					} else if (steps > 0) {
@@ -1181,35 +1187,11 @@
 				}
 			});
 
-			// Desktop wheel parity: if reattached to a running coding TUI whose mouse mode wasn't re-emitted yet
-			// (mouseTrackingMode === 'none' && baseY === 0), forward SGR 1006 wheel events directly to the PTY.
-			term.attachCustomWheelEventHandler((ev: WheelEvent) => {
+			// Desktop wheel guard: freeze native wheel during active drag-selection; never synthesize
+			// SGR mouse bytes when mouseTrackingMode === 'none' (prevents `65;col;rowM` leaking into shells!).
+			term.attachCustomWheelEventHandler(() => {
 				if (!term || !isEffectivelyVisible()) return true;
 				if (mouseSelection?.isDraggingSelection()) return false;
-				if (
-					term.modes.mouseTrackingMode === 'none' &&
-					term.buffer.active.baseY === 0 &&
-					resolveTouchScrollRoute(term, pane.agent) === 'mouse-wheel'
-				) {
-					const dir = ev.deltaY < 0 ? -1 : ev.deltaY > 0 ? 1 : 0;
-					if (dir !== 0) {
-						const screen = term.element?.querySelector('.xterm-screen') ?? host;
-						const rect = screen.getBoundingClientRect();
-						const col = Math.max(
-							0,
-							Math.min(term.cols - 1, Math.floor(((ev.clientX - rect.left) / Math.max(1, rect.width)) * term.cols))
-						);
-						const row = Math.max(
-							0,
-							Math.min(term.rows - 1, Math.floor(((ev.clientY - rect.top) / Math.max(1, rect.height)) * term.rows))
-						);
-						const steps = Math.max(1, Math.min(6, Math.round(Number(latticeSettings.data.terminalWheelSpeed) || 1)));
-						const seq = encodeSgrWheel(col, row, dir as -1 | 1);
-						sendInput(steps > 1 ? seq.repeat(steps) : seq);
-						ev.preventDefault();
-						return false;
-					}
-				}
 				return true;
 			});
 
