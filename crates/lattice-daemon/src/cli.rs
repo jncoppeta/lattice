@@ -55,7 +55,7 @@ PORT SAFETY:
   Only one remote transport (--tailcat or --ssh) can be active at a time."
     )]
     Start {
-        /// Persistent data directory (SQLite state, runs, worktrees)
+        /// Persistent data directory (Fjall LSM state, runs, worktrees)
         #[arg(long, help_heading = "Daemon Runtime")]
         data_dir: Option<PathBuf>,
         /// Runtime directory for daemon Unix sockets and PID file (control.sock, pty.sock)

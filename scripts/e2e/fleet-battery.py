@@ -56,10 +56,13 @@ def run_cmd(args: list[str], check: bool = True, timeout: int = 30, env: dict | 
 
 
 def cli_json(*args: str, timeout: int = 25) -> dict:
-    p = run_cmd([str(LATTICE_BIN), *args, "--json"], check=False, timeout=timeout)
+    p = run_cmd([str(LATTICE_BIN), "--json", *args], check=False, timeout=timeout)
     out = p.stdout.strip() or p.stderr.strip()
     try:
-        return json.loads(out)
+        parsed = json.loads(out)
+        if isinstance(parsed, dict) and isinstance(parsed.get("result"), dict):
+            return parsed["result"]
+        return parsed
     except Exception:
         return {"_exit": p.returncode, "_raw": out}
 
@@ -204,10 +207,11 @@ def run_local_feature_suite(ts: int) -> None:
         job_id = push.get("job_id") or (push.get("job") or {}).get("job_id")
         record("LocalFeatures", "queue create + multi-lane push", bool(job_id), f"job_id={job_id}")
         pull = cli_json("queue", "pull", q_name, "--lane", "priority", "--worker", "e2e-w1")
-        pulled_id = (pull.get("job") or {}).get("job_id") or pull.get("job_id")
+        jobs = pull.get("jobs") or []
+        pulled_id = (jobs[0].get("job_id") if jobs else None) or (pull.get("job") or {}).get("job_id") or pull.get("job_id")
         record("LocalFeatures", "queue pull from lane", pulled_id == job_id, f"pulled={pulled_id}")
-        ack = cli_json("queue", "ack", job_id)
-        record("LocalFeatures", "queue ack", bool(ack.get("ok") or (ack.get("job") or {}).get("status") == "acked"), "")
+        ack = cli_json("queue", "ack", job_id, "--queue", q_name, "--worker", "e2e-w1")
+        record("LocalFeatures", "queue ack", bool(ack.get("ok") or (ack.get("job") or {}).get("status") in ("acked", "completed")), f"status={(ack.get('job') or {}).get('status')}")
 
         # 1.2 Write-only Vault
         run_cmd([str(LATTICE_BIN), "vault", "set", sec_name, "--value", f"super-secret-{ts}"])
@@ -217,24 +221,25 @@ def run_local_feature_suite(ts: int) -> None:
         st_dec, dec_resp = api("POST", "/api/rpc", {"method": "vault.decrypt", "params": {"name": sec_name}})
         record("LocalFeatures", "vault.decrypt hard-blocked", st_dec != 200 or bool(dec_resp.get("error")), f"http={st_dec}")
 
-        # 1.3 API Adapter create + list
+        # 1.3 API Adapter create + invoke -> queue enqueue
         run_cmd([
             str(LATTICE_BIN), "adapter", "create", adp_name,
             "--url", "http://127.0.0.1:3478/api/health",
             "--method", "GET",
             "--queue", q_name,
         ])
-        inv = cli_json("adapter", "invoke", adp_name)
-        record("LocalFeatures", "adapter invoke -> queue enqueue", inv.get("status_code") == 200 and inv.get("enqueued_count", 0) >= 1, f"status={inv.get('status_code')} enq={inv.get('enqueued_count')}")
+        inv = cli_json("adapter", "call", adp_name)
+        st_code = inv.get("http_status") or inv.get("status_code")
+        record("LocalFeatures", "adapter call -> queue enqueue", st_code == 200 and inv.get("enqueued_count", 0) >= 1, f"status={st_code} enq={inv.get('enqueued_count')}")
 
         # 1.4 Inbound Webhook + reverse-proxy adapters_expose=off enforcement
         wh_secret_val = f"hmac-secret-{ts}"
         run_cmd([str(LATTICE_BIN), "vault", "set", wh_sec, "--value", wh_secret_val])
         run_cmd([
             str(LATTICE_BIN), "webhook", "create", wh_slug,
-            "--queue", q_name,
-            "--auth", "hmac-sha256",
-            "--secret", wh_sec,
+            "--target-queue", q_name,
+            "--auth-mode", "hmac_sha256",
+            "--secret-ref", wh_sec,
             "--expose-via-hub",
         ])
         wh_payload = json.dumps({"event": "e2e", "ts": ts}).encode("utf-8")
@@ -255,7 +260,9 @@ def run_local_feature_suite(ts: int) -> None:
 
         # 1.5 OTLP HTTP :4318 proxied traces_evals_expose=off enforcement (Gap 10)
         info = cli_json("info")
-        otlp_ep = ((info.get("result") or info).get("traces") or {}).get("otlp_ingest_endpoint") or ""
+        otlp_ep = ((info.get("traces") or {}).get("otlp_ingest_endpoint") or "").rstrip("/")
+        if otlp_ep.endswith("/v1/traces"):
+            otlp_ep = otlp_ep[: -len("/v1/traces")]
         if otlp_ep.startswith("http://"):
             otlp_body = json.dumps({"resourceSpans": []}).encode("utf-8")
             run_cmd([str(LATTICE_BIN), "policy", "set", "traces_evals_expose", "off"])
@@ -273,8 +280,8 @@ def run_local_feature_suite(ts: int) -> None:
             record("LocalFeatures", "OTLP :4318 blocks proxied when traces_evals_expose=off & allows local (Gap 10)", st_otlp_blk == 403 and st_otlp_loc == 200, f"proxied={st_otlp_blk} local={st_otlp_loc}")
 
         # 1.6 Semantic Memory hot add + search
-        add_m = cli_json("memory", "add", "--content", f"Lattice E2E battery memory token {mem_tag}", "--tags", "e2e")
-        mid = add_m.get("memory_id") or (add_m.get("memory") or {}).get("id")
+        add_m = cli_json("memory", "add", "--title", f"E2E Battery {ts}", "--content", f"Lattice E2E battery memory token {mem_tag}", "--tag", "e2e")
+        mid = add_m.get("memory_id") or (add_m.get("memory") or {}).get("memory_id") or (add_m.get("memory") or {}).get("id")
         srch = cli_json("memory", "search", mem_tag)
         found = mem_tag in json.dumps(srch)
         record("LocalFeatures", "memory hot add + search", bool(mid) and found, f"id={mid}")
@@ -405,7 +412,7 @@ def run_policy_and_11_gaps_suite(ts: int) -> None:
         record(
             "GapHardening",
             "Gaps 3 & 11: remote eval.run.start (panes_input=off), memory.delete, settings.get denied",
-            st_ev in (403, 200) and (st_ev == 403 or bool((body_ev or {}).get("error"))) and st_mem == 403 and st_set == 403,
+            st_ev in (400, 403) and ("panes_input" in json.dumps(body_ev) or "FORBIDDEN_SCOPE" in json.dumps(body_ev)) and st_mem == 403 and st_set == 403,
             f"eval={st_ev} mem={st_mem} settings={st_set}",
         )
         run_cmd([str(LATTICE_BIN), "policy", "reset"])
@@ -462,12 +469,12 @@ def run_remote_node_checks(
         sha = upload_download_sha_check(machine_id, seat_id, "/tmp", f"e2e_{label}_{ts}.bin", os.urandom(32768))
         record(label, "SHA-256 upload + download + remote shell verify", bool(sha), f"sha256={sha}")
 
-        # R3: Cross-machine communication & messaging_expose=off enforcement
+        # R3: Cross-machine communication & messaging_expose=off enforcement (2.2s clears Web 2s non-transfer policy cache)
         remote_cli_fn("policy set messaging_expose off")
-        time.sleep(0.3)
+        time.sleep(2.2)
         st_msg_blk, _ = api("POST", f"/api/machines/{machine_id}/api/pane/message", {"target": target, "deliver": "inbox", "text": "blocked"})
         remote_cli_fn("policy set messaging_expose on")
-        time.sleep(0.3)
+        time.sleep(2.2)
         st_msg_ok, _ = api("POST", f"/api/machines/{machine_id}/api/pane/message", {"target": target, "deliver": "inbox", "text": f"hello_{ts}"})
         record(label, "messaging_expose toggle blocks (403) & re-enables (200) cross-machine inbox", st_msg_blk == 403 and st_msg_ok == 200, f"off={st_msg_blk} on={st_msg_ok}")
 
@@ -508,9 +515,10 @@ def run_remote_node_checks(
 
         # R6: Remote panes_spawn=off asymmetric block
         remote_cli_fn("policy set panes_spawn off")
-        time.sleep(0.3)
+        time.sleep(2.2)
         st_sp_blk, body_sp = api("POST", f"/api/machines/{machine_id}/api/rpc", {"method": "session.pane.open", "params": {}})
         remote_cli_fn("policy reset")
+        time.sleep(2.2)
         record(label, "asymmetric panes_spawn=off blocks remote spawn (403)", st_sp_blk == 403 or bool((body_sp or {}).get("error")), f"http={st_sp_blk}")
     finally:
         try:
@@ -700,14 +708,25 @@ systemctl restart ssh.service || systemctl restart ssh || true
         run_remote_node_checks("aws-ec2", m1["id"], m1["code"], lambda c: aws_ssh(ip1, f"~/.local/bin/lattice {c}"), ts)
         run_remote_node_checks("aws-ec2-alt", m2["id"], m2["code"], lambda c: aws_ssh(ip2, f"~/.local/bin/lattice {c}"), ts)
 
-        # Cross-AWS messaging & 3-hop relay (Local -> AWS1 -> AWS2)
+        # Cross-AWS messaging & machine-qualified send_text + read on aws-ec2-alt
+        # Refresh m2 after meshLinks identity handshake so we verify its live mesh code AND label!
+        _, m_refresh = api("GET", "/api/machines")
+        fresh_m2 = next((x for x in (m_refresh.get("machines") if isinstance(m_refresh, dict) else []) if x.get("id") == m2["id"]), m2)
         s1, t1 = get_first_seat(m1["id"])
         s2, t2 = get_first_seat(m2["id"])
         tok_x = f"CROSS_AWS_{ts}"
-        api("POST", "/api/rpc", {"method": "session.pane.send_text", "params": {"target": f"{m2['code']}:{t2}", "text": f"echo {tok_x}\n"}})
-        time.sleep(0.5)
-        _, rd2 = api("POST", "/api/rpc", {"method": "session.pane.read", "params": {"target": f"{m2['code']}:{t2}"}})
-        record("AWSFleet", "cross-machine machine-qualified send_text + read on aws-ec2-alt", tok_x in json.dumps(rd2), f"target={m2['code']}:{t2}")
+        m2_ref = fresh_m2.get("code") or m2["label"]
+        st_s, resp_s = api("POST", "/api/rpc", {"method": "session.pane.send_text", "params": {"target": f"{m2_ref}:{t2}", "text": f"echo {tok_x}", "enter": True}})
+        found_x = False
+        last_rd = None
+        for _ in range(10):
+            time.sleep(0.5)
+            st_r, rd2 = api("POST", "/api/rpc", {"method": "session.pane.read", "params": {"target": f"{m2_ref}:{t2}", "lines": 30}})
+            last_rd = (st_r, rd2)
+            if tok_x in json.dumps(rd2):
+                found_x = True
+                break
+        record("AWSFleet", "cross-machine machine-qualified send_text + read on aws-ec2-alt", found_x, f"target={m2_ref}:{t2} send={st_s} {str(resp_s)[:120]} read={str(last_rd)[:160]}")
 
         # Optional live browser battery WHILE all 4 nodes (local + laptop + aws-ec2 + aws-ec2-alt) are connected!
         if browser_hook:

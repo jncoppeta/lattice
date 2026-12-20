@@ -6,7 +6,15 @@ use uuid::Uuid;
 
 use crate::StorageError;
 
-pub const MEMORY_SCOPES: &[&str] = &["global", "bundle", "repo"];
+pub const MEMORY_SCOPES: &[&str] = &["global", "bundle", "repo", "seat", "run"];
+/// Hard upper bounds on stored memory items to prevent embedded Fjall DoS bloat.
+pub const MAX_MEMORY_TITLE_BYTES: usize = 512;
+pub const MAX_MEMORY_CONTENT_BYTES: usize = 64 * 1024;
+pub const MAX_MEMORY_SCOPE_KEY_BYTES: usize = 256;
+pub const MAX_MEMORY_TAGS: usize = 32;
+pub const MAX_MEMORY_TAG_BYTES: usize = 64;
+pub const MAX_MEMORY_EMBEDDING_DIMS: usize = 4096;
+pub const MAX_MEMORIES_PER_SCOPE: usize = 5_000;
 /// Three canonical memory forms from `08_crosscutting_concepts.md §8.7`:
 /// - `episodic`: timestamped run events, incidents, rejections, escalations, notable findings
 /// - `semantic`: timeless facts about repos, architecture, endpoints, contracts, preferences
@@ -384,11 +392,50 @@ pub fn upsert_memory_ks(
             "memory title and content cannot be empty".into(),
         ));
     }
+    if input.title.len() > MAX_MEMORY_TITLE_BYTES {
+        return Err(StorageError::InvalidInput(format!(
+            "memory title exceeds maximum size of {MAX_MEMORY_TITLE_BYTES} bytes"
+        )));
+    }
+    if input.content.len() > MAX_MEMORY_CONTENT_BYTES {
+        return Err(StorageError::InvalidInput(format!(
+            "memory content exceeds maximum size of {MAX_MEMORY_CONTENT_BYTES} bytes"
+        )));
+    }
     input.scope_key = if input.scope == "global" {
         String::new()
     } else {
         input.scope_key.trim().to_string()
     };
+    if input.scope_key.len() > MAX_MEMORY_SCOPE_KEY_BYTES {
+        return Err(StorageError::InvalidInput(format!(
+            "memory scope_key exceeds maximum size of {MAX_MEMORY_SCOPE_KEY_BYTES} bytes"
+        )));
+    }
+    if input.tags.len() > MAX_MEMORY_TAGS {
+        return Err(StorageError::InvalidInput(format!(
+            "memory tags count exceeds maximum of {MAX_MEMORY_TAGS}"
+        )));
+    }
+    for tag in &input.tags {
+        if tag.trim().len() > MAX_MEMORY_TAG_BYTES {
+            return Err(StorageError::InvalidInput(format!(
+                "memory tag exceeds maximum size of {MAX_MEMORY_TAG_BYTES} bytes"
+            )));
+        }
+    }
+    if let Some(ref emb) = input.embedding {
+        if emb.len() > MAX_MEMORY_EMBEDDING_DIMS {
+            return Err(StorageError::InvalidInput(format!(
+                "memory embedding exceeds maximum dimension of {MAX_MEMORY_EMBEDDING_DIMS}"
+            )));
+        }
+        if emb.iter().any(|x| !x.is_finite()) {
+            return Err(StorageError::InvalidInput(
+                "memory embedding values must be finite".into(),
+            ));
+        }
+    }
 
     let importance = input.importance.unwrap_or(3).clamp(1, 5);
     let ts = now_rfc3339();
@@ -409,26 +456,31 @@ pub fn upsert_memory_ks(
 
     let title_lower = input.title.to_ascii_lowercase();
     let mut existing: Option<(StoredMemory, bool)> = None; // (mem, was_in_cold)
+    let mut scope_count = 0usize;
 
     for sm in load_all_from_ks(hot_ks)? {
-        if sm.record.scope == input.scope
-            && sm.record.scope_key == input.scope_key
-            && sm.record.title.to_ascii_lowercase() == title_lower
-        {
-            existing = Some((sm, false));
-            break;
+        if sm.record.scope == input.scope && sm.record.scope_key == input.scope_key {
+            scope_count += 1;
+            if existing.is_none() && sm.record.title.to_ascii_lowercase() == title_lower {
+                existing = Some((sm, false));
+            }
         }
     }
     if existing.is_none() {
         for sm in load_all_from_ks(cold_ks)? {
-            if sm.record.scope == input.scope
-                && sm.record.scope_key == input.scope_key
-                && sm.record.title.to_ascii_lowercase() == title_lower
-            {
-                existing = Some((sm, true));
-                break;
+            if sm.record.scope == input.scope && sm.record.scope_key == input.scope_key {
+                scope_count += 1;
+                if existing.is_none() && sm.record.title.to_ascii_lowercase() == title_lower {
+                    existing = Some((sm, true));
+                }
             }
         }
+    }
+    if existing.is_none() && scope_count >= MAX_MEMORIES_PER_SCOPE {
+        return Err(StorageError::CapacityExceeded(format!(
+            "memory scope '{}:{}' reached maximum capacity of {MAX_MEMORIES_PER_SCOPE} memories",
+            input.scope, input.scope_key
+        )));
     }
 
     let (stored, remove_from_cold) = if let Some((mut prev, was_cold)) = existing {

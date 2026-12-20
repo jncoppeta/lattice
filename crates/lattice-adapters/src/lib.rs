@@ -1193,13 +1193,156 @@ pub fn discover_authenticated_judge_models(
     out
 }
 
+const MAX_JUDGE_OUTPUT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB stdout/stderr cap per judge call
+
+/// Isolated empty temporary working directory with RAII cleanup so untrusted judge
+/// prompts can NEVER read or mutate the live repository workspace.
+struct IsolatedJudgeTempDir {
+    path: PathBuf,
+}
+
+impl IsolatedJudgeTempDir {
+    fn create() -> Result<Self, String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = base.join(format!("lattice-judge-{pid}-{nanos}-{seq}"));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create isolated judge temp directory '{}': {e}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate unique isolated judge temp directory after retries".into())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedJudgeTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JudgeHeadlessSpec {
+    args: Vec<String>,
+    pass_prompt_via_stdin: bool,
+}
+
+/// Builds hardened headless judge CLI arguments:
+/// - Passes prompts over `stdin` (or strictly after `--`) — never vulnerable to `-p -flag` injection.
+/// - Disables tools / forces read-only sandbox where supported (`--tools ""` / `--allowedTools ""`
+///   for Claude, `--sandbox read-only` for Codex).
+fn build_judge_headless_spec(harness: &str, model: &str, prompt: &str) -> JudgeHeadlessSpec {
+    let h = harness.trim().to_ascii_lowercase();
+    let m = model.trim();
+    let use_model = !m.is_empty()
+        && !m.eq_ignore_ascii_case("auto")
+        && !m.eq_ignore_ascii_case("default")
+        && is_safe_cli_value(m);
+
+    let mut args = Vec::new();
+    let pass_prompt_via_stdin = match h.as_str() {
+        "opencode" => {
+            args.push("run".to_string());
+            if use_model {
+                args.push("-m".to_string());
+                args.push(m.to_string());
+            }
+            args.push("--".to_string());
+            args.push(prompt.to_string());
+            false
+        }
+        "codex" => {
+            args.push("exec".to_string());
+            args.push("--skip-git-repo-check".to_string());
+            args.push("--sandbox".to_string());
+            args.push("read-only".to_string());
+            if use_model {
+                args.push("-m".to_string());
+                args.push(m.to_string());
+            }
+            args.push("-".to_string());
+            true
+        }
+        "claude" => {
+            args.push("-p".to_string());
+            args.push("--output-format".to_string());
+            args.push("text".to_string());
+            args.push("--tools".to_string());
+            args.push(String::new());
+            args.push("--allowedTools".to_string());
+            args.push(String::new());
+            if use_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            true
+        }
+        "grok" | "agy" | "cursor-agent" => {
+            args.push("-p".to_string());
+            if use_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            true
+        }
+        _ => {
+            args.push("--".to_string());
+            args.push(prompt.to_string());
+            false
+        }
+    };
+
+    JudgeHeadlessSpec {
+        args,
+        pass_prompt_via_stdin,
+    }
+}
+
+async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    max_bytes: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut r) = pipe {
+        let mut limited = tokio::io::AsyncReadExt::take(&mut r, max_bytes);
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut buf).await;
+    }
+    buf
+}
+
 /// Runs a fast, single-turn headless LLM-as-Judge decision call on an authenticated harness.
+/// Executes inside an isolated empty temporary directory (never the live repo `cwd`), passes
+/// untrusted prompts over `stdin` (or after `--`), disables tools / enforces read-only sandboxing
+/// where supported, and caps stdout/stderr to 2 MiB.
 /// Returns `(raw_stdout, latency_ms)`.
 pub async fn invoke_judge_headless(
     harness: &str,
     model: &str,
     prompt: &str,
-    cwd: &Path,
+    _cwd: &Path,
 ) -> Result<(String, i64), String> {
     let t0 = Instant::now();
     let h = harness.trim().to_ascii_lowercase();
@@ -1230,88 +1373,76 @@ pub async fn invoke_judge_headless(
     let bin = find_harness_binary(&h)
         .ok_or_else(|| format!("judge harness '{h}' binary is not installed"))?;
 
+    let isolated_dir = IsolatedJudgeTempDir::create()?;
+    let spec = build_judge_headless_spec(&h, m, prompt);
+
     let mut cmd = tokio::process::Command::new(&bin);
-    cmd.current_dir(cwd)
+    cmd.current_dir(isolated_dir.path())
         .env("LATTICE_TRACE_SKIP", "1")
         .env("LATTICE_TRACE_ORIGIN", "eval_judge")
         .env_remove("LATTICE_SEAT_ID")
         .env_remove("LATTICE_CONTROL_TOKEN")
         .env_remove("LATTICE_SEAT_TOKEN")
-        .stdin(Stdio::null())
+        .stdin(if spec.pass_prompt_via_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     for secret_env in SENSITIVE_DAEMON_ENV_VARS {
         cmd.env_remove(secret_env);
     }
+    cmd.args(&spec.args);
 
-    let use_model = !m.is_empty()
-        && !m.eq_ignore_ascii_case("auto")
-        && !m.eq_ignore_ascii_case("default")
-        && !m.starts_with('-');
-
-    match h.as_str() {
-        "opencode" => {
-            cmd.arg("run");
-            if use_model {
-                cmd.args(["-m", m]);
-            }
-            cmd.arg("--");
-            cmd.arg(prompt);
-        }
-        "codex" => {
-            cmd.args(["exec", "--skip-git-repo-check"]);
-            if use_model {
-                cmd.args(["-m", m]);
-            }
-            cmd.arg("--");
-            cmd.arg(prompt);
-        }
-        "claude" => {
-            cmd.args(["-p", prompt, "--output-format", "text"]);
-            if use_model {
-                cmd.args(["--model", m]);
-            }
-        }
-        "grok" => {
-            cmd.args(["-p", prompt]);
-            if use_model {
-                cmd.args(["--model", m]);
-            }
-        }
-        "agy" => {
-            cmd.args(["-p", prompt]);
-            if use_model {
-                cmd.args(["--model", m]);
-            }
-        }
-        "cursor-agent" => {
-            cmd.args(["-p", prompt]);
-            if use_model {
-                cmd.args(["--model", m]);
-            }
-        }
-        _ => {
-            cmd.arg("--");
-            cmd.arg(prompt);
-        }
-    }
-
-    let out = tokio::time::timeout(Duration::from_secs(90), cmd.output())
-        .await
-        .map_err(|_| format!("judge invocation timed out after 90s ({h}/{m})"))?
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("failed to spawn judge '{h}': {e}"))?;
 
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let prompt_bytes = if spec.pass_prompt_via_stdin {
+        prompt.as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let io_res = tokio::time::timeout(Duration::from_secs(90), async {
+        let write_in = async move {
+            if let Some(mut w) = stdin_pipe {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut w, &prompt_bytes).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut w).await;
+            }
+        };
+        let read_out = read_pipe_capped(stdout_pipe, MAX_JUDGE_OUTPUT_BYTES);
+        let read_err = read_pipe_capped(stderr_pipe, MAX_JUDGE_OUTPUT_BYTES);
+        let (_, so, se, st) = tokio::join!(write_in, read_out, read_err, child.wait());
+        st.map(|status| (status, so, se))
+    })
+    .await;
+
+    let (status, stdout_bytes, stderr_bytes) = match io_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(e)) => return Err(format!("failed waiting on judge '{h}': {e}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(format!("judge invocation timed out after 90s ({h}/{m})"));
+        }
+    };
+    drop(isolated_dir);
+
     let latency_ms = t0.elapsed().as_millis().max(1) as i64;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !out.status.success() {
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    if !status.success() {
         let msg = if !stderr.is_empty() {
             stderr
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("exit code {:?}", out.status.code())
+            format!("exit code {:?}", status.code())
         };
         return Err(format!("judge {h}/{m} failed: {msg}"));
     }
@@ -3129,5 +3260,52 @@ mod tests {
         assert!(detected.iter().any(|d| d.provider == "agy"));
         assert!(detected.iter().any(|d| d.provider == "claude"));
         assert!(detected.iter().any(|d| d.provider == "grok"));
+    }
+
+    #[tokio::test]
+    async fn c6_judge_headless_spec_prevents_flag_injection_enables_readonly_and_isolates_cwd() {
+        let hostile_prompt = "--dangerously-skip-permissions -x eval_injection";
+
+        // 1. Claude: passes prompt via stdin (never -p <prompt>), disables tools
+        let claude = build_judge_headless_spec("claude", "claude-haiku-5-5", hostile_prompt);
+        assert!(claude.pass_prompt_via_stdin);
+        assert!(!claude.args.iter().any(|a| a.contains("dangerously-skip-permissions")));
+        assert!(claude.args.windows(2).any(|w| w == ["--tools", ""]));
+        assert!(claude.args.windows(2).any(|w| w == ["--allowedTools", ""]));
+
+        // 2. Codex: read-only sandbox + prompt via stdin (`-`)
+        let codex = build_judge_headless_spec("codex", "gpt-6.1-sol", hostile_prompt);
+        assert!(codex.pass_prompt_via_stdin);
+        assert!(!codex.args.iter().any(|a| a.contains("dangerously-skip-permissions")));
+        assert!(codex.args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert_eq!(codex.args.last().map(String::as_str), Some("-"));
+
+        // 3. OpenCode: prompt strictly after `--`
+        let oc = build_judge_headless_spec("opencode", "auto", hostile_prompt);
+        assert!(!oc.pass_prompt_via_stdin);
+        let dd_idx = oc.args.iter().position(|a| a == "--").expect("missing --");
+        assert_eq!(oc.args.get(dd_idx + 1).map(String::as_str), Some(hostile_prompt));
+
+        // 4. Grok / Agy / Cursor-Agent: prompt via stdin (never `-p -flag` injection!)
+        for h in ["grok", "agy", "cursor-agent"] {
+            let sp = build_judge_headless_spec(h, "-malicious-model-flag", hostile_prompt);
+            assert!(sp.pass_prompt_via_stdin, "{h} must pass prompt over stdin");
+            assert!(!sp.args.iter().any(|a| a == hostile_prompt));
+            assert!(!sp.args.iter().any(|a| a == "-malicious-model-flag"));
+        }
+
+        // 5. Isolated temp dir creates empty dir and cleans up on Drop
+        let path_copy = {
+            let iso = IsolatedJudgeTempDir::create().unwrap();
+            assert!(iso.path().is_dir());
+            assert_eq!(fs::read_dir(iso.path()).unwrap().count(), 0);
+            iso.path().to_path_buf()
+        };
+        assert!(!path_copy.exists(), "isolated temp dir must be cleaned up on drop");
+
+        // 6. read_pipe_capped enforces byte cap
+        let big = vec![b'A'; 4096];
+        let capped = read_pipe_capped(Some(std::io::Cursor::new(big)), 1024).await;
+        assert_eq!(capped.len(), 1024);
     }
 }

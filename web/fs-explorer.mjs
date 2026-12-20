@@ -421,16 +421,21 @@ export async function statForDownload(rawPath) {
 
 const UNSAFE_INLINE_MIMES = new Set([
 	'text/html',
+	'application/xhtml+xml',
 	'image/svg+xml',
 	'application/xml',
 	'text/xml',
+	'text/xsl',
+	'application/xslt+xml',
 	'text/javascript',
-	'application/javascript'
+	'application/javascript',
+	'application/ecmascript'
 ])
 
 export async function streamFileDownload(req, res, rawPath, { inline = false, headOnly = false } = {}) {
 	const info = await statForDownload(rawPath)
-	const safeInline = inline && !UNSAFE_INLINE_MIMES.has(info.mime)
+	const lowerMime = String(info.mime || '').toLowerCase()
+	const safeInline = inline && !UNSAFE_INLINE_MIMES.has(lowerMime) && !lowerMime.endsWith('+xml')
 	const etag = `W/"${info.size.toString(16)}-${info.mtimeMs.toString(16)}"`
 	const commonHeaders = {
 		'content-type': info.mime,
@@ -1269,6 +1274,11 @@ export async function finishFsChunkedUpload(uploadId) {
 		cleanup()
 		throw mapErrnoToFsError(err, sess.absBase)
 	}
+}
+
+export function isFsChunkedUploadMutating(uploadId) {
+	const sess = activeFsUploads.get(uploadId)
+	return Boolean(sess && !sess.closed && (sess.conflict === 'overwrite' || sess.extractZip))
 }
 
 export function abortFsChunkedUpload(uploadId) {

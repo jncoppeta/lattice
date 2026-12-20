@@ -15,7 +15,7 @@
 //!   framing without request smuggling.
 //! - Never holds `Mutex<Storage>` across `.await` points.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,6 +56,32 @@ pub struct WebhookServerStatus {
     pub total_rejected: u64,
 }
 
+const MAX_INMEM_REPLAY_CACHE: usize = 16_384;
+
+#[derive(Default)]
+struct ReplayGuardState {
+    /// Nonces currently being processed (released automatically if request fails before commit).
+    inflight: HashSet<(String, String)>,
+    /// Recently committed nonces mapped to `expires_at_ms` so duplicate deliveries fail fast
+    /// before enqueueing, while transient 5xx enqueue failures never burn the nonce.
+    committed: HashMap<(String, String), i64>,
+}
+
+struct InflightNonceGuard {
+    state: Arc<Mutex<ReplayGuardState>>,
+    keys: Vec<(String, String)>,
+}
+
+impl Drop for InflightNonceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.state.lock() {
+            for k in &self.keys {
+                g.inflight.remove(k);
+            }
+        }
+    }
+}
+
 pub struct WebhookRuntime {
     store: Arc<Mutex<Storage>>,
     queue_notify: Arc<Notify>,
@@ -65,6 +91,7 @@ pub struct WebhookRuntime {
     total_accepted: AtomicU64,
     total_rejected: AtomicU64,
     bound_addr: SocketAddr,
+    replay_guard: Arc<Mutex<ReplayGuardState>>,
 }
 
 impl WebhookRuntime {
@@ -83,7 +110,58 @@ impl WebhookRuntime {
             total_accepted: AtomicU64::new(0),
             total_rejected: AtomicU64::new(0),
             bound_addr,
+            replay_guard: Arc::new(Mutex::new(ReplayGuardState::default())),
         }
+    }
+
+    fn reserve_nonces(&self, slug: &str, nonces: &[String]) -> Option<InflightNonceGuard> {
+        if nonces.is_empty() {
+            return Some(InflightNonceGuard {
+                state: Arc::clone(&self.replay_guard),
+                keys: Vec::new(),
+            });
+        }
+        let now_ms = now_epoch_ms();
+        let mut g = self.replay_guard.lock().unwrap();
+        let mut keys = Vec::with_capacity(nonces.len());
+        for nonce in nonces {
+            let key = (slug.to_string(), nonce.clone());
+            if g.inflight.contains(&key) {
+                return None;
+            }
+            if let Some(&exp) = g.committed.get(&key) {
+                if exp > now_ms {
+                    return None;
+                }
+                g.committed.remove(&key);
+            }
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        for k in &keys {
+            g.inflight.insert(k.clone());
+        }
+        Some(InflightNonceGuard {
+            state: Arc::clone(&self.replay_guard),
+            keys,
+        })
+    }
+
+    fn mark_nonce_committed(&self, slug: &str, nonce: &str, ttl_secs: u64) {
+        let now_ms = now_epoch_ms();
+        let eff_ttl_ms = i64::try_from(ttl_secs.clamp(1, 7 * 86_400).saturating_mul(1000))
+            .unwrap_or(86_400_000);
+        let expires_at_ms = now_ms.saturating_add(eff_ttl_ms);
+        let mut g = self.replay_guard.lock().unwrap();
+        if g.committed.len() >= MAX_INMEM_REPLAY_CACHE {
+            g.committed.retain(|_, &mut exp| exp > now_ms);
+            if g.committed.len() >= MAX_INMEM_REPLAY_CACHE {
+                g.committed.clear();
+            }
+        }
+        g.committed
+            .insert((slug.to_string(), nonce.to_string()), expires_at_ms);
     }
 
     pub fn bound_addr(&self) -> SocketAddr {
@@ -1001,6 +1079,37 @@ fn now_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn bytes_to_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Computes a signature-bound replay key `sig:<sha256("sig:" + slug + ":" + sig_hex + ":" + body)>`
+/// for ALL `hmac_sha256` webhook formats (`github`, `stripe`, `hex`, `base64`).
+fn build_hmac_sig_replay_nonce(slug: &str, verified_mac: &[u8; 32], raw_body: &[u8]) -> String {
+    let sig_hex = bytes_to_hex_lower(verified_mac);
+    let mut buf = Vec::with_capacity(4 + slug.len() + 1 + sig_hex.len() + 1 + raw_body.len());
+    buf.extend_from_slice(b"sig:");
+    buf.extend_from_slice(slug.as_bytes());
+    buf.push(b':');
+    buf.extend_from_slice(sig_hex.as_bytes());
+    buf.push(b':');
+    buf.extend_from_slice(raw_body);
+    format!("sig:{}", sha256_hex(&buf))
+}
+
 struct StripeHeaderParts {
     timestamp_str: String,
     timestamp: i64,
@@ -1131,7 +1240,7 @@ fn verify_webhook_auth(
                             json!({ "ok": false, "error": "invalid webhook signature" }),
                         ));
                     }
-                    Ok(None)
+                    Ok(Some(build_hmac_sig_replay_nonce(&cfg.slug, &expected, raw_body)))
                 }
                 "stripe" => {
                     let hdr_name = cfg
@@ -1173,13 +1282,13 @@ fn verify_webhook_auth(
                             matched_v1 = Some(v1.to_ascii_lowercase());
                         }
                     }
-                    let Some(v1_matched) = matched_v1 else {
+                    let Some(_v1_matched) = matched_v1 else {
                         return Err((
                             401,
                             json!({ "ok": false, "error": "invalid Stripe signature" }),
                         ));
                     };
-                    Ok(Some(format!("stripe:{}:{v1_matched}", parsed.timestamp_str)))
+                    Ok(Some(build_hmac_sig_replay_nonce(&cfg.slug, &expected, raw_body)))
                 }
                 "hex" => {
                     let ts_prefix = verify_timestamp_header(cfg, headers)?;
@@ -1226,7 +1335,7 @@ fn verify_webhook_auth(
                             json!({ "ok": false, "error": "invalid webhook signature" }),
                         ));
                     }
-                    Ok(None)
+                    Ok(Some(build_hmac_sig_replay_nonce(&cfg.slug, &expected, raw_body)))
                 }
                 "base64" => {
                     let ts_prefix = verify_timestamp_header(cfg, headers)?;
@@ -1279,7 +1388,7 @@ fn verify_webhook_auth(
                             json!({ "ok": false, "error": "invalid webhook signature" }),
                         ));
                     }
-                    Ok(None)
+                    Ok(Some(build_hmac_sig_replay_nonce(&cfg.slug, &expected, raw_body)))
                 }
                 _ => Err((401, json!({ "ok": false, "error": "authentication failed" }))),
             }
@@ -1336,19 +1445,15 @@ fn verify_webhook_auth(
             let has_origin = headers
                 .get("origin")
                 .is_some_and(|v| !v.trim().is_empty());
-            let is_proxied = headers
-                .get("x-lattice-webhook-proxied")
-                .is_some_and(|v| {
-                    v.split(',')
-                        .any(|tok| matches!(tok.trim(), "1" | "true" | "TRUE" | "yes"))
-                });
             if has_origin {
                 return Err((
                     403,
                     json!({ "ok": false, "error": "cross-origin unauthenticated webhook rejected" }),
                 ));
             }
-            if (!is_loopback_peer || is_proxied) && !cfg.allow_unauthenticated_remote {
+            if is_remote_or_proxied_webhook(is_loopback_peer, headers)
+                && !cfg.allow_unauthenticated_remote
+            {
                 return Err((
                     403,
                     json!({ "ok": false, "error": "unauthenticated remote webhook rejected" }),
@@ -1360,62 +1465,14 @@ fn verify_webhook_auth(
     }
 }
 
-fn extract_replay_nonce(
+fn extract_header_replay_nonce(
     cfg: &WebhookConfig,
     headers: &BTreeMap<String, String>,
-    stripe_auth_nonce: Option<String>,
 ) -> Option<String> {
-    // Signature-bound Stripe nonce ALWAYS takes priority: never allow unsigned
-    // headers such as X-Request-Id or X-GitHub-Delivery to override it.
-    if let Some(n) = stripe_auth_nonce {
-        return Some(sanitize_nonce(&n));
-    }
     if let Some(ref hdr) = cfg.delivery_id_header {
         let key = hdr.to_ascii_lowercase();
         if let Some(v) = headers.get(&key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             return Some(sanitize_nonce(v));
-        }
-    }
-    // In hex/base64 HMAC modes with a configured timestamp_header and no explicit
-    // delivery_id_header match, derive a signature-bound nonce before consulting
-    // unsigned fallback headers.
-    if cfg.auth_mode == "hmac_sha256"
-        && matches!(cfg.auth_format.as_str(), "hex" | "base64")
-        && let Some(ref ts_hdr) = cfg.timestamp_header
-        && let Some(ts) = headers
-            .get(&ts_hdr.to_ascii_lowercase())
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-    {
-        let sig_hdr = cfg
-            .signature_header
-            .as_deref()
-            .unwrap_or("x-webhook-signature")
-            .to_ascii_lowercase();
-        if let Some(sig_raw) = headers
-            .get(&sig_hdr)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            let sig = if cfg.auth_format == "hex" {
-                let stripped = if let Some(ref pfx) = cfg.signature_prefix {
-                    sig_raw.strip_prefix(pfx.as_str()).unwrap_or(sig_raw)
-                } else {
-                    sig_raw.strip_prefix("sha256=").unwrap_or(sig_raw)
-                };
-                stripped.trim().to_ascii_lowercase()
-            } else {
-                let stripped = if let Some(ref pfx) = cfg.signature_prefix {
-                    sig_raw.strip_prefix(pfx.as_str()).unwrap_or(sig_raw)
-                } else {
-                    sig_raw
-                };
-                stripped.trim().to_string()
-            };
-            return Some(format!(
-                "hmac:{}",
-                sha256_hex(format!("{ts}:{sig}").as_bytes())
-            ));
         }
     }
     for fallback_hdr in ["x-github-delivery", "x-request-id"] {
@@ -1438,6 +1495,18 @@ fn extract_replay_nonce(
         )));
     }
     None
+}
+
+fn extract_replay_nonce(
+    cfg: &WebhookConfig,
+    headers: &BTreeMap<String, String>,
+    sig_auth_nonce: Option<String>,
+) -> Option<String> {
+    // Signature-bound HMAC replay key ALWAYS takes priority over unsigned headers.
+    if let Some(n) = sig_auth_nonce {
+        return Some(sanitize_nonce(&n));
+    }
+    extract_header_replay_nonce(cfg, headers)
 }
 
 fn sanitize_nonce(raw: &str) -> String {
@@ -1776,7 +1845,7 @@ async fn process_webhook_request_inner(
     }
 
     // 2. Authenticate on EXACT raw wire bytes before JSON parsing
-    let stripe_auth_nonce = if skip_auth {
+    let sig_auth_nonce = if skip_auth {
         None
     } else {
         match verify_webhook_auth(
@@ -1791,23 +1860,26 @@ async fn process_webhook_request_inner(
         }
     };
 
-    // 3. Replay protection
-    let delivery_nonce = extract_replay_nonce(&cfg, &norm_headers, stripe_auth_nonce);
-    if let Some(ref nonce) = delivery_nonce {
-        let fresh = {
-            let mut st = runtime.store.lock().unwrap();
-            st.check_and_record_webhook_nonce(&cfg.slug, nonce, cfg.replay_ttl_secs)
-        };
-        match fresh {
-            Ok(true) => {}
-            Ok(false) => {
-                return (409, json!({ "ok": false, "error": "duplicate delivery" }));
-            }
-            Err(_) => {
-                return (500, json!({ "ok": false, "error": "replay check failed" }));
-            }
-        }
+    // 3. Replay protection (signature-bound key ALWAYS checked before unsigned headers;
+    //    only persisted to Fjall AFTER enqueue succeeds so transient 5xx never burns nonces).
+    let header_nonce = extract_header_replay_nonce(&cfg, &norm_headers);
+    let mut replay_nonces: Vec<String> = Vec::with_capacity(2);
+    if let Some(ref sn) = sig_auth_nonce {
+        replay_nonces.push(sanitize_nonce(sn));
     }
+    if let Some(ref hn) = header_nonce
+        && !replay_nonces.iter().any(|existing| existing == hn)
+    {
+        replay_nonces.push(hn.clone());
+    }
+    let delivery_nonce = replay_nonces.first().cloned();
+
+    let _inflight_guard = match runtime.reserve_nonces(&cfg.slug, &replay_nonces) {
+        Some(guard) => guard,
+        None => {
+            return (409, json!({ "ok": false, "error": "duplicate delivery" }));
+        }
+    };
 
     // 4. Parse payload & optional ReDoS-safe Draft 2020-12 JSON Schema validation
     let payload = match parse_webhook_payload(&cfg, &norm_headers, raw_body) {
@@ -1908,6 +1980,28 @@ async fn process_webhook_request_inner(
                         "job_ids": job_ids,
                     }),
                 );
+            }
+        }
+    }
+
+    // 7. Commit replay nonces to Fjall ONLY AFTER enqueue succeeded!
+    //    Signature-bound nonce is checked & recorded FIRST so mutating/forging unsigned
+    //    headers on a replayed signed body NEVER records the forged header and ALWAYS returns 409.
+    for nonce in &replay_nonces {
+        let fresh = {
+            let mut st = runtime.store.lock().unwrap();
+            st.check_and_record_webhook_nonce(&cfg.slug, nonce, cfg.replay_ttl_secs)
+        };
+        match fresh {
+            Ok(true) => {
+                runtime.mark_nonce_committed(&cfg.slug, nonce, cfg.replay_ttl_secs);
+            }
+            Ok(false) => {
+                runtime.mark_nonce_committed(&cfg.slug, nonce, cfg.replay_ttl_secs);
+                return (409, json!({ "ok": false, "error": "duplicate delivery" }));
+            }
+            Err(_) => {
+                return (500, json!({ "ok": false, "error": "replay check failed" }));
             }
         }
     }
@@ -2835,6 +2929,178 @@ mod tests {
             st_restored, 202,
             "re-enabled adapters_expose must allow proxied webhook: {r_restored}"
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_github_hmac_replay_with_mutated_or_omitted_delivery_header_returns_409() {
+        let (_dir, rt) = make_test_runtime();
+        let secret = b"gh-replay-key-123";
+        set_secret(&rt, "sec_gh_key", secret);
+
+        rt.store
+            .lock()
+            .unwrap()
+            .upsert_webhook(&WebhookUpsertInput {
+                slug: "sec-gh-replay".into(),
+                auth_mode: Some("hmac_sha256".into()),
+                auth_format: Some("github".into()),
+                secret_name: Some("sec_gh_key".into()),
+                signature_header: Some("X-Hub-Signature-256".into()),
+                delivery_id_header: Some("X-GitHub-Delivery".into()),
+                target_queue: Some("gh-replay-q".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let body = br#"{"event":"push","ref":"main"}"#;
+        let sig = format!("sha256={}", hmac_sha256_hex(secret, body));
+
+        // 1. Initial valid GitHub delivery -> 202
+        let mut h1 = BTreeMap::new();
+        h1.insert("Content-Type".into(), "application/json".into());
+        h1.insert("X-Hub-Signature-256".into(), sig.clone());
+        h1.insert("X-GitHub-Delivery".into(), "d-1".into());
+        let (st1, r1) =
+            process_webhook_request(&rt, "sec-gh-replay", &h1, body, true, false).await;
+        assert_eq!(st1, 202, "initial delivery should succeed: {r1}");
+
+        // 2. Replay exact same signed body with MUTATED X-GitHub-Delivery -> 409 Conflict
+        let mut h2 = BTreeMap::new();
+        h2.insert("Content-Type".into(), "application/json".into());
+        h2.insert("X-Hub-Signature-256".into(), sig.clone());
+        h2.insert("X-GitHub-Delivery".into(), "d-forged-2".into());
+        let (st2, r2) =
+            process_webhook_request(&rt, "sec-gh-replay", &h2, body, true, false).await;
+        assert_eq!(
+            st2, 409,
+            "replayed github HMAC with mutated X-GitHub-Delivery MUST return 409: {r2}"
+        );
+
+        // 3. Replay exact same signed body with OMITTED X-GitHub-Delivery -> 409 Conflict
+        let mut h3 = BTreeMap::new();
+        h3.insert("Content-Type".into(), "application/json".into());
+        h3.insert("X-Hub-Signature-256".into(), sig);
+        let (st3, r3) =
+            process_webhook_request(&rt, "sec-gh-replay", &h3, body, true, false).await;
+        assert_eq!(
+            st3, 409,
+            "replayed github HMAC with omitted X-GitHub-Delivery MUST return 409: {r3}"
+        );
+
+        // 4. Forged header `d-forged-2` was NOT burned by the rejected replay:
+        //    a genuinely NEW signed body using `d-forged-2` still succeeds -> 202
+        let body2 = br#"{"event":"push","ref":"release"}"#;
+        let sig2 = format!("sha256={}", hmac_sha256_hex(secret, body2));
+        let mut h4 = BTreeMap::new();
+        h4.insert("Content-Type".into(), "application/json".into());
+        h4.insert("X-Hub-Signature-256".into(), sig2);
+        h4.insert("X-GitHub-Delivery".into(), "d-forged-2".into());
+        let (st4, r4) =
+            process_webhook_request(&rt, "sec-gh-replay", &h4, body2, true, false).await;
+        assert_eq!(
+            st4, 202,
+            "unburned header from rejected replay should still work for a new signed body: {r4}"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_transient_503_enqueue_failure_does_not_burn_replay_nonce() {
+        let (_dir, rt) = make_test_runtime();
+        let secret = b"transient-503-key";
+        set_secret(&rt, "t503_sec", secret);
+
+        // Create a queue with max_depth = 1 and fill it so next enqueue returns 503
+        {
+            let mut st = rt.store.lock().unwrap();
+            st.create_work_queue(&lattice_storage::WorkQueueCreateInput {
+                name: "tight-q".into(),
+                max_depth: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+            st.push_work_queue_job(&WorkQueuePushInput {
+                queue: "tight-q".into(),
+                payload: json!({"blocker": true}),
+                ..Default::default()
+            })
+            .unwrap();
+            st.upsert_webhook(&WebhookUpsertInput {
+                slug: "retry-hook".into(),
+                auth_mode: Some("hmac_sha256".into()),
+                auth_format: Some("github".into()),
+                secret_name: Some("t503_sec".into()),
+                delivery_id_header: Some("X-GitHub-Delivery".into()),
+                target_queue: Some("tight-q".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let body = br#"{"event":"retry_me"}"#;
+        let sig = format!("sha256={}", hmac_sha256_hex(secret, body));
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-Hub-Signature-256".into(), sig);
+        hdrs.insert("X-GitHub-Delivery".into(), "deliv-retry-1".into());
+
+        // 1. Queue is full -> 503 Service Unavailable (must NOT burn nonce!)
+        let (st1, r1) =
+            process_webhook_request(&rt, "retry-hook", &hdrs, body, true, false).await;
+        assert_eq!(st1, 503, "expected 503 when queue is at max_depth: {r1}");
+
+        // 2. Drain queue, then retry exact same signed request -> 202 Accepted!
+        rt.store
+            .lock()
+            .unwrap()
+            .purge_work_queue("tight-q", None)
+            .unwrap();
+        let (st2, r2) =
+            process_webhook_request(&rt, "retry-hook", &hdrs, body, true, false).await;
+        assert_eq!(
+            st2, 202,
+            "retry after transient 503 must succeed (nonce not burned): {r2}"
+        );
+
+        // 3. Subsequent replay after 202 MUST return 409 Conflict
+        let (st3, _) =
+            process_webhook_request(&rt, "retry-hook", &hdrs, body, true, false).await;
+        assert_eq!(st3, 409);
+    }
+
+    #[tokio::test]
+    async fn webhook_none_auth_blocks_xff_forwarded_real_ip_and_mixed_case_proxied_403() {
+        let (_dir, rt) = make_test_runtime();
+        rt.store
+            .lock()
+            .unwrap()
+            .upsert_webhook(&WebhookUpsertInput {
+                slug: "sec-none-remote".into(),
+                auth_mode: Some("none".into()),
+                allow_unauthenticated_remote: Some(false),
+                target_queue: Some("none-q".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let body = br#"{"probe":true}"#;
+        for (hdr_name, hdr_val) in [
+            ("X-Forwarded-For", "203.0.113.55"),
+            ("Forwarded", "for=203.0.113.55"),
+            ("CF-Connecting-IP", "203.0.113.55"),
+            ("X-Real-IP", "203.0.113.55"),
+            ("X-Lattice-Webhook-Proxied", "True"),
+            ("X-Lattice-Webhook-Proxied", "on"),
+            ("X-Lattice-Mesh-Peer", "peer-remote"),
+            ("X-Lattice-Mesh-Remote", "True"),
+        ] {
+            let mut h = BTreeMap::new();
+            h.insert(hdr_name.into(), hdr_val.into());
+            let (st, resp) =
+                process_webhook_request(&rt, "sec-none-remote", &h, body, true, false).await;
+            assert_eq!(
+                st, 403,
+                "auth_mode=none MUST reject {hdr_name}: {hdr_val} with 403, got {st} ({resp})"
+            );
+        }
     }
 
     fn encode_base64_test(input: &[u8]) -> String {

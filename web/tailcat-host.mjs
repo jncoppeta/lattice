@@ -80,6 +80,38 @@ export function tailcatKeyPath(keyName = DEFAULT_KEY_NAME) {
 	return path.join(configBase, 'lattice', 'tailcat', `${keyName}.json`)
 }
 
+export function tailcatDesiredStatePath(keyName = DEFAULT_KEY_NAME) {
+	const configBase =
+		process.env.XDG_CONFIG_HOME || path.join(process.env.HOME || os.homedir(), '.config')
+	return path.join(configBase, 'lattice', 'tailcat', `${keyName}.desired.json`)
+}
+
+function readDesiredTailcatState(keyName = state.keyName) {
+	try {
+		const raw = fs.readFileSync(tailcatDesiredStatePath(keyName), 'utf8')
+		const parsed = JSON.parse(raw)
+		return parsed && typeof parsed === 'object' ? parsed : null
+	} catch {
+		return null
+	}
+}
+
+function writeDesiredTailcatState(enabled, { keyName = state.keyName, targetPort = lastTargetPort, mtlsPort = lastMtlsPort } = {}) {
+	try {
+		const p = tailcatDesiredStatePath(keyName)
+		fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 })
+		const tmp = `${p}.${process.pid}.tmp`
+		fs.writeFileSync(
+			tmp,
+			JSON.stringify({ enabled: Boolean(enabled), targetPort, mtlsPort, updatedAt: Date.now() }, null, 2),
+			{ mode: 0o600 }
+		)
+		fs.renameSync(tmp, p)
+	} catch {
+		/* best-effort persistence */
+	}
+}
+
 export function isValidTailcatTarget(raw) {
 	const s = String(raw || '').trim()
 	if (!s || s.length > 512 || s.startsWith('-')) return false
@@ -374,6 +406,7 @@ export async function establishHostTailcat({ targetPort = DEFAULT_PORT, mtlsPort
 				error: null,
 				updatedAt: Date.now()
 			}
+			writeDesiredTailcatState(true, { keyName: state.keyName, targetPort: lastTargetPort, mtlsPort: resolvedMtlsPort })
 			emitStatus()
 
 			child.on('exit', (code, signal) => {
@@ -420,7 +453,23 @@ export async function establishHostTailcat({ targetPort = DEFAULT_PORT, mtlsPort
 	}
 }
 
-export async function disconnectHostTailcat({ removeIdentity = false } = {}) {
+export async function restoreHostTailcatIfEnabled({ targetPort = DEFAULT_PORT, mtlsPort = null } = {}) {
+	const desired = readDesiredTailcatState(state.keyName)
+	if (!desired?.enabled) return null
+	if (!hasSavedKey(state.keyName)) return null
+	try {
+		return await establishHostTailcat({
+			targetPort: targetPort || desired.targetPort || DEFAULT_PORT,
+			mtlsPort: mtlsPort ?? desired.mtlsPort ?? null,
+			regenerate: false
+		})
+	} catch {
+		scheduleAutoReconnect()
+		return getHostTailcatStatus()
+	}
+}
+
+export async function disconnectHostTailcat({ removeIdentity = false, preserveDesired = false } = {}) {
 	intentionallyDisconnected = true
 	generation += 1
 	if (reconnectTimer) {
@@ -428,6 +477,9 @@ export async function disconnectHostTailcat({ removeIdentity = false } = {}) {
 		reconnectTimer = null
 	}
 	reconnectAttempts = 0
+	if (!preserveDesired) {
+		writeDesiredTailcatState(false, { keyName: state.keyName })
+	}
 	if (activeChild) {
 		const prev = activeChild
 		activeChild = null

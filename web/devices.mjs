@@ -568,10 +568,18 @@ export function createDeviceRegistry({
 		}
 	}
 
+	function isHttpsRequest(req) {
+		if (req?.socket?.encrypted) return true
+		if (process.env.LATTICE_TRUST_PROXY !== '1') return false
+		const firstProto = String(req?.headers?.['x-forwarded-proto'] || '')
+			.split(',')[0]
+			.trim()
+			.toLowerCase()
+		return firstProto === 'https'
+	}
+
 	function buildCookieHeader(token, req) {
-		const isHttps =
-			String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase() === 'https' ||
-			Boolean(req?.socket?.encrypted)
+		const isHttps = isHttpsRequest(req)
 		const parts = [
 			`${DEVICE_COOKIE_NAME}=${encodeURIComponent(token)}`,
 			'Path=/',
@@ -584,9 +592,7 @@ export function createDeviceRegistry({
 	}
 
 	function buildClearCookieHeader(req) {
-		const isHttps =
-			String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase() === 'https' ||
-			Boolean(req?.socket?.encrypted)
+		const isHttps = isHttpsRequest(req)
 		const parts = [
 			`${DEVICE_COOKIE_NAME}=`,
 			'Path=/',

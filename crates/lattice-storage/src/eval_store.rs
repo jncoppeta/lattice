@@ -16,6 +16,14 @@ pub const EVAL_DECISION_MODES: &[&str] = &[
     "multi_criteria",
 ];
 
+/// Hard upper bounds on eval datasets and dataset items to prevent embedded Fjall DoS bloat.
+pub const MAX_DATASET_NAME_BYTES: usize = 256;
+pub const MAX_DATASET_DESCRIPTION_BYTES: usize = 8 * 1024;
+pub const MAX_DATASET_SCHEMA_BYTES: usize = 64 * 1024;
+pub const MAX_DATASET_ITEMS_PER_DATASET: usize = 10_000;
+pub const MAX_DATASET_ITEM_FIELD_BYTES: usize = 128 * 1024;
+pub const MAX_DATASET_ITEM_BYTES: usize = 512 * 1024;
+
 pub fn normalize_decision_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "score_0_1" | "score" | "likert" | "numeric" => "score_0_1",
@@ -401,6 +409,17 @@ fn validate_against_optional_schema(
     Ok(())
 }
 
+fn validate_dataset_item_field(value: Option<&str>, field_label: &str) -> Result<(), StorageError> {
+    if let Some(v) = value
+        && v.len() > MAX_DATASET_ITEM_FIELD_BYTES
+    {
+        return Err(StorageError::InvalidInput(format!(
+            "dataset item '{field_label}' exceeds maximum size of {MAX_DATASET_ITEM_FIELD_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 pub fn create_dataset(
     ks_datasets: &Keyspace,
     input: &EvalDatasetCreateInput,
@@ -411,21 +430,43 @@ pub fn create_dataset(
             "dataset name cannot be empty".into(),
         ));
     }
+    if name.len() > MAX_DATASET_NAME_BYTES {
+        return Err(StorageError::InvalidInput(format!(
+            "dataset name exceeds maximum size of {MAX_DATASET_NAME_BYTES} bytes"
+        )));
+    }
+    if input.description.trim().len() > MAX_DATASET_DESCRIPTION_BYTES {
+        return Err(StorageError::InvalidInput(format!(
+            "dataset description exceeds maximum size of {MAX_DATASET_DESCRIPTION_BYTES} bytes"
+        )));
+    }
     if let Some(ref s) = input.input_schema
         && !s.is_null()
-        && !s.is_object()
     {
-        return Err(StorageError::InvalidInput(
-            "input_schema must be a JSON Schema object".into(),
-        ));
+        if !s.is_object() {
+            return Err(StorageError::InvalidInput(
+                "input_schema must be a JSON Schema object".into(),
+            ));
+        }
+        if serde_json::to_vec(s)?.len() > MAX_DATASET_SCHEMA_BYTES {
+            return Err(StorageError::InvalidInput(format!(
+                "input_schema exceeds maximum size of {MAX_DATASET_SCHEMA_BYTES} bytes"
+            )));
+        }
     }
     if let Some(ref s) = input.expected_output_schema
         && !s.is_null()
-        && !s.is_object()
     {
-        return Err(StorageError::InvalidInput(
-            "expected_output_schema must be a JSON Schema object".into(),
-        ));
+        if !s.is_object() {
+            return Err(StorageError::InvalidInput(
+                "expected_output_schema must be a JSON Schema object".into(),
+            ));
+        }
+        if serde_json::to_vec(s)?.len() > MAX_DATASET_SCHEMA_BYTES {
+            return Err(StorageError::InvalidInput(format!(
+                "expected_output_schema exceeds maximum size of {MAX_DATASET_SCHEMA_BYTES} bytes"
+            )));
+        }
     }
     let now = now_rfc3339();
     let ds = EvalDataset {
@@ -501,7 +542,7 @@ pub fn add_dataset_items_versioned(
     let mut seen_batch = existing_keys;
     let next_ver = ds.current_version.saturating_add(1);
     let now = now_rfc3339();
-    let mut created = Vec::with_capacity(items.len());
+    let mut prepared: Vec<(EvalDatasetItem, Vec<u8>)> = Vec::with_capacity(items.len());
     let mut skipped_dupes = 0usize;
 
     for raw in items {
@@ -509,6 +550,20 @@ pub fn add_dataset_items_versioned(
         if inp.is_empty() && raw.actual_output.as_deref().unwrap_or("").trim().is_empty() {
             continue;
         }
+        validate_dataset_item_field(Some(inp), "input")?;
+        validate_dataset_item_field(raw.check.as_deref().map(str::trim), "check")?;
+        validate_dataset_item_field(
+            raw.expected_output.as_deref().map(str::trim),
+            "expected_output",
+        )?;
+        validate_dataset_item_field(
+            raw.actual_output.as_deref().map(str::trim),
+            "actual_output",
+        )?;
+        validate_dataset_item_field(
+            raw.reference_context.as_deref().map(str::trim),
+            "reference_context",
+        )?;
         validate_against_optional_schema(ds.input_schema.as_ref(), Some(inp), "input")?;
         validate_against_optional_schema(
             ds.expected_output_schema.as_ref(),
@@ -537,6 +592,12 @@ pub fn add_dataset_items_versioned(
                 skipped_dupes += 1;
                 continue;
             }
+        }
+
+        if ds.item_count.saturating_add(prepared.len()) >= MAX_DATASET_ITEMS_PER_DATASET {
+            return Err(StorageError::CapacityExceeded(format!(
+                "eval dataset '{dataset_id}' reached maximum capacity of {MAX_DATASET_ITEMS_PER_DATASET} items"
+            )));
         }
 
         let item_id = format!("di_{}", Uuid::now_v7().simple());
@@ -585,9 +646,19 @@ pub fn add_dataset_items_versioned(
             updated_at: now.clone(),
         };
         let encoded = serde_json::to_vec(&rec)?;
-        ks_items.insert(dataset_item_key(dataset_id, &item_id), &encoded)?;
+        if encoded.len() > MAX_DATASET_ITEM_BYTES {
+            return Err(StorageError::InvalidInput(format!(
+                "dataset item exceeds maximum serialized size of {MAX_DATASET_ITEM_BYTES} bytes"
+            )));
+        }
+        prepared.push((rec, encoded));
+    }
+
+    let mut created = Vec::with_capacity(prepared.len());
+    for (rec, encoded) in prepared {
+        ks_items.insert(dataset_item_key(dataset_id, &rec.item_id), &encoded)?;
         ks_versions.insert(
-            dataset_item_version_key(dataset_id, &item_id, next_ver),
+            dataset_item_version_key(dataset_id, &rec.item_id, next_ver),
             &encoded,
         )?;
         created.push(rec);
@@ -620,15 +691,18 @@ pub fn update_dataset_item(
     let mut rec: EvalDatasetItem = serde_json::from_slice(&bytes)?;
     if let Some(ref inp) = patch.input {
         let t = inp.trim();
+        validate_dataset_item_field(Some(t), "input")?;
         validate_against_optional_schema(ds.input_schema.as_ref(), Some(t), "input")?;
         rec.input = t.to_string();
     }
     if let Some(ref chk) = patch.check {
         let t = chk.trim();
+        validate_dataset_item_field(Some(t), "check")?;
         rec.check = if t.is_empty() { None } else { Some(t.to_string()) };
     }
     if let Some(ref exp) = patch.expected_output {
         let t = exp.trim();
+        validate_dataset_item_field(Some(t), "expected_output")?;
         validate_against_optional_schema(
             ds.expected_output_schema.as_ref(),
             Some(t),
@@ -638,10 +712,12 @@ pub fn update_dataset_item(
     }
     if let Some(ref act) = patch.actual_output {
         let t = act.trim();
+        validate_dataset_item_field(Some(t), "actual_output")?;
         rec.actual_output = if t.is_empty() { None } else { Some(t.to_string()) };
     }
     if let Some(ref ctx) = patch.reference_context {
         let t = ctx.trim();
+        validate_dataset_item_field(Some(t), "reference_context")?;
         rec.reference_context = if t.is_empty() { None } else { Some(t.to_string()) };
     }
     if let Some(ref meta) = patch.metadata {
@@ -653,6 +729,11 @@ pub fn update_dataset_item(
     rec.version = next_ver;
     rec.updated_at = now.clone();
     let encoded = serde_json::to_vec(&rec)?;
+    if encoded.len() > MAX_DATASET_ITEM_BYTES {
+        return Err(StorageError::InvalidInput(format!(
+            "dataset item exceeds maximum serialized size of {MAX_DATASET_ITEM_BYTES} bytes"
+        )));
+    }
     ks_items.insert(&key, &encoded)?;
     ks_versions.insert(
         dataset_item_version_key(dataset_id, item_id, next_ver),

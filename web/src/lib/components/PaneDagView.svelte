@@ -370,7 +370,7 @@
 	}
 
 	function focusNode(id: string) {
-		const item = graphLayout.items.find((it) => it.node.id === id);
+		const item = graphLayout?.items?.find((it) => it.node.id === id);
 		if (!item) return;
 		hasManualCamera = true;
 		triggerCameraAnimation(200);

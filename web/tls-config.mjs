@@ -546,10 +546,13 @@ function connectDaemonChannel(kind, runtimeDir, opts = {}) {
 	const tlsDir = opts.tlsDir || disc?.tls_dir || null
 	const material = opts.material || loadTlsMaterial({ tlsDir, role: opts.role || 'ui' })
 
-	// If mtls.json pins the CA fingerprint, verify our loaded CA matches before connecting
+	// If mtls.json pins the CA fingerprint, verify our loaded CA matches before connecting (fail closed if malformed!)
 	if (disc?.ca_fingerprint_sha256) {
 		const expectedCa = normalizeSha256Fingerprint(disc.ca_fingerprint_sha256)
-		if (expectedCa && material.caFingerprintSha256 !== expectedCa) {
+		if (!expectedCa) {
+			throw new Error(`daemon mtls.json contains malformed ca_fingerprint_sha256: ${String(disc.ca_fingerprint_sha256).slice(0, 64)}`)
+		}
+		if (material.caFingerprintSha256 !== expectedCa) {
 			throw new Error(
 				`daemon mtls.json CA fingerprint mismatch: expected ${expectedCa}, loaded ${material.caFingerprintSha256}`
 			)

@@ -38,6 +38,12 @@ use crate::pipeline_transform::{
 
 const MAX_WATCH_FILES: usize = 10_000;
 const MAX_WATCH_HASH_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+const MAX_QUEUE_LOOP_DEPTH: u32 = 8;
+const MAX_SELF_LOOP_REENTRIES: usize = 3;
+const MAX_LOOP_ACTION_FANOUT: usize = 16;
+const MSG_DELIVERY_BATCH_LIMIT: usize = 100;
+const MSG_DELIVERY_SCAN_PAGE_SIZE: usize = 1_000;
+const MSG_DELIVERY_MAX_SCAN_PAGES: usize = 50;
 const DEFAULT_QUEUE_LEASE_MS: u64 = 30_000;
 const MIN_ADAPTER_POLL_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_ADAPTER_POLL_INTERVAL_MS: u64 = 60_000;
@@ -372,26 +378,33 @@ pub fn sanitize_prompt_for_pty(raw: &str) -> String {
 
     let utf8 = String::from_utf8_lossy(&cleaned);
     utf8.chars()
-        .filter(|&c| c == '\n' || c == '\t' || (!c.is_control() && c != '\x1b'))
+        .filter(|&c| {
+            c == '\n'
+                || c == '\t'
+                || (!c.is_control() && c != '\x1b' && c != '\u{2028}' && c != '\u{2029}')
+        })
         .collect()
 }
 
 /// Delivers sanitized untrusted text to a live PTY safely:
+/// - Always re-sanitizes through `sanitize_prompt_for_pty` so control chars/ESC/CSI/OSC
+///   can never slip past a caller.
 /// - When DECSET 2004 bracketed paste is enabled on `target`, sends `sanitized` via
-///   `write_paste` (wrapping in `\x1b[200~...\x1b[201~`; safe because `sanitize_prompt_for_pty`
-///   already stripped all ESC/CSI/OSC/control bytes).
-/// - Otherwise (e.g. raw `sh` without bracketed paste), flattens all `\r`/`\n` to single
-///   spaces so multi-line untrusted text can NEVER execute injected shell commands.
+///   `write_paste` (wrapping in `\x1b[200~...\x1b[201~`).
+/// - Otherwise (e.g. raw `sh` without bracketed paste), flattens all line breaks
+///   (`\r`, `\n`, `\u{0085}`, `\u{2028}`, `\u{2029}`) to single spaces so multi-line
+///   untrusted text can NEVER execute injected shell commands.
 /// Always pauses 15ms before sending a single `\r` submit keypress.
 async fn deliver_sanitized_to_pty(
     pty: &PtyManager,
     target: &str,
     sanitized: &str,
 ) -> Result<usize, lattice_pty::PtyError> {
+    let clean = sanitize_prompt_for_pty(sanitized);
     let payload = if pty.bracketed_paste_enabled(target) {
-        sanitized.to_string()
+        clean
     } else {
-        sanitized.replace(['\r', '\n'], " ")
+        clean.replace(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'], " ")
     };
     let len = payload.len().saturating_add(1);
     pty.write_paste(target, &payload)?;
@@ -524,8 +537,33 @@ fn has_forbidden_component(path: &Path) -> bool {
     })
 }
 
+fn canonical_home_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let trimmed = home.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(canonicalize_data_dir(Path::new(trimmed)))
+}
+
+fn is_forbidden_broad_root(canonical: &Path) -> Option<&'static str> {
+    if canonical == Path::new("/") {
+        return Some("root '/'");
+    }
+    if canonical == Path::new("/home") || canonical == Path::new("/Users") {
+        return Some("users home base directory");
+    }
+    if let Some(home_canon) = canonical_home_dir()
+        && canonical == home_canon
+    {
+        return Some("$HOME directory");
+    }
+    None
+}
+
 /// Validates and canonicalizes a `file_watch` target path against the strict canonical path jail.
-/// Rejects `/`, `/proc`, `/sys`, `/dev`, `/etc`, `/root`, `/.ssh`, `/.gnupg`, `/.aws`, and
+/// Rejects `/`, `$HOME`, `/home`, `/Users`, `/proc`, `/sys`, `/dev`, `/etc`, `/root`, `/.ssh`,
+/// `/.gnupg`, `/.aws`, non-regular/non-dir special files (FIFOs, devices, sockets), and
 /// Lattice's own `data_dir`, `tls_dir`, `tailcat` key dir, and `runtime_dir` (and any subdir inside them).
 pub fn validate_watch_path(raw_path: &str, data_dir: &Path) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
@@ -541,8 +579,11 @@ pub fn validate_watch_path(raw_path: &str, data_dir: &Path) -> Result<PathBuf, S
     let canonical = fs::canonicalize(raw)
         .map_err(|e| format!("watch_path '{trimmed}' cannot be canonicalized: {e}"))?;
 
-    if canonical == Path::new("/") {
-        return Err("watch_path '/' rejected by path jail".into());
+    if let Some(reason) = is_forbidden_broad_root(&canonical) {
+        return Err(format!(
+            "watch_path '{}' rejected by path jail ({reason} cannot be watched)",
+            canonical.display()
+        ));
     }
     for root in FORBIDDEN_WATCH_ROOTS {
         let literal = Path::new(root);
@@ -571,6 +612,14 @@ pub fn validate_watch_path(raw_path: &str, data_dir: &Path) -> Result<PathBuf, S
                 canonical.display()
             ));
         }
+    }
+    let meta = fs::symlink_metadata(&canonical)
+        .map_err(|e| format!("watch_path '{}' cannot be stat'd: {e}", canonical.display()))?;
+    if !meta.is_dir() && !meta.is_file() {
+        return Err(format!(
+            "watch_path '{}' rejected by path jail (must be a regular file or directory, not FIFO/device/socket)",
+            canonical.display()
+        ));
     }
     Ok(canonical)
 }
@@ -671,9 +720,11 @@ fn compute_file_fingerprint(path: &Path, len: u64, mtime_ms: i64) -> Result<File
         let bytes = {
             use std::io::Read;
             use std::os::unix::fs::OpenOptionsExt;
+            // O_NOFOLLOW defeats symlink swaps; O_NONBLOCK prevents blocking forever on FIFOs/devices
+            // before `file.metadata()` verifies `is_file()` via fstat on the opened descriptor.
             let file = fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(path)
                 .map_err(|e| format!("failed to open '{}' with O_NOFOLLOW: {e}", path.display()))?;
             let meta = file
@@ -695,10 +746,22 @@ fn compute_file_fingerprint(path: &Path, len: u64, mtime_ms: i64) -> Result<File
             buf
         };
         #[cfg(not(unix))]
-        let bytes = fs::read(path)
-            .map_err(|e| format!("failed to read '{}' for hashing: {e}", path.display()))?;
+        let bytes = {
+            let meta = fs::symlink_metadata(path)
+                .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!("'{}' is not a regular file", path.display()));
+            }
+            fs::read(path)
+                .map_err(|e| format!("failed to read '{}' for hashing: {e}", path.display()))?
+        };
         Ok(FileFingerprint::Sha256(sha256_hex(&bytes)))
     } else {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("'{}' is not a regular file", path.display()));
+        }
         Ok(FileFingerprint::Meta { len, mtime_ms })
     }
 }
@@ -740,12 +803,21 @@ pub fn scan_watch_paths_with_root_blocking(
     let (glob_res, extra_re) = compile_watch_filters(globs, regex_opt)?;
     let forbidden_dirs = forbidden_lattice_dirs(data_dir);
     let allowed_root_canon = match allowed_root {
-        Some(ar) => Some(fs::canonicalize(ar).map_err(|e| {
-            format!(
-                "watch _allowed_root '{}' cannot be canonicalized: {e}",
-                ar.display()
-            )
-        })?),
+        Some(ar) => {
+            let canon = fs::canonicalize(ar).map_err(|e| {
+                format!(
+                    "watch _allowed_root '{}' cannot be canonicalized: {e}",
+                    ar.display()
+                )
+            })?;
+            if let Some(reason) = is_forbidden_broad_root(&canon) {
+                return Err(format!(
+                    "watch _allowed_root '{}' rejected by path jail ({reason} fallback forbidden)",
+                    canon.display()
+                ));
+            }
+            Some(canon)
+        }
         None => None,
     };
     let multi_root = raw_paths.len() > 1;
@@ -760,6 +832,18 @@ pub fn scan_watch_paths_with_root_blocking(
                 "watch_path '{}' escapes _allowed_root '{}'",
                 canonical.display(),
                 allowed.display()
+            ));
+        }
+        let raw_meta = fs::symlink_metadata(rp.trim())
+            .map_err(|e| format!("watch_path '{rp}' symlink_metadata failed: {e}"))?;
+        if raw_meta.file_type().is_symlink() {
+            return Err(format!(
+                "watch_path '{rp}' rejected by path jail (symlinks are not permitted)"
+            ));
+        }
+        if !raw_meta.is_dir() && !raw_meta.is_file() {
+            return Err(format!(
+                "watch_path '{rp}' rejected by path jail (must be regular file or directory)"
             ));
         }
         validated_roots.push(canonical);
@@ -1068,9 +1152,74 @@ fn render_prompt_text(action: &LoopActionConfig, payload: &Value) -> Result<Stri
         .map_err(|e| ActionError::Fatal(format!("failed to serialize action payload: {e}")))
 }
 
+#[derive(Debug, Clone, Default)]
+struct LoopLineage {
+    depth: u32,
+    chain: Vec<String>,
+}
+
+impl LoopLineage {
+    fn from_job_metadata(meta: &Value) -> Self {
+        let depth = meta
+            .get("_loop_depth")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let chain = meta
+            .get("_loop_chain")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .take(MAX_QUEUE_LOOP_DEPTH as usize + 2)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { depth, chain }
+    }
+
+    fn advance(&self, loop_name: &str) -> Result<Self, ActionError> {
+        let next_depth = self.depth.saturating_add(1);
+        if next_depth > MAX_QUEUE_LOOP_DEPTH {
+            return Err(ActionError::Fatal(format!(
+                "queue loop amplification blocked: hop depth {next_depth} exceeds maximum ({MAX_QUEUE_LOOP_DEPTH}) on loop '{loop_name}'"
+            )));
+        }
+        let self_reentries = self.chain.iter().filter(|n| n.as_str() == loop_name).count();
+        if self_reentries >= MAX_SELF_LOOP_REENTRIES {
+            return Err(ActionError::Fatal(format!(
+                "self-triggering queue loop amplification blocked: loop '{loop_name}' re-entered {self_reentries} times (max {MAX_SELF_LOOP_REENTRIES})"
+            )));
+        }
+        let mut next_chain = self.chain.clone();
+        next_chain.push(loop_name.to_string());
+        Ok(Self {
+            depth: next_depth,
+            chain: next_chain,
+        })
+    }
+
+    fn stamp_metadata(&self, mut meta: Value) -> Value {
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("_loop_depth".to_string(), json!(self.depth));
+            obj.insert("_loop_chain".to_string(), json!(self.chain));
+            meta
+        } else {
+            json!({
+                "meta": meta,
+                "_loop_depth": self.depth,
+                "_loop_chain": self.chain,
+            })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn push_target_queue_ref(
     ctx: &LoopRuntimeContext,
+    loop_name: &str,
+    lineage: &LoopLineage,
+    fanout_count: &mut usize,
     raw_target: &str,
     lane: Option<String>,
     job_type: Option<String>,
@@ -1079,6 +1228,13 @@ async fn push_target_queue_ref(
     idempotency_key: Option<String>,
     metadata: Value,
 ) -> Result<Value, ActionError> {
+    if *fanout_count >= MAX_LOOP_ACTION_FANOUT {
+        return Err(ActionError::Fatal(format!(
+            "queue loop fan-out limit exceeded (max {MAX_LOOP_ACTION_FANOUT} enqueues per execution on loop '{loop_name}')"
+        )));
+    }
+    let next_lineage = lineage.advance(loop_name)?;
+    let stamped_meta = next_lineage.stamp_metadata(metadata);
     let qref = parse_machine_queue_ref(raw_target)
         .map_err(|e| ActionError::Fatal(format!("invalid target_queue '{raw_target}': {e}")))?;
     let input = WorkQueuePushInput {
@@ -1092,7 +1248,7 @@ async fn push_target_queue_ref(
         max_attempts: None,
         idempotency_key,
         origin_machine_id: Some(ctx.machine_id.clone()),
-        metadata,
+        metadata: stamped_meta,
     };
     let is_local = is_local_machine(qref.machine.as_deref(), &ctx.machine_id);
     let outcome = ctx
@@ -1100,6 +1256,7 @@ async fn push_target_queue_ref(
         .push_queue_job(qref.machine.as_deref(), &qref.queue, input, true)
         .await
         .map_err(|e| ActionError::Fatal(format!("queue push to '{raw_target}' failed: {e}")))?;
+    *fanout_count = fanout_count.saturating_add(1);
     if is_local && !outcome.spooled_offline {
         ctx.queue_notify.notify_waiters();
     }
@@ -1108,10 +1265,24 @@ async fn push_target_queue_ref(
 
 async fn forward_remote_enqueues(
     ctx: &LoopRuntimeContext,
+    loop_name: &str,
+    lineage: &LoopLineage,
+    fanout_count: &mut usize,
     intents: &[RemoteEnqueueIntent],
 ) -> Result<u64, ActionError> {
     let mut count = 0u64;
     for intent in intents {
+        if *fanout_count >= MAX_LOOP_ACTION_FANOUT {
+            return Err(ActionError::Fatal(format!(
+                "queue loop fan-out limit exceeded (max {MAX_LOOP_ACTION_FANOUT} enqueues per execution on loop '{loop_name}')"
+            )));
+        }
+        let next_lineage = lineage.advance(loop_name)?;
+        let stamped_meta = next_lineage.stamp_metadata(json!({
+            "rule_name": intent.rule_name,
+            "agent_target": intent.agent_target,
+            "bundle_id": intent.bundle_id,
+        }));
         let input = WorkQueuePushInput {
             queue: intent.queue.clone(),
             lane: intent.lane.clone(),
@@ -1123,11 +1294,7 @@ async fn forward_remote_enqueues(
             max_attempts: None,
             idempotency_key: intent.idempotency_key.clone(),
             origin_machine_id: Some(ctx.machine_id.clone()),
-            metadata: json!({
-                "rule_name": intent.rule_name,
-                "agent_target": intent.agent_target,
-                "bundle_id": intent.bundle_id,
-            }),
+            metadata: stamped_meta,
         };
         ctx.federation
             .push_queue_job(Some(&intent.machine), &intent.queue, input, true)
@@ -1138,6 +1305,7 @@ async fn forward_remote_enqueues(
                     intent.machine, intent.queue
                 ))
             })?;
+        *fanout_count = fanout_count.saturating_add(1);
         count += 1;
     }
     Ok(count)
@@ -1172,7 +1340,44 @@ pub async fn execute_loop_action(
     msg_notify: Option<&Arc<Notify>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<ActionExecutionOutcome, ActionError> {
+    execute_loop_action_with_lineage(
+        ctx,
+        cfg,
+        payload,
+        default_idempotency_key,
+        msg_notify,
+        shutdown_rx,
+        &LoopLineage::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_loop_action_with_lineage(
+    ctx: &LoopRuntimeContext,
+    cfg: &NativeLoopConfig,
+    payload: Value,
+    default_idempotency_key: Option<&str>,
+    msg_notify: Option<&Arc<Notify>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    lineage: &LoopLineage,
+) -> Result<ActionExecutionOutcome, ActionError> {
     let action = &cfg.action;
+    let is_adapter_owned = cfg
+        .owner_seat_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let msg_from_seat = if is_adapter_owned {
+        cfg.owner_seat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("loop:{}", cfg.name))
+    } else {
+        format!("loop:{}", cfg.name)
+    };
+    let mut fanout_count = 0usize;
     let payload = if let Some(ref spec) = action.transform {
         apply_transform(spec, &payload)
             .map_err(|e| ActionError::Fatal(format!("action.transform failed: {e}")))?
@@ -1230,6 +1435,9 @@ pub async fn execute_loop_action(
                     };
                     let pushed = push_target_queue_ref(
                         ctx,
+                        &cfg.name,
+                        lineage,
+                        &mut fanout_count,
                         &full_ref,
                         m.target_lane.clone().or_else(|| default_action_lane.clone()),
                         m.job_type.clone().or_else(|| action.job_type.clone()),
@@ -1254,7 +1462,14 @@ pub async fn execute_loop_action(
                     let res = invoke_api_adapter(ctx.store.clone(), req)
                         .await
                         .map_err(ActionError::Fatal)?;
-                    let remote_n = forward_remote_enqueues(ctx, &res.remote_enqueues).await?;
+                    let remote_n = forward_remote_enqueues(
+                        ctx,
+                        &cfg.name,
+                        lineage,
+                        &mut fanout_count,
+                        &res.remote_enqueues,
+                    )
+                    .await?;
                     if res.enqueued_count > 0 {
                         ctx.queue_notify.notify_waiters();
                     }
@@ -1268,7 +1483,7 @@ pub async fn execute_loop_action(
                 } else if let Some(ref target) = m.agent_target {
                     let text = serde_json::to_string(&m.payload).unwrap_or_default();
                     let enq_in = AgentMessageEnqueueInput {
-                        from_seat: format!("loop:{}", cfg.name),
+                        from_seat: msg_from_seat.clone(),
                         to_machine: action.agent_machine.clone(),
                         to_target: target.clone(),
                         deliver_when_idle: action.deliver_when_idle,
@@ -1278,7 +1493,8 @@ pub async fn execute_loop_action(
                         payload: m.payload.clone(),
                         ..Default::default()
                     };
-                    let msg_res = dispatch_agent_message(ctx, &enq_in, msg_notify).await?;
+                    let msg_res =
+                        dispatch_agent_message(ctx, &enq_in, is_adapter_owned, msg_notify).await?;
                     match_summaries.push(json!({
                         "rule": m.rule_name,
                         "agent_target": target,
@@ -1327,6 +1543,9 @@ pub async fn execute_loop_action(
             )?;
             let pushed = push_target_queue_ref(
                 ctx,
+                &cfg.name,
+                lineage,
+                &mut fanout_count,
                 target_queue,
                 default_action_lane.clone(),
                 action.job_type.clone(),
@@ -1385,7 +1604,14 @@ pub async fn execute_loop_action(
             if res.enqueued_count > 0 {
                 ctx.queue_notify.notify_waiters();
             }
-            jobs_enqueued += forward_remote_enqueues(ctx, &res.remote_enqueues).await?;
+            jobs_enqueued += forward_remote_enqueues(
+                ctx,
+                &cfg.name,
+                lineage,
+                &mut fanout_count,
+                &res.remote_enqueues,
+            )
+            .await?;
 
             let output_queue = action
                 .extra
@@ -1403,6 +1629,9 @@ pub async fn execute_loop_action(
                 )?;
                 let pushed = push_target_queue_ref(
                     ctx,
+                    &cfg.name,
+                    lineage,
+                    &mut fanout_count,
                     oq,
                     default_action_lane.clone(),
                     action.job_type.clone().or_else(|| Some("adapter.output".into())),
@@ -1455,6 +1684,7 @@ pub async fn execute_loop_action(
                     prompt,
                     payload,
                     default_idempotency_key,
+                    lineage,
                 )
                 .await;
             }
@@ -1480,7 +1710,7 @@ pub async fn execute_loop_action(
                     .send_remote_agent_message(
                         remote_machine,
                         json!({
-                            "from_seat": format!("loop:{}", cfg.name),
+                            "from_seat": msg_from_seat,
                             "to_target": target,
                             "text": prompt,
                             "payload": payload,
@@ -1584,19 +1814,44 @@ pub async fn execute_loop_action(
                     prompt,
                     payload,
                     default_idempotency_key,
+                    lineage,
                 )
                 .await;
             }
 
-            let target = action
-                .agent_target
-                .as_deref()
-                .or_else(|| payload.get("to_target").and_then(|v| v.as_str()))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ActionError::Fatal("agent_message action requires action.agent_target".into())
-                })?;
+            let target = if is_adapter_owned {
+                if payload
+                    .get("to_target")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(ActionError::Fatal(
+                        "FORBIDDEN_SCOPE: adapter-owned loop cannot override agent_message target via payload.to_target"
+                            .into(),
+                    ));
+                }
+                action
+                    .agent_target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ActionError::Fatal(
+                            "FORBIDDEN_SCOPE: adapter-owned agent_message loop requires static action.agent_target"
+                                .into(),
+                        )
+                    })?
+            } else {
+                action
+                    .agent_target
+                    .as_deref()
+                    .or_else(|| payload.get("to_target").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ActionError::Fatal("agent_message action requires action.agent_target".into())
+                    })?
+            };
             let text = render_prompt_text(action, &payload)?;
             let idem = render_optional_idempotency(
                 action.idempotency_template.as_deref(),
@@ -1604,7 +1859,7 @@ pub async fn execute_loop_action(
                 default_idempotency_key,
             )?;
             let enq_in = AgentMessageEnqueueInput {
-                from_seat: format!("loop:{}", cfg.name),
+                from_seat: msg_from_seat,
                 to_machine: action.agent_machine.clone(),
                 to_target: target.to_string(),
                 priority: action.priority,
@@ -1615,7 +1870,7 @@ pub async fn execute_loop_action(
                 payload,
                 ..Default::default()
             };
-            let res = dispatch_agent_message(ctx, &enq_in, msg_notify).await?;
+            let res = dispatch_agent_message(ctx, &enq_in, is_adapter_owned, msg_notify).await?;
             Ok(ActionExecutionOutcome {
                 result: json!({ "action": "agent_message", "message": res }),
                 items_out: 1,
@@ -1657,6 +1912,7 @@ async fn execute_headless_agent_action(
     prompt: String,
     input_payload: Value,
     default_idempotency_key: Option<&str>,
+    lineage: &LoopLineage,
 ) -> Result<ActionExecutionOutcome, ActionError> {
     let action = &cfg.action;
     let model = action
@@ -1780,8 +2036,12 @@ async fn execute_headless_agent_action(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        let mut fanout_count = 0usize;
         let pushed = push_target_queue_ref(
             ctx,
+            &cfg.name,
+            lineage,
+            &mut fanout_count,
             oq,
             default_action_lane,
             action
@@ -1814,6 +2074,7 @@ async fn execute_headless_agent_action(
 async fn dispatch_agent_message(
     ctx: &LoopRuntimeContext,
     input: &AgentMessageEnqueueInput,
+    enforce_limit: bool,
     msg_notify: Option<&Arc<Notify>>,
 ) -> Result<Value, ActionError> {
     if !is_local_machine(input.to_machine.as_deref(), &ctx.machine_id) {
@@ -1833,7 +2094,7 @@ async fn dispatch_agent_message(
 
     let (msg, deduplicated) = {
         let mut st = ctx.store.lock().unwrap();
-        st.enqueue_agent_message(input, false)
+        st.enqueue_agent_message(input, enforce_limit)
             .map_err(|e| ActionError::Fatal(format!("enqueue_agent_message failed: {e}")))?
     };
     if let Some(n) = msg_notify {
@@ -2158,14 +2419,16 @@ async fn process_single_queue_job(
         } else {
             job.payload.clone()
         };
-        // 3. Execute action (or conditional routes)
-        let outcome = execute_loop_action(
+        // 3. Execute action (or conditional routes) with queue loop amplification lineage
+        let lineage = LoopLineage::from_job_metadata(&job.metadata);
+        let outcome = execute_loop_action_with_lineage(
             &ctx,
             &cfg,
             transformed,
             Some(&format!("job:{}", job.job_id)),
             Some(&msg_notify),
             &mut action_shutdown,
+            &lineage,
         )
         .await?;
         Ok(JobProcessOutcome::Completed(outcome))
@@ -2625,9 +2888,17 @@ async fn execute_adapter_poll_tick(
         if res.enqueued_count > 0 {
             ctx.queue_notify.notify_waiters();
         }
-        remote_enqueued = forward_remote_enqueues(ctx, &res.remote_enqueues)
-            .await
-            .map_err(|e| e.message().to_string())?;
+        let mut remote_fanout = 0usize;
+        let empty_lineage = LoopLineage::default();
+        remote_enqueued = forward_remote_enqueues(
+            ctx,
+            &cfg.name,
+            &empty_lineage,
+            &mut remote_fanout,
+            &res.remote_enqueues,
+        )
+        .await
+        .map_err(|e| e.message().to_string())?;
 
         // If loop also defines a non-noop explicit action and response wasn't 304 Not Modified
         let action_kind = resolve_action_kind(&cfg.action);
@@ -3378,29 +3649,114 @@ async fn run_agent_watch_worker(
 
 // ── 9. Background Services: Durable Message Delivery, Outbox Drain, Maintenance ─
 
+fn is_control_seat_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix.trim().to_ascii_lowercase().as_str(),
+        "orchestrator"
+            | "loop"
+            | "watch"
+            | "control"
+            | "cli"
+            | "web"
+            | "daemon"
+            | "system"
+            | "admin"
+            | "mesh"
+    )
+}
+
+fn resolve_adapter_seat_run_id(st: &Storage, seat_id: &str) -> Option<String> {
+    let trimmed = seat_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seat) = st.get_seat(trimmed)
+        && let Some(rid) = seat["run_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(rid.to_string());
+    }
+    if let Some(loop_name) = trimmed
+        .strip_prefix("loop:")
+        .or_else(|| trimmed.strip_prefix("watch:"))
+        && let Ok(cfg) = st.get_native_loop(loop_name)
+        && let Some(ref owner) = cfg.owner_seat_id
+    {
+        return resolve_adapter_seat_run_id(st, owner);
+    }
+    if let Some((prefix, _rest)) = trimmed.split_once(':')
+        && !prefix.is_empty()
+        && !is_control_seat_prefix(prefix)
+    {
+        return Some(prefix.to_string());
+    }
+    None
+}
+
+fn is_cross_run_adapter_message(st: &Storage, from_seat: &str, to_target: &str) -> bool {
+    let from_trimmed = from_seat.trim();
+    let to_trimmed = to_target.trim();
+    if let Some(from_run) = resolve_adapter_seat_run_id(st, from_trimmed) {
+        let to_run = resolve_adapter_seat_run_id(st, to_trimmed);
+        return to_run.as_deref() != Some(from_run.as_str());
+    }
+    // Adapter-owned loop whose owner_seat_id has no run_id: still never inject into a foreign seat PTY.
+    if let Some(loop_name) = from_trimmed
+        .strip_prefix("loop:")
+        .or_else(|| from_trimmed.strip_prefix("watch:"))
+        && let Ok(cfg) = st.get_native_loop(loop_name)
+        && let Some(ref owner) = cfg.owner_seat_id
+        && !owner.trim().is_empty()
+    {
+        return owner.trim() != to_trimmed;
+    }
+    false
+}
+
 async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize {
     let now_ms = now_epoch_ms();
+    // Scan pending messages across pages and skip delayed/expired rows BEFORE applying the
+    // batch limit so a backlog of delayed messages can NEVER starve ready messages!
     let ready: Vec<QueuedAgentMessage> = {
         let st = ctx.store.lock().unwrap();
-        match st.list_agent_messages(None, None, None, Some("pending"), 0, 100) {
-            Ok((rows, _)) => {
-                let mut due: Vec<QueuedAgentMessage> = rows
-                    .into_iter()
-                    .filter(|m| {
-                        m.next_attempt_at_ms <= now_ms
+        let mut due: Vec<QueuedAgentMessage> = Vec::new();
+        let mut offset = 0usize;
+        for _ in 0..MSG_DELIVERY_MAX_SCAN_PAGES {
+            match st.list_agent_messages(
+                None,
+                None,
+                None,
+                Some("pending"),
+                offset,
+                MSG_DELIVERY_SCAN_PAGE_SIZE,
+            ) {
+                Ok((rows, total)) => {
+                    let page_len = rows.len();
+                    for m in rows {
+                        if m.next_attempt_at_ms <= now_ms
                             && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
-                    })
-                    .collect();
-                due.sort_by(|a, b| {
-                    b.priority
-                        .cmp(&a.priority)
-                        .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
-                        .then_with(|| a.msg_id.cmp(&b.msg_id))
-                });
-                due
+                        {
+                            due.push(m);
+                        }
+                    }
+                    offset = offset.saturating_add(page_len);
+                    if page_len == 0 || offset >= total {
+                        break;
+                    }
+                }
+                Err(_) => return 0,
             }
-            Err(_) => return 0,
         }
+        due.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                .then_with(|| a.msg_id.cmp(&b.msg_id))
+        });
+        due.truncate(MSG_DELIVERY_BATCH_LIMIT);
+        due
     };
 
     let mut delivered_count = 0usize;
@@ -3456,8 +3812,13 @@ async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize 
         if !ctx.pty.is_alive(&msg.to_target) {
             continue;
         }
-        // Mesh RBAC anti-bypass: remotely-originated messages MUST NOT inject keystrokes/Enter
-        // into live local PTYs when `panes_input=off` (leave safely in recipient inbox instead).
+        // Mesh RBAC & cross-run adapter isolation:
+        // 1. Remotely-originated messages MUST NOT inject into live local PTYs when
+        //    `panes_input=off`, AND MUST NOT blindly execute raw shell commands when the
+        //    target PTY has not enabled DECSET 2004 bracketed paste.
+        // 2. Adapter-originated messages targeting a different run (or non-run seat like
+        //    orchestrator/user shell) MUST NEVER inject keystrokes into the target PTY
+        //    (leave safely in the recipient's durable inbox instead).
         if msg.remote_origin {
             let allow_remote_pty_input = ctx
                 .store
@@ -3466,9 +3827,17 @@ async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize 
                 .and_then(|st| st.get_mesh_policy().ok())
                 .map(|p| p.panes_input)
                 .unwrap_or(false);
-            if !allow_remote_pty_input {
+            if !allow_remote_pty_input || !ctx.pty.bracketed_paste_enabled(&msg.to_target) {
                 continue;
             }
+        }
+        let cross_run_adapter = ctx
+            .store
+            .lock()
+            .ok()
+            .is_some_and(|st| is_cross_run_adapter_message(&st, &msg.from_seat, &msg.to_target));
+        if cross_run_adapter {
+            continue;
         }
         if msg.deliver_when_idle {
             let grace_ms = msg
@@ -3590,12 +3959,26 @@ async fn run_store_maintenance_loop(
         if *shutdown_rx.borrow() {
             break;
         }
-        let mut st_handle = { ctx.store.lock().unwrap().concurrent_handle() };
+        // Always acquire `ctx.store.lock()` (never lock-free `concurrent_handle()`) so
+        // maintenance sweeps serialize cleanly with concurrent `ack`/`heartbeat`/`nack` writes.
+        let store = ctx.store.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let _ = st_handle.maintain_work_queues();
-            let _ = st_handle.maintain_agent_messages();
-            let _ = st_handle.prune_webhook_nonces();
-            let _ = st_handle.prune_loop_run_logs();
+            {
+                let mut st = store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = st.maintain_work_queues();
+            }
+            {
+                let mut st = store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = st.maintain_agent_messages();
+            }
+            {
+                let mut st = store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = st.prune_webhook_nonces();
+            }
+            {
+                let mut st = store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = st.prune_loop_run_logs();
+            }
         })
         .await;
         if res.is_ok() {
@@ -4978,6 +5361,321 @@ mod tests {
                 fp_err.contains("O_NOFOLLOW"),
                 "expected O_NOFOLLOW failure on symlink, got: {fp_err}"
             );
+
+            // 4. FIFO special file MUST be rejected immediately without blocking!
+            let fifo_path = allowed_root.join("trap.fifo");
+            let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let fifo_err = compute_file_fingerprint(&fifo_path, 0, 0).unwrap_err();
+            assert!(
+                fifo_err.contains("not a regular file"),
+                "expected FIFO rejection, got: {fifo_err}"
+            );
+            let watch_fifo_err = validate_watch_path(fifo_path.to_str().unwrap(), &ctx.data_dir)
+                .unwrap_err();
+            assert!(
+                watch_fifo_err.contains("FIFO/device/socket"),
+                "expected watch_path FIFO rejection, got: {watch_fifo_err}"
+            );
         }
+
+        // 5. $HOME itself MUST be rejected as watch_path and as _allowed_root fallback!
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+            && Path::new(&home).exists()
+        {
+            assert!(
+                validate_watch_path(&home, &ctx.data_dir).is_err(),
+                "expected $HOME to be rejected by validate_watch_path"
+            );
+            let home_root_err = scan_watch_paths_with_root_blocking(
+                &[allowed_root.display().to_string()],
+                false,
+                &[],
+                None,
+                &ctx.data_dir,
+                Some(Path::new(&home)),
+            )
+            .unwrap_err();
+            assert!(
+                home_root_err.contains("$HOME"),
+                "expected $HOME _allowed_root rejection, got: {home_root_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_message_delivery_avoids_head_of_line_starvation_from_delayed_messages() {
+        let (_tmp, ctx) = make_test_ctx();
+        let seat_id = "seat-ready-target";
+        ctx.pty.ensure_virtual_screen(seat_id, 80, 24);
+
+        // Enqueue 1 ready message first (older)
+        let (ready_msg, _) = ctx
+            .store
+            .lock()
+            .unwrap()
+            .enqueue_agent_message(
+                &AgentMessageEnqueueInput {
+                    from_seat: "orchestrator".into(),
+                    to_target: seat_id.into(),
+                    deliver_when_idle: false,
+                    text: "ready now".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+
+        // Enqueue 120 newer delayed messages (> batch limit of 100!)
+        {
+            let mut st = ctx.store.lock().unwrap();
+            for i in 0..120 {
+                st.enqueue_agent_message(
+                    &AgentMessageEnqueueInput {
+                        from_seat: "orchestrator".into(),
+                        to_target: seat_id.into(),
+                        delay_ms: Some(300_000),
+                        text: format!("delayed-{i}"),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            }
+        }
+
+        let delivered = deliver_pending_agent_messages_once(&ctx).await;
+        assert_eq!(delivered, 1, "ready message must not be starved by 120 delayed messages");
+        let after = ctx
+            .store
+            .lock()
+            .unwrap()
+            .get_agent_message(&ready_msg.msg_id)
+            .unwrap();
+        assert_eq!(after.status, "acked");
+    }
+
+    #[tokio::test]
+    async fn adapter_owned_loop_rejects_dynamic_to_target_and_blocks_cross_run_or_remote_raw_shell_pty()
+    {
+        let (_tmp, ctx) = make_test_ctx();
+
+        // 1. Adapter-owned agent_message loop MUST reject dynamic payload.to_target override!
+        let cfg = ctx
+            .store
+            .lock()
+            .unwrap()
+            .upsert_native_loop(&NativeLoopUpsertInput {
+                name: "adapter-msg-loop".into(),
+                kind: "queue_consumer".into(),
+                owner_seat_id: Some("run_alpha:planner".into()),
+                source: LoopSourceConfig {
+                    queue: Some("run_alpha_q".into()),
+                    ..Default::default()
+                },
+                action: LoopActionConfig {
+                    kind: Some("agent_message".into()),
+                    agent_target: Some("run_alpha:coder".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (_tx, mut rx) = watch::channel(false);
+        let override_err = execute_loop_action(
+            &ctx,
+            &cfg,
+            json!({ "to_target": "orchestrator:main", "text": "hijack" }),
+            None,
+            None,
+            &mut rx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            override_err.message().contains("payload.to_target"),
+            "expected dynamic to_target override rejection, got: {}",
+            override_err.message()
+        );
+
+        // 2. Cross-run adapter message MUST NOT inject into target PTY (stays pending in inbox)
+        ctx.pty.ensure_virtual_screen("run_beta:coder", 80, 24);
+        ctx.pty.ensure_virtual_screen("raw-remote-sh", 80, 24);
+        let (cross_msg, _) = ctx
+            .store
+            .lock()
+            .unwrap()
+            .enqueue_agent_message(
+                &AgentMessageEnqueueInput {
+                    from_seat: "run_alpha:planner".into(),
+                    to_target: "run_beta:coder".into(),
+                    deliver_when_idle: false,
+                    text: "cross-run command".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+
+        // 3. Remote-origin message to raw shell (no bracketed paste) MUST NOT execute even if panes_input=true
+        {
+            let st = ctx.store.lock().unwrap();
+            let mut pol = st.get_mesh_policy().unwrap();
+            pol.panes_input = true;
+            st.set_mesh_policy(&pol).unwrap();
+        }
+        let (rem_msg, _) = ctx
+            .store
+            .lock()
+            .unwrap()
+            .enqueue_agent_message_with_origin(
+                &AgentMessageEnqueueInput {
+                    from_seat: "remote-peer".into(),
+                    to_target: "raw-remote-sh".into(),
+                    deliver_when_idle: false,
+                    text: "rm -rf /".into(),
+                    ..Default::default()
+                },
+                false,
+                true,
+            )
+            .unwrap();
+
+        let delivered = deliver_pending_agent_messages_once(&ctx).await;
+        assert_eq!(delivered, 0);
+        assert_eq!(
+            ctx.store
+                .lock()
+                .unwrap()
+                .get_agent_message(&cross_msg.msg_id)
+                .unwrap()
+                .status,
+            "pending"
+        );
+        assert_eq!(
+            ctx.store
+                .lock()
+                .unwrap()
+                .get_agent_message(&rem_msg.msg_id)
+                .unwrap()
+                .status,
+            "pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_loop_amplification_depth_and_fanout_are_bounded() {
+        let (_tmp, ctx) = make_test_ctx();
+        let cfg = ctx
+            .store
+            .lock()
+            .unwrap()
+            .upsert_native_loop(&NativeLoopUpsertInput {
+                name: "self-amp".into(),
+                kind: "queue_consumer".into(),
+                source: LoopSourceConfig {
+                    queue: Some("amp-q".into()),
+                    ..Default::default()
+                },
+                action: LoopActionConfig {
+                    kind: Some("queue_push".into()),
+                    target_queue: Some("amp-q".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Depth already at MAX_QUEUE_LOOP_DEPTH MUST be blocked
+        let deep_lineage = LoopLineage::from_job_metadata(&json!({
+            "_loop_depth": MAX_QUEUE_LOOP_DEPTH,
+            "_loop_chain": ["a", "b", "c", "d", "e", "f", "g", "h"]
+        }));
+        let (_tx, mut rx) = watch::channel(false);
+        let depth_err = execute_loop_action_with_lineage(
+            &ctx,
+            &cfg,
+            json!({ "x": 1 }),
+            None,
+            None,
+            &mut rx,
+            &deep_lineage,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            depth_err.message().contains("hop depth"),
+            "expected depth amplification block, got: {}",
+            depth_err.message()
+        );
+
+        // Self-reentry >= MAX_SELF_LOOP_REENTRIES MUST be blocked even at lower total depth
+        let self_lineage = LoopLineage::from_job_metadata(&json!({
+            "_loop_depth": MAX_SELF_LOOP_REENTRIES,
+            "_loop_chain": ["self-amp", "self-amp", "self-amp"]
+        }));
+        let self_err = execute_loop_action_with_lineage(
+            &ctx,
+            &cfg,
+            json!({ "x": 1 }),
+            None,
+            None,
+            &mut rx,
+            &self_lineage,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            self_err.message().contains("self-triggering"),
+            "expected self-loop amplification block, got: {}",
+            self_err.message()
+        );
+
+        // Fan-out > MAX_LOOP_ACTION_FANOUT routes MUST be blocked
+        let routes: Vec<RouteRule> = (0..=MAX_LOOP_ACTION_FANOUT)
+            .map(|i| RouteRule {
+                name: format!("r-{i}"),
+                when: None,
+                target_queue: Some("fanout-q".into()),
+                ..Default::default()
+            })
+            .collect();
+        let fan_cfg = ctx
+            .store
+            .lock()
+            .unwrap()
+            .upsert_native_loop(&NativeLoopUpsertInput {
+                name: "fanout-amp".into(),
+                kind: "queue_consumer".into(),
+                source: LoopSourceConfig {
+                    queue: Some("in-q".into()),
+                    ..Default::default()
+                },
+                action: LoopActionConfig {
+                    kind: Some("route".into()),
+                    route_match_mode: RouteMatchMode::All,
+                    routes,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let fan_err = execute_loop_action(
+            &ctx,
+            &fan_cfg,
+            json!({ "k": "v" }),
+            None,
+            None,
+            &mut rx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            fan_err.message().contains("fan-out limit"),
+            "expected fan-out limit block, got: {}",
+            fan_err.message()
+        );
     }
 }

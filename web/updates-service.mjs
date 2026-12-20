@@ -849,18 +849,27 @@ export function createUpdatesService({
 		return { ok: true, status: 202, install: { ...installState } }
 	}
 
+	let installPreparing = false
+
 	async function install({ target = 'web' } = {}) {
-		if (installState.active) {
+		if (installPreparing || installState.active) {
 			return {
 				ok: false,
 				status: 409,
-				error: `Update already in progress (${installState.phase}).`,
+				error: `Update already in progress (${installState.phase || 'starting'}).`,
 				install: { ...installState }
 			}
 		}
-		if (target === 'cli') return runCliAutoUpdate()
-		if (target === 'web') return runWebAutoUpdate()
-		return { ok: false, status: 400, error: `Unknown update target: ${target}` }
+		if (target !== 'cli' && target !== 'web') {
+			return { ok: false, status: 400, error: `Unknown update target: ${target}` }
+		}
+		installPreparing = true
+		try {
+			if (target === 'cli') return await runCliAutoUpdate()
+			return await runWebAutoUpdate()
+		} finally {
+			installPreparing = false
+		}
 	}
 
 	// Prime once in background on startup (non-blocking) so initial badge & "just updated" notice are ready immediately

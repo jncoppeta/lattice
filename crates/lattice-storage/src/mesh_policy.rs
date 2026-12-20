@@ -419,6 +419,8 @@ impl MeshRbacPolicy {
                 | "settings.get"
                 | "settings.update"
                 | "settings.set"
+                | "memory.add"
+                | "memory.pin"
                 | "memory.delete"
                 | "memory.prune"
                 | "memory.maintain"
@@ -447,6 +449,9 @@ impl MeshRbacPolicy {
                 | "eval.job.delete"
                 | "eval.template.create"
                 | "eval.dataset.delete"
+                | "eval.dataset.item.delete"
+                | "eval.dataset.item.archive"
+                | "eval.dataset.item.update"
                 | "eval.score.delete"
                 | "eval.score_config.archive"
                 | "eval.flag.delete"
@@ -1528,6 +1533,8 @@ mod tests {
         // Newly hardened always-forbidden remote RPCs
         for m in [
             "settings.get",
+            "memory.add",
+            "memory.pin",
             "memory.delete",
             "memory.prune",
             "memory.maintain",
@@ -1536,6 +1543,9 @@ mod tests {
             "eval.job.delete",
             "eval.template.create",
             "eval.dataset.delete",
+            "eval.dataset.item.delete",
+            "eval.dataset.item.archive",
+            "eval.dataset.item.update",
             "eval.score.delete",
             "eval.score_config.archive",
             "eval.flag.delete",

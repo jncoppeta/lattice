@@ -77,7 +77,7 @@ AGENTS, DAGS, WATCHES & FILES (add --json for structured agent output):
   lattice flow apply | list | get | delete          One-shot declarative YAML/JSON automation flow compiler
   lattice msg send | inbox | ack | reply | list     Durable queued agent-to-agent messaging (local & multi-machine)
   lattice tls init | issue | enable | rotate        Zero-CVE pure-Rust TLS 1.3 mTLS PKI & zero-downtime cert rotation
-  lattice policy list | set <feat> on|off | reset   Local-only Mesh RBAC boolean exposure toggles (14 features)
+  lattice policy list | set <feat> on|off | reset   Local-only Mesh RBAC boolean exposure toggles (16 features)
   lattice orchestrator harnesses | switch <h>       Inspect or switch Orchestrator Seat harness
   lattice doctor [--json]                           Full health check (daemon, mTLS, webhooks, Tailcat, harnesses)
 
@@ -3471,13 +3471,13 @@ enum ApiAdapterAction {
         /// Protobuf field tag mapping (`tag=name`, repeatable, e.g. `--proto-field 1=id --proto-field 2=title`)
         #[arg(long = "proto-field")]
         proto_fields: Vec<String>,
-        /// JSON pagination configuration (mode, cursor_path, param_name, max_pages, etc.)
+        /// JSON pagination configuration (mode, next_cursor_path, cursor_param, max_pages, ...)
         #[arg(long)]
         pagination_json: Option<String>,
         /// JSON retry/backoff policy (max_retries, base_delay_ms, max_delay_ms, retry_on_status)
         #[arg(long)]
         retry_json: Option<String>,
-        /// JSON redirect policy (mode, max_redirects, allow_cross_origin_auth)
+        /// JSON redirect policy (follow_redirects, max_redirects, same_origin_only)
         #[arg(long)]
         redirect_json: Option<String>,
         /// Declarative JSON filter expression applied to extracted items
@@ -5005,7 +5005,7 @@ fn format_agent_roster_human(out: &Value) {
 }
 
 fn print_agent_result(resp: &Value, json_mode: bool, kind: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(err) = resp.get("error") {
+    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
         let msg = err
             .get("message")
             .and_then(|m| m.as_str())
@@ -6639,6 +6639,15 @@ fn try_run_fast_bus_command(
                         } else {
                             port.clone()
                         };
+                        if !host::is_host_child() {
+                            let _ = lattice_daemon::updater::record_standalone_tailcat_state(
+                                &bind.runtime_dir,
+                                key,
+                                key_file.as_deref(),
+                                &port,
+                                true,
+                            );
+                        }
                         lattice_tailcat::serve(&resolved_path, effective_regen, &effective_port)
                             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     } else {
@@ -7373,7 +7382,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Bundle {
             action: BundleAction::Validate { file },
@@ -7402,7 +7411,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         Commands::InitExamples => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = client.call("registry.register_examples", json!({})).await?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Ask { target_or_request: request, .. } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
@@ -7425,17 +7434,17 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 }
                 return Ok(());
             }
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Ping => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = client.call("system.ping", json!({})).await?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Info => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = client.call("system.info", json!({})).await?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Bundle { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
@@ -7604,7 +7613,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 BundleAction::GetDefault => client.call("registry.get_default", json!({})).await?,
                 BundleAction::Validate { .. } => unreachable!(),
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Run { action } => {
             let mut client = if matches!(
@@ -7741,7 +7750,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Seat {
             action:
@@ -7779,7 +7788,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     std::time::Duration::from_secs(300),
                 )
                 .await?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Seat { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
@@ -7841,7 +7850,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 }
                 SeatAction::Delegate { .. } => unreachable!(),
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Escalation { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
@@ -7869,7 +7878,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Approval { action } => {
             let mut client = connect_cli_or_seat(&runtime_dir).await?;
@@ -7922,7 +7931,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Trace { action } => match action {
             TraceAction::List {
@@ -7953,12 +7962,12 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                print_rpc_response(&resp)?;
             }
             TraceAction::Status => {
                 let mut client = connect_cli_or_seat(&runtime_dir).await?;
                 let resp = client.call("trace.status", json!({})).await?;
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                print_rpc_response(&resp)?;
             }
             TraceAction::Ingest {
                 harness,
@@ -7999,7 +8008,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     && let Ok(resp) = client.call("trace.ingest", params).await
                     && std::io::IsTerminal::is_terminal(&std::io::stdout())
                 {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 } else if harness.eq_ignore_ascii_case("agy")
                     && !std::io::IsTerminal::is_terminal(&std::io::stdout())
                 {
@@ -8100,7 +8109,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "retention_days": days, "max_spans": max_spans, "all": all }),
                     )
                     .await?;
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                print_rpc_response(&resp)?;
             }
             TraceAction::Forward {
                 preset,
@@ -8130,7 +8139,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 } else {
                     client.call("settings.update", Value::Object(patch)).await?
                 };
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                print_rpc_response(&resp)?;
             }
         },
         Commands::Metrics { bundle, run } => {
@@ -8142,7 +8151,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 )
                 .await?;
             if resp.get("result").is_some() {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                print_rpc_response(&resp)?;
             } else {
                 // Backward-compatible fallback if daemon is older than metrics.summary
                 let tr = client
@@ -8260,7 +8269,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Schedule { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
@@ -8330,7 +8339,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Eval { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
@@ -8354,13 +8363,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             }),
                         )
                         .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 EvalAction::Judge { action } => match action {
                     EvalJudgeAction::Status => {
                         let resp = client.call("eval.judge.status", json!({})).await?;
                         if cli.json {
-                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                            print_rpc_response(&resp)?;
                         } else if let Some(res) = resp.get("result") {
                             let st = &res["status"];
                             println!("LLM-as-Judge Status");
@@ -8383,13 +8392,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 println!("  ✓ Status:   available");
                             }
                         } else {
-                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                            print_rpc_response(&resp)?;
                         }
                     }
                     EvalJudgeAction::Models => {
                         let resp = client.call("eval.judge.models", json!({})).await?;
                         if cli.json {
-                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                            print_rpc_response(&resp)?;
                         } else if let Some(arr) =
                             resp.get("result").and_then(|r| r["harnesses"].as_array())
                         {
@@ -8419,7 +8428,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }
                             }
                         } else {
-                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                            print_rpc_response(&resp)?;
                         }
                     }
                     EvalJudgeAction::Set {
@@ -8442,7 +8451,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             body.insert("pass_threshold".into(), json!(th));
                         }
                         let resp = client.call("eval.judge.set", Value::Object(body)).await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalJudgeAction::Calibrate {
                         score_name,
@@ -8454,7 +8463,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "score_name": score_name, "pass_threshold": threshold }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 EvalAction::Dataset { action } => match action {
@@ -8474,17 +8483,17 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalDatasetAction::List => {
                         let resp = client.call("eval.dataset.list", json!({})).await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalDatasetAction::Get { dataset_id } => {
                         let resp = client
                             .call("eval.dataset.get", json!({ "dataset_id": dataset_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalDatasetAction::Items {
                         dataset_id,
@@ -8505,7 +8514,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalDatasetAction::AddItem {
                         dataset_id,
@@ -8528,7 +8537,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalDatasetAction::ItemUpdate {
                         dataset_id,
@@ -8551,7 +8560,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalDatasetAction::ItemArchive {
                         dataset_id,
@@ -8568,7 +8577,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalDatasetAction::ItemDelete {
                         dataset_id,
@@ -8580,7 +8589,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "dataset_id": dataset_id, "item_id": item_id }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalDatasetAction::FromTraces {
                         dataset_id,
@@ -8607,7 +8616,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalDatasetAction::Import {
                         path,
@@ -8725,7 +8734,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         let resp = client
                             .call("eval.dataset.delete", json!({ "dataset_id": dataset_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 EvalAction::Loop { action } => match action {
@@ -8777,13 +8786,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             )
                             .await?;
                         if !wait {
-                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                            print_rpc_response(&resp)?;
                         } else {
                             let Some(run_id) = resp["result"]["eval_run"]["eval_run_id"]
                                 .as_str()
                                 .map(String::from)
                             else {
-                                println!("{}", serde_json::to_string_pretty(&resp)?);
+                                print_rpc_response(&resp)?;
                                 return Ok(());
                             };
                             loop {
@@ -8808,13 +8817,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "dataset_id": dataset, "limit": limit }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalLoopAction::Get { eval_run_id } => {
                         let resp = client
                             .call("eval.run.get", json!({ "eval_run_id": eval_run_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalLoopAction::Results {
                         eval_run_id,
@@ -8833,13 +8842,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalLoopAction::Cancel { eval_run_id } => {
                         let resp = client
                             .call("eval.run.cancel", json!({ "eval_run_id": eval_run_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalLoopAction::Resume {
                         eval_run_id,
@@ -8851,7 +8860,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "eval_run_id": eval_run_id, "concurrency": concurrency }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalLoopAction::Compare {
                         baseline_run_id,
@@ -8866,7 +8875,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 EvalAction::Target { action } => match action {
@@ -8909,19 +8918,19 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalTargetAction::List { enabled_only } => {
                         let resp = client
                             .call("eval.target.list", json!({ "enabled_only": enabled_only }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalTargetAction::Get { target_id } => {
                         let resp = client
                             .call("eval.target.get", json!({ "target_id": target_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalTargetAction::Enable { target_id } => {
                         let resp = client
@@ -8930,7 +8939,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "target_id": target_id, "enabled": true }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalTargetAction::Disable { target_id } => {
                         let resp = client
@@ -8939,13 +8948,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "target_id": target_id, "enabled": false }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalTargetAction::Delete { target_id } => {
                         let resp = client
                             .call("eval.target.delete", json!({ "target_id": target_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 EvalAction::Flag { action } => match action {
@@ -8970,13 +8979,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalFlagAction::Get { flag_id } => {
                         let resp = client
                             .call("eval.flag.get", json!({ "flag_id": flag_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalFlagAction::Resolve {
                         flag_id,
@@ -8993,13 +9002,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalFlagAction::Delete { flag_id } => {
                         let resp = client
                             .call("eval.flag.delete", json!({ "flag_id": flag_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalFlagAction::ToDataset {
                         flag_ids,
@@ -9020,7 +9029,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 EvalAction::ScoreConfig { action } => match action {
@@ -9043,7 +9052,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalScoreConfigAction::List { include_archived } => {
                         let resp = client
@@ -9052,7 +9061,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "include_archived": include_archived }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalScoreConfigAction::Archive {
                         config_id,
@@ -9064,7 +9073,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "config_id": config_id, "archived": !unarchive }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 EvalAction::Score { action } => match action {
@@ -9101,7 +9110,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalScoreAction::List {
                         trace_id,
@@ -9124,13 +9133,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalScoreAction::Delete { score_id } => {
                         let resp = client
                             .call("eval.score.delete", json!({ "score_id": score_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalScoreAction::Stats {
                         trace_id,
@@ -9147,7 +9156,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 EvalAction::Template { action } => match action {
@@ -9168,19 +9177,19 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalTemplateAction::List { name, kind } => {
                         let resp = client
                             .call("eval.template.list", json!({ "name": name, "kind": kind }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalTemplateAction::Get { template_id } => {
                         let resp = client
                             .call("eval.template.get", json!({ "template_id": template_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 EvalAction::Job { action } => match action {
@@ -9213,19 +9222,19 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalJobAction::List { active_only } => {
                         let resp = client
                             .call("eval.job.list", json!({ "active_only": active_only }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalJobAction::Delete { job_id } => {
                         let resp = client
                             .call("eval.job.delete", json!({ "job_id": job_id }))
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalJobAction::Executions {
                         job_id,
@@ -9238,7 +9247,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "job_id": job_id, "status": status, "limit": limit }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 EvalAction::Queue { action } => match action {
@@ -9249,11 +9258,11 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "name": name, "description": description }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalQueueAction::List => {
                         let resp = client.call("eval.queue.list", json!({})).await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalQueueAction::Enqueue {
                         queue_id,
@@ -9270,7 +9279,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalQueueAction::Items {
                         queue_id,
@@ -9283,7 +9292,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 json!({ "queue_id": queue_id, "status": status, "limit": limit }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     EvalQueueAction::Complete {
                         queue_id,
@@ -9300,7 +9309,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                                 }),
                             )
                             .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
             }
@@ -9367,7 +9376,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::List => {
                     let resp = call_daemon_or_remote_rpc(
@@ -9378,7 +9387,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({}),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Overview {
                     machines,
@@ -9395,7 +9404,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Stats { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -9406,7 +9415,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "queue": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Pause { name, lane } => {
                     let mut params = json!({ "queue": name });
@@ -9423,7 +9432,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         params,
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Resume { name, lane } => {
                     let mut params = json!({ "queue": name });
@@ -9440,7 +9449,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         params,
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Purge { name, status } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -9451,7 +9460,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "queue": name, "status": status }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Delete { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -9462,7 +9471,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "queue": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Push {
                     queue,
@@ -9514,7 +9523,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Pull {
                     queue,
@@ -9551,7 +9560,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         pull_params,
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Heartbeat {
                     job_id,
@@ -9572,7 +9581,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Ack {
                     job_id,
@@ -9596,7 +9605,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Nack {
                     job_id,
@@ -9621,7 +9630,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Jobs {
                     queue,
@@ -9644,7 +9653,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Job { job_id, queue } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -9655,7 +9664,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "job_id": job_id, "queue": queue }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 QueueAction::Dlq { action } => match action {
                     QueueDlqAction::List {
@@ -9671,7 +9680,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             json!({ "queue": queue, "offset": offset, "limit": limit }),
                         )
                         .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     QueueDlqAction::Replay { queue, job_id } => {
                         let resp = call_daemon_or_remote_rpc(
@@ -9682,7 +9691,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             json!({ "queue": queue, "job_id": job_id }),
                         )
                         .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
                 QueueAction::Work {
@@ -10059,6 +10068,12 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             match joined {
                                 Ok(Ok(resp)) => {
                                     println!("{}", serde_json::to_string_pretty(&resp)?);
+                                    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+                                        eprintln!(
+                                            "worker ack/nack rpc error: {}",
+                                            err["message"].as_str().unwrap_or("rpc error")
+                                        );
+                                    }
                                 }
                                 Ok(Err(e)) => {
                                     eprintln!("worker job error: {e}");
@@ -10140,7 +10155,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 VaultAction::List => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10151,7 +10166,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({}),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 VaultAction::Meta { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10162,7 +10177,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 VaultAction::Delete { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10173,7 +10188,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 VaultAction::Overview {
                     machines,
@@ -10190,7 +10205,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
             }
         }
@@ -10358,7 +10373,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         payload,
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 ApiAdapterAction::List => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10369,7 +10384,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({}),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 ApiAdapterAction::Get { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10380,7 +10395,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 ApiAdapterAction::Delete { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10391,7 +10406,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 ApiAdapterAction::Overview {
                     machines,
@@ -10408,7 +10423,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 ApiAdapterAction::Call {
                     name,
@@ -10447,7 +10462,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 ApiAdapterAction::Cursor { action } => match action {
                     ApiAdapterCursorAction::Get { name, scope } => {
@@ -10459,7 +10474,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             json!({ "name": name, "scope": scope }),
                         )
                         .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                     ApiAdapterCursorAction::Reset { name, scope } => {
                         let resp = call_daemon_or_remote_rpc(
@@ -10470,7 +10485,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             json!({ "name": name, "scope": scope }),
                         )
                         .await?;
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        print_rpc_response(&resp)?;
                     }
                 },
             }
@@ -10669,7 +10684,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 LoopAction::List {
                     enabled_only,
@@ -10698,7 +10713,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         )
                         .await?
                     };
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 LoopAction::Get { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10709,7 +10724,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 LoopAction::Pause { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10720,7 +10735,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 LoopAction::Resume { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10731,7 +10746,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 LoopAction::Delete { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10742,7 +10757,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 LoopAction::Run { name, dry_run } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10753,7 +10768,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name, "dry_run": dry_run }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 LoopAction::Logs { name, limit } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10764,7 +10779,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name, "limit": limit }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 LoopAction::Status => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10775,7 +10790,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({}),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
             }
         }
@@ -10882,7 +10897,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         payload,
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 WebhookAction::List { all_machines } => {
                     let method = if all_machines {
@@ -10898,7 +10913,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({}),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 WebhookAction::Get { slug } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10909,7 +10924,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "slug": slug }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 WebhookAction::Delete { slug } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10920,7 +10935,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "slug": slug }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 WebhookAction::Test {
                     slug,
@@ -10970,7 +10985,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 WebhookAction::Status => {
                     let resp = call_daemon_or_remote_rpc(
@@ -10981,7 +10996,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({}),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
             }
         }
@@ -11018,7 +11033,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         params,
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 FlowAction::List { all_machines } => {
                     let method = if all_machines {
@@ -11034,7 +11049,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({}),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 FlowAction::Get { name } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -11045,7 +11060,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 FlowAction::Delete { name, cascade } => {
                     let resp = call_daemon_or_remote_rpc(
@@ -11056,7 +11071,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({ "name": name, "cascade": cascade }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
             }
         }
@@ -11114,7 +11129,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 MsgAction::Inbox {
                     seat,
@@ -11140,7 +11155,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 MsgAction::Ack {
                     msg_id,
@@ -11162,7 +11177,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 MsgAction::Reply {
                     in_reply_to,
@@ -11185,7 +11200,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 MsgAction::List {
                     correlation_id,
@@ -11219,7 +11234,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         )
                         .await?
                     };
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
             }
         }
@@ -11476,7 +11491,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     .await
                     .ok();
                     let out = json!({
-                        "ok": settings_resp.get("error").is_none(),
+                        "ok": settings_resp.get("error").is_none_or(|e| e.is_null()),
                         "mtls_enabled": true,
                         "mtls_required": required,
                         "mtls_strict_web": strict_web,
@@ -11485,6 +11500,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         "reload": reload_resp,
                     });
                     println!("{}", serde_json::to_string_pretty(&out)?);
+                    check_rpc_error(&settings_resp)?;
                 }
                 TlsAction::Disable => {
                     let resp = call_daemon_or_remote_rpc(
@@ -11499,7 +11515,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         }),
                     )
                     .await?;
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    print_rpc_response(&resp)?;
                 }
                 TlsAction::Rotate {
                     role,
@@ -11723,7 +11739,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         )
                         .await?
                     };
-                    if let Some(err) = resp.get("error") {
+                    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
                         if cli.json {
                             println!("{}", serde_json::to_string_pretty(&resp)?);
                         }
@@ -11792,7 +11808,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             )
                             .await?
                     };
-                    if let Some(err) = resp.get("error") {
+                    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
                         if cli.json {
                             println!("{}", serde_json::to_string_pretty(&resp)?);
                         }
@@ -11823,7 +11839,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
                         client.call("policy.reset", json!({})).await?
                     };
-                    if let Some(err) = resp.get("error") {
+                    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
                         if cli.json {
                             println!("{}", serde_json::to_string_pretty(&resp)?);
                         }
@@ -11954,7 +11970,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     }
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Endpoint { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
@@ -11986,7 +12002,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     client.call("endpoint.delete", json!({ "id": id })).await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Harness { action } => {
             if matches!(action, HarnessAction::Detect) {
@@ -12082,7 +12098,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+            print_rpc_response(&resp)?;
         }
         Commands::Session { .. } => {
             unreachable!("session commands are handled by the fast bus.sock path");
@@ -12264,8 +12280,30 @@ fn load_bundle_import_sources(
     Ok(vec![(path.display().to_string(), fs::read_to_string(path)?)])
 }
 
+/// Return an error (causing a non-zero process exit code) when a JSON-RPC
+/// response carries a non-null `"error"` payload.
+fn check_rpc_error(resp: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| err.as_str())
+            .filter(|m| !m.is_empty())
+            .unwrap_or("JSON-RPC error");
+        return Err(msg.into());
+    }
+    Ok(())
+}
+
+/// Print a JSON-RPC response to stdout (preserving `--json` machine-readable output)
+/// and return an error (exit status 1) if the response contains a non-null `"error"` object.
+fn print_rpc_response(resp: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    println!("{}", serde_json::to_string_pretty(resp)?);
+    check_rpc_error(resp)
+}
+
 fn print_session_rpc_result(resp: &Value) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(err) = resp.get("error") {
+    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
         let msg = err
             .get("message")
             .and_then(|m| m.as_str())
@@ -14157,7 +14195,7 @@ async fn run_doctor(runtime_dir: &Path, json_mode: bool) -> Result<(), Box<dyn s
             .unwrap_or(false);
         let engine = info["storage_engine"]
             .as_str()
-            .unwrap_or("bundled-sqlite-wal-multiwriter");
+            .unwrap_or("fjall-lsm");
         let schema_v = info["storage_schema_version"].as_u64().unwrap_or(0);
         let mt = &info["memory_tiers"];
         let hot_c = mt["hot"].as_u64().unwrap_or(0);
@@ -14180,7 +14218,7 @@ async fn run_doctor(runtime_dir: &Path, json_mode: bool) -> Result<(), Box<dyn s
             "  daemon      : ✓ running (pid={}) · transport={mode} (port={port}, port22=blocked)",
             info["pid"].as_u64().unwrap_or(0)
         );
-        println!("  storage     : {engine} (schema v{schema_v}, bundled — zero external sqlite binary)");
+        println!("  storage     : {engine} (schema v{schema_v}, bundled Fjall LSM — zero external DB binary)");
         println!("  orchestrator: {orch}");
         println!(
             "  memory      : semantic_memory={mem} · hot={hot_c} · cold={cold_c} (demote={hot_d}d, rolloff=+{cold_d}d)"
@@ -16016,5 +16054,47 @@ mod cli_completions_tests {
         assert!(!is_policy_denial_error(
             "cannot connect to Lattice Web API: Connection refused"
         ));
+    }
+
+    #[test]
+    fn check_rpc_error_fails_on_non_null_error_and_succeeds_otherwise() {
+        let ok_resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "ok": true } });
+        assert!(check_rpc_error(&ok_resp).is_ok());
+
+        let null_err = json!({ "jsonrpc": "2.0", "id": 1, "error": null, "result": {} });
+        assert!(check_rpc_error(&null_err).is_ok());
+
+        let err_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32004, "message": "secret not found" }
+        });
+        let err = check_rpc_error(&err_resp).unwrap_err();
+        assert!(err.to_string().contains("secret not found"));
+    }
+
+    #[test]
+    fn cli_help_text_matches_actual_flags_and_policy_count() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut root = Cli::command();
+                let root_help = root.render_long_help().to_string();
+                assert!(root_help.contains("(16 features)"));
+                assert!(!root_help.contains("(14 features)"));
+
+                let adapter_cmd = root
+                    .find_subcommand_mut("adapter")
+                    .expect("adapter subcommand");
+                let create_cmd = adapter_cmd
+                    .find_subcommand_mut("create")
+                    .expect("adapter create subcommand");
+                let create_help = create_cmd.render_long_help().to_string();
+                assert!(create_help.contains("(follow_redirects, max_redirects, same_origin_only)"));
+                assert!(create_help.contains("(mode, next_cursor_path, cursor_param, max_pages, ...)"));
+            })
+            .expect("spawn help-check thread")
+            .join()
+            .expect("help-check thread panicked");
     }
 }

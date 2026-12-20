@@ -1151,7 +1151,13 @@ test('CRITICAL-2: HOST_ADMIN_RPC_RE & isHostAdminRpc guard settings.update/set, 
 		'eval.judge.set',
 		'eval.target.create',
 		'eval.target.upsert',
-		'eval.target.delete'
+		'eval.target.delete',
+		'settings.get',
+		'vault.list',
+		'tls.status',
+		'memory.delete',
+		'eval.run.start',
+		'watch.global'
 	]
 	for (const method of mustMatch) {
 		assert.equal(HOST_ADMIN_RPC_RE.test(method), true, `HOST_ADMIN_RPC_RE must match ${method}`)
@@ -1163,7 +1169,7 @@ test('CRITICAL-2: HOST_ADMIN_RPC_RE & isHostAdminRpc guard settings.update/set, 
 		)
 	}
 
-	const mustNotMatch = ['settings.get', 'queue.push', 'queue.pull', 'adapter.list', 'vault.list', 'msg.send']
+	const mustNotMatch = ['queue.push', 'queue.pull', 'adapter.list', 'msg.send']
 	for (const method of mustNotMatch) {
 		assert.equal(HOST_ADMIN_RPC_RE.test(method), false, `HOST_ADMIN_RPC_RE must not match ${method}`)
 		assert.equal(isHostAdminRpc(method, {}), false, `isHostAdminRpc must not match ${method}`)

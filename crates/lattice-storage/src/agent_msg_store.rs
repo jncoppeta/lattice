@@ -608,7 +608,13 @@ pub fn ack_agent_message(
     result: Option<Value>,
 ) -> Result<QueuedAgentMessage, StorageError> {
     let mut msg = get_agent_message(ks_msgs, msg_id)?;
-    if let Some(caller) = caller_seat_opt.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_caller) = caller_seat_opt {
+        let caller = raw_caller.trim();
+        if caller.is_empty() || caller.eq_ignore_ascii_case("all") {
+            return Err(StorageError::Forbidden(format!(
+                "invalid caller seat '{raw_caller}' cannot acknowledge message '{msg_id}'"
+            )));
+        }
         let caller_slug = canonical_seat_slug(caller);
         let is_recipient = seat_id_matches(Some(&msg.to_target), caller)
             || (!caller_slug.is_empty() && caller_slug == msg.to_target_slug);

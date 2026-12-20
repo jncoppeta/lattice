@@ -152,6 +152,18 @@ test('evaluateOfflineMachineCleanup defaults to 96h, preserves pinned laptops, r
 		['m-stale', 'm-fresh']
 	);
 
+	// Post-upgrade / startup grace window NEVER auto-removes any machine while reconnecting,
+	// while still clearing disconnected_since once a machine reconnects
+	const grace = evaluateOfflineMachineCleanup(
+		machines,
+		states,
+		{ auto_remove_offline_enabled: true, auto_remove_offline_hours: 1, graceActive: true },
+		now
+	);
+	assert.equal(grace.removed.length, 0);
+	assert.equal(grace.kept.length, 4);
+	assert.equal(grace.kept.find((m) => m.id === 'm-live')?.disconnected_since, null);
+
 	// Global toggle OFF removes nothing
 	const disabled = evaluateOfflineMachineCleanup(
 		machines,

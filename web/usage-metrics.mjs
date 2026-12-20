@@ -277,7 +277,7 @@ async function requestJson(ctx, url, init, timeoutMs = REQUEST_TIMEOUT_MS) {
 				)
 	let response
 	try {
-		response = await ctx.fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+		response = await ctx.fetch(url, { redirect: 'error', ...init, signal: AbortSignal.timeout(timeoutMs) })
 	} catch (error) {
 		throw unreachable(error)
 	}
@@ -1348,7 +1348,13 @@ const devinProvider = {
 		if (creds.api_server_url) {
 			try {
 				const u = new URL(creds.api_server_url)
-				if (u.protocol !== 'https:' || !u.hostname) return []
+				const h = u.hostname.toLowerCase().replace(/\.$/, '')
+				const allowedDevinHost =
+					h === 'server.codeium.com' ||
+					h.endsWith('.codeium.com') ||
+					h.endsWith('.windsurf.com') ||
+					h.endsWith('.devin.ai')
+				if (u.protocol !== 'https:' || !allowedDevinHost || u.username || u.password) return []
 				devinServer = u.origin + u.pathname.replace(/\/+$/, '')
 			} catch {
 				return []

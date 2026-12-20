@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use crate::eval_evaluators::{
     EvaluatorSpec, build_nonce_isolated_judge_prompt, calibrate_judge_vs_human, compare_eval_runs,
-    redact_eval_value, run_budget_evaluator, run_deterministic_evaluator, run_sandbox_verifier,
-    run_trajectory_evaluator,
+    redact_eval_value, run_budget_evaluator, run_deterministic_evaluator,
+    run_sandbox_verifier_with_origin, run_trajectory_evaluator,
 };
 use crate::eval_mesh::{
     EvalProgressEvent, ProviderRateLimiter, backoff_ms_with_jitter, new_progress_bus,
@@ -1226,6 +1226,7 @@ impl EvalRunner {
         let eval_run_id = run.eval_run_id.clone();
 
         let store = self.store.clone();
+        let local_mid = { store.lock().unwrap().local_machine_id() };
         let cwd = self.cwd.clone();
         let cancels = self.active_cancels.clone();
         let rate_limiter = self.rate_limiter.clone();
@@ -1291,6 +1292,7 @@ impl EvalRunner {
                     let rub = rubric.clone();
                     let pass_threshold = run.pass_threshold;
                     let cwd_c = cwd.clone();
+                    let local_mid_c = local_mid.clone();
                     let cats = catalogs.clone();
                     let rid = rid_bg.clone();
                     let rl = rate_limiter.clone();
@@ -1348,7 +1350,14 @@ impl EvalRunner {
                                 )
                             }
                             "sandbox" | "verifier" => {
-                                let (d, lat) = run_sandbox_verifier(&it, &sp.config, &cwd_c).await;
+                                let (d, lat) = run_sandbox_verifier_with_origin(
+                                    &it,
+                                    &sp.config,
+                                    &cwd_c,
+                                    Some(&local_mid_c),
+                                    false,
+                                )
+                                .await;
                                 ("sandbox".to_string(), "command-verifier".to_string(), lat, Ok(d))
                             }
                             _ => {

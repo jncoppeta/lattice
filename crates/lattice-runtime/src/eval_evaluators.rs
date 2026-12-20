@@ -691,14 +691,91 @@ pub fn run_budget_evaluator(item: &EvalDatasetItem, cfg: &Value) -> ParsedJudgeD
     }
 }
 
+/// Returns `true` when the sandbox verifier invocation originates from a remote mesh peer
+/// or untrusted remote source (explicit flag, evaluator config, item metadata, or non-local
+/// `origin_machine_id`). Sandbox commands are NEVER permitted for remote/untrusted origins,
+/// even when `LATTICE_EVAL_ALLOW_SANDBOX=1` is set on the daemon.
+pub fn is_untrusted_remote_sandbox_origin(
+    item: &EvalDatasetItem,
+    cfg: &Value,
+    local_machine_id: Option<&str>,
+    is_remote_mesh: bool,
+) -> bool {
+    if is_remote_mesh {
+        return true;
+    }
+    let has_remote_flag = |obj: &Value| -> bool {
+        obj.get("is_remote_mesh").and_then(|v| v.as_bool()) == Some(true)
+            || obj.get("remote_origin").and_then(|v| v.as_bool()) == Some(true)
+            || obj.get("origin_remote").and_then(|v| v.as_bool()) == Some(true)
+            || obj.get("untrusted_origin").and_then(|v| v.as_bool()) == Some(true)
+            || obj
+                .get("origin")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| {
+                    let low = s.trim().to_ascii_lowercase();
+                    matches!(low.as_str(), "remote" | "mesh" | "remote_mesh" | "untrusted")
+                })
+    };
+    if has_remote_flag(cfg) || has_remote_flag(&item.metadata) {
+        return true;
+    }
+    let item_mid = item.origin_machine_id.trim();
+    if let Some(local_mid) = local_machine_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !item_mid.is_empty()
+            && !item_mid.eq_ignore_ascii_case("local")
+            && !item_mid.eq_ignore_ascii_case(local_mid)
+        {
+            return true;
+        }
+    } else if !item_mid.is_empty() {
+        let low = item_mid.to_ascii_lowercase();
+        if low == "mesh"
+            || low == "remote"
+            || low == "untrusted"
+            || low.starts_with("remote-")
+            || low.starts_with("remote:")
+            || low.starts_with("peer-")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Opt-in bounded sandbox command verifier (runs a command with timeout + exit code + optional stdout check).
-/// Fails closed unless `LATTICE_EVAL_ALLOW_SANDBOX=1` is explicitly set in the daemon environment,
-/// and clears inherited process environment variables so daemon secrets (Vault key, auth tokens) never leak.
+/// Refuses execution unconditionally whenever `is_remote_mesh` / untrusted remote origin is set
+/// (even if `LATTICE_EVAL_ALLOW_SANDBOX=1`). Otherwise fails closed unless `LATTICE_EVAL_ALLOW_SANDBOX=1`
+/// is explicitly set in the daemon environment, and clears inherited process environment variables
+/// so daemon secrets (Vault key, auth tokens) never leak.
 pub async fn run_sandbox_verifier(
     item: &EvalDatasetItem,
     cfg: &Value,
     cwd: &Path,
 ) -> (ParsedJudgeDecision, i64) {
+    run_sandbox_verifier_with_origin(item, cfg, cwd, None, false).await
+}
+
+/// Same as `run_sandbox_verifier`, with explicit `local_machine_id` and `is_remote_mesh` origin
+/// enforcement.
+pub async fn run_sandbox_verifier_with_origin(
+    item: &EvalDatasetItem,
+    cfg: &Value,
+    cwd: &Path,
+    local_machine_id: Option<&str>,
+    is_remote_mesh: bool,
+) -> (ParsedJudgeDecision, i64) {
+    if is_untrusted_remote_sandbox_origin(item, cfg, local_machine_id, is_remote_mesh) {
+        return (
+            ParsedJudgeDecision {
+                decision: "error".to_string(),
+                score: 0.0,
+                rationale: "sandbox verifier refused for remote mesh / untrusted origin (forbidden even when LATTICE_EVAL_ALLOW_SANDBOX=1).".to_string(),
+                criteria_scores: json!({ "sandbox_remote_refused": 0.0 }),
+            },
+            1,
+        );
+    }
     if std::env::var("LATTICE_EVAL_ALLOW_SANDBOX").as_deref() != Ok("1") {
         return (
             ParsedJudgeDecision {
@@ -1306,5 +1383,77 @@ mod security_tests {
         assert_eq!(dec.decision, "error");
         assert_eq!(dec.score, 0.0);
         assert!(dec.rationale.contains("disabled by default"));
+    }
+
+    #[tokio::test]
+    async fn sandbox_verifier_refuses_remote_mesh_and_remote_origin_even_when_opted_in() {
+        let base_item = EvalDatasetItem {
+            item_id: "item-rem-1".into(),
+            dataset_id: "ds-rem".into(),
+            version: 1,
+            status: "ACTIVE".into(),
+            origin_machine_id: "local".into(),
+            input: "hello".into(),
+            check: None,
+            expected_output: Some("world".into()),
+            actual_output: Some("world".into()),
+            reference_context: None,
+            trace_id: None,
+            span_id: None,
+            trajectory: None,
+            harness: None,
+            model: None,
+            metadata: json!({}),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+
+        // 1. Explicit is_remote_mesh=true MUST refuse BEFORE even checking LATTICE_EVAL_ALLOW_SANDBOX
+        let (d1, _) = run_sandbox_verifier_with_origin(
+            &base_item,
+            &json!({ "command": "echo nope" }),
+            Path::new("/tmp"),
+            Some("m-local"),
+            true,
+        )
+        .await;
+        assert_eq!(d1.decision, "error");
+        assert!(d1.rationale.contains("remote mesh"), "got: {}", d1.rationale);
+
+        // 2. cfg.is_remote_mesh=true MUST refuse via run_sandbox_verifier
+        let (d2, _) = run_sandbox_verifier(
+            &base_item,
+            &json!({ "command": "echo nope", "is_remote_mesh": true }),
+            Path::new("/tmp"),
+        )
+        .await;
+        assert_eq!(d2.decision, "error");
+        assert!(d2.rationale.contains("remote mesh"), "got: {}", d2.rationale);
+
+        // 3. item.metadata.remote_origin=true MUST refuse
+        let mut meta_rem_item = base_item.clone();
+        meta_rem_item.metadata = json!({ "remote_origin": true });
+        let (d3, _) = run_sandbox_verifier(
+            &meta_rem_item,
+            &json!({ "command": "echo nope" }),
+            Path::new("/tmp"),
+        )
+        .await;
+        assert_eq!(d3.decision, "error");
+        assert!(d3.rationale.contains("remote mesh"), "got: {}", d3.rationale);
+
+        // 4. Non-local item.origin_machine_id MUST refuse when local_machine_id is known
+        let mut peer_item = base_item.clone();
+        peer_item.origin_machine_id = "peer-laptop-99".into();
+        let (d4, _) = run_sandbox_verifier_with_origin(
+            &peer_item,
+            &json!({ "command": "echo nope" }),
+            Path::new("/tmp"),
+            Some("m-local"),
+            false,
+        )
+        .await;
+        assert_eq!(d4.decision, "error");
+        assert!(d4.rationale.contains("remote mesh"), "got: {}", d4.rationale);
     }
 }

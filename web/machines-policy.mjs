@@ -133,12 +133,12 @@ export function isBlockedByTailcat(allMachines, sshMachine) {
 export function evaluateOfflineMachineCleanup(
 	machines,
 	runtimeStates = {},
-	{ auto_remove_offline_enabled = true, auto_remove_offline_hours = 96 } = {},
+	{ auto_remove_offline_enabled = true, auto_remove_offline_hours = 96, graceActive = false } = {},
 	nowMs = Date.now()
 ) {
 	const enabled = Boolean(auto_remove_offline_enabled)
 	const hours = Number(auto_remove_offline_hours)
-	const cutoffMs = enabled && Number.isFinite(hours) && hours > 0 ? hours * 3_600_000 : null
+	const cutoffMs = enabled && !graceActive && Number.isFinite(hours) && hours > 0 ? hours * 3_600_000 : null
 	const kept = []
 	const removed = []
 	let mutated = false

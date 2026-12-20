@@ -1874,47 +1874,59 @@ export function handleRawPtyWs(
 		})
 	}
 
+	let resyncInFlight = false
+	let lastResyncAt = 0
 	const sendFreshSnapshot = () => {
 		if (!checkViewAllowed()) {
 			client.revokeForViewPolicy()
 			return
 		}
-		void fetchReadOnlySnapshotAnsiWithRetry(seatId, runtimeDir, token, hub.lastSnapshot).then((decoded) => {
-			if (client.closed) return
-			if (!checkViewAllowed()) {
-				client.revokeForViewPolicy()
-				return
-			}
-			client.initialized = true
-			if (decoded) {
-				hub.lastSnapshot = decoded
-				const { winner, visibleCount } = selectGeometryWinner(hub.clients, hub.activeWinner)
-				if (winner) hub.activeWinner = winner
-				const isOwner = hub.activeWinner === client
-				client.ackCols = decoded.cols
-				client.ackRows = decoded.rows
-				client.ackOwner = isOwner
-				client.ackViewers = visibleCount
-				client.send({
-					type: 'init',
-					cols: decoded.cols,
-					rows: decoded.rows,
-					cursor_x: decoded.cursorX,
-					cursor_y: decoded.cursorY,
-					owner: isOwner,
-					viewers: visibleCount,
-					data: decoded.ansi
-				})
-				client.flushQueue()
-				hub.recomputeGeometry(false)
-			} else {
-				client.flushQueue()
-				hub.recomputeGeometry(false)
-			}
-			if (hub.lastDetectedProgram) {
-				client.send({ type: 'harness', seat_id: seatId, program: hub.lastDetectedProgram })
-			}
-		})
+		const now = Date.now()
+		if (resyncInFlight || (client.initialized && now - lastResyncAt < 250)) {
+			return
+		}
+		resyncInFlight = true
+		lastResyncAt = now
+		void fetchReadOnlySnapshotAnsiWithRetry(seatId, runtimeDir, token, hub.lastSnapshot)
+			.then((decoded) => {
+				if (client.closed) return
+				if (!checkViewAllowed()) {
+					client.revokeForViewPolicy()
+					return
+				}
+				client.initialized = true
+				if (decoded) {
+					hub.lastSnapshot = decoded
+					const { winner, visibleCount } = selectGeometryWinner(hub.clients, hub.activeWinner)
+					if (winner) hub.activeWinner = winner
+					const isOwner = hub.activeWinner === client
+					client.ackCols = decoded.cols
+					client.ackRows = decoded.rows
+					client.ackOwner = isOwner
+					client.ackViewers = visibleCount
+					client.send({
+						type: 'init',
+						cols: decoded.cols,
+						rows: decoded.rows,
+						cursor_x: decoded.cursorX,
+						cursor_y: decoded.cursorY,
+						owner: isOwner,
+						viewers: visibleCount,
+						data: decoded.ansi
+					})
+					client.flushQueue()
+					hub.recomputeGeometry(false)
+				} else {
+					client.flushQueue()
+					hub.recomputeGeometry(false)
+				}
+				if (hub.lastDetectedProgram) {
+					client.send({ type: 'harness', seat_id: seatId, program: hub.lastDetectedProgram })
+				}
+			})
+			.finally(() => {
+				resyncInFlight = false
+			})
 	}
 
 	// If joining an already-active SeatHub (2nd+ user on the same tab!), fetch a read-only

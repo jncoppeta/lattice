@@ -251,7 +251,8 @@ export function buildWebhookRequest(config, event) {
 		}
 	}
 	if (kind === 'ntfy') {
-		const headers = { Title: title }
+		const safeTitle = String(title).replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 256) || 'Lattice alert'
+		const headers = { Title: safeTitle }
 		if (event.kind === 'blocked' || event.kind === 'error') {
 			headers.Priority = 'high'
 		}

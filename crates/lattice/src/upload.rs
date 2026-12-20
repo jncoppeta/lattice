@@ -359,31 +359,72 @@ struct HttpResp {
 fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut i = 0usize;
+    let mut saw_terminator = false;
     while i < raw.len() {
         let Some(crlf_rel) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
-            break;
+            return Err(
+                "truncated chunked HTTP response: unexpected EOF while reading chunk size".into(),
+            );
         };
         let size_line = String::from_utf8_lossy(&raw[i..i + crlf_rel]);
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
-            break;
-        };
+        if hex_part.is_empty() || hex_part.len() > 16 {
+            return Err("malformed chunked HTTP response: invalid chunk size".into());
+        }
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            format!("malformed chunked HTTP response: invalid hex '{hex_part}'")
+        })?;
         i += crlf_rel + 2;
         if chunk_len == 0 {
+            // Consume optional trailer lines and require the terminating blank CRLF (0\r\n\r\n).
+            let mut trailer_bytes = 0usize;
+            loop {
+                let Some(t_crlf) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+                    return Err(
+                        "truncated chunked HTTP response: missing terminating 0\\r\\n\\r\\n CRLF"
+                            .into(),
+                    );
+                };
+                i += t_crlf + 2;
+                if t_crlf == 0 {
+                    saw_terminator = true;
+                    break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(t_crlf + 2);
+                if trailer_bytes > MAX_HTTP_HEADER_BYTES {
+                    return Err("chunked HTTP trailers exceeded maximum size".into());
+                }
+            }
             break;
         }
-        let end = i.saturating_add(chunk_len).min(raw.len());
-        let piece_len = end - i;
-        if out.len().saturating_add(piece_len) > max_bytes {
+        if out.len().saturating_add(chunk_len) > max_bytes {
             return Err(format!(
                 "chunked HTTP response exceeded maximum allowed size ({max_bytes} bytes)"
             ));
         }
+        let Some(end) = i.checked_add(chunk_len) else {
+            return Err("malformed chunked HTTP response: chunk size overflow".into());
+        };
+        if end > raw.len() {
+            return Err(format!(
+                "truncated chunked HTTP response: expected {chunk_len} chunk bytes, got {}",
+                raw.len().saturating_sub(i)
+            ));
+        }
         out.extend_from_slice(&raw[i..end]);
         i = end;
-        if raw.get(i..i + 2) == Some(b"\r\n") {
-            i += 2;
+        if raw.get(i..i + 2) != Some(b"\r\n") {
+            return Err(
+                "truncated or malformed chunked HTTP response: missing trailing CRLF after chunk"
+                    .into(),
+            );
         }
+        i += 2;
+    }
+    if !saw_terminator {
+        return Err(
+            "truncated chunked HTTP response: missing terminating 0\\r\\n\\r\\n chunk".into(),
+        );
     }
     Ok(out)
 }
@@ -592,7 +633,13 @@ fn read_keep_alive_response(
                     let tn = read_line_capped(reader, &mut line, 8 * 1024).map_err(|e| {
                         KeepAliveErr::Fatal(format!("http read chunk trailer failed: {e}"))
                     })?;
-                    if tn == 0 || line == b"\r\n" || line == b"\n" {
+                    if tn == 0 {
+                        return Err(KeepAliveErr::Fatal(
+                            "truncated chunked HTTP response: unexpected EOF before terminating CRLF"
+                                .into(),
+                        ));
+                    }
+                    if line == b"\r\n" || line == b"\n" {
                         break;
                     }
                     trailer_bytes = trailer_bytes.saturating_add(tn);
@@ -636,14 +683,10 @@ fn read_keep_alive_response(
     } else {
         server_close = true;
         let mut buf = Vec::new();
-        match reader
+        reader
             .take((max_resp_bytes as u64).saturating_add(1))
             .read_to_end(&mut buf)
-        {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
-            Err(e) => return Err(KeepAliveErr::Fatal(format!("http read body failed: {e}"))),
-        }
+            .map_err(|e| KeepAliveErr::Fatal(format!("http read body failed: {e}")))?;
         if buf.len() > max_resp_bytes {
             return Err(KeepAliveErr::Fatal(format!(
                 "HTTP response exceeded maximum allowed size ({max_resp_bytes} bytes)"
@@ -964,6 +1007,7 @@ fn http_request_on_stream(
         .map_err(|e| format!("http flush failed: {e}"))?;
 
     let mut raw = Vec::new();
+    let mut got_unexpected_eof = false;
     match (&mut stream)
         .take((max_resp_bytes as u64).saturating_add(1))
         .read_to_end(&mut raw)
@@ -971,7 +1015,12 @@ fn http_request_on_stream(
         Ok(_) => {}
         Err(e)
             if e.kind() == io::ErrorKind::UnexpectedEof
-                && raw.windows(4).any(|w| w == b"\r\n\r\n") => {}
+                && raw.windows(4).any(|w| w == b"\r\n\r\n") =>
+        {
+            // TLS peers sometimes omit close_notify after sending a framed body; only accept
+            // this below if framing proves the full Content-Length or 0\r\n\r\n terminator arrived.
+            got_unexpected_eof = true;
+        }
         Err(e) => return Err(format!("http read response failed: {e}")),
     }
     if raw.len() > max_resp_bytes {
@@ -985,19 +1034,68 @@ fn http_request_on_stream(
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response from Lattice host".to_string())?;
     let head_str = String::from_utf8_lossy(&raw[..split]);
-    let status = head_str
-        .lines()
+    let mut lines = head_str.lines();
+    let status = lines
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let is_chunked = head_str
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+        .ok_or_else(|| "malformed HTTP response status line from Lattice host".to_string())?;
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for l in lines {
+        if let Some((name, value)) = l.split_once(':') {
+            let key = name.trim();
+            let val = value.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                if val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
+            } else if key.eq_ignore_ascii_case("content-length") {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| "malformed Content-Length header".to_string())?;
+                if parsed > max_resp_bytes {
+                    return Err(format!(
+                        "HTTP Content-Length exceeded maximum allowed size ({max_resp_bytes} bytes)"
+                    ));
+                }
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err("conflicting Content-Length headers rejected".into());
+                }
+                content_length = Some(parsed);
+            }
+        }
+    }
     let body_raw = &raw[split + 4..];
-    let body = if is_chunked {
+    let body = if status == 204 || status == 304 || method == "HEAD" {
+        Vec::new()
+    } else if is_chunked {
         decode_chunked_body(body_raw, max_resp_bytes)?
+    } else if let Some(cl) = content_length {
+        if body_raw.len() < cl {
+            return Err(format!(
+                "truncated HTTP response: received {} of {cl} bytes (Content-Length){}",
+                body_raw.len(),
+                if got_unexpected_eof {
+                    " (unexpected EOF)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        body_raw[..cl].to_vec()
     } else {
+        if got_unexpected_eof {
+            return Err(
+                "truncated HTTP response: unexpected EOF before stream end (no Content-Length)"
+                    .into(),
+            );
+        }
         body_raw.to_vec()
     };
     Ok(HttpResp { status, body })
@@ -1847,5 +1945,112 @@ mod tests {
         assert!(dl_msg.contains("HTTP 403"));
         assert!(dl_msg.contains("Download denied by policy"));
         assert!(dl_msg.contains("policy_key=files_download"));
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_truncation_and_missing_terminator() {
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", 1024).unwrap(),
+            b"hello world"
+        );
+        // With trailer before final CRLF
+        assert_eq!(
+            decode_chunked_body(b"2\r\nok\r\n0\r\nX-Checksum: abc\r\n\r\n", 1024).unwrap(),
+            b"ok"
+        );
+        // Missing terminating 0\r\n\r\n chunk
+        assert!(decode_chunked_body(b"5\r\nhello\r\n", 1024).is_err());
+        // Truncated 0\r\n without final \r\n
+        assert!(decode_chunked_body(b"5\r\nhello\r\n0\r\n", 1024).is_err());
+        // Truncated chunk payload
+        assert!(decode_chunked_body(b"5\r\nhel", 1024).is_err());
+        // Missing trailing CRLF after chunk payload
+        assert!(decode_chunked_body(b"5\r\nhello0\r\n\r\n", 1024).is_err());
+        // Empty input without 0\r\n\r\n
+        assert!(decode_chunked_body(b"", 1024).is_err());
+    }
+
+    #[test]
+    fn http_request_on_stream_rejects_truncated_content_length_and_chunked() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            // 1. Truncated Content-Length (declares 100 bytes, sends only 5)
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello",
+                );
+                let _ = s.flush();
+            }
+            // 2. Truncated chunked encoding (missing 0\r\n\r\n)
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
+                );
+                let _ = s.flush();
+            }
+            // 3. Complete Content-Length succeeds
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                );
+                let _ = s.flush();
+            }
+        });
+
+        let s1 = WebStream::Tcp(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let err1 = http_request_on_stream(
+            s1,
+            port,
+            "GET",
+            "/api/fs/download?path=a",
+            "application/octet-stream",
+            &[],
+            MAX_DOWNLOAD_HTTP_RESP_BYTES,
+        )
+        .err()
+        .expect("truncated Content-Length must fail loudly");
+        assert!(err1.contains("truncated"), "unexpected error: {err1}");
+
+        let s2 = WebStream::Tcp(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let err2 = http_request_on_stream(
+            s2,
+            port,
+            "GET",
+            "/api/fs/download?path=b",
+            "application/octet-stream",
+            &[],
+            MAX_DOWNLOAD_HTTP_RESP_BYTES,
+        )
+        .err()
+        .expect("truncated chunked transfer must fail loudly");
+        assert!(err2.contains("truncated"), "unexpected error: {err2}");
+
+        let s3 = WebStream::Tcp(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let ok = http_request_on_stream(
+            s3,
+            port,
+            "GET",
+            "/api/fs/download?path=c",
+            "application/octet-stream",
+            &[],
+            MAX_DOWNLOAD_HTTP_RESP_BYTES,
+        )
+        .unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, b"hello");
+
+        srv.join().unwrap();
     }
 }

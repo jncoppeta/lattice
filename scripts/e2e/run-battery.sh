@@ -14,7 +14,8 @@ WITH_LAPTOP=0
 WITH_AWS=0
 KEEP_AWS=0
 SKIP_BROWSER=0
-SKIP_BOMBADIL=0
+SKIP_BOMBADIL=1
+ALLOW_LIVE_FUZZ=0
 BOMBADIL_LIMIT="${BOMBADIL_LIMIT:-25s}"
 REPORT_JSON="${REPORT_JSON:-/tmp/lattice-e2e-report.json}"
 
@@ -26,6 +27,8 @@ for arg in "$@"; do
     --keep-aws) KEEP_AWS=1 ;;
     --skip-browser) SKIP_BROWSER=1 ;;
     --skip-bombadil) SKIP_BOMBADIL=1 ;;
+    --with-bombadil) SKIP_BOMBADIL=0 ;;
+    --allow-live-fuzz) ALLOW_LIVE_FUZZ=1; SKIP_BOMBADIL=0 ;;
     *) echo "Unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
@@ -57,6 +60,7 @@ if [[ "$SKIP_BOMBADIL" == "0" ]]; then
       --time-limit "$BOMBADIL_LIMIT" \
       --width 1280 \
       --height 800 \
+      --chrome-virtual-time-policy PauseIfNetworkFetchesPending \
       --output-path "$TRACE_OUT" \
       --output-path-overwrite \
       "${LATTICE_WEB_URL:-http://127.0.0.1:3478}"

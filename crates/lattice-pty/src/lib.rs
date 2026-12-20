@@ -652,8 +652,11 @@ pub fn format_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
     }
 }
 
+const MAX_RETAINED_DEAD_SEATS: usize = 32;
+
 struct SeatPtyInner {
-    emulator: Mutex<ActiveEmulator>,
+    emulator: Mutex<Option<ActiveEmulator>>,
+    final_snapshot: Mutex<Option<ScreenSnapshot>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer_tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     alive: Mutex<bool>,
@@ -666,6 +669,38 @@ struct SeatPtyInner {
     pid: Mutex<Option<u32>>,
 }
 
+impl SeatPtyInner {
+    /// Immediately release all heavy OS/memory resources for a closed or replaced seat:
+    /// writer channel (terminating the writer OS thread), master PTY FD, and VT emulator
+    /// (freeing the 2 MiB scrollback buffer), returning any live child PID to terminate.
+    fn release_resources(&self) -> Option<u32> {
+        *self.alive.lock().unwrap() = false;
+        let pid = self.pid.lock().unwrap().take();
+        let _ = self.writer_tx.lock().unwrap().take();
+        let _ = self.master.lock().unwrap().take();
+        let _ = self.emulator.lock().unwrap().take();
+        let _ = self.final_snapshot.lock().unwrap().take();
+        let code = *self.exit_code.lock().unwrap();
+        let _ = self.events.send(PtyEvent::Exited(code));
+        pid
+    }
+
+    /// Finalize a seat whose process exited naturally: close the master PTY FD and
+    /// writer channel (stopping the writer thread), capture the final visible grid,
+    /// and drop the heavy VT emulator (2 MiB scrollback buffer).
+    fn finalize_exited(&self, code: Option<i32>) {
+        *self.alive.lock().unwrap() = false;
+        *self.pid.lock().unwrap() = None;
+        *self.exit_code.lock().unwrap() = code;
+        let _ = self.writer_tx.lock().unwrap().take();
+        let _ = self.master.lock().unwrap().take();
+        if let Some(mut emu) = self.emulator.lock().unwrap().take() {
+            *self.final_snapshot.lock().unwrap() = Some(emu.snapshot());
+        }
+        let _ = self.events.send(PtyEvent::Exited(code));
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PtyManager {
     seats: Arc<Mutex<HashMap<String, Arc<SeatPtyInner>>>>,
@@ -675,6 +710,30 @@ pub struct PtyManager {
 impl PtyManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Prunes excess exited seats beyond `MAX_RETAINED_DEAD_SEATS` (oldest first),
+    /// returning evicted handles so callers drop them outside the `seats` mutex.
+    fn prune_excess_dead_seats_locked(
+        map: &mut HashMap<String, Arc<SeatPtyInner>>,
+    ) -> Vec<Arc<SeatPtyInner>> {
+        let mut dead: Vec<(String, i64)> = map
+            .iter()
+            .filter(|(_, inner)| !*inner.alive.lock().unwrap())
+            .map(|(id, inner)| (id.clone(), inner.last_output_epoch_ms.load(Ordering::Relaxed)))
+            .collect();
+        if dead.len() <= MAX_RETAINED_DEAD_SEATS {
+            return Vec::new();
+        }
+        dead.sort_by_key(|(_, ts)| *ts);
+        let to_evict = dead.len() - MAX_RETAINED_DEAD_SEATS;
+        let mut evicted = Vec::with_capacity(to_evict);
+        for (id, _) in dead.into_iter().take(to_evict) {
+            if let Some(inner) = map.remove(&id) {
+                evicted.push(inner);
+            }
+        }
+        evicted
     }
 
     /// Registers a default environment variable applied to spawned PTYs ONLY when
@@ -691,23 +750,30 @@ impl PtyManager {
     pub fn ensure_virtual_screen(&self, seat_id: &str, cols: u16, rows: u16) {
         let safe_cols = cols.clamp(1, 512);
         let safe_rows = rows.clamp(1, 256);
-        let mut map = self.seats.lock().unwrap();
-        map.entry(seat_id.to_string()).or_insert_with(|| {
-            let (tx, _) = broadcast::channel(256);
-            Arc::new(SeatPtyInner {
-                emulator: Mutex::new(ActiveEmulator::new(safe_cols, safe_rows)),
-                master: Mutex::new(None),
-                writer_tx: Mutex::new(None),
-                alive: Mutex::new(true),
-                exit_code: Mutex::new(None),
-                bracketed_paste: AtomicBool::new(false),
-                scrolled_up: AtomicBool::new(false),
-                last_output_epoch_ms: AtomicI64::new(now_epoch_ms()),
-                osc7501_state: Mutex::new(None),
-                events: tx,
-                pid: Mutex::new(None),
-            })
-        });
+        let evicted = {
+            let mut map = self.seats.lock().unwrap();
+            map.entry(seat_id.to_string()).or_insert_with(|| {
+                let (tx, _) = broadcast::channel(256);
+                Arc::new(SeatPtyInner {
+                    emulator: Mutex::new(Some(ActiveEmulator::new(safe_cols, safe_rows))),
+                    final_snapshot: Mutex::new(None),
+                    master: Mutex::new(None),
+                    writer_tx: Mutex::new(None),
+                    alive: Mutex::new(true),
+                    exit_code: Mutex::new(None),
+                    bracketed_paste: AtomicBool::new(false),
+                    scrolled_up: AtomicBool::new(false),
+                    last_output_epoch_ms: AtomicI64::new(now_epoch_ms()),
+                    osc7501_state: Mutex::new(None),
+                    events: tx,
+                    pid: Mutex::new(None),
+                })
+            });
+            Self::prune_excess_dead_seats_locked(&mut map)
+        };
+        for old in evicted {
+            let _ = old.release_resources();
+        }
     }
 
     /// Feeds structured-stream output into a Seat's virtual terminal screen and live subscribers.
@@ -719,7 +785,9 @@ impl PtyManager {
         if let Some(s) = seat {
             s.last_output_epoch_ms
                 .store(now_epoch_ms(), Ordering::Relaxed);
-            s.emulator.lock().unwrap().feed(bytes);
+            if let Some(emu) = s.emulator.lock().unwrap().as_mut() {
+                emu.feed(bytes);
+            }
             let _ = s.events.send(PtyEvent::Output(bytes.to_vec()));
         }
     }
@@ -730,9 +798,7 @@ impl PtyManager {
             map.get(seat_id).cloned()
         };
         if let Some(s) = seat {
-            *s.alive.lock().unwrap() = false;
-            *s.exit_code.lock().unwrap() = Some(code);
-            let _ = s.events.send(PtyEvent::Exited(Some(code)));
+            s.finalize_exited(Some(code));
         }
     }
 
@@ -849,7 +915,8 @@ impl PtyManager {
 
         let (tx, _) = broadcast::channel(512);
         let inner = Arc::new(SeatPtyInner {
-            emulator: Mutex::new(ActiveEmulator::new(safe_cols, safe_rows)),
+            emulator: Mutex::new(Some(ActiveEmulator::new(safe_cols, safe_rows))),
+            final_snapshot: Mutex::new(None),
             master: Mutex::new(Some(pair.master)),
             writer_tx: Mutex::new(Some(writer_tx)),
             alive: Mutex::new(true),
@@ -862,14 +929,24 @@ impl PtyManager {
             pid: Mutex::new(pid),
         });
 
-        // Drop any replaced SeatPtyInner OUTSIDE `self.seats` mutex to avoid nested lock/drop stalls.
-        let _replaced = {
-            self.seats
-                .lock()
-                .unwrap()
-                .insert(spec.seat_id.clone(), inner.clone())
+        // Release any replaced SeatPtyInner and excess dead seats OUTSIDE `self.seats` mutex
+        // to avoid nested lock/drop stalls and prevent master FD / thread / scrollback leaks.
+        let (replaced, evicted) = {
+            let mut map = self.seats.lock().unwrap();
+            let prev = map.insert(spec.seat_id.clone(), inner.clone());
+            let dead = Self::prune_excess_dead_seats_locked(&mut map);
+            (prev, dead)
         };
-        drop(_replaced);
+        if let Some(old) = replaced
+            && let Some(old_pid) = old.release_resources()
+        {
+            terminate_pty_process(old_pid);
+        }
+        for dead_seat in evicted {
+            if let Some(dead_pid) = dead_seat.release_resources() {
+                terminate_pty_process(dead_pid);
+            }
+        }
 
         let reader_inner = inner.clone();
         thread::spawn(move || {
@@ -892,9 +969,13 @@ impl PtyManager {
                     *reader_inner.osc7501_state.lock().unwrap() = new_osc7501;
                 }
                 let replies = {
-                    let mut emu = reader_inner.emulator.lock().unwrap();
-                    emu.feed(&chunk);
-                    emu.take_pty_replies()
+                    let mut emu_guard = reader_inner.emulator.lock().unwrap();
+                    if let Some(emu) = emu_guard.as_mut() {
+                        emu.feed(&chunk);
+                        emu.take_pty_replies()
+                    } else {
+                        Vec::new()
+                    }
                 };
                 if !replies.is_empty()
                     && let Some(wtx) = reader_inner.writer_tx.lock().unwrap().as_ref()
@@ -909,11 +990,7 @@ impl PtyManager {
                 let _ = reader_inner.events.send(PtyEvent::Output(chunk));
             }
             let code = child.wait().ok().map(|s| s.exit_code() as i32);
-            *reader_inner.alive.lock().unwrap() = false;
-            *reader_inner.pid.lock().unwrap() = None;
-            *reader_inner.exit_code.lock().unwrap() = code;
-            let _ = reader_inner.writer_tx.lock().unwrap().take();
-            let _ = reader_inner.events.send(PtyEvent::Exited(code));
+            reader_inner.finalize_exited(code);
         });
 
         Ok(pid)
@@ -935,8 +1012,10 @@ impl PtyManager {
             }
         }
         // Only lock the emulator to snap scrollback back to bottom if the viewport was scrolled up.
-        if !bytes.starts_with(b"\x1b[<") && inner.scrolled_up.swap(false, Ordering::AcqRel) {
-            inner.emulator.lock().unwrap().scroll_to_bottom();
+        if !bytes.starts_with(b"\x1b[<") && inner.scrolled_up.swap(false, Ordering::AcqRel)
+            && let Some(emu) = inner.emulator.lock().unwrap().as_mut()
+        {
+            emu.scroll_to_bottom();
         }
         Ok(())
     }
@@ -969,8 +1048,10 @@ impl PtyManager {
                 let _ = wtx.try_send(bytes);
             }
         }
-        if inner.scrolled_up.swap(false, Ordering::AcqRel) {
-            inner.emulator.lock().unwrap().scroll_to_bottom();
+        if inner.scrolled_up.swap(false, Ordering::AcqRel)
+            && let Some(emu) = inner.emulator.lock().unwrap().as_mut()
+        {
+            emu.scroll_to_bottom();
         }
         Ok(())
     }
@@ -988,7 +1069,15 @@ impl PtyManager {
             .get(seat_id)
             .cloned()
             .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
-        let outcome = inner.emulator.lock().unwrap().scroll_or_route(delta);
+        let Some(outcome) = inner
+            .emulator
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|emu| emu.scroll_or_route(delta))
+        else {
+            return Ok(false);
+        };
         match outcome {
             ScrollOutcome::ScrolledViewport => {
                 if delta == i32::MAX {
@@ -1046,7 +1135,9 @@ impl PtyManager {
                 pixel_height: 0,
             });
         }
-        inner.emulator.lock().unwrap().resize(safe_cols, safe_rows);
+        if let Some(emu) = inner.emulator.lock().unwrap().as_mut() {
+            emu.resize(safe_cols, safe_rows);
+        }
         Ok(())
     }
 
@@ -1058,7 +1149,13 @@ impl PtyManager {
             .get(seat_id)
             .cloned()
             .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
-        let snap = inner.emulator.lock().unwrap().snapshot();
+        let snap = if let Some(emu) = inner.emulator.lock().unwrap().as_mut() {
+            emu.snapshot()
+        } else if let Some(saved) = inner.final_snapshot.lock().unwrap().as_ref() {
+            saved.clone()
+        } else {
+            return Err(PtyError::SeatNotFound(seat_id.to_string()));
+        };
         let alive = *inner.alive.lock().unwrap();
         Ok((snap, alive))
     }
@@ -1072,7 +1169,9 @@ impl PtyManager {
         if !bytes.ends_with("\r\n") {
             bytes.push_str("\r\n");
         }
-        inner.emulator.lock().unwrap().feed(bytes.as_bytes());
+        if let Some(emu) = inner.emulator.lock().unwrap().as_mut() {
+            emu.feed(bytes.as_bytes());
+        }
     }
 
     pub fn is_alive(&self, seat_id: &str) -> bool {
@@ -1121,22 +1220,64 @@ impl PtyManager {
     }
 
     pub fn kill(&self, seat_id: &str) {
-        if let Some(pid) = self.pid(seat_id) {
+        let removed = self.seats.lock().unwrap().remove(seat_id);
+        if let Some(inner) = removed
+            && let Some(pid) = inner.release_resources()
+        {
             terminate_pty_process(pid);
         }
     }
 
+    /// Explicitly removes a seat (alive or dead) and releases its master FD, writer
+    /// thread, and scrollback buffer. Returns `true` if the seat existed.
+    pub fn remove_seat(&self, seat_id: &str) -> bool {
+        let removed = self.seats.lock().unwrap().remove(seat_id);
+        if let Some(inner) = removed {
+            if let Some(pid) = inner.release_resources() {
+                terminate_pty_process(pid);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Removes all exited seats from the internal map and releases their resources.
+    pub fn reap_dead_seats(&self) -> usize {
+        let dead: Vec<Arc<SeatPtyInner>> = {
+            let mut map = self.seats.lock().unwrap();
+            let dead_ids: Vec<String> = map
+                .iter()
+                .filter(|(_, inner)| !*inner.alive.lock().unwrap())
+                .map(|(id, _)| id.clone())
+                .collect();
+            dead_ids
+                .into_iter()
+                .filter_map(|id| map.remove(&id))
+                .collect()
+        };
+        let count = dead.len();
+        for inner in dead {
+            if let Some(pid) = inner.release_resources() {
+                terminate_pty_process(pid);
+            }
+        }
+        count
+    }
+
+    /// Returns the number of seat entries currently tracked by this `PtyManager`.
+    pub fn seat_count(&self) -> usize {
+        self.seats.lock().unwrap().len()
+    }
+
     pub fn kill_all(&self) {
-        let pids: Vec<u32> = self
-            .seats
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|s| *s.pid.lock().unwrap())
-            .filter(|&pid| pid > 1)
-            .collect();
-        for pid in pids {
-            terminate_pty_process(pid);
+        let seats: Vec<Arc<SeatPtyInner>> = {
+            let mut map = self.seats.lock().unwrap();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for inner in seats {
+            if let Some(pid) = inner.release_resources() {
+                terminate_pty_process(pid);
+            }
         }
     }
 
@@ -1177,12 +1318,14 @@ fn terminate_pty_process(pid: u32) {
         return;
     };
     unsafe {
-        // Signal the PTY process group first so child processes holding the slave PTY fd
-        // (especially on macOS/BSD) also terminate and release the master fd for EOF.
-        if libc::kill(-raw_pid, libc::SIGTERM) != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            libc::kill(raw_pid, libc::SIGTERM);
+        // Send SIGHUP + SIGTERM to the PTY process group first so child processes holding
+        // the slave PTY fd (especially on macOS/BSD) terminate and release the master fd for EOF.
+        for sig in [libc::SIGHUP, libc::SIGTERM] {
+            if libc::kill(-raw_pid, sig) != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                libc::kill(raw_pid, sig);
+            }
         }
     }
 }
@@ -2193,5 +2336,74 @@ mod tests {
 
         let _ = shut_tx.send(true);
         let _ = handle.await;
+    }
+
+    #[test]
+    fn kill_and_natural_exit_release_master_fd_writer_and_scrollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = PtyManager::new();
+
+        // 1. Live seat killed explicitly is removed and all resources dropped immediately.
+        mgr.spawn(PtySpawnSpec {
+            seat_id: "seat:kill-me".to_string(),
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            cwd: tmp.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            env: HashMap::new(),
+            env_remove: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(mgr.seat_count(), 1);
+        assert!(mgr.is_alive("seat:kill-me"));
+
+        mgr.kill("seat:kill-me");
+        assert_eq!(mgr.seat_count(), 0);
+        assert!(!mgr.is_alive("seat:kill-me"));
+        assert!(mgr.snapshot("seat:kill-me").is_err());
+
+        // 2. Naturally exiting seat drops master FD, writer_tx, and heavy emulator while
+        // preserving final_snapshot until reaped.
+        mgr.spawn(PtySpawnSpec {
+            seat_id: "seat:short-lived".to_string(),
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), "echo FINAL_OUTPUT_MARKER".to_string()],
+            cwd: tmp.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            env: HashMap::new(),
+            env_remove: Vec::new(),
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while mgr.is_alive("seat:short-lived") && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!mgr.is_alive("seat:short-lived"));
+
+        // Verify master FD, writer_tx, and heavy emulator were all dropped on natural exit.
+        {
+            let map = mgr.seats.lock().unwrap();
+            let inner = map.get("seat:short-lived").unwrap();
+            assert!(inner.master.lock().unwrap().is_none(), "master FD must be dropped on exit");
+            assert!(inner.writer_tx.lock().unwrap().is_none(), "writer_tx must be dropped on exit");
+            assert!(inner.emulator.lock().unwrap().is_none(), "heavy emulator/scrollback must be dropped on exit");
+        }
+        // Final screen snapshot is still readable until reaped.
+        let (snap, alive) = mgr.snapshot("seat:short-lived").unwrap();
+        assert!(!alive);
+        let text: String = snap
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(text.contains("FINAL_OUTPUT_MARKER"), "expected preserved final output, got: {text}");
+
+        // Reaping removes dead seats completely.
+        assert_eq!(mgr.reap_dead_seats(), 1);
+        assert_eq!(mgr.seat_count(), 0);
+        assert!(mgr.snapshot("seat:short-lived").is_err());
     }
 }

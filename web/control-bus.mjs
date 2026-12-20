@@ -3395,12 +3395,17 @@ export function createControlBus({
 					const onlyTab = onlyWs?.tabs?.[0] || null
 
 					if (method === 'session.pane.close' && onlyWs && onlyTab) {
-						const opened = await rpcClient.call('session.pane.open', {
-							workspace_id: onlyWs.id,
-							tab_id: onlyTab.id,
-							program: '',
-							cwd: effectiveCwd
-						})
+						const opened = await callDaemon(
+							'session.pane.open',
+							{
+								workspace_id: onlyWs.id,
+								tab_id: onlyTab.id,
+								program: '',
+								cwd: effectiveCwd
+							},
+							undefined,
+							meshRemote
+						)
 						const newSeatId = opened?.seat_id || null
 						const newPaneId = opened?.pane_id || null
 						if (newSeatId) {
@@ -3434,12 +3439,17 @@ export function createControlBus({
 					}
 
 					if (method === 'session.tab.close' && onlyWs) {
-						const opened = await rpcClient.call('session.tab.open', {
-							workspace_id: onlyWs.id,
-							name: '1',
-							program: '',
-							cwd: effectiveCwd
-						})
+						const opened = await callDaemon(
+							'session.tab.open',
+							{
+								workspace_id: onlyWs.id,
+								name: '1',
+								program: '',
+								cwd: effectiveCwd
+							},
+							undefined,
+							meshRemote
+						)
 						const newTabId = opened?.tab_id || null
 						const spawnedDoc = await getEnrichedSession({ fresh: true, skipProc: true })
 						const wsNow = (spawnedDoc.workspaces || []).find((w) => w.id === onlyWs.id)
@@ -3474,21 +3484,31 @@ export function createControlBus({
 						}
 					}
 
-					const opened = await rpcClient.call('session.workspace.open', {
-						name: 'shell',
-						cwd: effectiveCwd
-					})
+					const opened = await callDaemon(
+						'session.workspace.open',
+						{
+							name: 'shell',
+							cwd: effectiveCwd
+						},
+						undefined,
+						meshRemote
+					)
 					let spawnedPid = opened?.pid
 					const newWsId = opened?.workspace_id
 					let spawnedDoc = await getEnrichedSession({ fresh: true, skipProc: true })
 					let newWs = (spawnedDoc.workspaces || []).find((w) => w.id === newWsId)
 					if (newWs && (!newWs.tabs || newWs.tabs.length === 0)) {
-						const openedTab = await rpcClient.call('session.tab.open', {
-							workspace_id: newWsId,
-							name: 'shell',
-							program: 'sh',
-							cwd: effectiveCwd
-						})
+						const openedTab = await callDaemon(
+							'session.tab.open',
+							{
+								workspace_id: newWsId,
+								name: 'shell',
+								program: 'sh',
+								cwd: effectiveCwd
+							},
+							undefined,
+							meshRemote
+						)
 						spawnedPid = openedTab?.pid
 						spawnedDoc = await getEnrichedSession({ fresh: true, skipProc: true })
 						newWs = (spawnedDoc.workspaces || []).find((w) => w.id === newWsId)

@@ -437,25 +437,25 @@ export class LatticeStore {
 	private refreshing = false;
 
 	activeWorkspace = $derived(
-		this.workspaces.find((w) => w.id === this.activeWorkspaceId) ?? this.workspaces[0]
+		this.workspaces?.find((w) => w.id === this.activeWorkspaceId) ?? this.workspaces?.[0]
 	);
 	activeTab = $derived.by(() => {
 		const ws = this.activeWorkspace;
-		return ws.tabs.find((t) => t.id === ws.activeTabId) ?? ws.tabs[0];
+		return ws?.tabs?.find((t) => t.id === ws.activeTabId) ?? ws?.tabs?.[0];
 	});
 	activePane = $derived.by(() => {
 		const tab = this.activeTab;
-		return tab.panes.find((p) => p.id === tab.activePaneId) ?? tab.panes[0];
+		return tab?.panes?.find((p) => p.id === tab.activePaneId) ?? tab?.panes?.[0];
 	});
 	activeComputer = $derived(
-		this.computers.find((c) => c.id === this.activeComputerId) ?? this.computers[0]
+		this.computers?.find((c) => c.id === this.activeComputerId) ?? this.computers?.[0]
 	);
 	connectedComputers = $derived(
 		this.computers.filter((c) => (c.isLocal ? c.status !== 'offline' : c.status === 'connected'))
 	);
 	hasMultipleConnectedMachines = $derived(this.connectedComputers.length > 1);
 	activeTargetCode = $derived(
-		`${this.activeWorkspace.code}:${this.activeTab.code}:${this.activePane.code}`
+		`${this.activeWorkspace?.code ?? ''}:${this.activeTab?.code ?? ''}:${this.activePane?.code ?? ''}`
 	);
 	managingComputer = $derived(
 		this.managingComputerId
@@ -4383,14 +4383,14 @@ export class LatticeStore {
 	}
 
 	clearPane(paneId?: string) {
-		const pane = paneId ? this.activeTab.panes.find((item) => item.id === paneId) : this.activePane;
+		const pane = paneId ? this.activeTab?.panes?.find((item) => item.id === paneId) : this.activePane;
 		if (!pane) return;
 		this.sendPaneRawInput(pane.id, '\x0c');
 		this.showToast('Cleared terminal');
 	}
 
 	async copyScreen(paneId?: string, overrideText?: string) {
-		const pane = paneId ? this.activeTab.panes.find((item) => item.id === paneId) : this.activePane;
+		const pane = paneId ? this.activeTab?.panes?.find((item) => item.id === paneId) : this.activePane;
 		if (!pane) return;
 		const text = overrideText || this.terminalApis.get(pane.id)?.getVisibleText() || '';
 		try {

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -131,7 +132,7 @@ impl AdapterResilienceRegistry {
     }
 
     pub fn check_allow(&self, adapter_name: &str) -> Result<(), String> {
-        let mut guard = self.breakers.lock().unwrap();
+        let mut guard = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.get_mut(adapter_name) else {
             return Ok(());
         };
@@ -153,8 +154,32 @@ impl AdapterResilienceRegistry {
         Ok(())
     }
 
+    /// Acquires a circuit-breaker permit wrapped in an RAII drop guard.
+    /// Guarantees any half-open probe slot is ALWAYS released on non-5xx errors,
+    /// policy errors, panics, or dropped/cancelled futures.
+    pub fn acquire_permit<'a>(
+        &'a self,
+        adapter_name: &str,
+    ) -> Result<CircuitBreakerGuard<'a>, String> {
+        self.check_allow(adapter_name)?;
+        Ok(CircuitBreakerGuard {
+            registry: self,
+            adapter_name: adapter_name.to_string(),
+            settled: false,
+        })
+    }
+
+    pub fn release_half_open(&self, adapter_name: &str) {
+        let mut guard = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(adapter_name)
+            && state.half_open_in_flight
+        {
+            state.half_open_in_flight = false;
+        }
+    }
+
     pub fn record_success(&self, adapter_name: &str) {
-        let mut guard = self.breakers.lock().unwrap();
+        let mut guard = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = guard.get_mut(adapter_name) {
             state.consecutive_failures = 0;
             state.opened_at = None;
@@ -163,7 +188,7 @@ impl AdapterResilienceRegistry {
     }
 
     pub fn record_failure(&self, adapter_name: &str) {
-        let mut guard = self.breakers.lock().unwrap();
+        let mut guard = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.entry(adapter_name.to_string()).or_default();
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         if state.half_open_in_flight || state.consecutive_failures >= self.failure_threshold {
@@ -173,7 +198,7 @@ impl AdapterResilienceRegistry {
     }
 
     pub fn is_open(&self, adapter_name: &str) -> bool {
-        let guard = self.breakers.lock().unwrap();
+        let guard = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.get(adapter_name) else {
             return false;
         };
@@ -183,13 +208,41 @@ impl AdapterResilienceRegistry {
     }
 
     pub fn reset(&self, adapter_name: &str) {
-        let mut guard = self.breakers.lock().unwrap();
+        let mut guard = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(adapter_name);
     }
 
     pub fn reset_all(&self) {
-        let mut guard = self.breakers.lock().unwrap();
+        let mut guard = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
+    }
+}
+
+/// RAII guard for circuit breaker permits. Releases any in-flight half-open probe
+/// automatically if dropped without an explicit `record_success` or `record_failure`.
+pub struct CircuitBreakerGuard<'a> {
+    registry: &'a AdapterResilienceRegistry,
+    adapter_name: String,
+    settled: bool,
+}
+
+impl<'a> CircuitBreakerGuard<'a> {
+    pub fn record_success(&mut self) {
+        self.registry.record_success(&self.adapter_name);
+        self.settled = true;
+    }
+
+    pub fn record_failure(&mut self) {
+        self.registry.record_failure(&self.adapter_name);
+        self.settled = true;
+    }
+}
+
+impl Drop for CircuitBreakerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.registry.release_half_open(&self.adapter_name);
+        }
     }
 }
 
@@ -637,11 +690,28 @@ fn is_sensitive_cross_origin_header(name: &str) -> bool {
 
 fn is_private_or_loopback_v4(v4: std::net::Ipv4Addr) -> bool {
     let [a, b, _, _] = v4.octets();
-    v4.is_loopback() // 127.0.0.0/8
+    a == 0 // 0.0.0.0/8 ("this host on this network", routes to loopback on Linux)
+        || v4.is_loopback() // 127.0.0.0/8
         || v4.is_private() // 10/8, 172.16/12, 192.168/16
         || v4.is_link_local() // 169.254/16
         || v4.is_unspecified() // 0.0.0.0
         || (a == 100 && (b & 0xc0) == 64) // CGNAT 100.64.0.0/10
+}
+
+fn is_blocked_transition_or_sitelocal_v6(v6: std::net::Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+    (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4])
+        // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+        // SIIT IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+        || (segs[0..4] == [0; 4] && segs[4] == 0xffff && segs[5] == 0x0000)
+        // 6to4 2002::/16 (RFC 3056)
+        || segs[0] == 0x2002
+        // Teredo 2001:0000::/32 (RFC 4380)
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)
+        // Deprecated IPv6 site-local fec0::/10 (RFC 3879)
+        || (segs[0] & 0xffc0) == 0xfec0
 }
 
 fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
@@ -650,6 +720,9 @@ fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V6(v6) => {
             if let Some(m) = v6.to_ipv4_mapped() {
                 return is_private_or_loopback_v4(m);
+            }
+            if is_blocked_transition_or_sitelocal_v6(v6) {
+                return true;
             }
             // IPv4-compatible IPv6 (::a.b.c.d, excluding :: and ::1)
             let segs = v6.segments();
@@ -687,7 +760,8 @@ fn check_redirect_ip_allowed(
 
 fn is_blocked_metadata_ip(ip: std::net::IpAddr) -> bool {
     let is_blocked_v4 = |v4: std::net::Ipv4Addr| -> bool {
-        v4.is_link_local()
+        v4.octets()[0] == 0 // 0.0.0.0/8
+            || v4.is_link_local()
             || v4.is_unspecified()
             || v4.is_multicast()
             || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200) // Alibaba Cloud IMDS
@@ -697,6 +771,9 @@ fn is_blocked_metadata_ip(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V6(v6) => {
             if let Some(m) = v6.to_ipv4_mapped() {
                 return is_blocked_v4(m);
+            }
+            if is_blocked_transition_or_sitelocal_v6(v6) {
+                return true;
             }
             // IPv4-compatible IPv6 (::a.b.c.d, excluding :: and ::1)
             let segs = v6.segments();
@@ -717,6 +794,30 @@ fn is_blocked_metadata_ip(ip: std::net::IpAddr) -> bool {
                 || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
         }
     }
+}
+
+/// Validates resolved DNS IP addresses for SSRF policy on every request, retry, redirect,
+/// and pagination page. Rejects blocked metadata/transition prefixes, mixed public + private
+/// dual-record DNS answers, and public->private transitions. Returns `Ok(has_public)`.
+fn validate_resolved_ips(
+    target_host: &str,
+    resolved_ips: &[std::net::IpAddr],
+    session_was_public: bool,
+) -> Result<bool, String> {
+    if resolved_ips.iter().any(|&ip| is_blocked_metadata_ip(ip)) {
+        return Err(format!(
+            "refusing outbound adapter call to blocked metadata, 0.0.0.0/8, or IPv6 transition IP for '{target_host}'"
+        ));
+    }
+    let has_private = resolved_ips.iter().any(|&ip| is_private_or_loopback_ip(ip));
+    let has_public = resolved_ips.iter().any(|&ip| !is_private_or_loopback_ip(ip));
+    if has_private && has_public {
+        return Err(format!(
+            "refusing outbound adapter call to '{target_host}': DNS returned mixed public and private/loopback IP addresses"
+        ));
+    }
+    check_redirect_ip_allowed(session_was_public, target_host, resolved_ips)?;
+    Ok(has_public)
 }
 
 fn scrub_secrets_bytes(raw: &[u8], secrets: &[Zeroizing<String>]) -> Vec<u8> {
@@ -750,23 +851,68 @@ fn scrub_secrets_bytes(raw: &[u8], secrets: &[Zeroizing<String>]) -> Vec<u8> {
     buf
 }
 
+fn percent_encode_rfc3986(raw: &str, lower_hex: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if lower_hex {
+            out.push_str(&format!("%{b:02x}"));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_encode_url_component_lower(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02x}"));
+        }
+    }
+    out
+}
+
 fn expand_scrub_variants(base_secrets: Vec<Zeroizing<String>>) -> Vec<Zeroizing<String>> {
-    let mut out = Vec::with_capacity(base_secrets.len() * 3);
+    let mut out: Vec<Zeroizing<String>> = Vec::with_capacity(base_secrets.len() * 8);
+    let push_unique = |list: &mut Vec<Zeroizing<String>>, cand: String| {
+        if cand.len() >= 4 && !list.iter().any(|existing| existing.as_str() == cand.as_str()) {
+            list.push(Zeroizing::new(cand));
+        }
+    };
     for s in base_secrets {
         if s.len() >= 4 {
-            let b64 = Zeroizing::new(b64_encode(s.as_bytes()));
-            let url_enc = Zeroizing::new(percent_encode_url_component(s.as_str()));
-            out.push(s);
-            if b64.len() >= 4 {
-                out.push(b64);
-            }
-            if url_enc.len() >= 4 {
-                out.push(url_enc);
-            }
-        } else {
+            let b64 = b64_encode(s.as_bytes());
+            let b64_unpadded = b64.trim_end_matches('=').to_string();
+            let b64_url = b64.replace('+', "-").replace('/', "_");
+            let b64_url_unpadded = b64_url.trim_end_matches('=').to_string();
+            let url_enc_up = percent_encode_url_component(s.as_str());
+            let url_enc_lo = percent_encode_url_component_lower(s.as_str());
+            let rfc_up = percent_encode_rfc3986(s.as_str(), false);
+            let rfc_lo = percent_encode_rfc3986(s.as_str(), true);
+            let form_up = rfc_up.replace("%20", "+");
+            let form_lo = rfc_lo.replace("%20", "+");
+            push_unique(&mut out, s.to_string());
+            push_unique(&mut out, b64);
+            push_unique(&mut out, b64_unpadded);
+            push_unique(&mut out, b64_url);
+            push_unique(&mut out, b64_url_unpadded);
+            push_unique(&mut out, url_enc_up);
+            push_unique(&mut out, url_enc_lo);
+            push_unique(&mut out, rfc_up);
+            push_unique(&mut out, rfc_lo);
+            push_unique(&mut out, form_up);
+            push_unique(&mut out, form_lo);
+        } else if !s.is_empty() {
             out.push(s);
         }
     }
+    // Scrub longest variants first so full prefixed/encoded forms redact cleanly before substrings.
+    out.sort_by(|a, b| b.len().cmp(&a.len()));
     out
 }
 
@@ -1307,9 +1453,9 @@ async fn send_single_http_request(
     extra_headers: &[(String, String)],
     vault: &VaultMaterial,
     send_vault_headers: bool,
-    reject_private_or_loopback: bool,
+    session_was_public: &AtomicBool,
     timeout: Duration,
-) -> Result<(ParsedHttpResponse, bool), FetchError> {
+) -> Result<ParsedHttpResponse, FetchError> {
     let has_vault_secrets = send_vault_headers && vault.has_secrets();
     if has_vault_secrets
         && !target_url.https
@@ -1381,17 +1527,18 @@ async fn send_single_http_request(
                 "DNS lookup returned no addresses for {addr}"
             )));
         }
-        if resolved.iter().any(|sa| is_blocked_metadata_ip(sa.ip())) {
-            return Err(FetchError::Policy(format!(
-                "refusing outbound adapter call to link-local / cloud metadata IP for '{}'",
-                target_url.host
-            )));
-        }
         let resolved_ips: Vec<std::net::IpAddr> = resolved.iter().map(|sa| sa.ip()).collect();
-        let resolved_any_private_or_loopback =
-            resolved_ips.iter().any(|&ip| is_private_or_loopback_ip(ip));
-        check_redirect_ip_allowed(reject_private_or_loopback, &target_url.host, &resolved_ips)
-            .map_err(FetchError::Policy)?;
+        let has_public = validate_resolved_ips(
+            &target_url.host,
+            &resolved_ips,
+            session_was_public.load(AtomicOrdering::SeqCst),
+        )
+        .map_err(FetchError::Policy)?;
+        if has_public {
+            // Pin public-session flag BEFORE TCP connect so subsequent retries,
+            // redirects, and pagination pages can NEVER rebind to private/loopback IPs.
+            session_was_public.store(true, AtomicOrdering::SeqCst);
+        }
         if has_vault_secrets
             && !target_url.https
             && !adapter.allow_insecure_http
@@ -1476,7 +1623,7 @@ async fn send_single_http_request(
                     }
                 })?
         };
-        Ok::<(Vec<u8>, bool), FetchError>((raw, resolved_any_private_or_loopback))
+        Ok::<Vec<u8>, FetchError>(raw)
     })
     .await
     .map_err(|_| {
@@ -1487,8 +1634,8 @@ async fn send_single_http_request(
     })?;
     drop(req_head);
 
-    let (raw_bytes, resolved_any_private_or_loopback) = match raw_resp {
-        Ok(pair) => pair,
+    let raw_bytes = match raw_resp {
+        Ok(bytes) => bytes,
         Err(FetchError::Policy(e)) => {
             return Err(FetchError::Policy(scrub_secrets_str(&e, &vault.scrub_secrets)));
         }
@@ -1500,14 +1647,33 @@ async fn send_single_http_request(
         }
     };
 
-    let parsed = parse_http_response(&raw_bytes).map_err(|e| {
-        if e.contains("exceeded maximum allowed size") {
-            FetchError::Policy(e)
+    let mut parsed = parse_http_response(&raw_bytes).map_err(|e| {
+        let safe_e = scrub_secrets_str(&e, &vault.scrub_secrets);
+        if safe_e.contains("exceeded maximum allowed size") {
+            FetchError::Policy(safe_e)
         } else {
-            FetchError::Transport(e)
+            FetchError::Transport(safe_e)
         }
     })?;
-    Ok((parsed, resolved_any_private_or_loopback))
+
+    // CRATES-ADAPTER-H1: Scrub all Vault secret variants from reflected response headers
+    // (ETag, Last-Modified, Location, Link) before they are persisted, followed, or returned.
+    if !vault.scrub_secrets.is_empty() {
+        parsed.etag = parsed
+            .etag
+            .map(|s| scrub_secrets_str(&s, &vault.scrub_secrets));
+        parsed.last_modified = parsed
+            .last_modified
+            .map(|s| scrub_secrets_str(&s, &vault.scrub_secrets));
+        parsed.location = parsed
+            .location
+            .map(|s| scrub_secrets_str(&s, &vault.scrub_secrets));
+        parsed.link = parsed
+            .link
+            .map(|s| scrub_secrets_str(&s, &vault.scrub_secrets));
+    }
+
+    Ok(parsed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1520,6 +1686,7 @@ async fn execute_with_redirects(
     rendered_headers: &[(String, String)],
     extra_headers: &[(String, String)],
     vault: &VaultMaterial,
+    session_was_public: &AtomicBool,
     timeout: Duration,
 ) -> Result<(ParsedUrl, ParsedHttpResponse), FetchError> {
     let orig_origin = initial_url.origin_key();
@@ -1534,10 +1701,9 @@ async fn execute_with_redirects(
     let mut cur_rendered_headers = rendered_headers.to_vec();
     let mut cur_extra_headers = extra_headers.to_vec();
     let mut send_vault_headers = true;
-    let mut initial_was_public = false;
 
     for hop in 0..=max_hops {
-        let (resp, resolved_private_or_loopback) = send_single_http_request(
+        let resp = send_single_http_request(
             adapter,
             &cur_url,
             &cur_method,
@@ -1547,14 +1713,10 @@ async fn execute_with_redirects(
             &cur_extra_headers,
             vault,
             send_vault_headers,
-            hop > 0 && initial_was_public,
+            session_was_public,
             timeout,
         )
         .await?;
-
-        if hop == 0 {
-            initial_was_public = !resolved_private_or_loopback;
-        }
 
         if adapter.redirect.follow_redirects
             && matches!(resp.status_code, 301 | 302 | 303 | 307 | 308)
@@ -1566,7 +1728,8 @@ async fn execute_with_redirects(
                     adapter.name
                 )));
             }
-            let next_url = resolve_relative_url(&cur_url, loc).map_err(FetchError::Policy)?;
+            let next_url = resolve_relative_url(&cur_url, loc)
+                .map_err(|e| FetchError::Policy(scrub_secrets_str(&e, &vault.scrub_secrets)))?;
             if cur_url.https && !next_url.https {
                 return Err(FetchError::Policy(
                     "refusing https:// -> http:// redirect downgrade".into(),
@@ -1576,7 +1739,7 @@ async fn execute_with_redirects(
             if crossed_origin && adapter.redirect.same_origin_only {
                 return Err(FetchError::Policy(format!(
                     "refusing cross-origin redirect to '{}' while redirect.same_origin_only is enabled",
-                    next_url.host_authority()
+                    scrub_secrets_str(&next_url.host_authority(), &vault.scrub_secrets)
                 )));
             }
             if crossed_origin {
@@ -1624,6 +1787,7 @@ async fn execute_with_retries(
     rendered_headers: &[(String, String)],
     extra_headers: &[(String, String)],
     vault: &VaultMaterial,
+    session_was_public: &AtomicBool,
     timeout: Duration,
 ) -> Result<(ParsedUrl, ParsedHttpResponse), FetchError> {
     let max_retries = adapter.retry.max_retries.min(10);
@@ -1637,6 +1801,7 @@ async fn execute_with_retries(
             rendered_headers,
             extra_headers,
             vault,
+            session_was_public,
             timeout,
         )
         .await
@@ -1654,7 +1819,12 @@ async fn execute_with_retries(
                 }
                 return Ok((final_url, resp));
             }
-            Err(FetchError::Policy(e)) => return Err(FetchError::Policy(e)),
+            Err(FetchError::Policy(e)) => {
+                return Err(FetchError::Policy(scrub_secrets_str(
+                    &e,
+                    &vault.scrub_secrets,
+                )));
+            }
             Err(FetchError::Transport(e)) => {
                 if attempt < max_retries {
                     let delay_ms = compute_retry_delay_ms(adapter, attempt, None);
@@ -1663,7 +1833,10 @@ async fn execute_with_retries(
                     }
                     continue;
                 }
-                return Err(FetchError::Transport(e));
+                return Err(FetchError::Transport(scrub_secrets_str(
+                    &e,
+                    &vault.scrub_secrets,
+                )));
             }
         }
     }
@@ -1983,7 +2156,18 @@ pub async fn invoke_api_adapter(
             None => None,
         };
         let ck = match adapter.tls.client_key_secret.as_deref() {
-            Some(sn) => Some(st.vault_decrypt_internal_only(sn).map_err(|e| e.to_string())?),
+            Some(sn) => {
+                let raw = st
+                    .vault_decrypt_internal_only(sn)
+                    .map_err(|e| e.to_string())?;
+                if let Ok(s) = std::str::from_utf8(raw.as_slice()) {
+                    let trimmed = s.trim();
+                    if trimmed.len() >= 4 {
+                        scrub_list.push(Zeroizing::new(trimmed.to_string()));
+                    }
+                }
+                Some(raw)
+            }
             None => None,
         };
         let scrub_list = expand_scrub_variants(scrub_list);
@@ -1997,6 +2181,23 @@ pub async fn invoke_api_adapter(
         };
         (adapter, vault, existing_cursor)
     };
+
+    let scrub_secrets = vault.scrub_secrets.clone();
+    invoke_api_adapter_inner(store, req, t0, cursor_scope, adapter, vault, existing_cursor)
+        .await
+        .map_err(|e| scrub_secrets_str(&e, &scrub_secrets))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn invoke_api_adapter_inner(
+    store: Arc<Mutex<Storage>>,
+    req: AdapterInvokeRequest,
+    t0: Instant,
+    cursor_scope: String,
+    adapter: ApiAdapterConfig,
+    vault: VaultMaterial,
+    existing_cursor: Option<AdapterCursorState>,
+) -> Result<AdapterInvokeResult, String> {
 
     // 2. Pin static scheme/host/port BEFORE interpolating req.vars (blocks authority hijacking),
     // and block sending Vault secrets over plaintext HTTP to non-loopback hosts unless opted in.
@@ -2048,10 +2249,12 @@ pub async fn invoke_api_adapter(
         _ => None,
     };
 
-    // 4. Circuit breaker check before outbound network I/O
-    global_resilience_registry().check_allow(&adapter.name)?;
+    // 4. Circuit breaker RAII permit before outbound network I/O (auto-releases half-open probe
+    //    on non-5xx errors, policy errors, panics, or dropped/cancelled futures).
+    let mut cb_guard = global_resilience_registry().acquire_permit(&adapter.name)?;
 
     let timeout = Duration::from_millis(adapter.timeout_ms.clamp(500, 120_000));
+    let session_was_public = AtomicBool::new(false);
     let pagination_mode = adapter.pagination.mode.to_ascii_lowercase();
     let max_pages: usize = if pagination_mode == "none" {
         1
@@ -2214,6 +2417,7 @@ pub async fn invoke_api_adapter(
             &rendered_headers,
             &extra_headers,
             &vault,
+            &session_was_public,
             timeout,
         )
         .await
@@ -2221,22 +2425,28 @@ pub async fn invoke_api_adapter(
             Ok(pair) => pair,
             Err(FetchError::Policy(msg)) => return Err(msg),
             Err(FetchError::Transport(msg)) => {
-                global_resilience_registry().record_failure(&adapter.name);
+                cb_guard.record_failure();
                 return Err(msg);
             }
         };
 
         if page_idx == 0 {
-            first_page_url = final_url.to_url_string();
-            first_page_etag = resp.etag.clone();
-            first_page_last_modified = resp.last_modified.clone();
+            first_page_url = scrub_secrets_str(&final_url.to_url_string(), &vault.scrub_secrets);
+            first_page_etag = resp
+                .etag
+                .as_deref()
+                .map(|s| scrub_secrets_str(s, &vault.scrub_secrets));
+            first_page_last_modified = resp
+                .last_modified
+                .as_deref()
+                .map(|s| scrub_secrets_str(s, &vault.scrub_secrets));
         }
         pages_fetched += 1;
         last_status_code = resp.status_code;
 
         // Cleanly handle 304 Not Modified on conditional cursor poll
         if resp.status_code == 304 && req.use_cursor && page_idx == 0 {
-            global_resilience_registry().record_success(&adapter.name);
+            cb_guard.record_success();
             not_modified = true;
             all_ok = true;
             break;
@@ -2254,13 +2464,18 @@ pub async fn invoke_api_adapter(
 
         if !http_ok {
             if last_status_code >= 500 || last_status_code == 429 {
-                global_resilience_registry().record_failure(&adapter.name);
+                cb_guard.record_failure();
+            } else {
+                // Non-5xx/non-429 HTTP response (e.g. 400/404): upstream is reachable,
+                // close circuit / release half-open probe cleanly!
+                cb_guard.record_success();
             }
             all_ok = false;
         } else if gql_has_errors {
+            cb_guard.record_success();
             all_ok = false;
         } else {
-            global_resilience_registry().record_success(&adapter.name);
+            cb_guard.record_success();
         }
 
         let page_extracted: Value = if let Some(ref ep) = adapter.extract_path {
@@ -2373,6 +2588,15 @@ pub async fn invoke_api_adapter(
             _ => break,
         }
     }
+
+    // Scrub URL, cursor, and conditional-GET metadata before dropping vault material
+    first_page_url = scrub_secrets_str(&first_page_url, &vault.scrub_secrets);
+    first_page_etag = first_page_etag.map(|s| scrub_secrets_str(&s, &vault.scrub_secrets));
+    first_page_last_modified =
+        first_page_last_modified.map(|s| scrub_secrets_str(&s, &vault.scrub_secrets));
+    last_returned_cursor =
+        last_returned_cursor.map(|s| scrub_secrets_str(&s, &vault.scrub_secrets));
+    let scrub_for_cursor = vault.scrub_secrets.clone();
 
     drop(vault);
 
@@ -2542,18 +2766,25 @@ pub async fn invoke_api_adapter(
     // 6. Persist updated AdapterCursorState ONLY AFTER items are validated & enqueued!
     let effective_next_cursor = last_returned_cursor
         .clone()
-        .or_else(|| existing_cursor.as_ref().and_then(|c| c.cursor.clone()));
+        .or_else(|| existing_cursor.as_ref().and_then(|c| c.cursor.clone()))
+        .map(|s| scrub_secrets_str(&s, &scrub_for_cursor));
     if req.use_cursor && all_ok {
         let now_ts = UtcDateTime::now().to_rfc3339();
         let prev = existing_cursor.unwrap_or_default();
+        let scrubbed_etag = first_page_etag
+            .or(prev.etag)
+            .map(|s| scrub_secrets_str(&s, &scrub_for_cursor));
+        let scrubbed_lm = first_page_last_modified
+            .or(prev.last_modified)
+            .map(|s| scrub_secrets_str(&s, &scrub_for_cursor));
         let updated_state = AdapterCursorState {
             adapter_name: adapter.name.clone(),
             scope_key: cursor_scope,
             origin_machine_id: prev.origin_machine_id,
             cursor: effective_next_cursor.clone(),
             next_url: None,
-            etag: first_page_etag.or(prev.etag),
-            last_modified: first_page_last_modified.or(prev.last_modified),
+            etag: scrubbed_etag,
+            last_modified: scrubbed_lm,
             last_seen_id: prev.last_seen_id,
             high_water_mark_ms: prev.high_water_mark_ms,
             checkpoint_data: if prev.checkpoint_data.is_null() {
@@ -3920,5 +4151,276 @@ mod tests {
         assert!(suites.contains(&rustls::CipherSuite::TLS13_AES_128_GCM_SHA256));
 
         assert!(build_rustls_client_config(None, None, None).is_ok());
+    }
+
+    #[test]
+    fn c3_ssrf_blocks_zero_net_nat64_siit_6to4_teredo_sitelocal_and_dual_record_dns() {
+        use std::net::IpAddr;
+
+        let blocked_ips = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "0.255.255.255",
+            "::ffff:0.1.2.3",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "64:ff9b:1:abcd::127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "fec0::1",
+            "febf::1", // wait: check febf is NOT fec0, only fec0..feff
+        ];
+        for raw in &blocked_ips[..blocked_ips.len() - 1] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                is_blocked_metadata_ip(ip),
+                "expected {raw} to be blocked by is_blocked_metadata_ip"
+            );
+            assert!(
+                is_private_or_loopback_ip(ip),
+                "expected {raw} to be classified private/blocked"
+            );
+            assert!(
+                validate_resolved_ips("evil.example", &[ip], false).is_err(),
+                "expected validate_resolved_ips to reject {raw} even on hop 0"
+            );
+        }
+        // Boundary check: febf::1 is not in fec0::/10, feff::1 IS in fec0::/10
+        assert!(!is_blocked_transition_or_sitelocal_v6("febf::1".parse().unwrap()));
+        assert!(is_blocked_transition_or_sitelocal_v6("feff::1".parse().unwrap()));
+
+        // Dual-record DNS bypass: mixing public + private/loopback MUST be rejected!
+        let pub_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let priv_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let err = validate_resolved_ips("dual.evil", &[pub_ip, priv_ip], false).unwrap_err();
+        assert!(err.contains("mixed public and private/loopback"), "got: {err}");
+
+        // Pure public sets session_was_public=true; subsequent retry/pagination resolving private MUST fail!
+        assert_eq!(validate_resolved_ips("api.example", &[pub_ip], false).unwrap(), true);
+        let rebind_err = validate_resolved_ips("api.example", &[priv_ip], true).unwrap_err();
+        assert!(rebind_err.contains("refusing redirect from public host"), "got: {rebind_err}");
+    }
+
+    #[tokio::test]
+    async fn crates_adapter_h1_scrubs_vault_secrets_from_etag_last_modified_location_url_cursor_and_errors()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(Storage::open(tmp.path()).unwrap()));
+        let secret_val = "sk_live_vault_reflection_canary_987654/a+b";
+        let secret_url = percent_encode_rfc3986(secret_val, false);
+        let secret_b64 = b64_encode(secret_val.as_bytes());
+        store
+            .lock()
+            .unwrap()
+            .vault_set_secret(&VaultSecretWriteInput {
+                name: "reflect_tok".into(),
+                kind: Some("token".into()),
+                description: String::new(),
+                secret_bytes: Zeroizing::new(secret_val.as_bytes().to_vec()),
+            })
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sec_url_c = secret_url.clone();
+        let sec_b64_c = secret_b64.clone();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                if first_line.contains("/reflect-etag") {
+                    let body = serde_json::to_vec(&json!({
+                        "items": [{ "id": "1" }],
+                        "next_cursor": format!("cur-{sec_b64_c}")
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"etag-{secret_val}\"\r\nLast-Modified: lm-{sec_url_c}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                } else if first_line.contains("/reflect-redir") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: /reflect-done?leaked={sec_url_c}&raw={secret_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = br#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            }
+        });
+
+        {
+            let mut st = store.lock().unwrap();
+            st.upsert_api_adapter(&ApiAdapterUpsertInput {
+                name: "h1-etag".into(),
+                url: format!("http://{addr}/reflect-etag"),
+                auth: Some(ApiAdapterAuth {
+                    kind: "bearer".into(),
+                    secret_name: Some("reflect_tok".into()),
+                    ..Default::default()
+                }),
+                extract_path: Some("items".into()),
+                split_array: true,
+                pagination: Some(AdapterPaginationConfig {
+                    mode: "cursor".into(),
+                    next_cursor_path: Some("next_cursor".into()),
+                    max_pages: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+            st.upsert_api_adapter(&ApiAdapterUpsertInput {
+                name: "h1-redir".into(),
+                url: format!("http://{addr}/reflect-redir"),
+                auth: Some(ApiAdapterAuth {
+                    kind: "bearer".into(),
+                    secret_name: Some("reflect_tok".into()),
+                    ..Default::default()
+                }),
+                redirect: Some(AdapterRedirectPolicy {
+                    follow_redirects: true,
+                    max_redirects: 2,
+                    same_origin_only: true,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let r1 = invoke_api_adapter(
+            store.clone(),
+            AdapterInvokeRequest {
+                adapter_name: "h1-etag".into(),
+                use_cursor: true,
+                cursor_scope: Some("sec".into()),
+                skip_enqueue: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let r1_json = serde_json::to_string(&r1).unwrap();
+        assert!(!r1_json.contains(secret_val));
+        assert!(!r1_json.contains(&secret_url));
+        assert!(!r1_json.contains(&secret_b64));
+
+        let cur = store
+            .lock()
+            .unwrap()
+            .get_adapter_cursor("h1-etag", "sec")
+            .unwrap()
+            .unwrap();
+        let cur_json = serde_json::to_string(&cur).unwrap();
+        assert!(!cur_json.contains(secret_val), "ETag leaked raw secret: {cur_json}");
+        assert!(!cur_json.contains(&secret_url), "Last-Modified leaked url-encoded secret: {cur_json}");
+        assert!(!cur_json.contains(&secret_b64), "cursor leaked base64 secret: {cur_json}");
+
+        let r2 = invoke_api_adapter(
+            store.clone(),
+            AdapterInvokeRequest {
+                adapter_name: "h1-redir".into(),
+                skip_enqueue: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r2.url.contains(secret_val), "result.url leaked raw secret: {}", r2.url);
+        assert!(!r2.url.contains(&secret_url), "result.url leaked url-encoded secret: {}", r2.url);
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_raii_guard_releases_half_open_probe_on_4xx_drop_and_panic() {
+        // 1. Dropped / cancelled guard releases half-open probe cleanly
+        let reg = AdapterResilienceRegistry::with_config(1, Duration::from_millis(20));
+        reg.record_failure("probe-drop");
+        assert!(reg.is_open("probe-drop"));
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let _guard = reg.acquire_permit("probe-drop").unwrap();
+            // Concurrent second caller is blocked while probe is in flight
+            assert!(reg.acquire_permit("probe-drop").is_err());
+        } // _guard drops unsettled (simulating cancelled future or policy error)
+        // Slot MUST be released — next caller can acquire immediately!
+        let mut g2 = reg.acquire_permit("probe-drop").unwrap();
+        g2.record_success();
+        assert!(!reg.is_open("probe-drop"));
+
+        // 2. Panic while holding guard still releases half-open probe without poisoning registry
+        let reg2 = Arc::new(AdapterResilienceRegistry::with_config(1, Duration::from_millis(20)));
+        reg2.record_failure("probe-panic");
+        std::thread::sleep(Duration::from_millis(30));
+        let reg2_c = reg2.clone();
+        let _ = std::panic::catch_unwind(move || {
+            let _guard = reg2_c.acquire_permit("probe-panic").unwrap();
+            panic!("simulated probe panic");
+        });
+        assert!(reg2.acquire_permit("probe-panic").is_ok());
+
+        // 3. End-to-end HTTP 404 (non-5xx) during half-open probe MUST NOT deadlock adapter!
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(Storage::open(tmp.path()).unwrap()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let adapter_name = format!("cb-404-no-deadlock-{}", std::process::id());
+        store
+            .lock()
+            .unwrap()
+            .upsert_api_adapter(&ApiAdapterUpsertInput {
+                name: adapter_name.clone(),
+                url: format!("http://{addr}/missing"),
+                ..Default::default()
+            })
+            .unwrap();
+        let res1 = invoke_api_adapter(
+            store.clone(),
+            AdapterInvokeRequest {
+                adapter_name: adapter_name.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1.status_code, 404);
+        let res2 = invoke_api_adapter(
+            store.clone(),
+            AdapterInvokeRequest {
+                adapter_name: adapter_name.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.status_code, 404);
+        global_resilience_registry().reset(&adapter_name);
     }
 }

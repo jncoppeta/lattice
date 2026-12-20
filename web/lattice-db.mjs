@@ -63,6 +63,16 @@ export function createLatticeDb({ dbPath = defaultWebDbPath(), now = () => Date.
 		);
 	`)
 
+	if (!isMemory) {
+		for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+			try {
+				fs.chmodSync(p, 0o600)
+			} catch {
+				/* ignore ENOENT or non-POSIX */
+			}
+		}
+	}
+
 	const hasMigration = (v) =>
 		Boolean(db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(v))
 

@@ -946,17 +946,21 @@
 >
 	<!-- TOP BAR: Calm single-line header strictly matching Lattice Light & Dark chrome -->
 	<header
-		class="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border-subtle bg-panel/90 px-3 {isPaneMode
-			? ''
-			: 'sm:px-4'}"
+		class="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-border-subtle bg-panel/90 pr-2.5 sm:gap-2 sm:pr-4 {isPaneMode
+			? 'pl-3'
+			: lattice.isMobile
+				? 'pl-[44px]'
+				: !lattice.sidebarOpen
+					? 'pl-[48px]'
+					: 'pl-4'}"
 	>
-		<div class="flex min-w-0 items-center gap-2 overflow-x-auto">
+		<div class="flex min-w-0 items-center gap-1.5 overflow-x-auto sm:gap-2">
 			{#if !isPaneMode}
 				<button
 					type="button"
 					onclick={onClose}
 					data-trace-back-btn
-					class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border-subtle bg-canvas px-2 text-xs font-medium text-ink-muted transition-colors hover:border-border-strong hover:text-ink"
+					class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border-subtle bg-canvas px-1.5 text-xs font-medium text-ink-muted transition-colors hover:border-border-strong hover:text-ink sm:px-2"
 					title="Return to terminals (Esc or click Trace icon)"
 				>
 					<ArrowLeft class="h-3.5 w-3.5" />
@@ -965,7 +969,7 @@
 			{/if}
 
 			<div class="flex shrink-0 items-center gap-1.5">
-				<Activity class="h-4 w-4 text-ink" />
+				<Activity class="hidden h-4 w-4 text-ink sm:block" />
 				<h2 class="text-sm font-semibold tracking-tight text-ink">
 					{isPaneMode ? `Session Traces${paneLabel ? ` · ${paneLabel}` : ''}` : 'Tracing'}
 				</h2>
@@ -1102,7 +1106,7 @@
 				>
 					<SlidersHorizontal class="h-3.5 w-3.5" />
 					<span class="hidden sm:inline">Forwarding</span>
-					<span class="rounded border border-border-subtle bg-panel px-1 py-0.5 font-mono text-[9px] uppercase leading-none {otlpExportActive ? 'text-ink font-medium' : 'text-ink-dim'}">
+					<span class="hidden rounded border border-border-subtle bg-panel px-1 py-0.5 font-mono text-[9px] uppercase leading-none sm:inline-block {otlpExportActive ? 'text-ink font-medium' : 'text-ink-dim'}">
 						{otlpExportActive ? otlpExportPresetLabel : 'Local'}
 					</span>
 				</button>
@@ -1394,7 +1398,8 @@
 						bind:this={searchInputEl}
 						type="text"
 						bind:value={searchQuery}
-						placeholder="Search — e.g. status:error, harness:claude, latency:>500, -harness:agy"
+						placeholder="Search"
+						title="Search text or structured filters (e.g. status:error, harness:claude, latency:>500)"
 						data-trace-search-input
 						class="h-8 w-full rounded-md border border-border-strong bg-canvas pr-12 pl-8 font-mono text-[11.5px] text-ink placeholder:font-sans placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
 					/>

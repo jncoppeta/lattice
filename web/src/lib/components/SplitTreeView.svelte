@@ -73,15 +73,15 @@
 	});
 
 	let zoomedTarget = $derived(
-		tab.zoomedPane ? tab.panes.find((p) => p.id === tab.zoomedPane) ?? null : null
+		tab?.zoomedPane ? tab.panes?.find((p) => p.id === tab.zoomedPane) ?? null : null
 	);
 
 	let mobileActivePaneId = $derived(
-		tab.panes.find((p) => p.id === tab.activePaneId)?.id ?? tab.panes[0]?.id ?? ''
+		tab?.panes?.find((p) => p.id === tab.activePaneId)?.id ?? tab?.panes?.[0]?.id ?? ''
 	);
 
 	let showDividers = $derived(
-		!lattice.isMobile && !zoomedTarget && tab.panes.length > 1 && geometry.splits.length > 0
+		!lattice.isMobile && !zoomedTarget && (tab?.panes?.length ?? 0) > 1 && geometry.splits.length > 0
 	);
 
 	function startDividerDrag(e: PointerEvent, split: LayoutSplitRect) {

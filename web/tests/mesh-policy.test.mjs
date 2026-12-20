@@ -1206,8 +1206,9 @@ test('Round 1 Findings #3/#4/#5/#6/#7: requiredMeshPolicyKeysForRpc covers all f
 		assert.equal(isAllowedRemoteRpcMethod(m), false, `${m} must be forbidden remotely`)
 	}
 
-	// Exact RPC -> Policy key mappings
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', {}), ['panes_spawn'])
+	// Exact RPC -> Policy key mappings (agent.open defaults to opencode unless program='sh')
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', {}), ['panes_spawn', 'panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', { program: 'sh' }), ['panes_spawn'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', { prompt: 'hello' }), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.spawn', { command: 'ls' }), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.tell'), ['panes_input'])
@@ -1256,7 +1257,7 @@ test('Round 1 Findings #3/#4/#5/#6/#7: requiredMeshPolicyKeysForRpc covers all f
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.swap_harness'), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.bootstrap'), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.restart_pty'), ['panes_spawn', 'panes_input'])
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.switch_harness'), ['panes_spawn'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.switch_harness'), ['unknown_rpc'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('seat.delegate'), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('orchestrator.chat'), ['panes_input'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('approval.resolve'), ['panes_input'])
@@ -2290,8 +2291,9 @@ test('Round 4 Findings #5 & #8: RPC policy mapping & forbidden admin methods', a
 		['panes_spawn', 'panes_input']
 	)
 
-	// Finding #8 & Gap 6/7: agent.open / agent.spawn with harness requires panes_input, and template/dag_template requires dags_templates
-	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', {}), ['panes_spawn'])
+	// Finding #8 & Gap 6/7 & Round 2 Finding 3: agent.open / agent.spawn defaults to opencode (requires panes_input unless program='sh')
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', {}), ['panes_spawn', 'panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', { program: 'sh' }), ['panes_spawn'])
 	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', { harness: 'codex' }), ['panes_spawn', 'panes_input'])
 	assert.deepEqual(
 		requiredMeshPolicyKeysForRpc('agent.open', { harness: 'codex', dag_template: 'build-pipeline' }),
@@ -4040,4 +4042,70 @@ test('Policy Audit Gaps 2, 5, 6/7, 8, 9, 11: fail-closed SSE, compound RPC parit
 		srv.closeAllConnections?.()
 		srv.close()
 	}
+})
+
+test('Security Review Round 1 Web Fixes: HIGH-W1/W2/W3, MEDIUM-W1/W2, LOW-W2 regressions', async () => {
+	const {
+		requiredMeshPolicyKeysForRpc,
+		isAllowedRemoteRpcMethod,
+		isHostAdminRpc,
+		HOST_ADMIN_RPC_RE
+	} = await import('../server.mjs')
+	const { isFsChunkedUploadMutating, startFsChunkedUpload, abortFsChunkedUpload } = await import('../fs-explorer.mjs')
+	const { buildWebhookRequest } = await import('../alert-webhook.mjs')
+
+	// HIGH-W3: wildcard *.overview & secret.* rejected remotely and fail closed in requiredMeshPolicyKeysForRpc
+	for (const m of ['trace.overview', 'eval.overview', 'memory.overview', 'secret.read', 'secret.prompt.list', 'vault.list', 'tls.status', 'eval.dataset.item.delete', 'eval.run.cancel', 'memory.pin']) {
+		assert.equal(isAllowedRemoteRpcMethod(m), false, `${m} must be forbidden remotely`)
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m), ['unknown_rpc'], `${m} must fail closed`)
+		assert.equal(isHostAdminRpc(m, {}), true, `${m} must require host admin`)
+	}
+
+	// HIGH-W3: all 8 spawn aliases enforce panes_input when command/prompt/harness/nested exec params are present
+	for (const m of ['session.workspace.new', 'session.tab.new', 'workspace.open', 'workspace.create', 'workspace.new', 'tab.open', 'tab.create', 'tab.new']) {
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m, {}), ['panes_spawn'], `${m} bare spawn`)
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m, { harness: 'sh' }), ['panes_spawn', 'panes_input'], `${m} with harness=sh`)
+		assert.deepEqual(requiredMeshPolicyKeysForRpc(m, { nested: { deep: { command: 'id' } } }), ['panes_spawn', 'panes_input'], `${m} nested command`)
+	}
+	// Unknown workspace.*/tab.* verb fails closed
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('workspace.exfiltrate'), ['unknown_rpc'])
+	// Overly deep nesting (>=16) fails closed -> requires panes_input
+	let deepObj = { harmless: 1 }
+	for (let i = 0; i < 18; i++) deepObj = { next: deepObj }
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.pane.open', deepObj), ['panes_spawn', 'panes_input'])
+
+	// HIGH-W2: HOST_ADMIN_RPC_RE matches newly hardened admin/destructive RPCs
+	for (const m of ['settings.get', 'vault.list', 'tls.status', 'memory.delete', 'memory.pin', 'eval.job.create', 'eval.run.start', 'watch.global', 'bindings.info']) {
+		assert.equal(HOST_ADMIN_RPC_RE.test(m), true, `HOST_ADMIN_RPC_RE must match ${m}`)
+	}
+
+	// MEDIUM-W1: isFsChunkedUploadMutating tracks overwrite / extractZip sessions
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-fs-mut-'))
+	try {
+		const mut = await startFsChunkedUpload({ dir: tmpDir, name: 'a.zip', size: 10, conflict: 'rename', extractZip: true })
+		const safe = await startFsChunkedUpload({ dir: tmpDir, name: 'b.txt', size: 10, conflict: 'rename', extractZip: false })
+		const ow = await startFsChunkedUpload({ dir: tmpDir, name: 'c.txt', size: 10, conflict: 'overwrite', extractZip: false })
+		assert.equal(isFsChunkedUploadMutating(mut.upload_id), true)
+		assert.equal(isFsChunkedUploadMutating(safe.upload_id), false)
+		assert.equal(isFsChunkedUploadMutating(ow.upload_id), true)
+		abortFsChunkedUpload(mut.upload_id)
+		abortFsChunkedUpload(safe.upload_id)
+		abortFsChunkedUpload(ow.upload_id)
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true })
+	}
+
+	// Alert webhook ntfy header CRLF sanitization
+	const built = buildWebhookRequest({ kind: 'ntfy', url: 'https://ntfy.example.com/t' }, { title: 'Alert\r\nX-Injected: evil', text: 'hi' })
+	assert.equal(built.headers.Title.includes('\r'), false)
+	assert.equal(built.headers.Title.includes('\n'), false)
+
+	// Security Review Round 2 Findings 3 & 4:
+	// agent.open defaults to 'opencode' -> requires panes_input unless explicitly spawning plain sh
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', {}), ['panes_spawn', 'panes_input'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', { program: 'sh' }), ['panes_spawn'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('agent.open', { program: 'sh', command: 'id' }), ['panes_spawn', 'panes_input'])
+	// session.workspace.open with template / dag_template requires dags_templates
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.workspace.open', { template: 'triage' }), ['panes_spawn', 'dags_templates'])
+	assert.deepEqual(requiredMeshPolicyKeysForRpc('session.workspace.create', { dag_template: 'ci' }), ['panes_spawn', 'dags_templates'])
 })

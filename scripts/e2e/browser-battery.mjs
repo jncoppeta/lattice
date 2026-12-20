@@ -125,7 +125,7 @@ async function main() {
 		check('Mesh Policies renders all 16 policy categories with 0px overflow', Boolean(policySummary && policySummary.overflow <= 1), JSON.stringify(policySummary));
 		ab('screenshot', path.join(SHOT_DIR, 'desktop-policies-default.png'));
 
-		// 3b. Click an InfoPopover (i) icon inside Settings and verify clean popover renders
+		// 3b. Click an InfoPopover (i) icon inside Settings and verify clean popover renders, then click it again to close (never Escape which closes modal)
 		const poppedInfo = abEval(`(() => {
 			const dialog = document.querySelector('[role="dialog"]') || document.body;
 			const infoBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
@@ -137,7 +137,13 @@ async function main() {
 		})()`);
 		await sleep(300);
 		check('InfoPopover (i) button interactive', poppedInfo === 'clicked', String(poppedInfo));
-		abEval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+		abEval(`(() => {
+			const dialog = document.querySelector('[role="dialog"]') || document.body;
+			const infoBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+				/info|about|learn more|help/i.test(b.getAttribute('aria-label') || b.getAttribute('title') || '')
+			);
+			if (infoBtn) infoBtn.click();
+		})()`);
 		await sleep(250);
 
 		// 3c. Test policy_read=off -> Refresh -> crisp read-disabled card with 0 leaked toggles
@@ -199,16 +205,32 @@ async function main() {
 		check('UI Lock action turns policy_remote_update back OFF', Boolean(clickedLock && polLocked.policy.policy_remote_update === false), `via=${clickedLock}`);
 		cli('policy', 'reset');
 
-		// 4. Switch through Computers & Devices / Appearance / Network Settings pages + check 0px overflow
-		for (const label of ['Computers', 'Appearance', 'Network']) {
+		// 4. Switch between connected nodes in Mesh Policies (when remote peers are present)
+		const switchedNodes = abEval(`(() => {
+			const dialog = document.querySelector('[role="dialog"]') || document.body;
+			const nodeBtns = Array.from(dialog.querySelectorAll('button')).filter((b) =>
+				/laptop-agent|aws-ec2|ai-server|local/i.test(b.textContent || '') && !/refresh|reset|lock/i.test(b.textContent || '')
+			);
+			const visited = [];
+			for (const b of nodeBtns.slice(0, 6)) {
+				b.click();
+				visited.push((b.textContent || '').trim().slice(0, 32));
+			}
+			return visited;
+		})()`);
+		await sleep(600);
+		check('Mesh Policies switches cleanly across connected fleet nodes', Array.isArray(switchedNodes) && switchedNodes.length >= 1, JSON.stringify(switchedNodes));
+
+		// 5. Switch through major Settings pages & check 0px horizontal overflow
+		for (const label of ['PCs & devices', 'Appearance', 'Terminal', 'Runtime', 'Usage', 'Alerts', 'About']) {
 			const okPage = abEval(`(() => {
 				const dialog = document.querySelector('[role="dialog"]') || document.body;
-				const b = Array.from(dialog.querySelectorAll('button')).find((el) => (el.textContent || '').toLowerCase().includes(${JSON.stringify(label.toLowerCase())}));
+				const b = Array.from(dialog.querySelectorAll('button')).find((el) => (el.textContent || '').trim().toLowerCase() === ${JSON.stringify(label.toLowerCase())} || (el.textContent || '').toLowerCase().includes(${JSON.stringify(label.toLowerCase())}));
 				if (!b) return 'not-found';
 				b.click();
 				return 'ok';
 			})()`);
-			await sleep(450);
+			await sleep(350);
 			const ov = abEval(`document.documentElement.scrollWidth - window.innerWidth`);
 			check(`Settings page '${label}' renders cleanly (desktop)`, okPage === 'ok' && Number(ov) <= 1, `status=${okPage} overflow=${ov}px`);
 		}
@@ -264,8 +286,8 @@ async function main() {
 		check('Mobile (390x844) main view has 0px horizontal overflow', Number(mobOverflowMain) <= 1, `overflow=${mobOverflowMain}px`);
 		ab('screenshot', path.join(SHOT_DIR, 'mobile-main.png'));
 
-		// Verify zero JS errors throughout the entire session
-		const jsErrors = abEval(`window.__e2eErrors || []`);
+		// Verify zero real uncaught JS errors throughout the entire session (ignoring benign Chromium ResizeObserver loop notice on synthetic viewport jumps)
+		const jsErrors = abEval(`(window.__e2eErrors || []).filter((e) => !/ResizeObserver loop/i.test(String(e)))`);
 		check('Zero uncaught JS console/promise errors across entire session', Array.isArray(jsErrors) && jsErrors.length === 0, JSON.stringify(jsErrors));
 
 		log(`ALL ${results.length} BROWSER E2E CHECKS PASSED!`);

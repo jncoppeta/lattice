@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -33,14 +34,41 @@ import (
 	"tailscale.com/wgengine/filter"
 )
 
-func isBlockedDerpIPAddr(ip net.IP) bool {
-	if ip == nil {
+func hasZeroPrefix(b []byte, n int) bool {
+	if len(b) < n {
 		return false
 	}
+	for i := 0; i < n; i++ {
+		if b[i] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isBlockedDerpIPAddr(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
 	if v4 := ip.To4(); v4 != nil {
-		// Block loopback, RFC1918, link-local (169.254.0.0/16), CGNAT (100.64.0.0/10 incl. Alibaba IMDS 100.100.100.200),
-		// unspecified (0.0.0.0), and multicast.
+		// Block 0.0.0.0/8 ("this network", routes to loopback on Linux),
+		// CGNAT 100.64.0.0/10 (incl. Alibaba IMDS 100.100.100.200),
+		// IETF protocol assignments 192.0.0.0/24, benchmarking 198.18.0.0/15,
+		// reserved/broadcast 240.0.0.0/4, plus loopback, RFC1918, link-local,
+		// unspecified, and multicast.
+		if v4[0] == 0 {
+			return true
+		}
 		if v4[0] == 100 && (v4[1]&0xc0) == 64 {
+			return true
+		}
+		if v4[0] == 192 && v4[1] == 0 && v4[2] == 0 {
+			return true
+		}
+		if v4[0] == 198 && (v4[1]&0xfe) == 18 {
+			return true
+		}
+		if v4[0] >= 240 {
 			return true
 		}
 		return v4.IsLoopback() || v4.IsPrivate() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() || v4.IsUnspecified() || v4.IsMulticast()
@@ -49,15 +77,33 @@ func isBlockedDerpIPAddr(ip net.IP) bool {
 	if v16 == nil {
 		return true
 	}
-	// Block IPv4-compatible IPv6 (::/96)
-	allZero12 := true
-	for i := 0; i < 12; i++ {
-		if v16[i] != 0 {
-			allZero12 = false
-			break
+	// Block IPv4-compatible IPv6 (::/96, includes :: and ::1)
+	if hasZeroPrefix(v16, 12) {
+		return true
+	}
+	// Block NAT64 Well-Known Prefix (64:ff9b::/96, RFC 6052) and Local-Use NAT64 (64:ff9b:1::/48, RFC 8215)
+	if v16[0] == 0x00 && v16[1] == 0x64 && v16[2] == 0xff && v16[3] == 0x9b {
+		if hasZeroPrefix(v16[4:], 8) || (v16[4] == 0x00 && v16[5] == 0x01) {
+			return true
 		}
 	}
-	if allZero12 {
+	// Block SIIT IPv4-translated addresses (::ffff:0:0:0/96, RFC 2765)
+	if hasZeroPrefix(v16, 8) && v16[8] == 0xff && v16[9] == 0xff && v16[10] == 0x00 && v16[11] == 0x00 {
+		return true
+	}
+	// Block 6to4 (2002::/16, RFC 3056) and Teredo (2001::/32, RFC 4380)
+	if v16[0] == 0x20 && v16[1] == 0x02 {
+		return true
+	}
+	if v16[0] == 0x20 && v16[1] == 0x01 && v16[2] == 0x00 && v16[3] == 0x00 {
+		return true
+	}
+	// Block deprecated IPv6 site-local (fec0::/10, RFC 3879)
+	if v16[0] == 0xfe && (v16[1]&0xc0) == 0xc0 {
+		return true
+	}
+	// Block discard-only prefix (100::/64, RFC 6666)
+	if v16[0] == 0x01 && v16[1] == 0x00 && hasZeroPrefix(v16[2:], 6) {
 		return true
 	}
 	// Block AWS IPv6 IMDS fd00:ec2::/32
@@ -67,6 +113,14 @@ func isBlockedDerpIPAddr(ip net.IP) bool {
 	return v16.IsLoopback() || v16.IsPrivate() || v16.IsLinkLocalUnicast() || v16.IsLinkLocalMulticast() || v16.IsUnspecified() || v16.IsMulticast()
 }
 
+func isBlockedDerpHostname(h string) bool {
+	return h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		h == "metadata.google.internal" ||
+		strings.Contains(h, "%")
+}
+
 func isBlockedDerpIP(ipStr string) bool {
 	s := strings.TrimSpace(ipStr)
 	s = strings.TrimPrefix(s, "[")
@@ -74,11 +128,101 @@ func isBlockedDerpIP(ipStr string) bool {
 	if s == "" {
 		return false
 	}
+	// Reject IPv6 zone IDs (%eth0, %25eth0, etc.) before parsing IPs since net.ParseIP returns nil for zoned literals.
+	if strings.Contains(s, "%") {
+		return true
+	}
 	ip := net.ParseIP(s)
 	if ip == nil {
 		return false
 	}
 	return isBlockedDerpIPAddr(ip)
+}
+
+func validateExplicitDerpIPField(raw string, wantV4 bool) error {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	if s == "" || strings.EqualFold(s, "none") {
+		return nil
+	}
+	if strings.Contains(s, "%") {
+		return fmt.Errorf("tailcat address rejected: embedded DERP IP contains zone ID")
+	}
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return fmt.Errorf("tailcat address rejected: invalid embedded DERP IP %q", raw)
+	}
+	if wantV4 && ip.To4() == nil {
+		return fmt.Errorf("tailcat address rejected: invalid embedded DERP IPv4 %q", raw)
+	}
+	if !wantV4 && ip.To4() != nil {
+		return fmt.Errorf("tailcat address rejected: invalid embedded DERP IPv6 %q", raw)
+	}
+	if isBlockedDerpIPAddr(ip) {
+		return fmt.Errorf("tailcat address rejected: embedded DERP node targets private/loopback/link-local address")
+	}
+	return nil
+}
+
+// resolveAndValidateDerpHost resolves a DERP hostname, rejecting any IPv6 zone IDs
+// or mixed public+private DNS responses (every returned IP must be globally routable).
+func resolveAndValidateDerpHost(ctx context.Context, host string) ([]net.IP, error) {
+	if strings.Contains(host, "%") || isBlockedDerpHostname(host) {
+		return nil, fmt.Errorf("DERP host %q is blocked", host)
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("DERP host %q failed DNS validation", host)
+	}
+	validated := make([]net.IP, 0, len(ips))
+	for _, ipAddr := range ips {
+		if ipAddr.Zone != "" || isBlockedDerpIPAddr(ipAddr.IP) {
+			return nil, fmt.Errorf("DERP host %q resolved to blocked address", host)
+		}
+		validated = append(validated, ipAddr.IP)
+	}
+	return validated, nil
+}
+
+// safeDerpDialContext validates every destination host/IP and pins the validated IP
+// directly onto the TCP dial so DNS rebinding cannot bypass DERP SSRF checks.
+func safeDerpDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if os.Getenv("LATTICE_TC_ALLOW_INSECURE_TESTS") == "1" {
+			return base.DialContext(ctx, network, addr)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("DERP dial rejected: invalid address %q: %w", addr, err)
+		}
+		cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if cleanHost == "" || strings.Contains(cleanHost, "%") || isBlockedDerpHostname(cleanHost) {
+			return nil, fmt.Errorf("DERP dial rejected: blocked host %q", host)
+		}
+		if ip := net.ParseIP(cleanHost); ip != nil {
+			if isBlockedDerpIPAddr(ip) {
+				return nil, fmt.Errorf("DERP dial rejected: blocked IP %q", host)
+			}
+			return base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		validatedIPs, err := resolveAndValidateDerpHost(ctx, cleanHost)
+		if err != nil {
+			return nil, fmt.Errorf("DERP dial rejected: %w", err)
+		}
+		var lastErr error
+		for _, ip := range validatedIPs {
+			conn, derr := base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no dialable validated IPs for %q", host)
+		}
+		return nil, lastErr
+	}
 }
 
 // validateDialAddr verifies that an untrusted tc... address has a valid
@@ -110,37 +254,52 @@ func validateDialAddr(addr string) (tailcat.Addr, error) {
 				if node.InsecureForTests {
 					return "", fmt.Errorf("tailcat address rejected: embedded DERP node disables TLS verification")
 				}
+				if err := validateExplicitDerpIPField(node.IPv4, true); err != nil {
+					return "", err
+				}
+				if err := validateExplicitDerpIPField(node.IPv6, false); err != nil {
+					return "", err
+				}
+				if isBlockedDerpIP(node.STUNTestIP) {
+					return "", fmt.Errorf("tailcat address rejected: embedded DERP node STUNTestIP targets blocked address")
+				}
 				h := strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(node.HostName), "["), "]"), "."))
-				if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || h == "metadata.google.internal" || isBlockedDerpIP(h) || isBlockedDerpIP(node.IPv4) || isBlockedDerpIP(node.IPv6) {
+				if isBlockedDerpHostname(h) || isBlockedDerpIP(h) {
 					return "", fmt.Errorf("tailcat address rejected: embedded DERP node targets private/loopback/link-local address")
 				}
 				if h != "" && net.ParseIP(h) == nil {
 					lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-					ips, lerr := net.DefaultResolver.LookupIPAddr(lookupCtx, h)
+					ips, lerr := resolveAndValidateDerpHost(lookupCtx, h)
 					cancel()
-					if lerr != nil || len(ips) == 0 {
-						return "", fmt.Errorf("tailcat address rejected: embedded DERP node hostname %q failed DNS validation", h)
+					if lerr != nil {
+						return "", fmt.Errorf("tailcat address rejected: embedded DERP node %q failed validation: %w", h, lerr)
 					}
 					var pinV4, pinV6 string
-					for _, ipAddr := range ips {
-						if isBlockedDerpIPAddr(ipAddr.IP) {
-							return "", fmt.Errorf("tailcat address rejected: embedded DERP node %q resolved to blocked address", h)
-						}
-						if v4 := ipAddr.IP.To4(); v4 != nil {
+					for _, ip := range ips {
+						if v4 := ip.To4(); v4 != nil {
 							if pinV4 == "" {
 								pinV4 = v4.String()
 							}
 						} else if pinV6 == "" {
-							pinV6 = ipAddr.IP.String()
+							pinV6 = ip.String()
 						}
 					}
-					// Pin validated IP(s) into the node so tailcat.Client never re-resolves DNS (blocks TOCTOU rebinding).
-					if strings.TrimSpace(node.IPv4) == "" && pinV4 != "" {
-						node.IPv4 = pinV4
+					// Pin validated IP(s) and explicitly disable any unresolved family ("none")
+					// so tailcat/derphttp never re-resolves DNS (blocks TOCTOU rebinding).
+					if strings.TrimSpace(node.IPv4) == "" {
+						if pinV4 != "" {
+							node.IPv4 = pinV4
+						} else {
+							node.IPv4 = "none"
+						}
 						pinnedAny = true
 					}
-					if strings.TrimSpace(node.IPv6) == "" && pinV6 != "" {
-						node.IPv6 = pinV6
+					if strings.TrimSpace(node.IPv6) == "" {
+						if pinV6 != "" {
+							node.IPv6 = pinV6
+						} else {
+							node.IPv6 = "none"
+						}
 						pinnedAny = true
 					}
 				}
@@ -165,6 +324,17 @@ func init() {
 	}
 	if os.Getenv("TS_NETSTACK_KEEPALIVE_INTERVAL") == "" {
 		_ = os.Setenv("TS_NETSTACK_KEEPALIVE_INTERVAL", "5s")
+	}
+	// Pin validated public IPs on http.DefaultTransport.DialContext so DERP map
+	// fetches and HTTP-based DERP dials cannot be bypassed via DNS rebinding.
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := tr.Clone()
+		dialer := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		cloned.DialContext = safeDerpDialContext(dialer)
+		http.DefaultTransport = cloned
 	}
 }
 

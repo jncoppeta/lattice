@@ -40,12 +40,16 @@ pub use eval_store::{
     EVAL_DECISION_MODES, EvalDataset, EvalDatasetCreateInput, EvalDatasetItem,
     EvalDatasetItemInput, EvalDatasetItemUpdateInput, EvalFlagRecord, EvalJudgeConfig,
     EvalJudgeFallbackEntry, EvalJudgeStatusSnapshot, EvalResultRecord, EvalRunRecord, EvalTarget,
-    EvalTargetInput, normalize_decision_mode, normalize_flag_on, normalize_target_scope,
+    EvalTargetInput, MAX_DATASET_DESCRIPTION_BYTES, MAX_DATASET_ITEM_BYTES,
+    MAX_DATASET_ITEM_FIELD_BYTES, MAX_DATASET_ITEMS_PER_DATASET, MAX_DATASET_NAME_BYTES,
+    MAX_DATASET_SCHEMA_BYTES, normalize_decision_mode, normalize_flag_on, normalize_target_scope,
 };
 pub use memory::{
-    DEFAULT_COLD_ROLLOFF_DAYS, DEFAULT_HOT_TO_COLD_DAYS, MEMORY_CATEGORIES, MEMORY_SCOPES,
-    MEMORY_TIERS, MemoryInput, MemoryMaintenanceReport, MemoryRecord, MemorySearchOutcome,
-    MemoryStore,
+    DEFAULT_COLD_ROLLOFF_DAYS, DEFAULT_HOT_TO_COLD_DAYS, MAX_MEMORIES_PER_SCOPE,
+    MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_EMBEDDING_DIMS, MAX_MEMORY_SCOPE_KEY_BYTES,
+    MAX_MEMORY_TAG_BYTES, MAX_MEMORY_TAGS, MAX_MEMORY_TITLE_BYTES, MEMORY_CATEGORIES,
+    MEMORY_SCOPES, MEMORY_TIERS, MemoryInput, MemoryMaintenanceReport, MemoryRecord,
+    MemorySearchOutcome, MemoryStore,
 };
 pub use mesh_policy::{
     MESH_POLICY_DESCRIPTORS, MESH_POLICY_STORAGE_KEY, MeshPolicyDescriptor, MeshRbacPolicy,
@@ -70,11 +74,11 @@ pub use loop_store::{
     normalize_flow_name, normalize_loop_name, normalize_webhook_slug,
 };
 pub use queue_store::{
-    DEFAULT_COMPLETED_RETENTION_MS, DEFAULT_IDEMPOTENCY_TTL_MS, MAX_QUEUE_DEPTH_HARD_CAP,
-    MAX_QUEUES_PER_SEAT, MAX_WORK_QUEUE_PAYLOAD_BYTES, QueueMaintenanceReport, SeatScope,
-    WorkQueueConfig, WorkQueueCreateInput, WorkQueueJob, WorkQueuePushInput, WorkQueueStats,
-    adapter_owns_namespace, can_adapter_access_queue, canonical_seat_slug, normalize_queue_name,
-    now_epoch_ms,
+    DEFAULT_COMPLETED_RETENTION_MS, DEFAULT_IDEMPOTENCY_TTL_MS, MAX_JOB_TYPE_BYTES,
+    MAX_QUEUE_DEPTH_HARD_CAP, MAX_QUEUES_PER_SEAT, MAX_WORK_QUEUE_PAYLOAD_BYTES,
+    QueueMaintenanceReport, SeatScope, WorkQueueConfig, WorkQueueCreateInput, WorkQueueJob,
+    WorkQueuePushInput, WorkQueueStats, adapter_owns_namespace, can_adapter_access_queue,
+    canonical_seat_slug, normalize_job_type, normalize_queue_name, now_epoch_ms,
 };
 pub use transform::{
     FilterExpr, FilterOp, FilterRule, MAX_FILTER_DEPTH, MAX_FILTER_PREDICATES,
@@ -2470,6 +2474,9 @@ impl Storage {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
             .map(|s| s.to_ascii_lowercase());
+        let seat_filter = seat_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
         let query_l = query
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2488,7 +2495,7 @@ impl Storage {
                 {
                     return false;
                 }
-                if let Some(sid) = seat_id
+                if let Some(sid) = seat_filter
                     && !seat_id_matches(t.seat_id.as_deref(), sid)
                 {
                     return false;
@@ -4344,6 +4351,25 @@ impl Storage {
         )
     }
 
+    pub fn heartbeat_work_queue_job_with_token(
+        &mut self,
+        queue_hint: Option<&str>,
+        job_id: &str,
+        worker_id: Option<&str>,
+        lease_token: Option<&str>,
+        extend_ms: Option<u64>,
+    ) -> Result<WorkQueueJob, StorageError> {
+        queue_store::heartbeat_job_with_token(
+            &self.work_queues,
+            &self.work_queue_jobs,
+            queue_hint,
+            job_id,
+            worker_id,
+            lease_token,
+            extend_ms,
+        )
+    }
+
     pub fn ack_work_queue_job(
         &mut self,
         queue_hint: Option<&str>,
@@ -4352,6 +4378,24 @@ impl Storage {
         result: Option<Value>,
     ) -> Result<WorkQueueJob, StorageError> {
         queue_store::ack_job(&self.work_queue_jobs, queue_hint, job_id, worker_id, result)
+    }
+
+    pub fn ack_work_queue_job_with_token(
+        &mut self,
+        queue_hint: Option<&str>,
+        job_id: &str,
+        worker_id: Option<&str>,
+        lease_token: Option<&str>,
+        result: Option<Value>,
+    ) -> Result<WorkQueueJob, StorageError> {
+        queue_store::ack_job_with_token(
+            &self.work_queue_jobs,
+            queue_hint,
+            job_id,
+            worker_id,
+            lease_token,
+            result,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4371,6 +4415,31 @@ impl Storage {
             queue_hint,
             job_id,
             worker_id,
+            error,
+            retry_delay_ms,
+            force_dead,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nack_work_queue_job_with_token(
+        &mut self,
+        queue_hint: Option<&str>,
+        job_id: &str,
+        worker_id: Option<&str>,
+        lease_token: Option<&str>,
+        error: Option<&str>,
+        retry_delay_ms: Option<u64>,
+        force_dead: bool,
+    ) -> Result<WorkQueueJob, StorageError> {
+        queue_store::nack_job_with_token(
+            &self.db,
+            &self.work_queues,
+            &self.work_queue_jobs,
+            queue_hint,
+            job_id,
+            worker_id,
+            lease_token,
             error,
             retry_delay_ms,
             force_dead,
@@ -4788,38 +4857,39 @@ impl Storage {
     }
 }
 
-/// Matches `seat_id` across both `pane-x3m` and `m:w:t:px3m` / `w:t:px3m` / `px3m` aliases.
+/// Matches `seat_id` across interactive pane aliases (`pane-x3m`, `m:w:t:px3m`, `w:t:px3m`, `px3m`)
+/// while strictly isolating run-scoped seats (`run_alpha:coder` != `run_beta:coder`) and NEVER
+/// treating empty string `""` or wildcard `"all"` as a match for authorization safety.
 pub fn seat_id_matches(stored: Option<&str>, filter: &str) -> bool {
-    let Some(st) = stored else {
+    let Some(st_raw) = stored else {
         return false;
     };
+    let st = st_raw.trim();
     let f = filter.trim();
-    if f.is_empty() || f.eq_ignore_ascii_case("all") {
-        return true;
+    if st.is_empty()
+        || f.is_empty()
+        || f.eq_ignore_ascii_case("all")
+        || st.eq_ignore_ascii_case("all")
+    {
+        return false;
     }
     if st.eq_ignore_ascii_case(f) {
         return true;
     }
-    let slug = |raw: &str| -> String {
-        let tail = raw.trim().rsplit(':').next().unwrap_or(raw.trim());
-        let s = tail
-            .strip_prefix("pane-")
-            .or_else(|| {
-                if tail.len() >= 2
-                    && tail.starts_with('p')
-                    && tail.as_bytes()[1].is_ascii_alphanumeric()
-                {
-                    Some(&tail[1..])
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(tail);
-        s.to_ascii_lowercase()
+    let canonical_key = |raw: &str| -> String {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.contains(':') {
+            let segs: Vec<&str> = low.split(':').collect();
+            if queue_store::is_interactive_pane_address(&segs) {
+                return queue_store::strip_pane_alias(segs[segs.len() - 1], true).to_string();
+            }
+            return low;
+        }
+        queue_store::strip_pane_alias(&low, false).to_string()
     };
-    let s1 = slug(st);
-    let s2 = slug(f);
-    !s1.is_empty() && s1 == s2
+    let k1 = canonical_key(st);
+    let k2 = canonical_key(f);
+    !k1.is_empty() && k1 == k2
 }
 
 fn trace_harness_name(t: &StoredTrace) -> String {
@@ -5965,7 +6035,14 @@ mod tests {
         // SeatScope isolation checks
         assert_eq!(canonical_seat_slug("pane-x3m"), "x3m");
         assert_eq!(canonical_seat_slug("mv48v:wvrg:tq8z:px3m"), "x3m");
-        assert_eq!(canonical_seat_slug("run_42:planner"), "planner");
+        assert_eq!(canonical_seat_slug("run_42:planner"), "run_42-planner");
+        assert_ne!(
+            canonical_seat_slug("run_alpha:coder"),
+            canonical_seat_slug("run_beta:coder")
+        );
+        assert_eq!(canonical_seat_slug("prod"), "prod");
+        assert_eq!(canonical_seat_slug("p123"), "123");
+        assert_eq!(canonical_seat_slug("pane-123"), "123");
 
         let scope_a = SeatScope {
             seat_id: "pane-x3m".into(),
@@ -6361,5 +6438,301 @@ mod tests {
         assert!(legacy_adp.allow_adapter_invoke);
         assert_eq!(legacy_adp.pagination.mode, "none");
         assert!(legacy_adp.redirect.same_origin_only);
+    }
+
+    #[test]
+    fn security_c2_crates_h3_crates_m1_memory_and_eval_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(dir.path()).unwrap();
+
+        // 1. C2: Cross-run identity isolation & no greedy 'p' stripping or wildcard auth bypass
+        assert_ne!(
+            canonical_seat_slug("run_alpha:coder"),
+            canonical_seat_slug("run_beta:coder")
+        );
+        assert_eq!(canonical_seat_slug("run_alpha:coder"), "run_alpha-coder");
+        assert_eq!(canonical_seat_slug("run_beta:coder"), "run_beta-coder");
+        assert_eq!(canonical_seat_slug("prod"), "prod");
+        assert_eq!(canonical_seat_slug("planner"), "planner");
+        assert_eq!(canonical_seat_slug("p123"), "123");
+        assert_eq!(canonical_seat_slug("pane-123"), "123");
+        assert_eq!(canonical_seat_slug("mv48v:wvrg:tq8z:px3m"), "x3m");
+        assert_eq!(canonical_seat_slug("w:t:px3m"), "x3m");
+
+        assert!(!seat_id_matches(Some("pane-x3m"), ""));
+        assert!(!seat_id_matches(Some("pane-x3m"), "all"));
+        assert!(!seat_id_matches(Some("pane-x3m"), "ALL"));
+        assert!(!seat_id_matches(Some("all"), "all"));
+        assert!(!seat_id_matches(Some(""), ""));
+        assert!(!seat_id_matches(Some("run_alpha:coder"), "run_beta:coder"));
+        assert!(!seat_id_matches(Some("run_alpha:coder"), "coder"));
+        assert!(seat_id_matches(Some("run_alpha:coder"), "run_alpha:coder"));
+        assert!(!seat_id_matches(Some("prod"), "rod"));
+        assert!(seat_id_matches(Some("pane-123"), "p123"));
+        assert!(seat_id_matches(Some("pane-x3m"), "mv48v:wvrg:tq8z:px3m"));
+        assert!(seat_id_matches(Some("pane-x3m"), "w:t:px3m"));
+
+        // Queue & agent message cross-run isolation
+        let q_alpha = store
+            .create_work_queue(&WorkQueueCreateInput {
+                name: "agent:run_alpha-coder:tasks".into(),
+                namespace: Some("agent:run_alpha-coder".into()),
+                owner_seat_id: Some("run_alpha:coder".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let scope_alpha = SeatScope {
+            seat_id: "run_alpha:coder".into(),
+            seat_slug: canonical_seat_slug("run_alpha:coder"),
+            run_id: Some("run_alpha".into()),
+        };
+        let scope_beta = SeatScope {
+            seat_id: "run_beta:coder".into(),
+            seat_slug: canonical_seat_slug("run_beta:coder"),
+            run_id: Some("run_beta".into()),
+        };
+        let scope_all = SeatScope {
+            seat_id: "all".into(),
+            seat_slug: "all".into(),
+            run_id: None,
+        };
+        assert!(can_adapter_access_queue(&scope_alpha, &q_alpha, true));
+        assert!(!can_adapter_access_queue(&scope_beta, &q_alpha, false));
+        assert!(!can_adapter_access_queue(&scope_all, &q_alpha, false));
+
+        let (msg_alpha, _) = store
+            .enqueue_agent_message(
+                &AgentMessageEnqueueInput {
+                    from_seat: "run_alpha:lead".into(),
+                    to_target: "run_alpha:coder".into(),
+                    text: "secret alpha task".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert!(
+            store
+                .poll_pending_agent_messages_for_target(None, "run_beta:coder", true, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.ack_agent_message(&msg_alpha.msg_id, Some("run_beta:coder"), None),
+            Err(StorageError::Forbidden(_))
+        ));
+        assert!(matches!(
+            store.ack_agent_message(&msg_alpha.msg_id, Some("all"), None),
+            Err(StorageError::Forbidden(_))
+        ));
+        assert!(matches!(
+            store.ack_agent_message(&msg_alpha.msg_id, Some(""), None),
+            Err(StorageError::Forbidden(_))
+        ));
+        assert!(
+            store
+                .ack_agent_message(&msg_alpha.msg_id, Some("run_alpha:coder"), None)
+                .is_ok()
+        );
+
+        // 2. CRATES-H3: lease_token generated on pull, leased_by & lease_token redacted on inspection
+        store
+            .create_work_queue(&WorkQueueCreateInput {
+                name: "sec-lease-q".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .create_work_queue(&WorkQueueCreateInput {
+                name: "sec-other-q".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let (pushed_job, _) = store
+            .push_work_queue_job(&WorkQueuePushInput {
+                queue: "sec-lease-q".into(),
+                payload: json!({ "secret": 1 }),
+                ..Default::default()
+            })
+            .unwrap();
+        let pulled = store
+            .pull_work_queue_jobs("sec-lease-q", 1, "legit-worker-alpha", None, Some(30_000))
+            .unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].leased_by.as_deref(), Some("legit-worker-alpha"));
+        let lease_tok = pulled[0].lease_token.clone().expect("lease_token set on pull");
+        assert!(lease_tok.starts_with("lt_") && lease_tok.len() == 35);
+
+        // Inspection APIs MUST redact leased_by and lease_token
+        let inspected = store
+            .get_work_queue_job(Some("sec-lease-q"), &pushed_job.job_id)
+            .unwrap();
+        assert!(inspected.leased_by.is_none());
+        assert!(inspected.lease_token.is_none());
+        let (listed, _) = store
+            .list_work_queue_jobs("sec-lease-q", Some("leased"), 0, 10)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].leased_by.is_none());
+        assert!(listed[0].lease_token.is_none());
+
+        // Wrong worker error MUST NOT leak real leased_by name
+        let wrong_worker_err = store
+            .ack_work_queue_job(Some("sec-lease-q"), &pushed_job.job_id, Some("eve"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(!wrong_worker_err.contains("legit-worker-alpha"));
+
+        // Non-empty queue_hint mismatch MUST NOT fall back globally to scan other queues
+        assert!(matches!(
+            store.get_work_queue_job(Some("sec-other-q"), &pushed_job.job_id),
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.ack_work_queue_job(
+                Some("sec-other-q"),
+                &pushed_job.job_id,
+                Some("legit-worker-alpha"),
+                None,
+            ),
+            Err(StorageError::NotFound(_))
+        ));
+
+        // Token-verified heartbeat & ack reject forged token and accept real token
+        assert!(
+            store
+                .heartbeat_work_queue_job_with_token(
+                    Some("sec-lease-q"),
+                    &pushed_job.job_id,
+                    Some("legit-worker-alpha"),
+                    Some("lt_00000000000000000000000000000000"),
+                    Some(10_000),
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .heartbeat_work_queue_job_with_token(
+                    Some("sec-lease-q"),
+                    &pushed_job.job_id,
+                    Some("legit-worker-alpha"),
+                    Some(&lease_tok),
+                    Some(10_000),
+                )
+                .is_ok()
+        );
+        assert!(
+            store
+                .ack_work_queue_job_with_token(
+                    Some("sec-lease-q"),
+                    &pushed_job.job_id,
+                    Some("legit-worker-alpha"),
+                    Some("wrong-tok"),
+                    None,
+                )
+                .is_err()
+        );
+        let acked = store
+            .ack_work_queue_job_with_token(
+                Some("sec-lease-q"),
+                &pushed_job.job_id,
+                Some("legit-worker-alpha"),
+                Some(&lease_tok),
+                Some(json!({ "ok": true })),
+            )
+            .unwrap();
+        assert_eq!(acked.status, "completed");
+        assert!(acked.lease_token.is_none());
+
+        // 3. CRATES-M1: job_type validation
+        for bad_type in ["", "   ", "bad\0type", "bad\ntype", &"A".repeat(MAX_JOB_TYPE_BYTES + 1)] {
+            assert!(
+                store
+                    .push_work_queue_job(&WorkQueuePushInput {
+                        queue: "sec-lease-q".into(),
+                        job_type: Some(bad_type.to_string()),
+                        payload: json!({}),
+                        ..Default::default()
+                    })
+                    .is_err(),
+                "expected invalid job_type to fail: {bad_type:?}"
+            );
+        }
+
+        // 4. Memory scopes ("seat", "run") and upper bounds
+        assert!(MEMORY_SCOPES.contains(&"seat"));
+        assert!(MEMORY_SCOPES.contains(&"run"));
+        let seat_mem = store
+            .upsert_memory(MemoryInput {
+                scope: "seat".into(),
+                scope_key: "run_alpha:coder".into(),
+                category: "semantic".into(),
+                title: "seat note".into(),
+                content: "Adapter seat memory works".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(seat_mem.scope, "seat");
+        let run_mem = store
+            .upsert_memory(MemoryInput {
+                scope: "run".into(),
+                scope_key: "run_alpha".into(),
+                category: "episodic".into(),
+                title: "run note".into(),
+                content: "Adapter run memory works".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(run_mem.scope, "run");
+        assert!(
+            store
+                .upsert_memory(MemoryInput {
+                    scope: "seat".into(),
+                    scope_key: "run_alpha:coder".into(),
+                    title: "too-big".into(),
+                    content: "x".repeat(MAX_MEMORY_CONTENT_BYTES + 1),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .upsert_memory(MemoryInput {
+                    scope: "seat".into(),
+                    scope_key: "run_alpha:coder".into(),
+                    title: "t".repeat(MAX_MEMORY_TITLE_BYTES + 1),
+                    content: "ok".into(),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+
+        // 5. Eval dataset item bounds
+        assert!(
+            store
+                .create_eval_dataset(&EvalDatasetCreateInput {
+                    name: "n".repeat(MAX_DATASET_NAME_BYTES + 1),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        let ds = store
+            .create_eval_dataset(&EvalDatasetCreateInput {
+                name: "bounds-ds".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            store
+                .add_eval_dataset_items(
+                    &ds.dataset_id,
+                    &[EvalDatasetItemInput {
+                        input: "x".repeat(MAX_DATASET_ITEM_FIELD_BYTES + 1),
+                        ..Default::default()
+                    }],
+                )
+                .is_err()
+        );
+        assert_eq!(store.get_eval_dataset(&ds.dataset_id).unwrap().item_count, 0);
     }
 }

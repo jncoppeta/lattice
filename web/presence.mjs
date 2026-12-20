@@ -272,11 +272,14 @@ export function createPresenceHub({
 	}
 
 	function isMessageAllowedForClient(client, obj) {
-		if (!client || !client.isRemote) return true
+		if (!client) return false
 		const type = String(obj?.type || '').trim().toLowerCase()
 		if (!type) return false
+		if (type === 'secret_prompts_update' && !client.isHostAdmin) {
+			return false
+		}
+		if (!client.isRemote) return true
 		if (
-			type === 'secret_prompts_update' ||
 			type === 'machines_catalog' ||
 			type === 'machine_states' ||
 			type === 'devices_update' ||
@@ -332,11 +335,27 @@ export function createPresenceHub({
 			}
 		}
 		const frame = encodeWsText(JSON.stringify(obj))
+		let nonAdminFrame = null
+		const needsLocalMtlsStrip = obj?.type === 'machines_catalog' || obj?.type === 'machine_states'
 		for (const c of clients.values()) {
 			if (c.closed || c.socket.destroyed) continue
 			if (!isMessageAllowedForClient(c, obj)) continue
+			let outFrame = frame
+			if (needsLocalMtlsStrip && !c.isHostAdmin && !c.isRemote) {
+				if (nonAdminFrame === null) {
+					const sanitized = { ...obj }
+					if (sanitized.catalog && typeof sanitized.catalog === 'object' && sanitized.catalog.local) {
+						sanitized.catalog = { ...sanitized.catalog, local: stripLocalMtlsFields(sanitized.catalog.local) }
+					}
+					if (sanitized.machines && typeof sanitized.machines === 'object' && sanitized.machines.local) {
+						sanitized.machines = { ...sanitized.machines, local: stripLocalMtlsFields(sanitized.machines.local) }
+					}
+					nonAdminFrame = encodeWsText(JSON.stringify(sanitized))
+				}
+				outFrame = nonAdminFrame
+			}
 			try {
-				c.socket.write(frame)
+				c.socket.write(outFrame)
 			} catch {
 				/* ignore */
 			}
@@ -495,6 +514,7 @@ export function createPresenceHub({
 			active: true,
 			connectedAt: new Date().toISOString(),
 			isRemote: Boolean(isRemote),
+			isHostAdmin: !isRemote && (auth?.via === 'local' || auth?.via === 'device'),
 			socket,
 			closed: false,
 			alive: true,
@@ -645,12 +665,16 @@ export function createPresenceHub({
 			? rawMachineStates && rawMachineStates.local
 				? { local: stripLocalMtlsFields(rawMachineStates.local) }
 				: {}
-			: rawMachineStates
+			: !client.isHostAdmin && rawMachineStates && rawMachineStates.local
+				? { ...rawMachineStates, local: stripLocalMtlsFields(rawMachineStates.local) }
+				: rawMachineStates
 		const rawMachinesCatalog = typeof getMachinesCatalog === 'function' ? getMachinesCatalog() : null
 		const safeMachinesCatalog =
 			client.isRemote && rawMachinesCatalog
 				? { local: stripLocalMtlsFields(rawMachinesCatalog.local || null), machines: [] }
-				: rawMachinesCatalog
+				: !client.isHostAdmin && rawMachinesCatalog
+					? { ...rawMachinesCatalog, local: stripLocalMtlsFields(rawMachinesCatalog.local || null) }
+					: rawMachinesCatalog
 		sendTo(client, {
 			type: 'hello',
 			bootId: typeof getBootId === 'function' ? getBootId() : null,
@@ -683,11 +707,11 @@ export function createPresenceHub({
 					: typeof getWatches === 'function'
 						? getWatches()
 						: { watches: [], kills: [] },
-			secretPrompts: client.isRemote
-				? []
-				: typeof getSecretPrompts === 'function'
+			secretPrompts: client.isHostAdmin
+				? typeof getSecretPrompts === 'function'
 					? getSecretPrompts()
-					: [],
+					: []
+				: [],
 			usage:
 				client.isRemote && remotePolicy?.traces_evals_expose === false
 					? null

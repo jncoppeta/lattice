@@ -56,8 +56,7 @@ use lattice_storage::{
     NativeLoopUpsertInput, ScoreConfigInput,
     ScoreFilter, ScoreUpsertInput, SeatScope, Storage, StorageError, VaultSecretWriteInput,
     WebhookUpsertInput, WorkQueueConfig, WorkQueueCreateInput, WorkQueuePushInput,
-    adapter_owns_namespace, can_adapter_access_queue, canonical_seat_slug,
-    is_internal_eval_judge_span, normalize_decision_mode, seat_id_matches,
+    canonical_seat_slug, is_internal_eval_judge_span, normalize_decision_mode, seat_id_matches,
 };
 use serde_json::{Value, json};
 
@@ -3148,18 +3147,16 @@ async fn dispatch(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if !(ep_str.starts_with("https://") || ep_str.starts_with("http://"))
-                    || ep_str.bytes().any(|b| b <= 0x20 || b == 0x7f)
-                    || ep_str
-                        .split("://")
-                        .nth(1)
-                        .and_then(|r| r.split('/').next())
-                        .is_some_and(|a| a.contains('@'))
+                let active_ingest_port = trace_bridge::ingest_port_from_bind(
+                    state.trace_bridge.ingest_bind().as_deref(),
+                );
+                if let Err(err) =
+                    trace_bridge::validate_otlp_export_endpoint(ep_str, active_ingest_port)
                 {
                     return jsonrpc_err(
                         id,
                         ERR_INVALID_PARAMS,
-                        "invalid otlp_export_endpoint URL",
+                        format!("invalid otlp_export_endpoint URL: {err}"),
                         None,
                     );
                 }
@@ -5162,6 +5159,21 @@ async fn dispatch(
             }
         }
         (ClientRole::Control, "eval.run") => {
+            if is_remote_mesh {
+                let candidate_has_sandbox = params
+                    .get("candidate_yaml")
+                    .and_then(|v| v.as_str())
+                    .and_then(|y| parse_yaml_1_2(y).ok())
+                    .is_some_and(|doc| json_contains_sandbox_evaluator(&doc));
+                if json_contains_sandbox_evaluator(&params) || candidate_has_sandbox {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote mesh peers cannot run sandbox evaluators (even if LATTICE_EVAL_ALLOW_SANDBOX=1)",
+                        None,
+                    );
+                }
+            }
             let Some(target_bundle_id) = params.get("bundle_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.bundle_id", None);
             };
@@ -5624,6 +5636,19 @@ async fn dispatch(
                 .get("evaluators")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
+            if is_remote_mesh
+                && (evaluators
+                    .iter()
+                    .any(|e| evaluator_kind_is_sandbox(&e.kind))
+                    || json_contains_sandbox_evaluator(&params))
+            {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "FORBIDDEN_SCOPE: remote mesh peers cannot run sandbox evaluators (even if LATTICE_EVAL_ALLOW_SANDBOX=1)",
+                    None,
+                );
+            }
             let target_machines: Vec<String> = if is_remote_mesh {
                 vec!["local".to_string()]
             } else {
@@ -5719,6 +5744,23 @@ async fn dispatch(
             let Some(eval_run_id) = params.get("eval_run_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.eval_run_id", None);
             };
+            if is_remote_mesh {
+                let has_sandbox = state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get_eval_run(eval_run_id)
+                    .ok()
+                    .is_some_and(|run| json_contains_sandbox_evaluator(&run.evaluators));
+                if has_sandbox {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote mesh peers cannot resume eval runs containing sandbox evaluators",
+                        None,
+                    );
+                }
+            }
             let concurrency = params
                 .get("concurrency")
                 .and_then(|v| v.as_u64())
@@ -6204,6 +6246,14 @@ async fn dispatch(
             )
         }
         (ClientRole::Control, "eval.target.create" | "eval.target.upsert") => {
+            if is_remote_mesh && json_contains_sandbox_evaluator(&params) {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "FORBIDDEN_SCOPE: remote mesh peers cannot configure sandbox eval targets",
+                    None,
+                );
+            }
             let input: EvalTargetInput = match serde_json::from_value(params.clone()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -6414,12 +6464,12 @@ async fn dispatch(
                     Ok(n) => n,
                     Err(e) => return jsonrpc_err(id, ERR_INVALID_PARAMS, e.to_string(), None),
                 };
-                let Some(owned_ns) = adapter_owns_namespace(&scope, &norm_name) else {
+                let Some(owned_ns) = adapter_owns_exact_seat_namespace(&scope, &norm_name) else {
                     return jsonrpc_err(
                         id,
                         ERR_FORBIDDEN_SCOPE,
                         format!(
-                            "FORBIDDEN_SCOPE: adapter seat '{}' may only create queues in its own namespace (agent:{}:*, seat.{}.*, or run:<run_id>:*)",
+                            "FORBIDDEN_SCOPE: adapter seat '{}' may only create queues in its own namespace (agent:{}:* or seat.{}.*)",
                             scope.seat_id, scope.seat_slug, scope.seat_slug
                         ),
                         None,
@@ -6433,9 +6483,30 @@ async fn dispatch(
                         None,
                     );
                 }
+                if let Ok(existing_q) = st.get_work_queue(&norm_name) {
+                    if existing_q.control_only {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            "FORBIDDEN_SCOPE: adapters cannot modify or downgrade control_only queues",
+                            None,
+                        );
+                    }
+                    if !queue_owned_by_scope(&scope, &existing_q) {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            format!(
+                                "FORBIDDEN_SCOPE: adapter seat '{}' cannot overwrite queue '{}' owned by another seat",
+                                scope.seat_id, existing_q.name
+                            ),
+                            None,
+                        );
+                    }
+                }
                 if let Some(ref dlq) = input.dead_letter_queue
                     && !dlq.trim().is_empty()
-                    && adapter_owns_namespace(&scope, dlq).is_none()
+                    && adapter_owns_exact_seat_namespace(&scope, dlq).is_none()
                 {
                     return jsonrpc_err(
                         id,
@@ -6496,7 +6567,7 @@ async fn dispatch(
                 match (st.list_work_queues(), st.all_work_queues_stats()) {
                     (Ok(mut queues), Ok(mut stats)) => {
                         if let Some(ref scope) = scope_opt {
-                            queues.retain(|q| can_adapter_access_queue(scope, q, false));
+                            queues.retain(|q| can_adapter_access_queue_strict(scope, q, false));
                             let allowed: HashSet<String> =
                                 queues.iter().map(|q| q.name.clone()).collect();
                             stats.retain(|s| allowed.contains(&s.queue));
@@ -6530,7 +6601,7 @@ async fn dispatch(
                     } = role
                     {
                         let scope = seat_scope_for_adapter(&st, auth_sid);
-                        if !can_adapter_access_queue(&scope, &q, false) {
+                        if !can_adapter_access_queue_strict(&scope, &q, false) {
                             return Err(StorageError::Forbidden(format!(
                                 "FORBIDDEN_SCOPE: adapter cannot access queue '{}'",
                                 q.name
@@ -6581,7 +6652,7 @@ async fn dispatch(
                 } = role
                 {
                     let scope = seat_scope_for_adapter(&st, auth_sid);
-                    if !can_adapter_access_queue(&scope, &cfg, false) {
+                    if !can_adapter_access_queue_strict(&scope, &cfg, false) {
                         return jsonrpc_err(
                             id,
                             ERR_FORBIDDEN_SCOPE,
@@ -6635,7 +6706,7 @@ async fn dispatch(
                         Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
                     };
                     let scope = seat_scope_for_adapter(&st, auth_sid);
-                    if !can_adapter_access_queue(&scope, &cfg, true) {
+                    if !can_adapter_access_queue_strict(&scope, &cfg, true) {
                         return jsonrpc_err(
                             id,
                             ERR_FORBIDDEN_SCOPE,
@@ -6694,7 +6765,7 @@ async fn dispatch(
                         Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
                     };
                     let scope = seat_scope_for_adapter(&st, auth_sid);
-                    if !can_adapter_access_queue(&scope, &cfg, true) {
+                    if !can_adapter_access_queue_strict(&scope, &cfg, true) {
                         return jsonrpc_err(
                             id,
                             ERR_FORBIDDEN_SCOPE,
@@ -6728,7 +6799,7 @@ async fn dispatch(
                     let scope = seat_scope_for_adapter(&st, auth_sid);
                     match st.get_work_queue(name) {
                         Ok(cfg) => {
-                            if !can_adapter_access_queue(&scope, &cfg, true) {
+                            if !can_adapter_access_queue_strict(&scope, &cfg, true) {
                                 return jsonrpc_err(
                                     id,
                                     ERR_FORBIDDEN_SCOPE,
@@ -6741,7 +6812,7 @@ async fn dispatch(
                             }
                         }
                         Err(StorageError::NotFound(_)) => {
-                            if adapter_owns_namespace(&scope, name).is_none() {
+                            if adapter_owns_exact_seat_namespace(&scope, name).is_none() {
                                 return jsonrpc_err(
                                     id,
                                     ERR_FORBIDDEN_SCOPE,
@@ -6844,7 +6915,7 @@ async fn dispatch(
                     let scope = seat_scope_for_adapter(&st, auth_sid);
                     match st.get_work_queue(&input.queue) {
                         Ok(cfg) => {
-                            if !can_adapter_access_queue(&scope, &cfg, false) {
+                            if !can_adapter_access_queue_strict(&scope, &cfg, false) {
                                 Err(StorageError::Forbidden(format!(
                                     "FORBIDDEN_SCOPE: adapter cannot push to queue '{}'",
                                     cfg.name
@@ -6858,7 +6929,7 @@ async fn dispatch(
                             if (low.starts_with("agent:")
                                 || low.starts_with("seat.")
                                 || low.starts_with("run:"))
-                                && adapter_owns_namespace(&scope, &low).is_none()
+                                && adapter_owns_exact_seat_namespace(&scope, &low).is_none()
                             {
                                 Err(StorageError::Forbidden(format!(
                                     "FORBIDDEN_SCOPE: adapter cannot access queue '{}'",
@@ -6913,7 +6984,7 @@ async fn dispatch(
                 let scope = seat_scope_for_adapter(&st, auth_sid);
                 match st.get_work_queue(&name) {
                     Ok(cfg) => {
-                        if !can_adapter_access_queue(&scope, &cfg, false) {
+                        if !can_adapter_access_queue_strict(&scope, &cfg, false) {
                             return jsonrpc_err(
                                 id,
                                 ERR_FORBIDDEN_SCOPE,
@@ -6927,7 +6998,7 @@ async fn dispatch(
                         if (low.starts_with("agent:")
                             || low.starts_with("seat.")
                             || low.starts_with("run:"))
-                            && adapter_owns_namespace(&scope, &low).is_none()
+                            && adapter_owns_exact_seat_namespace(&scope, &low).is_none()
                         {
                             return jsonrpc_err(
                                 id,
@@ -7086,7 +7157,7 @@ async fn dispatch(
                         },
                     };
                     if let Ok(cfg) = st.get_work_queue(&job_q)
-                        && !can_adapter_access_queue(&scope, &cfg, false)
+                        && !can_adapter_access_queue_strict(&scope, &cfg, false)
                     {
                         return jsonrpc_err(
                             id,
@@ -7140,7 +7211,7 @@ async fn dispatch(
                         },
                     };
                     if let Ok(cfg) = st.get_work_queue(&job_q)
-                        && !can_adapter_access_queue(&scope, &cfg, false)
+                        && !can_adapter_access_queue_strict(&scope, &cfg, false)
                     {
                         return jsonrpc_err(
                             id,
@@ -7200,7 +7271,7 @@ async fn dispatch(
                         },
                     };
                     if let Ok(cfg) = st.get_work_queue(&job_q)
-                        && !can_adapter_access_queue(&scope, &cfg, false)
+                        && !can_adapter_access_queue_strict(&scope, &cfg, false)
                     {
                         return jsonrpc_err(
                             id,
@@ -7248,7 +7319,7 @@ async fn dispatch(
                     {
                         let scope = seat_scope_for_adapter(&st, auth_sid);
                         if let Ok(cfg) = st.get_work_queue(&job.queue)
-                            && !can_adapter_access_queue(&scope, &cfg, false)
+                            && !can_adapter_access_queue_strict(&scope, &cfg, false)
                         {
                             return Err(StorageError::Forbidden(format!(
                                 "FORBIDDEN_SCOPE: adapter cannot access queue '{}'",
@@ -7292,7 +7363,7 @@ async fn dispatch(
                         }
                         Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
                     };
-                    if !can_adapter_access_queue(&scope, &cfg, false) {
+                    if !can_adapter_access_queue_strict(&scope, &cfg, false) {
                         return jsonrpc_err(
                             id,
                             ERR_FORBIDDEN_SCOPE,
@@ -7339,7 +7410,7 @@ async fn dispatch(
                         }
                         Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
                     };
-                    if !can_adapter_access_queue(&scope, &cfg, false) {
+                    if !can_adapter_access_queue_strict(&scope, &cfg, false) {
                         return jsonrpc_err(
                             id,
                             ERR_FORBIDDEN_SCOPE,
@@ -8075,7 +8146,7 @@ async fn dispatch(
                             }
                         }
                         Err(StorageError::NotFound(_)) => {
-                            if adapter_owns_namespace(&scope, name).is_none() {
+                            if adapter_owns_exact_seat_namespace(&scope, name).is_none() {
                                 return jsonrpc_err(
                                     id,
                                     ERR_FORBIDDEN_SCOPE,
@@ -8555,7 +8626,7 @@ async fn dispatch(
                     }
                     Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
                 };
-                if let ClientRole::Adapter {
+                let adapter_scope_opt = if let ClientRole::Adapter {
                     seat_id: auth_sid, ..
                 } = role
                 {
@@ -8575,7 +8646,7 @@ async fn dispatch(
                             }
                         }
                         None => {
-                            if adapter_owns_namespace(&scope, name).is_none() {
+                            if adapter_owns_exact_seat_namespace(&scope, name).is_none() {
                                 return jsonrpc_err(
                                     id,
                                     ERR_FORBIDDEN_SCOPE,
@@ -8589,28 +8660,74 @@ async fn dispatch(
                             );
                         }
                     }
-                }
+                    Some(scope)
+                } else {
+                    None
+                };
                 if cascade
                     && let Some(ref flow) = existing_opt
                 {
+                    // Collect resources still referenced by any OTHER flow so cascade delete
+                    // never hijacks or destroys another flow's shared queue/adapter/webhook/loop.
+                    let mut other_loops = HashSet::new();
+                    let mut other_webhooks = HashSet::new();
+                    let mut other_adapters = HashSet::new();
+                    let mut other_queues = HashSet::new();
+                    for other in st.list_flow_specs().unwrap_or_default() {
+                        if other.name == flow.name {
+                            continue;
+                        }
+                        other_loops.extend(other.managed_loops);
+                        other_webhooks.extend(other.managed_webhooks);
+                        other_adapters.extend(other.managed_adapters);
+                        other_queues.extend(other.managed_queues);
+                    }
                     for l in &flow.managed_loops {
+                        if other_loops.contains(l) {
+                            continue;
+                        }
+                        if let Some(ref scope) = adapter_scope_opt {
+                            let Ok(lcfg) = st.get_native_loop(l) else {
+                                continue;
+                            };
+                            if !can_adapter_access_loop(scope, &lcfg) {
+                                continue;
+                            }
+                        }
                         if st.delete_native_loop(l).unwrap_or(false) {
                             del_loops.push(l.clone());
                         }
                     }
                     if !is_adapter {
                         for w in &flow.managed_webhooks {
+                            if other_webhooks.contains(w) {
+                                continue;
+                            }
                             if st.delete_webhook(w).unwrap_or(false) {
                                 del_webhooks.push(w.clone());
                             }
                         }
                         for a in &flow.managed_adapters {
+                            if other_adapters.contains(a) {
+                                continue;
+                            }
                             if st.delete_api_adapter(a).unwrap_or(false) {
                                 del_adapters.push(a.clone());
                             }
                         }
                     }
                     for q in &flow.managed_queues {
+                        if other_queues.contains(q) {
+                            continue;
+                        }
+                        if let Some(ref scope) = adapter_scope_opt {
+                            let Ok(qcfg) = st.get_work_queue(q) else {
+                                continue;
+                            };
+                            if !queue_owned_by_scope(scope, &qcfg) {
+                                continue;
+                            }
+                        }
                         if st.delete_work_queue(q).unwrap_or(false) {
                             del_queues.push(q.clone());
                         }
@@ -8701,6 +8818,30 @@ async fn dispatch(
                             id,
                             ERR_FORBIDDEN_SCOPE,
                             "FORBIDDEN_SCOPE: adapter cannot spoof from_seat of another seat",
+                            None,
+                        );
+                    }
+                    // C1: Strictly confine ClientRole::Adapter msg.send targets: reject raw host
+                    // panes, orchestrator:main, and seats from a different bundle run.
+                    let target_check = {
+                        let st = state.store.lock().unwrap();
+                        let data_dir = st.data_dir().to_path_buf();
+                        validate_adapter_msg_target(&st, &data_dir, auth_sid, &to_target)
+                    };
+                    if let Err(reason) = target_check {
+                        return jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, reason, None);
+                    }
+                    if let Some(rts) = params
+                        .get("reply_to_seat")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && rts != auth_sid
+                    {
+                        return jsonrpc_err(
+                            id,
+                            ERR_FORBIDDEN_SCOPE,
+                            "FORBIDDEN_SCOPE: adapter reply_to_seat must match authenticated seat_id",
                             None,
                         );
                     }
@@ -9822,31 +9963,231 @@ fn is_local_machine_target(store: &Storage, target: Option<&str>) -> bool {
     t.eq_ignore_ascii_case(&local_mid)
 }
 
-fn queue_owned_by_scope(scope: &SeatScope, cfg: &WorkQueueConfig) -> bool {
-    if let Some(ref owner) = cfg.owner_seat_id {
-        if seat_id_matches(Some(owner.as_str()), &scope.seat_id)
-            || (!scope.seat_slug.is_empty() && canonical_seat_slug(owner) == scope.seat_slug)
+/// Checks whether an evaluator kind string denotes a sandbox/command verifier.
+fn evaluator_kind_is_sandbox(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "sandbox" | "verifier" | "command"
+    )
+}
+
+/// Recursively checks an eval RPC payload/manifest for any sandbox/verifier evaluator kind.
+fn json_contains_sandbox_evaluator(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            for key in ["kind", "type", "evaluator_kind"] {
+                if let Some(s) = map.get(key).and_then(|v| v.as_str())
+                    && evaluator_kind_is_sandbox(s)
+                {
+                    return true;
+                }
+            }
+            if let Some(evs) = map.get("evaluators")
+                && json_contains_sandbox_evaluator(evs)
+            {
+                return true;
+            }
+            if let Some(eval_obj) = map.get("eval")
+                && json_contains_sandbox_evaluator(eval_obj)
+            {
+                return true;
+            }
+            false
+        }
+        Value::Array(arr) => arr.iter().any(json_contains_sandbox_evaluator),
+        _ => false,
+    }
+}
+
+/// Strictly resolves a bundle `run_id` for a seat ID, refusing to misinterpret multi-segment
+/// host pane addresses (`m1:w1:t1:p1`) or `orchestrator:main` as bundle run IDs.
+fn strict_bundle_run_id_for_seat(store: &Storage, seat_id: &str) -> Option<String> {
+    let trimmed = seat_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seat) = store.get_seat(trimmed)
+        && let Some(rid) = seat["run_id"].as_str().filter(|s| !s.trim().is_empty())
+    {
+        return Some(rid.trim().to_string());
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 2 {
+        let prefix = parts[0].trim();
+        let role = parts[1].trim();
+        let p_low = prefix.to_ascii_lowercase();
+        if !prefix.is_empty()
+            && !role.is_empty()
+            && p_low != "orchestrator"
+            && p_low != "pane"
+            && p_low != "agent"
+            && !(p_low.starts_with('t') && role.to_ascii_lowercase().starts_with('p'))
         {
-            return true;
+            return Some(prefix.to_string());
         }
     }
-    adapter_owns_namespace(scope, &cfg.name).is_some()
+    None
+}
+
+fn looks_like_raw_host_pane_target(target: &str) -> bool {
+    let low = target.trim().to_ascii_lowercase();
+    if low.starts_with("pane-") || low.starts_with("pane:") {
+        return true;
+    }
+    let segs: Vec<&str> = low.split(':').collect();
+    if segs.len() >= 3 {
+        return true;
+    }
+    if segs.len() == 2 && segs[0].starts_with('t') && segs[1].starts_with('p') {
+        return true;
+    }
+    // Bare short pane ID like `px3m` or `p12ab`
+    if segs.len() == 1
+        && low.len() >= 2
+        && low.len() <= 8
+        && low.starts_with('p')
+        && low[1..].chars().all(|c| c.is_ascii_alphanumeric())
+        && low[1..].chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+/// Validates that `ClientRole::Adapter` (`auth_sid`) is allowed to send a message to `to_target`.
+/// Rejects `orchestrator:main`, control/system targets, raw host panes, and seats from other runs.
+fn validate_adapter_msg_target(
+    st: &Storage,
+    data_dir: &Path,
+    auth_sid: &str,
+    to_target: &str,
+) -> Result<(), String> {
+    let trimmed = to_target.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if low.is_empty()
+        || low == "orchestrator"
+        || low.starts_with("orchestrator:")
+        || low == "control"
+        || low == "host"
+        || low == "$host"
+        || low == "system"
+    {
+        return Err(format!(
+            "FORBIDDEN_SCOPE: adapter cannot send msg.send to privileged target '{trimmed}'"
+        ));
+    }
+    if looks_like_raw_host_pane_target(trimmed) {
+        return Err(format!(
+            "FORBIDDEN_SCOPE: adapter cannot send msg.send to raw host pane '{trimmed}'"
+        ));
+    }
+    let sess = session::load(data_dir);
+    if session::resolve_target(&sess, trimmed).is_some() {
+        return Err(format!(
+            "FORBIDDEN_SCOPE: adapter cannot send msg.send to host session pane '{trimmed}'"
+        ));
+    }
+
+    let auth_run = strict_bundle_run_id_for_seat(st, auth_sid);
+    let target_run = strict_bundle_run_id_for_seat(st, trimmed);
+    match (auth_run, target_run) {
+        (Some(ar), Some(tr)) if ar == tr => Ok(()),
+        (Some(ar), Some(tr)) => Err(format!(
+            "FORBIDDEN_SCOPE: adapter seat '{auth_sid}' (run '{ar}') cannot send msg.send to seat '{trimmed}' in different run '{tr}'"
+        )),
+        (Some(ar), None) => Err(format!(
+            "FORBIDDEN_SCOPE: adapter seat '{auth_sid}' (run '{ar}') cannot send msg.send to non-run target '{trimmed}'"
+        )),
+        (None, _) => {
+            if trimmed == auth_sid {
+                Ok(())
+            } else {
+                Err(format!(
+                    "FORBIDDEN_SCOPE: adapter seat '{auth_sid}' cannot send msg.send to foreign target '{trimmed}'"
+                ))
+            }
+        }
+    }
+}
+
+/// Checks whether a resource name (`queue`, `loop`, `flow`) falls strictly within THIS seat's
+/// own namespace (`agent:<slug>:*` or `seat.<slug>.*`), NOT a run-wide shared `run:<run_id>:*`
+/// namespace that sibling seats in the same run could collide on.
+fn adapter_owns_exact_seat_namespace(scope: &SeatScope, name: &str) -> Option<String> {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    let slug = if !scope.seat_slug.trim().is_empty() {
+        canonical_seat_slug(&scope.seat_slug)
+    } else {
+        canonical_seat_slug(&scope.seat_id)
+    };
+    if !slug.is_empty() {
+        let agent_pfx = format!("agent:{slug}:");
+        if let Some(rest) = low.strip_prefix(&agent_pfx)
+            && !rest.is_empty()
+        {
+            return Some(format!("agent:{slug}"));
+        }
+        let seat_pfx = format!("seat.{slug}.");
+        if let Some(rest) = low.strip_prefix(&seat_pfx)
+            && !rest.is_empty()
+        {
+            return Some(format!("agent:{slug}"));
+        }
+    }
+    None
+}
+
+fn queue_owned_by_scope(scope: &SeatScope, cfg: &WorkQueueConfig) -> bool {
+    if cfg.control_only {
+        return false;
+    }
+    if let Some(ref owner) = cfg.owner_seat_id {
+        return owner.trim() == scope.seat_id;
+    }
+    adapter_owns_exact_seat_namespace(scope, &cfg.name).is_some()
+}
+
+fn can_adapter_access_queue_strict(
+    scope: &SeatScope,
+    cfg: &WorkQueueConfig,
+    admin_op: bool,
+) -> bool {
+    if cfg.control_only {
+        return false;
+    }
+    if let Some(ref owner) = cfg.owner_seat_id {
+        return owner.trim() == scope.seat_id;
+    }
+    if adapter_owns_exact_seat_namespace(scope, &cfg.name).is_some() {
+        return true;
+    }
+    let low_name = cfg.name.trim().to_ascii_lowercase();
+    let foreign_scoped_name = low_name.starts_with("agent:")
+        || low_name.starts_with("seat.")
+        || low_name.starts_with("run:");
+    let ns_low = cfg.namespace.trim().to_ascii_lowercase();
+    let is_host_ns = ns_low.is_empty() || ns_low == "host";
+    if foreign_scoped_name || !is_host_ns {
+        return false;
+    }
+    !admin_op
 }
 
 fn can_adapter_access_loop(scope: &SeatScope, cfg: &NativeLoopConfig) -> bool {
     if let Some(ref owner) = cfg.owner_seat_id {
-        return seat_id_matches(Some(owner.as_str()), &scope.seat_id)
-            || (!scope.seat_slug.is_empty() && canonical_seat_slug(owner) == scope.seat_slug);
+        return owner.trim() == scope.seat_id;
     }
-    adapter_owns_namespace(scope, &cfg.name).is_some()
+    adapter_owns_exact_seat_namespace(scope, &cfg.name).is_some()
 }
 
 fn can_adapter_access_flow(scope: &SeatScope, spec: &FlowSpec) -> bool {
     if let Some(ref owner) = spec.owner_seat_id {
-        return seat_id_matches(Some(owner.as_str()), &scope.seat_id)
-            || (!scope.seat_slug.is_empty() && canonical_seat_slug(owner) == scope.seat_slug);
+        return owner.trim() == scope.seat_id;
     }
-    adapter_owns_namespace(scope, &spec.name).is_some()
+    adapter_owns_exact_seat_namespace(scope, &spec.name).is_some()
 }
 
 fn pause_loops_for_seat(state: &DaemonState, seat_id: &str) {
@@ -10109,15 +10450,26 @@ fn validate_and_scope_adapter_loop(
 ) -> Result<(), (i32, String)> {
     let norm_name =
         normalize_loop_name(&input.name).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
-    let Some(owned_ns) = adapter_owns_namespace(scope, &norm_name) else {
+    let Some(owned_ns) = adapter_owns_exact_seat_namespace(scope, &norm_name) else {
         return Err((
             ERR_FORBIDDEN_SCOPE,
             format!(
-                "FORBIDDEN_SCOPE: adapter seat '{}' may only create/manage loops in its own namespace (agent:{}:*, seat.{}.*, or run:<run_id>:*)",
+                "FORBIDDEN_SCOPE: adapter seat '{}' may only create/manage loops in its own namespace (agent:{}:* or seat.{}.*)",
                 scope.seat_id, scope.seat_slug, scope.seat_slug
             ),
         ));
     };
+    if let Ok(existing_loop) = st.get_native_loop(&norm_name)
+        && !can_adapter_access_loop(scope, &existing_loop)
+    {
+        return Err((
+            ERR_FORBIDDEN_SCOPE,
+            format!(
+                "FORBIDDEN_SCOPE: adapter seat '{}' cannot overwrite loop '{}' owned by another seat",
+                scope.seat_id, existing_loop.name
+            ),
+        ));
+    }
 
     if enforce_quota {
         let existing = st.list_native_loops().unwrap_or_default();
@@ -10304,7 +10656,7 @@ fn validate_and_scope_adapter_loop(
         ));
     }
 
-    // Restrict PTY/agent/agent_watch targets strictly to scope.seat_id.
+    // Restrict ALL agent/PTY/agent_message/implicit/agent_watch targets strictly to scope.seat_id.
     let direct_pty = input
         .action
         .extra
@@ -10313,6 +10665,7 @@ fn validate_and_scope_adapter_loop(
         .unwrap_or(false);
     let is_agent_pty_action =
         matches!(action_kind.as_str(), "agent" | "headless_agent" | "pty") || direct_pty;
+    let is_agent_msg_action = matches!(action_kind.as_str(), "agent_message" | "message");
     let is_agent_watch = kind == "agent_watch";
 
     if let Some(ref wt) = input.source.watch_target
@@ -10328,61 +10681,102 @@ fn validate_and_scope_adapter_loop(
             ),
         ));
     }
-    if let Some(extra_sid_val) = input.action.extra.get("seat_id")
-        && !extra_sid_val.is_null()
+    // C5: Unconditionally enforce agent_target == scope.seat_id for ALL loop action kinds
+    // (including agent_message, message, implicit actions with omitted kind, agent, pty, agent_watch).
+    if let Some(ref target) = input.action.agent_target
+        && !target.trim().is_empty()
+        && target.trim() != scope.seat_id
     {
-        let Some(extra_sid) = extra_sid_val.as_str() else {
-            return Err((
-                ERR_FORBIDDEN_SCOPE,
-                "FORBIDDEN_SCOPE: adapter loop action.extra.seat_id must be a string matching the authenticated seat".to_string(),
-            ));
-        };
-        if extra_sid.trim() != scope.seat_id {
+        return Err((
+            ERR_FORBIDDEN_SCOPE,
+            format!(
+                "FORBIDDEN_SCOPE: adapter loop cannot target foreign seat '{}' (must be '{}')",
+                target.trim(),
+                scope.seat_id
+            ),
+        ));
+    }
+    for extra_target_key in ["seat_id", "to_target", "to_seat"] {
+        if let Some(extra_val) = input.action.extra.get(extra_target_key)
+            && !extra_val.is_null()
+        {
+            let Some(extra_sid) = extra_val.as_str() else {
+                return Err((
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: adapter loop action.extra.{extra_target_key} must be a string matching the authenticated seat"
+                    ),
+                ));
+            };
+            if extra_sid.trim() != scope.seat_id {
+                return Err((
+                    ERR_FORBIDDEN_SCOPE,
+                    format!(
+                        "FORBIDDEN_SCOPE: adapter loop action.extra.{extra_target_key} '{}' must match authenticated seat '{}'",
+                        extra_sid.trim(),
+                        scope.seat_id
+                    ),
+                ));
+            }
+        }
+    }
+    if is_agent_msg_action {
+        let has_self_target = input
+            .action
+            .agent_target
+            .as_deref()
+            .is_some_and(|t| t.trim() == scope.seat_id);
+        if !has_self_target {
             return Err((
                 ERR_FORBIDDEN_SCOPE,
                 format!(
-                    "FORBIDDEN_SCOPE: adapter loop action.extra.seat_id '{}' must match authenticated seat '{}'",
-                    extra_sid.trim(),
+                    "FORBIDDEN_SCOPE: adapter agent_message action must explicitly set agent_target to authenticated seat '{}'",
                     scope.seat_id
                 ),
             ));
         }
     }
-    if is_agent_pty_action || is_agent_watch {
-        if let Some(ref target) = input.action.agent_target
-            && !target.trim().is_empty()
-            && target.trim() != scope.seat_id
-        {
+    if is_agent_pty_action {
+        let has_self_target = input
+            .action
+            .agent_target
+            .as_deref()
+            .is_some_and(|t| t.trim() == scope.seat_id)
+            || input
+                .action
+                .extra
+                .get("seat_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.trim() == scope.seat_id);
+        if !has_self_target {
             return Err((
                 ERR_FORBIDDEN_SCOPE,
                 format!(
-                    "FORBIDDEN_SCOPE: adapter loop cannot target foreign seat '{}' (must be '{}')",
-                    target.trim(),
+                    "FORBIDDEN_SCOPE: adapter agent action must target authenticated seat '{}'",
                     scope.seat_id
                 ),
             ));
         }
-        if is_agent_pty_action {
-            let has_self_target = input
+    }
+    if is_agent_watch {
+        let has_self_watch = input
+            .source
+            .watch_target
+            .as_deref()
+            .is_some_and(|t| t.trim() == scope.seat_id)
+            || input
                 .action
                 .agent_target
                 .as_deref()
-                .is_some_and(|t| t.trim() == scope.seat_id)
-                || input
-                    .action
-                    .extra
-                    .get("seat_id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|t| t.trim() == scope.seat_id);
-            if !has_self_target {
-                return Err((
-                    ERR_FORBIDDEN_SCOPE,
-                    format!(
-                        "FORBIDDEN_SCOPE: adapter agent action must target authenticated seat '{}'",
-                        scope.seat_id
-                    ),
-                ));
-            }
+                .is_some_and(|t| t.trim() == scope.seat_id);
+        if !has_self_watch {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter agent_watch loop must target authenticated seat '{}'",
+                    scope.seat_id
+                ),
+            ));
         }
     }
 
@@ -10409,7 +10803,7 @@ fn validate_and_scope_adapter_loop(
             ));
         }
         if let Ok(qcfg) = st.get_work_queue(&qref.queue) {
-            if !can_adapter_access_queue(scope, &qcfg, false) {
+            if !can_adapter_access_queue_strict(scope, &qcfg, false) {
                 return Err((
                     ERR_FORBIDDEN_SCOPE,
                     format!(
@@ -10418,7 +10812,7 @@ fn validate_and_scope_adapter_loop(
                     ),
                 ));
             }
-        } else if adapter_owns_namespace(scope, &qref.queue).is_none() {
+        } else if adapter_owns_exact_seat_namespace(scope, &qref.queue).is_none() {
             return Err((
                 ERR_FORBIDDEN_SCOPE,
                 format!(
@@ -10696,15 +11090,26 @@ fn compile_and_apply_flow(
             ));
         }
         let scope = seat_scope_for_adapter(&st, auth_sid);
-        let Some(owned_ns) = adapter_owns_namespace(&scope, &flow_name) else {
+        let Some(owned_ns) = adapter_owns_exact_seat_namespace(&scope, &flow_name) else {
             return Err((
                 ERR_FORBIDDEN_SCOPE,
                 format!(
-                    "FORBIDDEN_SCOPE: adapter flow name '{flow_name}' must be inside owned namespace (agent:{}:*, seat.{}.*, or run:<run_id>:*)",
+                    "FORBIDDEN_SCOPE: adapter flow name '{flow_name}' must be inside owned namespace (agent:{}:* or seat.{}.*)",
                     scope.seat_slug, scope.seat_slug
                 ),
             ));
         };
+        if let Ok(existing_flow) = st.get_flow_spec(&flow_name)
+            && !can_adapter_access_flow(&scope, &existing_flow)
+        {
+            return Err((
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_SCOPE: adapter seat '{}' cannot overwrite flow '{}' owned by another seat",
+                    scope.seat_id, existing_flow.name
+                ),
+            ));
+        }
         flow_namespace = Some(owned_ns.clone());
         flow_owner_seat = Some(auth_sid.clone());
 
@@ -10738,7 +11143,7 @@ fn compile_and_apply_flow(
         for q in &mut queues {
             let qname =
                 normalize_queue_name(&q.name).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
-            let Some(q_ns) = adapter_owns_namespace(&scope, &qname) else {
+            let Some(q_ns) = adapter_owns_exact_seat_namespace(&scope, &qname) else {
                 return Err((
                     ERR_FORBIDDEN_SCOPE,
                     format!(
@@ -10752,9 +11157,28 @@ fn compile_and_apply_flow(
                     "FORBIDDEN_SCOPE: adapters cannot create control_only queues".to_string(),
                 ));
             }
+            if let Ok(existing_q) = st.get_work_queue(&qname) {
+                if existing_q.control_only {
+                    return Err((
+                        ERR_FORBIDDEN_SCOPE,
+                        format!(
+                            "FORBIDDEN_SCOPE: adapters cannot modify or downgrade control_only queue '{qname}'"
+                        ),
+                    ));
+                }
+                if !queue_owned_by_scope(&scope, &existing_q) {
+                    return Err((
+                        ERR_FORBIDDEN_SCOPE,
+                        format!(
+                            "FORBIDDEN_SCOPE: adapter seat '{}' cannot overwrite queue '{qname}' owned by another seat",
+                            scope.seat_id
+                        ),
+                    ));
+                }
+            }
             if let Some(ref dlq) = q.dead_letter_queue
                 && !dlq.trim().is_empty()
-                && adapter_owns_namespace(&scope, dlq).is_none()
+                && adapter_owns_exact_seat_namespace(&scope, dlq).is_none()
             {
                 return Err((
                     ERR_FORBIDDEN_SCOPE,
@@ -10802,9 +11226,9 @@ fn compile_and_apply_flow(
         }
     }
 
-    // Validate every queue spec
+    // Validate every queue spec & NEVER downgrade an existing `control_only: true` queue
     let mut managed_queues = Vec::with_capacity(queues.len());
-    for q in &queues {
+    for q in &mut queues {
         let qname =
             normalize_queue_name(&q.name).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
         if q.max_depth == Some(0) {
@@ -10824,6 +11248,11 @@ fn compile_and_apply_flow(
                     format!("queue '{qname}': dead_letter_queue cannot reference itself"),
                 ));
             }
+        }
+        if let Ok(existing_q) = st.get_work_queue(&qname)
+            && existing_q.control_only
+        {
+            q.control_only = Some(true);
         }
         managed_queues.push(qname);
     }
@@ -10847,7 +11276,15 @@ fn compile_and_apply_flow(
         Ok(())
     };
 
-    // Validate adapters
+    // Validate adapters (including CRATES-FLOW-L6: reject static plaintext secret headers)
+    const FORBIDDEN_STATIC_ADAPTER_HEADERS: &[&str] = &[
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "cookie",
+    ];
     let mut managed_adapters = Vec::with_capacity(adapters.len());
     for a in &adapters {
         let aname =
@@ -10858,6 +11295,19 @@ fn compile_and_apply_flow(
                 ERR_INVALID_PARAMS,
                 format!("adapter '{aname}': url must start with http:// or https://"),
             ));
+        }
+        for (hdr_name, hdr_val) in &a.headers {
+            let low_hdr = hdr_name.trim().to_ascii_lowercase();
+            if FORBIDDEN_STATIC_ADAPTER_HEADERS.contains(&low_hdr.as_str())
+                && !hdr_val.trim().is_empty()
+            {
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    format!(
+                        "flow manifest rejected: adapter '{aname}' static plaintext secret header '{hdr_name}' is forbidden in adapters[].headers (store secrets in Lattice Vault via vault.set and reference via auth or header_secrets)"
+                    ),
+                ));
+            }
         }
         if let Some(ref auth) = a.auth
             && let Some(ref sec) = auth.secret_name
@@ -10976,50 +11426,195 @@ fn compile_and_apply_flow(
         }));
     }
 
-    // 4. Phase 2: Commit (queues -> adapters -> webhooks -> loops -> flow_spec)
+    // 4. Phase 2: Transactional Commit (queues -> adapters -> webhooks -> loops -> flow_spec)
+    // Track newly created resources so any error in a later phase rolls back all earlier phases
+    // cleanly (CRATES-FLOW-H2), and only claim ownership of resources newly created or already
+    // owned by this flow (C4).
+    let prev_flow = st.get_flow_spec(&flow_name).ok();
+    let prev_owned_queues: HashSet<String> = prev_flow
+        .as_ref()
+        .map(|f| f.managed_queues.iter().cloned().collect())
+        .unwrap_or_default();
+    let prev_owned_adapters: HashSet<String> = prev_flow
+        .as_ref()
+        .map(|f| f.managed_adapters.iter().cloned().collect())
+        .unwrap_or_default();
+    let prev_owned_webhooks: HashSet<String> = prev_flow
+        .as_ref()
+        .map(|f| f.managed_webhooks.iter().cloned().collect())
+        .unwrap_or_default();
+    let prev_owned_loops: HashSet<String> = prev_flow
+        .as_ref()
+        .map(|f| f.managed_loops.iter().cloned().collect())
+        .unwrap_or_default();
+
     let mut applied_queues = Vec::with_capacity(queues.len());
+    let mut owned_queues = Vec::with_capacity(queues.len());
+    let mut created_queues: Vec<String> = Vec::new();
+
+    let mut applied_adapters = Vec::with_capacity(adapters.len());
+    let mut owned_adapters = Vec::with_capacity(adapters.len());
+    let mut created_adapters: Vec<String> = Vec::new();
+
+    let mut applied_webhooks = Vec::with_capacity(webhooks.len());
+    let mut owned_webhooks = Vec::with_capacity(webhooks.len());
+    let mut created_webhooks: Vec<String> = Vec::new();
+
+    let mut applied_loops = Vec::with_capacity(loops.len());
+    let mut owned_loops = Vec::with_capacity(loops.len());
+    let mut created_loops: Vec<String> = Vec::new();
+
+    let rollback_phase2 = |st: &mut Storage,
+                           c_loops: &[String],
+                           c_webhooks: &[String],
+                           c_adapters: &[String],
+                           c_queues: &[String]| {
+        for l in c_loops.iter().rev() {
+            let _ = st.delete_native_loop(l);
+        }
+        for w in c_webhooks.iter().rev() {
+            let _ = st.delete_webhook(w);
+        }
+        for a in c_adapters.iter().rev() {
+            let _ = st.delete_api_adapter(a);
+        }
+        for q in c_queues.iter().rev() {
+            let _ = st.delete_work_queue(q);
+        }
+    };
+
     for q in &queues {
-        let created = st
-            .create_work_queue(q)
-            .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        let qname = normalize_queue_name(&q.name).unwrap_or_else(|_| q.name.clone());
+        let existed = st.get_work_queue(&qname).is_ok();
+        let created = match st.create_work_queue(q) {
+            Ok(c) => c,
+            Err(e) => {
+                rollback_phase2(
+                    &mut st,
+                    &created_loops,
+                    &created_webhooks,
+                    &created_adapters,
+                    &created_queues,
+                );
+                return Err((ERR_INVALID_PARAMS, e.to_string()));
+            }
+        };
+        if !existed {
+            created_queues.push(created.name.clone());
+        }
+        if (!existed || prev_owned_queues.contains(&created.name))
+            && !owned_queues.contains(&created.name)
+        {
+            owned_queues.push(created.name.clone());
+        }
         applied_queues.push(created.name);
     }
-    let mut applied_adapters = Vec::with_capacity(adapters.len());
+
     for a in &adapters {
-        let created = st
-            .upsert_api_adapter(a)
-            .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        let aname = normalize_adapter_name(&a.name).unwrap_or_else(|_| a.name.clone());
+        let existed = st.get_api_adapter(&aname).is_ok();
+        let created = match st.upsert_api_adapter(a) {
+            Ok(c) => c,
+            Err(e) => {
+                rollback_phase2(
+                    &mut st,
+                    &created_loops,
+                    &created_webhooks,
+                    &created_adapters,
+                    &created_queues,
+                );
+                return Err((ERR_INVALID_PARAMS, e.to_string()));
+            }
+        };
+        if !existed {
+            created_adapters.push(created.name.clone());
+        }
+        if (!existed || prev_owned_adapters.contains(&created.name))
+            && !owned_adapters.contains(&created.name)
+        {
+            owned_adapters.push(created.name.clone());
+        }
         applied_adapters.push(created.name);
     }
-    let mut applied_webhooks = Vec::with_capacity(webhooks.len());
+
     for w in &webhooks {
-        let created = st
-            .upsert_webhook(w)
-            .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        let slug = normalize_webhook_slug(&w.slug).unwrap_or_else(|_| w.slug.clone());
+        let existed = st.get_webhook(&slug).is_ok();
+        let created = match st.upsert_webhook(w) {
+            Ok(c) => c,
+            Err(e) => {
+                rollback_phase2(
+                    &mut st,
+                    &created_loops,
+                    &created_webhooks,
+                    &created_adapters,
+                    &created_queues,
+                );
+                return Err((ERR_INVALID_PARAMS, e.to_string()));
+            }
+        };
+        if !existed {
+            created_webhooks.push(created.slug.clone());
+        }
+        if (!existed || prev_owned_webhooks.contains(&created.slug))
+            && !owned_webhooks.contains(&created.slug)
+        {
+            owned_webhooks.push(created.slug.clone());
+        }
         applied_webhooks.push(created.slug);
     }
-    let mut applied_loops = Vec::with_capacity(loops.len());
+
     for l in &loops {
-        let created = st
-            .upsert_native_loop(l)
-            .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        let lname = normalize_loop_name(&l.name).unwrap_or_else(|_| l.name.clone());
+        let existed = st.get_native_loop(&lname).is_ok();
+        let created = match st.upsert_native_loop(l) {
+            Ok(c) => c,
+            Err(e) => {
+                rollback_phase2(
+                    &mut st,
+                    &created_loops,
+                    &created_webhooks,
+                    &created_adapters,
+                    &created_queues,
+                );
+                return Err((ERR_INVALID_PARAMS, e.to_string()));
+            }
+        };
+        if !existed {
+            created_loops.push(created.name.clone());
+        }
+        if (!existed || prev_owned_loops.contains(&created.name))
+            && !owned_loops.contains(&created.name)
+        {
+            owned_loops.push(created.name.clone());
+        }
         applied_loops.push(created.name);
     }
 
-    let flow_spec = st
-        .upsert_flow_spec(&FlowUpsertInput {
-            name: flow_name,
-            description,
-            namespace: flow_namespace,
-            owner_seat_id: flow_owner_seat,
-            enabled: Some(true),
-            manifest,
-            managed_queues: applied_queues.clone(),
-            managed_adapters: applied_adapters.clone(),
-            managed_webhooks: applied_webhooks.clone(),
-            managed_loops: applied_loops.clone(),
-        })
-        .map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+    let flow_spec = match st.upsert_flow_spec(&FlowUpsertInput {
+        name: flow_name,
+        description,
+        namespace: flow_namespace,
+        owner_seat_id: flow_owner_seat,
+        enabled: Some(true),
+        manifest,
+        managed_queues: owned_queues,
+        managed_adapters: owned_adapters,
+        managed_webhooks: owned_webhooks,
+        managed_loops: owned_loops,
+    }) {
+        Ok(f) => f,
+        Err(e) => {
+            rollback_phase2(
+                &mut st,
+                &created_loops,
+                &created_webhooks,
+                &created_adapters,
+                &created_queues,
+            );
+            return Err((ERR_INVALID_PARAMS, e.to_string()));
+        }
+    };
 
     drop(st);
     state.loop_supervisor.notify_config_changed();
@@ -12527,40 +13122,43 @@ loops:
         .unwrap();
 
         // Connect as scoped ClientRole::Adapter for `planner`
+        let planner_slug = canonical_seat_slug(&planner_seat);
+        let own_q_name = format!("agent:{planner_slug}:work");
+        let own_loop_name = format!("agent:{planner_slug}:relay");
         let mut adapter = ControlClient::connect_adapter(&run_dir, &planner_seat, seat_tok)
             .await
             .unwrap();
 
-        // 1. Adapter CAN create, push, pull, ack its own namespace queue `agent:planner:work`
+        // 1. Adapter CAN create, push, pull, ack its own namespace queue `agent:<slug>:work`
         let own_q = adapter
             .call(
                 "queue.create",
-                json!({ "name": "agent:planner:work", "max_depth": 100 }),
+                json!({ "name": own_q_name, "max_depth": 100 }),
             )
             .await
             .unwrap();
-        assert_eq!(own_q["result"]["queue"]["name"], "agent:planner:work");
+        assert_eq!(own_q["result"]["queue"]["name"], own_q_name);
         assert_eq!(own_q["result"]["queue"]["owner_seat_id"], planner_seat);
         assert_eq!(own_q["result"]["queue"]["control_only"], false);
 
         let p_own = adapter
             .call(
                 "queue.push",
-                json!({ "queue": "agent:planner:work", "payload": { "task": "subtask-1" } }),
+                json!({ "queue": own_q_name, "payload": { "task": "subtask-1" } }),
             )
             .await
             .unwrap();
         let job_id = p_own["result"]["job"]["job_id"].as_str().unwrap().to_string();
 
         let pulled = adapter
-            .call("queue.pull", json!({ "queue": "agent:planner:work", "limit": 1 }))
+            .call("queue.pull", json!({ "queue": own_q_name, "limit": 1 }))
             .await
             .unwrap();
         assert_eq!(pulled["result"]["count"], 1);
         assert_eq!(pulled["result"]["jobs"][0]["job_id"], job_id);
 
         let acked = adapter
-            .call("queue.ack", json!({ "queue": "agent:planner:work", "job_id": job_id }))
+            .call("queue.ack", json!({ "queue": own_q_name, "job_id": job_id }))
             .await
             .unwrap();
         assert_eq!(acked["result"]["job"]["status"], "completed");
@@ -12585,16 +13183,16 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:relay",
+                    "name": own_loop_name,
                     "kind": "queue_consumer",
                     "interval_ms": 5000,
-                    "source": { "queue": "agent:planner:work" },
+                    "source": { "queue": own_q_name },
                     "action": { "kind": "noop" }
                 }),
             )
             .await
             .unwrap();
-        assert_eq!(own_loop["result"]["loop"]["name"], "agent:planner:relay");
+        assert_eq!(own_loop["result"]["loop"]["name"], own_loop_name);
         assert_eq!(own_loop["result"]["loop"]["owner_seat_id"], planner_seat);
 
         // 4. Strict Forbidden checks for Adapter role:
@@ -12638,7 +13236,7 @@ loops:
         let ctrl_only_create = adapter
             .call(
                 "queue.create",
-                json!({ "name": "agent:planner:secret", "control_only": true }),
+                json!({ "name": format!("agent:{planner_slug}:secret"), "control_only": true }),
             )
             .await
             .unwrap();
@@ -12698,7 +13296,7 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:poll-locked",
+                    "name": format!("agent:{planner_slug}:poll-locked"),
                     "kind": "adapter_poll",
                     "source": { "adapter": "locked-admin-api" }
                 }),
@@ -12712,7 +13310,7 @@ loops:
                 "flow.apply",
                 json!({
                     "spec": {
-                        "name": "agent:planner:my-flow",
+                        "name": format!("agent:{planner_slug}:my-flow"),
                         "webhooks": [{ "slug": "rogue", "auth_mode": "none" }]
                     }
                 }),
@@ -12729,7 +13327,7 @@ loops:
             .iter()
             .filter_map(|q| q["name"].as_str())
             .collect();
-        assert!(q_names.contains(&"agent:planner:work"));
+        assert!(q_names.contains(&own_q_name.as_str()));
         assert!(q_names.contains(&"shared-work"));
         assert!(!q_names.contains(&"host-control-only"));
         assert!(!q_names.contains(&"agent:reviewer:private"));
@@ -12739,7 +13337,7 @@ loops:
             .await
             .unwrap();
         let loop_after = cli
-            .call("loop.get", json!({ "name": "agent:planner:relay" }))
+            .call("loop.get", json!({ "name": own_loop_name }))
             .await
             .unwrap();
         assert_eq!(loop_after["result"]["loop"]["paused"], true);
@@ -12843,12 +13441,15 @@ loops:
         .await
         .unwrap();
 
+        let planner_slug = canonical_seat_slug(&planner_seat);
+        let p_in = format!("agent:{planner_slug}:in");
+        let p_ns = |suffix: &str| format!("agent:{planner_slug}:{suffix}");
         let mut adapter = ControlClient::connect_adapter(&run_dir, &planner_seat, seat_tok)
             .await
             .unwrap();
 
         adapter
-            .call("queue.create", json!({ "name": "agent:planner:in" }))
+            .call("queue.create", json!({ "name": p_in }))
             .await
             .unwrap();
 
@@ -12857,9 +13458,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:bypass1",
+                    "name": p_ns("bypass1"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": { "kind": "queue_push", "target_queue": "@local/host-control-only" }
                 }),
             )
@@ -12871,7 +13472,7 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:bypass2",
+                    "name": p_ns("bypass2"),
                     "kind": "queue_consumer",
                     "source": { "queue": "agent:other:private" },
                     "action": { "kind": "noop" }
@@ -12885,9 +13486,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:bypass-remote-q",
+                    "name": p_ns("bypass-remote-q"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": { "kind": "queue_push", "target_queue": "@remote-node/work" }
                 }),
             )
@@ -12900,11 +13501,11 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:bypass-sources",
+                    "name": p_ns("bypass-sources"),
                     "kind": "queue_consumer",
                     "source": {
-                        "queue": "agent:planner:in",
-                        "extra": { "sources": ["agent:planner:in", "@local/host-control-only"] }
+                        "queue": p_in,
+                        "extra": { "sources": [p_in, "@local/host-control-only"] }
                     },
                     "action": { "kind": "noop" }
                 }),
@@ -12917,10 +13518,10 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:bypass-sources-type",
+                    "name": p_ns("bypass-sources-type"),
                     "kind": "queue_consumer",
                     "source": {
-                        "queue": "agent:planner:in",
+                        "queue": p_in,
                         "extra": { "sources": [123] }
                     },
                     "action": { "kind": "noop" }
@@ -12935,9 +13536,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:bypass-outq",
+                    "name": p_ns("bypass-outq"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": {
                         "kind": "adapter_invoke",
                         "adapter": "public-safe-api",
@@ -12954,9 +13555,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:route-locked",
+                    "name": p_ns("route-locked"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": {
                         "kind": "route",
                         "routes": [{ "name": "r1", "adapter": "locked-admin-api" }]
@@ -12971,9 +13572,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:route-bundle",
+                    "name": p_ns("route-bundle"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": {
                         "kind": "route",
                         "routes": [{ "name": "r1", "bundle_id": "lattice.coding-pcr" }]
@@ -12988,9 +13589,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:route-fq",
+                    "name": p_ns("route-fq"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": {
                         "kind": "route",
                         "routes": [{ "name": "r1", "target_queue": "agent:other:private" }]
@@ -13005,9 +13606,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:route-seat",
+                    "name": p_ns("route-seat"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": {
                         "kind": "route",
                         "routes": [{ "name": "r1", "agent_target": reviewer_seat }]
@@ -13023,9 +13624,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:bundle-run",
+                    "name": p_ns("bundle-run"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": { "kind": "bundle_run", "bundle_id": "lattice.coding-pcr" }
                 }),
             )
@@ -13037,9 +13638,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:harness-esc",
+                    "name": p_ns("harness-esc"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": { "kind": "agent", "extra": { "harness": "mock", "cwd": "/tmp" } }
                 }),
             )
@@ -13051,9 +13652,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:foreign-pty",
+                    "name": p_ns("foreign-pty"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": { "kind": "agent", "agent_target": reviewer_seat }
                 }),
             )
@@ -13065,9 +13666,9 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:foreign-pty2",
+                    "name": p_ns("foreign-pty2"),
                     "kind": "queue_consumer",
-                    "source": { "queue": "agent:planner:in" },
+                    "source": { "queue": p_in },
                     "action": { "kind": "agent", "extra": { "seat_id": reviewer_seat } }
                 }),
             )
@@ -13079,7 +13680,7 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:foreign-watch",
+                    "name": p_ns("foreign-watch"),
                     "kind": "agent_watch",
                     "source": { "watch_target": reviewer_seat },
                     "action": { "kind": "noop" }
@@ -13093,7 +13694,7 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:remote-watch",
+                    "name": p_ns("remote-watch"),
                     "kind": "agent_watch",
                     "source": {
                         "watch_target": planner_seat,
@@ -13112,11 +13713,11 @@ loops:
                 "flow.apply",
                 json!({
                     "spec": {
-                        "name": "agent:planner:bad-flow",
+                        "name": p_ns("bad-flow"),
                         "loops": [{
-                            "name": "agent:planner:bad-flow-loop",
+                            "name": p_ns("bad-flow-loop"),
                             "kind": "queue_consumer",
-                            "source": { "queue": "agent:planner:in" },
+                            "source": { "queue": p_in },
                             "action": {
                                 "kind": "route",
                                 "routes": [{ "name": "esc", "bundle_id": "lattice.coding-pcr" }]
@@ -13134,7 +13735,7 @@ loops:
             .call(
                 "queue.push",
                 json!({
-                    "queue": "agent:planner:in",
+                    "queue": p_in,
                     "target_machine": "remote-hub",
                     "payload": { "cmd": "smuggled" }
                 }),
@@ -13161,7 +13762,7 @@ loops:
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:outside-fw",
+                    "name": p_ns("outside-fw"),
                     "kind": "file_watch",
                     "source": {
                         "watch_paths": [outside_dir.display().to_string()],
@@ -13174,11 +13775,12 @@ loops:
             .unwrap();
         assert_eq!(outside_watch["error"]["code"], ERR_FORBIDDEN_SCOPE);
 
+        let inside_fw_name = p_ns("inside-fw");
         let inside_watch = adapter
             .call(
                 "loop.create",
                 json!({
-                    "name": "agent:planner:inside-fw",
+                    "name": inside_fw_name,
                     "kind": "file_watch",
                     "source": {
                         "watch_paths": [repo_dir.display().to_string()],
@@ -13189,7 +13791,7 @@ loops:
             )
             .await
             .unwrap();
-        assert_eq!(inside_watch["result"]["loop"]["name"], "agent:planner:inside-fw");
+        assert_eq!(inside_watch["result"]["loop"]["name"], inside_fw_name);
         let persisted_root = inside_watch["result"]["loop"]["source"]["extra"]["_allowed_root"]
             .as_str()
             .expect("_allowed_root must be persisted on adapter file_watch loop");
@@ -14562,6 +15164,444 @@ loops:
         assert_eq!(cmd, "/opt/homebrew/bin/opencode run");
 
         drop(mesh_cli);
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_security_hardening_c1_c4_c5_flow_l6_h2_and_remote_sandbox_eval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let daemon = RunningDaemon::start_with_options(
+            &data_dir,
+            &run_dir,
+            DaemonMtlsOptions::default(),
+            Some(0),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        daemon.register_starter_bundles();
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // Start two distinct runs to test cross-run & sibling-seat isolation
+        let run1 = cli
+            .call(
+                "bundle.start",
+                json!({
+                    "bundle_id": "lattice.coding-pcr",
+                    "version": "1.0.0",
+                    "inputs": { "repo": repo_dir.display().to_string(), "requirements": "run1" },
+                    "auto_execute": false
+                }),
+            )
+            .await
+            .unwrap()["result"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let run2 = cli
+            .call(
+                "bundle.start",
+                json!({
+                    "bundle_id": "lattice.coding-pcr",
+                    "version": "1.0.0",
+                    "inputs": { "repo": repo_dir.display().to_string(), "requirements": "run2" },
+                    "auto_execute": false
+                }),
+            )
+            .await
+            .unwrap()["result"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let r1_planner = format!("{run1}:planner");
+        let r1_reviewer = format!("{run1}:reviewer");
+        let r2_planner = format!("{run2}:planner");
+        {
+            let mut st = daemon.state.store.lock().unwrap();
+            st.register_agent_instance(&r1_planner, "mock", "tok_r1_planner")
+                .unwrap();
+            st.register_agent_instance(&r1_reviewer, "mock", "tok_r1_reviewer")
+                .unwrap();
+            st.register_agent_instance(&r2_planner, "mock", "tok_r2_planner")
+                .unwrap();
+        }
+
+        let mut adapter_p1 = ControlClient::connect_adapter(&run_dir, &r1_planner, "tok_r1_planner")
+            .await
+            .unwrap();
+        let mut adapter_r1 =
+            ControlClient::connect_adapter(&run_dir, &r1_reviewer, "tok_r1_reviewer")
+                .await
+                .unwrap();
+        let mut adapter_p2 = ControlClient::connect_adapter(&run_dir, &r2_planner, "tok_r2_planner")
+            .await
+            .unwrap();
+
+        // ── C1: msg.send from ClientRole::Adapter rejects raw host panes, orchestrator:main, & foreign runs ──
+        for bad_target in [
+            "orchestrator:main",
+            "orchestrator",
+            "pane-abc123",
+            "m1:w1:t1:pabc",
+            "w1:t1:pabc",
+            "p9x2",
+            r2_planner.as_str(),
+            "control",
+        ] {
+            let resp = adapter_p1
+                .call(
+                    "msg.send",
+                    json!({ "to_target": bad_target, "text": "hello" }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp["error"]["code"], ERR_FORBIDDEN_SCOPE,
+                "C1: adapter msg.send to '{bad_target}' MUST be forbidden: {resp}"
+            );
+        }
+        // Same-run sibling seat msg.send MUST still succeed
+        let ok_sibling_msg = adapter_p1
+            .call(
+                "msg.send",
+                json!({ "to_target": r1_reviewer, "text": "please review" }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ok_sibling_msg["result"]["msg_id"].is_string(),
+            "same-run sibling msg.send should succeed: {ok_sibling_msg}"
+        );
+
+        // ── C4a: flow.apply NEVER downgrades an existing control_only: true queue to false ──
+        cli.call(
+            "queue.create",
+            json!({ "name": "ctrl-protected-q", "control_only": true }),
+        )
+        .await
+        .unwrap();
+        let ctrl_apply = cli
+            .call(
+                "flow.apply",
+                json!({
+                    "spec": {
+                        "name": "ctrl-reapply-flow",
+                        "queues": [{ "name": "ctrl-protected-q", "control_only": false }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl_apply["result"]["ok"], true);
+        let q_after = cli
+            .call("queue.get", json!({ "queue": "ctrl-protected-q" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            q_after["result"]["queue"]["control_only"], true,
+            "C4: flow.apply MUST NOT downgrade control_only: true queue to false"
+        );
+
+        // Control creates control_only queue inside planner's prefix; adapter MUST NOT downgrade it
+        let p1_slug = canonical_seat_slug(&r1_planner);
+        let p1_locked_q = format!("agent:{p1_slug}:locked");
+        let p1_own_q = format!("agent:{p1_slug}:own-q");
+        cli.call(
+            "queue.create",
+            json!({ "name": p1_locked_q, "control_only": true }),
+        )
+        .await
+        .unwrap();
+        let adp_downgrade = adapter_p1
+            .call(
+                "flow.apply",
+                json!({
+                    "spec": {
+                        "name": format!("agent:{p1_slug}:hijack"),
+                        "queues": [{ "name": p1_locked_q }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(adp_downgrade["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        let locked_after = cli
+            .call("queue.get", json!({ "queue": p1_locked_q }))
+            .await
+            .unwrap();
+        assert_eq!(locked_after["result"]["queue"]["control_only"], true);
+
+        // ── C4b: Adapter ownership strictly scoped to exact seat_id (not sibling or same-slug other-run seat) ──
+        let run_ns_q = adapter_p1
+            .call("queue.create", json!({ "name": format!("run:{run1}:shared") }))
+            .await
+            .unwrap();
+        assert_eq!(
+            run_ns_q["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "C4: adapter must not create shared run:<run_id>:* queue"
+        );
+        let p1_q = adapter_p1
+            .call("queue.create", json!({ "name": p1_own_q }))
+            .await
+            .unwrap();
+        assert_eq!(p1_q["result"]["queue"]["owner_seat_id"], r1_planner);
+        // Same-role seat in ANOTHER run (`run2:planner`) MUST NOT access or overwrite `run1:planner`'s queue!
+        let p2_hijack = adapter_p2
+            .call("queue.push", json!({ "queue": p1_own_q, "payload": {} }))
+            .await
+            .unwrap();
+        assert_eq!(
+            p2_hijack["error"]["code"], ERR_FORBIDDEN_SCOPE,
+            "C4: run2:planner must NOT access run1:planner's owned queue"
+        );
+        let p2_overwrite = adapter_p2
+            .call("queue.create", json!({ "name": p1_own_q }))
+            .await
+            .unwrap();
+        assert_eq!(p2_overwrite["error"]["code"], ERR_FORBIDDEN_SCOPE);
+        let r1_del_p1 = adapter_r1
+            .call("queue.delete", json!({ "queue": p1_own_q }))
+            .await
+            .unwrap();
+        assert_eq!(r1_del_p1["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        // ── C4c: flow.delete --cascade NEVER deletes another flow's shared queue or pre-existing standalone queue ──
+        cli.call("queue.create", json!({ "name": "standalone-host-q" }))
+            .await
+            .unwrap();
+        cli.call(
+            "flow.apply",
+            json!({
+                "spec": {
+                    "name": "flow-alpha",
+                    "queues": [{ "name": "alpha-owned-q" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        cli.call(
+            "flow.apply",
+            json!({
+                "spec": {
+                    "name": "flow-beta",
+                    "queues": [
+                        { "name": "alpha-owned-q" },
+                        { "name": "standalone-host-q" },
+                        { "name": "beta-owned-q" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let del_beta = cli
+            .call("flow.delete", json!({ "name": "flow-beta", "cascade": true }))
+            .await
+            .unwrap();
+        assert_eq!(del_beta["result"]["deleted"], true);
+        assert_eq!(
+            del_beta["result"]["deleted_resources"]["queues"],
+            json!(["beta-owned-q"])
+        );
+        // Both alpha-owned-q and standalone-host-q MUST survive!
+        assert!(
+            cli.call("queue.get", json!({ "queue": "alpha-owned-q" }))
+                .await
+                .unwrap()["result"]["queue"]["name"]
+                == "alpha-owned-q"
+        );
+        assert!(
+            cli.call("queue.get", json!({ "queue": "standalone-host-q" }))
+                .await
+                .unwrap()["result"]["queue"]["name"]
+                == "standalone-host-q"
+        );
+
+        // ── CRATES-FLOW-L6: Reject static plaintext secret headers in flow.apply adapters[].headers ──
+        for secret_hdr in [
+            "Authorization",
+            "Proxy-Authorization",
+            "X-API-Key",
+            "Api-Key",
+            "X-Auth-Token",
+            "Cookie",
+        ] {
+            let l6_res = cli
+                .call(
+                    "flow.apply",
+                    json!({
+                        "spec": {
+                            "name": "sec-l6-flow",
+                            "adapters": [{
+                                "name": "sec-l6-api",
+                                "url": "https://example.com/api",
+                                "headers": { secret_hdr: "plaintext-secret-value-123" }
+                            }]
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                l6_res["error"]["code"], ERR_INVALID_PARAMS,
+                "CRATES-FLOW-L6: header '{secret_hdr}' MUST be rejected: {l6_res}"
+            );
+        }
+
+        // ── CRATES-FLOW-H2: Transactional partial-apply rollback leaves ZERO orphaned resources ──
+        let partial_yaml = r#"
+name: sec-partial-flow
+queues:
+  - name: sec-orphan-q
+loops:
+  - name: sec-bad-loop
+    kind: queue_consumer
+    source:
+      queue: sec-orphan-q
+    filter:
+      kind: rule
+      path: "..bad..path.."
+      op: eq
+      value: 1
+    action:
+      kind: queue_push
+      target_queue: sec-orphan-q
+"#;
+        let partial_res = cli
+            .call("flow.apply", json!({ "manifest_yaml": partial_yaml }))
+            .await
+            .unwrap();
+        assert!(
+            partial_res.get("error").is_some(),
+            "invalid loop filter must fail flow.apply"
+        );
+        let orphan_check = cli
+            .call("queue.get", json!({ "queue": "sec-orphan-q" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            orphan_check["error"]["code"], ERR_NOT_FOUND,
+            "CRATES-FLOW-H2: sec-orphan-q MUST be rolled back and not left orphaned: {orphan_check}"
+        );
+
+        // ── C5: validate_and_scope_adapter_loop enforces agent_target == scope.seat_id for agent_message & implicit actions ──
+        let c5_agent_msg_foreign = adapter_p1
+            .call(
+                "loop.create",
+                json!({
+                    "name": format!("agent:{p1_slug}:c5-msg-foreign"),
+                    "kind": "queue_consumer",
+                    "source": { "queue": p1_own_q },
+                    "action": { "kind": "agent_message", "agent_target": "orchestrator:main" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c5_agent_msg_foreign["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let c5_agent_msg_omitted = adapter_p1
+            .call(
+                "loop.create",
+                json!({
+                    "name": format!("agent:{p1_slug}:c5-msg-omitted"),
+                    "kind": "queue_consumer",
+                    "source": { "queue": p1_own_q },
+                    "action": { "kind": "agent_message" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c5_agent_msg_omitted["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let c5_implicit_foreign = adapter_p1
+            .call(
+                "loop.create",
+                json!({
+                    "name": format!("agent:{p1_slug}:c5-implicit-foreign"),
+                    "kind": "queue_consumer",
+                    "source": { "queue": p1_own_q },
+                    "action": { "agent_target": r1_reviewer }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c5_implicit_foreign["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let c5_self_loop = format!("agent:{p1_slug}:c5-msg-self");
+        let c5_agent_msg_self = adapter_p1
+            .call(
+                "loop.create",
+                json!({
+                    "name": c5_self_loop,
+                    "kind": "queue_consumer",
+                    "source": { "queue": p1_own_q },
+                    "action": { "kind": "agent_message", "agent_target": r1_planner }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c5_agent_msg_self["result"]["loop"]["name"], c5_self_loop);
+
+        // ── Remote mesh eval.run.start & eval.run reject sandbox evaluators unconditionally ──
+        let sock_path = run_dir.join("control.sock");
+        let token = fs::read_to_string(run_dir.join("control.token"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let mut mesh_cli = ControlClient::connect_raw(&sock_path).await.unwrap();
+        let mesh_hello = mesh_cli
+            .call(
+                "auth.hello",
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "role": "cli",
+                    "client_name": "mesh-peer-eval",
+                    "control_token": token,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mesh_hello["result"]["authenticated"], true);
+        let remote_sandbox_start = mesh_cli
+            .call(
+                "eval.run.start",
+                json!({
+                    "dataset_id": "ds1",
+                    "evaluators": [{ "name": "cmd", "kind": "sandbox", "command": "id" }]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_sandbox_start["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        let remote_sandbox_eval = mesh_cli
+            .call(
+                "eval.run",
+                json!({
+                    "bundle_id": "lattice.coding-pcr",
+                    "evaluators": [{ "kind": "sandbox", "command": "id" }]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_sandbox_eval["error"]["code"], ERR_FORBIDDEN_SCOPE);
+
+        drop(mesh_cli);
+        drop(adapter_p2);
+        drop(adapter_r1);
+        drop(adapter_p1);
         drop(cli);
         daemon.shutdown().await;
     }

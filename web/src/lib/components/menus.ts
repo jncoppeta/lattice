@@ -103,7 +103,7 @@ export function openTabMenu(
 	const blockedByViewers = otherViewers.length > 0;
 	const otherWorkspaces = sameHostWorkspaces.filter((w) => w.id !== ws.id);
 	const tabAnchorPaneId =
-		tab.panes.find((p) => p.id === tab.activePaneId)?.id ?? tab.panes[tab.panes.length - 1]?.id;
+		tab?.panes?.find((p) => p.id === tab.activePaneId)?.id ?? tab?.panes?.[tab.panes.length - 1]?.id;
 
 	const items: ContextMenuItem[] = [
 		{

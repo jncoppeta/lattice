@@ -19,7 +19,10 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import zlib from 'node:zlib'
+
+const inflateRawAsync = promisify(zlib.inflateRaw)
 
 export const MAX_ATTACHMENT_BYTES = 512 * 1024 * 1024 // 512 MiB lossless passthrough
 export const DEFAULT_UPLOAD_CHUNK_BYTES = 768 * 1024 // 768 KiB proxy-safe default; server.mjs upgrades direct/Tailcat to 2 MiB
@@ -1049,7 +1052,7 @@ export async function extractZipArchiveSafeAsync(
 				throw new AttachmentError('zip_too_large', 'ZIP uncompressed size exceeds 1 GiB limit', 413)
 			}
 			try {
-				payload = zlib.inflateRawSync(compSlice, { maxOutputLength: remaining })
+				payload = await inflateRawAsync(compSlice, { maxOutputLength: remaining })
 			} catch (err) {
 				if (err?.code === 'ERR_BUFFER_TOO_LARGE' || err?.code === 'ERR_OUT_OF_RANGE') {
 					throw new AttachmentError('zip_too_large', 'ZIP uncompressed size exceeds 1 GiB limit', 413)

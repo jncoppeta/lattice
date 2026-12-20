@@ -2968,7 +2968,8 @@ pub fn spawn_forward_if_enabled(
     tokio::spawn(async move {
         let _permit = permit;
         let otlp_body = build_otlp_export_payload(&span);
-        match post_otlp_json(&endpoint, &headers_raw, &otlp_body).await {
+        let ingest_port = ingest_port_from_bind(bridge.ingest_bind().as_deref());
+        match post_otlp_json(&endpoint, &headers_raw, &otlp_body, ingest_port).await {
             Ok(()) => bridge.record_forward_ok(),
             Err(e) => bridge.record_forward_err(e),
         }
@@ -3104,8 +3105,10 @@ fn has_ctl_or_crlf(s: &str) -> bool {
 
 fn is_blocked_otlp_ip(ip: std::net::IpAddr) -> bool {
     let is_blocked_v4 = |v4: std::net::Ipv4Addr| -> bool {
+        let octets = v4.octets();
         v4.is_link_local()
             || v4.is_unspecified()
+            || octets[0] == 0 // Reject entire 0.0.0.0/8 ("this network")
             || v4.is_multicast()
             || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
     };
@@ -3116,6 +3119,10 @@ fn is_blocked_otlp_ip(ip: std::net::IpAddr) -> bool {
                 return is_blocked_v4(mapped);
             }
             let segs = v6.segments();
+            // Reject NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                return true;
+            }
             if segs[0..6] == [0; 6] && !(segs[6] == 0 && segs[7] <= 1) {
                 let compat = std::net::Ipv4Addr::new(
                     (segs[6] >> 8) as u8,
@@ -3133,6 +3140,110 @@ fn is_blocked_otlp_ip(ip: std::net::IpAddr) -> bool {
                 || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
         }
     }
+}
+
+pub fn ingest_port_from_bind(bind: Option<&str>) -> Option<u16> {
+    let b = bind?.trim();
+    if let Ok(sa) = b.parse::<std::net::SocketAddr>() {
+        return Some(sa.port());
+    }
+    b.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+}
+
+fn is_loopback_host_str(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn is_otlp_self_loop_target(
+    host: &str,
+    port: u16,
+    resolved_addrs: &[std::net::SocketAddr],
+    ingest_port: Option<u16>,
+) -> bool {
+    let Some(ip_port) = ingest_port else {
+        return false;
+    };
+    if port != ip_port {
+        return false;
+    }
+    if is_loopback_host_str(host) {
+        return true;
+    }
+    resolved_addrs
+        .iter()
+        .any(|sa| sa.port() == ip_port && sa.ip().is_loopback())
+}
+
+fn parse_otlp_authority(host_port: &str, default_port: u16) -> Result<(String, u16), String> {
+    if host_port.is_empty() || host_port.contains('@') {
+        return Err("invalid OTLP endpoint authority (empty host or userinfo disallowed)".into());
+    }
+    if let Some(after_lb) = host_port.strip_prefix('[') {
+        let Some((h, tail)) = after_lb.split_once(']') else {
+            return Err("malformed IPv6 host in OTLP endpoint".into());
+        };
+        let p = if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| "invalid port in OTLP endpoint".to_string())?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err("malformed IPv6 authority in OTLP endpoint".into());
+        };
+        Ok((h.to_string(), p))
+    } else if let Some((h, ps)) = host_port.rsplit_once(':') {
+        let p = ps
+            .parse::<u16>()
+            .map_err(|_| "invalid port in OTLP endpoint".to_string())?;
+        Ok((h.to_string(), p))
+    } else {
+        Ok((host_port.to_string(), default_port))
+    }
+}
+
+/// Validates an OTLP export URL statically (scheme, control chars, userinfo, blocked host/IP
+/// including NAT64 `64:ff9b::/96` and `0.0.0.0/8`, and loopback self-loop to own OTLP ingest).
+pub fn validate_otlp_export_endpoint(
+    endpoint: &str,
+    ingest_port: Option<u16>,
+) -> Result<(String, u16), String> {
+    let ep = endpoint.trim();
+    if ep.is_empty() || ep.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("OTLP endpoint contains illegal whitespace or control characters".into());
+    }
+    let (rest, default_port) = if let Some(r) = ep.strip_prefix("http://") {
+        (r, 80u16)
+    } else if let Some(r) = ep.strip_prefix("https://") {
+        (r, 443u16)
+    } else {
+        return Err(format!(
+            "unsupported OTLP export endpoint scheme '{ep}' (expected http:// or https://)"
+        ));
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host_only, port_num) = parse_otlp_authority(host_port, default_port)?;
+    if is_blocked_otlp_host(&host_only) {
+        return Err(format!(
+            "refusing OTLP export to blocked host '{host_only}'"
+        ));
+    }
+    if is_otlp_self_loop_target(&host_only, port_num, &[], ingest_port) {
+        return Err(format!(
+            "refusing OTLP export self-loop to daemon OTLP ingest on port {port_num}"
+        ));
+    }
+    Ok((host_only, port_num))
 }
 
 fn is_blocked_otlp_host(host: &str) -> bool {
@@ -3175,10 +3286,13 @@ fn parse_headers(raw: &str) -> Vec<(String, String)> {
     out
 }
 
-async fn post_otlp_json(endpoint: &str, headers_raw: &str, body: &Value) -> Result<(), String> {
-    if endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err("OTLP endpoint contains illegal whitespace or control characters".into());
-    }
+async fn post_otlp_json(
+    endpoint: &str,
+    headers_raw: &str,
+    body: &Value,
+    ingest_port: Option<u16>,
+) -> Result<(), String> {
+    let (_validated_host, _validated_port) = validate_otlp_export_endpoint(endpoint, ingest_port)?;
     let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
     let headers = parse_headers(headers_raw);
 
@@ -3192,41 +3306,31 @@ async fn post_otlp_json(endpoint: &str, headers_raw: &str, body: &Value) -> Resu
         if host_port.is_empty() || host_port.contains('@') || path.contains('#') {
             return Err("invalid OTLP http:// endpoint".into());
         }
-        let (host_only, port_num): (&str, u16) = if let Some(after_lb) = host_port.strip_prefix('[')
-        {
-            let Some((h, tail)) = after_lb.split_once(']') else {
-                return Err("malformed IPv6 host in OTLP http:// endpoint".into());
-            };
-            let p = if let Some(ps) = tail.strip_prefix(':') {
-                ps.parse::<u16>()
-                    .map_err(|_| "invalid port in OTLP http:// endpoint".to_string())?
-            } else if tail.is_empty() {
-                80
-            } else {
-                return Err("malformed IPv6 authority in OTLP http:// endpoint".into());
-            };
-            (h, p)
-        } else if let Some((h, ps)) = host_port.rsplit_once(':') {
-            let p = ps
-                .parse::<u16>()
-                .map_err(|_| "invalid port in OTLP http:// endpoint".to_string())?;
-            (h, p)
-        } else {
-            (host_port, 80)
-        };
-        if is_blocked_otlp_host(host_only) {
+        let (host_only, port_num) = parse_otlp_authority(host_port, 80)?;
+        if is_blocked_otlp_host(&host_only) {
             return Err(format!("refusing OTLP export to blocked host '{host_only}'"));
         }
+        if is_otlp_self_loop_target(&host_only, port_num, &[], ingest_port) {
+            return Err(format!(
+                "refusing OTLP export self-loop to daemon OTLP ingest on port {port_num}"
+            ));
+        }
         // Resolve DNS and pin the first non-blocked SocketAddr (prevents DNS rebinding & metadata SSRF)
-        let resolved_addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_only, port_num))
-            .await
-            .map_err(|e| format!("resolve {host_only}:{port_num}: {e}"))?
-            .collect();
+        let resolved_addrs: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((host_only.as_str(), port_num))
+                .await
+                .map_err(|e| format!("resolve {host_only}:{port_num}: {e}"))?
+                .collect();
         if resolved_addrs.is_empty() {
             return Err(format!("could not resolve {host_only}:{port_num}"));
         }
         if resolved_addrs.iter().any(|sa| is_blocked_otlp_ip(sa.ip())) {
             return Err(format!("refusing OTLP export to blocked resolved IP for '{host_only}'"));
+        }
+        if is_otlp_self_loop_target(&host_only, port_num, &resolved_addrs, ingest_port) {
+            return Err(format!(
+                "refusing OTLP export self-loop to daemon OTLP ingest on port {port_num}"
+            ));
         }
         let pinned = resolved_addrs[0];
         let mut stream = tokio::time::timeout(
@@ -3287,40 +3391,30 @@ async fn post_otlp_json(endpoint: &str, headers_raw: &str, body: &Value) -> Resu
         if host_port.is_empty() || host_port.contains('@') {
             return Err("invalid OTLP https:// endpoint (empty host or userinfo disallowed)".into());
         }
-        let (host_only, port_num): (&str, u16) = if let Some(after_lb) = host_port.strip_prefix('[')
-        {
-            let Some((h, tail)) = after_lb.split_once(']') else {
-                return Err("malformed IPv6 host in OTLP https:// endpoint".into());
-            };
-            let p = if let Some(ps) = tail.strip_prefix(':') {
-                ps.parse::<u16>()
-                    .map_err(|_| "invalid port in OTLP https:// endpoint".to_string())?
-            } else if tail.is_empty() {
-                443
-            } else {
-                return Err("malformed IPv6 authority in OTLP https:// endpoint".into());
-            };
-            (h, p)
-        } else if let Some((h, ps)) = host_port.rsplit_once(':') {
-            let p = ps
-                .parse::<u16>()
-                .map_err(|_| "invalid port in OTLP https:// endpoint".to_string())?;
-            (h, p)
-        } else {
-            (host_port, 443)
-        };
-        if is_blocked_otlp_host(host_only) {
+        let (host_only, port_num) = parse_otlp_authority(host_port, 443)?;
+        if is_blocked_otlp_host(&host_only) {
             return Err(format!("refusing OTLP export to blocked host '{host_only}'"));
         }
-        let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_only, port_num))
-            .await
-            .map_err(|e| format!("OTLP export DNS resolution failed for '{host_only}': {e}"))?
-            .collect();
+        if is_otlp_self_loop_target(&host_only, port_num, &[], ingest_port) {
+            return Err(format!(
+                "refusing OTLP export self-loop to daemon OTLP ingest on port {port_num}"
+            ));
+        }
+        let resolved: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((host_only.as_str(), port_num))
+                .await
+                .map_err(|e| format!("OTLP export DNS resolution failed for '{host_only}': {e}"))?
+                .collect();
         if resolved.is_empty() {
             return Err(format!("OTLP export DNS resolution returned no addresses for '{host_only}'"));
         }
         if resolved.iter().any(|sa| is_blocked_otlp_ip(sa.ip())) {
             return Err(format!("refusing OTLP export to blocked resolved IP for '{host_only}'"));
+        }
+        if is_otlp_self_loop_target(&host_only, port_num, &resolved, ingest_port) {
+            return Err(format!(
+                "refusing OTLP export self-loop to daemon OTLP ingest on port {port_num}"
+            ));
         }
         let mut cfg = format!(
             "url = \"{}\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\n",
@@ -4556,12 +4650,28 @@ mod tests {
             canonical_seat_key("mv48v:w1:t1:px3m"),
             canonical_seat_key("pane-x3m")
         );
-        // OTLP IP blocklist blocks link-local, Alibaba IMDS, and IPv4-compatible IPv6 IMDS
+        // OTLP IP blocklist blocks link-local, Alibaba IMDS, IPv4-compatible IPv6 IMDS,
+        // NAT64 (64:ff9b::/96 & 64:ff9b:1::/48), and 0.0.0.0/8 ("this network")
         assert!(is_blocked_otlp_ip("169.254.169.254".parse().unwrap()));
         assert!(is_blocked_otlp_ip("100.100.100.200".parse().unwrap()));
         assert!(is_blocked_otlp_ip("::169.254.169.254".parse().unwrap()));
         assert!(is_blocked_otlp_ip("::ffff:169.254.169.254".parse().unwrap()));
         assert!(is_blocked_otlp_ip("fd00:ec2::254".parse().unwrap()));
+        assert!(is_blocked_otlp_ip("64:ff9b::169.254.169.254".parse().unwrap()));
+        assert!(is_blocked_otlp_ip("64:ff9b::a9fe:a9fe".parse().unwrap()));
+        assert!(is_blocked_otlp_ip("64:ff9b:1::1".parse().unwrap()));
+        assert!(is_blocked_otlp_ip("0.0.0.0".parse().unwrap()));
+        assert!(is_blocked_otlp_ip("0.1.2.3".parse().unwrap()));
+        assert!(is_blocked_otlp_ip("::ffff:0.1.2.3".parse().unwrap()));
+
+        // OTLP export self-loop blocking against daemon's own OTLP ingest port
+        assert!(validate_otlp_export_endpoint("http://127.0.0.1:4318/v1/traces", Some(4318)).is_err());
+        assert!(validate_otlp_export_endpoint("http://localhost:4318/v1/traces", Some(4318)).is_err());
+        assert!(validate_otlp_export_endpoint("http://[::1]:4318/v1/traces", Some(4318)).is_err());
+        assert!(validate_otlp_export_endpoint("http://[64:ff9b::169.254.169.254]:4318/v1/traces", Some(4318)).is_err());
+        assert!(validate_otlp_export_endpoint("http://0.1.2.3:4318/v1/traces", Some(4318)).is_err());
+        // Different loopback port (e.g. external Jaeger collector) is still allowed
+        assert!(validate_otlp_export_endpoint("http://127.0.0.1:19999/v1/traces", Some(4318)).is_ok());
     }
 
     #[test]

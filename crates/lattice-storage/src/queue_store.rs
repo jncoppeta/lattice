@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fjall::{Database, Keyspace};
 use lattice_core::utc::UtcDateTime;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -12,6 +13,8 @@ use crate::{StorageError, decode_ks_all, decode_ks_prefix};
 
 /// Hard maximum size for a single queued job payload (2 MiB) to protect embedded Fjall from DoS bloat.
 pub const MAX_WORK_QUEUE_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+/// Hard maximum byte length for `WorkQueueJob::job_type`.
+pub const MAX_JOB_TYPE_BYTES: usize = 128;
 /// Hard ceiling on configured queue `max_depth`.
 pub const MAX_QUEUE_DEPTH_HARD_CAP: usize = 100_000;
 /// Default retention window for completed/expired jobs (24 hours).
@@ -138,6 +141,32 @@ pub fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Validates an optional queue `job_type`:
+/// - `None` defaults to `"default"`.
+/// - `Some(raw)` rejects empty/whitespace-only values, NUL/ASCII control characters, or lengths `> 128` bytes.
+pub fn normalize_job_type(raw: Option<&str>) -> Result<String, StorageError> {
+    let Some(s) = raw else {
+        return Ok("default".to_string());
+    };
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(StorageError::InvalidInput(
+            "job_type cannot contain NUL or control characters".into(),
+        ));
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "job_type cannot be empty".into(),
+        ));
+    }
+    if trimmed.len() > MAX_JOB_TYPE_BYTES {
+        return Err(StorageError::InvalidInput(format!(
+            "job_type exceeds maximum length of {MAX_JOB_TYPE_BYTES} bytes"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn normalize_queue_name(raw: &str) -> Result<String, StorageError> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
@@ -169,26 +198,70 @@ pub struct SeatScope {
     pub run_id: Option<String>,
 }
 
-/// Derives a canonical lowercase `[a-z0-9_-]` slug from any seat / pane identifier
-/// (`pane-x3m`, `mv48v:wvrg:tq8z:px3m`, `w:t:px3m`, `px3m`, `run_123:coder`, etc.).
+/// Returns `true` when colon-separated lowercase segments represent an interactive pane address:
+/// either 4-segment `m<id>:w<id>:t<id>:p<id>` / `...:pane-<id>` or 3-segment `w<id>:t<id>:p<id>`.
+pub(crate) fn is_interactive_pane_address(segs: &[&str]) -> bool {
+    let is_addr_token = |s: &str, prefix: char| -> bool {
+        !s.is_empty()
+            && s.starts_with(prefix)
+            && s.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    let is_pane_seg = |p: &str| -> bool {
+        p.strip_prefix("pane-").is_some_and(|r| !r.is_empty())
+            || (p.len() >= 2
+                && p.len() <= 10
+                && p.starts_with('p')
+                && p[1..].chars().all(|c| c.is_ascii_alphanumeric()))
+    };
+    match segs {
+        [m, w, t, p] => {
+            is_addr_token(m, 'm')
+                && is_addr_token(w, 'w')
+                && is_addr_token(t, 't')
+                && is_pane_seg(p)
+        }
+        [w, t, p] => is_addr_token(w, 'w') && is_addr_token(t, 't') && is_pane_seg(p),
+        _ => false,
+    }
+}
+
+/// Strips `pane-` or a real short pane-ID `p<id>` prefix (e.g. `p123`, `px3m`, or the pane tail
+/// of an interactive `m:w:t:p<id>` address) without mangling ordinary words like `"prod"` or `"planner"`.
+pub(crate) fn strip_pane_alias(token: &str, from_pane_address: bool) -> &str {
+    if let Some(rest) = token.strip_prefix("pane-")
+        && !rest.is_empty()
+    {
+        return rest;
+    }
+    if token.len() >= 2
+        && token.starts_with('p')
+        && token[1..].chars().all(|c| c.is_ascii_alphanumeric())
+        && (from_pane_address
+            || (token.len() <= 8 && token[1..].chars().any(|c| c.is_ascii_digit())))
+    {
+        return &token[1..];
+    }
+    token
+}
+
+/// Derives a canonical lowercase `[a-z0-9_-]` slug from any seat / pane identifier.
+/// Interactive pane addresses (`pane-x3m`, `mv48v:wvrg:tq8z:px3m`, `w:t:px3m`, `px3m`)
+/// collapse to the pane ID (`x3m`), while run-scoped seats (`run_alpha:coder`, `run_beta:coder`)
+/// preserve their run prefix (`run_alpha-coder`, `run_beta-coder`) so runs never collide.
 pub fn canonical_seat_slug(seat_id: &str) -> String {
     let low = seat_id.trim().to_ascii_lowercase();
     if low.is_empty() {
         return String::new();
     }
-    let colon_parts = low.split(':').count();
-    let tail = low.rsplit(':').next().unwrap_or(&low);
-    let stripped = if let Some(rest) = tail.strip_prefix("pane-") {
-        rest
-    } else if tail.len() >= 2
-        && tail.starts_with('p')
-        && tail[1..].chars().all(|c| c.is_ascii_alphanumeric())
-        && (colon_parts >= 3
-            || (tail.len() <= 6 && tail[1..].chars().any(|c| c.is_ascii_digit())))
-    {
-        &tail[1..]
+    let stripped: &str = if low.contains(':') {
+        let segs: Vec<&str> = low.split(':').collect();
+        if is_interactive_pane_address(&segs) {
+            strip_pane_alias(segs[segs.len() - 1], true)
+        } else {
+            &low
+        }
     } else {
-        tail
+        strip_pane_alias(&low, false)
     };
     let mut out = String::with_capacity(stripped.len());
     let mut prev_dash = false;
@@ -265,8 +338,14 @@ pub fn can_adapter_access_queue(
     };
 
     if let Some(ref owner) = cfg.owner_seat_id {
-        let is_owner = crate::seat_id_matches(Some(owner.as_str()), &scope.seat_id)
-            || (!scope_slug.is_empty() && canonical_seat_slug(owner) == scope_slug);
+        let scope_id = scope.seat_id.trim();
+        if scope_id.is_empty() || scope_id.eq_ignore_ascii_case("all") {
+            return false;
+        }
+        let is_owner = crate::seat_id_matches(Some(owner.as_str()), scope_id)
+            || (!scope_slug.is_empty()
+                && !scope_slug.eq_ignore_ascii_case("all")
+                && canonical_seat_slug(owner) == scope_slug);
         return is_owner;
     }
 
@@ -378,6 +457,8 @@ pub struct WorkQueueJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leased_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leased_by_machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_expires_at_ms: Option<i64>,
@@ -395,6 +476,32 @@ pub struct WorkQueueJob {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
+}
+
+impl WorkQueueJob {
+    /// Returns a sanitized public inspection view of the job with `leased_by` and `lease_token`
+    /// redacted so non-holding observers (`queue.job.get`, `queue.job.list`, `queue.peek`)
+    /// cannot learn or hijack active lease credentials.
+    pub fn redacted_for_inspection(mut self) -> Self {
+        self.leased_by = None;
+        self.lease_token = None;
+        self
+    }
+}
+
+fn generate_lease_token() -> Result<String, StorageError> {
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 16];
+    rng.fill(&mut bytes).map_err(|_| {
+        StorageError::InvalidInput("failed to generate cryptographic lease token".into())
+    })?;
+    let mut out = String::with_capacity(3 + bytes.len() * 2);
+    out.push_str("lt_");
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -552,6 +659,7 @@ fn build_dlq_job(
         idempotency_key: None,
         run_at_ms: now_ms,
         leased_by: None,
+        lease_token: None,
         leased_by_machine_id: None,
         lease_expires_at_ms: None,
         expires_at_ms,
@@ -934,17 +1042,12 @@ pub fn push_job(
             "queue job metadata exceeds maximum size of {MAX_QUEUE_METADATA_BYTES} bytes"
         )));
     }
+    let job_type = normalize_job_type(input.job_type.as_deref())?;
     let job = WorkQueueJob {
         job_id: format!("jq_{}", Uuid::now_v7().simple()),
         queue: cfg.name.clone(),
         lane,
-        job_type: input
-            .job_type
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_string(),
+        job_type,
         origin_machine_id: input
             .origin_machine_id
             .as_deref()
@@ -963,6 +1066,7 @@ pub fn push_job(
         idempotency_key: idem.clone(),
         run_at_ms,
         leased_by: None,
+        lease_token: None,
         leased_by_machine_id: None,
         lease_expires_at_ms: None,
         expires_at_ms,
@@ -1031,6 +1135,7 @@ pub fn reclaim_expired_leases(
             && job.lease_expires_at_ms.is_some_and(|exp| exp <= now_ms)
         {
             job.leased_by = None;
+            job.lease_token = None;
             job.leased_by_machine_id = None;
             job.lease_expires_at_ms = None;
             if job.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
@@ -1132,6 +1237,7 @@ pub fn maintain_work_queues(
                 && job.lease_expires_at_ms.is_some_and(|exp| exp <= now_ms)
             {
                 job.leased_by = None;
+                job.lease_token = None;
                 job.leased_by_machine_id = None;
                 job.lease_expires_at_ms = None;
                 if job.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
@@ -1464,6 +1570,7 @@ pub fn pull_jobs_with_options(
         }
         if job.status == "leased" && job.lease_expires_at_ms.is_some_and(|exp| exp <= now_ms) {
             job.leased_by = None;
+            job.lease_token = None;
             job.leased_by_machine_id = None;
             job.lease_expires_at_ms = None;
             if job.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
@@ -1549,6 +1656,7 @@ pub fn pull_jobs_with_options(
         job.status = "leased".to_string();
         job.attempts = job.attempts.saturating_add(1);
         job.leased_by = Some(worker_id.to_string());
+        job.lease_token = Some(generate_lease_token()?);
         job.leased_by_machine_id = Some(worker_machine_id.to_string());
         job.lease_expires_at_ms = Some(expires_at);
         job.updated_at = now.clone();
@@ -1602,16 +1710,20 @@ pub fn pull_jobs(
     )
 }
 
-pub fn find_job(
+fn find_job_raw(
     ks_jobs: &Keyspace,
     queue_hint: Option<&str>,
     job_id: &str,
 ) -> Result<WorkQueueJob, StorageError> {
-    if let Some(q) = queue_hint.and_then(|s| normalize_queue_name(s).ok())
-        && let Some(bytes) = ks_jobs.get(job_key(&q, job_id))?
-    {
-        index_job_queue(job_id, &q);
-        return Ok(serde_json::from_slice(&bytes)?);
+    if let Some(raw_q) = queue_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let q = normalize_queue_name(raw_q)?;
+        if let Some(bytes) = ks_jobs.get(job_key(&q, job_id))? {
+            index_job_queue(job_id, &q);
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        return Err(StorageError::NotFound(format!(
+            "queue job '{job_id}' not found in queue '{q}'"
+        )));
     }
     if let Some(cached_q) = lookup_indexed_job_queue(job_id)
         && let Some(bytes) = ks_jobs.get(job_key(&cached_q, job_id))?
@@ -1627,6 +1739,58 @@ pub fn find_job(
     Err(StorageError::NotFound(format!("queue job '{job_id}' not found")))
 }
 
+/// Looks up a job for public inspection. Never leaks `leased_by` or `lease_token`,
+/// and when a non-empty `queue_hint` is supplied, strictly scopes lookup to that queue.
+pub fn find_job(
+    ks_jobs: &Keyspace,
+    queue_hint: Option<&str>,
+    job_id: &str,
+) -> Result<WorkQueueJob, StorageError> {
+    find_job_raw(ks_jobs, queue_hint, job_id).map(WorkQueueJob::redacted_for_inspection)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_lease_credentials(
+    job: &WorkQueueJob,
+    job_id: &str,
+    worker_id: Option<&str>,
+    lease_token: Option<&str>,
+) -> Result<(), StorageError> {
+    let caller = worker_id.map(str::trim).filter(|s| !s.is_empty());
+    let owner_ok = match (job.leased_by.as_deref(), caller) {
+        (Some(expected), Some(actual)) => ct_eq(expected.as_bytes(), actual.as_bytes()),
+        _ => false,
+    };
+    if !owner_ok {
+        return Err(StorageError::InvalidInput(format!(
+            "job '{job_id}' lease is held by a different worker"
+        )));
+    }
+    if let Some(raw_tok) = lease_token {
+        let tok = raw_tok.trim();
+        let token_ok = match job.lease_token.as_deref() {
+            Some(expected) if !tok.is_empty() => ct_eq(expected.as_bytes(), tok.as_bytes()),
+            _ => false,
+        };
+        if !token_ok {
+            return Err(StorageError::InvalidInput(format!(
+                "invalid lease_token for job '{job_id}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn heartbeat_job(
     ks_queues: &Keyspace,
     ks_jobs: &Keyspace,
@@ -1635,20 +1799,35 @@ pub fn heartbeat_job(
     worker_id: Option<&str>,
     extend_ms: Option<u64>,
 ) -> Result<WorkQueueJob, StorageError> {
-    let mut job = find_job(ks_jobs, queue_hint, job_id)?;
+    heartbeat_job_with_token(
+        ks_queues,
+        ks_jobs,
+        queue_hint,
+        job_id,
+        worker_id,
+        None,
+        extend_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn heartbeat_job_with_token(
+    ks_queues: &Keyspace,
+    ks_jobs: &Keyspace,
+    queue_hint: Option<&str>,
+    job_id: &str,
+    worker_id: Option<&str>,
+    lease_token: Option<&str>,
+    extend_ms: Option<u64>,
+) -> Result<WorkQueueJob, StorageError> {
+    let mut job = find_job_raw(ks_jobs, queue_hint, job_id)?;
     if job.status != "leased" {
         return Err(StorageError::InvalidInput(format!(
             "cannot heartbeat job '{job_id}' in status '{}'",
             job.status
         )));
     }
-    let caller = worker_id.map(str::trim).filter(|s| !s.is_empty());
-    if job.leased_by.as_deref() != caller {
-        return Err(StorageError::InvalidInput(format!(
-            "job '{job_id}' is leased by {:?}, not {:?}",
-            job.leased_by, caller
-        )));
-    }
+    verify_lease_credentials(&job, job_id, worker_id, lease_token)?;
     let now_ms = now_epoch_ms();
     if job.lease_expires_at_ms.is_some_and(|exp| exp <= now_ms) {
         return Err(StorageError::InvalidInput(format!(
@@ -1672,20 +1851,25 @@ pub fn ack_job(
     worker_id: Option<&str>,
     result: Option<Value>,
 ) -> Result<WorkQueueJob, StorageError> {
-    let mut job = find_job(ks_jobs, queue_hint, job_id)?;
+    ack_job_with_token(ks_jobs, queue_hint, job_id, worker_id, None, result)
+}
+
+pub fn ack_job_with_token(
+    ks_jobs: &Keyspace,
+    queue_hint: Option<&str>,
+    job_id: &str,
+    worker_id: Option<&str>,
+    lease_token: Option<&str>,
+    result: Option<Value>,
+) -> Result<WorkQueueJob, StorageError> {
+    let mut job = find_job_raw(ks_jobs, queue_hint, job_id)?;
     if job.status != "leased" {
         return Err(StorageError::InvalidInput(format!(
             "cannot ack job '{job_id}' in status '{}' (must be 'leased')",
             job.status
         )));
     }
-    let caller = worker_id.map(str::trim).filter(|s| !s.is_empty());
-    if job.leased_by.as_deref() != caller {
-        return Err(StorageError::InvalidInput(format!(
-            "job '{job_id}' is leased by {:?}, not {:?}",
-            job.leased_by, caller
-        )));
-    }
+    verify_lease_credentials(&job, job_id, worker_id, lease_token)?;
     if job.lease_expires_at_ms.is_some_and(|exp| exp <= now_epoch_ms()) {
         return Err(StorageError::InvalidInput(format!(
             "cannot ack job '{job_id}': lease has already expired"
@@ -1703,6 +1887,7 @@ pub fn ack_job(
     let now = now_rfc3339();
     job.status = "completed".to_string();
     job.leased_by = None;
+    job.lease_token = None;
     job.leased_by_machine_id = None;
     job.lease_expires_at_ms = None;
     job.result = clean_result;
@@ -1727,20 +1912,41 @@ pub fn nack_job(
     retry_delay_ms: Option<u64>,
     force_dead: bool,
 ) -> Result<WorkQueueJob, StorageError> {
-    let mut job = find_job(ks_jobs, queue_hint, job_id)?;
+    nack_job_with_token(
+        db,
+        ks_queues,
+        ks_jobs,
+        queue_hint,
+        job_id,
+        worker_id,
+        None,
+        error,
+        retry_delay_ms,
+        force_dead,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nack_job_with_token(
+    db: &Database,
+    ks_queues: &Keyspace,
+    ks_jobs: &Keyspace,
+    queue_hint: Option<&str>,
+    job_id: &str,
+    worker_id: Option<&str>,
+    lease_token: Option<&str>,
+    error: Option<&str>,
+    retry_delay_ms: Option<u64>,
+    force_dead: bool,
+) -> Result<WorkQueueJob, StorageError> {
+    let mut job = find_job_raw(ks_jobs, queue_hint, job_id)?;
     if job.status != "leased" {
         return Err(StorageError::InvalidInput(format!(
             "cannot nack job '{job_id}' in status '{}' (must be 'leased')",
             job.status
         )));
     }
-    let caller = worker_id.map(str::trim).filter(|s| !s.is_empty());
-    if job.leased_by.as_deref() != caller {
-        return Err(StorageError::InvalidInput(format!(
-            "job '{job_id}' is leased by {:?}, not {:?}",
-            job.leased_by, caller
-        )));
-    }
+    verify_lease_credentials(&job, job_id, worker_id, lease_token)?;
     let now_ms = now_epoch_ms();
     if job.lease_expires_at_ms.is_some_and(|exp| exp <= now_ms) {
         return Err(StorageError::InvalidInput(format!(
@@ -1750,6 +1956,7 @@ pub fn nack_job(
     let cfg = get_queue(ks_queues, &job.queue)?;
     let now = now_rfc3339();
     job.leased_by = None;
+    job.lease_token = None;
     job.leased_by_machine_id = None;
     job.lease_expires_at_ms = None;
     job.last_error = error
@@ -1837,7 +2044,12 @@ pub fn list_jobs_in_lane(
     });
     let total = rows.len();
     let cap = limit.clamp(1, 5000);
-    let page = rows.into_iter().skip(offset).take(cap).collect();
+    let page = rows
+        .into_iter()
+        .skip(offset)
+        .take(cap)
+        .map(WorkQueueJob::redacted_for_inspection)
+        .collect();
     Ok((page, total))
 }
 
@@ -1887,6 +2099,7 @@ pub fn replay_dlq(
         job.attempts = 0;
         job.run_at_ms = now_ms;
         job.leased_by = None;
+        job.lease_token = None;
         job.leased_by_machine_id = None;
         job.lease_expires_at_ms = None;
         if job.expires_at_ms.is_some_and(|exp| exp <= now_ms) {

@@ -54,6 +54,7 @@ import {
 	deleteFsEntries,
 	encodeCompactListing,
 	finishFsChunkedUpload,
+	isFsChunkedUploadMutating,
 	listDirectory,
 	renameFsEntry,
 	saveFsUploadRaw,
@@ -70,6 +71,7 @@ import {
 	onHostTailcatChange,
 	onHostTailcatWake,
 	resolveLatticeCliBinary,
+	restoreHostTailcatIfEnabled,
 	withMacOsPathEnv
 } from './tailcat-host.mjs'
 import { createMachineSupervisor } from './machine-supervisor.mjs'
@@ -1413,6 +1415,10 @@ let tunnelsCache = null
 let tunnelsMtimeMs = -1
 let tunnelsCheckedAt = 0
 
+const tunnelBackupFile = `${tunnelFile}.bak`
+const SERVER_STARTED_AT = Date.now()
+const UPGRADE_RECONNECT_GRACE_MS = 15 * 60_000
+
 function readTunnels() {
 	const now = Date.now()
 	if (tunnelsCache !== null && now - tunnelsCheckedAt < 2_000) {
@@ -1424,19 +1430,49 @@ function readTunnels() {
 		if (tunnelsCache !== null && stat.mtimeMs === tunnelsMtimeMs) {
 			return tunnelsCache
 		}
-		tunnelsCache = JSON.parse(fs.readFileSync(tunnelFile, 'utf8'))
-		tunnelsMtimeMs = stat.mtimeMs
-		return tunnelsCache
+		const parsed = JSON.parse(fs.readFileSync(tunnelFile, 'utf8'))
+		if (Array.isArray(parsed)) {
+			tunnelsCache = parsed
+			tunnelsMtimeMs = stat.mtimeMs
+			return tunnelsCache
+		}
 	} catch {
-		tunnelsCache = []
-		tunnelsMtimeMs = -1
-		return tunnelsCache
+		// Fall through to backup recovery below
 	}
+	try {
+		const bakParsed = JSON.parse(fs.readFileSync(tunnelBackupFile, 'utf8'))
+		if (Array.isArray(bakParsed) && bakParsed.length > 0) {
+			tunnelsCache = bakParsed
+			tunnelsMtimeMs = -1
+			return tunnelsCache
+		}
+	} catch {
+		/* no valid backup */
+	}
+	tunnelsCache = []
+	tunnelsMtimeMs = -1
+	return tunnelsCache
 }
 
 function writeTunnels(list) {
 	fs.mkdirSync(path.dirname(tunnelFile), { recursive: true, mode: 0o700 })
-	fs.writeFileSync(tunnelFile, JSON.stringify(list, null, 2), { mode: 0o600 })
+	const serialized = JSON.stringify(list, null, 2)
+	try {
+		if (fs.existsSync(tunnelFile)) {
+			const prev = fs.readFileSync(tunnelFile, 'utf8')
+			const parsedPrev = JSON.parse(prev)
+			if (Array.isArray(parsedPrev) && parsedPrev.length > 0) {
+				const bakTmp = `${tunnelBackupFile}.${process.pid}.tmp`
+				fs.writeFileSync(bakTmp, prev, { mode: 0o600 })
+				fs.renameSync(bakTmp, tunnelBackupFile)
+			}
+		}
+	} catch {
+		/* best-effort backup */
+	}
+	const tmp = `${tunnelFile}.${process.pid}.${Date.now()}.tmp`
+	fs.writeFileSync(tmp, serialized, { mode: 0o600 })
+	fs.renameSync(tmp, tunnelFile)
 	tunnelsCache = list
 	tunnelsCheckedAt = Date.now()
 	try {
@@ -2265,8 +2301,7 @@ const RPC_PANES_SPAWN_EXACT = new Set([
 	'seat.open_live_tui',
 	'seat.swap_harness',
 	'orchestrator.bootstrap',
-	'orchestrator.restart_pty',
-	'orchestrator.switch_harness'
+	'orchestrator.restart_pty'
 ])
 
 const RPC_PANES_INPUT_EXACT = new Set([
@@ -2354,7 +2389,7 @@ const RPC_FILES_DOWNLOAD_RE = /^(?:artifact|files?)\.(?:read|get|download)$/
 const RPC_FILES_READ_RE = /^(?:artifact\.(?:list|stat)|files?\.(?:list|stat|tree|search|cwd))$/
 const RPC_FILES_UPLOAD_RE = /^(?:artifact\.(?:write|upload)|files?\.upload)$/
 const RPC_PANES_SPAWN_RE =
-	/^(?:session\.(?:workspace|tab|pane)\.(?:new|create|open|split|close|delete|rename|kill|remove|move|swap|restart|respawn)|(?:workspace|tab)\.[a-z0-9_.-]+)$/
+	/^(?:session\.(?:workspace|tab|pane)\.(?:new|create|open|split|close|delete|rename|kill|remove|move|swap|restart|respawn)|(?:workspace|tab)\.(?:new|create|open|split|close|delete|rename|kill|remove|move|swap|restart|respawn))$/
 const RPC_PANES_INPUT_RE =
 	/^session\.pane\.(?:input|paste|message|tell|launch|send_keys|send_text|ask|broadcast|reply|run|interrupt|clear)$/
 const RPC_PANES_VIEW_RE =
@@ -2376,8 +2411,16 @@ function isUploadAbortDelete(httpMethod, lowerPath) {
 const RPC_SPAWN_WITH_EXEC_PARAMS = new Set([
 	'session.workspace.open',
 	'session.workspace.create',
+	'session.workspace.new',
+	'workspace.open',
+	'workspace.create',
+	'workspace.new',
 	'session.tab.open',
 	'session.tab.create',
+	'session.tab.new',
+	'tab.open',
+	'tab.create',
+	'tab.new',
 	'session.pane.open',
 	'session.pane.split',
 	'session.pane.create',
@@ -2388,7 +2431,12 @@ const RPC_SPAWN_WITH_EXEC_PARAMS = new Set([
 ])
 
 function hasSpawnExecParams(params, depth = 0) {
-	if (!params || typeof params !== 'object' || depth > 8) return false
+	// Fail closed on overly deep nesting (matching Rust mesh_policy.rs depth >= 16 => true)
+	if (depth >= 16) return true
+	if (!params || typeof params !== 'object') return false
+	if (Array.isArray(params)) {
+		return params.some((item) => hasSpawnExecParams(item, depth + 1))
+	}
 	const hasNonEmptyStr = (v) => typeof v === 'string' && v.trim().length > 0
 	const hasNonEmptyArgs = (v) =>
 		(Array.isArray(v) && v.some((a) => String(a ?? '').trim().length > 0)) || hasNonEmptyStr(v)
@@ -2403,26 +2451,13 @@ function hasSpawnExecParams(params, depth = 0) {
 		hasNonEmptyStr(params.prompt) ||
 		hasNonEmptyStr(params.message) ||
 		isNonDefaultProgram(params.program) ||
-		isNonDefaultProgram(params.harness)
+		hasNonEmptyStr(params.harness)
 	) {
 		return true
 	}
-	if (params.spec && typeof params.spec === 'object') {
-		if (hasSpawnExecParams(params.spec, depth + 1)) return true
-	}
-	if (Array.isArray(params.workspaces)) {
-		for (const ws of params.workspaces) {
-			if (hasSpawnExecParams(ws, depth + 1)) return true
-			if (Array.isArray(ws?.tabs)) {
-				for (const tab of ws.tabs) {
-					if (hasSpawnExecParams(tab, depth + 1)) return true
-					if (Array.isArray(tab?.panes)) {
-						for (const pane of tab.panes) {
-							if (hasSpawnExecParams(pane, depth + 1)) return true
-						}
-					}
-				}
-			}
+	for (const val of Object.values(params)) {
+		if (val && typeof val === 'object' && hasSpawnExecParams(val, depth + 1)) {
+			return true
 		}
 	}
 	return false
@@ -2458,6 +2493,8 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 	if (RPC_EXEMPT_READ_ONLY_METHODS.has(rpc)) return []
 	if (rpc === 'policy.get') return ['policy_read']
 	if (rpc === 'policy.set' || rpc === 'policy.reset') return ['policy_remote_update']
+	// Fail closed immediately for any always-forbidden remote RPC (defense-in-depth parity with Rust)
+	if (!isAllowedRemoteRpcMethod(rpc)) return ['unknown_rpc']
 
 	// Memory & transcripts MUST be checked BEFORE `adapter.*` and `seat.*`!
 	if (
@@ -2469,12 +2506,18 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 		return ['memory_expose']
 	}
 
-	// Agent spawn/open (also requires `panes_input` when params carry an initial prompt/message/command/args/harness/program,
-	// and `dags_templates` when params specify `template` or `dag_template`)
+	// Agent spawn/open: control-bus defaults to 'opencode' when program/harness is omitted,
+	// so ALWAYS require `panes_input` unless explicitly spawning plain `sh`/`/bin/sh` with no exec params.
 	if (rpc === 'agent.open' || rpc === 'agent.spawn') {
 		const p = params && typeof params === 'object' ? params : null
 		const keys = ['panes_spawn']
-		if (p && hasSpawnExecParams(p)) {
+		const explicitPlainShell = Boolean(
+			p &&
+				typeof p.program === 'string' &&
+				(p.program.trim().toLowerCase() === 'sh' || p.program.trim().toLowerCase() === '/bin/sh') &&
+				!hasSpawnExecParams(p)
+		)
+		if (!explicitPlainShell) {
 			keys.push('panes_input')
 		}
 		const hasDagTemplate = Boolean(
@@ -2489,7 +2532,15 @@ export function requiredMeshPolicyKeysForRpc(rpcMethod, params = null) {
 		return ['panes_spawn', 'panes_input']
 	}
 	if (RPC_SPAWN_WITH_EXEC_PARAMS.has(rpc)) {
-		return hasSpawnExecParams(params) ? ['panes_spawn', 'panes_input'] : ['panes_spawn']
+		const p = params && typeof params === 'object' ? params : null
+		const keys = hasSpawnExecParams(p) ? ['panes_spawn', 'panes_input'] : ['panes_spawn']
+		const hasDagTemplate = Boolean(
+			p &&
+				((typeof p.template === 'string' && p.template.trim().length > 0) ||
+					(typeof p.dag_template === 'string' && p.dag_template.trim().length > 0))
+		)
+		if (hasDagTemplate) keys.push('dags_templates')
+		return keys
 	}
 	if (rpc === 'agent.inbox' || rpc === 'session.pane.inbox' || rpc === 'notifications.push') {
 		return ['messaging_expose']
@@ -3131,8 +3182,7 @@ export const REMOTE_FORBIDDEN_RPC_PREFIXES = [
 	'devices.',
 	'machines.',
 	'system.update.',
-	'secret.prompt',
-	'secret.status',
+	'secret.',
 	'bindings.info',
 	'watch.global',
 	'watch.kill.schedule',
@@ -3178,6 +3228,7 @@ export const REMOTE_FORBIDDEN_RPC_PREFIXES = [
 	'memory.delete',
 	'memory.prune',
 	'memory.maintain',
+	'memory.pin',
 	'queue.create',
 	'queue.delete',
 	'queue.purge',
@@ -3196,6 +3247,10 @@ export const REMOTE_FORBIDDEN_RPC_PREFIXES = [
 	'eval.job.delete',
 	'eval.template.create',
 	'eval.dataset.delete',
+	'eval.dataset.item.delete',
+	'eval.dataset.item.archive',
+	'eval.dataset.item.update',
+	'eval.run.cancel',
 	'eval.score.delete',
 	'eval.score_config.archive',
 	'eval.flag.delete',
@@ -3211,6 +3266,7 @@ export const REMOTE_FORBIDDEN_RPC_PREFIXES = [
 export function isAllowedRemoteRpcMethod(method) {
 	const m = String(method || '').trim().toLowerCase()
 	if (!m) return false
+	if (m.endsWith('.overview')) return false
 	return !REMOTE_FORBIDDEN_RPC_PREFIXES.some((pfx) => m === pfx || m.startsWith(pfx))
 }
 
@@ -3998,17 +4054,33 @@ function emitGlobalSseEvent(ev) {
 	if (!ev || globalSseListeners.size === 0) return
 	const scopedDeviceId = ev.kind === 'preferences_updated' && ev.device_id ? String(ev.device_id) : null
 	const preSerialized = `data: ${JSON.stringify(ev)}\n\n`
+	let nonAdminSerialized = null
 	let remoteAllowed = null
 	for (const entry of Array.from(globalSseListeners)) {
 		if (scopedDeviceId && entry.deviceId !== scopedDeviceId) continue
+		if (ev.kind === 'secret_prompts_update' && !entry.isHostAdmin) continue
 		if (entry.isRemote) {
 			if (remoteAllowed === null) {
 				remoteAllowed = isSseEventAllowedForRemote(ev, getCachedLocalMeshPolicySync())
 			}
 			if (!remoteAllowed) continue
 		}
+		let payloadStr = preSerialized
+		if (!entry.isHostAdmin && !entry.isRemote && (ev.kind === 'machines_catalog' || ev.kind === 'machine_states')) {
+			if (nonAdminSerialized === null) {
+				const sanitized = { ...ev }
+				if (sanitized.catalog && typeof sanitized.catalog === 'object' && sanitized.catalog.local) {
+					sanitized.catalog = { ...sanitized.catalog, local: stripLocalMtlsFields(sanitized.catalog.local) }
+				}
+				if (sanitized.machines && typeof sanitized.machines === 'object' && sanitized.machines.local) {
+					sanitized.machines = { ...sanitized.machines, local: stripLocalMtlsFields(sanitized.machines.local) }
+				}
+				nonAdminSerialized = `data: ${JSON.stringify(sanitized)}\n\n`
+			}
+			payloadStr = nonAdminSerialized
+		}
 		try {
-			entry.writeRaw ? entry.writeRaw(preSerialized) : entry.write(ev)
+			entry.writeRaw ? entry.writeRaw(payloadStr) : entry.write(ev)
 		} catch {
 			globalSseListeners.delete(entry)
 		}
@@ -4038,12 +4110,13 @@ function requireHostAdmin(reqAuth, res, req = null) {
 }
 
 export const HOST_ADMIN_RPC_RE =
-	/^(?:policy\.(?:set|reset|overview)|mesh\.peers|devices\.(?:pair|cancel|rename|revoke)|machines\.(?:add|rename|remove|tailcat\.start|tailcat\.stop)|system\.update\.(?:check|install)|secret\.prompt(?:\..+)?|vault\.(?:set|delete|meta)|adapter\.(?:create|upsert|delete|cursor\.reset|overview)|harness\.(?:upsert|delete)|endpoint\.(?:upsert|delete)|schedule\.(?:upsert|toggle|delete|run_now)|registry\.(?:register|register_examples|delete|clear|set_default|rename)|webhook\.(?:create|upsert|delete|test|overview)|loop\.(?:create|upsert|delete|pause|resume|run_now|overview)|flow\.(?:apply|delete|overview)|queue\.(?:create|delete|purge|pause|resume|dlq\.replay|overview)|msg\.overview|trace\.(?:enable|disable|purge|prune)|eval\.(?:judge\.set|target\.(?:create|upsert|delete|toggle))|orchestrator\.switch_harness|settings\.(?:update|set)|tls\.(?:reload|enable|disable))$/
+	/^(?:policy\.(?:set|reset|overview)|mesh\.peers|devices\.(?:pair|cancel|rename|revoke)|machines\.(?:add|rename|remove|tailcat\.start|tailcat\.stop)|system\.update\.(?:check|install)|secret\..+|bindings\.info|vault\..+|adapter\.(?:create|upsert|delete|cursor\.reset|overview)|harness\.(?:upsert|delete)|endpoint\.(?:upsert|delete)|schedule\.(?:upsert|toggle|delete|run_now)|registry\.(?:register|register_examples|delete|clear|set_default|rename)|webhook\.(?:create|upsert|delete|test|overview)|loop\.(?:create|upsert|delete|pause|resume|run_now|overview)|flow\.(?:apply|delete|overview)|queue\.(?:create|delete|purge|pause|resume|dlq\.replay|overview)|msg\.overview|trace\.(?:enable|disable|purge|prune)|memory\.(?:delete|prune|maintain|pin)|watch\.(?:global|kill\.schedule|remove_all|clear)|eval\.(?:judge\.set|job\.(?:create|update|delete)|template\.create|dataset\.delete|dataset\.item\.(?:delete|archive|update)|score\.delete|score_config\.archive|flag\.delete|queue\.create|run(?:\.(?:start|resume|cancel))?|target\.(?:create|upsert|delete|toggle))|orchestrator\.switch_harness|settings\.(?:get|update|set)|tls\..+|.+\.overview)$/
 
 export function isHostAdminRpc(method, params) {
 	if (typeof method !== 'string') return false
 	const trimmed = method.trim().toLowerCase()
 	if (HOST_ADMIN_RPC_RE.test(trimmed)) return true
+	if (!isAllowedRemoteRpcMethod(trimmed)) return true
 	if (trimmed === 'session.batch' || trimmed === 'batch') {
 		const nested = Array.isArray(params?.ops)
 			? params.ops
@@ -4296,13 +4369,19 @@ onHostTailcatChange(() => {
 	broadcastMachinesCatalogNow()
 })
 
-function sweepOfflineMachinesNow(states = null) {
+function sweepOfflineMachinesNow(states = null, { force = false } = {}) {
 	try {
 		const list = readTunnels()
 		if (!list || list.length === 0) return { removed: [] }
 		const snap = states || (machineSupervisor ? machineSupervisor.snapshot() : {})
 		const netCfg = readNetworkSettings()
-		const { kept, removed, mutated } = evaluateOfflineMachineCleanup(list, snap, netCfg, Date.now())
+		const graceActive = !force && Date.now() - SERVER_STARTED_AT < UPGRADE_RECONNECT_GRACE_MS
+		const { kept, removed, mutated } = evaluateOfflineMachineCleanup(
+			list,
+			snap,
+			{ ...netCfg, graceActive },
+			Date.now()
+		)
 		if (removed.length > 0) {
 			for (const item of removed) {
 				stopTunnel(item.id)
@@ -5302,7 +5381,10 @@ const WEBHOOK_STRIP_HEADERS = new Set([
 	'upgrade',
 	'proxy-connection',
 	'proxy-authorization',
-	'x-lattice-webhook-proxied'
+	'x-lattice-webhook-proxied',
+	'x-lattice-mesh-peer',
+	'x-lattice-mesh-remote',
+	'x-forwarded-host'
 ])
 
 async function handleInboundWebhookProxy(req, res, url) {
@@ -5436,10 +5518,17 @@ async function requestHandler(req, res) {
 					url.pathname.startsWith('/api/attachments') ||
 					url.pathname.startsWith('/api/fs/upload') ||
 					/^\/api\/machines\/[^/]+\/api\/(attachments|fs\/upload)/.test(url.pathname)
+				const isSameOriginZipDownloadForm =
+					(url.pathname === '/api/fs/download-zip' ||
+						/^\/api\/machines\/[^/]+\/api\/fs\/download-zip$/.test(url.pathname)) &&
+					String(req.headers['content-type'] || '')
+						.toLowerCase()
+						.startsWith('application/x-www-form-urlencoded')
 				const ct = String(req.headers['content-type'] || '').toLowerCase()
 				const contentLen = Number(req.headers['content-length'] || 0)
 				if (
 					!isBinaryUploadRoute &&
+					!isSameOriginZipDownloadForm &&
 					(req.headers.origin || fetchSite) &&
 					contentLen > 0 &&
 					!ct.startsWith('application/json')
@@ -5474,9 +5563,13 @@ async function requestHandler(req, res) {
 				const wantsToken =
 					Boolean(payload.return_token) ||
 					/\bapplication\/json\b/i.test(String(req.headers['x-lattice-cli'] || ''))
+				const xffParts = String(req.headers['x-forwarded-for'] || '')
+					.split(',')
+					.map((s) => s.trim())
+					.filter(Boolean)
 				const clientIp =
 					process.env.LATTICE_TRUST_PROXY === '1'
-						? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || ''
+						? xffParts[xffParts.length - 1] || req.socket?.remoteAddress || ''
 						: req.socket?.remoteAddress || ''
 				const result = devices.redeemPairingCode({
 					code: payload.code,
@@ -5992,6 +6085,13 @@ async function requestHandler(req, res) {
 					return
 				}
 				if (action === 'finish' && req.method === 'POST') {
+					if (isRemoteMeshRequest(req) && isFsChunkedUploadMutating(uploadId)) {
+						const policy = await getCachedLocalMeshPolicy({ fresh: true })
+						if (policy.files_write === false) {
+							sendMeshPolicyBlocked(res, 'files_write')
+							return
+						}
+					}
 					const result = await finishFsChunkedUpload(uploadId)
 					sendJson(res, 201, result, req)
 					return
@@ -6103,7 +6203,7 @@ async function requestHandler(req, res) {
 					watches: hideLoops ? [] : controlBus.getWatches(),
 					watchKills: hideLoops ? [] : controlBus.getWatchKills(),
 					watchesEnabled: hideLoops ? false : controlBus.isWatchesEnabled(),
-					secretPrompts: isRemoteBootstrap ? [] : controlBus.getSecretPrompts(),
+					secretPrompts: isLocalHostAdminRequest(reqAuth, req) ? controlBus.getSecretPrompts() : [],
 					usage: hideUsage ? null : usageService.cachedReport(),
 					machines: {
 						local: {
@@ -6114,7 +6214,7 @@ async function requestHandler(req, res) {
 							latency_ms: localRt?.latency_ms ?? null,
 							last_error: localRt?.last_error ?? null,
 							last_seen_at: localRt?.last_seen_at ?? null,
-							...(isRemoteBootstrap ? {} : serializeLocalMtlsFields())
+							...(isLocalHostAdminRequest(reqAuth, req) ? serializeLocalMtlsFields() : {})
 						},
 						machines: isRemoteBootstrap ? [] : extra
 					}
@@ -6245,11 +6345,13 @@ async function requestHandler(req, res) {
 			return
 		}
 		if (url.pathname === '/api/secret-prompts' && req.method === 'GET') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			res.setHeader('cache-control', 'no-store')
 			sendJson(res, 200, { prompts: controlBus.getSecretPrompts() }, req)
 			return
 		}
 		if (url.pathname.startsWith('/api/secret-prompts/') && url.pathname.endsWith('/respond') && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
 			res.setHeader('cache-control', 'no-store')
 			const parts = url.pathname.split('/').filter(Boolean)
 			const promptId = parts.length === 4 ? decodeURIComponent(parts[2]) : ''
@@ -6830,7 +6932,7 @@ async function requestHandler(req, res) {
 				}
 				try {
 					saved = writeNetworkSettings(payload)
-					sweepOfflineMachinesNow()
+					sweepOfflineMachinesNow(null, { force: true })
 				} catch (err) {
 					sendJson(res, err?.status || 500, { error: err?.message || 'failed to save network settings' })
 					return
@@ -6945,7 +7047,14 @@ async function requestHandler(req, res) {
 					res.write(`data: ${JSON.stringify(ev)}\n\n`)
 				}
 			}
-			const sseEntry = { write: writeSse, writeRaw, deviceId: reqAuth?.device?.id || null, isRemote: isRemoteSse }
+			const sseCanViewMtls = isLocalHostAdminRequest(reqAuth, req)
+			const sseEntry = {
+				write: writeSse,
+				writeRaw,
+				deviceId: reqAuth?.device?.id || null,
+				isRemote: isRemoteSse,
+				isHostAdmin: sseCanViewMtls
+			}
 			const fullMachinesCatalog = buildMachinesCatalogPayload()
 			writeSse({
 				kind: 'connected',
@@ -6953,7 +7062,9 @@ async function requestHandler(req, res) {
 				rev: controlBus.getSessionRev(),
 				machines: isRemoteSse
 					? { local: stripLocalMtlsFields(fullMachinesCatalog.local), machines: [] }
-					: fullMachinesCatalog,
+					: sseCanViewMtls
+						? fullMachinesCatalog
+						: { ...fullMachinesCatalog, local: stripLocalMtlsFields(fullMachinesCatalog.local) },
 				ts: Date.now()
 			})
 			const unsubBus = controlBus.subscribeSse((ev) => {
@@ -7750,6 +7861,10 @@ async function requestHandler(req, res) {
 						})
 					: null
 			})
+			const canViewHostSecrets = isLocalHostAdminRequest(reqAuth, req)
+			const safeHostTailcat = canViewHostSecrets
+				? hostTailcat
+				: { connected: Boolean(hostTailcat?.connected), running: Boolean(hostTailcat?.running) }
 			sendJson(
 				res,
 				200,
@@ -7757,15 +7872,16 @@ async function requestHandler(req, res) {
 					id: 'local',
 					label: readLocalMachineLabel(),
 					mode: hostTailcat.connected ? 'tailcat' : 'local',
-					connected_via: hostTailcat.connected && hostTailcat.address
-						? `Direct Lattice daemon + Tailcat (${hostTailcat.address.slice(0, 18)}…)`
-						: 'Direct Lattice daemon (control.sock / pty.sock)',
+					connected_via:
+						canViewHostSecrets && hostTailcat.connected && hostTailcat.address
+							? `Direct Lattice daemon + Tailcat (${hostTailcat.address.slice(0, 18)}…)`
+							: 'Direct Lattice daemon (control.sock / pty.sock)',
 					browser_via: browserVia,
-					endpoint: hostTailcat.address || forwardedHost || `127.0.0.1:${port}`,
+					endpoint: (canViewHostSecrets ? hostTailcat.address : null) || forwardedHost || `127.0.0.1:${port}`,
 					tunnel_open: health.reachable,
-					host_tailcat: hostTailcat,
-					...serializeLocalMtlsFields(),
-					encryption,
+					host_tailcat: safeHostTailcat,
+					...(canViewHostSecrets ? serializeLocalMtlsFields() : {}),
+					...(canViewHostSecrets ? { encryption } : {}),
 					...health
 				},
 				req
@@ -8648,7 +8764,18 @@ async function upgradeHandler(req, socket, head) {
 	if (url.pathname === '/ws/presence') {
 		const isRemotePresence = isRemoteMeshRequest(req)
 		if (isRemotePresence) {
-			await getCachedLocalMeshPolicy()
+			const policy = await getCachedLocalMeshPolicy()
+			const anyPresenceExposure =
+				policy.panes_view !== false ||
+				policy.dags_templates !== false ||
+				policy.loops_expose !== false ||
+				policy.traces_evals_expose !== false ||
+				policy.messaging_expose !== false
+			if (!anyPresenceExposure) {
+				socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+				socket.destroy()
+				return
+			}
 		}
 		presence.handleUpgrade(req, socket, head, auth, { isRemote: isRemotePresence })
 		scheduleStatusMonitor(150)
@@ -8805,6 +8932,10 @@ if (splitMtlsPort) {
 if (!noListen) {
 	machineSupervisor.startMonitor()
 	wakeDetector.start()
+	void restoreHostTailcatIfEnabled({
+		targetPort: mtlsListenerPort || port,
+		mtlsPort: splitMtlsPort
+	})
 	if (process.env.LATTICE_SKIP_USAGE_POLLER !== '1') {
 		usageService.startBackgroundPoller({ intervalMs: 30_000, initialDelayMs: 250 })
 		updatesService.startBackgroundWarmup()
@@ -8861,7 +8992,7 @@ const shutdownAll = () => {
 	machineSupervisor.stopAll()
 	meshLinks?.stop()
 	relayEndpoint.shutdown()
-	void disconnectHostTailcat({ removeIdentity: false })
+	void disconnectHostTailcat({ removeIdentity: false, preserveDesired: true })
 	controlBus.shutdown()
 	if (mainServerIsMtls || splitMtlsPort) {
 		try {

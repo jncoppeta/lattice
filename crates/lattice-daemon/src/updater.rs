@@ -740,8 +740,16 @@ fn service_active() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 fn service_active() -> bool {
-    Command::new("systemctl")
+    let sys_active = Command::new("systemctl")
         .args(["is-active", "--quiet", "lattice.service"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if sys_active {
+        return true;
+    }
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "lattice.service"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -801,6 +809,164 @@ fn health_check_daemon(bin: &Path, runtime_dir: Option<&Path>) -> bool {
 }
 
 /// Restores `<target>.bak` atomically and restarts `lattice.service` if active.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StandaloneTailcatState {
+    pub pid: u32,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
+    pub port: String,
+    #[serde(default = "default_true_bool")]
+    pub standalone: bool,
+    pub runtime_dir: String,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+pub fn standalone_tailcat_state_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("tailcat-serve.json")
+}
+
+/// Persists the active `lattice tailcat serve --standalone` launch parameters (`0600`)
+/// so `lattice upgrade` can restart it cleanly with the exact same `--key` and `--port`
+/// and automatically rejoin the Hub without changing the machine's Tailcat address.
+pub fn record_standalone_tailcat_state(
+    runtime_dir: &Path,
+    key: &str,
+    key_file: Option<&Path>,
+    port: &str,
+    standalone: bool,
+) -> Result<(), String> {
+    fs::create_dir_all(runtime_dir).map_err(|e| e.to_string())?;
+    let st = StandaloneTailcatState {
+        pid: std::process::id(),
+        key: key.to_string(),
+        key_file: key_file.map(|p| p.display().to_string()),
+        port: port.to_string(),
+        standalone,
+        runtime_dir: runtime_dir.display().to_string(),
+    };
+    let dest = standalone_tailcat_state_path(runtime_dir);
+    let tmp = runtime_dir.join(format!(".tailcat-serve.{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(&st).map_err(|e| e.to_string())?;
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, &dest).map_err(|e| e.to_string())
+}
+
+pub fn load_standalone_tailcat_state(runtime_dir: &Path) -> Option<StandaloneTailcatState> {
+    let raw = fs::read_to_string(standalone_tailcat_state_path(runtime_dir)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn build_tailcat_rejoin_args(st: &StandaloneTailcatState) -> Vec<String> {
+    let mut args = vec!["tailcat".to_string(), "serve".to_string()];
+    if st.standalone {
+        args.push("--standalone".to_string());
+    }
+    if let Some(ref kf) = st.key_file
+        && !kf.trim().is_empty()
+    {
+        args.push("--key-file".to_string());
+        args.push(kf.clone());
+    } else if !st.key.trim().is_empty() {
+        args.push("--key".to_string());
+        args.push(st.key.clone());
+    }
+    if !st.port.trim().is_empty() {
+        args.push("--port".to_string());
+        args.push(st.port.clone());
+    }
+    args
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let res = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    res == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// If a standalone `lattice tailcat serve` was running in `runtime_dir` prior to upgrade,
+/// gracefully stop the old process + old daemon/host for that `runtime_dir` and respawn
+/// the newly upgraded `target` binary with the exact same `--key` and `--port` so it
+/// keeps its Tailcat identity and automatically rejoins the Hub!
+pub fn restart_standalone_tailcat_if_running(target: &Path, runtime_dir: Option<&Path>) -> bool {
+    let Some(rt_dir) = runtime_dir else {
+        return false;
+    };
+    let Some(st) = load_standalone_tailcat_state(rt_dir) else {
+        return false;
+    };
+    if !pid_is_alive(st.pid) {
+        return false;
+    }
+    // Gracefully stop the old tailcat serve process + its standalone host/daemon
+    let _ = unsafe { libc::kill(st.pid as libc::pid_t, libc::SIGTERM) };
+    let _ = Command::new(target)
+        .env("LATTICE_RUNTIME_DIR", rt_dir)
+        .args(["host", "stop"])
+        .output();
+    let _ = Command::new(target)
+        .env("LATTICE_RUNTIME_DIR", rt_dir)
+        .args(["daemon", "stop"])
+        .output();
+    for _ in 0..10 {
+        if !pid_is_alive(st.pid) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    let args = build_tailcat_rejoin_args(&st);
+    let log_path = rt_dir.join("tailcat-serve.log");
+    let log_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
+    let mut cmd = Command::new(target);
+    cmd.env("LATTICE_RUNTIME_DIR", rt_dir)
+        .args(&args)
+        .stdin(std::process::Stdio::null());
+    if let Some(f) = log_file {
+        if let Ok(f2) = f.try_clone() {
+            cmd.stdout(std::process::Stdio::from(f))
+                .stderr(std::process::Stdio::from(f2));
+        } else {
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+    } else {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn().is_ok()
+}
+
 pub fn rollback_binary(
     target_bin_opt: Option<&Path>,
     restart_service: bool,
@@ -1014,11 +1180,13 @@ pub fn perform_upgrade(
             {
                 let launchd_target = launchd_service_target();
                 let script = "sleep 0.3; \
-                     launchctl kickstart -k \"$4\" && \
-                     ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do \
-                       if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
-                       sleep 0.5; \
-                     done; \
+                     ok=0; \
+                     if launchctl kickstart -k \"$4\"; then \
+                       for i in 1 2 3 4 5 6 7 8 9 10; do \
+                         if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
+                         sleep 0.5; \
+                       done; \
+                     fi; \
                      if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
                        mv -f \"$2\" \"$1\"; \
                        launchctl kickstart -k \"$4\"; \
@@ -1041,11 +1209,13 @@ pub fn perform_upgrade(
             #[cfg(not(target_os = "macos"))]
             {
                 let script = "sleep 0.3; \
-                     (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service) && \
-                     ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do \
-                       if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
-                       sleep 0.5; \
-                     done; \
+                     ok=0; \
+                     if (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service); then \
+                       for i in 1 2 3 4 5 6 7 8 9 10; do \
+                         if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
+                         sleep 0.5; \
+                       done; \
+                     fi; \
                      if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
                        mv -f \"$2\" \"$1\"; \
                        (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service); \
@@ -1070,7 +1240,10 @@ pub fn perform_upgrade(
         let restart_ok = restart_lattice_service_cmd().is_ok()
             && health_check_daemon(&target, opts.runtime_dir.as_deref());
         if !restart_ok {
-            if bak.is_file() {
+            if let Ok(bak_meta) = fs::symlink_metadata(&bak)
+                && !bak_meta.file_type().is_symlink()
+                && bak_meta.is_file()
+            {
                 let _ = fs::rename(&bak, &target);
                 let _ = restart_lattice_service_cmd();
             }
@@ -1084,6 +1257,10 @@ pub fn perform_upgrade(
             }
             return state;
         }
+    }
+
+    if opts.restart_service && !service_running {
+        let _ = restart_standalone_tailcat_if_running(&target, opts.runtime_dir.as_deref());
     }
 
     state.available = false;
@@ -1129,5 +1306,89 @@ mod tests {
             "x86_64",
             "amd64"
         ));
+    }
+
+    #[test]
+    fn standalone_tailcat_state_roundtrips_and_preserves_key_and_port_for_upgrade_rejoin() {
+        let dir = tempfile::tempdir().unwrap();
+        record_standalone_tailcat_state(dir.path(), "agent-test", None, "3479", true).unwrap();
+        let loaded = load_standalone_tailcat_state(dir.path()).unwrap();
+        assert_eq!(loaded.key, "agent-test");
+        assert_eq!(loaded.port, "3479");
+        assert!(loaded.standalone);
+        let args = build_tailcat_rejoin_args(&loaded);
+        assert_eq!(
+            args,
+            vec!["tailcat", "serve", "--standalone", "--key", "agent-test", "--port", "3479"]
+        );
+    }
+
+    #[test]
+    fn detached_watchdog_shell_rolls_back_on_failed_restart_and_refuses_symlink_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("lattice");
+        let bak = dir.path().join("lattice.bak");
+
+        // Case 1: Restart command FAILS (false), even though target `daemon status` would exit 0!
+        // With the fixed `ok=0; if (restart); then ... fi; if [ "$ok" -ne 1 ] ...` logic,
+        // rollback MUST restore `bak` over `target`.
+        fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&bak, "#!/bin/sh\necho PREVIOUS_GOOD_BIN\n").unwrap();
+        fs::set_permissions(&bak, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = "ok=0; \
+            if (false); then \
+              for i in 1 2; do \
+                if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
+              done; \
+            fi; \
+            if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
+              mv -f \"$2\" \"$1\"; \
+            fi";
+        let st = Command::new("sh")
+            .args([
+                "-c",
+                script,
+                "--",
+                &target.display().to_string(),
+                &bak.display().to_string(),
+                "",
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "#!/bin/sh\necho PREVIOUS_GOOD_BIN\n",
+            "failed restart must trigger rollback from .bak"
+        );
+        assert!(!bak.exists());
+
+        // Case 2: If `.bak` is a symlink, rollback MUST refuse to overwrite target
+        let decoy = dir.path().join("decoy.txt");
+        fs::write(&decoy, "DECOY_DATA").unwrap();
+        fs::write(&target, "CURRENT_BIN").unwrap();
+        std::os::unix::fs::symlink(&decoy, &bak).unwrap();
+
+        let st2 = Command::new("sh")
+            .args([
+                "-c",
+                script,
+                "--",
+                &target.display().to_string(),
+                &bak.display().to_string(),
+                "",
+            ])
+            .status()
+            .unwrap();
+        assert!(st2.success());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "CURRENT_BIN",
+            "symlink .bak must NEVER overwrite target"
+        );
+        // Synchronous rollback_binary must also reject symlink .bak
+        assert!(rollback_binary(Some(&target), false).is_err());
     }
 }
