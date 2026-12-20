@@ -2823,6 +2823,7 @@ export class LatticeStore {
 		};
 		machines?: Array<Record<string, unknown>>;
 	}) {
+		if (!body || !Array.isArray(body.machines)) return;
 		const now = Date.now();
 		const remote: Computer[] = ((body.machines || []) as Array<{
 			id: string;
@@ -2998,6 +2999,7 @@ export class LatticeStore {
 	async loadComputers() {
 		try {
 			const res = await fetch('/api/machines');
+			if (!res.ok) return;
 			const body = await res.json();
 			this.applyComputersPayload(body);
 		} catch (err) {

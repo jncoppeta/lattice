@@ -6141,6 +6141,7 @@ async function requestHandler(req, res) {
 					: controlBus.getUiSession(),
 				Promise.resolve(readTunnels())
 			])
+			const canViewHostSecrets = isLocalHostAdminRequest(reqAuth, req)
 			const states = machineSupervisor.snapshot()
 			const extra = saved.map((item) => {
 				const mode = machineMode(item)
@@ -6167,7 +6168,7 @@ async function requestHandler(req, res) {
 					last_seen_at: rt?.last_seen_at ?? null,
 					never_auto_remove: Boolean(item.never_auto_remove),
 					disconnected_since: item.disconnected_since ?? null,
-					...serializeMachineMtlsFields(item)
+					...(canViewHostSecrets ? serializeMachineMtlsFields(item) : {})
 				}
 			})
 			const localRt = states.local
@@ -6838,7 +6839,8 @@ async function requestHandler(req, res) {
 			return
 		}
 		if (url.pathname === '/api/machines' && req.method === 'GET') {
-			if (!requireHostAdmin(reqAuth, res, req)) return
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
+			const canViewHostSecrets = isLocalHostAdminRequest(reqAuth, req)
 			const [upstreamMachines, saved] = await Promise.all([
 				fetchUpstreamMachines(),
 				Promise.resolve(readTunnels())
@@ -6874,7 +6876,7 @@ async function requestHandler(req, res) {
 					last_seen_at: rt?.last_seen_at ?? null,
 					never_auto_remove: Boolean(item.never_auto_remove),
 					disconnected_since: item.disconnected_since ?? null,
-					...serializeMachineMtlsFields(item)
+					...(canViewHostSecrets ? serializeMachineMtlsFields(item) : {})
 				}
 			})
 			// Never expose an upstream SSH entry if the same host is connected via Tailcat
@@ -6898,7 +6900,7 @@ async function requestHandler(req, res) {
 						latency_ms: localRt?.latency_ms ?? null,
 						last_error: localRt?.last_error ?? null,
 						last_seen_at: localRt?.last_seen_at ?? null,
-						...serializeLocalMtlsFields()
+						...(canViewHostSecrets ? serializeLocalMtlsFields() : {})
 					},
 					machines: [...filteredUpstream, ...extra]
 				},
@@ -8395,7 +8397,7 @@ async function requestHandler(req, res) {
 			return
 		}
 		if (machine && req.method === 'POST' && machine[2] === '/reconnect') {
-			if (!requireHostAdmin(reqAuth, res, req)) return
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
 			try {
 				if (machine[1] === 'local') {
 					onHostTailcatWake()
@@ -8411,7 +8413,8 @@ async function requestHandler(req, res) {
 			return
 		}
 		if (machine && req.method === 'GET' && machine[2] === '/status') {
-			if (!requireHostAdmin(reqAuth, res, req)) return
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
+			const canViewHostSecrets = isLocalHostAdminRequest(reqAuth, req)
 			const id = machine[1]
 			const saved = readTunnels().find((item) => item.id === id)
 			if (saved) {
@@ -8445,7 +8448,7 @@ async function requestHandler(req, res) {
 						endpoint: tailcatAddr,
 						local_port: effectivePort || saved.local_port || null,
 						remote_port: resolveMachineRemotePort(saved),
-						...serializeMachineMtlsFields(saved),
+						...(canViewHostSecrets ? serializeMachineMtlsFields(saved) : {}),
 						connected_via:
 							mode === 'tailcat'
 								? `via tailcat (${tailcatAddr})`
@@ -8454,7 +8457,7 @@ async function requestHandler(req, res) {
 						disconnected_since: saved.disconnected_since ?? null,
 						tunnel_open: await portOpen(effectivePort),
 						...health,
-						encryption
+						...(canViewHostSecrets ? { encryption } : {})
 					},
 					req
 				)
@@ -8783,7 +8786,7 @@ async function upgradeHandler(req, socket, head) {
 	}
 	const machine = url.pathname.match(/^\/api\/machines\/([^/]+)\/(ws(?:\/(?:raw|presence))?)$/)
 	if (machine) {
-		if (!isLocalHostAdminRequest(auth, req)) {
+		if (!isAuthenticatedWebUserRequest(auth, req)) {
 			socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
 			socket.destroy()
 			return

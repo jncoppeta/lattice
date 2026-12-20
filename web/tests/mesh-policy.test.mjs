@@ -3632,12 +3632,27 @@ test('16-toggle Policy Access: policy_read=off redacts reads without breaking en
 		// 1. Default state: readable (15/15 default-on features ON, policy_remote_update OFF, can_remote_update=false)
 		const ov0 = await httpRequestJson(`${base}/api/policy/overview`)
 		assert.equal(ov0.status, 200)
-		// Also readable from proxied open-gate browser (e.g. Cloudflare Tunnel on mobile before pairing!)
+		// Also readable from proxied open-gate browser (e.g. Cloudflare Tunnel / nginx on mobile before pairing!)
 		const ovOpenProxy = await httpRequestJson(`${base}/api/policy/overview`, {
 			headers: { 'x-forwarded-for': '203.0.113.5', 'x-forwarded-proto': 'https' }
 		})
 		assert.equal(ovOpenProxy.status, 200)
+		// Open-gate reverse-proxied browsers can also read /api/machines (with host mTLS fields stripped) so connected peers stay visible!
+		const machinesOpenProxy = await httpRequestJson(`${base}/api/machines`, {
+			headers: { 'x-forwarded-for': '203.0.113.5', 'x-forwarded-proto': 'https' }
+		})
+		assert.equal(machinesOpenProxy.status, 200, 'proxied open-gate GET /api/machines must succeed')
+		assert.ok(Array.isArray(machinesOpenProxy.json?.machines))
+		assert.equal(machinesOpenProxy.json?.local?.mtls, undefined, 'proxied open-gate GET /api/machines must strip local mTLS fields')
+		// Local host still receives full mTLS metadata on GET /api/machines
+		const machinesLocal = await httpRequestJson(`${base}/api/machines`)
+		assert.equal(machinesLocal.status, 200)
+		assert.equal(typeof machinesLocal.json?.local?.mtls, 'boolean')
 		// Still blocked for remote mesh peers!
+		const machinesMeshBlocked = await httpRequestJson(`${base}/api/machines`, {
+			headers: { 'x-lattice-mesh-peer': 'peer-z' }
+		})
+		assert.equal(machinesMeshBlocked.status, 403)
 		const ovMeshBlocked = await httpRequestJson(`${base}/api/policy/overview`, {
 			headers: { 'x-lattice-mesh-peer': 'peer-z' }
 		})
