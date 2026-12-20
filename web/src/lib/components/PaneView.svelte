@@ -28,6 +28,7 @@
 	import { prefetchFsDir } from '$lib/explorer/fs-client';
 	import { formatPolicyBlockedMessage } from '$lib/mesh-policy';
 	import { formatPlatformShortcut } from '$lib/platform';
+	import { hardReloadApp, isStaleChunkError } from '$lib/reload';
 	import { explorerStore } from '$lib/state/explorer.svelte';
 	import { latticeSettings } from '$lib/state/settings.svelte';
 	import { formatTerminalAttachmentPaths } from '$lib/terminal/clipboard';
@@ -44,16 +45,30 @@
 
 	function ensureFileExplorerLoaded() {
 		if (FileExplorerCmp || explorerLoader) return;
-		explorerLoader = import('$lib/components/FileExplorer.svelte').then((mod) => {
-			FileExplorerCmp = mod.default;
-		});
+		explorerLoader = import('$lib/components/FileExplorer.svelte')
+			.then((mod) => {
+				FileExplorerCmp = mod.default;
+			})
+			.catch((err) => {
+				explorerLoader = null;
+				if (isStaleChunkError(err)) {
+					void hardReloadApp({ waitForHealth: true, delayMs: 250 });
+				}
+			});
 	}
 
 	function ensureTraceViewerLoaded() {
 		if (TraceViewerCmp || traceLoader) return;
-		traceLoader = import('$lib/components/TraceViewer.svelte').then((mod) => {
-			TraceViewerCmp = mod.default;
-		});
+		traceLoader = import('$lib/components/TraceViewer.svelte')
+			.then((mod) => {
+				TraceViewerCmp = mod.default;
+			})
+			.catch((err) => {
+				traceLoader = null;
+				if (isStaleChunkError(err)) {
+					void hardReloadApp({ waitForHealth: true, delayMs: 250 });
+				}
+			});
 	}
 
 	let {
