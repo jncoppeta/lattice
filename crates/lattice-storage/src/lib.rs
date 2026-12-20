@@ -5914,7 +5914,7 @@ mod tests {
             .push_work_queue_job(&WorkQueuePushInput {
                 queue: "primary".into(),
                 payload: json!({ "n": 2 }),
-                ttl_ms: Some(1), // expires immediately
+                ttl_ms: Some(120), // stays live for backpressure check, expires right after sleep
                 ..Default::default()
             })
             .unwrap();
@@ -5944,7 +5944,7 @@ mod tests {
         assert_eq!(dedup_job.job_id, j1.job_id);
 
         // Wait briefly so j2 TTL expires, then pull -> only j1 is pulled, j2 marked expired
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(160));
         let pulled = store
             .pull_work_queue_jobs("primary", 10, "w1", None, Some(30_000))
             .unwrap();
