@@ -480,6 +480,27 @@ export function createUpdatesService({
 				checkUpstreamGit(localWeb),
 				queryDaemonCliUpdate(force)
 			])
+			// If `system.update.status` returned a stale cached check where `available` is false,
+			// but upstream git already has a newer tag or commit than the running CLI, force-refresh
+			// `system.update.check` on the daemon so the UI immediately shows the real CLI update!
+			if (
+				!force &&
+				daemonCli &&
+				!daemonCli.error &&
+				daemonCli.available === false &&
+				((upstream.latestTag &&
+					daemonCli.current_version &&
+					compareSemver(upstream.latestTag, daemonCli.current_version) > 0) ||
+					(upstream.remoteMainShort &&
+						daemonCli.current_revision &&
+						daemonCli.current_revision !== 'unknown' &&
+						upstream.remoteMainShort !== daemonCli.current_revision))
+			) {
+				const refreshed = await queryDaemonCliUpdate(true)
+				if (refreshed && !refreshed.error) {
+					daemonCli = refreshed
+				}
+			}
 		} else if (cachedSnapshot) {
 			upstream = {
 				remoteMainFull: cachedSnapshot.web?.latestHeadFull || null,
@@ -527,21 +548,22 @@ export function createUpdatesService({
 		// Merge daemon CLI update info (if CLI agent's `system.update.*` RPCs are live) with local probe
 		const cliCurrentVersion = daemonCli?.current_version || localCli.version || 'unknown'
 		const cliRevision = daemonCli?.current_revision || localCli.revision || null
-		const cliLatestTag =
-			daemonCli?.latest_version ||
-			(upstream.latestTag && compareSemver(upstream.latestTag, cliCurrentVersion) > 0
-				? upstream.latestTag
-				: null)
+		let cliLatestTag = daemonCli?.latest_version || null
+		if (
+			upstream.latestTag &&
+			(!cliLatestTag || compareSemver(upstream.latestTag, cliLatestTag) > 0) &&
+			compareSemver(upstream.latestTag, cliCurrentVersion) > 0
+		) {
+			cliLatestTag = upstream.latestTag
+		}
 		const daemonAvailFlag =
 			typeof daemonCli?.available === 'boolean'
 				? daemonCli.available
 				: typeof daemonCli?.update_available === 'boolean'
 					? daemonCli.update_available
 					: null
-		const cliUpdateAvailable =
-			daemonAvailFlag !== null
-				? daemonAvailFlag
-				: Boolean(cliLatestTag && compareSemver(cliLatestTag, cliCurrentVersion) > 0)
+		const cliTagNewer = Boolean(cliLatestTag && compareSemver(cliLatestTag, cliCurrentVersion) > 0)
+		const cliUpdateAvailable = Boolean(daemonAvailFlag) || cliTagNewer
 		const daemonSupportsCliAutoUpdate = Boolean(
 			daemonCli &&
 				!daemonCli.error &&
@@ -552,7 +574,7 @@ export function createUpdatesService({
 			currentVersion: cliCurrentVersion,
 			revision: cliRevision,
 			latestVersion: cliLatestTag || cliCurrentVersion,
-			latestRevision: daemonCli?.latest_revision || null,
+			latestRevision: daemonCli?.latest_revision || upstream.remoteMainShort || null,
 			updateAvailable: cliUpdateAvailable,
 			canAutoUpdate: daemonSupportsCliAutoUpdate,
 			rpcSupported: Boolean(daemonCli && !daemonCli.error),
@@ -781,18 +803,80 @@ export function createUpdatesService({
 
 	async function runCliAutoUpdate() {
 		if (typeof dispatchRpc === 'function') {
+			installState = {
+				active: true,
+				target: 'cli',
+				phase: 'installing',
+				message: 'Updating Lattice CLI & daemon…',
+				error: null,
+				startedAt: new Date(nowFn()).toISOString(),
+				finishedAt: null
+			}
 			try {
 				const res = await dispatchRpc('system.update.install', {})
 				lastCheckedMs = 0
-				return { ok: true, status: 200, result: res }
-			} catch (err) {
-				if (!isRpcMethodMissing(err)) {
+				if (res?.phase === 'failed' || res?.phase === 'rolled_back') {
+					installState = {
+						...installState,
+						active: false,
+						phase: 'failed',
+						message: null,
+						error: res?.error || `CLI update ${res.phase}`,
+						finishedAt: new Date(nowFn()).toISOString()
+					}
 					return {
 						ok: false,
 						status: 409,
-						error: err instanceof Error ? err.message : 'CLI update failed'
+						error: installState.error,
+						install: { ...installState },
+						result: res
 					}
 				}
+				const restarting = res?.phase === 'restarting'
+				installState = {
+					...installState,
+					active: restarting,
+					phase: restarting ? 'restarting' : 'up_to_date',
+					message: restarting
+						? 'Restarting Lattice CLI daemon…'
+						: 'Lattice CLI upgraded successfully.',
+					finishedAt: restarting ? null : new Date(nowFn()).toISOString()
+				}
+				if (restarting) {
+					setTimeout(() => {
+						if (installState.target === 'cli' && installState.phase === 'restarting') {
+							installState = {
+								...installState,
+								active: false,
+								phase: 'up_to_date',
+								message: 'Lattice CLI upgraded successfully.',
+								finishedAt: new Date(nowFn()).toISOString()
+							}
+						}
+						void check({ force: true }).catch(() => {})
+					}, 4500)
+				} else {
+					void check({ force: true }).catch(() => {})
+				}
+				return { ok: true, status: restarting ? 202 : 200, install: { ...installState }, result: res }
+			} catch (err) {
+				if (!isRpcMethodMissing(err)) {
+					installState = {
+						...installState,
+						active: false,
+						phase: 'failed',
+						message: null,
+						error: err instanceof Error ? err.message : 'CLI update failed',
+						finishedAt: new Date(nowFn()).toISOString()
+					}
+					return {
+						ok: false,
+						status: 409,
+						error: installState.error,
+						install: { ...installState }
+					}
+				}
+				installState = { ...installState, active: false, phase: 'idle', message: null }
 			}
 		}
 

@@ -6410,21 +6410,21 @@ async function requestHandler(req, res) {
 			return
 		}
 		if (url.pathname === '/api/updates' && req.method === 'GET') {
-			if (!requireHostAdmin(reqAuth, res, req)) return
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
 			const snapshot = await updatesService.getStatus()
 			res.setHeader('cache-control', 'no-store')
 			sendJson(res, 200, snapshot, req)
 			return
 		}
 		if (url.pathname === '/api/updates/check' && req.method === 'POST') {
-			if (!requireHostAdmin(reqAuth, res, req)) return
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
 			const snapshot = await updatesService.check({ force: true })
 			res.setHeader('cache-control', 'no-store')
 			sendJson(res, 200, snapshot, req)
 			return
 		}
 		if (url.pathname === '/api/updates/ack' && req.method === 'POST') {
-			if (!requireHostAdmin(reqAuth, res, req)) return
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
 			const raw = await readBody(req)
 			let payload = {}
 			try {
@@ -6438,7 +6438,7 @@ async function requestHandler(req, res) {
 			return
 		}
 		if (url.pathname === '/api/updates/install' && req.method === 'POST') {
-			if (!requireHostAdmin(reqAuth, res, req)) return
+			if (!requireAuthenticatedWebUser(reqAuth, res, req)) return
 			if (String(req.headers['x-lattice-update'] || '') !== '1') {
 				sendJson(res, 400, { ok: false, error: 'Missing x-lattice-update confirmation header.' }, req)
 				return

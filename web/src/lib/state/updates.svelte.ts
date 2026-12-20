@@ -138,9 +138,14 @@ class UpdatesStore {
 		this.loading = true;
 		try {
 			const res = await fetch('/api/updates', { cache: 'no-store' });
-			if (!res.ok) return this.snapshot;
+			if (!res.ok) {
+				const errBody = await res.json().catch(() => null);
+				this.actionError = errBody?.error || `Update check failed (${res.status})`;
+				return this.snapshot;
+			}
 			const data = (await res.json()) as UpdatesSnapshot;
 			this.snapshot = data;
+			this.actionError = null;
 			if (data.install?.active) {
 				this.installingTarget = data.install.target;
 				this.startInstallPoll(
@@ -167,7 +172,8 @@ class UpdatesStore {
 		try {
 			const res = await fetch('/api/updates/check', { method: 'POST', cache: 'no-store' });
 			if (!res.ok) {
-				this.actionError = `Update check failed (${res.status})`;
+				const errBody = await res.json().catch(() => null);
+				this.actionError = errBody?.error || `Update check failed (${res.status})`;
 				return this.snapshot;
 			}
 			const data = (await res.json()) as UpdatesSnapshot;

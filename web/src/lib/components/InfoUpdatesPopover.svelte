@@ -229,10 +229,15 @@
 						</div>
 					{/each}
 				</div>
-			{:else}
+			{:else if snap}
 				<div class="flex items-center gap-2 text-ink-muted">
 					<CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
 					<span>Lattice Web UI and CLI are up to date.</span>
+				</div>
+			{:else if !updatesStore.actionError}
+				<div class="flex items-center gap-2 text-ink-muted">
+					<AlertCircle class="h-3.5 w-3.5 shrink-0 text-ink-dim" />
+					<span>Unable to load update status.</span>
 				</div>
 			{/if}
 		</section>
