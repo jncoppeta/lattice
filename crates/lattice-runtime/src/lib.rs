@@ -30,8 +30,9 @@ pub use eval_evaluators::{
 pub use eval_mesh::{
     EvalProgressEvent, FEDERATION_OUTBOX_QUEUE, FederatedPushOutcome, FederationClient,
     MultiMachineCollectResult, MultiMachineTraceCollector, MultiMachineTraceQuery, PeerEndpoint,
-    PeerFetchStatus, PeerOpStatus, ProviderRateLimiter, collect_multimachine_queue_overview,
-    collect_multimachine_resource_overview, rpc_peer,
+    PeerFetchStatus, PeerOpStatus, ProviderRateLimiter, RemoteRpcError,
+    collect_multimachine_queue_overview, collect_multimachine_resource_overview, rpc_peer,
+    rpc_peer_passthrough,
 };
 pub use loop_engine::{
     ActionError, ActionExecutionOutcome, LoopRuntimeContext, LoopSupervisorHandle, ParsedCron,

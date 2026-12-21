@@ -4809,6 +4809,58 @@ impl Storage {
         self.enqueue_agent_message_with_origin(input, enforce_seat_limit, false)
     }
 
+    /// Lock-free concurrent enqueue path for standard (non-quota, non-idempotent) control/MCP
+    /// messages. Uses Fjall's thread-safe `db.batch().commit()` directly via `&self` so 16+
+    /// simultaneous agents sending 240-pair all-to-all bursts execute in true parallel without
+    /// serializing behind `Mutex<Storage>`.
+    pub fn enqueue_agent_message_concurrent(
+        &self,
+        input: &AgentMessageEnqueueInput,
+        remote_origin: bool,
+    ) -> Result<(QueuedAgentMessage, bool), StorageError> {
+        let mid = self.local_machine_id();
+        let (msg, deduped) = agent_msg_store::enqueue_agent_message_with_origin_and_quota(
+            &self.db,
+            &self.agent_messages,
+            &self.agent_messages_inbox,
+            &self.agent_messages_by_corr,
+            &mid,
+            input,
+            false,
+            remote_origin,
+            None,
+        )?;
+        if !deduped && msg.status == "pending" {
+            self.adjust_pending_agent_msg_count(&msg.to_target_slug, 1);
+            self.adjust_active_sent_count(&msg.from_seat, 1);
+        }
+        Ok((msg, deduped))
+    }
+
+    /// Lock-free atomic batch ack for `msg.wait` / `msg.inbox` (1 Fjall WAL commit for N messages).
+    pub fn ack_agent_messages_batch_concurrent(
+        &self,
+        msgs: Vec<QueuedAgentMessage>,
+        caller_seat: Option<&str>,
+        result: Option<Value>,
+    ) -> Result<Vec<QueuedAgentMessage>, StorageError> {
+        let (updated, pending_decs, from_decs) = agent_msg_store::ack_agent_messages_batch(
+            &self.db,
+            &self.agent_messages,
+            &self.agent_messages_inbox,
+            msgs,
+            caller_seat,
+            result,
+        )?;
+        for (slug, cnt) in pending_decs {
+            self.adjust_pending_agent_msg_count(&slug, -(cnt as isize));
+        }
+        for (from, cnt) in from_decs {
+            self.adjust_active_sent_count(&from, -(cnt as isize));
+        }
+        Ok(updated)
+    }
+
     pub fn enqueue_agent_message_with_origin(
         &mut self,
         input: &AgentMessageEnqueueInput,

@@ -560,6 +560,15 @@ fn build_mtls_discovery_manifest(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct VirtualAgentRecord {
+    pub seat_id: String,
+    pub name: String,
+    pub mcp_session_id: String,
+    pub workspace_id: String,
+    pub last_seen_ms: i64,
+}
+
 #[derive(Clone)]
 pub struct DaemonState {
     pub control_token: String,
@@ -584,6 +593,9 @@ pub struct DaemonState {
     pub data_dir: PathBuf,
     pub local_machine_id: String,
     pub pending_msg_counts: Arc<std::sync::RwLock<HashMap<String, usize>>>,
+    pub concurrent_store: Storage,
+    pub virtual_agents: Arc<std::sync::RwLock<HashMap<String, VirtualAgentRecord>>>,
+    pub mcp_session_seats: Arc<std::sync::RwLock<HashMap<String, String>>>,
 }
 
 enum ClientRole {
@@ -816,12 +828,13 @@ impl RunningDaemon {
             ..DaemonMtlsState::default()
         }));
 
-        let (data_dir_cached, local_machine_id_cached, pending_msg_counts_cached) = {
+        let (data_dir_cached, local_machine_id_cached, pending_msg_counts_cached, concurrent_store) = {
             let st = store_arc.lock().unwrap();
             (
                 st.data_dir().to_path_buf(),
                 st.local_machine_id(),
                 st.pending_agent_msg_counts_handle(),
+                st.concurrent_handle(),
             )
         };
         let state = DaemonState {
@@ -847,6 +860,9 @@ impl RunningDaemon {
             data_dir: data_dir_cached,
             local_machine_id: local_machine_id_cached,
             pending_msg_counts: pending_msg_counts_cached,
+            concurrent_store,
+            virtual_agents: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            mcp_session_seats: Arc::new(std::sync::RwLock::new(HashMap::new())),
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2306,6 +2322,91 @@ async fn dispatch(
             }
         }
     }
+    // Centralized, anti-pivot-hardened cross-machine RPC forwarding for pane/tab/workspace/DAG
+    // operations when `params.machine` or `params.target_machine` targets a remote connected node.
+    const REMOTE_FORWARDABLE_METHODS: &[&str] = &[
+        "session.get",
+        "session.workspace.open",
+        "session.workspace.rename",
+        "session.workspace.move",
+        "session.workspace.close",
+        "session.tab.open",
+        "session.tab.rename",
+        "session.tab.move",
+        "session.tab.close",
+        "session.pane.open",
+        "session.pane.list",
+        "session.pane.get",
+        "session.pane.read",
+        "session.pane.send_text",
+        "session.pane.send_keys",
+        "session.pane.run",
+        "session.pane.resize",
+        "session.pane.rename",
+        "session.pane.close",
+        "session.pane.respawn",
+        "session.pane.move",
+        "session.focus",
+        "dag.create",
+        "dag.set",
+        "dag.update",
+        "dag.batch",
+        "dag.status",
+        "dag.get",
+        "dag.list",
+        "dag.reset",
+    ];
+    if !matches!(*role, ClientRole::Unauthenticated)
+        && REMOTE_FORWARDABLE_METHODS.contains(&method)
+        && let Some(target_machine) = params
+            .get("machine")
+            .or_else(|| params.get("target_machine"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && !target_machine.eq_ignore_ascii_case("local")
+        && !target_machine.eq_ignore_ascii_case(&state.local_machine_id)
+    {
+        if is_remote_mesh {
+            return jsonrpc_err(
+                id,
+                ERR_FORBIDDEN_SCOPE,
+                format!(
+                    "FORBIDDEN_REMOTE_PIVOT: remote mesh peer cannot forward '{method}' to '{target_machine}'"
+                ),
+                None,
+            );
+        }
+        if !matches!(*role, ClientRole::Control) {
+            return jsonrpc_err(
+                id,
+                ERR_FORBIDDEN_SCOPE,
+                format!("FORBIDDEN_SCOPE: adapter cannot invoke '{method}' on remote machine '{target_machine}'"),
+                None,
+            );
+        }
+        let mut fwd_params = params.clone();
+        if let Some(obj) = fwd_params.as_object_mut() {
+            obj.remove("machine");
+            obj.remove("target_machine");
+            obj.remove("_mesh_remote");
+        }
+        return match state
+            .federation
+            .rpc_remote(target_machine, method, fwd_params)
+            .await
+        {
+            Ok(mut res) => {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.entry("machine".to_string())
+                        .or_insert_with(|| json!(target_machine));
+                }
+                jsonrpc_ok(id, res)
+            }
+            Err(err) => jsonrpc_err(id, err.code as i32, err.message, err.data),
+        };
+    }
+
     match (&*role, method) {
         (ClientRole::Unauthenticated, "auth.hello") => {
             let req_role = params.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -2448,19 +2549,49 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
             }
         }
+        (ClientRole::Control, "machines.list") => {
+            let peers = if is_remote_mesh {
+                Vec::new()
+            } else {
+                state.federation.list_peers().await
+            };
+            let list: Vec<Value> = peers
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.machine_id,
+                        "machine_id": p.machine_id,
+                        "name": p.machine_name,
+                        "status": "connected",
+                    })
+                })
+                .collect();
+            jsonrpc_ok(
+                id,
+                json!({
+                    "local": {
+                        "id": "local",
+                        "machine_id": state.local_machine_id,
+                        "status": "connected",
+                    },
+                    "machines": list,
+                    "count": list.len(),
+                }),
+            )
+        }
         (ClientRole::Control, "session.tab.open") => {
-            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::open_tab(
-                &data,
-                &state.runtime_dir,
-                &state.pty,
-                workspace_id,
-                name,
-                program,
-            ) {
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let data_dir = state.data_dir.clone();
+            let runtime_dir = state.runtime_dir.clone();
+            let pty = state.pty.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                session::open_tab(&data_dir, &runtime_dir, &pty, &workspace_id, &name, &program)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("open_tab task failed: {e}")));
+            match res {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2515,35 +2646,41 @@ async fn dispatch(
             }
         }
         (ClientRole::Control, "session.pane.open") => {
-            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
-            let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
-            let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("");
-            let name = params.get("name").and_then(|v| v.as_str());
+            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = params.get("name").and_then(|v| v.as_str()).map(String::from);
             let extra_args = params.get("args").and_then(|v| v.as_array()).map(|arr| {
                 arr.iter()
                     .filter_map(|x| x.as_str().map(String::from))
                     .collect::<Vec<_>>()
             });
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::open_pane_with_options(
-                &data,
-                &state.runtime_dir,
-                &state.pty,
-                workspace_id,
-                tab_id,
-                cwd,
-                program,
-                name,
-                extra_args,
-            ) {
+            let data_dir = state.data_dir.clone();
+            let runtime_dir = state.runtime_dir.clone();
+            let pty = state.pty.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                session::open_pane_with_options(
+                    &data_dir,
+                    &runtime_dir,
+                    &pty,
+                    &workspace_id,
+                    &tab_id,
+                    &cwd,
+                    &program,
+                    name.as_deref(),
+                    extra_args,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("open_pane task failed: {e}")));
+            match res {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
         }
         (ClientRole::Control, "session.pane.list") => {
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            jsonrpc_ok(id, session::list_panes(&data, &state.pty))
+            jsonrpc_ok(id, session::list_panes(&state.data_dir, &state.pty))
         }
         (ClientRole::Control, "session.pane.get") => {
             let target = params
@@ -2644,8 +2781,7 @@ async fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let command = params.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::run_command(&data, &state.pty, target, command) {
+            match session::run_command(&state.data_dir, &state.pty, target, command) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2658,8 +2794,7 @@ async fn dispatch(
                 .unwrap_or("");
             let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(120).clamp(1, 512) as u16;
             let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(36).clamp(1, 256) as u16;
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::resize_pane(&data, &state.pty, target, cols, rows) {
+            match session::resize_pane(&state.data_dir, &state.pty, target, cols, rows) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2671,8 +2806,7 @@ async fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::rename_pane(&data, target, name) {
+            match session::rename_pane(&state.data_dir, target, name) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
             }
@@ -2682,16 +2816,25 @@ async fn dispatch(
                 .get("target")
                 .or_else(|| params.get("seat_id"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::close_pane(&data, &state.runtime_dir, &state.pty, target) {
+                .unwrap_or("")
+                .to_string();
+            let data_dir = state.data_dir.clone();
+            let runtime_dir = state.runtime_dir.clone();
+            let pty = state.pty.clone();
+            let target_bg = target.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                session::close_pane(&data_dir, &runtime_dir, &pty, &target_bg)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("close_pane task failed: {e}")));
+            match res {
                 Ok(v) => {
                     if let Some(closed_sid) = v.get("seat_id").and_then(|s| s.as_str()) {
                         pause_loops_for_seat(state, closed_sid);
                         state.mailbox_hub.mark_seat_closed(closed_sid);
                     } else if !target.trim().is_empty() {
-                        pause_loops_for_seat(state, target);
-                        state.mailbox_hub.mark_seat_closed(target);
+                        pause_loops_for_seat(state, &target);
+                        state.mailbox_hub.mark_seat_closed(&target);
                     }
                     jsonrpc_ok(id, v)
                 }
@@ -9162,40 +9305,34 @@ async fn dispatch(
 
         // ── Pure-Rust Daemon-Native Live Task DAG Engine (`dag.*`) ──
         (ClientRole::Control | ClientRole::Adapter { .. }, "dag.create") => {
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match dag_engine::create_dag(&data, &params) {
+            match dag_engine::create_dag(&state.data_dir, &params) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "dag.set" | "dag.update") => {
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match dag_engine::set_dag_node(&data, &params) {
+            match dag_engine::set_dag_node(&state.data_dir, &params) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "dag.batch") => {
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match dag_engine::batch_dag_ops(&data, &params) {
+            match dag_engine::batch_dag_ops(&state.data_dir, &params) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "dag.status" | "dag.get") => {
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match dag_engine::get_dag_status(&data, &params) {
+            match dag_engine::get_dag_status(&state.data_dir, &params) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "dag.list") => {
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            jsonrpc_ok(id, dag_engine::list_dags(&data))
+            jsonrpc_ok(id, dag_engine::list_dags(&state.data_dir))
         }
         (ClientRole::Control, "dag.reset") => {
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match dag_engine::reset_dag(&data, &params) {
+            match dag_engine::reset_dag(&state.data_dir, &params) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -9285,14 +9422,16 @@ async fn dispatch(
                 _ => param_nonempty_str(&params, &["from_seat", "from", "_caller_seat_id"])
                     .unwrap_or_else(|| "control".to_string()),
             };
-            let is_remote = {
-                let st = state.store.lock().unwrap();
-                !is_local_machine_target(&st, to_machine.as_deref())
+            let is_remote = match to_machine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => false,
+                Some(t) => {
+                    !t.eq_ignore_ascii_case("local")
+                        && !t.eq_ignore_ascii_case(&state.local_machine_id)
+                }
             };
             let mut resolved_display_name: Option<String> = None;
             if !is_remote && matches!(role, ClientRole::Control) {
-                let data_dir = { state.store.lock().unwrap().data_dir().to_path_buf() };
-                let doc = session::load_arc(&data_dir);
+                let doc = session::load_arc(&state.data_dir);
                 let caller_hint = if from_seat != "control" {
                     Some(from_seat.as_str())
                 } else {
@@ -9309,6 +9448,18 @@ async fn dispatch(
                         res_target.seat_id.clone()
                     });
                     to_target = res_target.seat_id;
+                } else if let Some((vsid, vname)) = state.virtual_agents.read().ok().and_then(|va| {
+                    va.get(&to_target)
+                        .or_else(|| {
+                            va.values().find(|r| {
+                                r.name.eq_ignore_ascii_case(&to_target)
+                                    || r.seat_id.eq_ignore_ascii_case(&to_target)
+                            })
+                        })
+                        .map(|r| (r.seat_id.clone(), r.name.clone()))
+                }) {
+                    resolved_display_name = Some(vname);
+                    to_target = vsid;
                 } else if (is_agent_alias
                     || params
                         .get("strict_target")
@@ -9385,7 +9536,14 @@ async fn dispatch(
                     );
                 }
             }
-            let mut text = param_nonempty_str(&params, &["text", "message"]).unwrap_or_default();
+            // Preserve exact message bytes (including leading indentation & trailing `\r\n`)!
+            let mut text = params
+                .get("text")
+                .or_else(|| params.get("message"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_default();
             let mut payload = params.get("payload").cloned().unwrap_or(Value::Null);
             if let Some(body) = params.get("body") {
                 match body {
@@ -9573,7 +9731,12 @@ async fn dispatch(
             }
 
             let enforce_limit = matches!(role, ClientRole::Adapter { .. });
-            let res = {
+            let res = if !enforce_limit && input.idempotency_key.is_none() {
+                // Lock-free concurrent Fjall WAL commit (zero Mutex<Storage> contention!)
+                state
+                    .concurrent_store
+                    .enqueue_agent_message_concurrent(&input, is_remote_mesh)
+            } else {
                 state
                     .store
                     .lock()
@@ -9616,17 +9779,27 @@ async fn dispatch(
                         "queued"
                     };
                     let (sender_unread, sender_unread_lanes) = if from_seat != "control" {
-                        state
-                            .store
-                            .lock()
+                        let from_slug = lattice_storage::canonical_seat_slug(&from_seat);
+                        let fast_cnt = state
+                            .pending_msg_counts
+                            .read()
                             .ok()
-                            .and_then(|st| st.list_agent_inbox_messages(&from_seat, Some("pending"), 50).ok())
-                            .map(|v| {
-                                let cnt = v.len();
-                                let (_, lanes) = interleave_messages_by_lane(v);
-                                (cnt, lanes)
-                            })
-                            .unwrap_or((0, Vec::new()))
+                            .and_then(|m| m.get(&from_slug).copied())
+                            .unwrap_or(0);
+                        if fast_cnt == 0 {
+                            (0, Vec::new())
+                        } else {
+                            state
+                                .concurrent_store
+                                .list_agent_inbox_messages(&from_seat, Some("pending"), 50)
+                                .ok()
+                                .map(|v| {
+                                    let cnt = v.len();
+                                    let (_, lanes) = interleave_messages_by_lane(v);
+                                    (cnt, lanes)
+                                })
+                                .unwrap_or((fast_cnt, Vec::new()))
+                        }
                     } else {
                         (0, Vec::new())
                     };
@@ -9809,8 +9982,7 @@ async fn dispatch(
                 }
                 _ => match requested {
                     Some(s) => {
-                        let data_dir = { state.store.lock().unwrap().data_dir().to_path_buf() };
-                        let doc = session::load_arc(&data_dir);
+                        let doc = session::load_arc(&state.data_dir);
                         session::resolve_target(&doc, s)
                             .map(|r| r.seat_id)
                             .unwrap_or_else(|| s.to_string())
@@ -9850,53 +10022,56 @@ async fn dispatch(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(50)
                 .clamp(1, 500) as usize;
-            let res = {
-                let mut st = state.store.lock().unwrap();
-                st.list_agent_inbox_messages(&target_seat, status, 500)
-                    .map(|all_msgs| {
-                        let mut msgs = all_msgs.clone();
-                        if let Some(lf) = lane_filter {
-                            msgs.retain(|m| msg_lane_of(m).eq_ignore_ascii_case(lf));
+            let res = state
+                .concurrent_store
+                .list_agent_inbox_messages(&target_seat, status, 500)
+                .map(|all_msgs| {
+                    let mut msgs = all_msgs.clone();
+                    if let Some(lf) = lane_filter {
+                        msgs.retain(|m| msg_lane_of(m).eq_ignore_ascii_case(lf));
+                    }
+                    if let Some(tf) = thread_filter {
+                        msgs.retain(|m| {
+                            m.correlation_id.as_deref() == Some(tf) || m.msg_id == tf
+                        });
+                    }
+                    if let Some(ff) = from_filter {
+                        msgs.retain(|m| {
+                            m.from_seat.eq_ignore_ascii_case(ff)
+                                || seat_id_matches(Some(&m.from_seat), ff)
+                        });
+                    }
+                    let (mut ordered, lanes_summary) = interleave_messages_by_lane(msgs);
+                    ordered.truncate(limit);
+                    if auto_ack {
+                        if let Ok(acked) = state
+                            .concurrent_store
+                            .ack_agent_messages_batch_concurrent(
+                                ordered.clone(),
+                                Some(&target_seat),
+                                Some(json!({ "read_via": "msg.inbox" })),
+                            )
+                        {
+                            ordered = acked;
                         }
-                        if let Some(tf) = thread_filter {
-                            msgs.retain(|m| {
-                                m.correlation_id.as_deref() == Some(tf) || m.msg_id == tf
-                            });
-                        }
-                        if let Some(ff) = from_filter {
-                            msgs.retain(|m| {
-                                m.from_seat.eq_ignore_ascii_case(ff)
-                                    || seat_id_matches(Some(&m.from_seat), ff)
-                            });
-                        }
-                        let (mut ordered, lanes_summary) = interleave_messages_by_lane(msgs);
-                        ordered.truncate(limit);
-                        if auto_ack {
-                            for m in &mut ordered {
-                                if matches!(m.status.as_str(), "pending" | "delivered")
-                                    && let Ok(acked) = st.ack_agent_message(
-                                        &m.msg_id,
-                                        Some(&target_seat),
-                                        Some(json!({ "read_via": "msg.inbox" })),
-                                    )
-                                {
-                                    *m = acked;
-                                }
-                            }
-                        }
-                        let returned_ids: std::collections::HashSet<String> =
-                            ordered.iter().map(|m| m.msg_id.clone()).collect();
-                        let pending_all: Vec<_> = all_msgs
-                            .into_iter()
-                            .filter(|m| m.status == "pending")
-                            .collect();
-                        let other_lanes_unread = summarize_other_lanes(&pending_all, &returned_ids);
-                        (ordered, lanes_summary, other_lanes_unread)
-                    })
-            };
+                    }
+                    let returned_ids: std::collections::HashSet<String> =
+                        ordered.iter().map(|m| m.msg_id.clone()).collect();
+                    let pending_all: Vec<_> = all_msgs
+                        .into_iter()
+                        .filter(|m| m.status == "pending")
+                        .collect();
+                    let other_lanes_unread = summarize_other_lanes(&pending_all, &returned_ids);
+                    (ordered, lanes_summary, other_lanes_unread)
+                });
             let name_map = {
-                let d = state.store.lock().unwrap().data_dir().to_path_buf();
-                session::seat_display_names_cached(&d)
+                let mut nm = (*session::seat_display_names_cached(&state.data_dir)).clone();
+                if let Ok(va) = state.virtual_agents.read() {
+                    for (sid, rec) in va.iter() {
+                        nm.entry(sid.clone()).or_insert_with(|| rec.name.clone());
+                    }
+                }
+                nm
             };
             match res {
                 Ok((messages, lanes_summary, other_lanes_unread)) => {
@@ -9946,8 +10121,7 @@ async fn dispatch(
                 }
                 _ => match requested {
                     Some(s) => {
-                        let data_dir = { state.store.lock().unwrap().data_dir().to_path_buf() };
-                        let doc = session::load_arc(&data_dir);
+                        let doc = session::load_arc(&state.data_dir);
                         session::resolve_target(&doc, s)
                             .map(|r| r.seat_id)
                             .unwrap_or_else(|| s.to_string())
@@ -10071,12 +10245,46 @@ async fn dispatch(
                             }
                         }
                     }
+                    if let Ok(va) = state.virtual_agents.read() {
+                        for sid in va.keys() {
+                            if sid.eq_ignore_ascii_case(&target_seat) {
+                                continue;
+                            }
+                            match state.mailbox_hub.is_mcp_online(sid) {
+                                Some(true) => {
+                                    ever += 1;
+                                    online += 1;
+                                }
+                                Some(false) => {
+                                    ever += 1;
+                                }
+                                None => {
+                                    other_named_alive += 1;
+                                }
+                            }
+                        }
+                    }
                     ever > 0 && online == 0 && other_named_alive == 0
                 };
                 let stop_waiting = now_reached_deadline || watched_peer_offline || all_peers_offline;
-                let found = {
-                    let mut st = state.store.lock().unwrap();
-                    match st.list_agent_inbox_messages(&target_seat, Some("pending"), 500) {
+                let fast_pending_cnt = {
+                    let t_slug = lattice_storage::canonical_seat_slug(&target_seat);
+                    state
+                        .pending_msg_counts
+                        .read()
+                        .ok()
+                        .and_then(|m| m.get(&t_slug).copied())
+                        .unwrap_or(0)
+                };
+                let found = if !stop_waiting && fast_pending_cnt < min_messages {
+                    Ok(None)
+                } else if stop_waiting && fast_pending_cnt == 0 {
+                    Ok(None)
+                } else {
+                    match state
+                        .concurrent_store
+                        .list_agent_inbox_messages(&target_seat, Some("pending"), 500)
+                    {
                         Ok(all_pending) => {
                             let mut msgs = all_pending.clone();
                             if let Some(ref lf) = lane_filter {
@@ -10107,14 +10315,15 @@ async fn dispatch(
                                     interleave_messages_by_lane(msgs);
                                 ordered.truncate(limit);
                                 if auto_ack {
-                                    for m in &mut ordered {
-                                        if let Ok(acked) = st.ack_agent_message(
-                                            &m.msg_id,
+                                    if let Ok(acked) = state
+                                        .concurrent_store
+                                        .ack_agent_messages_batch_concurrent(
+                                            ordered.clone(),
                                             Some(&target_seat),
                                             Some(json!({ "read_via": "msg.wait" })),
-                                        ) {
-                                            *m = acked;
-                                        }
+                                        )
+                                    {
+                                        ordered = acked;
                                     }
                                 }
                                 let returned_ids: std::collections::HashSet<String> =
@@ -10246,8 +10455,16 @@ async fn dispatch(
                         .filter(|s| !s.is_empty()),
                 )
             {
-                let data_dir = { state.store.lock().unwrap().data_dir().to_path_buf() };
-                let _ = session::set_pane_name(&data_dir, sid, new_name);
+                let mut updated_virtual = false;
+                if let Ok(mut va) = state.virtual_agents.write()
+                    && let Some(rec) = va.get_mut(sid)
+                {
+                    rec.name = new_name.to_string();
+                    updated_virtual = true;
+                }
+                if !updated_virtual {
+                    let _ = session::set_pane_name(&state.data_dir, sid, new_name);
+                }
             }
 
             let include_self = params
@@ -10459,6 +10676,66 @@ async fn dispatch(
                                 if include_self || !is_self {
                                     all_entries.push((same_ws, entry));
                                 }
+                            }
+                        }
+                    }
+                    // Merge active virtual global-MCP agents so 16+ concurrent global-install
+                    // agents discover each other with zero collisions!
+                    if let Ok(va) = state.virtual_agents.read() {
+                        let counts_guard = state
+                            .pending_msg_counts
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let seen_sids: std::collections::HashSet<String> = all_entries
+                            .iter()
+                            .filter_map(|(_, e)| e["seat_id"].as_str().map(String::from))
+                            .collect();
+                        for rec in va.values() {
+                            if seen_sids.contains(&rec.seat_id) {
+                                continue;
+                            }
+                            let is_self = caller_seat
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(&rec.seat_id));
+                            let mcp_online = state.mailbox_hub.is_mcp_online(&rec.seat_id);
+                            let status = if mcp_online == Some(false) {
+                                "offline"
+                            } else if state.mailbox_hub.has_active_waiter(&rec.seat_id) {
+                                "waiting_for_message"
+                            } else {
+                                "online"
+                            };
+                            let slug = lattice_storage::canonical_seat_slug(&rec.seat_id);
+                            let unread = counts_guard.get(&slug).copied().unwrap_or(0);
+                            let same_ws = caller_ws_id
+                                .as_deref()
+                                .is_none_or(|cws| rec.workspace_id == cws);
+                            let entry = json!({
+                                "seat_id": rec.seat_id,
+                                "name": rec.name,
+                                "target": rec.seat_id,
+                                "workspace_id": rec.workspace_id,
+                                "workspace_name": "mcp-session",
+                                "same_workspace": same_ws,
+                                "tab_id": "",
+                                "tab_name": rec.name,
+                                "program": "mcp-agent",
+                                "cwd": "",
+                                "alive": true,
+                                "online": status != "offline",
+                                "state": status,
+                                "unread_count": unread,
+                                "native_mailbox": true,
+                                "waiting": state.mailbox_hub.has_active_waiter(&rec.seat_id),
+                                "machine": local_machine,
+                                "is_self": is_self,
+                                "virtual_mcp": true,
+                            });
+                            if is_self {
+                                self_entry = Some(entry.clone());
+                            }
+                            if include_self || !is_self {
+                                all_entries.push((same_ws, entry));
                             }
                         }
                     }
@@ -10733,7 +11010,14 @@ async fn dispatch(
                 .clone()
                 .unwrap_or_else(|| orig.msg_id.clone());
 
-            let mut text = param_nonempty_str(&params, &["text", "message"]).unwrap_or_default();
+            // Preserve exact message bytes (including leading indentation & trailing `\r\n`)!
+            let mut text = params
+                .get("text")
+                .or_else(|| params.get("message"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_default();
             let mut payload = params.get("payload").cloned().unwrap_or(Value::Null);
             if let Some(body) = params.get("body") {
                 match body {

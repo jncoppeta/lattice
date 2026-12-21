@@ -15,6 +15,7 @@ pub const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_UPLOAD_BODY_BYTES: usize = 100 * 1024 * 1024;
 pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+pub const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
@@ -124,12 +125,26 @@ impl HttpResponse {
     }
 
     pub async fn write_to<W: AsyncWrite + Unpin>(&self, w: &mut W) -> std::io::Result<()> {
+        self.write_to_with_keep_alive(w, false).await
+    }
+
+    pub async fn write_to_with_keep_alive<W: AsyncWrite + Unpin>(
+        &self,
+        w: &mut W,
+        keep_alive: bool,
+    ) -> std::io::Result<()> {
+        let conn_hdr = if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=75\r\n"
+        } else {
+            "Connection: close\r\n"
+        };
         let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}X-Content-Type-Options: nosniff\r\n",
             self.status,
             self.reason,
             self.content_type,
-            self.body.len()
+            self.body.len(),
+            conn_hdr
         );
         for (k, v) in &self.extra_headers {
             head.push_str(k);
@@ -163,13 +178,27 @@ pub fn status_reason(code: u16) -> &'static str {
     }
 }
 
-/// Reads a single bounded HTTP/1.1 request from `stream` with Slowloris header/body timeouts.
+/// Reads a single bounded HTTP/1.1 request from `stream` with Slowloris header/body timeouts
+/// and a separate 75s idle timeout before the first byte of a keep-alive request arrives.
 pub async fn read_http_request<R: AsyncRead + Unpin>(
     stream: &mut R,
 ) -> Result<Option<HttpRequest>, (u16, String)> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
-    let header_end = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+    // Wait up to KEEP_ALIVE_IDLE_TIMEOUT (75s > client pool idle timeout) for the FIRST byte so
+    // the client always retires idle pooled sockets before the server sends FIN (preventing
+    // half-open ECONNRESET races on high-concurrency keep-alive pools).
+    let first_n = match tokio::time::timeout(KEEP_ALIVE_IDLE_TIMEOUT, stream.read(&mut chunk)).await
+    {
+        Ok(Ok(0)) => return Ok(None),
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err((400, format!("read error: {e}"))),
+        Err(_) => return Ok(None),
+    };
+    buf.extend_from_slice(&chunk[..first_n]);
+
+    // Once the first byte has arrived, enforce strict 15s Slowloris HEADER_READ_TIMEOUT.
+    let header_end = match tokio::time::timeout(HEADER_READ_TIMEOUT, async {
         loop {
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 return Ok(Some(pos));
@@ -182,16 +211,16 @@ pub async fn read_http_request<R: AsyncRead + Unpin>(
                 .await
                 .map_err(|e| (400, format!("read error: {e}")))?;
             if n == 0 {
-                if buf.is_empty() {
-                    return Ok(None);
-                }
                 return Err((400, "unexpected EOF while reading HTTP headers".to_string()));
             }
             buf.extend_from_slice(&chunk[..n]);
         }
     })
     .await
-    .map_err(|_| (408, "HTTP header read timed out".to_string()))??;
+    {
+        Ok(res) => res?,
+        Err(_) => return Err((408, "HTTP header read timed out".to_string())),
+    };
     let Some(header_end) = header_end else {
         return Ok(None);
     };

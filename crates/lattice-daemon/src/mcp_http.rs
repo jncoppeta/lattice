@@ -4,7 +4,6 @@
 //! MCP JSON-RPC (`initialize`, `tools/list`, `tools/call`) over loopback HTTP/1.1 keep-alive
 //! directly against in-process `DaemonState` (`Storage` + `SeatMailboxHub` + `PtyManager`).
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -14,15 +13,46 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::{ClientRole, DaemonState, TransportProvenance, dispatch, session};
+use crate::{ClientRole, DaemonState, TransportProvenance, VirtualAgentRecord, dispatch, session};
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_SESSION_ENTRIES: usize = 4096;
 pub const DEFAULT_ALWAYS_ON_MCP_PORT: u16 = 3481;
 
-fn mcp_session_seat_map() -> &'static std::sync::RwLock<HashMap<String, String>> {
-    static MAP: OnceLock<std::sync::RwLock<HashMap<String, String>>> = OnceLock::new();
-    MAP.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn clean_virtual_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(32));
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            if out.len() >= 32 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        "agent".to_string()
+    } else {
+        out
+    }
+}
+
+fn bind_mcp_session_seat(state: &DaemonState, msid: &str, seat: &str) {
+    if let Ok(mut map) = state.mcp_session_seats.write() {
+        if map.len() >= MAX_MCP_SESSION_ENTRIES && !map.contains_key(msid) {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                map.remove(&evict_key);
+            }
+        }
+        map.insert(msid.to_string(), seat.to_string());
+    }
 }
 
 /// Loads or creates a stable `0600` bearer token under `<data_dir>/mcp.token` so
@@ -196,37 +226,60 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "pane_open",
-            "description": "Open a new named helper pane/tab in the current workspace running a shell or command.",
+            "description": "Open a new named helper pane/tab locally or on a connected remote machine (`machine`) running a shell or command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
                     "program": { "type": "string" },
-                    "workspace_id": { "type": "string" }
+                    "workspace_id": { "type": "string" },
+                    "machine": { "type": "string", "description": "Optional remote machine name/ID (from machines_list) to open the pane on." }
                 },
                 "required": ["name"]
             }
         }),
         json!({
-            "name": "pane_read",
-            "description": "Read screen/scrollback output from a pane by name, seat ID, or address (zero viewport scrolling).",
+            "name": "pane_run",
+            "description": "Execute a shell command inside a local or remote pane (`machine`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string" },
-                    "lines": { "type": "integer" }
+                    "command": { "type": "string" },
+                    "machine": { "type": "string" }
+                },
+                "required": ["target", "command"]
+            }
+        }),
+        json!({
+            "name": "pane_read",
+            "description": "Read screen/scrollback output from a local or remote pane by name, seat ID, or address (zero viewport scrolling).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "lines": { "type": "integer" },
+                    "machine": { "type": "string" }
                 },
                 "required": ["target"]
             }
         }),
         json!({
             "name": "pane_close",
-            "description": "Close a temporary helper pane by name, seat ID, or address.",
+            "description": "Close a temporary helper pane locally or on a remote machine by name, seat ID, or address.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "target": { "type": "string" } },
+                "properties": {
+                    "target": { "type": "string" },
+                    "machine": { "type": "string" }
+                },
                 "required": ["target"]
             }
+        }),
+        json!({
+            "name": "machines_list",
+            "description": "List the local machine and all connected remote mesh machines available for cross-machine pane execution, DAGs, queues, and messaging.",
+            "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
             "name": "orchestrator_status",
@@ -601,7 +654,8 @@ async fn handle_http_connection(
                 .or_else(|| (!seat_header.trim().is_empty()).then(|| seat_header.trim().to_string()))
                 .or_else(|| {
                     (!session_header.trim().is_empty()).then(|| {
-                        mcp_session_seat_map()
+                        state
+                            .mcp_session_seats
                             .read()
                             .ok()
                             .and_then(|m| m.get(session_header.trim()).cloned())
@@ -644,7 +698,8 @@ async fn handle_http_connection(
             .then(|| session_header.trim().to_string());
         let mut caller_seat = explicit_seat.clone().or_else(|| {
             active_mcp_session.as_deref().and_then(|sid| {
-                mcp_session_seat_map()
+                state
+                    .mcp_session_seats
                     .read()
                     .ok()
                     .and_then(|m| m.get(sid).cloned())
@@ -672,16 +727,15 @@ async fn handle_http_connection(
         // Mint an `Mcp-Session-Id` on `initialize` for Streamable-HTTP identity persistence across calls
         if method == "initialize" && active_mcp_session.is_none() {
             let new_sid = format!("mcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-            if let Some(ref seat) = caller_seat
-                && let Ok(mut map) = mcp_session_seat_map().write()
-            {
-                map.insert(new_sid.clone(), seat.clone());
+            if let Some(ref seat) = caller_seat {
+                bind_mcp_session_seat(&state, &new_sid, seat);
             }
             active_mcp_session = Some(new_sid);
         }
 
-        // Global-install fallback: if `whoami(name="...")` is called without `?seat=`, resolve
-        // a matching pane/seat or bind to the session ID so manually launched agents get full identity!
+        // Collision-free global-install identity binding: when `whoami` (or any tool) is called
+        // without `?seat=`, bind to an UNCLAIMED matching pane or mint a unique virtual agent seat
+        // so 16+ simultaneous global-install agents NEVER collide onto the focused pane!
         if method == "tools/call"
             && req["params"]["name"].as_str() == Some("whoami")
             && caller_seat.is_none()
@@ -692,25 +746,86 @@ async fn handle_http_connection(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let doc = session::load_arc(&state.data_dir);
-            let resolved = claimed
-                .and_then(|c| session::resolve_target(&doc, c).map(|r| r.seat_id))
-                .or_else(|| {
-                    // Fallback to focused pane in active workspace if single/focused
-                    doc.workspaces.first().and_then(|w| {
-                        w.tabs
-                            .get(w.active_tab)
-                            .or_else(|| w.tabs.first())
-                            .and_then(|t| t.panes.get(t.focused).or_else(|| t.panes.first()))
-                            .map(|p| p.seat_id.clone())
-                    })
-                })
-                .or_else(|| active_mcp_session.clone());
+            let default_ws_id = doc
+                .workspaces
+                .first()
+                .map(|w| w.id.clone())
+                .unwrap_or_else(|| "default".to_string());
+            let already_bound_seats: std::collections::HashSet<String> = state
+                .mcp_session_seats
+                .read()
+                .ok()
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+
+            let mut resolved_virtual_name: Option<String> = None;
+            let resolved = if let Some(c) = claimed {
+                // 1) Check if a real pane matches this claimed name AND is not bound to another session
+                if let Some(pane_hit) = session::resolve_target(&doc, c)
+                    && !already_bound_seats.contains(&pane_hit.seat_id)
+                {
+                    Some(pane_hit.seat_id)
+                } else {
+                    // 2) Check if an existing virtual agent with this exact name exists (reconnect!)
+                    let existing_virt = state.virtual_agents.read().ok().and_then(|va| {
+                        va.values()
+                            .find(|r| r.name.eq_ignore_ascii_case(c))
+                            .map(|r| r.seat_id.clone())
+                    });
+                    if let Some(ev) = existing_virt {
+                        resolved_virtual_name = Some(c.to_string());
+                        Some(ev)
+                    } else {
+                        // 3) Mint a unique virtual agent seat ID so concurrent global agents never collide!
+                        let suffix = active_mcp_session
+                            .as_deref()
+                            .and_then(|s| s.strip_prefix("mcp-"))
+                            .map(|s| &s[..s.len().min(6)])
+                            .unwrap_or("s0");
+                        let vsid = format!("vseat-{}-{suffix}", clean_virtual_slug(c));
+                        resolved_virtual_name = Some(c.to_string());
+                        Some(vsid)
+                    }
+                }
+            } else {
+                // Bare `whoami()` with no `name`: only bind focused pane if nobody else holds it
+                let focused_pane = doc.workspaces.first().and_then(|w| {
+                    w.tabs
+                        .get(w.active_tab)
+                        .or_else(|| w.tabs.first())
+                        .and_then(|t| t.panes.get(t.focused).or_else(|| t.panes.first()))
+                        .map(|p| p.seat_id.clone())
+                });
+                match focused_pane {
+                    Some(fp) if !already_bound_seats.contains(&fp) => Some(fp),
+                    _ => {
+                        let vsid = active_mcp_session
+                            .clone()
+                            .unwrap_or_else(|| format!("vseat-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                        resolved_virtual_name = Some(vsid.clone());
+                        Some(vsid)
+                    }
+                }
+            };
+
             if let Some(ref seat) = resolved {
                 caller_seat = Some(seat.clone());
-                if let Some(ref msid) = active_mcp_session
-                    && let Ok(mut map) = mcp_session_seat_map().write()
+                if let Some(ref msid) = active_mcp_session {
+                    bind_mcp_session_seat(&state, msid, seat);
+                }
+                if let Some(vname) = resolved_virtual_name
+                    && let Ok(mut va) = state.virtual_agents.write()
                 {
-                    map.insert(msid.clone(), seat.clone());
+                    va.insert(
+                        seat.clone(),
+                        VirtualAgentRecord {
+                            seat_id: seat.clone(),
+                            name: vname,
+                            mcp_session_id: active_mcp_session.clone().unwrap_or_default(),
+                            workspace_id: default_ws_id,
+                            last_seen_ms: now_epoch_ms(),
+                        },
+                    );
                 }
             }
         }
@@ -882,11 +997,24 @@ async fn handle_mcp_jsonrpc(
                 "dag_update" => ("dag.set", args.clone()),
                 "dag_batch" => ("dag.batch", args.clone()),
                 "pane_open" => (
-                    "session.tab.open",
+                    if args.get("machine").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()) {
+                        "session.pane.open"
+                    } else {
+                        "session.tab.open"
+                    },
                     json!({
                         "workspace_id": args.get("workspace_id").and_then(|v| v.as_str()).unwrap_or(""),
                         "name": args.get("name").and_then(|v| v.as_str()).unwrap_or("helper"),
                         "program": args.get("program").and_then(|v| v.as_str()).unwrap_or("sh"),
+                        "machine": args.get("machine"),
+                    }),
+                ),
+                "pane_run" => (
+                    "session.pane.run",
+                    json!({
+                        "target": args.get("target"),
+                        "command": args.get("command"),
+                        "machine": args.get("machine"),
                     }),
                 ),
                 "pane_read" => (
@@ -894,12 +1022,17 @@ async fn handle_mcp_jsonrpc(
                     json!({
                         "target": args.get("target"),
                         "lines": args.get("lines").and_then(|v| v.as_u64()).unwrap_or(80),
+                        "machine": args.get("machine"),
                     }),
                 ),
                 "pane_close" => (
                     "session.pane.close",
-                    json!({ "target": args.get("target") }),
+                    json!({
+                        "target": args.get("target"),
+                        "machine": args.get("machine"),
+                    }),
                 ),
+                "machines_list" => ("machines.list", json!({})),
                 "orchestrator_status" => ("orchestrator.status", json!({})),
                 other => {
                     return json!({

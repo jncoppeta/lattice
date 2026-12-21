@@ -695,28 +695,41 @@ async fn handle_connection<S>(mut stream: S, state: HostState)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match read_http_request(&mut stream).await {
-        Ok(Some(req)) => {
-            if req.is_websocket_upgrade() {
-                if let Err(resp) = check_security_guards(&state, &req) {
-                    let _ = resp.write_to(&mut stream).await;
+    loop {
+        match read_http_request(&mut stream).await {
+            Ok(Some(req)) => {
+                if req.is_websocket_upgrade() {
+                    if let Err(resp) = check_security_guards(&state, &req) {
+                        let _ = resp.write_to(&mut stream).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    ws::handle_ws_upgrade(stream, state, req).await;
                     return;
                 }
-                ws::handle_ws_upgrade(stream, state, req).await;
+                let wants_close = req
+                    .header("connection")
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+                let keep_alive = !wants_close;
+                let resp = route_http(&state, &req).await;
+                if resp.write_to_with_keep_alive(&mut stream, keep_alive).await.is_err()
+                    || !keep_alive
+                {
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            }
+            Ok(None) => {
+                let _ = stream.shutdown().await;
                 return;
             }
-            let resp = route_http(&state, &req).await;
-            let _ = resp.write_to(&mut stream).await;
-            let _ = stream.shutdown().await;
-        }
-        Ok(None) => {
-            let _ = stream.shutdown().await;
-        }
-        Err((code, msg)) => {
-            let _ = HttpResponse::json(code, &json!({ "error": msg }))
-                .write_to(&mut stream)
-                .await;
-            let _ = stream.shutdown().await;
+            Err((code, msg)) => {
+                let _ = HttpResponse::json(code, &json!({ "error": msg }))
+                    .write_to(&mut stream)
+                    .await;
+                let _ = stream.shutdown().await;
+                return;
+            }
         }
     }
 }

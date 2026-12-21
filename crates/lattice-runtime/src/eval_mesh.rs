@@ -978,6 +978,101 @@ async fn rpc_peer_typed(
     Ok((val, clock_offset_ms))
 }
 
+#[derive(Debug, Clone)]
+pub struct RemoteRpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+/// JSON-RPC 2.0 call to a remote Lattice peer that preserves the remote daemon's exact JSON-RPC
+/// error `code`, `message`, and `data` (e.g., `policy_key` on RBAC denials).
+pub async fn rpc_peer_passthrough(
+    peer: &PeerEndpoint,
+    method: &str,
+    params: Value,
+    timeout_ms: u64,
+) -> Result<(Value, i64), RemoteRpcError> {
+    if !is_valid_machine_slug(&peer.machine_id) {
+        return Err(RemoteRpcError {
+            code: -32602,
+            message: format!("invalid peer machine_id '{}'", peer.machine_id),
+            data: None,
+        });
+    }
+    if !is_valid_rpc_method(method) {
+        return Err(RemoteRpcError {
+            code: -32602,
+            message: format!("invalid JSON-RPC method '{method}'"),
+            data: None,
+        });
+    }
+    if peer.addr.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || peer.path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || !peer.path.starts_with('/')
+    {
+        return Err(RemoteRpcError {
+            code: -32602,
+            message: "invalid peer addr or path (CRLF/whitespace rejected)".to_string(),
+            data: None,
+        });
+    }
+
+    let rpc_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let (status_code, val, clock_offset_ms) =
+        http_json_request(&peer.addr, "POST", &peer.path, Some(&rpc_body), timeout_ms)
+            .await
+            .map_err(|(kind, msg)| RemoteRpcError {
+                code: -32004,
+                message: format!("{kind}: {msg}"),
+                data: None,
+            })?;
+
+    if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+        if let Some(obj) = err_val.as_object() {
+            return Err(RemoteRpcError {
+                code: obj.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000),
+                message: obj
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("remote RPC error")
+                    .to_string(),
+                data: obj.get("data").cloned().filter(|v| !v.is_null()),
+            });
+        }
+        return Err(RemoteRpcError {
+            code: -32000,
+            message: format!("RPC error: {err_val}"),
+            data: None,
+        });
+    }
+
+    if !(200..300).contains(&status_code) {
+        return Err(RemoteRpcError {
+            code: if status_code == 403 { -32002 } else { -32004 },
+            message: format!("HTTP {status_code}"),
+            data: None,
+        });
+    }
+
+    if let Some(result) = val.get("result") {
+        return Ok((result.clone(), clock_offset_ms));
+    }
+    if val.get("jsonrpc").is_some() {
+        return Err(RemoteRpcError {
+            code: -32603,
+            message: "malformed JSON-RPC response: missing result field".to_string(),
+            data: None,
+        });
+    }
+    Ok((val, clock_offset_ms))
+}
+
 /// Hardened JSON-RPC 2.0 client call to a remote Lattice peer over HTTP/1.1 (supporting both
 /// `Content-Length` and `Transfer-Encoding: chunked`) or strict TLS 1.3 mTLS.
 pub async fn rpc_peer(
@@ -1527,7 +1622,7 @@ pub async fn collect_multimachine_queue_overview(
 
 pub const FEDERATION_OUTBOX_QUEUE: &str = "_federation_outbox";
 const PEER_CACHE_TTL: Duration = Duration::from_secs(10);
-const FEDERATION_RPC_TIMEOUT_MS: u64 = 5_000;
+const FEDERATION_RPC_TIMEOUT_MS: u64 = 12_000;
 const FEDERATION_OUTBOX_WORKER_ID: &str = "federation-outbox";
 /// Threshold below `queue_store`'s 64 KiB metadata limit so normal inputs live in `metadata.original_input`.
 const MAX_OUTBOX_META_INPUT_BYTES: usize = 48 * 1024;
@@ -2266,6 +2361,24 @@ impl FederationClient {
             .await
             .ok_or_else(|| format!("remote peer '{target}' is offline or unknown"))?;
         let (res, _) = rpc_peer(&peer, "msg.send", payload, FEDERATION_RPC_TIMEOUT_MS).await?;
+        Ok(res)
+    }
+
+    /// Forwards an arbitrary JSON-RPC method to a connected remote peer machine, preserving the
+    /// remote daemon's exact JSON-RPC error code, message, and structured `data` (e.g. `policy_key`).
+    pub async fn rpc_remote(
+        &self,
+        target_machine: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RemoteRpcError> {
+        let target = target_machine.trim();
+        let peer = self.resolve_peer(target).await.ok_or_else(|| RemoteRpcError {
+            code: -32004,
+            message: format!("remote peer '{target}' is offline or unknown"),
+            data: Some(json!({ "machine": target })),
+        })?;
+        let (res, _) = rpc_peer_passthrough(&peer, method, params, FEDERATION_RPC_TIMEOUT_MS).await?;
         Ok(res)
     }
 }

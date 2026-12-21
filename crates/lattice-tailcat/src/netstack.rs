@@ -42,7 +42,7 @@ use crate::wireguard::{
 const TUNNEL_MTU: usize = 1280;
 const TCP_BUF_SIZE: usize = 256 * 1024;
 const MAX_CONCURRENT_PEERS: usize = 64;
-const MAX_LISTEN_BACKLOG_PER_PORT: usize = 4;
+const MAX_LISTEN_BACKLOG_PER_PORT: usize = 32;
 const MAX_ACTIVE_CONNS: usize = 256;
 const MAX_PENDING_WRITE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PKT_QUEUE: usize = 2048;

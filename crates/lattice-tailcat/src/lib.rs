@@ -433,6 +433,45 @@ pub fn version() -> String {
     "tailcat-rust/1.0.0".to_string()
 }
 
+/// Derives a deterministic, domain-separated X25519 client keypair for a specific remote
+/// Tailcat server and purpose (`"forward"` vs `"ping"`).
+///
+/// Prevents multi-node DERP eviction wars when one hub runs multiple concurrent `tailcat forward`
+/// (and `tailcat ping`) processes through the same DERP region — every target server gets its own
+/// distinct, stable `node_pub` so DERP never kicks sibling tunnels off, while `pair_once` and
+/// `peers.json` allowlists still recognize the exact same controller key across reconnects.
+fn derive_scoped_client_key(
+    base_priv: &[u8; 32],
+    server_pub: &[u8; 32],
+    purpose: &str,
+) -> ZeroizingKey32 {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"lattice-tailcat-scoped-client-v1\0");
+    ctx.update(purpose.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(base_priv);
+    ctx.update(server_pub);
+    let digest = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest.as_ref()[..32]);
+    // Standard RFC 7748 X25519 clamping
+    out[0] &= 248;
+    out[31] &= 127;
+    out[31] |= 64;
+    ZeroizingKey32(out)
+}
+
+/// Loads the effective client private key for connecting to `server_pub` with `purpose`
+/// (`"forward"` or `"ping"`). Explicit `LATTICE_TAILCAT_CLIENT_KEY` env overrides bypass scoping.
+fn load_client_key_for_peer(server_pub: &[u8; 32], purpose: &str) -> Result<ZeroizingKey32, String> {
+    if read_env_secret("LATTICE_TAILCAT_CLIENT_KEY").is_some() {
+        let (exact_priv, _) = load_or_create_client_keypair()?;
+        return Ok(exact_priv);
+    }
+    let (base_priv, _) = load_or_create_client_keypair()?;
+    Ok(derive_scoped_client_key(&base_priv.0, server_pub, purpose))
+}
+
 /// Loads or creates the persistent client Tailcat keypair (`~/.config/lattice/tailcat/client.json`).
 fn load_or_create_client_keypair() -> Result<(ZeroizingKey32, String), String> {
     if let Some(env_priv) = read_env_secret("LATTICE_TAILCAT_CLIENT_KEY") {
@@ -813,7 +852,7 @@ pub fn ping(addr: &str, until_direct: bool, timeout_ms: i64) -> Result<Value, St
     let derp_cfg = DerpConfig::load()?;
     derp_cfg.validate_effective()?;
     let ci = validate_dial_addr(addr, &derp_cfg)?;
-    let (client_priv, _) = load_or_create_client_keypair()?;
+    let client_priv = load_client_key_for_peer(&ci.server_public, "ping")?;
     let timeout = Duration::from_millis(timeout_ms.clamp(500, 60_000) as u64);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1061,7 +1100,7 @@ pub fn forward(addr: &str, bind_addr: &str, specs_csv: &str) -> Result<(), Strin
     let derp_cfg_for_sbx = derp_cfg.clone();
     let ci = validate_dial_addr(addr, &derp_cfg)?;
     let specs = parse_forward_specs_csv(specs_csv)?;
-    let (client_priv, _) = load_or_create_client_keypair()?;
+    let client_priv = load_client_key_for_peer(&ci.server_public, "forward")?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

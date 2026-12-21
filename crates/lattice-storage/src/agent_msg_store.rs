@@ -984,6 +984,83 @@ pub fn ack_agent_message(
     Ok((msg, was_pending))
 }
 
+/// Atomically acknowledges multiple agent messages for the same recipient in ONE single
+/// Fjall `db.batch().commit()`, reducing 15x WAL commits to 1 during multi-lane `msg.wait`
+/// and `msg.inbox` bursts. Returns `(acked_messages, pending_decrement_count, active_from_decrements)`.
+pub fn ack_agent_messages_batch(
+    db: &Database,
+    ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
+    msgs: Vec<QueuedAgentMessage>,
+    caller_seat_opt: Option<&str>,
+    result: Option<Value>,
+) -> Result<(Vec<QueuedAgentMessage>, Vec<(String, usize)>, Vec<(String, usize)>), StorageError> {
+    if msgs.is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let clean_result = result.filter(|v| !v.is_null());
+    if let Some(ref rv) = clean_result
+        && serde_json::to_vec(rv)?.len() > MAX_AGENT_MSG_PAYLOAD_BYTES
+    {
+        return Err(StorageError::InvalidInput(format!(
+            "agent message ack result exceeds maximum size of {MAX_AGENT_MSG_PAYLOAD_BYTES} bytes"
+        )));
+    }
+    let now = now_rfc3339();
+    let mut batch = db.batch();
+    let mut updated = Vec::with_capacity(msgs.len());
+    let mut pending_decs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut from_decs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dirty = false;
+
+    for mut msg in msgs {
+        if let Some(raw_caller) = caller_seat_opt {
+            let caller = raw_caller.trim();
+            let caller_slug = canonical_seat_slug(caller);
+            let is_recipient = !caller.is_empty()
+                && !caller.eq_ignore_ascii_case("all")
+                && (seat_id_matches(Some(&msg.to_target), caller)
+                    || (!caller_slug.is_empty() && caller_slug == msg.to_target_slug));
+            if !is_recipient {
+                updated.push(msg);
+                continue;
+            }
+        }
+        if !matches!(msg.status.as_str(), "pending" | "delivered") {
+            updated.push(msg);
+            continue;
+        }
+        let was_pending = msg.status == "pending";
+        msg.status = "acked".to_string();
+        msg.delivery_lease_expires_at_ms = None;
+        msg.result = clean_result.clone();
+        msg.acked_at = Some(now.clone());
+        msg.updated_at = now.clone();
+
+        batch.insert(ks_msgs, &msg.msg_id, serde_json::to_vec(&msg)?);
+        batch.insert(
+            ks_inbox,
+            inbox_key(&msg.to_target_slug, &msg.msg_id),
+            inbox_val_for_msg(&msg, &msg.origin_machine_id),
+        );
+        dirty = true;
+        if was_pending {
+            *pending_decs.entry(msg.to_target_slug.clone()).or_insert(0) += 1;
+        }
+        *from_decs.entry(msg.from_seat.clone()).or_insert(0) += 1;
+        updated.push(msg);
+    }
+
+    if dirty {
+        batch.commit()?;
+    }
+    Ok((
+        updated,
+        pending_decs.into_iter().collect(),
+        from_decs.into_iter().collect(),
+    ))
+}
+
 /// Records a delivery/processing failure on an active message, either requeuing with exponential
 /// backoff or marking `"failed"` when `force_fail == true` or `attempts >= max_attempts`.
 /// Returns `(updated_msg, prev_status)`.
