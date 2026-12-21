@@ -147,7 +147,7 @@ export function evaluateHarnessStatus({
 		return { state: 'idle', visibleIdle: false, message: '' }
 	}
 
-	// Codex rules (Herdr codex.toml + live Codex 0.178 UI)
+	// Codex rules (Herdr codex.toml + live Codex 0.178+ UI)
 	if (prog === 'codex') {
 		if (/↑\/↓\s+to\s+scroll/i.test(bottom8) && /q\s+to\s+quit/i.test(bottom8)) {
 			return { state: 'idle', skipUpdate: true }
@@ -162,10 +162,7 @@ export function evaluateHarnessStatus({
 		) {
 			return { state: 'blocked', kind: 'permission', message: 'Action required' }
 		}
-		if (CODEX_TITLE_SPIN_RE.test(title)) {
-			return { state: 'working', message: '' }
-		}
-		// Live elapsed timer / Working line before prompt box (excluding Reconnect failed)
+		// Check live VT screen working indicators FIRST (higher authority than sticky OSC title)
 		const bottomLines = tailNonEmpty(screenLines, 12)
 		for (const line of bottomLines) {
 			if (/reconnect failed/i.test(line)) continue
@@ -179,10 +176,17 @@ export function evaluateHarnessStatus({
 				return { state: 'working', message: '' }
 			}
 		}
-		if (title && !CODEX_TITLE_SPIN_RE.test(title) && !/action required/i.test(title)) {
+		// Explicit visible idle screen (`Worked for 3s`, `› Ask Codex to do anything`, `? for shortcuts`)
+		// overrides any stale Braille spinner left behind in OSC 0/2 title!
+		if (
+			/ask codex to do anything|\?\s+for\s+shortcuts|\bworked\s+for\s+\d+[smh]/i.test(bottom12)
+		) {
 			return { state: 'idle', visibleIdle: true, message: '' }
 		}
-		if (/ask codex to do anything|\?\s+for\s+shortcuts/i.test(bottom8)) {
+		if (CODEX_TITLE_SPIN_RE.test(title)) {
+			return { state: 'working', message: '' }
+		}
+		if (title && !CODEX_TITLE_SPIN_RE.test(title) && !/action required/i.test(title)) {
 			return { state: 'idle', visibleIdle: true, message: '' }
 		}
 		return { state: 'idle', visibleIdle: false, message: '' }
@@ -205,7 +209,6 @@ export function evaluateHarnessStatus({
 			return { state: 'blocked', kind: 'permission', message: 'Confirmation required' }
 		}
 		if (
-			CLAUDE_TITLE_SPIN_RE.test(title) ||
 			/^\s*[⏸⏵].*esc\s+to\s+interrupt/im.test(bottom12) ||
 			/\besc\s+to\s+interrupt\b/i.test(bottom12) ||
 			/^\s*[*·✢✳✶✻✽]\s+\S.*…(?:\s+\(\d+[smh]|\s*$)/m.test(bottom12) ||
@@ -220,6 +223,9 @@ export function evaluateHarnessStatus({
 			(/^\s*❯/m.test(bottom8) && !/enter\s+to\s+select|esc\s+to\s+cancel/i.test(bottom8))
 		) {
 			return { state: 'idle', visibleIdle: true, message: '' }
+		}
+		if (CLAUDE_TITLE_SPIN_RE.test(title)) {
+			return { state: 'working', message: '' }
 		}
 		return { state: 'idle', visibleIdle: false, message: '' }
 	}
@@ -418,6 +424,13 @@ export class AgentStatusTracker {
 		})
 
 		if (raw.skipUpdate) return false
+
+		// Clear stale Braille spinner OSC title once the live VT screen explicitly confirms idle
+		if (raw.state === 'idle' && raw.visibleIdle && entry.oscTitle) {
+			if (CODEX_TITLE_SPIN_RE.test(entry.oscTitle) || CLAUDE_TITLE_SPIN_RE.test(entry.oscTitle)) {
+				entry.oscTitle = ''
+			}
+		}
 
 		const prevState = entry.state
 		let nextState = raw.state

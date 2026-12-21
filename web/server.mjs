@@ -8992,7 +8992,17 @@ async function upgradeHandler(req, socket, head) {
 					})
 				}
 			},
-			onClientInput: (sid) => {
+			onClientInput: (sid, data) => {
+				// Ignore non-keystroke terminal chatter (SGR mouse motion/hover/wheel, FocusIn/Out, DA/CPR replies)
+				// so moving the mouse between a TUI pane and the sidebar never flips status or marks panes seen.
+				const raw = typeof data === 'string' ? data : ''
+				if (raw) {
+					const stripped = raw.replace(
+						/\x1b\[(?:<(?:3[2-9]|4[0-7]|6[4-7]);\d+;\d+[Mm]|[IO]|\?[\d;]*c|[\d;]*R|\?[\d;]*\$y)/g,
+						''
+					)
+					if (stripped.length === 0) return
+				}
 				noteLivePtyActivity()
 				agentStatus.markSeen(sid)
 			},

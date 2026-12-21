@@ -2462,6 +2462,20 @@ export class LatticeStore {
 			const seatId = this.scopePaneId(computerId, rawSeatId);
 			const pane = paneById.get(seatId);
 			if (!pane || !st) continue;
+			const isActivelyViewed =
+				seatId === this.activePaneId &&
+				(typeof document === 'undefined' || (!document.hidden && document.visibilityState === 'visible'));
+			if (st.state === 'done' && isActivelyViewed) {
+				if (pane.status !== 'idle') pane.status = 'idle';
+				if (pane.statusMessage !== undefined) pane.statusMessage = undefined;
+				queueMicrotask(() => this.markPaneSeen(seatId));
+				this.handleNotificationTransition(seatId, 'done', {
+					message: st.message,
+					kind: st.kind,
+					isInitialSeed
+				});
+				continue;
+			}
 			const nextStatus: Pane['status'] =
 				st.state === 'working'
 					? 'thinking'
@@ -3855,10 +3869,10 @@ export class LatticeStore {
 
 		if (wsChanged || tabChanged || paneChanged) {
 			this.schedulePresencePublish();
-			if (targetPane?.status === 'done') {
-				const seatId = targetPane.id;
-				queueMicrotask(() => this.markPaneSeen(seatId));
-			}
+		}
+		if (targetPane?.status === 'done') {
+			const seatId = targetPane.id;
+			queueMicrotask(() => this.markPaneSeen(seatId));
 		}
 	}
 

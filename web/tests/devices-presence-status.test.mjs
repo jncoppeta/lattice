@@ -125,13 +125,26 @@ test('evaluateHarnessStatus accurately detects working, blocked, and idle across
 		'idle'
 	)
 
-	// Codex working vs blocked vs idle (and Reconnect failed anti-FP)
+	// Codex working vs blocked vs idle (and Reconnect failed anti-FP + stale OSC title spinner override)
 	assert.equal(
 		evaluateHarnessStatus({
 			program: 'codex',
 			screenLines: ['• Working (4s • esc to interrupt)', '› Ask Codex to do anything']
 		}).state,
 		'working'
+	)
+	assert.equal(
+		evaluateHarnessStatus({
+			program: 'codex',
+			oscTitle: '⠋ Codex',
+			screenLines: [
+				'• Hey Jackson! What are we working on today?',
+				'Worked for 3s · 7:55 PM',
+				'› Ask Codex to do anything',
+				'GPT-6.3-Astra high · ~/Downloads'
+			]
+		}).state,
+		'idle'
 	)
 	assert.equal(
 		evaluateHarnessStatus({

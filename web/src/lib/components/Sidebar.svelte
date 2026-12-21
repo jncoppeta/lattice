@@ -821,7 +821,8 @@
 												{#each tab.panes as pane, idx (pane.id)}
 													{@const isPaneActive = isTabActive && pane.id === tab.activePaneId}
 													{@const paneTarget = `${ws.code}:${tab.code}:${pane.code}`}
-													{@const st = paneStateOf(pane.status)}
+													{@const rawSt = paneStateOf(pane.status)}
+													{@const st = isPaneActive && rawSt === 'done' ? 'idle' : rawSt}
 													{@const agentLabel = pane.name
 														? pane.name
 														: tab.panes.length > 1
@@ -839,10 +840,6 @@
 															lattice.draggingItem = null;
 														}}
 														oncontextmenu={(e) => openPaneMenu(e, ws, tab, pane, idx)}
-														onpointerdown={(e) => {
-															if (e.button !== 0 || e.pointerType === 'touch' || isRowActionTarget(e.target)) return;
-															activatePaneRow(ws.id, tab.id, pane.id, false);
-														}}
 														onclick={(e) => {
 															if (isRowActionTarget(e.target)) return;
 															activatePaneRow(ws.id, tab.id, pane.id, true);
