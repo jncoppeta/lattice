@@ -1849,7 +1849,8 @@ export function handleRawPtyWs(
 
 	activePtyWsClients += 1
 
-	// Reap dead/sleeping browser sockets so a disconnected phone/tab never clamps live viewers
+	// Keep proxies alive every 25s and tolerate 1 throttled ping before reaping after 2 missed pongs (50s)
+	client.missedPings = 0
 	client.pingTimer = setInterval(() => {
 		if (client.closed || socket.destroyed) {
 			client.shutdown()
@@ -1860,8 +1861,13 @@ export function handleRawPtyWs(
 			return
 		}
 		if (!client.alive) {
-			client.shutdown()
-			return
+			client.missedPings += 1
+			if (client.missedPings >= 2) {
+				client.shutdown()
+				return
+			}
+		} else {
+			client.missedPings = 0
 		}
 		client.alive = false
 		try {
@@ -1869,7 +1875,7 @@ export function handleRawPtyWs(
 		} catch {
 			client.shutdown()
 		}
-	}, 20000)
+	}, 25000)
 	client.pingTimer.unref?.()
 
 	hub.clients.add(client)
@@ -1979,6 +1985,7 @@ export function handleRawPtyWs(
 		}
 		for (const frame of frames) {
 			client.alive = true
+			client.missedPings = 0
 			if (frame.opcode === 0x8) {
 				client.shutdown()
 				return
@@ -2248,6 +2255,7 @@ export function handleScreenStateWs(
 		sendViewDeniedAndClose(socket, shutdown)
 	}
 
+	let missedPings = 0
 	const pingTimer = setInterval(() => {
 		if (closed || socket.destroyed) {
 			shutdown()
@@ -2258,8 +2266,13 @@ export function handleScreenStateWs(
 			return
 		}
 		if (!alive) {
-			shutdown()
-			return
+			missedPings += 1
+			if (missedPings >= 2) {
+				shutdown()
+				return
+			}
+		} else {
+			missedPings = 0
 		}
 		alive = false
 		try {
@@ -2267,7 +2280,7 @@ export function handleScreenStateWs(
 		} catch {
 			shutdown()
 		}
-	}, 20_000)
+	}, 25_000)
 	pingTimer.unref?.()
 
 	let unsubRevoke = null
@@ -2377,6 +2390,7 @@ export function handleScreenStateWs(
 		}
 		for (const frame of frames) {
 			alive = true
+			missedPings = 0
 			if (frame.opcode === 0x8) {
 				shutdown()
 				return

@@ -1004,6 +1004,35 @@ func lattice_tc_serve(keyPathC *C.char, regenerate C.int32_t, portsCSVC *C.char,
 		"ports":      ports,
 	})
 
+	// Sleep/wake & network-change DERP recovery watchdog:
+	// On macOS/Linux laptops that sleep for hours and wake up, half-open TCP
+	// sockets to the DERP relay leave the server deaf ("peer offline") even
+	// though the process is still alive. Detect wall-clock jumps (>15s over a
+	// 5s tick) and SIGUSR1 wake signals, immediately resetting DERP + UDP!
+	go func() {
+		wakeCh, stopWake := registerWakeSignal()
+		defer stopWake()
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		lastWall := time.Now().Round(0)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wakeCh:
+				lastWall = time.Now().Round(0)
+				srv.ReconnectOnWake()
+			case <-ticker.C:
+				nowWall := time.Now().Round(0)
+				wallDelta := nowWall.Sub(lastWall)
+				lastWall = nowWall
+				if wallDelta > 15*time.Second || wallDelta < -15*time.Second {
+					srv.ReconnectOnWake()
+				}
+			}
+		}
+	}()
+
 	<-ctx.Done()
 	for _, ln := range listeners {
 		_ = ln.Close()

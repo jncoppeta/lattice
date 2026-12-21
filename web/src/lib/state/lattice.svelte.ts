@@ -1195,6 +1195,90 @@ export class LatticeStore {
 		return Boolean(this.remotePresenceClients.get(computerId)?.isOpen);
 	}
 
+	private resumeWakeCleanup: (() => void) | null = null;
+	private resumeLastHiddenAt = 0;
+	private resumeLastSyncAt = 0;
+
+	/**
+	 * Ovis-inspired browser resume & OS sleep/wake coordinator:
+	 * when the user returns to the tab after minutes/hours away or after laptop sleep,
+	 * immediately wake local + remote presence WebSockets, re-sync machine states,
+	 * and refresh live sessions so zero manual page reload is ever needed.
+	 */
+	private setupResumeWakeCoordinator() {
+		if (typeof window === 'undefined' || this.resumeWakeCleanup) return;
+		const WAKE_JUMP_MS = 12_000;
+		const AWAY_RESYNC_MS = 6_000;
+		const MIN_SYNC_GAP_MS = 2_000;
+		let lastTickAt = Date.now();
+
+		const triggerResume = (reason: 'visibility' | 'pageshow' | 'online' | 'wake-jump', forceRefresh: boolean) => {
+			if (this.pairingRequired || !this.bootstrapped) return;
+			const now = Date.now();
+			const throttled = now - this.resumeLastSyncAt < MIN_SYNC_GAP_MS;
+			if (!throttled) this.resumeLastSyncAt = now;
+
+			// 1. Immediately wake local and all connected remote presence sockets
+			this.presenceClient?.wake(true);
+			for (const client of this.remotePresenceClients.values()) {
+				client.wake(true);
+			}
+
+			// 2. Refresh machine catalog & sessions silently when returning from sleep/away/offline
+			if (forceRefresh && !throttled) {
+				void this.loadComputers().then(() => {
+					this.syncRemoteMachines();
+					void this.refreshMachine('local', { silent: true });
+					for (const comp of this.computers) {
+						if (!comp.isLocal && comp.status === 'connected' && comp.wsOk !== false) {
+							void this.refreshMachine(comp.id, { silent: true });
+						}
+					}
+					void this.refreshActiveHostMetrics(true);
+				});
+			} else if (reason === 'visibility' && !this.presenceClient?.isOpen && !throttled) {
+				void this.refreshMachine('local', { silent: true });
+			}
+		};
+
+		const onVisibility = () => {
+			if (document.visibilityState !== 'visible') {
+				this.resumeLastHiddenAt = Date.now();
+				return;
+			}
+			const awayMs = this.resumeLastHiddenAt > 0 ? Date.now() - this.resumeLastHiddenAt : 0;
+			this.resumeLastHiddenAt = 0;
+			triggerResume('visibility', awayMs >= AWAY_RESYNC_MS);
+		};
+		const onPageShow = (ev: PageTransitionEvent) => {
+			if (ev.persisted || document.visibilityState === 'visible') {
+				triggerResume('pageshow', Boolean(ev.persisted));
+			}
+		};
+		const onOnline = () => {
+			triggerResume('online', true);
+		};
+
+		const tickTimer = setInterval(() => {
+			const now = Date.now();
+			const elapsed = now - lastTickAt;
+			lastTickAt = now;
+			if (elapsed > WAKE_JUMP_MS) {
+				triggerResume('wake-jump', true);
+			}
+		}, 5_000);
+
+		document.addEventListener('visibilitychange', onVisibility);
+		window.addEventListener('pageshow', onPageShow);
+		window.addEventListener('online', onOnline);
+		this.resumeWakeCleanup = () => {
+			clearInterval(tickTimer);
+			document.removeEventListener('visibilitychange', onVisibility);
+			window.removeEventListener('pageshow', onPageShow);
+			window.removeEventListener('online', onOnline);
+		};
+	}
+
 	private ensureFallbackRefreshLoop() {
 		// Zero-polling push drives all live updates via /ws/presence (`session_snapshot`).
 		// Only poll as a degraded-WS fallback if a presence WebSocket is offline.
@@ -1260,6 +1344,10 @@ export class LatticeStore {
 		if (this.refreshInterval) {
 			clearInterval(this.refreshInterval);
 			this.refreshInterval = null;
+		}
+		if (this.resumeWakeCleanup) {
+			this.resumeWakeCleanup();
+			this.resumeWakeCleanup = null;
 		}
 		this.workspaces = [blankWorkspace()];
 		this.activeWorkspaceId = 'pending';
@@ -1393,6 +1481,7 @@ export class LatticeStore {
 			this.syncRemoteMachines();
 		}, 450);
 		this.ensureFallbackRefreshLoop();
+		this.setupResumeWakeCoordinator();
 	}
 
 	async checkAuth(): Promise<AuthMeState | null> {

@@ -36,8 +36,9 @@ export const CONNECT_TIMEOUT_BASE_MS = 8_000;
 export const CONNECT_TIMEOUT_MAX_MS = 24_000;
 export const IDLE_PROBE_MS = 20_000;
 export const IDLE_CHECK_MS = 5_000;
-export const PROBE_TIMEOUT_BASE_MS = 4_500;
-export const PROBE_TIMEOUT_MAX_MS = 14_000;
+export const WAKE_JUMP_MS = 12_000;
+export const PROBE_TIMEOUT_BASE_MS = 2_500;
+export const PROBE_TIMEOUT_MAX_MS = 10_000;
 export const PROBE_OVERDUE_MS = 2_000;
 
 /**
@@ -101,6 +102,9 @@ export class ResilientWebSocket {
 	private probeAttempt = 0;
 	private probeDeadlineAt = 0;
 	private lastProbeAt = 0;
+	private lastIdleTickAt = 0;
+	private connectStartedAt = 0;
+	private permanentStopped = false;
 
 	private connectTimer: ReturnType<typeof setTimeout> | null = null;
 	private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -199,6 +203,7 @@ export class ResilientWebSocket {
 			return;
 		}
 		this.ws = sock;
+		this.connectStartedAt = Date.now();
 
 		const connectTimeoutMs = Math.min(
 			CONNECT_TIMEOUT_MAX_MS,
@@ -302,6 +307,9 @@ export class ResilientWebSocket {
 		this.openedAt = 0;
 
 		const permanent = this.disposed || this.pageLeft || this.permanentCodes.has(code);
+		if (this.permanentCodes.has(code)) {
+			this.permanentStopped = true;
+		}
 		if (!this.lostAt && !permanent) {
 			this.lostAt = Date.now();
 		}
@@ -338,14 +346,15 @@ export class ResilientWebSocket {
 
 	/** Trigger an immediate probe (if open) or cancel backoff and reconnect from step 0. */
 	wake(resetBackoff = true) {
-		if (this.disposed || this.pageLeft) return;
+		if (this.disposed || this.pageLeft || this.permanentStopped) return;
 		if (this.ws && this.ws.readyState === 1) {
 			this.startProbe();
 			return;
 		}
 		if (this.ws && this.ws.readyState === 0) {
-			// Still CONNECTING: if already stalled > 4s, restart cleanly
-			if (this.lostAt && Date.now() - this.lostAt > 4_000) {
+			// Still CONNECTING: if already stalled > 3s (initial or reconnect), restart cleanly
+			const since = this.connectStartedAt || this.lostAt || 0;
+			if (since > 0 && Date.now() - since > 3_000) {
 				this.forceDrop(this.ws, 1006, 'stale handshake on wake');
 			}
 			return;
@@ -358,6 +367,7 @@ export class ResilientWebSocket {
 	retryNow() {
 		if (this.disposed) return;
 		this.pageLeft = false;
+		this.permanentStopped = false;
 		this.attempts = 0;
 		this.consecutiveConnectTimeouts = 0;
 		this.consecutiveProbeDrops = 0;
@@ -376,14 +386,26 @@ export class ResilientWebSocket {
 			this.pauseProbe();
 			return;
 		}
+		// Recover from browsers that restore a page via visibilitychange without firing pageshow
+		if (this.pageLeft) {
+			this.pageLeft = false;
+		}
+		if (this.permanentStopped) return;
 		const now = Date.now();
-		if (this.state === 'reconnecting' || this.state === 'offline') {
+		if (
+			this.state === 'reconnecting' ||
+			this.state === 'offline' ||
+			!this.ws ||
+			this.ws.readyState === 2 ||
+			this.ws.readyState === 3
+		) {
+			this.wake(true);
+		} else if (this.ws.readyState === 0) {
 			this.wake(true);
 		} else if (
-			this.ws &&
 			this.ws.readyState === 1 &&
-			now - this.lastRxAt >= IDLE_PROBE_MS &&
-			now - this.lastProbeAt >= 10_000
+			now - this.lastRxAt >= 12_000 &&
+			now - this.lastProbeAt >= 5_000
 		) {
 			this.startProbe();
 		}
@@ -391,11 +413,22 @@ export class ResilientWebSocket {
 
 	private startIdleWatch() {
 		if (this.idleTimer) clearInterval(this.idleTimer);
+		this.lastIdleTickAt = Date.now();
 		this.idleTimer = setInterval(() => {
-			if (this.disposed || !this.ws || this.ws.readyState !== 1) return;
+			const now = Date.now();
+			const elapsed = this.lastIdleTickAt > 0 ? now - this.lastIdleTickAt : 0;
+			this.lastIdleTickAt = now;
+			if (this.disposed || this.permanentStopped) return;
+			// Wall-clock sleep/wake jump detector: catches OS sleep even when window stayed visible!
+			if (elapsed > WAKE_JUMP_MS) {
+				if (this.pageLeft) this.pageLeft = false;
+				this.wake(true);
+				return;
+			}
+			if (!this.ws || this.ws.readyState !== 1) return;
 			if (!this.isVisible()) return;
 			if (this.state === 'probing') return;
-			if (Date.now() - this.lastRxAt >= IDLE_PROBE_MS) {
+			if (now - this.lastRxAt >= IDLE_PROBE_MS) {
 				this.startProbe();
 			}
 		}, IDLE_CHECK_MS);
@@ -495,21 +528,27 @@ export class ResilientWebSocket {
 			this.teardownSocket();
 		};
 		const onPageShow = () => {
-			if (!this.pageLeft) return;
 			this.pageLeft = false;
 			this.wake(true);
+		};
+		const onFocus = () => {
+			if (document.visibilityState === 'visible') {
+				this.notifyVisibility(true);
+			}
 		};
 
 		window.addEventListener('online', onOnline);
 		window.addEventListener('offline', onOffline);
 		window.addEventListener('pagehide', onPageHide);
 		window.addEventListener('pageshow', onPageShow);
+		window.addEventListener('focus', onFocus);
 		document.addEventListener('visibilitychange', onVisibility);
 		this.cleanupListeners = () => {
 			window.removeEventListener('online', onOnline);
 			window.removeEventListener('offline', onOffline);
 			window.removeEventListener('pagehide', onPageHide);
 			window.removeEventListener('pageshow', onPageShow);
+			window.removeEventListener('focus', onFocus);
 			document.removeEventListener('visibilitychange', onVisibility);
 		};
 	}

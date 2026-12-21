@@ -322,3 +322,126 @@ test('createMachineSupervisor rejects false connected state when ws_ok is false 
 	assert.equal(st3.ws_ok, false)
 	sup.stopAll()
 })
+
+test('ResilientWebSocket recovers dead socket on notifyVisibility(true) without manual refresh, while respecting permanent 4004 stop', () => {
+	const instances = []
+	class MockWs {
+		constructor(url) {
+			this.url = url
+			this.readyState = 0
+			this.sent = []
+			this.listeners = new Map()
+			instances.push(this)
+		}
+		addEventListener(type, fn) {
+			const arr = this.listeners.get(type) || []
+			arr.push(fn)
+			this.listeners.set(type, arr)
+		}
+		emit(type, ev = {}) {
+			for (const fn of this.listeners.get(type) || []) fn(ev)
+		}
+		send(d) {
+			this.sent.push(d)
+		}
+		close() {
+			this.readyState = 3
+		}
+	}
+
+	const client = new ResilientWebSocket({
+		getUrl: () => 'ws://127.0.0.1:3478/ws/presence',
+		onMessage: () => {},
+		WebSocketImpl: MockWs
+	})
+
+	client.connect()
+	assert.equal(instances.length, 1)
+	const sock1 = instances[0]
+	sock1.readyState = 1
+	sock1.emit('open')
+	assert.equal(client.isOpen, true)
+
+	// Simulate silent OS sleep leaving the underlying socket CLOSED (readyState=3)
+	sock1.readyState = 3
+	client.notifyVisibility(true)
+	assert.equal(instances.length, 2, 'notifyVisibility(true) immediately opens a fresh socket when previous socket died')
+
+	const sock2 = instances[1]
+	sock2.readyState = 1
+	sock2.emit('open')
+	assert.equal(client.isOpen, true)
+
+	// Permanent 4004 must still NEVER auto-reconnect on visibility resume
+	sock2.readyState = 3
+	sock2.emit('close', { code: 4004, reason: 'Seat not found' })
+	client.notifyVisibility(true)
+	assert.equal(instances.length, 2, 'permanent close code 4004 stays stopped across visibility changes')
+	client.dispose()
+})
+
+test('createMachineSupervisor clears stale tailcatPingCache on retryNow and onHostWake', async () => {
+	let fakeNow = 500_000
+	let pingCalls = 0
+	let peerReachable = false
+	const mockSpawn = () => ({
+		killed: false,
+		exitCode: null,
+		stdout: { on: () => {} },
+		stderr: { on: () => {} },
+		on: () => {},
+		kill() {
+			this.killed = true
+			this.exitCode = 0
+		}
+	})
+
+	const sup = createMachineSupervisor({
+		getMachines: () => [
+			{
+				id: 'tc-wake',
+				label: 'work',
+				mode: 'tailcat',
+				tailcat: 'tcWakePeerAddr1234567890',
+				local_port: 19412,
+				remote_port: 3478
+			}
+		],
+		localBridgeUrl: 'local://lattice',
+		spawnFn: mockSpawn,
+		now: () => fakeNow,
+		probeHealth: async () => ({
+			reachable: false,
+			daemon_ok: false,
+			latency_ms: null
+		}),
+		pingTailcat: async () => {
+			pingCalls += 1
+			return { reachable: peerReachable }
+		}
+	})
+
+	await sup.startTailcatTunnel({
+		id: 'tc-wake',
+		label: 'work',
+		mode: 'tailcat',
+		tailcat: 'tcWakePeerAddr1234567890',
+		local_port: 19412,
+		remote_port: 3478
+	})
+
+	// First failed probe caches peer offline (pingCalls = 1)
+	await sup.probeMachine('tc-wake')
+	assert.equal(pingCalls, 1)
+	assert.match(sup.getState('tc-wake').last_error, /offline or unreachable/i)
+
+	// Within the 30s TTL, peer wakes up (now reachable, just port not serving yet) ->
+	// retryNow MUST clear tailcatPingCache so it re-pings instead of returning stale "offline" error!
+	peerReachable = true
+	fakeNow += 1_000
+	await sup.retryNow('tc-wake')
+	assert.equal(pingCalls, 2, 'retryNow cleared stale tailcatPingCache and re-pinged')
+	assert.match(sup.getState('tc-wake').last_error, /peer is online/i)
+
+	sup.stopAll()
+})

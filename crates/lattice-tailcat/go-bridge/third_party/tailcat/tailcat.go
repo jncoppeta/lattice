@@ -961,6 +961,24 @@ func (s *Server) Close() error {
 	return s.lb.Close()
 }
 
+// ReconnectOnWake tears down stale DERP TCP sockets and UDP bindings after OS
+// sleep/wake or network roaming, rebinds magicsock immediately, triggers a fresh
+// STUN/DERP check, and re-advertises updated endpoints to connected peers.
+func (s *Server) ReconnectOnWake() {
+	if s == nil || s.lb == nil {
+		return
+	}
+	mc := s.lb.sys.MagicSock.Get()
+	if mc == nil {
+		return
+	}
+	mc.SetNetworkUp(false)
+	mc.SetNetworkUp(true)
+	mc.Rebind()
+	mc.ReSTUN("wake")
+	go s.lb.advertiseEndpoints()
+}
+
 // DrainTCP waits until every TCP connection in the server's netstack
 // has fully closed, meaning the peer has acknowledged all sent data
 // and the final FIN. It returns nil once drained, or ctx's error.

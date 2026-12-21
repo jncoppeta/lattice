@@ -706,6 +706,8 @@ export function createMachineSupervisor({
 		rt.lastManualRetryAt = t
 		rt.attempts = 0
 		clearRetryTimer(rt)
+		const addrKey = String(cfg.tailcat || cfg.endpoint || '').trim()
+		if (addrKey) tailcatPingCache.delete(addrKey)
 		if (cfg.mode === 'ssh' || cfg.mode === 'tailcat') {
 			const started = await startTunnel(cfg)
 			if (started) {
@@ -753,6 +755,7 @@ export function createMachineSupervisor({
 	}
 
 	function onHostWake() {
+		tailcatPingCache.clear()
 		for (const rt of runtimes.values()) {
 			rt.attempts = 0
 			clearRetryTimer(rt)

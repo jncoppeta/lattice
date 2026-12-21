@@ -45,6 +45,12 @@ tooling removed) with four Lattice patches:
    and loopback addresses from `CallMeMaybe` advertisements so peers never probe
    private LAN subnets (prevents macOS Sequoia+ "Allow to find devices on local
    networks" prompts and eliminates wasted probes to Docker bridges).
+9. `Server.ReconnectOnWake()` in `tailcat.go` + wall-clock sleep/wake &
+   `SIGUSR1` watchdog in `main.go`: detects OS sleep/wake jumps (`>15s`) and
+   explicit wake signals on `tailcat serve`, resets dead/half-open DERP TCP
+   sockets via `SetNetworkUp(false/true)` + `Rebind()` + `ReSTUN("wake")`, and
+   re-advertises endpoints so sleeping laptops/Macs recover reachability
+   immediately instead of remaining silently deaf.
 
 Drop this copy and the `replace` in `../go.mod` if upstream adds an equivalent
 option.
