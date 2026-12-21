@@ -42,8 +42,6 @@ const MAX_QUEUE_LOOP_DEPTH: u32 = 8;
 const MAX_SELF_LOOP_REENTRIES: usize = 3;
 const MAX_LOOP_ACTION_FANOUT: usize = 16;
 const MSG_DELIVERY_BATCH_LIMIT: usize = 100;
-const MSG_DELIVERY_SCAN_PAGE_SIZE: usize = 1_000;
-const MSG_DELIVERY_MAX_SCAN_PAGES: usize = 50;
 const DEFAULT_QUEUE_LEASE_MS: u64 = 30_000;
 const MIN_ADAPTER_POLL_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_ADAPTER_POLL_INTERVAL_MS: u64 = 60_000;
@@ -3985,47 +3983,16 @@ fn is_cross_run_adapter_message(st: &Storage, from_seat: &str, to_target: &str) 
 }
 
 async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize {
-    let now_ms = now_epoch_ms();
-    // Scan pending messages across pages and skip delayed/expired rows BEFORE applying the
-    // batch limit so a backlog of delayed messages can NEVER starve ready messages!
-    let ready: Vec<QueuedAgentMessage> = {
-        let st = ctx.store.lock().unwrap();
-        let mut due: Vec<QueuedAgentMessage> = Vec::new();
-        let mut offset = 0usize;
-        for _ in 0..MSG_DELIVERY_MAX_SCAN_PAGES {
-            match st.list_agent_messages(
-                None,
-                None,
-                None,
-                Some("pending"),
-                offset,
-                MSG_DELIVERY_SCAN_PAGE_SIZE,
-            ) {
-                Ok((rows, total)) => {
-                    let page_len = rows.len();
-                    for m in rows {
-                        if m.next_attempt_at_ms <= now_ms
-                            && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
-                        {
-                            due.push(m);
-                        }
-                    }
-                    offset = offset.saturating_add(page_len);
-                    if page_len == 0 || offset >= total {
-                        break;
-                    }
-                }
-                Err(_) => return 0,
-            }
-        }
-        due.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
-                .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
-                .then_with(|| a.msg_id.cmp(&b.msg_id))
-        });
-        due.truncate(MSG_DELIVERY_BATCH_LIMIT);
-        due
+    // Lock-free MVCC single-pass scan over pumpable (`P:`) messages ONLY — skips all terminal
+    // (`A:`/`F:`/`E:`) and local mailbox-only (`L:`) entries without holding `Mutex<Storage>`!
+    let st_read = { ctx.store.lock().unwrap().concurrent_handle() };
+    let ready: Vec<QueuedAgentMessage> = match tokio::task::spawn_blocking(move || {
+        st_read.poll_pumpable_pending_agent_messages(MSG_DELIVERY_BATCH_LIMIT)
+    })
+    .await
+    {
+        Ok(Ok(rows)) => rows,
+        _ => return 0,
     };
 
     let mut delivered_count = 0usize;

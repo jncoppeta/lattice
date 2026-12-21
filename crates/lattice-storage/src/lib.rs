@@ -419,6 +419,7 @@ struct StorageGuard {
     settings_cache: Mutex<Option<CachedSettings>>,
     unacked_outbox_count: AtomicI64,
     pending_agent_msg_counts: Arc<std::sync::RwLock<HashMap<String, usize>>>,
+    active_sent_agent_msg_counts: Arc<std::sync::RwLock<HashMap<String, usize>>>,
 }
 
 static OPEN_STORES: OnceLock<Mutex<HashMap<PathBuf, Weak<StorageGuard>>>> = OnceLock::new();
@@ -693,11 +694,9 @@ impl Storage {
             batch.commit()?;
         }
 
-        let seeded_pending_counts = agent_msg_store::scan_pending_counts_by_slug(
-            &agent_messages,
-            &agent_messages_inbox,
-        )
-        .unwrap_or_default();
+        let (seeded_pending_counts, seeded_active_sent_counts) =
+            agent_msg_store::scan_active_msg_counts(&agent_messages, &agent_messages_inbox)
+                .unwrap_or_default();
         let guard = Arc::new(StorageGuard {
             db,
             meta,
@@ -749,6 +748,9 @@ impl Storage {
             settings_cache: Mutex::new(None),
             unacked_outbox_count: AtomicI64::new(-1),
             pending_agent_msg_counts: Arc::new(std::sync::RwLock::new(seeded_pending_counts)),
+            active_sent_agent_msg_counts: Arc::new(std::sync::RwLock::new(
+                seeded_active_sent_counts,
+            )),
         });
         reg.insert(canon_key, Arc::downgrade(&guard));
 
@@ -4766,6 +4768,39 @@ impl Storage {
         }
     }
 
+    fn adjust_active_sent_count(&self, from_seat: &str, delta: isize) {
+        let slug = queue_store::canonical_seat_slug(from_seat);
+        if slug.is_empty() || delta == 0 {
+            return;
+        }
+        if let Ok(mut map) = self._guard.active_sent_agent_msg_counts.write() {
+            if delta > 0 {
+                *map.entry(slug).or_insert(0) += delta as usize;
+            } else {
+                let dec = (-delta) as usize;
+                if let Some(v) = map.get_mut(&slug) {
+                    *v = v.saturating_sub(dec);
+                    if *v == 0 {
+                        map.remove(&slug);
+                    }
+                }
+            }
+        }
+    }
+
+    fn resync_agent_msg_counts(&self) {
+        if let Ok((pending_map, active_sent_map)) =
+            agent_msg_store::scan_active_msg_counts(&self.agent_messages, &self.agent_messages_inbox)
+        {
+            if let Ok(mut pm) = self._guard.pending_agent_msg_counts.write() {
+                *pm = pending_map;
+            }
+            if let Ok(mut am) = self._guard.active_sent_agent_msg_counts.write() {
+                *am = active_sent_map;
+            }
+        }
+    }
+
     pub fn enqueue_agent_message(
         &mut self,
         input: &AgentMessageEnqueueInput,
@@ -4781,7 +4816,31 @@ impl Storage {
         remote_origin: bool,
     ) -> Result<(QueuedAgentMessage, bool), StorageError> {
         let mid = self.local_machine_id();
-        let (msg, deduped) = agent_msg_store::enqueue_agent_message_with_origin(
+        let cached_from_count = if enforce_seat_limit {
+            let from_slug = queue_store::canonical_seat_slug(&input.from_seat);
+            let mut c = self
+                ._guard
+                .active_sent_agent_msg_counts
+                .read()
+                .ok()
+                .and_then(|m| m.get(&from_slug).copied())
+                .unwrap_or(0);
+            // If cached count hits the cap, resync once to purge any newly expired messages before rejecting!
+            if c >= agent_msg_store::MAX_ACTIVE_AGENT_MESSAGES_PER_SEAT {
+                self.resync_agent_msg_counts();
+                c = self
+                    ._guard
+                    .active_sent_agent_msg_counts
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&from_slug).copied())
+                    .unwrap_or(0);
+            }
+            Some(c)
+        } else {
+            None
+        };
+        let (msg, deduped) = agent_msg_store::enqueue_agent_message_with_origin_and_quota(
             &self.db,
             &self.agent_messages,
             &self.agent_messages_inbox,
@@ -4790,9 +4849,11 @@ impl Storage {
             input,
             enforce_seat_limit,
             remote_origin,
+            cached_from_count,
         )?;
         if !deduped && msg.status == "pending" {
             self.adjust_pending_agent_msg_count(&msg.to_target_slug, 1);
+            self.adjust_active_sent_count(&msg.from_seat, 1);
         }
         Ok((msg, deduped))
     }
@@ -4814,6 +4875,17 @@ impl Storage {
         )
     }
 
+    pub fn poll_pumpable_pending_agent_messages(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<QueuedAgentMessage>, StorageError> {
+        agent_msg_store::poll_pumpable_pending_messages(
+            &self.agent_messages,
+            &self.agent_messages_inbox,
+            limit,
+        )
+    }
+
     pub fn list_agent_inbox_messages(
         &self,
         recipient: &str,
@@ -4829,8 +4901,7 @@ impl Storage {
             limit,
         )?;
         if expired_count > 0 {
-            let slug = queue_store::canonical_seat_slug(recipient);
-            self.adjust_pending_agent_msg_count(&slug, -(expired_count as isize));
+            self.resync_agent_msg_counts();
         }
         Ok(rows)
     }
@@ -4907,6 +4978,7 @@ impl Storage {
         if was_pending {
             self.adjust_pending_agent_msg_count(&msg.to_target_slug, -1);
         }
+        self.adjust_active_sent_count(&msg.from_seat, -1);
         Ok(msg)
     }
 
@@ -4929,6 +5001,9 @@ impl Storage {
         } else if prev_status != "pending" && msg.status == "pending" {
             self.adjust_pending_agent_msg_count(&msg.to_target_slug, 1);
         }
+        if matches!(msg.status.as_str(), "failed" | "expired") {
+            self.adjust_active_sent_count(&msg.from_seat, -1);
+        }
         Ok(msg)
     }
 
@@ -4942,13 +5017,7 @@ impl Storage {
             &self.agent_messages_by_corr,
         )?;
         if report.expired > 0 || report.reclaimed_leases > 0 || report.pruned_terminal > 0 {
-            if let Ok(fresh) = agent_msg_store::scan_pending_counts_by_slug(
-                &self.agent_messages,
-                &self.agent_messages_inbox,
-            ) && let Ok(mut map) = self._guard.pending_agent_msg_counts.write()
-            {
-                *map = fresh;
-            }
+            self.resync_agent_msg_counts();
         }
         Ok(report)
     }

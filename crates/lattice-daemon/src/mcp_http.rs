@@ -4,6 +4,7 @@
 //! MCP JSON-RPC (`initialize`, `tools/list`, `tools/call`) over loopback HTTP/1.1 keep-alive
 //! directly against in-process `DaemonState` (`Storage` + `SeatMailboxHub` + `PtyManager`).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -13,10 +14,40 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::{ClientRole, DaemonState, TransportProvenance, dispatch};
+use crate::{ClientRole, DaemonState, TransportProvenance, dispatch, session};
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_ALWAYS_ON_MCP_PORT: u16 = 3481;
+
+fn mcp_session_seat_map() -> &'static std::sync::RwLock<HashMap<String, String>> {
+    static MAP: OnceLock<std::sync::RwLock<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+/// Loads or creates a stable `0600` bearer token under `<data_dir>/mcp.token` so
+/// `lattice mcp install --all` configs survive daemon restarts and upgrades cleanly.
+pub fn load_or_create_persistent_mcp_token(data_dir: &Path) -> String {
+    let tok_path = data_dir.join("mcp.token");
+    if let Ok(raw) = std::fs::read_to_string(&tok_path) {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 32
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return trimmed.to_string();
+        }
+    }
+    let fresh = format!(
+        "ltmcp_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let _ = lattice_core::platform::ensure_private_dir(data_dir);
+    let _ = lattice_core::platform::write_private_atomic(&tok_path, fresh.as_bytes());
+    fresh
+}
 
 pub struct AlwaysOnMcpHandle {
     pub port: u16,
@@ -206,18 +237,19 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
     tools
 }
 
-/// Spawns the always-on loopback Streamable-HTTP MCP listener on `127.0.0.1:0` (or `LATTICE_MCP_PORT`)
-/// and writes `<runtime_dir>/mcp.json` (`0600`).
+/// Spawns the always-on loopback Streamable-HTTP MCP listener on `LATTICE_MCP_PORT` (default
+/// stable port `3481`, falling back to `:0` if occupied) with a persistent `<data_dir>/mcp.token`
+/// so `lattice mcp install --all` survives daemon restarts cleanly.
 pub fn spawn_always_on_mcp_http(
     state: DaemonState,
     runtime_dir: &Path,
-    token: String,
+    fallback_control_token: String,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<AlwaysOnMcpHandle, String> {
     let preferred_port = std::env::var("LATTICE_MCP_PORT")
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(0);
+        .unwrap_or(DEFAULT_ALWAYS_ON_MCP_PORT);
     let std_listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], preferred_port)))
         .or_else(|_| std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))))
         .map_err(|e| format!("bind always-on MCP HTTP listener: {e}"))?;
@@ -229,6 +261,7 @@ pub fn spawn_always_on_mcp_http(
         .map_err(|e| format!("local_addr MCP HTTP listener: {e}"))?
         .port();
     let url = format!("http://127.0.0.1:{port}/mcp");
+    let token = load_or_create_persistent_mcp_token(&state.data_dir);
 
     let manifest = json!({
         "version": 1,
@@ -236,6 +269,9 @@ pub fn spawn_always_on_mcp_http(
         "protocol_version": "2024-11-05",
         "bind": "127.0.0.1",
         "port": port,
+        "default_port": DEFAULT_ALWAYS_ON_MCP_PORT,
+        "persistent_token": true,
+        "sse_push": true,
         "url": url,
         "health_url": format!("http://127.0.0.1:{port}/mcp/health"),
         "token": token,
@@ -247,6 +283,7 @@ pub fn spawn_always_on_mcp_http(
         .map_err(|e| format!("write mcp.json: {e}"))?;
 
     let token_arc = Arc::new(token.clone());
+    let fallback_arc = Arc::new(fallback_control_token);
     let task = tokio::spawn(async move {
         let Ok(listener) = TcpListener::from_std(std_listener) else {
             return;
@@ -265,8 +302,10 @@ pub fn spawn_always_on_mcp_http(
                     let _ = stream.set_nodelay(true);
                     let st = state.clone();
                     let tok = token_arc.clone();
+                    let fb = fallback_arc.clone();
+                    let srx = shutdown_rx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_http_connection(stream, st, tok).await;
+                        let _ = handle_http_connection(stream, st, tok, fb, srx).await;
                     });
                 }
             }
@@ -316,17 +355,21 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn write_http_json(
+async fn write_http_json_with_session(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
     body: &Value,
     keep_alive: bool,
+    session_id: Option<&str>,
 ) -> std::io::Result<()> {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let conn = if keep_alive { "keep-alive" } else { "close" };
+    let sid_hdr = session_id
+        .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\nCache-Control: no-store\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{sid_hdr}Connection: {conn}\r\nCache-Control: no-store\r\n\r\n",
         payload.len()
     );
     let mut frame = Vec::with_capacity(head.len() + payload.len());
@@ -336,10 +379,94 @@ async fn write_http_json(
     stream.flush().await
 }
 
+async fn write_http_json(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &Value,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    write_http_json_with_session(stream, status, reason, body, keep_alive, None).await
+}
+
+async fn handle_mcp_sse_stream(
+    mut stream: TcpStream,
+    state: DaemonState,
+    seat_id: String,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let _session_guard = state.mailbox_hub.register_mcp_session(&seat_id);
+    let waiter = state.mailbox_hub.register_waiter(&seat_id);
+    let notify = waiter.notify_handle();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n";
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut last_sent_seq = waiter.current_seq();
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(25));
+    keepalive.tick().await;
+
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let cur_seq = waiter.current_seq();
+        if cur_seq > last_sent_seq {
+            last_sent_seq = cur_seq;
+            let unread = state
+                .pending_msg_counts
+                .read()
+                .ok()
+                .and_then(|m| {
+                    m.get(&lattice_storage::canonical_seat_slug(&seat_id))
+                        .copied()
+                })
+                .unwrap_or(0);
+            let ev = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {
+                    "level": "info",
+                    "logger": "lattice.mailbox",
+                    "data": {
+                        "event": "inbox_updated",
+                        "seat_id": seat_id,
+                        "inbox_seq": cur_seq,
+                        "unread_count": unread
+                    }
+                }
+            });
+            let line = format!("event: message\ndata: {}\n\n", ev);
+            if stream.write_all(line.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        tokio::select! {
+            _ = notified => {}
+            _ = keepalive.tick() => {
+                if stream.write_all(b": keepalive\n\n").await.is_err() || stream.flush().await.is_err() {
+                    break;
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle_http_connection(
     mut stream: TcpStream,
     state: DaemonState,
     expected_token: Arc<String>,
+    fallback_control_token: Arc<String>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -363,7 +490,7 @@ async fn handle_http_connection(
             buf.extend_from_slice(&tmp[..n]);
         };
 
-        let (http_method, raw_path, content_length, auth_header, seat_header, close_conn) = {
+        let (http_method, raw_path, content_length, auth_header, seat_header, session_header, close_conn) = {
             let header_str = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
             let mut lines = header_str.split("\r\n");
             let req_line = lines.next().unwrap_or("");
@@ -374,6 +501,7 @@ async fn handle_http_connection(
             let mut cl: usize = 0;
             let mut auth = String::new();
             let mut seat = String::new();
+            let mut mcp_sid = String::new();
             let mut close = false;
 
             for hline in lines {
@@ -387,12 +515,10 @@ async fn handle_http_connection(
                         cl = vt.parse::<usize>().unwrap_or(0);
                     } else if kt.eq_ignore_ascii_case("authorization") {
                         auth = vt.to_string();
-                    } else if kt.eq_ignore_ascii_case("x-lattice-seat")
-                        || kt.eq_ignore_ascii_case("mcp-session-id")
-                    {
-                        if seat.is_empty() {
-                            seat = vt.to_string();
-                        }
+                    } else if kt.eq_ignore_ascii_case("x-lattice-seat") {
+                        seat = vt.to_string();
+                    } else if kt.eq_ignore_ascii_case("mcp-session-id") {
+                        mcp_sid = vt.to_string();
                     } else if kt.eq_ignore_ascii_case("connection")
                         && vt.eq_ignore_ascii_case("close")
                     {
@@ -400,7 +526,7 @@ async fn handle_http_connection(
                     }
                 }
             }
-            (method, path, cl, auth, seat, close)
+            (method, path, cl, auth, seat, mcp_sid, close)
         };
         let path_only = raw_path.split('?').next().unwrap_or(raw_path.as_str());
 
@@ -441,7 +567,7 @@ async fn handle_http_connection(
             continue;
         }
 
-        // Authenticate Bearer token or query `?token=...`
+        // Authenticate Bearer token or query `?token=...` (accepts persistent mcp.token or control.token)
         let provided_token = auth_header
             .strip_prefix("Bearer ")
             .or_else(|| auth_header.strip_prefix("bearer "))
@@ -449,7 +575,14 @@ async fn handle_http_connection(
             .map(String::from)
             .or_else(|| parse_query_param(&raw_path, "token"))
             .unwrap_or_default();
-        if !lattice_ipc::constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
+        let token_ok = lattice_ipc::constant_time_eq(
+            provided_token.as_bytes(),
+            expected_token.as_bytes(),
+        ) || lattice_ipc::constant_time_eq(
+            provided_token.as_bytes(),
+            fallback_control_token.as_bytes(),
+        );
+        if !token_ok {
             write_http_json(
                 &mut stream,
                 401,
@@ -461,12 +594,40 @@ async fn handle_http_connection(
             return Ok(());
         }
 
+        // Streamable-HTTP SSE server-push endpoint (`GET /mcp?seat=<id>` or `Mcp-Session-Id`)
+        if http_method == "GET" && (path_only == "/mcp" || path_only == "/") {
+            let sse_seat = parse_query_param(&raw_path, "seat")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!seat_header.trim().is_empty()).then(|| seat_header.trim().to_string()))
+                .or_else(|| {
+                    (!session_header.trim().is_empty()).then(|| {
+                        mcp_session_seat_map()
+                            .read()
+                            .ok()
+                            .and_then(|m| m.get(session_header.trim()).cloned())
+                            .unwrap_or_else(|| session_header.trim().to_string())
+                    })
+                });
+            let Some(sid) = sse_seat else {
+                write_http_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "GET /mcp SSE stream requires ?seat=<id>, X-Lattice-Seat, or Mcp-Session-Id" }),
+                    false,
+                )
+                .await?;
+                return Ok(());
+            };
+            return handle_mcp_sse_stream(stream, state, sid, shutdown_rx).await;
+        }
+
         if http_method != "POST" || (path_only != "/mcp" && path_only != "/") {
             write_http_json(
                 &mut stream,
                 404,
                 "Not Found",
-                &json!({ "error": "expected POST /mcp or GET /mcp/health" }),
+                &json!({ "error": "expected POST /mcp, GET /mcp, or GET /mcp/health" }),
                 !close_conn,
             )
             .await?;
@@ -476,17 +637,22 @@ async fn handle_http_connection(
             continue;
         }
 
-        let caller_seat = parse_query_param(&raw_path, "seat")
+        let explicit_seat = parse_query_param(&raw_path, "seat")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| (!seat_header.trim().is_empty()).then(|| seat_header.trim().to_string()));
+        let mut active_mcp_session = (!session_header.trim().is_empty())
+            .then(|| session_header.trim().to_string());
+        let mut caller_seat = explicit_seat.clone().or_else(|| {
+            active_mcp_session.as_deref().and_then(|sid| {
+                mcp_session_seat_map()
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(sid).cloned())
+                    .or_else(|| (!sid.starts_with("mcp-")).then(|| sid.to_string()))
+            })
+        });
         let mcp_mode = parse_query_param(&raw_path, "mode")
             .unwrap_or_else(|| "team".to_string());
-        if _seat_guard.is_none()
-            && !close_conn
-            && let Some(ref sid) = caller_seat
-        {
-            _seat_guard = Some(state.mailbox_hub.register_mcp_session(sid));
-        }
 
         let Ok(req) = serde_json::from_slice::<Value>(&body_bytes) else {
             write_http_json(
@@ -503,9 +669,66 @@ async fn handle_http_connection(
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
+        // Mint an `Mcp-Session-Id` on `initialize` for Streamable-HTTP identity persistence across calls
+        if method == "initialize" && active_mcp_session.is_none() {
+            let new_sid = format!("mcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+            if let Some(ref seat) = caller_seat
+                && let Ok(mut map) = mcp_session_seat_map().write()
+            {
+                map.insert(new_sid.clone(), seat.clone());
+            }
+            active_mcp_session = Some(new_sid);
+        }
+
+        // Global-install fallback: if `whoami(name="...")` is called without `?seat=`, resolve
+        // a matching pane/seat or bind to the session ID so manually launched agents get full identity!
+        if method == "tools/call"
+            && req["params"]["name"].as_str() == Some("whoami")
+            && caller_seat.is_none()
+        {
+            let claimed = req["params"]["arguments"]
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let doc = session::load_arc(&state.data_dir);
+            let resolved = claimed
+                .and_then(|c| session::resolve_target(&doc, c).map(|r| r.seat_id))
+                .or_else(|| {
+                    // Fallback to focused pane in active workspace if single/focused
+                    doc.workspaces.first().and_then(|w| {
+                        w.tabs
+                            .get(w.active_tab)
+                            .or_else(|| w.tabs.first())
+                            .and_then(|t| t.panes.get(t.focused).or_else(|| t.panes.first()))
+                            .map(|p| p.seat_id.clone())
+                    })
+                })
+                .or_else(|| active_mcp_session.clone());
+            if let Some(ref seat) = resolved {
+                caller_seat = Some(seat.clone());
+                if let Some(ref msid) = active_mcp_session
+                    && let Ok(mut map) = mcp_session_seat_map().write()
+                {
+                    map.insert(msid.clone(), seat.clone());
+                }
+            }
+        }
+
+        if _seat_guard.is_none()
+            && !close_conn
+            && let Some(ref sid) = caller_seat
+        {
+            _seat_guard = Some(state.mailbox_hub.register_mcp_session(sid));
+        }
+
         if method == "notifications/initialized" || id.is_none() {
+            let sid_hdr = active_mcp_session
+                .as_deref()
+                .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+                .unwrap_or_default();
             let head = format!(
-                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: {}\r\n\r\n",
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n{sid_hdr}Connection: {}\r\n\r\n",
                 if close_conn { "close" } else { "keep-alive" }
             );
             stream.write_all(head.as_bytes()).await?;
@@ -517,7 +740,15 @@ async fn handle_http_connection(
         }
 
         let reply = handle_mcp_jsonrpc(&state, caller_seat.as_deref(), &mcp_mode, id, method, &req).await;
-        write_http_json(&mut stream, 200, "OK", &reply, !close_conn).await?;
+        write_http_json_with_session(
+            &mut stream,
+            200,
+            "OK",
+            &reply,
+            !close_conn,
+            active_mcp_session.as_deref(),
+        )
+        .await?;
         if close_conn {
             return Ok(());
         }
@@ -637,7 +868,16 @@ async fn handle_mcp_jsonrpc(
                         "wake_agent": true,
                     }),
                 ),
-                "dag_create" => ("dag.create", args.clone()),
+                "dag_create" => {
+                    let mut p = if args.is_object() { args.clone() } else { json!({}) };
+                    if p.get("seat_id").is_none()
+                        && let Some(sid) = caller_seat
+                        && let Some(obj) = p.as_object_mut()
+                    {
+                        obj.insert("seat_id".to_string(), json!(sid));
+                    }
+                    ("dag.create", p)
+                }
                 "dag_status" => ("dag.status", args.clone()),
                 "dag_update" => ("dag.set", args.clone()),
                 "dag_batch" => ("dag.batch", args.clone()),

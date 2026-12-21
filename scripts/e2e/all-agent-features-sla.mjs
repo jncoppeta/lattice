@@ -11,6 +11,7 @@
  */
 
 import fs from 'node:fs'
+import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -246,6 +247,18 @@ async function main() {
 		await measure('session', 'session.focus', () =>
 			ctrl.call('session.focus', { workspace_id: wsId, tab_id: tabB })
 		)
+		await measure('session', 'session.pane.move', () =>
+			ctrl.call('session.pane.move', { target: seatC, direction: 'left' })
+		)
+		await measure('session', 'session.tab.move', () =>
+			ctrl.call('session.tab.move', { workspace_id: wsId, tab_id: tabB, direction: 'left' })
+		)
+		await measure('session', 'session.workspace.move', () =>
+			ctrl.call('session.workspace.move', { workspace_id: wsId, direction: 'up' })
+		)
+		await measure('session', 'session.pane.respawn', () =>
+			ctrl.call('session.pane.respawn', { target: seatC })
+		)
 
 		// ── 2. MESSAGING & AGENT.* MULTI-LANE IPC ──
 		await measure('messaging', 'msg.whoami', () => ctrl.call('msg.whoami', { seat_id: seatA }))
@@ -401,6 +414,58 @@ async function main() {
 				params: { name: 'orchestrator_status', arguments: {} }
 			})
 		)
+		// GET /mcp SSE live server-push (<10ms!)
+		await measure('mcp-http', 'mcp GET /mcp SSE push', async () => {
+			return await new Promise((resolve) => {
+				let resolved = false
+				let sendTime = 0
+				const req = http.request(
+					{
+						hostname: '127.0.0.1',
+						port: mcpCfg.port,
+						path: `/mcp?seat=${encodeURIComponent(seatB)}`,
+						method: 'GET',
+						headers: { Authorization: `Bearer ${mcpCfg.token}` }
+					},
+					(res) => {
+						let buf = ''
+						res.on('data', (chunk) => {
+							buf += chunk.toString('utf8')
+							if (buf.includes(': connected') && !sendTime) {
+								sendTime = performance.now()
+								ctrl.call('msg.send', {
+									from_seat: seatA,
+									to_target: seatB,
+									lane: 'sse-sla',
+									delivery_mode: 'mailbox',
+									text: 'sse-push-ping'
+								})
+							}
+							if (buf.includes('notifications/message') && !resolved) {
+								resolved = true
+								req.destroy()
+								resolve({ ok: true, push_ms: performance.now() - sendTime })
+							}
+						})
+					}
+				)
+				req.on('error', (e) => {
+					if (!resolved) {
+						resolved = true
+						resolve({ error: String(e) })
+					}
+				})
+				req.end()
+				setTimeout(() => {
+					if (!resolved) {
+						resolved = true
+						req.destroy()
+						resolve({ error: 'SSE push timed out' })
+					}
+				}, 2000)
+			})
+		})
+		await ctrl.call('msg.inbox', { seat_id: seatB, status: 'pending', auto_ack: true })
 
 		// ── 4. PURE-RUST NATIVE DAG ENGINE ──
 		const dCreate = await measure('dag', 'dag.create', () =>
@@ -504,6 +569,7 @@ async function main() {
 			await measure('memory', 'memory.pin', () => ctrl.call('memory.pin', { memory_id: memId, pinned: true }))
 			await measure('memory', 'memory.delete', () => ctrl.call('memory.delete', { memory_id: memId }))
 		}
+		await measure('memory', 'memory.maintain', () => ctrl.call('memory.maintain', {}))
 
 		// ── 8. TRACES & METRICS ──
 		await measure('traces', 'trace.status', () => ctrl.call('trace.status', {}))
@@ -548,6 +614,41 @@ async function main() {
 		await measure('evals', 'eval.score.list', () => ctrl.call('eval.score.list', { trace_id: 'tr_sla_001' }))
 		await measure('evals', 'eval.score.stats', () => ctrl.call('eval.score.stats', {}))
 		await measure('evals', 'eval.flag.list', () => ctrl.call('eval.flag.list', {}))
+		const tpl = await measure('evals', 'eval.template.create', () =>
+			ctrl.call('eval.template.create', { name: 'sla-tpl', prompt: 'Score {{output}}', score_name: 'sla_acc' })
+		)
+		await measure('evals', 'eval.template.list', () => ctrl.call('eval.template.list', {}))
+		const tplId = tpl?.result?.template?.template_id || tpl?.result?.template_id
+		if (tplId) {
+			await measure('evals', 'eval.template.get', () => ctrl.call('eval.template.get', { template_id: tplId }))
+		}
+		const eq = await measure('evals', 'eval.queue.create', () =>
+			ctrl.call('eval.queue.create', { name: 'sla-aq', description: 'annotation queue' })
+		)
+		await measure('evals', 'eval.queue.list', () => ctrl.call('eval.queue.list', {}))
+		const eqId = eq?.result?.queue?.queue_id || eq?.result?.queue_id
+		if (eqId) {
+			const eqItem = await measure('evals', 'eval.queue.enqueue', () =>
+				ctrl.call('eval.queue.enqueue', { queue_id: eqId, object_type: 'trace', object_id: 'tr_sla_001' })
+			)
+			await measure('evals', 'eval.queue.items', () => ctrl.call('eval.queue.items', { queue_id: eqId }))
+			const itemId = eqItem?.result?.item?.item_id || eqItem?.result?.item_id
+			if (itemId) {
+				await measure('evals', 'eval.queue.complete', () =>
+					ctrl.call('eval.queue.complete', { item_id: itemId, note: 'reviewed' })
+				)
+			}
+		}
+		const et = await measure('evals', 'eval.target.create', () =>
+			ctrl.call('eval.target.create', { name: 'sla-target', check_message: 'Output must contain ok', evaluator: 'contains', config: { expected: 'ok' }, enabled: true })
+		)
+		await measure('evals', 'eval.target.list', () => ctrl.call('eval.target.list', {}))
+		const etId = et?.result?.target?.target_id || et?.result?.target_id
+		if (etId) {
+			await measure('evals', 'eval.target.get', () => ctrl.call('eval.target.get', { target_id: etId }))
+			await measure('evals', 'eval.target.toggle', () => ctrl.call('eval.target.toggle', { target_id: etId, enabled: false }))
+			await measure('evals', 'eval.target.delete', () => ctrl.call('eval.target.delete', { target_id: etId }))
+		}
 
 		// ── 10. AUTOMATION (VAULT, ADAPTER, LOOP, WEBHOOK, FLOW, SCHEDULE) ──
 		await measure('automation', 'vault.set', () => ctrl.call('vault.set', { name: 'sla-tok', value: 'secret-123' }))
@@ -582,16 +683,56 @@ async function main() {
 		await measure('automation', 'loop.overview', () => ctrl.call('loop.overview', {}))
 		await measure('automation', 'loop.delete', () => ctrl.call('loop.delete', { name: lpName }))
 		await measure('automation', 'webhook.status', () => ctrl.call('webhook.status', {}))
+		await measure('automation', 'webhook.create', () =>
+			ctrl.call('webhook.create', { slug: 'sla-wh', auth_mode: 'none', target_queue: 'sla-loop-q' })
+		)
+		await measure('automation', 'webhook.get', () => ctrl.call('webhook.get', { slug: 'sla-wh' }))
 		await measure('automation', 'webhook.list', () => ctrl.call('webhook.list', {}))
 		await measure('automation', 'webhook.overview', () => ctrl.call('webhook.overview', {}))
+		await measure('automation', 'webhook.delete', () => ctrl.call('webhook.delete', { slug: 'sla-wh' }))
+		await measure('automation', 'flow.apply', () =>
+			ctrl.call('flow.apply', {
+				spec: {
+					name: 'sla-flow',
+					queues: [{ name: 'sla-flow-q' }],
+					loops: [{ name: 'sla-flow-loop', kind: 'queue_consumer', interval_ms: 60000, source: { queue: 'sla-flow-q' }, action: { kind: 'noop' }, enabled: false }]
+				}
+			})
+		)
+		await measure('automation', 'flow.get', () => ctrl.call('flow.get', { name: 'sla-flow' }))
 		await measure('automation', 'flow.list', () => ctrl.call('flow.list', {}))
 		await measure('automation', 'flow.overview', () => ctrl.call('flow.overview', {}))
+		await measure('automation', 'flow.delete (--cascade)', () =>
+			ctrl.call('flow.delete', { name: 'sla-flow', cascade: true })
+		)
+		const sch = await measure('automation', 'schedule.upsert', () =>
+			ctrl.call('schedule.upsert', {
+				name: 'sla-sched',
+				cron_expr: '0 * * * *',
+				bundle_id: 'lattice.coding-pcr',
+				enabled: false
+			})
+		)
 		await measure('automation', 'schedule.list', () => ctrl.call('schedule.list', {}))
+		const schId = sch?.result?.schedule?.schedule_id || sch?.result?.schedule_id
+		if (schId) {
+			await measure('automation', 'schedule.toggle', () =>
+				ctrl.call('schedule.toggle', { schedule_id: schId, enabled: false })
+			)
+			await measure('automation', 'schedule.delete', () =>
+				ctrl.call('schedule.delete', { schedule_id: schId })
+			)
+		}
 
 		// ── 11. POLICY, PROFILES, AUDIT & SYSTEM INTROSPECTION ──
 		await measure('governance', 'policy.get', () => ctrl.call('policy.get', {}))
 		await measure('governance', 'policy.overview', () => ctrl.call('policy.overview', {}))
+		await measure('governance', 'profile.save', () =>
+			ctrl.call('profile.save', { name: 'sla-prof', description: 'sla profile' })
+		)
+		await measure('governance', 'profile.get', () => ctrl.call('profile.get', { name: 'sla-prof' }))
 		await measure('governance', 'profile.list', () => ctrl.call('profile.list', {}))
+		await measure('governance', 'profile.delete', () => ctrl.call('profile.delete', { name: 'sla-prof' }))
 		await measure('governance', 'audit.tail', () => ctrl.call('audit.tail', { limit: 10 }))
 		await measure('governance', 'audit.verify', () => ctrl.call('audit.verify', {}))
 		await measure('governance', 'system.info', () => ctrl.call('system.info', {}))

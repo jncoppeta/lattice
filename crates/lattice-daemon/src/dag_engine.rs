@@ -42,6 +42,8 @@ pub struct LiveDag {
     pub name: String,
     #[serde(default)]
     pub workspace: String,
+    #[serde(default)]
+    pub seat_id: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub nodes: Vec<DagNode>,
@@ -92,6 +94,55 @@ fn with_dags_mut<R>(
     f(map)
 }
 
+fn mirror_per_pane_dag_v1(data_dir: &Path, dag: &LiveDag) {
+    let raw_seat = dag.seat_id.trim();
+    if raw_seat.is_empty() {
+        return;
+    }
+    let safe_seat: String = raw_seat
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+        .take(64)
+        .collect();
+    if safe_seat.is_empty() {
+        return;
+    }
+    let dir = dags_dir(data_dir);
+    let _ = lattice_core::platform::ensure_private_dir(&dir);
+    let nodes_v1: Vec<Value> = dag
+        .nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "title": n.title,
+                "deps": n.depends_on,
+                "state": n.status,
+                "owner": n.owner,
+                "result": n.note,
+                "attempt": n.attempts.max(1),
+                "duration_ms": n.duration_ms,
+            })
+        })
+        .collect();
+    let v1_doc = json!({
+        "schema": "lattice.dag/v1",
+        "dag_id": dag.dag_id,
+        "seat_id": raw_seat,
+        "target": raw_seat,
+        "title": dag.name,
+        "workspace": dag.workspace,
+        "updated_at_ms": dag.updated_at_ms,
+        "nodes": nodes_v1,
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&v1_doc) {
+        let _ = lattice_core::platform::write_private_atomic(
+            &dir.join(format!("{safe_seat}.dag.json")),
+            &bytes,
+        );
+    }
+}
+
 fn persist_dag(data_dir: &Path, dag: &LiveDag) -> Result<(), String> {
     let dir = dags_dir(data_dir);
     lattice_core::platform::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
@@ -103,7 +154,9 @@ fn persist_dag(data_dir: &Path, dag: &LiveDag) -> Result<(), String> {
         .collect();
     let path = dir.join(format!("{safe_id}.json"));
     let bytes = serde_json::to_vec_pretty(dag).map_err(|e| e.to_string())?;
-    lattice_core::platform::write_private_atomic(&path, &bytes).map_err(|e| e.to_string())
+    lattice_core::platform::write_private_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+    mirror_per_pane_dag_v1(data_dir, dag);
+    Ok(())
 }
 
 /// Parses compact DAG shorthand: `id:Title>dep1+dep2@Owner,n2:Step 2>id@backend`.
@@ -325,12 +378,20 @@ pub fn create_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
         return Err("missing params.nodes (shorthand string or node array)".to_string());
     };
 
+    let seat_id = params
+        .get("seat_id")
+        .or_else(|| params.get("_caller_seat_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
     let now = now_ms();
     let dag = LiveDag {
         version: "lattice.dag/v1".to_string(),
         dag_id: dag_id.clone(),
         name,
         workspace,
+        seat_id,
         created_at_ms: now,
         updated_at_ms: now,
         nodes,

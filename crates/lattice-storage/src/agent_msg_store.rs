@@ -57,6 +57,44 @@ fn inbox_val(status: &str, msg_id: &str) -> Vec<u8> {
     v
 }
 
+fn inbox_val_for_msg(msg: &QueuedAgentMessage, default_machine_id: &str) -> Vec<u8> {
+    let tag = if msg.status == "pending" {
+        let is_local_machine = msg
+            .to_machine
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|m| {
+                m.eq_ignore_ascii_case("local") || m.eq_ignore_ascii_case(default_machine_id)
+            });
+        let is_mailbox_only = msg
+            .payload
+            .get("_delivery_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.eq_ignore_ascii_case("mailbox"));
+        if is_local_machine && is_mailbox_only {
+            b'L'
+        } else {
+            b'P'
+        }
+    } else {
+        inbox_status_tag(&msg.status)
+    };
+    let mut v = Vec::with_capacity(msg.msg_id.len() + 2);
+    v.push(tag);
+    v.push(b':');
+    v.extend_from_slice(msg.msg_id.as_bytes());
+    v
+}
+
+fn inbox_tag_matches(want: u8, have: u8) -> bool {
+    if want == b'P' {
+        have == b'P' || have == b'L'
+    } else {
+        want == have
+    }
+}
+
 fn parse_inbox_val(bytes: &[u8]) -> (Option<u8>, &[u8]) {
     if bytes.len() > 2 && bytes[1] == b':' {
         (Some(bytes[0]), &bytes[2..])
@@ -174,7 +212,7 @@ fn load_msgs_by_index_prefix_status(
         let val = guard.value()?;
         let (tag, id_bytes) = parse_inbox_val(&val);
         if let (Some(want), Some(have)) = (status_tag, tag)
-            && want != have
+            && !inbox_tag_matches(want, have)
         {
             continue;
         }
@@ -196,45 +234,64 @@ fn load_msgs_by_index_prefix(
     load_msgs_by_index_prefix_status(ks_msgs, ks_index, prefix, None)
 }
 
+/// Scans `ks_inbox` & `ks_msgs` once at startup (or after maintenance) to build:
+/// 1. `pending_by_to_slug` (`to_target_slug -> unexpired pending count`)
+/// 2. `active_by_from_slug` (`from_seat_slug -> unexpired pending/delivered count`)
+/// Avoids O(N) `decode_ks_all` scans during `msg.peers` and `ClientRole::Adapter` quota checks.
+pub fn scan_active_msg_counts(
+    ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
+) -> Result<
+    (
+        std::collections::HashMap<String, usize>,
+        std::collections::HashMap<String, usize>,
+    ),
+    StorageError,
+> {
+    let now_ms = now_epoch_ms();
+    let mut pending_by_to: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut active_by_from: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for guard in ks_inbox.iter() {
+        let (k, v) = guard.into_inner()?;
+        let (tag, id_bytes) = parse_inbox_val(&v);
+        if matches!(tag, Some(b'A' | b'F' | b'E')) {
+            continue;
+        }
+        let Some(msg) = std::str::from_utf8(id_bytes)
+            .ok()
+            .and_then(|id| ks_msgs.get(id).ok().flatten())
+            .and_then(|bytes| serde_json::from_slice::<QueuedAgentMessage>(&bytes).ok())
+        else {
+            continue;
+        };
+        if msg.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+            continue;
+        }
+        if matches!(msg.status.as_str(), "pending" | "delivered") {
+            let from_slug = canonical_seat_slug(&msg.from_seat);
+            if !from_slug.is_empty() {
+                *active_by_from.entry(from_slug).or_insert(0) += 1;
+            }
+        }
+        if msg.status == "pending"
+            && let Ok(key_str) = std::str::from_utf8(&k)
+            && let Some((slug, _)) = key_str.split_once('\0')
+        {
+            *pending_by_to.entry(slug.to_string()).or_insert(0) += 1;
+        }
+    }
+    Ok((pending_by_to, active_by_from))
+}
+
 /// Scans `ks_inbox` once (typically at startup or after maintenance) to build an exact
 /// `to_target_slug -> pending_count` map without deserializing terminal messages.
 pub fn scan_pending_counts_by_slug(
     ks_msgs: &Keyspace,
     ks_inbox: &Keyspace,
 ) -> Result<std::collections::HashMap<String, usize>, StorageError> {
-    let now_ms = now_epoch_ms();
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for guard in ks_inbox.iter() {
-        let (k, v) = guard.into_inner()?;
-        let (tag, id_bytes) = parse_inbox_val(&v);
-        let is_pending = match tag {
-            Some(b'P') => {
-                // Verify unexpired so expired TTL messages never leave phantom unread counts after restart
-                std::str::from_utf8(id_bytes)
-                    .ok()
-                    .and_then(|id| ks_msgs.get(id).ok().flatten())
-                    .and_then(|bytes| serde_json::from_slice::<QueuedAgentMessage>(&bytes).ok())
-                    .is_some_and(|m| {
-                        m.status == "pending" && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
-                    })
-            }
-            Some(_) => false,
-            None => std::str::from_utf8(id_bytes)
-                .ok()
-                .and_then(|id| ks_msgs.get(id).ok().flatten())
-                .and_then(|bytes| serde_json::from_slice::<QueuedAgentMessage>(&bytes).ok())
-                .is_some_and(|m| {
-                    m.status == "pending" && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
-                }),
-        };
-        if is_pending
-            && let Ok(key_str) = std::str::from_utf8(&k)
-            && let Some((slug, _)) = key_str.split_once('\0')
-        {
-            *counts.entry(slug.to_string()).or_insert(0) += 1;
-        }
-    }
-    Ok(counts)
+    Ok(scan_active_msg_counts(ks_msgs, ks_inbox)?.0)
 }
 
 /// Atomically enqueues an agent message across `agent_messages`, `agent_messages_inbox`, and
@@ -274,6 +331,31 @@ pub fn enqueue_agent_message_with_origin(
     input: &AgentMessageEnqueueInput,
     enforce_seat_limit: bool,
     remote_origin: bool,
+) -> Result<(QueuedAgentMessage, bool), StorageError> {
+    enqueue_agent_message_with_origin_and_quota(
+        db,
+        ks_msgs,
+        ks_inbox,
+        ks_corr,
+        default_machine_id,
+        input,
+        enforce_seat_limit,
+        remote_origin,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_agent_message_with_origin_and_quota(
+    db: &Database,
+    ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
+    ks_corr: &Keyspace,
+    default_machine_id: &str,
+    input: &AgentMessageEnqueueInput,
+    enforce_seat_limit: bool,
+    remote_origin: bool,
+    cached_active_from_count: Option<usize>,
 ) -> Result<(QueuedAgentMessage, bool), StorageError> {
     let from_seat = input.from_seat.trim();
     if from_seat.is_empty() || from_seat.len() > 128 || has_ctl(from_seat) {
@@ -378,19 +460,24 @@ pub fn enqueue_agent_message_with_origin(
         }
     }
 
-    // Per-seat active message quota for adapters (200 active messages)
+    // Per-seat active message quota for adapters (200 active messages).
+    // Uses O(1) cached counter from StorageGuard when available (falls back to scan only if None).
     if enforce_seat_limit {
-        let from_slug = canonical_seat_slug(from_seat);
-        let active_count = decode_ks_all::<QueuedAgentMessage>(ks_msgs)?
-            .into_iter()
-            .filter(|m| {
-                matches!(m.status.as_str(), "pending" | "delivered")
-                    && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
-                    && (seat_id_matches(Some(&m.from_seat), from_seat)
-                        || (!from_slug.is_empty()
-                            && canonical_seat_slug(&m.from_seat) == from_slug))
-            })
-            .count();
+        let active_count = if let Some(cached) = cached_active_from_count {
+            cached
+        } else {
+            let from_slug = canonical_seat_slug(from_seat);
+            decode_ks_all::<QueuedAgentMessage>(ks_msgs)?
+                .into_iter()
+                .filter(|m| {
+                    matches!(m.status.as_str(), "pending" | "delivered")
+                        && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                        && (seat_id_matches(Some(&m.from_seat), from_seat)
+                            || (!from_slug.is_empty()
+                                && canonical_seat_slug(&m.from_seat) == from_slug))
+                })
+                .count()
+        };
         if active_count >= MAX_ACTIVE_AGENT_MESSAGES_PER_SEAT {
             return Err(StorageError::CapacityExceeded(format!(
                 "seat '{from_seat}' reached active agent message limit of {MAX_ACTIVE_AGENT_MESSAGES_PER_SEAT}"
@@ -445,7 +532,7 @@ pub fn enqueue_agent_message_with_origin(
     batch.insert(
         ks_inbox,
         inbox_key(&msg.to_target_slug, &msg.msg_id),
-        inbox_val(&msg.status, &msg.msg_id),
+        inbox_val_for_msg(&msg, &msg.origin_machine_id),
     );
     if let Some(ref cid) = msg.correlation_id {
         batch.insert(
@@ -625,6 +712,43 @@ pub fn list_inbox_messages(
     Ok(rows)
 }
 
+/// Single-pass lock-free-friendly poll for the background delivery pump.
+/// Skips all terminal (`A:`/`F:`/`E:`), delivered (`D:`), AND local mailbox-only (`L:`) entries
+/// in `ks_inbox` without touching `ks_msgs` or deserializing JSON!
+pub fn poll_pumpable_pending_messages(
+    ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
+    limit: usize,
+) -> Result<Vec<QueuedAgentMessage>, StorageError> {
+    let now_ms = now_epoch_ms();
+    let mut due: Vec<QueuedAgentMessage> = Vec::new();
+    for guard in ks_inbox.iter() {
+        let val = guard.value()?;
+        let (tag, id_bytes) = parse_inbox_val(&val);
+        // Only pumpable pending (`P:`) or legacy untagged (`None`) rows need inspection!
+        if !matches!(tag, Some(b'P') | None) {
+            continue;
+        }
+        if let Ok(msg_id) = std::str::from_utf8(id_bytes)
+            && let Some(bytes) = ks_msgs.get(msg_id)?
+            && let Ok(m) = serde_json::from_slice::<QueuedAgentMessage>(&bytes)
+            && m.status == "pending"
+            && m.next_attempt_at_ms <= now_ms
+            && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
+        {
+            due.push(m);
+        }
+    }
+    due.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+            .then_with(|| a.msg_id.cmp(&b.msg_id))
+    });
+    due.truncate(limit.clamp(1, 200));
+    Ok(due)
+}
+
 /// Lists agent messages with optional `recipient`, `from_seat`, `thread_id` (`correlation_id`),
 /// and `status` filters plus pagination `(offset, limit)`.
 #[allow(clippy::too_many_arguments)]
@@ -669,6 +793,26 @@ pub fn list_agent_messages(
         } else {
             load_msgs_by_index_prefix(ks_msgs, ks_inbox, &format!("{slug}\0"))?
         }
+    } else if let Some(sf) = status_clean {
+        // Fast status-tagged index scan avoids decoding terminal rows when filtering by status
+        let want_tag = inbox_status_tag(&sf.to_ascii_lowercase());
+        let mut out = Vec::new();
+        for guard in ks_inbox.iter() {
+            let val = guard.value()?;
+            let (tag, id_bytes) = parse_inbox_val(&val);
+            if let Some(have) = tag
+                && !inbox_tag_matches(want_tag, have)
+            {
+                continue;
+            }
+            if let Ok(msg_id) = std::str::from_utf8(id_bytes)
+                && let Some(bytes) = ks_msgs.get(msg_id)?
+                && let Ok(msg) = serde_json::from_slice::<QueuedAgentMessage>(&bytes)
+            {
+                out.push(msg);
+            }
+        }
+        out
     } else {
         decode_ks_all::<QueuedAgentMessage>(ks_msgs)?
     };
@@ -771,7 +915,7 @@ pub fn mark_message_delivered(
     batch.insert(
         ks_inbox,
         inbox_key(&msg.to_target_slug, &msg.msg_id),
-        inbox_val(&msg.status, &msg.msg_id),
+        inbox_val_for_msg(&msg, &msg.origin_machine_id),
     );
     batch.commit()?;
     Ok(msg)
@@ -834,7 +978,7 @@ pub fn ack_agent_message(
     batch.insert(
         ks_inbox,
         inbox_key(&msg.to_target_slug, &msg.msg_id),
-        inbox_val(&msg.status, &msg.msg_id),
+        inbox_val_for_msg(&msg, &msg.origin_machine_id),
     );
     batch.commit()?;
     Ok((msg, was_pending))
@@ -884,7 +1028,7 @@ pub fn fail_or_retry_agent_message(
     batch.insert(
         ks_inbox,
         inbox_key(&msg.to_target_slug, &msg.msg_id),
-        inbox_val(&msg.status, &msg.msg_id),
+        inbox_val_for_msg(&msg, &msg.origin_machine_id),
     );
     batch.commit()?;
     Ok((msg, prev_status))
