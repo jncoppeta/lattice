@@ -29,6 +29,14 @@ const ALLOWED_SEAT_METHODS: &[&str] = &[
     "mailbox.send",
     "mailbox.poll",
     "mailbox.ack",
+    "msg.send",
+    "msg.inbox",
+    "msg.wait",
+    "msg.ack",
+    "msg.reply",
+    "msg.list",
+    "msg.peers",
+    "msg.whoami",
     "seat.delegate",
     "dag.get",
     "dag.update",
@@ -234,10 +242,25 @@ async fn handle_proxy_connection(
     let (client_r, mut client_w) = client_stream.into_split();
     let mut client_lines = BufReader::new(client_r).lines();
 
-    let mut upstream_opt: Option<(
-        tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
-        tokio::net::unix::OwnedWriteHalf,
-    )> = None;
+    // Full-duplex response multiplexer so long-running RPCs (e.g. `msg.wait`) never stall
+    // concurrent `msg.send` / `adapter.heartbeat` frames on the same persistent seat connection.
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<String>(256);
+    let writer_task = tokio::spawn(async move {
+        while let Some(resp_line) = resp_rx.recv().await {
+            if client_w.write_all(resp_line.as_bytes()).await.is_err() {
+                break;
+            }
+            if client_w.write_all(b"\n").await.is_err() {
+                break;
+            }
+            if client_w.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut upstream_w: Option<tokio::net::unix::OwnedWriteHalf> = None;
+    let mut upstream_reader_task: Option<tokio::task::JoinHandle<()>> = None;
 
     while let Some(line) = client_lines.next_line().await? {
         let trimmed = line.trim();
@@ -246,16 +269,25 @@ async fn handle_proxy_connection(
         }
         match filter_seat_rpc_line(trimmed, &seat_id, &seat_token) {
             Err(err_json) => {
-                client_w.write_all(err_json.as_bytes()).await?;
-                client_w.write_all(b"\n").await?;
-                client_w.flush().await?;
+                if resp_tx.send(err_json).await.is_err() {
+                    break;
+                }
             }
             Ok(sanitized) => {
-                if upstream_opt.is_none() {
+                if upstream_w.is_none() {
                     match tokio::net::UnixStream::connect(&upstream_path).await {
                         Ok(u) => {
                             let (ur, uw) = u.into_split();
-                            upstream_opt = Some((BufReader::new(ur).lines(), uw));
+                            let tx_clone = resp_tx.clone();
+                            upstream_reader_task = Some(tokio::spawn(async move {
+                                let mut ur_lines = BufReader::new(ur).lines();
+                                while let Ok(Some(resp)) = ur_lines.next_line().await {
+                                    if tx_clone.send(resp).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }));
+                            upstream_w = Some(uw);
                         }
                         Err(e) => {
                             let err = json!({
@@ -266,28 +298,31 @@ async fn handle_proxy_connection(
                                     "message": format!("upstream daemon unreachable: {e}")
                                 }
                             });
-                            client_w.write_all(err.to_string().as_bytes()).await?;
-                            client_w.write_all(b"\n").await?;
-                            client_w.flush().await?;
+                            if resp_tx.send(err.to_string()).await.is_err() {
+                                break;
+                            }
                             continue;
                         }
                     }
                 }
-                if let Some((ref mut ur, ref mut uw)) = upstream_opt {
-                    uw.write_all(sanitized.as_bytes()).await?;
-                    uw.write_all(b"\n").await?;
-                    uw.flush().await?;
-                    if let Some(resp) = ur.next_line().await? {
-                        client_w.write_all(resp.as_bytes()).await?;
-                        client_w.write_all(b"\n").await?;
-                        client_w.flush().await?;
-                    } else {
+                if let Some(ref mut uw) = upstream_w {
+                    if uw.write_all(sanitized.as_bytes()).await.is_err()
+                        || uw.write_all(b"\n").await.is_err()
+                        || uw.flush().await.is_err()
+                    {
                         break;
                     }
                 }
             }
         }
     }
+
+    drop(upstream_w);
+    if let Some(handle) = upstream_reader_task {
+        let _ = handle.await;
+    }
+    drop(resp_tx);
+    let _ = writer_task.await;
     Ok(())
 }
 

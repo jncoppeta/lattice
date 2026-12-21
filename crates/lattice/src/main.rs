@@ -659,8 +659,17 @@ NOTE: Privileged port 22 and ports < 1024 (non-root) are rejected. SSH remotes f
         #[arg(long)]
         stdio: bool,
     },
-    /// Native zero-overhead Rust MCP stdio tool server backed by one persistent bus.sock
+    /// Native zero-overhead Rust MCP server (stdio OR auto-install across all coding harnesses)
     Mcp {
+        /// Optional management subcommand (`install`, `uninstall`, `status`); omit to run stdio MCP server
+        #[command(subcommand)]
+        action: Option<McpAction>,
+        /// Tool surface mode: `full` (all tools) or `team` (6 focused semantic multi-lane team messaging tools)
+        #[arg(long, default_value = "full")]
+        mode: String,
+        /// Explicit caller seat ID (defaults to $LATTICE_SEAT_ID)
+        #[arg(long)]
+        seat: Option<String>,
         /// Expose only read-only inspection tools
         #[arg(long)]
         read_only: bool,
@@ -670,6 +679,11 @@ NOTE: Privileged port 22 and ports < 1024 (non-root) are rejected. SSH remotes f
         /// Comma-separated denylist of tool names
         #[arg(long)]
         exclude: Option<String>,
+    },
+    /// Ultra-fast native coding-harness lifecycle hooks (zero-PTY inbox delivery)
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
     },
     /// Manage persistent Seats, transcripts, FTS5 search, and cross-harness swaps
     Seat {
@@ -744,7 +758,10 @@ NOTE: Privileged port 22 and ports < 1024 (non-root) are rejected. SSH remotes f
         #[command(subcommand)]
         action: FlowAction,
     },
-    /// Durable queued agent-to-agent messaging (send, inbox, ack, reply, list; local & multi-machine)
+    /// Durable multi-lane agent-to-agent messaging (send, inbox, wait, reply, peers, whoami)
+    #[command(
+        after_help = "QUICK START (multi-lane agent messaging):\n  lattice msg whoami                                 See your identity & online teammates\n  lattice msg peers                                  List live teammates, states & unread counts\n  lattice msg send <name> \"<text>\" --lane <topic>   Send structured message on an isolated lane\n  lattice msg wait --timeout-ms 30000                Zero-polling event-driven wait (<1ms wakeup)\n  lattice msg inbox --ack                            Read & acknowledge unread messages by lane\n  lattice msg reply <msg_id> \"<text>\"               Reply on the exact sender's lane & thread\n\nPass --json before `msg` for clean unwrapped JSON output."
+    )]
     Msg {
         #[command(subcommand)]
         action: MsgAction,
@@ -4311,10 +4328,78 @@ enum FlowAction {
 }
 
 #[derive(Subcommand)]
+enum McpAction {
+    /// Auto-register Lattice MCP into all (or selected) installed coding harnesses (Claude, Codex, OpenCode, Grok, Cursor, Antigravity)
+    Install {
+        /// Register into all detected coding harnesses (default when --harnesses is omitted)
+        #[arg(long)]
+        all: bool,
+        /// Comma-separated harnesses: claude,codex,opencode,grok,cursor,agy
+        #[arg(long, value_delimiter = ',')]
+        harnesses: Vec<String>,
+        /// MCP server name to register in harness configs (default: `team`)
+        #[arg(long, default_value = "team")]
+        name: String,
+        /// Tool surface mode for stdio configs: `team` or `full`
+        #[arg(long, default_value = "team")]
+        mode: String,
+        /// Transport mode: `auto` (always-on HTTP when daemon mcp.json is live, else stdio), `http`, or `stdio`
+        #[arg(long, default_value = "auto")]
+        transport: String,
+        /// Preview target config files and actions without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Override home directory (useful for isolated testing)
+        #[arg(long, hide = true)]
+        home: Option<PathBuf>,
+    },
+    /// Remove the Lattice MCP registration from all (or selected) coding harnesses (preserves all other MCP servers)
+    Uninstall {
+        /// Remove from all coding harnesses
+        #[arg(long)]
+        all: bool,
+        /// Comma-separated harnesses: claude,codex,opencode,grok,cursor,agy
+        #[arg(long, value_delimiter = ',')]
+        harnesses: Vec<String>,
+        /// MCP server name to remove (default: `team`)
+        #[arg(long, default_value = "team")]
+        name: String,
+        /// Preview removals without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Override home directory (useful for isolated testing)
+        #[arg(long, hide = true)]
+        home: Option<PathBuf>,
+    },
+    /// Show always-on daemon MCP endpoint health and registration status across all coding harnesses
+    Status {
+        /// MCP server name to inspect (default: `team`)
+        #[arg(long, default_value = "team")]
+        name: String,
+        /// Override home directory (useful for isolated testing)
+        #[arg(long, hide = true)]
+        home: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    /// Sub-millisecond fast-path unread inbox injector for Claude/Codex/Cursor/Gemini hooks
+    Inbox {
+        /// Seat ID (defaults to $LATTICE_SEAT_ID)
+        #[arg(long)]
+        seat: Option<String>,
+        /// Hook lifecycle event name (PostToolUse | UserPromptSubmit | Stop)
+        #[arg(long, default_value = "PostToolUse")]
+        event: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum MsgAction {
     /// Enqueue a durable agent-to-agent message (local or remote `--to-machine`)
     Send {
-        /// Recipient agent seat ID or name
+        /// Recipient agent name, pane address, seat ID, or `name@machine`
         to_seat: String,
         /// Message body text or JSON (optional if --body or piped stdin is supplied)
         body: Option<String>,
@@ -4324,16 +4409,22 @@ enum MsgAction {
         /// Remote peer machine hosting the recipient seat
         #[arg(long)]
         to_machine: Option<String>,
-        /// Sender seat ID override
+        /// Sender seat ID override (defaults to $LATTICE_SEAT_ID)
         #[arg(long)]
         from: Option<String>,
-        /// Thread / correlation ID linking related messages
+        /// Isolated conversation lane (e.g. `security`, `design`, `urgent`; defaults to thread or sender)
         #[arg(long)]
+        lane: Option<String>,
+        /// Short message subject
+        #[arg(long)]
+        subject: Option<String>,
+        /// Thread / correlation ID linking related messages
+        #[arg(long, alias = "thread")]
         correlation_id: Option<String>,
         /// Explicit reply-to seat ID
         #[arg(long)]
         reply_to: Option<String>,
-        /// Delivery priority (-100..=100)
+        /// Delivery priority (-100..=100; higher lanes preempt lower lanes)
         #[arg(long)]
         priority: Option<i32>,
         /// Message TTL in milliseconds
@@ -4342,17 +4433,74 @@ enum MsgAction {
         /// Deliver immediately without waiting for target agent idle state (`require_idle: false`)
         #[arg(long)]
         no_wait_idle: bool,
+        /// Store strictly in the structured mailbox without raw PTY text injection
+        #[arg(long)]
+        mailbox_only: bool,
+        /// Wake an idle interactive recipient if it is not currently waiting on its mailbox
+        #[arg(long)]
+        wake: bool,
+        /// Mark as closing FYI/acknowledgement so recipient hooks do not force a courtesy reply
+        #[arg(long)]
+        no_reply_needed: bool,
     },
-    /// List messages in an agent seat's durable inbox
+    /// List messages in an agent seat's durable multi-lane inbox
     Inbox {
-        /// Seat ID (defaults to $LATTICE_SEAT_ID)
+        /// Seat ID or name (defaults to $LATTICE_SEAT_ID)
         #[arg(long)]
         seat: Option<String>,
+        /// Filter to a specific conversation lane
+        #[arg(long)]
+        lane: Option<String>,
+        /// Filter to a specific thread/correlation ID
+        #[arg(long, alias = "correlation-id")]
+        thread: Option<String>,
+        /// Filter to messages from a specific sender
+        #[arg(long)]
+        from: Option<String>,
         /// Status filter: pending | delivered | acked | all
         #[arg(long)]
         status: Option<String>,
+        /// Mark returned pending messages as acknowledged/read
+        #[arg(long)]
+        ack: bool,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Event-driven zero-polling wait for incoming messages (sub-millisecond wakeup)
+    Wait {
+        /// Seat ID or name (defaults to $LATTICE_SEAT_ID)
+        #[arg(long)]
+        seat: Option<String>,
+        /// Optional lane filter
+        #[arg(long)]
+        lane: Option<String>,
+        /// Optional thread/correlation ID filter
+        #[arg(long, alias = "correlation-id")]
+        thread: Option<String>,
+        /// Optional sender filter
+        #[arg(long)]
+        from: Option<String>,
+        /// Wait timeout in milliseconds (default 30000, max 120000)
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+        /// Keep returned messages pending instead of auto-acknowledging
+        #[arg(long)]
+        no_ack: bool,
+    },
+    /// List all live peer agents with names, states, unread counts, and native mailbox status
+    Peers {
+        /// Caller seat ID (defaults to $LATTICE_SEAT_ID)
+        #[arg(long)]
+        seat: Option<String>,
+    },
+    /// Show your own seat identity, unread count, and live teammates (optionally claim a --name)
+    Whoami {
+        /// Caller seat ID (defaults to $LATTICE_SEAT_ID)
+        #[arg(long)]
+        seat: Option<String>,
+        /// Optional semantic role/name to claim for your seat
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Acknowledge receipt/completion of a durable agent message
     Ack {
@@ -4363,12 +4511,23 @@ enum MsgAction {
         #[arg(long)]
         result: Option<String>,
     },
-    /// Reply directly to an existing durable agent message (preserves correlation_id)
+    /// Reply directly to an existing durable agent message (or omit msg_id to reply to last sender)
     Reply {
-        in_reply_to: String,
-        body: String,
+        /// Message ID to reply to (optional if --from or $LATTICE_SEAT_ID is set)
+        in_reply_to: Option<String>,
+        /// Reply body text or JSON
+        #[arg(long = "body")]
+        body_flag: Option<String>,
+        /// Positional reply body when in_reply_to is provided
+        body: Option<String>,
         #[arg(long)]
         from: Option<String>,
+        /// Optional lane override (defaults to original message's lane)
+        #[arg(long)]
+        lane: Option<String>,
+        /// Mark as closing FYI/acknowledgement so recipient hooks do not force a courtesy reply
+        #[arg(long)]
+        no_reply_needed: bool,
     },
     /// Query durable agent messages across seats/threads (use --all-machines for multi-machine overview)
     List {
@@ -5033,6 +5192,13 @@ fn call_session_rpc_sync_once(
         if let Some(ref m) = bind.machine {
             obj.insert("_machine".to_string(), Value::String(m.clone()));
         }
+        if let Ok(seat_id) = std::env::var("LATTICE_SEAT_ID")
+            .or_else(|_| std::env::var("LATTICE_TARGET"))
+            && !seat_id.trim().is_empty()
+        {
+            obj.entry("_caller_seat_id".to_string())
+                .or_insert_with(|| Value::String(seat_id));
+        }
         // Skip getcwd() syscall when an explicit non-self target was passed (saves a syscall per CLI call!)
         let explicit_target = obj
             .get("target")
@@ -5048,13 +5214,6 @@ fn call_session_rpc_sync_once(
                     obj.entry("_caller_cwd".to_string())
                         .or_insert_with(|| Value::String(cwd_str));
                 }
-            }
-            if let Ok(seat_id) = std::env::var("LATTICE_SEAT_ID")
-                .or_else(|_| std::env::var("LATTICE_TARGET"))
-                && !seat_id.trim().is_empty()
-            {
-                obj.entry("_caller_seat_id".to_string())
-                    .or_insert_with(|| Value::String(seat_id));
             }
         }
     }
@@ -5082,14 +5241,20 @@ fn call_session_rpc_sync_once(
         }
     }
 
-    // Headless fallback when bus.sock is not running: use lightweight single-thread Tokio -> control.sock
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let mut client = ControlClient::connect_and_auth_cli(&bind.runtime_dir, "cli").await?;
-        Ok(client.call(method, params).await?)
-    })
+    // Headless pure-Rust control.sock fast path (zero Tokio startup -> <0.5ms cold CLI!)
+    let mut ctrl = SyncControlClient::new(bind.runtime_dir.clone());
+    match ctrl.call(method, params.clone()) {
+        Ok(parsed) => Ok(parsed),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async {
+                let mut client = ControlClient::connect_and_auth_cli(&bind.runtime_dir, "cli").await?;
+                Ok(client.call(method, params).await?)
+            })
+        }
+    }
 }
 
 fn call_session_rpc_sync(
@@ -5433,8 +5598,734 @@ fn run_rpc_stdio_bridge(bind: &BindContext) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+struct SyncControlClient {
+    runtime_dir: PathBuf,
+    mcp_seat_id: Option<String>,
+    stream: Option<SyncBusStream>,
+    reader: Option<std::io::BufReader<SyncBusStream>>,
+    seq: u64,
+}
+
+impl SyncControlClient {
+    fn new(runtime_dir: PathBuf) -> Self {
+        Self {
+            runtime_dir,
+            mcp_seat_id: None,
+            stream: None,
+            reader: None,
+            seq: 0,
+        }
+    }
+
+    fn new_for_mcp(runtime_dir: PathBuf, seat_id: Option<String>) -> Self {
+        Self {
+            runtime_dir,
+            mcp_seat_id: seat_id,
+            stream: None,
+            reader: None,
+            seq: 0,
+        }
+    }
+
+    fn connect(&mut self) -> Result<(), String> {
+        use std::io::{BufRead, BufReader, Write};
+        #[cfg(unix)]
+        let mut s = std::os::unix::net::UnixStream::connect(self.runtime_dir.join("control.sock"))
+            .map_err(|e| format!("control.sock connect failed: {e}"))?;
+        #[cfg(not(unix))]
+        let mut s = {
+            let ep = lattice_ipc::load_local_endpoints(&self.runtime_dir)
+                .filter(|e| e.control_port > 0)
+                .ok_or_else(|| "control endpoint unavailable".to_string())?;
+            let st = std::net::TcpStream::connect(("127.0.0.1", ep.control_port))
+                .map_err(|e| format!("control tcp connect failed: {e}"))?;
+            let _ = st.set_nodelay(true);
+            st
+        };
+        let token = std::fs::read_to_string(self.runtime_dir.join("control.token"))
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default();
+        let mut reader = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
+        self.seq += 1;
+        let mut auth_params = json!({ "role": "cli", "control_token": token });
+        if let Some(ref sid) = self.mcp_seat_id {
+            auth_params["client_name"] = json!("lattice-mcp");
+            auth_params["mcp_seat_id"] = json!(sid);
+        }
+        let auth = json!({
+            "jsonrpc": "2.0",
+            "id": self.seq,
+            "method": "auth.hello",
+            "params": auth_params
+        });
+        let mut wire = serde_json::to_string(&auth).map_err(|e| e.to_string())?;
+        wire.push('\n');
+        s.write_all(wire.as_bytes()).map_err(|e| e.to_string())?;
+        s.flush().map_err(|e| e.to_string())?;
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).map_err(|e| e.to_string())?;
+        let parsed: Value = serde_json::from_str(resp_line.trim()).unwrap_or(Value::Null);
+        if let Some(err) = parsed.get("error") {
+            return Err(format!("control.sock auth failed: {err}"));
+        }
+        self.stream = Some(s);
+        self.reader = Some(reader);
+        Ok(())
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        use std::io::{BufRead, Write};
+        for attempt in 0..2 {
+            if self.stream.is_none() {
+                self.connect()?;
+            }
+            self.seq += 1;
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": self.seq,
+                "method": method,
+                "params": params
+            });
+            let mut wire = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+            wire.push('\n');
+            let send_res = (|| -> std::io::Result<String> {
+                let s = self.stream.as_mut().unwrap();
+                s.write_all(wire.as_bytes())?;
+                s.flush()?;
+                let r = self.reader.as_mut().unwrap();
+                let mut line = String::new();
+                let n = r.read_line(&mut line)?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "control.sock closed",
+                    ));
+                }
+                Ok(line)
+            })();
+            match send_res {
+                Ok(line) => {
+                    let parsed: Value = serde_json::from_str(line.trim())
+                        .unwrap_or_else(|_| json!({"error":{"message":"invalid daemon JSON"}}));
+                    return Ok(parsed);
+                }
+                Err(e) => {
+                    self.stream = None;
+                    self.reader = None;
+                    if attempt == 1 {
+                        return Err(format!("control.sock RPC '{method}' failed: {e}"));
+                    }
+                }
+            }
+        }
+        Err("control.sock unreachable".to_string())
+    }
+}
+
+fn sanitize_hook_seat_filename(seat_id: &str) -> String {
+    let cleaned: String = seat_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        "seat".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Ultra-fast zero-PTY inbox hook for Claude Code / Codex / Cursor / Gemini.
+/// Fast-path: checks 8-byte `<runtime_dir>/inbox-seq/<seat>.seq` vs `.seen` (<1 ms no-op when empty).
+/// Only opens `control.sock` when unread messages actually exist!
+fn run_hook_inbox(
+    bind: &BindContext,
+    seat_arg: Option<String>,
+    event: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+
+    let seat_id = seat_arg
+        .or_else(|| std::env::var("LATTICE_SEAT_ID").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(seat_id) = seat_id else {
+        return Ok(());
+    };
+
+    // Guard against infinite Stop-hook loops by inspecting stdin JSON when available.
+    let mut stop_hook_active = false;
+    if event.eq_ignore_ascii_case("Stop") && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let mut buf = String::new();
+        let _ = std::io::Read::take(std::io::stdin(), 65536).read_to_string(&mut buf);
+        if let Ok(v) = serde_json::from_str::<Value>(buf.trim())
+            && v.get("stop_hook_active").and_then(|b| b.as_bool()) == Some(true)
+        {
+            stop_hook_active = true;
+        }
+    }
+    if stop_hook_active {
+        return Ok(());
+    }
+
+    let safe_name = sanitize_hook_seat_filename(&seat_id);
+    let seq_dir = bind.runtime_dir.join("inbox-seq");
+    let seq_path = seq_dir.join(format!("{safe_name}.seq"));
+    let seen_path = seq_dir.join(format!("{safe_name}.seen"));
+
+    let cur_seq: u64 = std::fs::read_to_string(&seq_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if cur_seq == 0 {
+        return Ok(());
+    }
+    let seen_seq: u64 = std::fs::read_to_string(&seen_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if cur_seq <= seen_seq {
+        return Ok(());
+    }
+
+    let mut ctrl = SyncControlClient::new(bind.runtime_dir.clone());
+    let resp = match ctrl.call(
+        "msg.inbox",
+        json!({
+            "seat_id": seat_id,
+            "status": "pending",
+            "auto_ack": true,
+            "limit": 20,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+    let _ = lattice_core::platform::write_private_atomic(
+        &seen_path,
+        format!("{cur_seq}\n").as_bytes(),
+    );
+
+    let msgs = resp
+        .get("result")
+        .and_then(|r| r.get("messages"))
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if msgs.is_empty() {
+        return Ok(());
+    }
+    // On Stop hook: never block on courtesy-only `no_reply_needed` messages (prevents ping-pong loops!).
+    if event.eq_ignore_ascii_case("Stop")
+        && msgs
+            .iter()
+            .all(|m| m["payload"]["_no_reply_needed"].as_bool().unwrap_or(false))
+    {
+        return Ok(());
+    }
+
+    let mut summary_lines = Vec::with_capacity(msgs.len() + 2);
+    summary_lines.push(format!(
+        "You received {} new message(s) from teammates:",
+        msgs.len()
+    ));
+    for m in &msgs {
+        let from_name = m["from_name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| m["from_seat"].as_str())
+            .unwrap_or("teammate");
+        let from_seat = m["from_seat"].as_str().unwrap_or("");
+        let mid = m["msg_id"].as_str().unwrap_or("");
+        let lane = m["lane"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| m["payload"]["_lane"].as_str())
+            .unwrap_or("");
+        let subj = m["subject"].as_str().unwrap_or("");
+        let body = m["text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| m["payload"].to_string());
+        let sender_tag = if !from_seat.is_empty() && from_seat != from_name {
+            format!("{from_name} ({from_seat})")
+        } else {
+            from_name.to_string()
+        };
+        let header = if !subj.is_empty() {
+            format!("- [from={sender_tag} | lane={lane} | msg_id={mid} | subject={subj}]: {body}")
+        } else {
+            format!("- [from={sender_tag} | lane={lane} | msg_id={mid}]: {body}")
+        };
+        summary_lines.push(header);
+    }
+    summary_lines.push(
+        "Use your `reply_message` (passing `msg_id`) or `send_message` tool to respond cleanly on the right lane."
+            .to_string(),
+    );
+    let formatted = summary_lines.join("\n");
+
+    let out = if event.eq_ignore_ascii_case("Stop") {
+        json!({
+            "decision": "block",
+            "reason": formatted,
+        })
+    } else {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": event,
+                "additionalContext": formatted,
+            }
+        })
+    };
+    println!("{out}");
+    Ok(())
+}
+
+fn mcp_supported_harnesses() -> &'static [&'static str] {
+    &["claude", "codex", "opencode", "grok", "cursor", "agy"]
+}
+
+fn mcp_config_path_for(home: &Path, harness: &str) -> PathBuf {
+    match harness {
+        "claude" => home.join(".claude.json"),
+        "codex" => home.join(".codex").join("config.toml"),
+        "opencode" => home.join(".config").join("opencode").join("opencode.json"),
+        "grok" => home.join(".grok").join("config.toml"),
+        "cursor" => home.join(".cursor").join("mcp.json"),
+        "agy" => home.join(".gemini").join("config").join("mcp_config.json"),
+        _ => home.join(format!(".{harness}-mcp.json")),
+    }
+}
+
+fn load_always_on_mcp_manifest(runtime_dir: &Path) -> Option<(String, String, u16)> {
+    let raw = std::fs::read_to_string(runtime_dir.join("mcp.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let url = v["url"].as_str()?.trim().to_string();
+    let token = v["token"].as_str()?.trim().to_string();
+    let port = v["port"].as_u64().unwrap_or(0) as u16;
+    if url.is_empty() || token.is_empty() || port == 0 {
+        return None;
+    }
+    // Quick TCP loopback check (<1ms) to ensure the daemon HTTP MCP endpoint is actually listening
+    let alive = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_millis(80),
+    )
+    .is_ok();
+    alive.then_some((url, token, port))
+}
+
+fn toml_upsert_mcp_section(content: &str, name: &str, section_lines: &[String]) -> String {
+    let header = format!("[mcp_servers.{name}]");
+    let sub_prefix = format!("[mcp_servers.{name}.");
+    let mut out = Vec::new();
+    let mut skipping = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed == header || trimmed.starts_with(&sub_prefix) {
+                skipping = true;
+                continue;
+            } else {
+                skipping = false;
+            }
+        }
+        if !skipping {
+            out.push(line.to_string());
+        }
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    if !out.is_empty() {
+        out.push(String::new());
+    }
+    out.extend(section_lines.iter().cloned());
+    out.push(String::new());
+    out.join("\n")
+}
+
+fn toml_remove_mcp_section(content: &str, name: &str) -> (String, bool) {
+    let header = format!("[mcp_servers.{name}]");
+    let sub_prefix = format!("[mcp_servers.{name}.");
+    let mut out = Vec::new();
+    let mut skipping = false;
+    let mut removed = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed == header || trimmed.starts_with(&sub_prefix) {
+                skipping = true;
+                removed = true;
+                continue;
+            } else {
+                skipping = false;
+            }
+        }
+        if !skipping {
+            out.push(line.to_string());
+        }
+    }
+    let mut joined = out.join("\n");
+    if !joined.is_empty() && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    (joined, removed)
+}
+
+fn toml_has_mcp_section(content: &str, name: &str) -> bool {
+    let header = format!("[mcp_servers.{name}]");
+    content.lines().any(|l| l.trim() == header)
+}
+
+fn run_mcp_manage(
+    bind: &BindContext,
+    action: &McpAction,
+    json_mode: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolve_home = |h: &Option<PathBuf>| -> PathBuf {
+        h.clone()
+            .or_else(lattice_core::platform::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let lattice_bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_else(|| "lattice".to_string());
+    let always_on = load_always_on_mcp_manifest(&bind.runtime_dir);
+
+    match action {
+        McpAction::Install {
+            all: _,
+            harnesses,
+            name,
+            mode,
+            transport,
+            dry_run,
+            home,
+        } => {
+            let home_dir = resolve_home(home);
+            let targets: Vec<String> = if harnesses.is_empty() {
+                mcp_supported_harnesses().iter().map(|s| s.to_string()).collect()
+            } else {
+                let mut v = Vec::new();
+                for h in harnesses {
+                    let norm = h.trim().to_ascii_lowercase();
+                    if mcp_supported_harnesses().contains(&norm.as_str()) {
+                        v.push(norm);
+                    } else {
+                        return Err(format!(
+                            "unknown harness '{h}'; supported: {}",
+                            mcp_supported_harnesses().join(", ")
+                        )
+                        .into());
+                    }
+                }
+                v
+            };
+            let use_http = match transport.trim().to_ascii_lowercase().as_str() {
+                "http" => {
+                    if always_on.is_none() {
+                        return Err("always-on daemon HTTP MCP is not running (`mcp.json` unreachable); start `lattice up` or pass --transport stdio".into());
+                    }
+                    true
+                }
+                "stdio" => false,
+                _ => always_on.is_some(),
+            };
+
+            let mut results = Vec::new();
+            for h in &targets {
+                let cfg_path = mcp_config_path_for(&home_dir, h);
+                let effective_transport = if use_http { "http" } else { "stdio" };
+                if !*dry_run {
+                    if let Some(parent) = cfg_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    match h.as_str() {
+                        "claude" | "cursor" | "agy" => {
+                            let mut doc: Value = std::fs::read_to_string(&cfg_path)
+                                .ok()
+                                .and_then(|s| serde_json::from_str(&s).ok())
+                                .filter(|v: &Value| v.is_object())
+                                .unwrap_or_else(|| json!({}));
+                            if !doc.get("mcpServers").is_some_and(|v| v.is_object()) {
+                                doc["mcpServers"] = json!({});
+                            }
+                            let entry = if effective_transport == "http"
+                                && let Some((ref url, ref tok, _)) = always_on
+                            {
+                                json!({
+                                    "type": "http",
+                                    "url": url,
+                                    "headers": { "Authorization": format!("Bearer {tok}") }
+                                })
+                            } else {
+                                json!({
+                                    "command": lattice_bin,
+                                    "args": ["mcp", "--mode", mode]
+                                })
+                            };
+                            doc["mcpServers"][name] = entry;
+                            let bytes = serde_json::to_vec_pretty(&doc)?;
+                            lattice_core::platform::write_private_atomic(&cfg_path, &bytes)?;
+                        }
+                        "opencode" => {
+                            let mut doc: Value = std::fs::read_to_string(&cfg_path)
+                                .ok()
+                                .and_then(|s| serde_json::from_str(&s).ok())
+                                .filter(|v: &Value| v.is_object())
+                                .unwrap_or_else(|| json!({}));
+                            if !doc.get("mcp").is_some_and(|v| v.is_object()) {
+                                doc["mcp"] = json!({});
+                            }
+                            let entry = if effective_transport == "http"
+                                && let Some((ref url, ref tok, _)) = always_on
+                            {
+                                json!({
+                                    "type": "remote",
+                                    "url": url,
+                                    "headers": { "Authorization": format!("Bearer {tok}") },
+                                    "enabled": true
+                                })
+                            } else {
+                                json!({
+                                    "type": "local",
+                                    "command": [lattice_bin, "mcp", "--mode", mode],
+                                    "enabled": true
+                                })
+                            };
+                            doc["mcp"][name] = entry;
+                            let bytes = serde_json::to_vec_pretty(&doc)?;
+                            lattice_core::platform::write_private_atomic(&cfg_path, &bytes)?;
+                        }
+                        "codex" | "grok" => {
+                            let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+                            let section = if effective_transport == "http"
+                                && let Some((ref url, ref tok, _)) = always_on
+                            {
+                                vec![
+                                    format!("[mcp_servers.{name}]"),
+                                    format!("url = {}", serde_json::to_string(url)?),
+                                    format!("[mcp_servers.{name}.http_headers]"),
+                                    format!(
+                                        "Authorization = {}",
+                                        serde_json::to_string(&format!("Bearer {tok}"))?
+                                    ),
+                                ]
+                            } else {
+                                vec![
+                                    format!("[mcp_servers.{name}]"),
+                                    format!("command = {}", serde_json::to_string(&lattice_bin)?),
+                                    format!(
+                                        "args = [\"mcp\", \"--mode\", {}]",
+                                        serde_json::to_string(mode)?
+                                    ),
+                                ]
+                            };
+                            let updated = toml_upsert_mcp_section(&existing, name, &section);
+                            lattice_core::platform::write_private_atomic(
+                                &cfg_path,
+                                updated.as_bytes(),
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+                results.push(json!({
+                    "harness": h,
+                    "path": cfg_path.display().to_string(),
+                    "name": name,
+                    "transport": effective_transport,
+                    "dry_run": dry_run,
+                    "installed": true,
+                }));
+            }
+            let out = json!({
+                "ok": true,
+                "name": name,
+                "always_on_http_url": always_on.as_ref().map(|(u, _, _)| u),
+                "harnesses": results,
+            });
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Installed Lattice MCP '{}' across {} harness(es){}:",
+                    name,
+                    results.len(),
+                    if *dry_run { " [dry-run]" } else { "" }
+                );
+                for r in &results {
+                    println!(
+                        "  - {:<10} [{}] -> {}",
+                        r["harness"].as_str().unwrap_or(""),
+                        r["transport"].as_str().unwrap_or(""),
+                        r["path"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        McpAction::Uninstall {
+            all: _,
+            harnesses,
+            name,
+            dry_run,
+            home,
+        } => {
+            let home_dir = resolve_home(home);
+            let targets: Vec<String> = if harnesses.is_empty() {
+                mcp_supported_harnesses().iter().map(|s| s.to_string()).collect()
+            } else {
+                harnesses.iter().map(|h| h.trim().to_ascii_lowercase()).collect()
+            };
+            let mut results = Vec::new();
+            for h in &targets {
+                let cfg_path = mcp_config_path_for(&home_dir, h);
+                let mut removed = false;
+                if cfg_path.exists() {
+                    match h.as_str() {
+                        "claude" | "cursor" | "agy" => {
+                            if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+                                && let Ok(mut doc) = serde_json::from_str::<Value>(&raw)
+                                && let Some(obj) = doc.get_mut("mcpServers").and_then(|v| v.as_object_mut())
+                                && obj.remove(name).is_some()
+                            {
+                                removed = true;
+                                if !*dry_run {
+                                    let bytes = serde_json::to_vec_pretty(&doc)?;
+                                    lattice_core::platform::write_private_atomic(&cfg_path, &bytes)?;
+                                }
+                            }
+                        }
+                        "opencode" => {
+                            if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+                                && let Ok(mut doc) = serde_json::from_str::<Value>(&raw)
+                                && let Some(obj) = doc.get_mut("mcp").and_then(|v| v.as_object_mut())
+                                && obj.remove(name).is_some()
+                            {
+                                removed = true;
+                                if !*dry_run {
+                                    let bytes = serde_json::to_vec_pretty(&doc)?;
+                                    lattice_core::platform::write_private_atomic(&cfg_path, &bytes)?;
+                                }
+                            }
+                        }
+                        "codex" | "grok" => {
+                            if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                                let (updated, did_remove) = toml_remove_mcp_section(&raw, name);
+                                if did_remove {
+                                    removed = true;
+                                    if !*dry_run {
+                                        lattice_core::platform::write_private_atomic(
+                                            &cfg_path,
+                                            updated.as_bytes(),
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                results.push(json!({
+                    "harness": h,
+                    "path": cfg_path.display().to_string(),
+                    "removed": removed,
+                    "dry_run": dry_run,
+                }));
+            }
+            let out = json!({ "ok": true, "name": name, "harnesses": results });
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("Uninstalled Lattice MCP '{}' across harnesses:", name);
+                for r in &results {
+                    println!(
+                        "  - {:<10} removed={} ({})",
+                        r["harness"].as_str().unwrap_or(""),
+                        r["removed"].as_bool().unwrap_or(false),
+                        r["path"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        McpAction::Status { name, home } => {
+            let home_dir = resolve_home(home);
+            let mut rows = Vec::new();
+            for h in mcp_supported_harnesses() {
+                let cfg_path = mcp_config_path_for(&home_dir, h);
+                let registered = if !cfg_path.exists() {
+                    false
+                } else {
+                    match *h {
+                        "claude" | "cursor" | "agy" => std::fs::read_to_string(&cfg_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            .is_some_and(|v| v.get("mcpServers").and_then(|m| m.get(name)).is_some()),
+                        "opencode" => std::fs::read_to_string(&cfg_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            .is_some_and(|v| v.get("mcp").and_then(|m| m.get(name)).is_some()),
+                        "codex" | "grok" => std::fs::read_to_string(&cfg_path)
+                            .ok()
+                            .is_some_and(|s| toml_has_mcp_section(&s, name)),
+                        _ => false,
+                    }
+                };
+                rows.push(json!({
+                    "harness": h,
+                    "config_exists": cfg_path.exists(),
+                    "registered": registered,
+                    "path": cfg_path.display().to_string(),
+                }));
+            }
+            let out = json!({
+                "ok": true,
+                "name": name,
+                "always_on_http": always_on.as_ref().map(|(url, _, port)| json!({
+                    "live": true,
+                    "url": url,
+                    "port": port,
+                })).unwrap_or_else(|| json!({ "live": false })),
+                "harnesses": rows,
+            });
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                if let Some((ref url, _, _)) = always_on {
+                    println!("Always-On Daemon MCP: LIVE at {url}");
+                } else {
+                    println!("Always-On Daemon MCP: offline (start `lattice up` or `lattice daemon start`)");
+                }
+                println!("Harness Registrations (server='{name}'):");
+                for r in &rows {
+                    println!(
+                        "  - {:<10} registered={:<5} ({})",
+                        r["harness"].as_str().unwrap_or(""),
+                        r["registered"].as_bool().unwrap_or(false),
+                        r["path"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_rust_mcp_stdio(
     bind: &BindContext,
+    mode: &str,
+    seat_override: Option<String>,
     read_only: bool,
     only: Option<String>,
     exclude: Option<String>,
@@ -5442,197 +6333,294 @@ fn run_rust_mcp_stdio(
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader, Write};
 
-    let all_tools: Vec<(&str, &str, bool, Value)> = vec![
-        ("lattice_list_panes", "session.pane.list", true, json!({
-            "name": "lattice_list_panes",
-            "description": "List all Lattice workspaces, tabs, panes, live harnesses, and agent states.",
-            "inputSchema": { "type": "object", "properties": {} }
-        })),
-        ("lattice_find_panes", "session.pane.find", true, json!({
-            "name": "lattice_find_panes",
-            "description": "Find panes/agents filtered by harness, state, workspace, cwd, or name.",
-            "inputSchema": { "type": "object", "properties": {
-                "harness": { "type": "string" }, "state": { "type": "string" },
-                "workspace": { "type": "string" }, "cwd": { "type": "string" }, "query": { "type": "string" }
-            }}
-        })),
-        ("lattice_read_pane", "session.pane.read", true, json!({
-            "name": "lattice_read_pane",
-            "description": "Read visible screen text from a pane target ([m:]w:t:p, 1:2:1, seat_id, or agent name).",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "lines": { "type": "number" } }, "required": ["target"] }
-        })),
-        ("lattice_machines_list", "machines.list", true, json!({
-            "name": "lattice_machines_list",
-            "description": "List local and remote SSH/Tailcat machines with live connection status.",
-            "inputSchema": { "type": "object", "properties": {} }
-        })),
-        ("lattice_machines_add", "machines.add", false, json!({
-            "name": "lattice_machines_add",
-            "description": "Connect a remote Lattice host via SSH or Tailcat.",
+    let caller_seat: Option<String> = seat_override
+        .or_else(|| std::env::var("LATTICE_SEAT_ID").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let team_mode = mode.trim().eq_ignore_ascii_case("team");
+
+    // Backend routing tag: `true` = pure-Rust daemon `control.sock`, `false` = Node `bus.sock`
+    let team_tools: Vec<(&str, &str, bool, bool, Value)> = vec![
+        ("whoami", "msg.whoami", true, true, json!({
+            "name": "whoami",
+            "description": "Identify your own seat name, role, workspace, unread inbox count, and all currently online teammates. Call this first when collaborating with teammates. Optionally pass `name` to claim a clear role name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "label": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["ssh", "tailcat"] },
-                    "ssh": { "type": "string" },
-                    "tailcat": { "type": "string" },
-                    "remote_port": { "type": "number" }
-                },
-                "required": ["label", "mode"]
+                    "name": { "type": "string", "description": "Optional semantic role/name to claim for yourself (e.g. 'architect', 'backend', 'security', 'ux')." }
+                }
             }
         })),
-        ("lattice_tailcat_status", "machines.tailcat.status", true, json!({
-            "name": "lattice_tailcat_status",
-            "description": "Inspect host Tailcat server status and tc... address.",
-            "inputSchema": { "type": "object", "properties": {} }
+        ("list_teammates", "msg.peers", true, true, json!({
+            "name": "list_teammates",
+            "description": "List live teammate agents currently online in your workspace (or across all workspaces with `scope: 'all'`) with semantic names, seat IDs, status (idle/working/waiting_for_message), unread counts, and addresses so you can message them directly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_self": { "type": "boolean", "description": "Include your own entry in the list (default: true)." },
+                    "scope": { "type": "string", "enum": ["workspace", "all"], "description": "Filter to current workspace teammates (default: 'workspace') or list all workspaces ('all')." }
+                }
+            }
         })),
-        ("lattice_tailcat_serve", "machines.tailcat.start", false, json!({
-            "name": "lattice_tailcat_serve",
-            "description": "Start or rotate the host Tailcat server to expose this Lattice host over WireGuard/DERP.",
-            "inputSchema": { "type": "object", "properties": { "regenerate": { "type": "boolean" }, "target_port": { "type": "number" } } }
+        ("send_message", "msg.send", false, true, json!({
+            "name": "send_message",
+            "description": "Send a direct, structured, ultra-low-latency message to a teammate by name, role, seat ID, pane address, or `name@machine`. Supports arbitrary multiline Markdown/JSON/code and isolated multi-lane conversations (`lane`, `thread_id`, `priority`). Never use shell commands to message teammates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": "Recipient teammate name, role, seat ID, pane address, or `name@machine`." },
+                    "message": { "type": "string", "description": "Full message text (multiline Markdown, code, or JSON supported losslessly)." },
+                    "subject": { "type": "string", "description": "Optional concise topic/subject line." },
+                    "lane": { "type": "string", "description": "Optional isolated conversation lane (e.g. 'design', 'security', 'urgent'). Defaults to thread or sender so concurrent senders never collide." },
+                    "thread_id": { "type": "string", "description": "Optional thread/correlation ID to group a multi-turn discussion." },
+                    "priority": { "type": "integer", "description": "Optional priority (-100..100, default 0). Higher-priority lanes sort ahead of lower ones." },
+                    "no_reply_needed": { "type": "boolean", "description": "Set true on final closing acknowledgements so the recipient knows no further reply is needed (avoids courtesy ping-pong loops)." }
+                },
+                "required": ["to", "message"]
+            }
         })),
-        ("lattice_tailcat_stop", "machines.tailcat.stop", false, json!({
-            "name": "lattice_tailcat_stop",
-            "description": "Stop the host Tailcat server.",
-            "inputSchema": { "type": "object", "properties": { "remove_identity": { "type": "boolean" } } }
+        ("check_inbox", "msg.inbox", true, true, json!({
+            "name": "check_inbox",
+            "description": "Read unread messages sent to you by teammates as clean structured JSON grouped fairly across conversation lanes (with `lanes` summary and `other_lanes_unread` so concurrent senders never collide or starve each other).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lane": { "type": "string", "description": "Optional filter to read only one conversation lane (other unread lanes are still summarized in `other_lanes_unread`)." },
+                    "from": { "type": "string", "description": "Optional filter by sender name/seat." },
+                    "thread_id": { "type": "string", "description": "Optional filter by thread ID." },
+                    "unread_only": { "type": "boolean", "description": "If true (default), return only unread pending messages; if false, include previously read messages." },
+                    "mark_read": { "type": "boolean", "description": "If true (default), mark returned unread messages as read." },
+                    "limit": { "type": "integer", "description": "Max messages to return (default 20)." }
+                }
+            }
         })),
-        ("lattice_bindings", "bindings.info", true, json!({
-            "name": "lattice_bindings",
-            "description": "Inspect active Lattice sockets, session name, and HTTP/UDS bindings.",
-            "inputSchema": { "type": "object", "properties": {} }
+        ("wait_for_message", "msg.wait", true, true, json!({
+            "name": "wait_for_message",
+            "description": "Wait efficiently (event-driven, zero polling, sub-millisecond wakeup) until teammate message(s) or replies arrive. Supports `min_messages` to collect multiple concurrent replies in ONE call, multi-lane filtering (`lane`, `from`, `thread_id`), and reports `other_lanes_unread` so no concurrent sender is missed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timeout_ms": { "type": "integer", "description": "Max wait time in milliseconds (default 10000, max 120000)." },
+                    "min_messages": { "type": "integer", "description": "Optional minimum number of messages to collect before returning early (default 1; if timeout hits first, returns all messages received so far)." },
+                    "lane": { "type": "string", "description": "Optional lane filter." },
+                    "from": { "type": "string", "description": "Optional sender name or seat filter." },
+                    "thread_id": { "type": "string", "description": "Optional thread/correlation ID filter." },
+                    "mark_read": { "type": "boolean", "description": "Mark received messages as read (default true)." }
+                }
+            }
         })),
-        ("lattice_tell_pane", "session.pane.tell", false, json!({
-            "name": "lattice_tell_pane",
-            "description": "Send a message/prompt to a pane or agent.",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "submit": { "type": "boolean" } }, "required": ["target", "message"] }
-        })),
-        ("lattice_ask_pane", "session.pane.ask", false, json!({
-            "name": "lattice_ask_pane",
-            "description": "Send a message to a pane/agent and wait (zero-polling) for match/regex/idle.",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "match": { "type": "string" }, "until": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target", "message"] }
-        })),
-        ("lattice_wait_pane", "session.pane.wait", true, json!({
-            "name": "lattice_wait_pane",
-            "description": "Wait (zero-polling) for a pane output pattern or status transition.",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "match": { "type": "string" }, "until": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target"] }
-        })),
-        ("lattice_workspace_open", "session.workspace.open", false, json!({
-            "name": "lattice_workspace_open",
-            "description": "Open/create a new Lattice workspace.",
-            "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "cwd": { "type": "string" }, "program": { "type": "string" } }, "required": ["name"] }
-        })),
-        ("lattice_tab_open", "session.tab.open", false, json!({
-            "name": "lattice_tab_open",
-            "description": "Open/create a new tab inside a workspace.",
-            "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "name": { "type": "string" }, "program": { "type": "string" } } }
-        })),
-        ("lattice_pane_split", "session.pane.split", false, json!({
-            "name": "lattice_pane_split",
-            "description": "Split a pane right or down with a new shell or harness.",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "direction": { "type": "string" }, "program": { "type": "string" } }, "required": ["target"] }
-        })),
-        ("lattice_attach_pane", "session.pane.attach", false, json!({
-            "name": "lattice_attach_pane",
-            "description": "Upload and attach local image(s)/file(s) into a pane.",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "file_paths": { "type": "array", "items": { "type": "string" } }, "message": { "type": "string" } }, "required": ["target", "file_paths"] }
-        })),
-        ("lattice_scroll_pane", "session.pane.scroll", false, json!({
-            "name": "lattice_scroll_pane",
-            "description": "Scroll a pane viewport up/down/top/bottom.",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "direction": { "type": "string" }, "steps": { "type": "number" } }, "required": ["target", "direction"] }
-        })),
-        ("lattice_agents", "agent.list", true, json!({
-            "name": "lattice_agents",
-            "description": "List all live coding agents across tabs/workspaces (marks your own pane, peers first).",
-            "inputSchema": { "type": "object", "properties": { "include_shells": { "type": "boolean" }, "peers_only": { "type": "boolean" } } }
-        })),
-        ("lattice_find", "agent.find", true, json!({
-            "name": "lattice_find",
-            "description": "Fuzzy-find live agents/panes by partial label, tab, harness, or workspace.",
-            "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "workspace": { "type": "string" }, "include_shells": { "type": "boolean" } }, "required": ["query"] }
-        })),
-        ("lattice_workspace_open", "session.workspace.open", false, json!({
-            "name": "lattice_workspace_open",
-            "description": "Open a new workspace and optionally launch a labeled coding harness.",
-            "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "program": { "type": "string" }, "label": { "type": "string" }, "cwd": { "type": "string" }, "wait_ready": { "type": "boolean" } }, "required": ["name"] }
-        })),
-        ("lattice_agent_open", "agent.open", false, json!({
-            "name": "lattice_agent_open",
-            "description": "Spawn a new labeled coding-agent panel (opencode|codex|claude|grok|agy), defaulting to caller's workspace & cwd.",
-            "inputSchema": { "type": "object", "properties": { "harness": { "type": "string" }, "workspace": { "type": "string" }, "name": { "type": "string" }, "cwd": { "type": "string" }, "wait_ready": { "type": "boolean" } }, "required": ["harness"] }
-        })),
-        ("lattice_dag_new", "dag.create", false, json!({
-            "name": "lattice_dag_new",
-            "description": "Create a 0ms live task DAG using compact shorthand (`id:Title>dep1+dep2@Owner,...`).",
-            "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "nodes": { "type": "string" }, "workspace": { "type": "string" } }, "required": ["name", "nodes"] }
-        })),
-        ("lattice_dag_set", "dag.set", false, json!({
-            "name": "lattice_dag_set",
-            "description": "Transition a DAG node (start|done|fail|skip|note) and return unlocked ready nodes.",
-            "inputSchema": { "type": "object", "properties": { "node": { "type": "string" }, "action": { "type": "string" }, "owner": { "type": "string" }, "note": { "type": "string" }, "dag_id": { "type": "string" } }, "required": ["node", "action"] }
-        })),
-        ("lattice_dag_batch", "dag.batch", false, json!({
-            "name": "lattice_dag_batch",
-            "description": "Apply multiple DAG node transitions atomically (`done:a,start:b@Core`).",
-            "inputSchema": { "type": "object", "properties": { "ops": { "type": "string" }, "dag_id": { "type": "string" } }, "required": ["ops"] }
-        })),
-        ("lattice_dag_status", "dag.status", true, json!({
-            "name": "lattice_dag_status",
-            "description": "Show compact live DAG progress & ready nodes.",
-            "inputSchema": { "type": "object", "properties": { "dag_id": { "type": "string" } } }
-        })),
-        ("lattice_whoami", "agent.whoami", true, json!({
-            "name": "lattice_whoami",
-            "description": "Identify your own Lattice pane and list available peer agents & last sender.",
-            "inputSchema": { "type": "object", "properties": {} }
-        })),
-        ("lattice_agent_ask", "agent.ask", false, json!({
-            "name": "lattice_agent_ask",
-            "description": "Ask another agent by natural name (codex, opencode, claude, grok, other, tab name, or [m:]w:t:p) and return its clean extracted reply.",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target", "message"] }
-        })),
-        ("lattice_agent_tell", "agent.tell", false, json!({
-            "name": "lattice_agent_tell",
-            "description": "Send an async message to another agent by natural name (auto-stamps sender & reply hint).",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" } }, "required": ["target", "message"] }
-        })),
-        ("lattice_agent_reply", "agent.reply", false, json!({
-            "name": "lattice_agent_reply",
-            "description": "Instant <1ms reply back to whoever last messaged your pane (zero target ID needed).",
-            "inputSchema": { "type": "object", "properties": { "message": { "type": "string" }, "to": { "type": "string" } }, "required": ["message"] }
-        })),
-        ("lattice_notify", "notifications.push", false, json!({
-            "name": "lattice_notify",
-            "description": "Push a top-center notification pill to all connected WebUI views.",
-            "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "kind": { "type": "string" } }, "required": ["message"] }
-        })),
-        ("lattice_batch", "session.batch", false, json!({
-            "name": "lattice_batch",
-            "description": "Execute multiple Lattice RPC ops atomically in one sub-ms bus round-trip.",
-            "inputSchema": { "type": "object", "properties": { "ops": { "type": "array", "items": { "type": "object" } } }, "required": ["ops"] }
+        ("reply_message", "msg.reply", false, true, json!({
+            "name": "reply_message",
+            "description": "Reply directly to a received teammate message (preserving its exact lane and thread_id so concurrent multi-sender conversations never cross wires). Pass `msg_id`, or omit `msg_id` to reply to your most recent sender.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "Reply body text." },
+                    "msg_id": { "type": "string", "description": "Message ID (`am_...`) to reply to (recommended when juggling multiple teammates; omit to reply to your latest sender)." },
+                    "lane": { "type": "string", "description": "Optional lane override (defaults to the original message's lane)." },
+                    "no_reply_needed": { "type": "boolean", "description": "Set true on final closing acknowledgements so the teammate knows the thread is closed (prevents ping-pong loops)." }
+                },
+                "required": ["message"]
+            }
         })),
     ];
+
+    let mut all_tools: Vec<(&str, &str, bool, bool, Value)> = team_tools;
+
+    if !team_mode {
+        all_tools.extend(vec![
+            ("lattice_list_panes", "session.pane.list", true, false, json!({
+                "name": "lattice_list_panes",
+                "description": "List all Lattice workspaces, tabs, panes, live harnesses, and agent states.",
+                "inputSchema": { "type": "object", "properties": {} }
+            })),
+            ("lattice_find_panes", "session.pane.find", true, false, json!({
+                "name": "lattice_find_panes",
+                "description": "Find panes/agents filtered by harness, state, workspace, cwd, or name.",
+                "inputSchema": { "type": "object", "properties": {
+                    "harness": { "type": "string" }, "state": { "type": "string" },
+                    "workspace": { "type": "string" }, "cwd": { "type": "string" }, "query": { "type": "string" }
+                }}
+            })),
+            ("lattice_read_pane", "session.pane.read", true, false, json!({
+                "name": "lattice_read_pane",
+                "description": "Read visible screen text from a pane target ([m:]w:t:p, 1:2:1, seat_id, or agent name).",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "lines": { "type": "number" } }, "required": ["target"] }
+            })),
+            ("lattice_machines_list", "machines.list", true, false, json!({
+                "name": "lattice_machines_list",
+                "description": "List local and remote SSH/Tailcat machines with live connection status.",
+                "inputSchema": { "type": "object", "properties": {} }
+            })),
+            ("lattice_machines_add", "machines.add", false, false, json!({
+                "name": "lattice_machines_add",
+                "description": "Connect a remote Lattice host via SSH or Tailcat.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["ssh", "tailcat"] },
+                        "ssh": { "type": "string" },
+                        "tailcat": { "type": "string" },
+                        "remote_port": { "type": "number" }
+                    },
+                    "required": ["label", "mode"]
+                }
+            })),
+            ("lattice_tailcat_status", "machines.tailcat.status", true, false, json!({
+                "name": "lattice_tailcat_status",
+                "description": "Inspect host Tailcat server status and tc... address.",
+                "inputSchema": { "type": "object", "properties": {} }
+            })),
+            ("lattice_tailcat_serve", "machines.tailcat.start", false, false, json!({
+                "name": "lattice_tailcat_serve",
+                "description": "Start or rotate the host Tailcat server to expose this Lattice host over WireGuard/DERP.",
+                "inputSchema": { "type": "object", "properties": { "regenerate": { "type": "boolean" }, "target_port": { "type": "number" } } }
+            })),
+            ("lattice_tailcat_stop", "machines.tailcat.stop", false, false, json!({
+                "name": "lattice_tailcat_stop",
+                "description": "Stop the host Tailcat server.",
+                "inputSchema": { "type": "object", "properties": { "remove_identity": { "type": "boolean" } } }
+            })),
+            ("lattice_bindings", "bindings.info", true, false, json!({
+                "name": "lattice_bindings",
+                "description": "Inspect active Lattice sockets, session name, and HTTP/UDS bindings.",
+                "inputSchema": { "type": "object", "properties": {} }
+            })),
+            ("lattice_tell_pane", "session.pane.tell", false, false, json!({
+                "name": "lattice_tell_pane",
+                "description": "Send a message/prompt to a pane or agent.",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "submit": { "type": "boolean" } }, "required": ["target", "message"] }
+            })),
+            ("lattice_ask_pane", "session.pane.ask", false, false, json!({
+                "name": "lattice_ask_pane",
+                "description": "Send a message to a pane/agent and wait (zero-polling) for match/regex/idle.",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "match": { "type": "string" }, "until": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target", "message"] }
+            })),
+            ("lattice_wait_pane", "session.pane.wait", true, false, json!({
+                "name": "lattice_wait_pane",
+                "description": "Wait (zero-polling) for a pane output pattern or status transition.",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "match": { "type": "string" }, "until": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target"] }
+            })),
+            ("lattice_workspace_open", "session.workspace.open", false, false, json!({
+                "name": "lattice_workspace_open",
+                "description": "Open a new workspace and optionally launch a labeled coding harness.",
+                "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "program": { "type": "string" }, "label": { "type": "string" }, "cwd": { "type": "string" }, "wait_ready": { "type": "boolean" } }, "required": ["name"] }
+            })),
+            ("lattice_tab_open", "session.tab.open", false, false, json!({
+                "name": "lattice_tab_open",
+                "description": "Open/create a new tab inside a workspace.",
+                "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "name": { "type": "string" }, "program": { "type": "string" } } }
+            })),
+            ("lattice_pane_split", "session.pane.split", false, false, json!({
+                "name": "lattice_pane_split",
+                "description": "Split a pane right or down with a new shell or harness.",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "direction": { "type": "string" }, "program": { "type": "string" } }, "required": ["target"] }
+            })),
+            ("lattice_attach_pane", "session.pane.attach", false, false, json!({
+                "name": "lattice_attach_pane",
+                "description": "Upload and attach local image(s)/file(s) into a pane.",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "file_paths": { "type": "array", "items": { "type": "string" } }, "message": { "type": "string" } }, "required": ["target", "file_paths"] }
+            })),
+            ("lattice_scroll_pane", "session.pane.scroll", false, false, json!({
+                "name": "lattice_scroll_pane",
+                "description": "Scroll a pane viewport up/down/top/bottom.",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "direction": { "type": "string" }, "steps": { "type": "number" } }, "required": ["target", "direction"] }
+            })),
+            ("lattice_agents", "agent.list", true, false, json!({
+                "name": "lattice_agents",
+                "description": "List all live coding agents across tabs/workspaces (marks your own pane, peers first).",
+                "inputSchema": { "type": "object", "properties": { "include_shells": { "type": "boolean" }, "peers_only": { "type": "boolean" } } }
+            })),
+            ("lattice_find", "agent.find", true, false, json!({
+                "name": "lattice_find",
+                "description": "Fuzzy-find live agents/panes by partial label, tab, harness, or workspace.",
+                "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "workspace": { "type": "string" }, "include_shells": { "type": "boolean" } }, "required": ["query"] }
+            })),
+            ("lattice_agent_open", "agent.open", false, false, json!({
+                "name": "lattice_agent_open",
+                "description": "Spawn a new labeled coding-agent panel (opencode|codex|claude|grok|agy), defaulting to caller's workspace & cwd.",
+                "inputSchema": { "type": "object", "properties": { "harness": { "type": "string" }, "workspace": { "type": "string" }, "name": { "type": "string" }, "cwd": { "type": "string" }, "wait_ready": { "type": "boolean" } }, "required": ["harness"] }
+            })),
+            ("lattice_dag_new", "dag.create", false, false, json!({
+                "name": "lattice_dag_new",
+                "description": "Create a 0ms live task DAG using compact shorthand (`id:Title>dep1+dep2@Owner,...`).",
+                "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "nodes": { "type": "string" }, "workspace": { "type": "string" } }, "required": ["name", "nodes"] }
+            })),
+            ("lattice_dag_set", "dag.set", false, false, json!({
+                "name": "lattice_dag_set",
+                "description": "Transition a DAG node (start|done|fail|skip|note) and return unlocked ready nodes.",
+                "inputSchema": { "type": "object", "properties": { "node": { "type": "string" }, "action": { "type": "string" }, "owner": { "type": "string" }, "note": { "type": "string" }, "dag_id": { "type": "string" } }, "required": ["node", "action"] }
+            })),
+            ("lattice_dag_batch", "dag.batch", false, false, json!({
+                "name": "lattice_dag_batch",
+                "description": "Apply multiple DAG node transitions atomically (`done:a,start:b@Core`).",
+                "inputSchema": { "type": "object", "properties": { "ops": { "type": "string" }, "dag_id": { "type": "string" } }, "required": ["ops"] }
+            })),
+            ("lattice_dag_status", "dag.status", true, false, json!({
+                "name": "lattice_dag_status",
+                "description": "Show compact live DAG progress & ready nodes.",
+                "inputSchema": { "type": "object", "properties": { "dag_id": { "type": "string" } } }
+            })),
+            ("lattice_whoami", "agent.whoami", true, false, json!({
+                "name": "lattice_whoami",
+                "description": "Identify your own Lattice pane and list available peer agents & last sender.",
+                "inputSchema": { "type": "object", "properties": {} }
+            })),
+            ("lattice_agent_ask", "agent.ask", false, false, json!({
+                "name": "lattice_agent_ask",
+                "description": "Ask another agent by natural name (codex, opencode, claude, grok, other, tab name, or [m:]w:t:p) and return its clean extracted reply.",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "timeout_ms": { "type": "number" } }, "required": ["target", "message"] }
+            })),
+            ("lattice_agent_tell", "agent.tell", false, false, json!({
+                "name": "lattice_agent_tell",
+                "description": "Send an async message to another agent by natural name (auto-stamps sender & reply hint).",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" } }, "required": ["target", "message"] }
+            })),
+            ("lattice_agent_reply", "agent.reply", false, false, json!({
+                "name": "lattice_agent_reply",
+                "description": "Instant <1ms reply back to whoever last messaged your pane (zero target ID needed).",
+                "inputSchema": { "type": "object", "properties": { "message": { "type": "string" }, "to": { "type": "string" } }, "required": ["message"] }
+            })),
+            ("lattice_notify", "notifications.push", false, false, json!({
+                "name": "lattice_notify",
+                "description": "Push a top-center notification pill to all connected WebUI views.",
+                "inputSchema": { "type": "object", "properties": { "target": { "type": "string" }, "message": { "type": "string" }, "kind": { "type": "string" } }, "required": ["message"] }
+            })),
+            ("lattice_batch", "session.batch", false, false, json!({
+                "name": "lattice_batch",
+                "description": "Execute multiple Lattice RPC ops atomically in one sub-ms bus round-trip.",
+                "inputSchema": { "type": "object", "properties": { "ops": { "type": "array", "items": { "type": "object" } } }, "required": ["ops"] }
+            })),
+        ]);
+    }
 
     let only_set: Option<HashSet<String>> = only.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
     let exclude_set: HashSet<String> = exclude
         .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
         .unwrap_or_default();
 
-    let enabled: Vec<(&str, &str, Value)> = all_tools
+    let enabled: Vec<(&str, &str, bool, Value)> = all_tools
         .into_iter()
-        .filter(|(name, _, is_ro, _)| {
+        .filter(|(name, _, is_ro, _, _)| {
             if read_only && !is_ro { return false; }
             if let Some(ref allow) = only_set && !allow.contains(*name) { return false; }
             if exclude_set.contains(*name) { return false; }
             true
         })
-        .map(|(n, m, _, schema)| (n, m, schema))
+        .map(|(n, m, _, use_ctrl, schema)| (n, m, use_ctrl, schema))
         .collect();
 
-    // ONE persistent warm bus connection for the entire MCP server lifetime!
-    let mut bus = connect_bus_sync(bind)?;
-    let mut bus_reader = BufReader::new(bus.try_clone()?);
-    let mut seq: u64 = 0;
+    // Warm pure-Rust control.sock client for native multi-lane team messaging (works even without bus.sock!)
+    let mut ctrl = SyncControlClient::new_for_mcp(bind.runtime_dir.clone(), caller_seat.clone());
+    if let Some(ref sid) = caller_seat {
+        let _ = ctrl.call("msg.whoami", json!({ "seat_id": sid }));
+    }
+
+    // Lazy bus.sock connection ONLY if a legacy bus tool is actually invoked
+    let mut bus_opt: Option<(SyncBusStream, BufReader<SyncBusStream>)> = None;
+    let mut bus_seq: u64 = 0;
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -5646,13 +6634,14 @@ fn run_rust_mcp_stdio(
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
         if method == "initialize" {
+            let server_name = if team_mode { "team" } else { "lattice" };
             let reply = json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "lattice", "version": env!("CARGO_PKG_VERSION") }
+                    "serverInfo": { "name": server_name, "version": env!("CARGO_PKG_VERSION") }
                 }
             });
             writeln!(out, "{reply}")?;
@@ -5661,7 +6650,7 @@ fn run_rust_mcp_stdio(
         }
         if method == "notifications/initialized" { continue; }
         if method == "tools/list" {
-            let schemas: Vec<Value> = enabled.iter().map(|(_, _, s)| s.clone()).collect();
+            let schemas: Vec<Value> = enabled.iter().map(|(_, _, _, s)| s.clone()).collect();
             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": schemas } });
             writeln!(out, "{reply}")?;
             out.flush()?;
@@ -5671,37 +6660,207 @@ fn run_rust_mcp_stdio(
             let tool_name = req["params"]["name"].as_str().unwrap_or("");
             let mut tool_args = req["params"]["arguments"].clone();
             if !tool_args.is_object() { tool_args = json!({}); }
-            if let Some(obj) = tool_args.as_object_mut() {
-                if let Some(ref m) = bind.machine {
-                    obj.insert("_machine".to_string(), Value::String(m.clone()));
-                }
-                obj.entry("_caller_pid".to_string())
-                    .or_insert_with(|| Value::from(std::process::id()));
-                if let Ok(cwd) = std::env::current_dir() {
-                    let cwd_str = cwd.to_string_lossy().to_string();
-                    if !cwd_str.trim().is_empty() {
-                        obj.entry("_caller_cwd".to_string())
-                            .or_insert_with(|| Value::String(cwd_str));
+
+            let found = enabled
+                .iter()
+                .find(|(n, _, _, _)| *n == tool_name)
+                .map(|(_, m, use_ctrl, _)| (*m, *use_ctrl));
+
+            let reply = match found {
+                Some((rpc_method, true)) => {
+                    // Translate ergonomic team MCP args -> canonical daemon `msg.*` params
+                    let mut params = json!({});
+                    if let Some(obj) = params.as_object_mut() {
+                        match tool_name {
+                            "whoami" => {
+                                if let Some(ref sid) = caller_seat {
+                                    obj.insert("seat_id".to_string(), json!(sid));
+                                }
+                                if let Some(n) = tool_args.get("name").and_then(|v| v.as_str()) {
+                                    obj.insert("name".to_string(), json!(n));
+                                }
+                            }
+                            "list_teammates" => {
+                                if let Some(ref sid) = caller_seat {
+                                    obj.insert("seat_id".to_string(), json!(sid));
+                                }
+                                if let Some(inc) = tool_args.get("include_self").and_then(|v| v.as_bool()) {
+                                    obj.insert("include_self".to_string(), json!(inc));
+                                }
+                                if let Some(sc) = tool_args.get("scope").and_then(|v| v.as_str()) {
+                                    obj.insert("scope".to_string(), json!(sc));
+                                }
+                            }
+                            "send_message" => {
+                                if let Some(ref sid) = caller_seat {
+                                    obj.insert("from_seat".to_string(), json!(sid));
+                                }
+                                if let Some(to) = tool_args.get("to").or_else(|| tool_args.get("to_target")).and_then(|v| v.as_str()) {
+                                    obj.insert("to_target".to_string(), json!(to));
+                                }
+                                if let Some(msg) = tool_args.get("message").or_else(|| tool_args.get("text")).and_then(|v| v.as_str()) {
+                                    obj.insert("text".to_string(), json!(msg));
+                                }
+                                if let Some(subj) = tool_args.get("subject").and_then(|v| v.as_str()) {
+                                    obj.insert("subject".to_string(), json!(subj));
+                                }
+                                if let Some(lane) = tool_args.get("lane").and_then(|v| v.as_str()) {
+                                    obj.insert("lane".to_string(), json!(lane));
+                                }
+                                if let Some(nrn) = tool_args.get("no_reply_needed").and_then(|v| v.as_bool()) {
+                                    obj.insert("no_reply_needed".to_string(), json!(nrn));
+                                }
+                                if let Some(tid) = tool_args.get("thread_id").or_else(|| tool_args.get("correlation_id")).and_then(|v| v.as_str()) {
+                                    obj.insert("thread_id".to_string(), json!(tid));
+                                }
+                                if let Some(prio) = tool_args.get("priority").and_then(|v| v.as_i64()) {
+                                    obj.insert("priority".to_string(), json!(prio));
+                                }
+                                if let Some(nrn) = tool_args.get("no_reply_needed").and_then(|v| v.as_bool()) {
+                                    obj.insert("no_reply_needed".to_string(), json!(nrn));
+                                }
+                                obj.insert("strict_target".to_string(), json!(true));
+                                obj.insert("delivery_mode".to_string(), json!("mailbox"));
+                                obj.insert("wake_agent".to_string(), json!(true));
+                            }
+                            "check_inbox" => {
+                                if let Some(ref sid) = caller_seat {
+                                    obj.insert("seat_id".to_string(), json!(sid));
+                                }
+                                let unread_only = tool_args.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(true);
+                                if unread_only {
+                                    obj.insert("status".to_string(), json!("pending"));
+                                }
+                                let mark_read = tool_args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true);
+                                obj.insert("auto_ack".to_string(), json!(mark_read));
+                                if let Some(lane) = tool_args.get("lane").and_then(|v| v.as_str()) {
+                                    obj.insert("lane".to_string(), json!(lane));
+                                }
+                                if let Some(nrn) = tool_args.get("no_reply_needed").and_then(|v| v.as_bool()) {
+                                    obj.insert("no_reply_needed".to_string(), json!(nrn));
+                                }
+                                if let Some(from) = tool_args.get("from").and_then(|v| v.as_str()) {
+                                    obj.insert("from_seat".to_string(), json!(from));
+                                }
+                                if let Some(tid) = tool_args.get("thread_id").and_then(|v| v.as_str()) {
+                                    obj.insert("thread_id".to_string(), json!(tid));
+                                }
+                                let limit = tool_args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+                                obj.insert("limit".to_string(), json!(limit));
+                            }
+                            "wait_for_message" => {
+                                if let Some(ref sid) = caller_seat {
+                                    obj.insert("seat_id".to_string(), json!(sid));
+                                }
+                                let timeout_ms = tool_args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
+                                obj.insert("timeout_ms".to_string(), json!(timeout_ms));
+                                if let Some(min_m) = tool_args.get("min_messages").and_then(|v| v.as_u64()) {
+                                    obj.insert("min_messages".to_string(), json!(min_m));
+                                }
+                                let mark_read = tool_args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true);
+                                obj.insert("auto_ack".to_string(), json!(mark_read));
+                                if let Some(lane) = tool_args.get("lane").and_then(|v| v.as_str()) {
+                                    obj.insert("lane".to_string(), json!(lane));
+                                }
+                                if let Some(nrn) = tool_args.get("no_reply_needed").and_then(|v| v.as_bool()) {
+                                    obj.insert("no_reply_needed".to_string(), json!(nrn));
+                                }
+                                if let Some(from) = tool_args.get("from").and_then(|v| v.as_str()) {
+                                    obj.insert("from_seat".to_string(), json!(from));
+                                }
+                                if let Some(tid) = tool_args.get("thread_id").and_then(|v| v.as_str()) {
+                                    obj.insert("thread_id".to_string(), json!(tid));
+                                }
+                            }
+                            "reply_message" => {
+                                if let Some(ref sid) = caller_seat {
+                                    obj.insert("from_seat".to_string(), json!(sid));
+                                }
+                                if let Some(mid) = tool_args.get("msg_id").or_else(|| tool_args.get("in_reply_to")).and_then(|v| v.as_str()) {
+                                    obj.insert("in_reply_to".to_string(), json!(mid));
+                                }
+                                if let Some(msg) = tool_args.get("message").or_else(|| tool_args.get("text")).and_then(|v| v.as_str()) {
+                                    obj.insert("text".to_string(), json!(msg));
+                                }
+                                if let Some(lane) = tool_args.get("lane").and_then(|v| v.as_str()) {
+                                    obj.insert("lane".to_string(), json!(lane));
+                                }
+                                if let Some(nrn) = tool_args.get("no_reply_needed").and_then(|v| v.as_bool()) {
+                                    obj.insert("no_reply_needed".to_string(), json!(nrn));
+                                }
+                                obj.insert("delivery_mode".to_string(), json!("mailbox"));
+                                obj.insert("wake_agent".to_string(), json!(true));
+                            }
+                            _ => {}
+                        }
+                    }
+                    match ctrl.call(rpc_method, params) {
+                        Ok(parsed) => {
+                            if let Some(err) = parsed.get("error") {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": err.to_string() }] } })
+                            } else {
+                                let res = parsed.get("result").unwrap_or(&parsed);
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": res.to_string() }] } })
+                            }
+                        }
+                        Err(e) => json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": e }] } }),
                     }
                 }
-            }
-            let rpc_method = enabled.iter().find(|(n, _, _)| *n == tool_name).map(|(_, m, _)| *m);
-            let reply = match rpc_method {
-                Some(m) => {
-                    seq += 1;
-                    let bus_req = json!({ "jsonrpc": "2.0", "id": seq, "method": m, "params": tool_args });
+                Some((rpc_method, false)) => {
+                    if let Some(obj) = tool_args.as_object_mut() {
+                        if let Some(ref m) = bind.machine {
+                            obj.insert("_machine".to_string(), Value::String(m.clone()));
+                        }
+                        obj.entry("_caller_pid".to_string())
+                            .or_insert_with(|| Value::from(std::process::id()));
+                        if let Some(ref sid) = caller_seat {
+                            obj.entry("_caller_seat_id".to_string())
+                                .or_insert_with(|| Value::String(sid.clone()));
+                        }
+                        if let Ok(cwd) = std::env::current_dir() {
+                            let cwd_str = cwd.to_string_lossy().to_string();
+                            if !cwd_str.trim().is_empty() {
+                                obj.entry("_caller_cwd".to_string())
+                                    .or_insert_with(|| Value::String(cwd_str));
+                            }
+                        }
+                    }
+                    if bus_opt.is_none() {
+                        match connect_bus_sync(bind).and_then(|b| {
+                            let r = BufReader::new(b.try_clone()?);
+                            Ok((b, r))
+                        }) {
+                            Ok(pair) => bus_opt = Some(pair),
+                            Err(e) => {
+                                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": format!("bus.sock unavailable ({e}); use whoami/list_teammates/send_message/check_inbox/wait_for_message/reply_message which run directly over control.sock") }] } });
+                                writeln!(out, "{reply}")?;
+                                out.flush()?;
+                                continue;
+                            }
+                        }
+                    }
+                    let (bus, bus_reader) = bus_opt.as_mut().unwrap();
+                    bus_seq += 1;
+                    let bus_req = json!({ "jsonrpc": "2.0", "id": bus_seq, "method": rpc_method, "params": tool_args });
                     let mut wire = serde_json::to_string(&bus_req)?;
                     wire.push('\n');
-                    bus.write_all(wire.as_bytes())?;
-                    bus.flush()?;
-                    let mut resp_line = String::new();
-                    bus_reader.read_line(&mut resp_line)?;
-                    let parsed: Value = serde_json::from_str(resp_line.trim()).unwrap_or_else(|_| json!({"error":{"message":"invalid bus reply"}}));
-                    if let Some(err) = parsed.get("error") {
-                        json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": err.to_string() }] } })
+                    if bus.write_all(wire.as_bytes()).is_err() || bus.flush().is_err() {
+                        bus_opt = None;
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": "bus.sock write failed" }] } })
                     } else {
-                        let res = parsed.get("result").unwrap_or(&parsed);
-                        json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": res.to_string() }] } })
+                        let mut resp_line = String::new();
+                        if bus_reader.read_line(&mut resp_line).is_err() {
+                            bus_opt = None;
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": "bus.sock read failed" }] } })
+                        } else {
+                            let parsed: Value = serde_json::from_str(resp_line.trim()).unwrap_or_else(|_| json!({"error":{"message":"invalid bus reply"}}));
+                            if let Some(err) = parsed.get("error") {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": err.to_string() }] } })
+                            } else {
+                                let res = parsed.get("result").unwrap_or(&parsed);
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": res.to_string() }] } })
+                            }
+                        }
                     }
                 }
                 None => json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": true, "content": [{ "type": "text", "text": format!("unknown or disabled tool: {tool_name}") }] } }),
@@ -6452,8 +7611,34 @@ fn try_run_fast_bus_command(
             run_rpc_stdio_bridge(bind)?;
             return Ok(true);
         }
-        Commands::Mcp { read_only, only, exclude } => {
-            run_rust_mcp_stdio(bind, *read_only, only.clone(), exclude.clone())?;
+        Commands::Mcp {
+            action,
+            mode,
+            seat,
+            read_only,
+            only,
+            exclude,
+        } => {
+            if let Some(sub) = action {
+                run_mcp_manage(bind, sub, json_mode)?;
+                return Ok(true);
+            }
+            run_rust_mcp_stdio(
+                bind,
+                mode,
+                seat.clone(),
+                *read_only,
+                only.clone(),
+                exclude.clone(),
+            )?;
+            return Ok(true);
+        }
+        Commands::Hook { action } => {
+            match action {
+                HookAction::Inbox { seat, event } => {
+                    run_hook_inbox(bind, seat.clone(), event)?;
+                }
+            }
             return Ok(true);
         }
         Commands::Presence => {
@@ -9479,7 +10664,8 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Join { .. }
         | Commands::Stop { .. }
         | Commands::Host { .. }
-        | Commands::Mcp { .. } => unreachable!(),
+        | Commands::Mcp { .. }
+        | Commands::Hook { .. } => unreachable!(),
         // Dispatched to the bundled daemon in main() before clap parsing.
         Commands::Daemon { .. } => unreachable!(),
         Commands::Doctor => {
@@ -13553,12 +14739,22 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     body_flag,
                     to_machine,
                     from,
+                    lane,
+                    subject,
                     correlation_id,
                     reply_to,
                     priority,
                     ttl_ms,
                     no_wait_idle,
+                    mailbox_only,
+                    wake,
+                    no_reply_needed,
                 } => {
+                    let eff_from = from.or_else(|| {
+                        std::env::var("LATTICE_SEAT_ID")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    });
                     let raw_body = if let Some(b) = body.or(body_flag) {
                         b
                     } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -13587,21 +14783,60 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         json!({
                             "to_seat": to_seat,
                             "to_machine": to_machine,
-                            "from_seat": from,
+                            "from_seat": eff_from,
+                            "lane": lane,
+                            "subject": subject,
                             "body": body_val,
                             "correlation_id": correlation_id,
                             "reply_to": reply_to,
                             "priority": priority,
                             "ttl_ms": ttl_ms,
                             "require_idle": !no_wait_idle,
+                            "no_pty_inject": mailbox_only,
+                            "wake_agent": wake,
+                            "no_reply_needed": no_reply_needed,
                         }),
                     )
                     .await?;
-                    print_rpc_response(&resp)?;
+                    if cli.json {
+                        print_session_rpc_result(&resp)?;
+                    } else {
+                        check_rpc_error(&resp)?;
+                        let res = resp.get("result").unwrap_or(&resp);
+                        if res["forwarded"].as_bool().unwrap_or(false) {
+                            println!(
+                                "Forwarded to remote machine '{}' (target={})",
+                                res["to_machine"].as_str().unwrap_or(""),
+                                to_seat
+                            );
+                        } else {
+                            let mid = res["msg_id"].as_str().unwrap_or("");
+                            let dest = res["delivered_to_name"]
+                                .as_str()
+                                .or_else(|| res["delivered_to"].as_str())
+                                .unwrap_or(&to_seat);
+                            let dest_seat = res["delivered_to"].as_str().unwrap_or("");
+                            let lane_str = res["lane"].as_str().unwrap_or("default");
+                            let status = res["recipient_status"].as_str().unwrap_or("queued");
+                            let wake = res["wakeup_method"].as_str().unwrap_or("queued");
+                            println!(
+                                "Sent {mid} -> {dest} ({dest_seat}) [lane={lane_str}, status={status}, wakeup={wake}]"
+                            );
+                            if let Some(unread) = res["your_unread_count"].as_u64().filter(|&n| n > 0) {
+                                println!(
+                                    "Notice: you have {unread} unread message(s) — run `lattice msg inbox --ack` to read."
+                                );
+                            }
+                        }
+                    }
                 }
                 MsgAction::Inbox {
                     seat,
+                    lane,
+                    thread,
+                    from,
                     status,
+                    ack,
                     limit,
                 } => {
                     let eff_seat = seat
@@ -13618,12 +14853,140 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         "msg.inbox",
                         json!({
                             "seat_id": eff_seat,
+                            "lane": lane,
+                            "thread_id": thread,
+                            "from_seat": from,
                             "status": eff_status,
+                            "auto_ack": ack,
                             "limit": limit,
                         }),
                     )
                     .await?;
-                    print_rpc_response(&resp)?;
+                    if cli.json {
+                        print_session_rpc_result(&resp)?;
+                    } else {
+                        print_msg_batch_human(&resp, "INBOX")?;
+                    }
+                }
+                MsgAction::Wait {
+                    seat,
+                    lane,
+                    thread,
+                    from,
+                    timeout_ms,
+                    no_ack,
+                } => {
+                    let eff_seat = seat.or_else(|| {
+                        std::env::var("LATTICE_SEAT_ID")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "msg.wait",
+                        json!({
+                            "seat_id": eff_seat,
+                            "lane": lane,
+                            "thread_id": thread,
+                            "from_seat": from,
+                            "timeout_ms": timeout_ms,
+                            "auto_ack": !no_ack,
+                        }),
+                    )
+                    .await?;
+                    if cli.json {
+                        print_session_rpc_result(&resp)?;
+                    } else {
+                        print_msg_batch_human(&resp, "RECEIVED")?;
+                    }
+                }
+                MsgAction::Peers { seat } => {
+                    let eff_seat = seat.or_else(|| {
+                        std::env::var("LATTICE_SEAT_ID")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "msg.peers",
+                        json!({ "seat_id": eff_seat }),
+                    )
+                    .await?;
+                    if cli.json {
+                        print_session_rpc_result(&resp)?;
+                    } else {
+                        check_rpc_error(&resp)?;
+                        let res = resp.get("result").unwrap_or(&resp);
+                        let peers = res["peers"].as_array().cloned().unwrap_or_default();
+                        println!("ONLINE PEERS ({}):", peers.len());
+                        for p in &peers {
+                            let mark = if p["is_self"].as_bool().unwrap_or(false) { " (YOU)" } else { "" };
+                            println!(
+                                "  - {:<16} seat={}  ws={}  state={}  unread={}{}",
+                                p["name"].as_str().unwrap_or(""),
+                                p["seat_id"].as_str().unwrap_or(""),
+                                p["workspace_name"].as_str().unwrap_or(""),
+                                p["state"].as_str().unwrap_or(""),
+                                p["unread_count"].as_u64().unwrap_or(0),
+                                mark
+                            );
+                        }
+                        if let Some(other) = res["other_workspaces_peers_count"].as_u64().filter(|&n| n > 0) {
+                            println!("  (+{other} peer(s) in other workspaces; pass --json or scope=all to inspect)");
+                        }
+                        println!("Tip: `lattice msg send <name> \"<text>\" --lane <topic>` · `lattice msg wait` · `lattice msg inbox --ack`");
+                    }
+                }
+                MsgAction::Whoami { seat, name } => {
+                    let eff_seat = seat.or_else(|| {
+                        std::env::var("LATTICE_SEAT_ID")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                    let resp = call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "msg.whoami",
+                        json!({
+                            "seat_id": eff_seat,
+                            "name": name,
+                        }),
+                    )
+                    .await?;
+                    if cli.json {
+                        print_session_rpc_result(&resp)?;
+                    } else {
+                        check_rpc_error(&resp)?;
+                        let res = resp.get("result").unwrap_or(&resp);
+                        let me = &res["self"];
+                        println!(
+                            "YOU: {} (seat={}, ws={}, unread={})",
+                            me["name"].as_str().unwrap_or(me["seat_id"].as_str().unwrap_or("unknown")),
+                            me["seat_id"].as_str().unwrap_or(""),
+                            me["workspace_name"].as_str().unwrap_or(""),
+                            me["unread_count"].as_u64().unwrap_or(0),
+                        );
+                        let mates = res["teammates"].as_array().cloned().unwrap_or_default();
+                        if mates.is_empty() {
+                            println!("TEAMMATES: (none online in this workspace)");
+                        } else {
+                            println!("TEAMMATES ({}):", mates.len());
+                            for t in &mates {
+                                println!(
+                                    "  - {:<16} seat={}  state={}  unread={}",
+                                    t["name"].as_str().unwrap_or(""),
+                                    t["seat_id"].as_str().unwrap_or(""),
+                                    t["state"].as_str().unwrap_or(""),
+                                    t["unread_count"].as_u64().unwrap_or(0),
+                                );
+                            }
+                        }
+                    }
                 }
                 MsgAction::Ack {
                     msg_id,
@@ -13649,12 +15012,29 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 }
                 MsgAction::Reply {
                     in_reply_to,
+                    body_flag,
                     body,
                     from,
+                    lane,
+                    no_reply_needed,
                 } => {
-                    let body_val = match serde_json::from_str::<Value>(&body) {
+                    let eff_from = from.or_else(|| {
+                        std::env::var("LATTICE_SEAT_ID")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                    let (eff_in_reply_to, eff_body) = match (in_reply_to, body_flag, body) {
+                        (Some(mid), Some(b), _) => (Some(mid), b),
+                        (Some(mid), None, Some(b)) => (Some(mid), b),
+                        (None, Some(b), _) => (None, b),
+                        (Some(b), None, None) if !b.starts_with("am_") => (None, b),
+                        _ => {
+                            return Err("msg reply requires a reply body (e.g. `lattice msg reply <msg_id> \"text\"` or `--body \"text\"`)".into());
+                        }
+                    };
+                    let body_val = match serde_json::from_str::<Value>(&eff_body) {
                         Ok(v @ Value::Object(_)) | Ok(v @ Value::Array(_)) => v,
-                        _ => Value::String(body),
+                        _ => Value::String(eff_body),
                     };
                     let resp = call_daemon_or_remote_rpc(
                         &runtime_dir,
@@ -13662,13 +15042,32 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         web_port,
                         "msg.reply",
                         json!({
-                            "in_reply_to": in_reply_to,
+                            "in_reply_to": eff_in_reply_to,
                             "body": body_val,
-                            "from_seat": from,
+                            "from_seat": eff_from,
+                            "lane": lane,
+                            "no_reply_needed": no_reply_needed,
                         }),
                     )
                     .await?;
-                    print_rpc_response(&resp)?;
+                    if cli.json {
+                        print_session_rpc_result(&resp)?;
+                    } else {
+                        check_rpc_error(&resp)?;
+                        let res = resp.get("result").unwrap_or(&resp);
+                        let mid = res["msg_id"].as_str().unwrap_or("");
+                        let dest = res["delivered_to_name"]
+                            .as_str()
+                            .or_else(|| res["delivered_to"].as_str())
+                            .unwrap_or("");
+                        let lane_str = res["lane"].as_str().unwrap_or("default");
+                        let orig = res["in_reply_to"].as_str().unwrap_or("");
+                        let status = res["recipient_status"].as_str().unwrap_or("queued");
+                        println!("Replied {mid} -> {dest} [lane={lane_str}, in_reply_to={orig}, status={status}]");
+                        if let Some(unread) = res["your_unread_count"].as_u64().filter(|&n| n > 0) {
+                            println!("Notice: you have {unread} unread message(s) — run `lattice msg inbox --ack` to read.");
+                        }
+                    }
                 }
                 MsgAction::List {
                     correlation_id,
@@ -15192,6 +16591,89 @@ fn check_rpc_error(resp: &Value) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Print a JSON-RPC response to stdout (preserving `--json` machine-readable output)
 /// and return an error (exit status 1) if the response contains a non-null `"error"` object.
+fn print_msg_batch_human(resp: &Value, heading: &str) -> Result<(), Box<dyn std::error::Error>> {
+    check_rpc_error(resp)?;
+    let res = resp.get("result").unwrap_or(resp);
+    let msgs = res["messages"].as_array().cloned().unwrap_or_default();
+    let seat_label = res["seat_name"]
+        .as_str()
+        .or_else(|| res["seat_id"].as_str())
+        .unwrap_or("seat");
+    if msgs.is_empty() {
+        if res["all_peers_offline"].as_bool().unwrap_or(false) {
+            println!("{heading} ({seat_label}): 0 messages (all teammates have gone offline)");
+        } else if res["peer_offline"].as_bool().unwrap_or(false) {
+            println!("{heading} ({seat_label}): 0 messages (watched teammate is offline)");
+        } else if res["timed_out"].as_bool().unwrap_or(false) {
+            println!(
+                "{heading} ({seat_label}): 0 messages (timed out after {} ms)",
+                res["wait_ms"].as_u64().unwrap_or(0)
+            );
+        } else {
+            println!("{heading} ({seat_label}): 0 unread messages");
+        }
+        if let Some(other) = res["other_lanes_unread"].as_array().filter(|a| !a.is_empty()) {
+            let names: Vec<String> = other
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{} ({})",
+                        l["lane"].as_str().unwrap_or(""),
+                        l["count"].as_u64().unwrap_or(0)
+                    )
+                })
+                .collect();
+            println!(
+                "Notice: unread message(s) waiting in OTHER lanes: {} — run `lattice msg inbox --ack` to read.",
+                names.join(", ")
+            );
+        }
+        return Ok(());
+    }
+    println!("{heading} ({seat_label}) — {} message(s):", msgs.len());
+    for m in &msgs {
+        let from_name = m["from_name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| m["from_seat"].as_str())
+            .unwrap_or("teammate");
+        let mid = m["msg_id"].as_str().unwrap_or("");
+        let lane = m["lane"]
+            .as_str()
+            .or_else(|| m["payload"]["_lane"].as_str())
+            .unwrap_or("default");
+        let subj = m["subject"].as_str().unwrap_or("");
+        let body = m["text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| m["payload"].to_string());
+        if !subj.is_empty() {
+            println!("  [{lane}] from {from_name} (id={mid} | subject={subj}):");
+        } else {
+            println!("  [{lane}] from {from_name} (id={mid}):");
+        }
+        for line in body.lines() {
+            println!("    {line}");
+        }
+        println!("    -> Reply: lattice msg reply {mid} \"<your reply>\"");
+    }
+    if let Some(other) = res["other_lanes_unread"].as_array().filter(|a| !a.is_empty()) {
+        let names: Vec<String> = other
+            .iter()
+            .map(|l| {
+                format!(
+                    "{} ({})",
+                    l["lane"].as_str().unwrap_or(""),
+                    l["count"].as_u64().unwrap_or(0)
+                )
+            })
+            .collect();
+        println!("Other unread lanes waiting: {}", names.join(", "));
+    }
+    Ok(())
+}
+
 fn print_rpc_response(resp: &Value) -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", serde_json::to_string_pretty(resp)?);
     check_rpc_error(resp)

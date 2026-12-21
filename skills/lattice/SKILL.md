@@ -36,10 +36,16 @@ Every new pane auto-creates a blank DAG at `~/.local/share/lattice/dags/<seat_id
 - `lattice pane split <target> [--vertical|--horizontal]` / `lattice pane rename <target> <label>` / `lattice pane restart <target>`
 - `lattice pane close <target>` / `lattice tab close <ws> <tab>` / `lattice workspace close <ws>`
 
-## Cross-Agent Comms & File Uploads
-- `lattice ask <target> "<msg>" [--attach <file>...] [--timeout 180000] --json` — prompt peer, wait for clean reply
+## Cross-Agent Comms, Always-On MCP & File Uploads
+Lattice embeds an **Always-On loopback Streamable-HTTP MCP server** (`/mcp`, `<1ms` discovery & event-driven wakeup, zero per-session spawn overhead) directly inside `lattice-daemon` (manifest: `<runtime_dir>/mcp.json`), alongside multi-lane durable messaging (`--lane`, priority preemption, fair round-robin draining, instant disconnect presence, and mutual-ask deadlock breaking):
+- `lattice mcp install [--all] [--harnesses claude,codex,opencode,grok,cursor,agy] [--mode team|full] [--transport auto|http|stdio] [--dry-run]` — surgically add Lattice MCP to all installed coding harnesses
+- `lattice mcp status [--json]` / `lattice mcp uninstall [--all] [--harnesses ...]` — inspect or cleanly remove Lattice MCP entries
+- `lattice msg peers [--json]` / `lattice msg whoami [--name <role>]` — sub-ms workspace-scoped semantic peer discovery (auto-hides exited & unnamed shell decoys)
+- `lattice msg send <target> "<msg>" [--lane <l>] [--priority N] [--no-reply-needed] [--machine <m>]` — multi-lane zero-PTY structured send
+- `lattice msg inbox [--lane <l>] [--unread] [--auto-ack]` / `lattice msg wait [--timeout-ms 10000] [--min-messages N] [--lane <l>]` / `lattice msg reply [<id>] "<msg>" [--no-reply-needed]`
+- `lattice ask <target> "<msg>" [--attach <file>...] [--timeout 180000] --json` — prompt peer, wait for clean reply (auto-breaks mutual A↔B ask deadlocks in `<1ms`)
 - `lattice tell <target> "<msg>" [--attach <file>...] --json` — async push (peer answers via `lattice reply "<msg>"`)
-- `lattice read <target> --lines 60 --json` — read visible pane lines
+- `lattice read <target> [--source auto|visible|all|transcript] [--lines 60] --json` — non-disruptive full scrollback read (zero viewport scrolling)
 - `lattice upload <files...> [--dir <path> | --target <m:w:t:p> --attach] [--list-types]` — upload any WebUI-supported file (images, PDFs, audio/video, archives, docs, code, binaries up to 512 MiB) to local or remote machines
 - `lattice download <remote_path> [-o <local>] [--machine <m>]`
 

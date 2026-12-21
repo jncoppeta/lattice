@@ -44,9 +44,9 @@ use lattice_runtime::{
     AdapterInvokeRequest, EvalError, EvalLoopStartRequest, EvalRunner, EvaluatorSpec,
     ExecutionEngine, FederationClient, GuardrailDecision, LoopRuntimeContext,
     LoopSupervisorHandle, MultiMachineTraceCollector, MultiMachineTraceQuery, OrchestratorSeat,
-    RuntimeError, collect_multimachine_queue_overview, collect_multimachine_resource_overview,
-    invoke_api_adapter, rpc_peer, run_local_evaluation, suggest_bundles, validate_watch_path,
-    verify_bundle_mutation_guardrails,
+    RuntimeError, SeatMailboxHub, collect_multimachine_queue_overview,
+    collect_multimachine_resource_overview, invoke_api_adapter, rpc_peer, run_local_evaluation,
+    suggest_bundles, validate_watch_path, verify_bundle_mutation_guardrails,
 };
 use lattice_storage::adapter_store::normalize_adapter_name;
 use lattice_storage::loop_store::{
@@ -69,6 +69,8 @@ use lattice_storage::{
 use serde_json::{Value, json};
 
 pub mod cli;
+pub mod dag_engine;
+pub mod mcp_http;
 mod session;
 pub mod trace_bridge;
 pub mod updater;
@@ -574,10 +576,14 @@ pub struct DaemonState {
     pub updater: Arc<updater::UpdaterRuntime>,
     pub eval_runner: EvalRunner,
     pub queue_notify: Arc<tokio::sync::Notify>,
+    pub mailbox_hub: SeatMailboxHub,
     pub federation: FederationClient,
     pub loop_supervisor: LoopSupervisorHandle,
     pub webhook_runtime: Arc<Mutex<Option<Arc<webhook_server::WebhookRuntime>>>>,
     pub mtls_state: Arc<RwLock<DaemonMtlsState>>,
+    pub data_dir: PathBuf,
+    pub local_machine_id: String,
+    pub pending_msg_counts: Arc<std::sync::RwLock<HashMap<String, usize>>>,
 }
 
 enum ClientRole {
@@ -597,6 +603,7 @@ pub struct RunningDaemon {
     control_tls_task: Option<tokio::task::JoinHandle<()>>,
     pty_tls_task: Option<tokio::task::JoinHandle<()>>,
     webhook_task: Option<tokio::task::JoinHandle<()>>,
+    mcp_http_task: Option<tokio::task::JoinHandle<()>>,
     cron_task: tokio::task::JoinHandle<()>,
     otlp_task: tokio::task::JoinHandle<()>,
 }
@@ -784,12 +791,14 @@ impl RunningDaemon {
         );
         let eval_runner = EvalRunner::new(store_arc.clone(), cwd);
         let queue_notify = Arc::new(tokio::sync::Notify::new());
+        let mailbox_hub = SeatMailboxHub::new(Some(runtime_dir.to_path_buf()));
         let federation = FederationClient::new(store_arc.clone());
         let loop_supervisor = LoopSupervisorHandle::spawn(LoopRuntimeContext {
             store: store_arc.clone(),
             pty: pty.clone(),
             engine: Some(engine.clone()),
             queue_notify: queue_notify.clone(),
+            mailbox_hub: mailbox_hub.clone(),
             federation: federation.clone(),
             data_dir: data_dir.to_path_buf(),
             machine_id: local_machine_id,
@@ -807,6 +816,14 @@ impl RunningDaemon {
             ..DaemonMtlsState::default()
         }));
 
+        let (data_dir_cached, local_machine_id_cached, pending_msg_counts_cached) = {
+            let st = store_arc.lock().unwrap();
+            (
+                st.data_dir().to_path_buf(),
+                st.local_machine_id(),
+                st.pending_agent_msg_counts_handle(),
+            )
+        };
         let state = DaemonState {
             control_token: control_token.clone(),
             store: store_arc.clone(),
@@ -822,10 +839,14 @@ impl RunningDaemon {
             updater,
             eval_runner,
             queue_notify,
+            mailbox_hub,
             federation,
             loop_supervisor,
             webhook_runtime: Arc::new(Mutex::new(None)),
             mtls_state: mtls_state.clone(),
+            data_dir: data_dir_cached,
+            local_machine_id: local_machine_id_cached,
+            pending_msg_counts: pending_msg_counts_cached,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1234,6 +1255,19 @@ impl RunningDaemon {
             None
         };
 
+        let mcp_http_task = match mcp_http::spawn_always_on_mcp_http(
+            state.clone(),
+            runtime_dir,
+            control_token.clone(),
+            shutdown_rx.clone(),
+        ) {
+            Ok(h) => Some(h.task),
+            Err(e) => {
+                eprintln!("warning: always-on MCP HTTP server unavailable: {e}");
+                None
+            }
+        };
+
         Ok((
             Self {
                 state,
@@ -1243,6 +1277,7 @@ impl RunningDaemon {
                 control_tls_task,
                 pty_tls_task,
                 webhook_task: None,
+                mcp_http_task,
                 cron_task,
                 otlp_task,
             },
@@ -1272,6 +1307,15 @@ impl RunningDaemon {
             wh.abort();
             let _ = wh.await;
         }
+        if let Some(mut mh) = self.mcp_http_task
+            && tokio::time::timeout(Duration::from_secs(2), &mut mh)
+                .await
+                .is_err()
+        {
+            mh.abort();
+            let _ = mh.await;
+        }
+        remove_path_no_symlink(&self.state.runtime_dir.join("mcp.json"));
         self.state
             .loop_supervisor
             .shutdown_and_drain(Duration::from_secs(3))
@@ -1870,13 +1914,34 @@ async fn handle_control_client_io<S>(
     state: DaemonState,
 )
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let mut role = ClientRole::Unauthenticated;
     let mut auth_role = String::new();
     let mut client_name = String::new();
+    let mut _mcp_session_guard: Option<lattice_runtime::SeatSessionGuard> = None;
+
+    // Full-duplex response writer channel so once authenticated, multiple pipelined RPCs on the
+    // same persistent `control.sock` connection (e.g. concurrent `msg.wait` + `msg.send` or
+    // mutual `agent.ask`) execute concurrently with ZERO head-of-line blocking!
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<String>(256);
+    let writer_task = tokio::spawn(async move {
+        while let Some(line) = resp_rx.recv().await {
+            if write_half.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if write_half.write_all(b"\n").await.is_err() {
+                break;
+            }
+            if write_half.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let in_flight_sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut in_flight_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     loop {
         use tokio::io::AsyncReadExt;
@@ -1908,15 +1973,14 @@ where
         };
         if n > line_cap || line_bytes.len() > line_cap {
             let err = jsonrpc_err(Value::Null, ERR_PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", None);
-            let _ = write_half.write_all(format!("{err}\n").as_bytes()).await;
-            let _ = write_half.flush().await;
+            let _ = resp_tx.send(err.to_string()).await;
             break;
         }
         let line = match String::from_utf8(line_bytes) {
             Ok(s) => s,
             Err(_) => {
                 let err = jsonrpc_err(Value::Null, ERR_PARSE, "Parse error: invalid UTF-8", None);
-                let _ = write_half.write_all(format!("{err}\n").as_bytes()).await;
+                let _ = resp_tx.send(err.to_string()).await;
                 continue;
             }
         };
@@ -1924,47 +1988,101 @@ where
             Ok(v) => v,
             Err(e) => {
                 let err = jsonrpc_err(Value::Null, ERR_PARSE, format!("Parse error: {e}"), None);
-                let _ = write_half.write_all(format!("{err}\n").as_bytes()).await;
+                let _ = resp_tx.send(err.to_string()).await;
                 continue;
             }
         };
 
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let was_unauth = matches!(role, ClientRole::Unauthenticated);
-        let resp = dispatch(
-            &mut role,
-            &mut auth_role,
-            &mut client_name,
-            peer_uid,
-            &provenance,
-            id,
-            method,
-            params,
-            &state,
-        )
-        .await;
-        if write_half
-            .write_all(format!("{resp}\n").as_bytes())
-            .await
-            .is_err()
-        {
-            break;
-        }
-        let _ = write_half.flush().await;
-        // Close immediately on failed auth.hello or revoked adapter token.
-        if (was_unauth && matches!(role, ClientRole::Unauthenticated) && method == "auth.hello")
-            || resp
-                .get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(|c| c.as_i64())
-                == Some(ERR_SEAT_TOKEN_REVOKED as i64)
-        {
-            break;
+        if is_unauth || method == "auth.hello" {
+            let auth_mcp_seat = if is_unauth && method == "auth.hello" {
+                params
+                    .get("mcp_seat_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            } else {
+                None
+            };
+            let resp = dispatch(
+                &mut role,
+                &mut auth_role,
+                &mut client_name,
+                peer_uid,
+                &provenance,
+                id,
+                &method,
+                params,
+                &state,
+            )
+            .await;
+            if is_unauth
+                && matches!(role, ClientRole::Control)
+                && let Some(sid) = auth_mcp_seat
+            {
+                _mcp_session_guard = Some(state.mailbox_hub.register_mcp_session(&sid));
+            }
+            if resp_tx.send(resp.to_string()).await.is_err() {
+                break;
+            }
+            if (is_unauth && matches!(role, ClientRole::Unauthenticated) && method == "auth.hello")
+                || resp
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| c.as_i64())
+                    == Some(ERR_SEAT_TOKEN_REVOKED as i64)
+            {
+                break;
+            }
+        } else {
+            in_flight_tasks.retain(|h| !h.is_finished());
+            let Ok(permit) = in_flight_sem.clone().acquire_owned().await else {
+                break;
+            };
+            let mut task_role = match &role {
+                ClientRole::Unauthenticated => ClientRole::Unauthenticated,
+                ClientRole::Control => ClientRole::Control,
+                ClientRole::Adapter {
+                    seat_id,
+                    instance_id,
+                } => ClientRole::Adapter {
+                    seat_id: seat_id.clone(),
+                    instance_id: instance_id.clone(),
+                },
+            };
+            let mut task_auth_role = auth_role.clone();
+            let mut task_client_name = client_name.clone();
+            let task_prov = provenance.clone();
+            let task_state = state.clone();
+            let task_tx = resp_tx.clone();
+            in_flight_tasks.push(tokio::spawn(async move {
+                let _permit = permit;
+                let resp = dispatch(
+                    &mut task_role,
+                    &mut task_auth_role,
+                    &mut task_client_name,
+                    peer_uid,
+                    &task_prov,
+                    id,
+                    &method,
+                    params,
+                    &task_state,
+                )
+                .await;
+                let _ = task_tx.send(resp.to_string()).await;
+            }));
         }
     }
+
+    for h in in_flight_tasks {
+        h.abort();
+    }
+    drop(resp_tx);
+    let _ = writer_task.await;
 }
 
 /// Returns `true` ONLY for local CLI/TUI control connections (`ClientRole::Control`)
@@ -2304,9 +2422,29 @@ async fn dispatch(
         }
         (ClientRole::Control, "session.workspace.close") => {
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            let data = state.data_dir.clone();
+            let doomed_seats: Vec<String> = {
+                let doc = session::load_arc(&data);
+                doc.workspaces
+                    .iter()
+                    .find(|w| w.id == workspace_id || w.name.eq_ignore_ascii_case(workspace_id))
+                    .map(|w| {
+                        w.tabs
+                            .iter()
+                            .flat_map(|t| t.panes.iter())
+                            .map(|p| p.seat_id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             match session::close_workspace(&data, &state.runtime_dir, &state.pty, workspace_id) {
-                Ok(v) => jsonrpc_ok(id, v),
+                Ok(v) => {
+                    for sid in &doomed_seats {
+                        pause_loops_for_seat(state, sid);
+                        state.mailbox_hub.mark_seat_closed(sid);
+                    }
+                    jsonrpc_ok(id, v)
+                }
                 Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
             }
         }
@@ -2351,9 +2489,28 @@ async fn dispatch(
         (ClientRole::Control, "session.tab.close") => {
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
             let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            let data = state.data_dir.clone();
+            let doomed_seats: Vec<String> = {
+                let doc = session::load_arc(&data);
+                doc.workspaces
+                    .iter()
+                    .find(|w| w.id == workspace_id || w.name.eq_ignore_ascii_case(workspace_id))
+                    .and_then(|w| {
+                        w.tabs
+                            .iter()
+                            .find(|t| t.id == tab_id || t.name.eq_ignore_ascii_case(tab_id))
+                    })
+                    .map(|t| t.panes.iter().map(|p| p.seat_id.clone()).collect())
+                    .unwrap_or_default()
+            };
             match session::close_tab(&data, &state.runtime_dir, &state.pty, workspace_id, tab_id) {
-                Ok(v) => jsonrpc_ok(id, v),
+                Ok(v) => {
+                    for sid in &doomed_seats {
+                        pause_loops_for_seat(state, sid);
+                        state.mailbox_hub.mark_seat_closed(sid);
+                    }
+                    jsonrpc_ok(id, v)
+                }
                 Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
             }
         }
@@ -2362,8 +2519,14 @@ async fn dispatch(
             let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
             let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
             let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("");
+            let name = params.get("name").and_then(|v| v.as_str());
+            let extra_args = params.get("args").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            });
             let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::open_pane(
+            match session::open_pane_with_options(
                 &data,
                 &state.runtime_dir,
                 &state.pty,
@@ -2371,6 +2534,8 @@ async fn dispatch(
                 tab_id,
                 cwd,
                 program,
+                name,
+                extra_args,
             ) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
@@ -2523,8 +2688,10 @@ async fn dispatch(
                 Ok(v) => {
                     if let Some(closed_sid) = v.get("seat_id").and_then(|s| s.as_str()) {
                         pause_loops_for_seat(state, closed_sid);
+                        state.mailbox_hub.mark_seat_closed(closed_sid);
                     } else if !target.trim().is_empty() {
                         pause_loops_for_seat(state, target);
+                        state.mailbox_hub.mark_seat_closed(target);
                     }
                     jsonrpc_ok(id, v)
                 }
@@ -8993,23 +9160,84 @@ async fn dispatch(
             jsonrpc_ok(id, overview)
         }
 
-        // ── Unified Durable Queued Agent Messaging (`msg.*`) ──
-        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.send") => {
-            let Some(to_target) = params
-                .get("to_target")
-                .or_else(|| params.get("to_seat"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
+        // ── Pure-Rust Daemon-Native Live Task DAG Engine (`dag.*`) ──
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.create") => {
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match dag_engine::create_dag(&data, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.set" | "dag.update") => {
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match dag_engine::set_dag_node(&data, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.batch") => {
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match dag_engine::batch_dag_ops(&data, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.status" | "dag.get") => {
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match dag_engine::get_dag_status(&data, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.list") => {
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            jsonrpc_ok(id, dag_engine::list_dags(&data))
+        }
+        (ClientRole::Control, "dag.reset") => {
+            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
+            match dag_engine::reset_dag(&data, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+
+        // ── Unified Durable Queued Agent Messaging (`msg.*` + native `agent.*` parity on control.sock) ──
+        (
+            ClientRole::Control | ClientRole::Adapter { .. },
+            "msg.send" | "agent.tell" | "session.pane.tell" | "agent.ask" | "session.pane.ask",
+        ) => {
+            let is_ask = matches!(method, "agent.ask" | "session.pane.ask");
+            let is_agent_alias = matches!(
+                method,
+                "agent.tell" | "session.pane.tell" | "agent.ask" | "session.pane.ask"
+            );
+            let Some(raw_to_target) =
+                param_nonempty_str(&params, &["to_target", "to_seat", "to", "target"])
             else {
                 return jsonrpc_err(
                     id,
                     ERR_INVALID_PARAMS,
-                    "missing params.to_seat or params.to_target",
+                    "missing params.to_seat, params.to_target, or params.target",
                     None,
                 );
             };
+            let mut to_machine = params
+                .get("to_machine")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let mut to_target = raw_to_target.clone();
+            if to_machine.is_none()
+                && let Some((lhs, rhs)) = raw_to_target.rsplit_once('@')
+                && !lhs.trim().is_empty()
+                && !rhs.trim().is_empty()
+                && !rhs.contains(':')
+                && !rhs.contains(' ')
+            {
+                to_target = lhs.trim().to_string();
+                to_machine = Some(rhs.trim().to_string());
+            }
             let from_seat = match role {
                 ClientRole::Adapter {
                     seat_id: auth_sid, ..
@@ -9054,25 +9282,110 @@ async fn dispatch(
                     }
                     auth_sid.clone()
                 }
-                _ => params
-                    .get("from_seat")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("control")
-                    .to_string(),
+                _ => param_nonempty_str(&params, &["from_seat", "from", "_caller_seat_id"])
+                    .unwrap_or_else(|| "control".to_string()),
             };
-            let to_machine = params
-                .get("to_machine")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let mut text = params
-                .get("text")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-                .unwrap_or_default();
+            let is_remote = {
+                let st = state.store.lock().unwrap();
+                !is_local_machine_target(&st, to_machine.as_deref())
+            };
+            let mut resolved_display_name: Option<String> = None;
+            if !is_remote && matches!(role, ClientRole::Control) {
+                let data_dir = { state.store.lock().unwrap().data_dir().to_path_buf() };
+                let doc = session::load_arc(&data_dir);
+                let caller_hint = if from_seat != "control" {
+                    Some(from_seat.as_str())
+                } else {
+                    None
+                };
+                if let Some(res_target) =
+                    session::resolve_target_for_caller(&doc, caller_hint, &to_target)
+                {
+                    resolved_display_name = Some(if !res_target.pane_name.trim().is_empty() {
+                        res_target.pane_name.clone()
+                    } else if !res_target.tab_name.trim().is_empty() {
+                        res_target.tab_name.clone()
+                    } else {
+                        res_target.seat_id.clone()
+                    });
+                    to_target = res_target.seat_id;
+                } else if (is_agent_alias
+                    || params
+                        .get("strict_target")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false))
+                    && !state.pty.is_alive(&to_target)
+                    && !state.mailbox_hub.is_native_consumer(&to_target)
+                {
+                    let caller_ws_id = caller_hint.and_then(|cs| {
+                        doc.workspaces.iter().find_map(|w| {
+                            w.tabs
+                                .iter()
+                                .any(|t| {
+                                    t.panes.iter().any(|p| p.seat_id.eq_ignore_ascii_case(cs))
+                                })
+                                .then(|| w.id.clone())
+                        })
+                    });
+                    let mut live_peers: Vec<String> = doc
+                        .workspaces
+                        .iter()
+                        .flat_map(|w| {
+                            w.tabs
+                                .iter()
+                                .flat_map(move |t| t.panes.iter().map(move |p| (w, t, p)))
+                        })
+                        .filter(|(_, _, p)| p.seat_id != from_seat)
+                        .filter(|(w, _, _)| {
+                            caller_ws_id
+                                .as_deref()
+                                .is_none_or(|cws| w.id == cws)
+                        })
+                        .map(|(w, t, p)| {
+                            let label = if !p.name.trim().is_empty() {
+                                p.name.trim()
+                            } else if !t.name.trim().is_empty() {
+                                t.name.trim()
+                            } else {
+                                p.seat_id.as_str()
+                            };
+                            format!("{label} ({}, ws={})", p.seat_id, w.name)
+                        })
+                        .collect();
+                    if live_peers.is_empty() {
+                        live_peers = doc
+                            .workspaces
+                            .iter()
+                            .flat_map(|w| {
+                                w.tabs
+                                    .iter()
+                                    .flat_map(move |t| t.panes.iter().map(move |p| (w, t, p)))
+                            })
+                            .filter(|(_, _, p)| p.seat_id != from_seat)
+                            .map(|(w, t, p)| {
+                                let label = if !p.name.trim().is_empty() {
+                                    p.name.trim()
+                                } else if !t.name.trim().is_empty() {
+                                    t.name.trim()
+                                } else {
+                                    p.seat_id.as_str()
+                                };
+                                format!("{label} ({}, ws={})", p.seat_id, w.name)
+                            })
+                            .collect();
+                    }
+                    return jsonrpc_err(
+                        id,
+                        ERR_NOT_FOUND,
+                        format!(
+                            "Unknown recipient '{to_target}'. Online teammates: [{}]",
+                            live_peers.join(", ")
+                        ),
+                        Some(json!({ "live_peers": live_peers })),
+                    );
+                }
+            }
+            let mut text = param_nonempty_str(&params, &["text", "message"]).unwrap_or_default();
             let mut payload = params.get("payload").cloned().unwrap_or(Value::Null);
             if let Some(body) = params.get("body") {
                 match body {
@@ -9087,6 +9400,46 @@ async fn dispatch(
                             payload = other.clone();
                         }
                     }
+                }
+            }
+            let delivery_mode = params
+                .get("delivery_mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    if is_agent_alias
+                        || params
+                            .get("no_pty_inject")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    {
+                        Some("mailbox".to_string())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(ref mode) = delivery_mode {
+                if payload.is_null() {
+                    payload = json!({ "_delivery_mode": mode });
+                } else if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_delivery_mode".to_string(), json!(mode));
+                }
+            }
+            let no_reply_needed = params
+                .get("no_reply_needed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || params
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "ack" | "final" | "fyi"));
+            if no_reply_needed {
+                if payload.is_null() {
+                    payload = json!({ "_no_reply_needed": true });
+                } else if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_no_reply_needed".to_string(), json!(true));
                 }
             }
             let reply_to_seat = params
@@ -9111,14 +9464,34 @@ async fn dispatch(
                 }
             }
 
+            let correlation_id = params
+                .get("correlation_id")
+                .or_else(|| params.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    if is_ask {
+                        Some(format!("ask_{}", Uuid::new_v4().simple()))
+                    } else {
+                        None
+                    }
+                });
+            let lane = normalize_msg_lane(
+                params.get("lane").and_then(|v| v.as_str()),
+                correlation_id.as_deref(),
+                &from_seat,
+            );
+            if payload.is_null() {
+                payload = json!({ "_lane": lane });
+            } else if let Some(obj) = payload.as_object_mut() {
+                obj.insert("_lane".to_string(), json!(lane));
+            }
+
             let input = AgentMessageEnqueueInput {
-                from_seat,
+                from_seat: from_seat.clone(),
                 to_machine: to_machine.clone(),
-                to_target,
-                correlation_id: params
-                    .get("correlation_id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
+                to_target: to_target.clone(),
+                correlation_id,
                 reply_to,
                 subject: params
                     .get("subject")
@@ -9151,10 +9524,6 @@ async fn dispatch(
                 payload,
             };
 
-            let is_remote = {
-                let st = state.store.lock().unwrap();
-                !is_local_machine_target(&st, to_machine.as_deref())
-            };
             if is_remote {
                 if is_remote_mesh {
                     return jsonrpc_err(
@@ -9213,15 +9582,192 @@ async fn dispatch(
             };
             match res {
                 Ok((msg, deduplicated)) => {
-                    if !deduplicated {
+                    let inbox_seq = if !deduplicated {
+                        let seq = state.mailbox_hub.notify_seat(&msg.to_target);
                         state.loop_supervisor.notify_queue_activity();
+                        seq
+                    } else {
+                        state.mailbox_hub.inbox_seq(&msg.to_target)
+                    };
+                    let recipient_waiting = state.mailbox_hub.has_active_waiter(&msg.to_target);
+                    let recipient_mcp = state.mailbox_hub.is_mcp_online(&msg.to_target);
+                    let recipient_native = state.mailbox_hub.is_native_consumer(&msg.to_target);
+                    let recipient_alive = state.pty.is_alive(&msg.to_target);
+                    let recipient_status = if recipient_waiting {
+                        "waiting_for_message"
+                    } else if recipient_mcp == Some(true) {
+                        "online_mailbox"
+                    } else if recipient_mcp == Some(false) {
+                        "offline_disconnected"
+                    } else if recipient_native {
+                        "online_mailbox"
+                    } else if recipient_alive {
+                        "online_pty"
+                    } else {
+                        "offline_queued"
+                    };
+                    let wakeup_method = if recipient_waiting {
+                        "instant_notify"
+                    } else if recipient_native {
+                        "mailbox_hook"
+                    } else if msg.wake_agent {
+                        "mailbox_with_idle_nudge"
+                    } else {
+                        "queued"
+                    };
+                    let (sender_unread, sender_unread_lanes) = if from_seat != "control" {
+                        state
+                            .store
+                            .lock()
+                            .ok()
+                            .and_then(|st| st.list_agent_inbox_messages(&from_seat, Some("pending"), 50).ok())
+                            .map(|v| {
+                                let cnt = v.len();
+                                let (_, lanes) = interleave_messages_by_lane(v);
+                                (cnt, lanes)
+                            })
+                            .unwrap_or((0, Vec::new()))
+                    } else {
+                        (0, Vec::new())
+                    };
+                    if is_ask && from_seat != "control" {
+                        // Event-driven zero-PTY wait for the correlated reply on `correlation_id`!
+                        let ask_corr = msg.correlation_id.clone().unwrap_or_else(|| msg.msg_id.clone());
+                        let ask_timeout_ms = params
+                            .get("timeout_ms")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(30_000)
+                            .clamp(100, 120_000);
+                        let ask_started = std::time::Instant::now();
+                        let ask_deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(ask_timeout_ms);
+                        let waiter = state.mailbox_hub.register_waiter(&from_seat);
+                        let notify = waiter.notify_handle();
+                        let presence_notify = state.mailbox_hub.presence_notify();
+                        let mut reply_msg: Option<lattice_storage::QueuedAgentMessage> = None;
+                        let mut mutual_msg: Option<lattice_storage::QueuedAgentMessage> = None;
+                        loop {
+                            let nf = notify.notified();
+                            tokio::pin!(nf);
+                            nf.as_mut().enable();
+                            let pf = presence_notify.notified();
+                            tokio::pin!(pf);
+                            pf.as_mut().enable();
+                            {
+                                let mut st = state.store.lock().unwrap();
+                                if let Ok(pending) =
+                                    st.list_agent_inbox_messages(&from_seat, Some("pending"), 100)
+                                {
+                                    if let Some(hit) = pending.iter().find(|m| {
+                                        m.correlation_id.as_deref() == Some(ask_corr.as_str())
+                                            || m.reply_to.as_deref() == Some(msg.msg_id.as_str())
+                                    }) {
+                                        let acked = st
+                                            .ack_agent_message(
+                                                &hit.msg_id,
+                                                Some(&from_seat),
+                                                Some(json!({ "read_via": "agent.ask" })),
+                                            )
+                                            .unwrap_or_else(|_| hit.clone());
+                                        reply_msg = Some(acked);
+                                        break;
+                                    }
+                                    // Mutual-Ask Deadlock Breaker:
+                                    // If `msg.to_target` simultaneously sent us an unread message while
+                                    // we are waiting on them (e.g. A asks B while B asks A), break the
+                                    // deadlock immediately (<1ms) and surface their inbound message!
+                                    if let Some(peer_in) = pending.iter().find(|m| {
+                                        m.from_seat.eq_ignore_ascii_case(&msg.to_target)
+                                            || seat_id_matches(Some(&m.from_seat), &msg.to_target)
+                                    }) {
+                                        let acked = st
+                                            .ack_agent_message(
+                                                &peer_in.msg_id,
+                                                Some(&from_seat),
+                                                Some(json!({ "read_via": "agent.ask.mutual_deadlock_break" })),
+                                            )
+                                            .unwrap_or_else(|_| peer_in.clone());
+                                        mutual_msg = Some(acked);
+                                        break;
+                                    }
+                                }
+                            }
+                            if state.mailbox_hub.is_mcp_online(&msg.to_target) == Some(false)
+                                || tokio::time::Instant::now() >= ask_deadline
+                            {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = &mut nf => {}
+                                _ = &mut pf => {}
+                                _ = tokio::time::sleep_until(ask_deadline) => { break; }
+                            }
+                        }
+                        if let Some(rm) = reply_msg {
+                            return jsonrpc_ok(
+                                id,
+                                json!({
+                                    "ok": true,
+                                    "msg_id": msg.msg_id,
+                                    "reply_msg_id": rm.msg_id,
+                                    "reply": rm.text,
+                                    "text": rm.text,
+                                    "from": resolved_display_name.unwrap_or_else(|| msg.to_target.clone()),
+                                    "lane": lane,
+                                    "thread_id": ask_corr,
+                                    "duration_ms": ask_started.elapsed().as_millis() as u64,
+                                    "via": "native_mailbox",
+                                }),
+                            );
+                        }
+                        if let Some(mm) = mutual_msg {
+                            return jsonrpc_ok(
+                                id,
+                                json!({
+                                    "ok": true,
+                                    "mutual_pending": true,
+                                    "msg_id": msg.msg_id,
+                                    "inbound_msg_id": mm.msg_id,
+                                    "inbound_lane": msg_lane_of(&mm),
+                                    "reply": mm.text,
+                                    "text": mm.text,
+                                    "from": resolved_display_name.unwrap_or_else(|| msg.to_target.clone()),
+                                    "thread_id": mm.correlation_id.clone().unwrap_or_else(|| mm.msg_id.clone()),
+                                    "duration_ms": ask_started.elapsed().as_millis() as u64,
+                                    "via": "mutual_deadlock_breaker",
+                                    "hint": format!("Peer messaged you concurrently (id={}); reply to '{}' to resolve both sides without deadlock.", mm.msg_id, mm.msg_id),
+                                }),
+                            );
+                        }
+                        return jsonrpc_ok(
+                            id,
+                            json!({
+                                "ok": false,
+                                "timed_out": true,
+                                "msg_id": msg.msg_id,
+                                "delivered_to": msg.to_target,
+                                "delivered_to_name": resolved_display_name,
+                                "thread_id": ask_corr,
+                                "duration_ms": ask_started.elapsed().as_millis() as u64,
+                                "recipient_status": recipient_status,
+                            }),
+                        );
                     }
                     jsonrpc_ok(
                         id,
                         json!({
+                            "ok": true,
                             "message": msg,
                             "msg_id": msg.msg_id,
+                            "lane": lane,
+                            "delivered_to": msg.to_target,
+                            "delivered_to_name": resolved_display_name,
+                            "recipient_status": recipient_status,
                             "deduplicated": deduplicated,
+                            "inbox_seq": inbox_seq,
+                            "wakeup_method": wakeup_method,
+                            "your_unread_count": sender_unread,
+                            "your_unread_lanes": sender_unread_lanes,
                         }),
                     )
                 }
@@ -9234,13 +9780,13 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
-        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.inbox") => {
-            let requested = params
-                .get("seat_id")
-                .or_else(|| params.get("recipient"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+        (
+            ClientRole::Control | ClientRole::Adapter { .. },
+            "msg.inbox" | "agent.inbox" | "session.pane.inbox",
+        ) => {
+            let requested_owned =
+                param_nonempty_str(&params, &["seat_id", "recipient", "target", "_caller_seat_id"]);
+            let requested = requested_owned.as_deref();
             let target_seat = match role {
                 ClientRole::Adapter {
                     seat_id: auth_sid, ..
@@ -9262,35 +9808,737 @@ async fn dispatch(
                     auth_sid.clone()
                 }
                 _ => match requested {
-                    Some(s) => s.to_string(),
+                    Some(s) => {
+                        let data_dir = { state.store.lock().unwrap().data_dir().to_path_buf() };
+                        let doc = session::load_arc(&data_dir);
+                        session::resolve_target(&doc, s)
+                            .map(|r| r.seat_id)
+                            .unwrap_or_else(|| s.to_string())
+                    }
                     None => {
                         return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.seat_id", None);
                     }
                 },
             };
+            state.mailbox_hub.mark_consumer_active(&target_seat);
             let status = params.get("status").and_then(|v| v.as_str());
+            let thread_filter = params
+                .get("thread_id")
+                .or_else(|| params.get("correlation_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let from_filter = params
+                .get("from_seat")
+                .or_else(|| params.get("from"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let lane_filter = params
+                .get("lane")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let auto_ack = params
+                .get("auto_ack")
+                .or_else(|| params.get("mark_read"))
+                .or_else(|| params.get("clear"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let limit = params
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(50)
                 .clamp(1, 500) as usize;
             let res = {
-                state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .list_agent_inbox_messages(&target_seat, status, limit)
+                let mut st = state.store.lock().unwrap();
+                st.list_agent_inbox_messages(&target_seat, status, 500)
+                    .map(|all_msgs| {
+                        let mut msgs = all_msgs.clone();
+                        if let Some(lf) = lane_filter {
+                            msgs.retain(|m| msg_lane_of(m).eq_ignore_ascii_case(lf));
+                        }
+                        if let Some(tf) = thread_filter {
+                            msgs.retain(|m| {
+                                m.correlation_id.as_deref() == Some(tf) || m.msg_id == tf
+                            });
+                        }
+                        if let Some(ff) = from_filter {
+                            msgs.retain(|m| {
+                                m.from_seat.eq_ignore_ascii_case(ff)
+                                    || seat_id_matches(Some(&m.from_seat), ff)
+                            });
+                        }
+                        let (mut ordered, lanes_summary) = interleave_messages_by_lane(msgs);
+                        ordered.truncate(limit);
+                        if auto_ack {
+                            for m in &mut ordered {
+                                if matches!(m.status.as_str(), "pending" | "delivered")
+                                    && let Ok(acked) = st.ack_agent_message(
+                                        &m.msg_id,
+                                        Some(&target_seat),
+                                        Some(json!({ "read_via": "msg.inbox" })),
+                                    )
+                                {
+                                    *m = acked;
+                                }
+                            }
+                        }
+                        let returned_ids: std::collections::HashSet<String> =
+                            ordered.iter().map(|m| m.msg_id.clone()).collect();
+                        let pending_all: Vec<_> = all_msgs
+                            .into_iter()
+                            .filter(|m| m.status == "pending")
+                            .collect();
+                        let other_lanes_unread = summarize_other_lanes(&pending_all, &returned_ids);
+                        (ordered, lanes_summary, other_lanes_unread)
+                    })
+            };
+            let name_map = {
+                let d = state.store.lock().unwrap().data_dir().to_path_buf();
+                session::seat_display_names_cached(&d)
             };
             match res {
-                Ok(messages) => jsonrpc_ok(
+                Ok((messages, lanes_summary, other_lanes_unread)) => {
+                    let enriched: Vec<Value> = messages
+                        .iter()
+                        .map(|m| enrich_msg_with_names(m, &name_map))
+                        .collect();
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "seat_id": target_seat,
+                            "seat_name": name_map.get(&target_seat).cloned().unwrap_or_else(|| target_seat.clone()),
+                            "messages": enriched,
+                            "total": enriched.len(),
+                            "lanes": lanes_summary,
+                            "other_lanes_unread": other_lanes_unread,
+                            "inbox_seq": state.mailbox_hub.inbox_seq(&target_seat),
+                        }),
+                    )
+                }
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.wait" | "agent.wait") => {
+            let requested_owned =
+                param_nonempty_str(&params, &["seat_id", "recipient", "target", "_caller_seat_id"]);
+            let requested = requested_owned.as_deref();
+            let target_seat = match role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => {
+                    if let Some(req) = requested {
+                        let auth_slug = canonical_seat_slug(auth_sid);
+                        let req_slug = canonical_seat_slug(req);
+                        if !seat_id_matches(Some(auth_sid), req)
+                            && (auth_slug.is_empty() || auth_slug != req_slug)
+                        {
+                            return jsonrpc_err(
+                                id,
+                                ERR_FORBIDDEN_SCOPE,
+                                "FORBIDDEN_SCOPE: adapter may only wait on its own inbox",
+                                None,
+                            );
+                        }
+                    }
+                    auth_sid.clone()
+                }
+                _ => match requested {
+                    Some(s) => {
+                        let data_dir = { state.store.lock().unwrap().data_dir().to_path_buf() };
+                        let doc = session::load_arc(&data_dir);
+                        session::resolve_target(&doc, s)
+                            .map(|r| r.seat_id)
+                            .unwrap_or_else(|| s.to_string())
+                    }
+                    None => {
+                        return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.seat_id", None);
+                    }
+                },
+            };
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30_000)
+                .clamp(50, 120_000);
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 100) as usize;
+            let min_messages = params
+                .get("min_messages")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .clamp(1, limit as u64) as usize;
+            let auto_ack = params
+                .get("auto_ack")
+                .or_else(|| params.get("mark_read"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let thread_filter = params
+                .get("thread_id")
+                .or_else(|| params.get("correlation_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let from_filter = params
+                .get("from_seat")
+                .or_else(|| params.get("from"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let lane_filter = params
+                .get("lane")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let started = std::time::Instant::now();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let waiter = state.mailbox_hub.register_waiter(&target_seat);
+            let notify = waiter.notify_handle();
+            let presence_notify = state.mailbox_hub.presence_notify();
+            let (name_map, from_resolved_seat, ws_peer_seats) = {
+                let d = state.store.lock().unwrap().data_dir().to_path_buf();
+                let doc = session::load_arc(&d);
+                let nm = session::seat_display_names_cached(&d);
+                let fr = from_filter.as_deref().and_then(|ff| {
+                    session::resolve_target_for_caller(&doc, Some(&target_seat), ff)
+                        .map(|r| r.seat_id)
+                });
+                let caller_ws_peers: Vec<(String, bool)> = doc
+                    .workspaces
+                    .iter()
+                    .find(|w| {
+                        w.tabs.iter().any(|t| {
+                            t.panes
+                                .iter()
+                                .any(|p| p.seat_id.eq_ignore_ascii_case(&target_seat))
+                        })
+                    })
+                    .map(|w| {
+                        w.tabs
+                            .iter()
+                            .flat_map(|t| {
+                                let t_unnamed = t.name.trim().is_empty() || t.name.trim() == "1";
+                                t.panes.iter().map(move |p| {
+                                    let named = !p.name.trim().is_empty() || !t_unnamed;
+                                    (p.seat_id.clone(), named)
+                                })
+                            })
+                            .filter(|(sid, _)| !sid.eq_ignore_ascii_case(&target_seat))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (nm, fr, caller_ws_peers)
+            };
+
+            loop {
+                let notified_fut = notify.notified();
+                tokio::pin!(notified_fut);
+                notified_fut.as_mut().enable();
+                let presence_fut = presence_notify.notified();
+                tokio::pin!(presence_fut);
+                presence_fut.as_mut().enable();
+
+                let now_reached_deadline = tokio::time::Instant::now() >= deadline;
+                let watched_peer_offline = from_resolved_seat
+                    .as_deref()
+                    .or(from_filter.as_deref())
+                    .is_some_and(|s| state.mailbox_hub.is_mcp_online(s) == Some(false));
+                let all_peers_offline = from_filter.is_none() && {
+                    let mut ever = 0usize;
+                    let mut online = 0usize;
+                    let mut other_named_alive = 0usize;
+                    for (ps, is_named) in &ws_peer_seats {
+                        match state.mailbox_hub.is_mcp_online(ps) {
+                            Some(true) => {
+                                ever += 1;
+                                online += 1;
+                            }
+                            Some(false) => {
+                                ever += 1;
+                            }
+                            None => {
+                                if *is_named && state.pty.is_alive(ps) {
+                                    other_named_alive += 1;
+                                }
+                            }
+                        }
+                    }
+                    ever > 0 && online == 0 && other_named_alive == 0
+                };
+                let stop_waiting = now_reached_deadline || watched_peer_offline || all_peers_offline;
+                let found = {
+                    let mut st = state.store.lock().unwrap();
+                    match st.list_agent_inbox_messages(&target_seat, Some("pending"), 500) {
+                        Ok(all_pending) => {
+                            let mut msgs = all_pending.clone();
+                            if let Some(ref lf) = lane_filter {
+                                msgs.retain(|m| msg_lane_of(m).eq_ignore_ascii_case(lf));
+                            }
+                            if let Some(ref tf) = thread_filter {
+                                msgs.retain(|m| {
+                                    m.correlation_id.as_deref() == Some(tf.as_str())
+                                        || m.msg_id == *tf
+                                });
+                            }
+                            if let Some(ref ff) = from_filter {
+                                msgs.retain(|m| {
+                                    m.from_seat.eq_ignore_ascii_case(ff)
+                                        || seat_id_matches(Some(&m.from_seat), ff)
+                                        || from_resolved_seat.as_deref() == Some(m.from_seat.as_str())
+                                        || name_map
+                                            .get(&m.from_seat)
+                                            .is_some_and(|n| n.eq_ignore_ascii_case(ff))
+                                });
+                            }
+                            let ready = msgs.len() >= min_messages
+                                || (stop_waiting && !msgs.is_empty());
+                            if !ready {
+                                Ok(None)
+                            } else {
+                                let (mut ordered, lanes_summary) =
+                                    interleave_messages_by_lane(msgs);
+                                ordered.truncate(limit);
+                                if auto_ack {
+                                    for m in &mut ordered {
+                                        if let Ok(acked) = st.ack_agent_message(
+                                            &m.msg_id,
+                                            Some(&target_seat),
+                                            Some(json!({ "read_via": "msg.wait" })),
+                                        ) {
+                                            *m = acked;
+                                        }
+                                    }
+                                }
+                                let returned_ids: std::collections::HashSet<String> =
+                                    ordered.iter().map(|m| m.msg_id.clone()).collect();
+                                let other_lanes =
+                                    summarize_other_lanes(&all_pending, &returned_ids);
+                                Ok(Some((ordered, lanes_summary, other_lanes)))
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                match found {
+                    Ok(Some((msgs, lanes_summary, other_lanes))) => {
+                        let fresh_names = session::seat_display_names_cached(&state.data_dir);
+                        let enriched: Vec<Value> = msgs
+                            .iter()
+                            .map(|m| enrich_msg_with_names(m, &fresh_names))
+                            .collect();
+                        return jsonrpc_ok(
+                            id,
+                            json!({
+                                "seat_id": target_seat,
+                                "seat_name": fresh_names.get(&target_seat).cloned().unwrap_or_else(|| target_seat.clone()),
+                                "messages": enriched,
+                                "count": enriched.len(),
+                                "lanes": lanes_summary,
+                                "other_lanes_unread": other_lanes,
+                                "peer_offline": watched_peer_offline,
+                                "all_peers_offline": all_peers_offline,
+                                "timed_out": now_reached_deadline && enriched.len() < min_messages,
+                                "wait_ms": started.elapsed().as_millis() as u64,
+                                "inbox_seq": waiter.current_seq(),
+                            }),
+                        );
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                    Ok(None) => {}
+                }
+
+                if watched_peer_offline || all_peers_offline {
+                    let other_lanes = {
+                        let st = state.store.lock().unwrap();
+                        let all_p = st
+                            .list_agent_inbox_messages(&target_seat, Some("pending"), 200)
+                            .unwrap_or_default();
+                        summarize_other_lanes(&all_p, &std::collections::HashSet::new())
+                    };
+                    return jsonrpc_ok(
+                        id,
+                        json!({
+                            "seat_id": target_seat,
+                            "messages": [],
+                            "count": 0,
+                            "other_lanes_unread": other_lanes,
+                            "peer_offline": watched_peer_offline,
+                            "all_peers_offline": all_peers_offline,
+                            "timed_out": false,
+                            "wait_ms": started.elapsed().as_millis() as u64,
+                            "inbox_seq": waiter.current_seq(),
+                        }),
+                    );
+                }
+
+                if now_reached_deadline {
+                    let other_lanes = {
+                        let st = state.store.lock().unwrap();
+                        let all_p = st
+                            .list_agent_inbox_messages(&target_seat, Some("pending"), 200)
+                            .unwrap_or_default();
+                        summarize_other_lanes(&all_p, &std::collections::HashSet::new())
+                    };
+                    return jsonrpc_ok(
+                        id,
+                        json!({
+                            "seat_id": target_seat,
+                            "messages": [],
+                            "count": 0,
+                            "other_lanes_unread": other_lanes,
+                            "peer_offline": false,
+                            "all_peers_offline": false,
+                            "timed_out": true,
+                            "wait_ms": started.elapsed().as_millis() as u64,
+                            "inbox_seq": waiter.current_seq(),
+                        }),
+                    );
+                }
+
+                tokio::select! {
+                    _ = &mut notified_fut => {}
+                    _ = &mut presence_fut => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+        }
+        (
+            ClientRole::Control | ClientRole::Adapter { .. },
+            "msg.peers" | "msg.whoami" | "agent.whoami" | "agent.list" | "agent.roster" | "agent.find",
+        ) => {
+            let is_whoami = matches!(method, "msg.whoami" | "agent.whoami");
+            let find_query = if method == "agent.find" {
+                params
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let caller_seat: Option<String> = match role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => Some(auth_sid.clone()),
+                _ => param_nonempty_str(&params, &["seat_id", "caller_seat", "_caller_seat_id"]),
+            };
+            if let Some(ref sid) = caller_seat {
+                state.mailbox_hub.mark_consumer_active(sid);
+            }
+            // Optional semantic role/name claim via `msg.whoami { seat_id, name }`
+            if is_whoami
+                && matches!(role, ClientRole::Control)
+                && let (Some(sid), Some(new_name)) = (
+                    caller_seat.as_deref(),
+                    params
+                        .get("name")
+                        .or_else(|| params.get("role"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                )
+            {
+                let data_dir = { state.store.lock().unwrap().data_dir().to_path_buf() };
+                let _ = session::set_pane_name(&data_dir, sid, new_name);
+            }
+
+            let include_self = params
+                .get("include_self")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let include_shells = params
+                .get("include_shells")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let include_exited = params
+                .get("include_exited")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut shell_panes_hidden: usize = 0;
+            let mut exited_panes_hidden: usize = 0;
+            let local_machine = state.local_machine_id.clone();
+            let mut self_entry: Option<Value> = None;
+            let mut peers: Vec<Value> = Vec::new();
+
+            let scope = params
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "workspace".to_string());
+            let mut other_workspaces_peers_count: usize = 0;
+
+            match role {
+                ClientRole::Adapter {
+                    seat_id: auth_sid, ..
+                } => {
+                    let st = state.store.lock().unwrap();
+                    let auth_run = st
+                        .get_seat(auth_sid)
+                        .ok()
+                        .and_then(|v| v["run_id"].as_str().map(String::from))
+                        .unwrap_or_default();
+                    let run_seats = if !auth_run.is_empty() {
+                        st.list_seats(&auth_run).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    for seat in run_seats {
+                        let sid = seat["seat_id"].as_str().unwrap_or("").to_string();
+                        let role_str = seat["role"].as_str().unwrap_or(&sid);
+                        let harness_str = seat["current_harness"].as_str().unwrap_or("");
+                        let unread = st
+                            .list_agent_inbox_messages(&sid, Some("pending"), 50)
+                            .map(|v| v.len())
+                            .unwrap_or(0);
+                        let is_self = sid == *auth_sid;
+                        let entry = json!({
+                            "seat_id": sid,
+                            "name": role_str,
+                            "role": role_str,
+                            "harness": harness_str,
+                            "state": "active",
+                            "unread_count": unread,
+                            "native_mailbox": state.mailbox_hub.is_native_consumer(&sid),
+                            "waiting": state.mailbox_hub.has_active_waiter(&sid),
+                            "machine": local_machine,
+                            "is_self": is_self,
+                        });
+                        if is_self {
+                            self_entry = Some(entry.clone());
+                        }
+                        if include_self || !is_self {
+                            peers.push(entry);
+                        }
+                    }
+                }
+                _ => {
+                    // Lock-free O(1) fast path: zero Mutex<Storage> lock, zero Fjall scan, zero SessionDoc clone!
+                    let doc = session::load_arc(&state.data_dir);
+                    let st_unread: HashMap<String, usize> = {
+                        let counts_guard = state
+                            .pending_msg_counts
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut counts = HashMap::new();
+                        for ws in &doc.workspaces {
+                            for tab in &ws.tabs {
+                                for pane in &tab.panes {
+                                    let slug = lattice_storage::canonical_seat_slug(&pane.seat_id);
+                                    let c = counts_guard.get(&slug).copied().unwrap_or(0);
+                                    counts.insert(pane.seat_id.clone(), c);
+                                }
+                            }
+                        }
+                        counts
+                    };
+                    let caller_ws_id: Option<String> = caller_seat.as_deref().and_then(|cs| {
+                        doc.workspaces.iter().find_map(|w| {
+                            w.tabs
+                                .iter()
+                                .any(|t| {
+                                    t.panes.iter().any(|p| p.seat_id.eq_ignore_ascii_case(cs))
+                                })
+                                .then(|| w.id.clone())
+                        })
+                    });
+                    let all_seat_ids: Vec<&str> = doc
+                        .workspaces
+                        .iter()
+                        .flat_map(|w| w.tabs.iter())
+                        .flat_map(|t| t.panes.iter())
+                        .map(|p| p.seat_id.as_str())
+                        .collect();
+                    let pty_snapshots = state.pty.batch_seat_status_snapshots(&all_seat_ids);
+                    let now_epoch_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                        .unwrap_or(0);
+                    let mut all_entries: Vec<(bool, Value)> = Vec::new();
+                    for ws in &doc.workspaces {
+                        let same_ws = caller_ws_id.as_deref().is_none_or(|cws| ws.id == cws);
+                        for tab in &ws.tabs {
+                            for pane in &tab.panes {
+                                let is_self = caller_seat
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case(&pane.seat_id));
+                                let (alive, raw_state, last_out_ms) = pty_snapshots
+                                    .get(&pane.seat_id)
+                                    .map(|(a, o, t)| (*a, o.as_deref(), *t))
+                                    .unwrap_or((false, None, 0));
+                                let mcp_online = state.mailbox_hub.is_mcp_online(&pane.seat_id);
+                                let native_mb = state.mailbox_hub.is_native_consumer(&pane.seat_id);
+                                let is_unnamed_shell = pane.name.trim().is_empty()
+                                    && (tab.name.trim().is_empty() || tab.name.trim() == "1")
+                                    && matches!(
+                                        pane.program.trim().to_ascii_lowercase().as_str(),
+                                        "sh" | "bash" | "zsh" | "fish" | "dash" | "pwsh" | "powershell.exe" | "cmd.exe"
+                                    )
+                                    && !native_mb
+                                    && mcp_online.is_none();
+                                if !include_shells && !is_self && is_unnamed_shell {
+                                    if same_ws {
+                                        shell_panes_hidden += 1;
+                                    }
+                                    continue;
+                                }
+                                if !include_exited && !is_self && !alive && mcp_online.is_none() {
+                                    if same_ws {
+                                        exited_panes_hidden += 1;
+                                    }
+                                    continue;
+                                }
+                                let is_idle_fast = alive
+                                    && raw_state.is_none_or(|s| {
+                                        !matches!(
+                                            s.trim().to_ascii_lowercase().as_str(),
+                                            "working"
+                                                | "running"
+                                                | "busy"
+                                                | "blocked"
+                                                | "approval"
+                                                | "permission"
+                                                | "question"
+                                                | "waiting_approval"
+                                        )
+                                    })
+                                    && now_epoch_ms.saturating_sub(last_out_ms) >= 1_000;
+                                let status = if mcp_online == Some(false) {
+                                    "offline"
+                                } else if !alive && mcp_online != Some(true) {
+                                    "exited"
+                                } else if state.mailbox_hub.has_active_waiter(&pane.seat_id) {
+                                    "waiting_for_message"
+                                } else if mcp_online == Some(true) {
+                                    "online"
+                                } else if let Some(s) = raw_state {
+                                    s
+                                } else if is_idle_fast {
+                                    "idle"
+                                } else {
+                                    "working"
+                                };
+                                let online = matches!(status, "online" | "waiting_for_message" | "idle" | "working");
+                                let display_name = if !pane.name.trim().is_empty() {
+                                    pane.name.trim().to_string()
+                                } else if !tab.name.trim().is_empty() && tab.name != "1" {
+                                    tab.name.trim().to_string()
+                                } else {
+                                    pane.seat_id.clone()
+                                };
+                                let entry = json!({
+                                    "seat_id": pane.seat_id,
+                                    "name": display_name,
+                                    "target": format!("{}:{}:{}", ws.id, tab.id, pane.id),
+                                    "workspace_id": ws.id,
+                                    "workspace_name": ws.name,
+                                    "same_workspace": same_ws,
+                                    "tab_id": tab.id,
+                                    "tab_name": tab.name,
+                                    "program": pane.program,
+                                    "cwd": pane.cwd,
+                                    "alive": alive,
+                                    "online": online,
+                                    "state": status,
+                                    "unread_count": st_unread.get(&pane.seat_id).copied().unwrap_or(0),
+                                    "native_mailbox": native_mb,
+                                    "waiting": state.mailbox_hub.has_active_waiter(&pane.seat_id),
+                                    "machine": local_machine,
+                                    "is_self": is_self,
+                                });
+                                if is_self {
+                                    self_entry = Some(entry.clone());
+                                }
+                                if include_self || !is_self {
+                                    all_entries.push((same_ws, entry));
+                                }
+                            }
+                        }
+                    }
+                    // Sort same-workspace peers FIRST so agents never confuse unrelated workspaces!
+                    all_entries.sort_by(|a, b| b.0.cmp(&a.0));
+                    let has_same_ws_teammates = all_entries.iter().any(|(same, e)| {
+                        *same && !e["is_self"].as_bool().unwrap_or(false)
+                    });
+                    if scope == "workspace" && caller_ws_id.is_some() && has_same_ws_teammates {
+                        for (same, e) in all_entries {
+                            if same {
+                                peers.push(e);
+                            } else {
+                                other_workspaces_peers_count += 1;
+                            }
+                        }
+                    } else {
+                        peers = all_entries.into_iter().map(|(_, e)| e).collect();
+                    }
+                }
+            }
+
+            if let Some(ref q) = find_query {
+                peers.retain(|p| {
+                    let hay = format!(
+                        "{} {} {} {} {}",
+                        p["name"].as_str().unwrap_or(""),
+                        p["seat_id"].as_str().unwrap_or(""),
+                        p["tab_name"].as_str().unwrap_or(""),
+                        p["workspace_name"].as_str().unwrap_or(""),
+                        p["program"].as_str().unwrap_or("")
+                    )
+                    .to_ascii_lowercase();
+                    hay.contains(q)
+                });
+            }
+
+            if is_whoami {
+                let teammates: Vec<Value> = peers
+                    .into_iter()
+                    .filter(|p| !p["is_self"].as_bool().unwrap_or(false))
+                    .collect();
+                let online_count = teammates
+                    .iter()
+                    .filter(|p| p["online"].as_bool().unwrap_or(true))
+                    .count();
+                jsonrpc_ok(
                     id,
                     json!({
-                        "seat_id": target_seat,
-                        "messages": messages,
-                        "total": messages.len(),
+                        "self": self_entry.unwrap_or_else(|| json!({
+                            "seat_id": caller_seat,
+                            "machine": local_machine,
+                        })),
+                        "teammates": teammates,
+                        "peers": teammates,
+                        "agents": teammates,
+                        "teammate_count": teammates.len(),
+                        "online_teammates_count": online_count,
+                        "shell_panes_hidden": shell_panes_hidden,
+                        "exited_panes_hidden": exited_panes_hidden,
+                        "other_workspaces_peers_count": other_workspaces_peers_count,
+                        "machine": local_machine,
                     }),
-                ),
-                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+                )
+            } else {
+                jsonrpc_ok(
+                    id,
+                    json!({
+                        "self": self_entry,
+                        "peers": peers,
+                        "agents": peers,
+                        "matches": peers,
+                        "count": peers.len(),
+                        "total": peers.len(),
+                        "shell_panes_hidden": shell_panes_hidden,
+                        "exited_panes_hidden": exited_panes_hidden,
+                        "other_workspaces_peers_count": other_workspaces_peers_count,
+                        "machine": local_machine,
+                    }),
+                )
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "msg.ack") => {
@@ -9303,6 +10551,8 @@ async fn dispatch(
                 } => Some(auth_sid.as_str()),
                 _ => params
                     .get("seat_id")
+                    .or_else(|| params.get("caller_seat"))
+                    .or_else(|| params.get("_caller_seat_id"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty()),
@@ -9381,22 +10631,64 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
-        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.reply") => {
-            let Some(in_reply_to) = params
+        (
+            ClientRole::Control | ClientRole::Adapter { .. },
+            "msg.reply" | "agent.reply" | "session.pane.reply",
+        ) => {
+            let is_agent_reply = matches!(method, "agent.reply" | "session.pane.reply");
+            let explicit_reply_id = params
                 .get("in_reply_to")
                 .or_else(|| params.get("msg_id"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            else {
-                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.in_reply_to", None);
-            };
-            let orig = match { state.store.lock().unwrap().get_agent_message(in_reply_to) } {
-                Ok(m) => m,
-                Err(StorageError::NotFound(msg)) => {
-                    return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                .map(String::from);
+            let orig = if let Some(ref in_reply_to) = explicit_reply_id {
+                match { state.store.lock().unwrap().get_agent_message(in_reply_to) } {
+                    Ok(m) => m,
+                    Err(StorageError::NotFound(msg)) => {
+                        return jsonrpc_err(id, ERR_NOT_FOUND, msg, None);
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
                 }
-                Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+            } else {
+                // Auto-reply to the most recent message received by the caller's seat!
+                let caller_for_lookup = match role {
+                    ClientRole::Adapter {
+                        seat_id: auth_sid, ..
+                    } => Some(auth_sid.clone()),
+                    _ => param_nonempty_str(&params, &["from_seat", "seat_id", "_caller_seat_id"]),
+                };
+                let Some(ref lookup_seat) = caller_for_lookup else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "missing params.in_reply_to (or from_seat for auto-reply)",
+                        None,
+                    );
+                };
+                let recent = {
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .list_agent_inbox_messages(lookup_seat, None, 20)
+                };
+                match recent {
+                    Ok(mut msgs) => {
+                        msgs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+                        let Some(latest) = msgs.into_iter().next() else {
+                            return jsonrpc_err(
+                                id,
+                                ERR_NOT_FOUND,
+                                format!("no received messages found for seat '{lookup_seat}' to reply to"),
+                                None,
+                            );
+                        };
+                        latest
+                    }
+                    Err(e) => return jsonrpc_err(id, -32603, e.to_string(), None),
+                }
             };
             let from_seat = match role {
                 ClientRole::Adapter {
@@ -9418,12 +10710,7 @@ async fn dispatch(
                     }
                     auth_sid.clone()
                 }
-                _ => params
-                    .get("from_seat")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
+                _ => param_nonempty_str(&params, &["from_seat", "_caller_seat_id"])
                     .unwrap_or_else(|| orig.to_target.clone()),
             };
             let reply_target = orig
@@ -9446,11 +10733,7 @@ async fn dispatch(
                 .clone()
                 .unwrap_or_else(|| orig.msg_id.clone());
 
-            let mut text = params
-                .get("text")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-                .unwrap_or_default();
+            let mut text = param_nonempty_str(&params, &["text", "message"]).unwrap_or_default();
             let mut payload = params.get("payload").cloned().unwrap_or(Value::Null);
             if let Some(body) = params.get("body") {
                 match body {
@@ -9494,6 +10777,51 @@ async fn dispatch(
                         "FORBIDDEN_SCOPE: adapter cannot relay msg.reply to remote machines",
                         None,
                     );
+                }
+            }
+            let reply_lane = params
+                .get("lane")
+                .and_then(|v| v.as_str())
+                .map(|s| normalize_msg_lane(Some(s), Some(&correlation_id), &from_seat))
+                .unwrap_or_else(|| msg_lane_of(&orig));
+            if payload.is_null() {
+                payload = json!({ "_lane": reply_lane });
+            } else if let Some(obj) = payload.as_object_mut() {
+                obj.insert("_lane".to_string(), json!(reply_lane));
+            }
+            if let Some(mode) = params
+                .get("delivery_mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    orig.payload
+                        .get("_delivery_mode")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| if is_agent_reply { Some("mailbox") } else { None })
+            {
+                if payload.is_null() {
+                    payload = json!({ "_delivery_mode": mode });
+                } else if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_delivery_mode".to_string(), json!(mode));
+                }
+            }
+            let no_reply_needed = params
+                .get("no_reply_needed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || params
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "ack" | "final" | "fyi"));
+            if no_reply_needed {
+                if payload.is_null() {
+                    payload = json!({ "_no_reply_needed": true });
+                } else if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_no_reply_needed".to_string(), json!(true));
                 }
             }
             let reply_input = AgentMessageEnqueueInput {
@@ -9544,17 +10872,63 @@ async fn dispatch(
             };
             match res {
                 Ok((msg, deduplicated)) => {
-                    if !deduplicated {
+                    let inbox_seq = if !deduplicated {
+                        let seq = state.mailbox_hub.notify_seat(&msg.to_target);
                         state.loop_supervisor.notify_queue_activity();
-                    }
+                        seq
+                    } else {
+                        state.mailbox_hub.inbox_seq(&msg.to_target)
+                    };
+                    let (sender_unread, sender_unread_lanes) = if msg.from_seat != "control" {
+                        state
+                            .store
+                            .lock()
+                            .ok()
+                            .and_then(|st| st.list_agent_inbox_messages(&msg.from_seat, Some("pending"), 50).ok())
+                            .map(|v| {
+                                let cnt = v.len();
+                                let (_, lanes) = interleave_messages_by_lane(v);
+                                (cnt, lanes)
+                            })
+                            .unwrap_or((0, Vec::new()))
+                    } else {
+                        (0, Vec::new())
+                    };
+                    let name_map = {
+                        let d = state.store.lock().unwrap().data_dir().to_path_buf();
+                        session::seat_display_names(&session::load(&d))
+                    };
+                    let to_name = name_map
+                        .get(&msg.to_target)
+                        .cloned()
+                        .unwrap_or_else(|| msg.to_target.clone());
+                    let recipient_mcp = state.mailbox_hub.is_mcp_online(&msg.to_target);
+                    let recipient_status = if state.mailbox_hub.has_active_waiter(&msg.to_target) {
+                        "waiting_for_message"
+                    } else if recipient_mcp == Some(true) {
+                        "online_mailbox"
+                    } else if recipient_mcp == Some(false) {
+                        "offline_disconnected"
+                    } else if state.pty.is_alive(&msg.to_target) {
+                        "online_pty"
+                    } else {
+                        "offline_queued"
+                    };
                     jsonrpc_ok(
                         id,
                         json!({
                             "message": msg,
                             "msg_id": msg.msg_id,
+                            "lane": reply_lane,
+                            "delivered_to": msg.to_target,
+                            "delivered_to_name": to_name,
+                            "recipient_status": recipient_status,
                             "in_reply_to": orig.msg_id,
                             "correlation_id": correlation_id,
                             "deduplicated": deduplicated,
+                            "inbox_seq": inbox_seq,
+                            "your_unread_count": sender_unread,
+                            "your_unread_lanes": sender_unread_lanes,
                         }),
                     )
                 }
@@ -10503,6 +11877,160 @@ fn looks_like_raw_host_pane_target(target: &str) -> bool {
         return true;
     }
     false
+}
+
+fn param_nonempty_str(params: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = params
+            .get(*k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn normalize_msg_lane(raw: Option<&str>, correlation_id: Option<&str>, from_seat: &str) -> String {
+    if let Some(l) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let cleaned: String = l.chars().filter(|c| !c.is_control()).take(64).collect();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if let Some(cid) = correlation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("thread:{}", cid.chars().take(56).collect::<String>());
+    }
+    let from = from_seat.trim();
+    if from.is_empty() {
+        "default".to_string()
+    } else {
+        format!("from:{}", from.chars().take(58).collect::<String>())
+    }
+}
+
+fn msg_lane_of(msg: &lattice_storage::QueuedAgentMessage) -> String {
+    if let Some(l) = msg
+        .payload
+        .get("_lane")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return l.to_string();
+    }
+    normalize_msg_lane(None, msg.correlation_id.as_deref(), &msg.from_seat)
+}
+
+/// Fair multi-lane round-robin ordering with priority preemption:
+/// - Preserves strict FIFO inside each lane
+/// - Sorts lanes by `(max_priority desc, oldest_created_at_ms asc)`
+/// - Interleaves 1 message per lane per round so no chatty sender can starve concurrent senders
+///   targeting the same recipient.
+fn interleave_messages_by_lane(
+    msgs: Vec<lattice_storage::QueuedAgentMessage>,
+) -> (Vec<lattice_storage::QueuedAgentMessage>, Vec<Value>) {
+    use std::collections::{BTreeMap, VecDeque};
+
+    let mut by_lane: BTreeMap<String, Vec<lattice_storage::QueuedAgentMessage>> = BTreeMap::new();
+    for m in msgs {
+        let lane = msg_lane_of(&m);
+        by_lane.entry(lane).or_default().push(m);
+    }
+
+    let mut lane_buckets: Vec<(String, i32, i64, VecDeque<lattice_storage::QueuedAgentMessage>)> =
+        Vec::with_capacity(by_lane.len());
+    for (lane, mut list) in by_lane {
+        list.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.msg_id.cmp(&b.msg_id))
+        });
+        let max_prio = list.iter().map(|m| m.priority).max().unwrap_or(0);
+        let oldest_ms = list.first().map(|m| m.created_at_ms).unwrap_or(i64::MAX);
+        lane_buckets.push((lane, max_prio, oldest_ms, VecDeque::from(list)));
+    }
+    lane_buckets.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let lanes_summary: Vec<Value> = lane_buckets
+        .iter()
+        .map(|(lane, max_prio, _, q)| {
+            let mut senders: Vec<String> = Vec::new();
+            for m in q {
+                if !senders.iter().any(|s| s == &m.from_seat) {
+                    senders.push(m.from_seat.clone());
+                }
+            }
+            let latest = q.back();
+            json!({
+                "lane": lane,
+                "count": q.len(),
+                "max_priority": max_prio,
+                "from_seats": senders,
+                "latest_msg_id": latest.map(|m| m.msg_id.as_str()),
+                "latest_thread_id": latest.and_then(|m| m.correlation_id.as_deref()),
+                "latest_subject": latest.and_then(|m| m.subject.as_deref()),
+            })
+        })
+        .collect();
+
+    let mut ordered = Vec::new();
+    loop {
+        let mut pushed_any = false;
+        for (_, _, _, q) in &mut lane_buckets {
+            if let Some(m) = q.pop_front() {
+                ordered.push(m);
+                pushed_any = true;
+            }
+        }
+        if !pushed_any {
+            break;
+        }
+    }
+    (ordered, lanes_summary)
+}
+
+fn summarize_other_lanes(
+    all_pending: &[lattice_storage::QueuedAgentMessage],
+    returned_ids: &std::collections::HashSet<String>,
+) -> Vec<Value> {
+    let remaining: Vec<_> = all_pending
+        .iter()
+        .filter(|m| !returned_ids.contains(&m.msg_id))
+        .cloned()
+        .collect();
+    if remaining.is_empty() {
+        return Vec::new();
+    }
+    interleave_messages_by_lane(remaining).1
+}
+
+fn enrich_msg_with_names(
+    msg: &lattice_storage::QueuedAgentMessage,
+    name_map: &HashMap<String, String>,
+) -> Value {
+    let mut v = serde_json::to_value(msg).unwrap_or_else(|_| json!({}));
+    let lane = msg_lane_of(msg);
+    let from_name = name_map
+        .get(&msg.from_seat)
+        .cloned()
+        .unwrap_or_else(|| msg.from_seat.clone());
+    let to_name = name_map
+        .get(&msg.to_target)
+        .cloned()
+        .unwrap_or_else(|| msg.to_target.clone());
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("lane".to_string(), json!(lane));
+        obj.insert("from_name".to_string(), json!(from_name));
+        obj.insert("to_name".to_string(), json!(to_name));
+    }
+    v
 }
 
 /// Validates that `ClientRole::Adapter` (`auth_sid`) is allowed to send a message to `to_target`.

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -394,7 +394,8 @@ pub fn sanitize_prompt_for_pty(raw: &str) -> String {
 /// - Otherwise (e.g. raw `sh` without bracketed paste), flattens all line breaks
 ///   (`\r`, `\n`, `\u{0085}`, `\u{2028}`, `\u{2029}`) to single spaces so multi-line
 ///   untrusted text can NEVER execute injected shell commands.
-/// Always pauses 15ms before sending a single `\r` submit keypress.
+/// Always pauses 50ms before sending a single `\r` submit keypress so Ink/Codex/OpenCode TUIs
+/// never coalesce `\x1b[201~` and `\r` in a single read().
 async fn deliver_sanitized_to_pty(
     pty: &PtyManager,
     target: &str,
@@ -408,7 +409,7 @@ async fn deliver_sanitized_to_pty(
     };
     let len = payload.len().saturating_add(1);
     pty.write_paste(target, &payload)?;
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     pty.write_input(target, b"\r")?;
     Ok(len)
 }
@@ -416,6 +417,7 @@ async fn deliver_sanitized_to_pty(
 /// Checks whether a live local PTY seat is currently idle:
 /// - Must be alive in `PtyManager`
 /// - `osc7501_state` must NOT be actively busy (`"working"`, `"running"`, `"busy"`)
+///   AND must NOT be waiting on a permission/approval prompt (`"blocked"`, `"approval"`, `"permission"`, `"question"`)
 /// - `last_output_epoch_ms` must have been quiet for at least `idle_grace_ms`
 pub fn is_seat_idle(pty: &PtyManager, seat_id: &str, idle_grace_ms: u64) -> bool {
     if !pty.is_alive(seat_id) {
@@ -423,7 +425,17 @@ pub fn is_seat_idle(pty: &PtyManager, seat_id: &str, idle_grace_ms: u64) -> bool
     }
     if let Some(state) = pty.osc7501_state(seat_id) {
         let low = state.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "working" | "running" | "busy") {
+        if matches!(
+            low.as_str(),
+            "working"
+                | "running"
+                | "busy"
+                | "blocked"
+                | "approval"
+                | "permission"
+                | "question"
+                | "waiting_approval"
+        ) {
             return false;
         }
     }
@@ -1023,7 +1035,262 @@ pub fn diff_file_snapshots(
     events
 }
 
-// ── 5. Runtime Context & Action Execution ─────────────────────────────────────
+// ── 5. Native Per-Seat Event-Driven Mailbox Hub & Runtime Context ─────────────
+
+const NATIVE_CONSUMER_TTL_MS: i64 = 10 * 60 * 1000;
+const WAKE_NUDGE_COOLDOWN_MS: i64 = 3_000;
+
+struct SeatMailboxSlot {
+    notify: Arc<Notify>,
+    inbox_seq: AtomicU64,
+    mcp_connected_epoch_ms: AtomicI64,
+    active_waiters: AtomicUsize,
+    active_mcp_sessions: AtomicUsize,
+    ever_mcp_connected: AtomicBool,
+    last_nudge_epoch_ms: AtomicI64,
+}
+
+impl SeatMailboxSlot {
+    fn new() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            inbox_seq: AtomicU64::new(0),
+            mcp_connected_epoch_ms: AtomicI64::new(0),
+            active_waiters: AtomicUsize::new(0),
+            active_mcp_sessions: AtomicUsize::new(0),
+            ever_mcp_connected: AtomicBool::new(false),
+            last_nudge_epoch_ms: AtomicI64::new(0),
+        }
+    }
+}
+
+struct SeatMailboxHubInner {
+    slots: Mutex<HashMap<String, Arc<SeatMailboxSlot>>>,
+    presence_notify: Arc<Notify>,
+    seq_dir: Option<PathBuf>,
+}
+
+/// Pure-Rust per-seat event-driven mailbox wakeup hub:
+/// - Wakes `msg.wait` waiters in `<100 µs` via `tokio::sync::Notify` (zero polling, zero PTY)
+/// - Updates an 8-byte atomic `<runtime_dir>/inbox-seq/<seat>.seq` file so native harness hooks
+///   (`PostToolUse` / `UserPromptSubmit` / `Stop`) detect unread messages in `<50 µs`
+/// - Tracks native MCP/hook consumers so structured mailbox messages never dump raw payloads to PTY
+#[derive(Clone)]
+pub struct SeatMailboxHub {
+    inner: Arc<SeatMailboxHubInner>,
+}
+
+impl Default for SeatMailboxHub {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+/// Cancel-safe RAII waiter registration for `msg.wait`.
+pub struct SeatWaiterGuard {
+    slot: Arc<SeatMailboxSlot>,
+}
+
+impl SeatWaiterGuard {
+    pub fn notify_handle(&self) -> Arc<Notify> {
+        self.slot.notify.clone()
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.slot.inbox_seq.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for SeatWaiterGuard {
+    fn drop(&mut self) {
+        self.slot.active_waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Cancel-safe RAII live MCP session presence guard bound to a `control.sock` connection.
+/// The instant a teammate's MCP server exits, `Drop` flips its live presence offline and wakes
+/// any peers waiting on it so they never stall waiting for a disconnected teammate.
+pub struct SeatSessionGuard {
+    slot: Arc<SeatMailboxSlot>,
+    presence_notify: Arc<Notify>,
+}
+
+impl Drop for SeatSessionGuard {
+    fn drop(&mut self) {
+        self.slot.active_mcp_sessions.fetch_sub(1, Ordering::AcqRel);
+        self.presence_notify.notify_waiters();
+    }
+}
+
+fn sanitize_seq_filename(seat_id: &str) -> String {
+    let cleaned: String = seat_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        "seat".to_string()
+    } else {
+        cleaned
+    }
+}
+
+impl SeatMailboxHub {
+    pub fn new(runtime_dir: Option<PathBuf>) -> Self {
+        let seq_dir = runtime_dir.map(|d| d.join("inbox-seq"));
+        if let Some(ref dir) = seq_dir {
+            let _ = lattice_core::platform::ensure_private_dir(dir);
+        }
+        Self {
+            inner: Arc::new(SeatMailboxHubInner {
+                slots: Mutex::new(HashMap::new()),
+                presence_notify: Arc::new(Notify::new()),
+                seq_dir,
+            }),
+        }
+    }
+
+    fn slot_for(&self, seat_id: &str) -> Arc<SeatMailboxSlot> {
+        let key = seat_id.trim().to_ascii_lowercase();
+        let mut map = self.inner.slots.lock().unwrap();
+        map.entry(key)
+            .or_insert_with(|| Arc::new(SeatMailboxSlot::new()))
+            .clone()
+    }
+
+    /// Bumps the seat's inbox sequence, wakes all parked `msg.wait` waiters FIRST (<1 µs!),
+    /// and writes the 8-byte `.seq` hook marker in-place with a single `std::fs::write` syscall
+    /// (avoiding temp-file + chmod + rename latency on the messaging hot path).
+    pub fn notify_seat(&self, seat_id: &str) -> u64 {
+        let slot = self.slot_for(seat_id);
+        let next_seq = slot.inbox_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        // Wake in-memory waiters BEFORE touching disk so wakeup latency stays sub-millisecond!
+        slot.notify.notify_waiters();
+        if let Some(ref dir) = self.inner.seq_dir {
+            let path = dir.join(format!("{}.seq", sanitize_seq_filename(seat_id)));
+            let payload = format!("{next_seq}\n");
+            // Single write inside our already-0700 private `inbox-seq/` directory.
+            let _ = std::fs::write(&path, payload.as_bytes());
+        }
+        next_seq
+    }
+
+    /// Binds a live MCP session to `seat_id` for the lifetime of the returned guard.
+    pub fn register_mcp_session(&self, seat_id: &str) -> SeatSessionGuard {
+        let slot = self.slot_for(seat_id);
+        slot.ever_mcp_connected.store(true, Ordering::Release);
+        slot.active_mcp_sessions.fetch_add(1, Ordering::AcqRel);
+        slot.mcp_connected_epoch_ms
+            .store(now_epoch_ms(), Ordering::Release);
+        self.inner.presence_notify.notify_waiters();
+        SeatSessionGuard {
+            slot,
+            presence_notify: self.inner.presence_notify.clone(),
+        }
+    }
+
+    /// Returns `Some(true)` if an MCP session is currently connected to `seat_id`,
+    /// `Some(false)` if an MCP session previously connected and has now disconnected,
+    /// or `None` if no MCP session has ever attached to `seat_id`.
+    pub fn is_mcp_online(&self, seat_id: &str) -> Option<bool> {
+        let key = seat_id.trim().to_ascii_lowercase();
+        let map = self.inner.slots.lock().unwrap();
+        let slot = map.get(&key)?;
+        if slot.active_mcp_sessions.load(Ordering::Acquire) > 0 {
+            Some(true)
+        } else if slot.ever_mcp_connected.load(Ordering::Acquire) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn presence_notify(&self) -> Arc<Notify> {
+        self.inner.presence_notify.clone()
+    }
+
+    /// Immediately marks a closed pane/seat offline and wakes all waiting peers in `<1ms`
+    /// so `msg.wait` never stalls waiting for a pane that was closed mid-wait.
+    pub fn mark_seat_closed(&self, seat_id: &str) {
+        let key = seat_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        let slot = self.slot_for(key);
+        slot.ever_mcp_connected.store(true, Ordering::Release);
+        slot.active_mcp_sessions.store(0, Ordering::Release);
+        self.inner.presence_notify.notify_waiters();
+    }
+
+    /// Records that `seat_id` is actively reading its mailbox natively via MCP / hooks / `msg.inbox`.
+    pub fn mark_consumer_active(&self, seat_id: &str) {
+        let slot = self.slot_for(seat_id);
+        slot.mcp_connected_epoch_ms
+            .store(now_epoch_ms(), Ordering::Release);
+    }
+
+    /// Registers an active `msg.wait` waiter on `seat_id` (also marks it a native consumer).
+    pub fn register_waiter(&self, seat_id: &str) -> SeatWaiterGuard {
+        let slot = self.slot_for(seat_id);
+        slot.mcp_connected_epoch_ms
+            .store(now_epoch_ms(), Ordering::Release);
+        slot.active_waiters.fetch_add(1, Ordering::AcqRel);
+        SeatWaiterGuard { slot }
+    }
+
+    pub fn has_active_waiter(&self, seat_id: &str) -> bool {
+        let key = seat_id.trim().to_ascii_lowercase();
+        self.inner
+            .slots
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|s| s.active_waiters.load(Ordering::Acquire) > 0)
+    }
+
+    pub fn is_native_consumer(&self, seat_id: &str) -> bool {
+        let key = seat_id.trim().to_ascii_lowercase();
+        let now = now_epoch_ms();
+        self.inner.slots.lock().unwrap().get(&key).is_some_and(|s| {
+            if s.active_waiters.load(Ordering::Acquire) > 0 {
+                return true;
+            }
+            let last = s.mcp_connected_epoch_ms.load(Ordering::Acquire);
+            last > 0 && now.saturating_sub(last) <= NATIVE_CONSUMER_TTL_MS
+        })
+    }
+
+    pub fn inbox_seq(&self, seat_id: &str) -> u64 {
+        let key = seat_id.trim().to_ascii_lowercase();
+        self.inner
+            .slots
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|s| s.inbox_seq.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    /// Rate-limits Tier 4 PTY wake nudges per seat (at most 1 nudge per 3 seconds).
+    pub fn try_claim_wake_nudge(&self, seat_id: &str) -> bool {
+        let slot = self.slot_for(seat_id);
+        let now = now_epoch_ms();
+        let prev = slot.last_nudge_epoch_ms.load(Ordering::Acquire);
+        if prev > 0 && now.saturating_sub(prev) < WAKE_NUDGE_COOLDOWN_MS {
+            return false;
+        }
+        slot.last_nudge_epoch_ms
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
 
 #[derive(Clone)]
 pub struct LoopRuntimeContext {
@@ -1031,6 +1298,7 @@ pub struct LoopRuntimeContext {
     pub pty: PtyManager,
     pub engine: Option<ExecutionEngine>,
     pub queue_notify: Arc<Notify>,
+    pub mailbox_hub: SeatMailboxHub,
     pub federation: FederationClient,
     pub data_dir: PathBuf,
     pub machine_id: String,
@@ -3840,6 +4108,46 @@ async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize 
         if cross_run_adapter {
             continue;
         }
+
+        // Native Zero-PTY Mailbox Path:
+        // If this message explicitly requested structured mailbox delivery (`_delivery_mode == "mailbox"`)
+        // OR the recipient seat is an active MCP/hook consumer (`is_native_consumer`), NEVER dump the
+        // raw payload into the PTY!
+        // - If a `msg.wait` waiter is parked: already woken in <100 µs via `SeatMailboxHub::notify_seat`.
+        // - Otherwise, if `wake_agent == true` and the TUI is sitting idle (NOT blocked on approval),
+        //   emit ONLY a short 1-line ASCII wake nudge and leave the message UN-ACKED in Fjall so
+        //   `check_inbox()` retrieves the full lossless multiline/JSON payload.
+        let mailbox_only = msg
+            .payload
+            .get("_delivery_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.eq_ignore_ascii_case("mailbox"))
+            || ctx.mailbox_hub.is_native_consumer(&msg.to_target);
+        if mailbox_only {
+            if ctx.mailbox_hub.has_active_waiter(&msg.to_target) {
+                continue;
+            }
+            if msg.wake_agent {
+                let grace_ms = msg
+                    .payload
+                    .get("idle_grace_ms")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.clamp(50, 60_000))
+                    .unwrap_or(DEFAULT_MSG_IDLE_GRACE_MS);
+                if is_seat_idle(&ctx.pty, &msg.to_target, grace_ms)
+                    && ctx.mailbox_hub.try_claim_wake_nudge(&msg.to_target)
+                {
+                    let from_clean = sanitize_prompt_for_pty(&msg.from_seat);
+                    let nudge = format!(
+                        "[Team message from {from_clean} ({})] Call check_inbox() to read and reply.",
+                        msg.msg_id
+                    );
+                    let _ = deliver_sanitized_to_pty(&ctx.pty, &msg.to_target, &nudge).await;
+                }
+            }
+            continue;
+        }
+
         if msg.deliver_when_idle {
             let grace_ms = msg
                 .payload
@@ -4499,6 +4807,7 @@ mod tests {
             pty: PtyManager::new(),
             engine: None,
             queue_notify: Arc::new(Notify::new()),
+            mailbox_hub: SeatMailboxHub::default(),
             federation,
             data_dir,
             machine_id,

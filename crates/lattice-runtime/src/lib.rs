@@ -35,7 +35,8 @@ pub use eval_mesh::{
 };
 pub use loop_engine::{
     ActionError, ActionExecutionOutcome, LoopRuntimeContext, LoopSupervisorHandle, ParsedCron,
-    TokenBucket, execute_loop_action, is_seat_idle, sanitize_prompt_for_pty, validate_watch_path,
+    SeatMailboxHub, SeatSessionGuard, SeatWaiterGuard, TokenBucket, execute_loop_action,
+    is_seat_idle, sanitize_prompt_for_pty, validate_watch_path,
 };
 pub use orchestrator::{
     BundleSuggestion, ORCHESTRATOR_SEAT_ID, OrchestratorMessage, OrchestratorSeat, suggest_bundles,

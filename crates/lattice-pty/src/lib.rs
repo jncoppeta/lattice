@@ -1377,10 +1377,36 @@ impl PtyManager {
             .cloned()
             .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
         // Send keystroke bytes to the PTY writer FIRST for zero-jitter latency under streaming output.
+        // Never silently drop bytes when the bounded writer queue is momentarily full or closed.
         {
-            let wguard = inner.writer_tx.lock().unwrap();
-            if let Some(wtx) = wguard.as_ref() {
-                let _ = wtx.try_send(bytes.to_vec());
+            let wtx_opt = inner.writer_tx.lock().unwrap().clone();
+            if let Some(wtx) = wtx_opt {
+                let mut pending = bytes.to_vec();
+                let mut sent = false;
+                for attempt in 0..10 {
+                    match wtx.try_send(pending) {
+                        Ok(()) => {
+                            sent = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TrySendError::Full(buf)) => {
+                            pending = buf;
+                            if attempt < 9 {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            return Err(PtyError::Pty(format!(
+                                "PTY writer channel for seat '{seat_id}' is closed"
+                            )));
+                        }
+                    }
+                }
+                if !sent {
+                    return Err(PtyError::Pty(format!(
+                        "PTY writer queue for seat '{seat_id}' is full (backpressure timeout)"
+                    )));
+                }
             }
         }
         // Only lock the emulator to snap scrollback back to bottom if the viewport was scrolled up.
@@ -1415,9 +1441,34 @@ impl PtyManager {
         let bp = inner.bracketed_paste.load(Ordering::Relaxed);
         let bytes = format_paste_bytes(text, bp);
         {
-            let wguard = inner.writer_tx.lock().unwrap();
-            if let Some(wtx) = wguard.as_ref() {
-                let _ = wtx.try_send(bytes);
+            let wtx_opt = inner.writer_tx.lock().unwrap().clone();
+            if let Some(wtx) = wtx_opt {
+                let mut pending = bytes;
+                let mut sent = false;
+                for attempt in 0..10 {
+                    match wtx.try_send(pending) {
+                        Ok(()) => {
+                            sent = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TrySendError::Full(buf)) => {
+                            pending = buf;
+                            if attempt < 9 {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            return Err(PtyError::Pty(format!(
+                                "PTY writer channel for seat '{seat_id}' is closed"
+                            )));
+                        }
+                    }
+                }
+                if !sent {
+                    return Err(PtyError::Pty(format!(
+                        "PTY writer queue for seat '{seat_id}' is full (backpressure timeout)"
+                    )));
+                }
             }
         }
         if inner.scrolled_up.swap(false, Ordering::AcqRel)
@@ -1644,6 +1695,25 @@ impl PtyManager {
             .unwrap()
             .get(seat_id)
             .and_then(|s| s.osc7501_state.lock().unwrap().clone())
+    }
+
+    /// Single-lock batch snapshot of `(alive, osc7501_state, last_output_epoch_ms)` for a set of seats.
+    /// Avoids acquiring `self.seats` 3-4 times per pane during concurrent `msg.peers` / `msg.whoami` calls.
+    pub fn batch_seat_status_snapshots(
+        &self,
+        seat_ids: &[&str],
+    ) -> HashMap<String, (bool, Option<String>, i64)> {
+        let map = self.seats.lock().unwrap();
+        let mut out = HashMap::with_capacity(seat_ids.len());
+        for &sid in seat_ids {
+            if let Some(s) = map.get(sid) {
+                let alive = *s.alive.lock().unwrap();
+                let osc = s.osc7501_state.lock().unwrap().clone();
+                let last_out = s.last_output_epoch_ms.load(Ordering::Relaxed);
+                out.insert(sid.to_string(), (alive, osc, last_out));
+            }
+        }
+        out
     }
 
     pub fn kill(&self, seat_id: &str) {

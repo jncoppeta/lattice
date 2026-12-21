@@ -1,0 +1,610 @@
+//! Pure-Rust daemon-native Live Task DAG engine (`lattice.dag/v1`).
+//!
+//! Eliminates `bus.sock` vs `control.sock` split-brain for `dag.create`, `dag.set`,
+//! `dag.batch`, `dag.status`, `dag.list`, and `dag.reset`. Persists atomically under
+//! `<data_dir>/dags/` with an in-memory cache for sub-millisecond transitions.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DagNode {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub finished_at_ms: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveDag {
+    pub version: String,
+    pub dag_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub workspace: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub nodes: Vec<DagNode>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn dag_cache() -> &'static Mutex<HashMap<PathBuf, HashMap<String, LiveDag>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, LiveDag>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dags_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("dags")
+}
+
+fn load_all_into_cache(data_dir: &Path) -> HashMap<String, LiveDag> {
+    let dir = dags_dir(data_dir);
+    let mut map = HashMap::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Ok(text) = fs::read_to_string(&p)
+                && let Ok(dag) = serde_json::from_str::<LiveDag>(&text)
+            {
+                map.insert(dag.dag_id.clone(), dag);
+            }
+        }
+    }
+    map
+}
+
+fn with_dags_mut<R>(
+    data_dir: &Path,
+    f: impl FnOnce(&mut HashMap<String, LiveDag>) -> R,
+) -> R {
+    let key = data_dir.to_path_buf();
+    let mut outer = dag_cache().lock().unwrap();
+    let map = outer
+        .entry(key)
+        .or_insert_with(|| load_all_into_cache(data_dir));
+    f(map)
+}
+
+fn persist_dag(data_dir: &Path, dag: &LiveDag) -> Result<(), String> {
+    let dir = dags_dir(data_dir);
+    lattice_core::platform::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+    let safe_id: String = dag
+        .dag_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    let path = dir.join(format!("{safe_id}.json"));
+    let bytes = serde_json::to_vec_pretty(dag).map_err(|e| e.to_string())?;
+    lattice_core::platform::write_private_atomic(&path, &bytes).map_err(|e| e.to_string())
+}
+
+/// Parses compact DAG shorthand: `id:Title>dep1+dep2@Owner,n2:Step 2>id@backend`.
+pub fn parse_nodes_shorthand(raw: &str) -> Result<Vec<DagNode>, String> {
+    let mut nodes = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        // Split optional `@Owner` from the right
+        let (before_owner, owner) = if let Some((lhs, rhs)) = item.rsplit_once('@') {
+            (lhs.trim(), rhs.trim().to_string())
+        } else {
+            (item, String::new())
+        };
+        // Split optional `>dep1+dep2`
+        let (before_deps, deps) = if let Some((lhs, rhs)) = before_owner.split_once('>') {
+            let d: Vec<String> = rhs
+                .split('+')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            (lhs.trim(), d)
+        } else {
+            (before_owner, Vec::new())
+        };
+        let (id, title) = if let Some((lhs, rhs)) = before_deps.split_once(':') {
+            (lhs.trim().to_string(), rhs.trim().to_string())
+        } else {
+            (before_deps.trim().to_string(), before_deps.trim().to_string())
+        };
+        if id.is_empty() {
+            return Err(format!("empty DAG node id in '{item}'"));
+        }
+        if !seen.insert(id.clone()) {
+            return Err(format!("duplicate DAG node id '{id}'"));
+        }
+        nodes.push(DagNode {
+            id,
+            title: if title.is_empty() {
+                before_deps.trim().to_string()
+            } else {
+                title
+            },
+            status: "pending".to_string(),
+            depends_on: deps,
+            owner,
+            note: String::new(),
+            started_at_ms: None,
+            finished_at_ms: None,
+            duration_ms: None,
+            attempts: 0,
+        });
+    }
+    if nodes.is_empty() {
+        return Err("DAG must contain at least one node".to_string());
+    }
+    validate_acyclic(&nodes)?;
+    Ok(nodes)
+}
+
+pub fn validate_acyclic(nodes: &[DagNode]) -> Result<(), String> {
+    let ids: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+    let mut in_degree: HashMap<&str, usize> = HashMap::new();
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for n in nodes {
+        in_degree.entry(n.id.as_str()).or_insert(0);
+        for dep in &n.depends_on {
+            if !ids.contains(dep.as_str()) {
+                return Err(format!(
+                    "DAG node '{}' depends on unknown node '{}'",
+                    n.id, dep
+                ));
+            }
+            if dep == &n.id {
+                return Err(format!("DAG node '{}' cannot depend on itself", n.id));
+            }
+            adj.entry(dep.as_str()).or_default().push(n.id.as_str());
+            *in_degree.entry(n.id.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut q: VecDeque<&str> = in_degree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = q.pop_front() {
+        visited += 1;
+        if let Some(nexts) = adj.get(u) {
+            for &v in nexts {
+                if let Some(d) = in_degree.get_mut(v) {
+                    *d -= 1;
+                    if *d == 0 {
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+    if visited != nodes.len() {
+        return Err("DAG contains a dependency cycle".to_string());
+    }
+    Ok(())
+}
+
+fn is_node_complete(status: &str) -> bool {
+    matches!(status, "done" | "pass" | "skipped")
+}
+
+pub fn ready_nodes(dag: &LiveDag) -> Vec<&DagNode> {
+    let status_map: HashMap<&str, &str> = dag
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.status.as_str()))
+        .collect();
+    dag.nodes
+        .iter()
+        .filter(|n| n.status == "pending")
+        .filter(|n| {
+            n.depends_on
+                .iter()
+                .all(|dep| status_map.get(dep.as_str()).is_some_and(|s| is_node_complete(s)))
+        })
+        .collect()
+}
+
+pub fn dag_summary_json(dag: &LiveDag) -> Value {
+    let total = dag.nodes.len();
+    let done = dag.nodes.iter().filter(|n| is_node_complete(&n.status)).count();
+    let running = dag.nodes.iter().filter(|n| n.status == "running").count();
+    let failed = dag.nodes.iter().filter(|n| n.status == "failed").count();
+    let ready: Vec<Value> = ready_nodes(dag)
+        .into_iter()
+        .map(|n| json!({ "id": n.id, "title": n.title, "owner": n.owner }))
+        .collect();
+    json!({
+        "ok": true,
+        "version": dag.version,
+        "dag_id": dag.dag_id,
+        "name": dag.name,
+        "workspace": dag.workspace,
+        "progress": {
+            "done": done,
+            "running": running,
+            "failed": failed,
+            "pending": total.saturating_sub(done + running + failed),
+            "total": total,
+            "complete": total > 0 && done == total,
+        },
+        "ready_nodes": ready,
+        "nodes": dag.nodes,
+        "updated_at_ms": dag.updated_at_ms,
+    })
+}
+
+pub fn create_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let name = params
+        .get("name")
+        .or_else(|| params.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Workflow DAG")
+        .to_string();
+    let workspace = params
+        .get("workspace")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let dag_id = params
+        .get("dag_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("dag_{}", &Uuid::new_v4().simple().to_string()[..8]));
+
+    let nodes = if let Some(spec) = params.get("nodes").and_then(|v| v.as_str()) {
+        parse_nodes_shorthand(spec)?
+    } else if let Some(arr) = params.get("nodes").and_then(|v| v.as_array()) {
+        let mut parsed = Vec::with_capacity(arr.len());
+        let mut seen = HashSet::new();
+        for item in arr {
+            let id = item["id"].as_str().unwrap_or("").trim().to_string();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                return Err(format!("invalid or duplicate DAG node id '{id}'"));
+            }
+            let title = item["title"].as_str().unwrap_or(&id).trim().to_string();
+            let owner = item["owner"].as_str().unwrap_or("").trim().to_string();
+            let depends_on: Vec<String> = item["depends_on"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            parsed.push(DagNode {
+                id,
+                title,
+                status: "pending".to_string(),
+                depends_on,
+                owner,
+                note: String::new(),
+                started_at_ms: None,
+                finished_at_ms: None,
+                duration_ms: None,
+                attempts: 0,
+            });
+        }
+        if parsed.is_empty() {
+            return Err("DAG must contain at least one node".to_string());
+        }
+        validate_acyclic(&parsed)?;
+        parsed
+    } else {
+        return Err("missing params.nodes (shorthand string or node array)".to_string());
+    };
+
+    let now = now_ms();
+    let dag = LiveDag {
+        version: "lattice.dag/v1".to_string(),
+        dag_id: dag_id.clone(),
+        name,
+        workspace,
+        created_at_ms: now,
+        updated_at_ms: now,
+        nodes,
+    };
+    persist_dag(data_dir, &dag)?;
+    let out = dag_summary_json(&dag);
+    with_dags_mut(data_dir, |map| {
+        map.insert(dag_id, dag);
+    });
+    Ok(out)
+}
+
+fn select_dag_id(map: &HashMap<String, LiveDag>, requested: Option<&str>) -> Result<String, String> {
+    if let Some(id) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if map.contains_key(id) {
+            return Ok(id.to_string());
+        }
+        // Match by name fallback
+        if let Some(found) = map.values().find(|d| d.name.eq_ignore_ascii_case(id)) {
+            return Ok(found.dag_id.clone());
+        }
+        return Err(format!("DAG '{id}' not found"));
+    }
+    map.values()
+        .max_by_key(|d| d.updated_at_ms)
+        .map(|d| d.dag_id.clone())
+        .ok_or_else(|| "no active DAG found; create one with dag.create".to_string())
+}
+
+fn apply_node_transition(
+    dag: &mut LiveDag,
+    node_id: &str,
+    action: &str,
+    owner: Option<&str>,
+    note: Option<&str>,
+) -> Result<(), String> {
+    let idx = dag
+        .nodes
+        .iter()
+        .position(|n| n.id.eq_ignore_ascii_case(node_id))
+        .ok_or_else(|| format!("DAG node '{node_id}' not found in '{}'", dag.dag_id))?;
+
+    let act = action.trim().to_ascii_lowercase();
+    let now = now_ms();
+
+    // Dependency guard on `start`
+    if act == "start" {
+        let status_map: HashMap<String, String> = dag
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.status.clone()))
+            .collect();
+        let unmet: Vec<String> = dag.nodes[idx]
+            .depends_on
+            .iter()
+            .filter(|dep| !status_map.get(*dep).is_some_and(|s| is_node_complete(s)))
+            .cloned()
+            .collect();
+        if !unmet.is_empty() {
+            return Err(format!(
+                "cannot start node '{}' before dependencies complete: [{}]",
+                dag.nodes[idx].id,
+                unmet.join(", ")
+            ));
+        }
+    }
+
+    let target_id = dag.nodes[idx].id.clone();
+    {
+        let n = &mut dag.nodes[idx];
+        if let Some(o) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+            n.owner = o.to_string();
+        }
+        if let Some(nt) = note.map(str::trim).filter(|s| !s.is_empty()) {
+            n.note = nt.to_string();
+        }
+        match act.as_str() {
+            "start" | "running" => {
+                n.status = "running".to_string();
+                n.started_at_ms = Some(now);
+                n.finished_at_ms = None;
+                n.attempts = n.attempts.saturating_add(1);
+            }
+            "done" | "pass" => {
+                n.status = "done".to_string();
+                n.finished_at_ms = Some(now);
+                if let Some(st) = n.started_at_ms {
+                    n.duration_ms = Some(now.saturating_sub(st).max(0) as u64);
+                }
+            }
+            "fail" | "failed" => {
+                n.status = "failed".to_string();
+                n.finished_at_ms = Some(now);
+                if let Some(st) = n.started_at_ms {
+                    n.duration_ms = Some(now.saturating_sub(st).max(0) as u64);
+                }
+            }
+            "skip" | "skipped" => {
+                n.status = "skipped".to_string();
+                n.finished_at_ms = Some(now);
+            }
+            "rework" | "reset" | "pending" => {
+                n.status = "pending".to_string();
+                n.started_at_ms = None;
+                n.finished_at_ms = None;
+                n.duration_ms = None;
+            }
+            "note" => {}
+            other => {
+                return Err(format!(
+                    "unknown DAG action '{other}'; expected start|done|pass|fail|skip|rework|note"
+                ));
+            }
+        }
+    }
+
+    // On `rework`, cascade reset downstream dependents back to pending
+    if act == "rework" {
+        let mut to_reset = VecDeque::new();
+        to_reset.push_back(target_id);
+        let mut seen = HashSet::new();
+        while let Some(curr) = to_reset.pop_front() {
+            for n in &mut dag.nodes {
+                if n.depends_on.iter().any(|d| d == &curr) && seen.insert(n.id.clone()) {
+                    n.status = "pending".to_string();
+                    n.started_at_ms = None;
+                    n.finished_at_ms = None;
+                    n.duration_ms = None;
+                    to_reset.push_back(n.id.clone());
+                }
+            }
+        }
+    }
+
+    dag.updated_at_ms = now;
+    Ok(())
+}
+
+pub fn set_dag_node(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let dag_req = params.get("dag_id").and_then(|v| v.as_str());
+    let node_id = params
+        .get("node")
+        .or_else(|| params.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing params.node".to_string())?;
+    let action = params
+        .get("action")
+        .or_else(|| params.get("status"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing params.action".to_string())?;
+    let owner = params.get("owner").and_then(|v| v.as_str());
+    let note = params
+        .get("note")
+        .or_else(|| params.get("result"))
+        .or_else(|| params.get("reason"))
+        .and_then(|v| v.as_str());
+
+    let (summary, unlocked) = with_dags_mut(data_dir, |map| -> Result<(Value, Vec<Value>), String> {
+        let dag_id = select_dag_id(map, dag_req)?;
+        let dag = map.get_mut(&dag_id).unwrap();
+        let before_ready: HashSet<String> = ready_nodes(dag).iter().map(|n| n.id.clone()).collect();
+        apply_node_transition(dag, node_id, action, owner, note)?;
+        persist_dag(data_dir, dag)?;
+        let unlocked: Vec<Value> = ready_nodes(dag)
+            .into_iter()
+            .filter(|n| !before_ready.contains(&n.id))
+            .map(|n| json!({ "id": n.id, "title": n.title, "owner": n.owner }))
+            .collect();
+        Ok((dag_summary_json(dag), unlocked))
+    })?;
+
+    let mut out = summary;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("unlocked_ready_nodes".to_string(), json!(unlocked));
+    }
+    Ok(out)
+}
+
+pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let dag_req = params.get("dag_id").and_then(|v| v.as_str());
+    let ops_str = params
+        .get("ops")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing params.ops (e.g. 'done:a=ok,start:b@backend')".to_string())?;
+
+    let (summary, unlocked) = with_dags_mut(data_dir, |map| -> Result<(Value, Vec<Value>), String> {
+        let dag_id = select_dag_id(map, dag_req)?;
+        let mut working = map.get(&dag_id).unwrap().clone();
+        let before_ready: HashSet<String> =
+            ready_nodes(&working).iter().map(|n| n.id.clone()).collect();
+
+        for part in ops_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (op_and_node, note) = if let Some((lhs, rhs)) = part.split_once('=') {
+                (lhs.trim(), Some(rhs.trim()))
+            } else {
+                (part, None)
+            };
+            let (op_and_id, owner) = if let Some((lhs, rhs)) = op_and_node.rsplit_once('@') {
+                (lhs.trim(), Some(rhs.trim()))
+            } else {
+                (op_and_node, None)
+            };
+            let (act, node_id) = op_and_id
+                .split_once(':')
+                .ok_or_else(|| format!("invalid batch op '{part}'; expected action:node"))?;
+            apply_node_transition(&mut working, node_id.trim(), act.trim(), owner, note)?;
+        }
+        persist_dag(data_dir, &working)?;
+        let unlocked: Vec<Value> = ready_nodes(&working)
+            .into_iter()
+            .filter(|n| !before_ready.contains(&n.id))
+            .map(|n| json!({ "id": n.id, "title": n.title, "owner": n.owner }))
+            .collect();
+        let sum = dag_summary_json(&working);
+        map.insert(dag_id, working);
+        Ok((sum, unlocked))
+    })?;
+
+    let mut out = summary;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("unlocked_ready_nodes".to_string(), json!(unlocked));
+    }
+    Ok(out)
+}
+
+pub fn get_dag_status(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let dag_req = params.get("dag_id").and_then(|v| v.as_str());
+    with_dags_mut(data_dir, |map| {
+        let dag_id = select_dag_id(map, dag_req)?;
+        Ok(dag_summary_json(map.get(&dag_id).unwrap()))
+    })
+}
+
+pub fn list_dags(data_dir: &Path) -> Value {
+    with_dags_mut(data_dir, |map| {
+        let mut by_ts: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
+        for dag in map.values() {
+            let total = dag.nodes.len();
+            let done = dag.nodes.iter().filter(|n| is_node_complete(&n.status)).count();
+            by_ts.entry(-dag.updated_at_ms).or_default().push(json!({
+                "dag_id": dag.dag_id,
+                "name": dag.name,
+                "workspace": dag.workspace,
+                "done": done,
+                "total": total,
+                "ready_count": ready_nodes(dag).len(),
+                "updated_at_ms": dag.updated_at_ms,
+            }));
+        }
+        let dags: Vec<Value> = by_ts.into_values().flatten().collect();
+        json!({ "ok": true, "dags": dags, "total": dags.len() })
+    })
+}
+
+pub fn reset_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let dag_req = params.get("dag_id").and_then(|v| v.as_str());
+    with_dags_mut(data_dir, |map| {
+        let dag_id = select_dag_id(map, dag_req)?;
+        let dag = map.get_mut(&dag_id).unwrap();
+        for n in &mut dag.nodes {
+            n.status = "pending".to_string();
+            n.started_at_ms = None;
+            n.finished_at_ms = None;
+            n.duration_ms = None;
+            n.note.clear();
+        }
+        dag.updated_at_ms = now_ms();
+        persist_dag(data_dir, dag)?;
+        Ok(dag_summary_json(dag))
+    })
+}

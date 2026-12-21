@@ -1002,11 +1002,30 @@ fn now_epoch_ms() -> i64 {
 /// Automatically uses TLS 1.3 mTLS against `web_mtls_port` when mTLS is active, and fails closed
 /// without downgrading when `LATTICE_MTLS_REQUIRED=1` or `mtls.json` marks `required: true`.
 pub async fn discover_hub_peer_machines() -> Vec<PeerEndpoint> {
-    let runtime_dir = lattice_ipc::default_runtime_dir();
+    if std::env::var("LATTICE_NO_HUB_DISCOVERY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    {
+        return Vec::new();
+    }
     let web_port = std::env::var("LATTICE_WEB_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(3478);
+    if web_port == 0 {
+        return Vec::new();
+    }
+    static PEER_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, Vec<PeerEndpoint>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = PEER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < std::time::Duration::from_secs(3)
+    {
+        return cached.clone();
+    }
+    let runtime_dir = lattice_ipc::default_runtime_dir();
     let env_enabled = lattice_ipc::tls::mtls_env_enabled();
     let env_required = lattice_ipc::tls::mtls_env_required();
     let Ok(addr) = resolve_local_hub_addr_with(
@@ -1021,6 +1040,9 @@ pub async fn discover_hub_peer_machines() -> Vec<PeerEndpoint> {
     let Ok((200, val, _)) =
         http_json_request_local_hub(&addr, "GET", "/api/machines", None, 400).await
     else {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((std::time::Instant::now(), Vec::new()));
+        }
         return Vec::new();
     };
     let arr = val
@@ -1046,6 +1068,9 @@ pub async fn discover_hub_peer_machines() -> Vec<PeerEndpoint> {
             addr: addr.clone(),
             path: format!("/api/rpc?machine={id}"),
         });
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), out.clone()));
     }
     out
 }

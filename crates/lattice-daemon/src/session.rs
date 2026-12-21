@@ -75,7 +75,8 @@ struct CachedSession {
     mtime: Option<SystemTime>,
     len: u64,
     ino: u64,
-    doc: SessionDoc,
+    doc: std::sync::Arc<SessionDoc>,
+    seat_names: std::sync::Arc<HashMap<String, String>>,
 }
 
 fn session_cache() -> &'static Mutex<HashMap<PathBuf, CachedSession>> {
@@ -92,13 +93,17 @@ pub fn session_path(data_dir: &Path) -> PathBuf {
     data_dir.join("session.json")
 }
 
-pub fn load(data_dir: &Path) -> SessionDoc {
+/// Zero-clone cached loader returning `(Arc<SessionDoc>, Arc<seat_id -> display_name>)`.
+fn load_cached_entry(data_dir: &Path) -> (std::sync::Arc<SessionDoc>, std::sync::Arc<HashMap<String, String>>) {
     let path = session_path(data_dir);
     let Ok(meta) = fs::metadata(&path) else {
         if let Ok(mut guard) = session_cache().lock() {
             guard.remove(&path);
         }
-        return SessionDoc::empty();
+        return (
+            std::sync::Arc::new(SessionDoc::empty()),
+            std::sync::Arc::new(HashMap::new()),
+        );
     };
     let mtime = meta.modified().ok();
     let len = meta.len();
@@ -113,12 +118,17 @@ pub fn load(data_dir: &Path) -> SessionDoc {
         && cached.len == len
         && cached.ino == ino
     {
-        return cached.doc.clone();
+        return (cached.doc.clone(), cached.seat_names.clone());
     }
     let Ok(text) = fs::read_to_string(&path) else {
-        return SessionDoc::empty();
+        return (
+            std::sync::Arc::new(SessionDoc::empty()),
+            std::sync::Arc::new(HashMap::new()),
+        );
     };
     let doc: SessionDoc = serde_json::from_str(&text).unwrap_or_else(|_| SessionDoc::empty());
+    let names = std::sync::Arc::new(seat_display_names(&doc));
+    let doc_arc = std::sync::Arc::new(doc);
     if let Ok(mut guard) = session_cache().lock() {
         guard.insert(
             path,
@@ -126,11 +136,24 @@ pub fn load(data_dir: &Path) -> SessionDoc {
                 mtime,
                 len,
                 ino,
-                doc: doc.clone(),
+                doc: doc_arc.clone(),
+                seat_names: names.clone(),
             },
         );
     }
-    doc
+    (doc_arc, names)
+}
+
+pub fn load_arc(data_dir: &Path) -> std::sync::Arc<SessionDoc> {
+    load_cached_entry(data_dir).0
+}
+
+pub fn seat_display_names_cached(data_dir: &Path) -> std::sync::Arc<HashMap<String, String>> {
+    load_cached_entry(data_dir).1
+}
+
+pub fn load(data_dir: &Path) -> SessionDoc {
+    (*load_arc(data_dir)).clone()
 }
 
 fn save_internal(data_dir: &Path, doc: &SessionDoc, sync_disk: bool) {
@@ -155,13 +178,15 @@ fn save_internal(data_dir: &Path, doc: &SessionDoc, sync_disk: bool) {
             let ino = meta.ino();
             #[cfg(not(unix))]
             let ino = 0u64;
+            let names = std::sync::Arc::new(seat_display_names(doc));
             guard.insert(
                 path,
                 CachedSession {
                     mtime: meta.modified().ok(),
                     len: meta.len(),
                     ino,
-                    doc: doc.clone(),
+                    doc: std::sync::Arc::new(doc.clone()),
+                    seat_names: names,
                 },
             );
         }
@@ -267,13 +292,39 @@ pub fn ensure_default(data_dir: &Path, cwd: &Path) -> SessionDoc {
     doc
 }
 
+fn sanitize_seat_filename(seat_id: &str) -> String {
+    let cleaned: String = seat_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        "seat".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn pane_spawn_env(runtime_dir: &Path, pane: &Pane) -> HashMap<String, String> {
     let bus_sock = runtime_dir.join("bus.sock");
     let ctrl_sock = runtime_dir.join("control.sock");
+    let seq_file = runtime_dir
+        .join("inbox-seq")
+        .join(format!("{}.seq", sanitize_seat_filename(&pane.seat_id)));
     let mut env = HashMap::new();
     env.insert("LATTICE_ENV".to_string(), "1".to_string());
     env.insert("LATTICE_SEAT_ID".to_string(), pane.seat_id.clone());
     env.insert("LATTICE_PANE_ID".to_string(), pane.id.clone());
+    if !pane.name.trim().is_empty() {
+        env.insert("LATTICE_PANE_NAME".to_string(), pane.name.trim().to_string());
+    }
     env.insert(
         "LATTICE_RUNTIME_DIR".to_string(),
         runtime_dir.display().to_string(),
@@ -286,7 +337,214 @@ fn pane_spawn_env(runtime_dir: &Path, pane: &Pane) -> HashMap<String, String> {
         "LATTICE_SOCKET_PATH".to_string(),
         ctrl_sock.display().to_string(),
     );
+    env.insert(
+        "LATTICE_INBOX_SEQ_FILE".to_string(),
+        seq_file.display().to_string(),
+    );
     env
+}
+
+fn lattice_exe_path() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "lattice".to_string())
+}
+
+fn harness_basename(program: &str) -> String {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Automatically wires native per-seat MCP (`team`) + fast zero-PTY inbox hooks into supported
+/// coding harnesses spawned inside Lattice panes so agents discover teammates & messaging natively
+/// on Turn 0 without prompt hints or terminal keystroke injection.
+fn auto_wire_harness_spawn(
+    runtime_dir: &Path,
+    pane: &Pane,
+    program: &str,
+    base_args: &[String],
+    env: &mut HashMap<String, String>,
+) -> Vec<String> {
+    let mut args = base_args.to_vec();
+    if std::env::var("LATTICE_NO_AUTO_MCP")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return args;
+    }
+    let kind = harness_basename(program);
+    if !matches!(
+        kind.as_str(),
+        "claude" | "codex" | "opencode" | "grok" | "agy" | "cursor-agent"
+    ) {
+        return args;
+    }
+
+    let lattice_bin = lattice_exe_path();
+    let safe_seat = sanitize_seat_filename(&pane.seat_id);
+    let mcp_dir = runtime_dir.join("seat-mcp");
+    let _ = lattice_core::platform::ensure_private_dir(&mcp_dir);
+    let mcp_cfg_path = mcp_dir.join(format!("{safe_seat}.json"));
+
+    // Prefer the always-on in-daemon Streamable-HTTP MCP server when `<runtime_dir>/mcp.json`
+    // is present (0 child process spawn, 0 UDS hops, direct in-process SeatMailboxHub dispatch!).
+    let always_on_http: Option<(String, String)> = fs::read_to_string(runtime_dir.join("mcp.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| {
+            let url = v["url"].as_str()?.trim().to_string();
+            let tok = v["token"].as_str()?.trim().to_string();
+            (!url.is_empty() && !tok.is_empty()).then_some((url, tok))
+        });
+
+    let mcp_json = if let Some((ref url, ref tok)) = always_on_http {
+        json!({
+            "mcpServers": {
+                "team": {
+                    "type": "http",
+                    "url": format!("{url}?seat={}", pane.seat_id),
+                    "headers": {
+                        "Authorization": format!("Bearer {tok}"),
+                        "X-Lattice-Seat": pane.seat_id
+                    }
+                }
+            }
+        })
+    } else {
+        json!({
+            "mcpServers": {
+                "team": {
+                    "command": lattice_bin,
+                    "args": ["mcp", "--mode", "team", "--seat", pane.seat_id],
+                    "env": {
+                        "LATTICE_RUNTIME_DIR": runtime_dir.display().to_string(),
+                        "LATTICE_SEAT_ID": pane.seat_id,
+                        "LATTICE_SOCKET_PATH": runtime_dir.join("control.sock").display().to_string(),
+                    }
+                }
+            }
+        })
+    };
+    let mcp_written = serde_json::to_vec_pretty(&mcp_json)
+        .ok()
+        .and_then(|bytes| lattice_core::platform::write_private_atomic(&mcp_cfg_path, &bytes).ok())
+        .is_some();
+
+    match kind.as_str() {
+        "claude" => {
+            if mcp_written && !args.iter().any(|a| a == "--mcp-config") {
+                args.push("--mcp-config".to_string());
+                args.push(mcp_cfg_path.display().to_string());
+            }
+            if !args.iter().any(|a| a == "--settings") {
+                let hook_dir = runtime_dir.join("seat-hooks");
+                let _ = lattice_core::platform::ensure_private_dir(&hook_dir);
+                let hook_cfg_path = hook_dir.join(format!("{safe_seat}.json"));
+                let quoted_bin = format!("'{}'", lattice_bin.replace('\'', "'\\''"));
+                let quoted_seat = format!("'{}'", pane.seat_id.replace('\'', "'\\''"));
+                let hooks_json = json!({
+                    "hooks": {
+                        "PostToolUse": [{
+                            "matcher": "*",
+                            "hooks": [{
+                                "type": "command",
+                                "command": format!("{quoted_bin} hook inbox --seat {quoted_seat} --event PostToolUse"),
+                                "timeout": 5
+                            }]
+                        }],
+                        "UserPromptSubmit": [{
+                            "hooks": [{
+                                "type": "command",
+                                "command": format!("{quoted_bin} hook inbox --seat {quoted_seat} --event UserPromptSubmit"),
+                                "timeout": 5
+                            }]
+                        }],
+                        "Stop": [{
+                            "hooks": [{
+                                "type": "command",
+                                "command": format!("{quoted_bin} hook inbox --seat {quoted_seat} --event Stop"),
+                                "timeout": 5
+                            }]
+                        }]
+                    }
+                });
+                if let Ok(bytes) = serde_json::to_vec_pretty(&hooks_json)
+                    && lattice_core::platform::write_private_atomic(&hook_cfg_path, &bytes).is_ok()
+                {
+                    args.push("--settings".to_string());
+                    args.push(hook_cfg_path.display().to_string());
+                }
+            }
+        }
+        "codex" => {
+            let has_team_mcp = args.iter().any(|a| a.contains("mcp_servers.team."));
+            if !has_team_mcp {
+                let esc = |s: &str| {
+                    let mut out = String::with_capacity(s.len() + 2);
+                    out.push('"');
+                    for ch in s.chars() {
+                        match ch {
+                            '\\' => out.push_str("\\\\"),
+                            '"' => out.push_str("\\\""),
+                            _ => out.push(ch),
+                        }
+                    }
+                    out.push('"');
+                    out
+                };
+                args.push("-c".to_string());
+                args.push(format!("mcp_servers.team.command={}", esc(&lattice_bin)));
+                args.push("-c".to_string());
+                args.push(format!(
+                    "mcp_servers.team.args=[\"mcp\",\"--mode\",\"team\",\"--seat\",{}]",
+                    esc(&pane.seat_id)
+                ));
+            }
+        }
+        "opencode" => {
+            if !env.contains_key("OPENCODE_CONFIG_CONTENT")
+                && std::env::var_os("OPENCODE_CONFIG_CONTENT").is_none()
+            {
+                let oc_cfg = if let Some((ref url, ref tok)) = always_on_http {
+                    json!({
+                        "mcp": {
+                            "team": {
+                                "type": "remote",
+                                "url": format!("{url}?seat={}", pane.seat_id),
+                                "headers": {
+                                    "Authorization": format!("Bearer {tok}"),
+                                    "X-Lattice-Seat": pane.seat_id
+                                },
+                                "enabled": true
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "mcp": {
+                            "team": {
+                                "type": "local",
+                                "command": [lattice_bin, "mcp", "--mode", "team", "--seat", pane.seat_id],
+                                "enabled": true
+                            }
+                        }
+                    })
+                };
+                if let Ok(s) = serde_json::to_string(&oc_cfg) {
+                    env.insert("OPENCODE_CONFIG_CONTENT".to_string(), s);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    args
 }
 
 pub fn restore(data_dir: &Path, runtime_dir: &Path, pty: &PtyManager, cwd: &Path) {
@@ -318,6 +576,13 @@ pub fn restore(data_dir: &Path, runtime_dir: &Path, pty: &PtyManager, cwd: &Path
     }
 }
 
+fn session_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn open_workspace(
     data_dir: &Path,
     runtime_dir: &Path,
@@ -325,6 +590,7 @@ pub fn open_workspace(
     name: &str,
     cwd: &str,
 ) -> Value {
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let ids: Vec<String> = doc.workspaces.iter().map(|w| w.id.clone()).collect();
     let id = next_unique_id("w", &ids, &doc.retired_ids);
@@ -365,6 +631,7 @@ pub fn open_tab(
     name: &str,
     program: &str,
 ) -> Result<Value, String> {
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let tab_ids = all_tab_ids(&doc);
     let pane_ids = all_pane_ids(&doc);
@@ -377,6 +644,10 @@ pub fn open_tab(
         .ok_or_else(|| "no workspace".to_string())?;
     let cwd = workspace.cwd.clone();
     let default_tab_name = (workspace.tabs.len() + 1).to_string();
+    let mut pane = pane_from(&pane_ids, &seat_ids, &retired, &cwd, program);
+    if !name.trim().is_empty() {
+        pane.name = name.trim().to_string();
+    }
     let mut tab = Tab {
         id: next_unique_id("t", &tab_ids, &retired),
         name: if name.is_empty() {
@@ -385,7 +656,7 @@ pub fn open_tab(
             name.to_string()
         },
         focused: 0,
-        panes: vec![pane_from(&pane_ids, &seat_ids, &retired, &cwd, program)],
+        panes: vec![pane],
     };
     if !name.is_empty() {
         tab.name = name.to_string();
@@ -406,7 +677,7 @@ pub fn open_tab(
     }))
 }
 
-pub fn open_pane(
+pub fn open_pane_with_options(
     data_dir: &Path,
     runtime_dir: &Path,
     pty: &PtyManager,
@@ -414,7 +685,10 @@ pub fn open_pane(
     tab_id: &str,
     cwd: &str,
     program: &str,
+    name: Option<&str>,
+    extra_args: Option<Vec<String>>,
 ) -> Result<Value, String> {
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let pane_ids = all_pane_ids(&doc);
     let seat_ids = all_seat_ids(&doc);
@@ -430,20 +704,68 @@ pub fn open_pane(
         .iter_mut()
         .find(|t| tab_id.is_empty() || t.id.eq_ignore_ascii_case(tab_id))
         .ok_or_else(|| "no tab".to_string())?;
-    let pane = pane_from(
+    let mut pane = pane_from(
         &pane_ids,
         &seat_ids,
         &retired,
         if cwd.is_empty() { &fallback } else { cwd },
         program,
     );
+    if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        pane.name = n.to_string();
+    }
+    if let Some(args) = extra_args {
+        pane.args = args;
+    }
     let seat_id = pane.seat_id.clone();
     let pane_id = pane.id.clone();
+    let pane_name = pane.name.clone();
     let pid = spawn_panes(pty, runtime_dir, &[pane.clone()]);
     tab.panes.push(pane);
     tab.focused = tab.panes.len() - 1;
     save(data_dir, &doc);
-    Ok(json!({"pane_id": pane_id, "seat_id": seat_id, "pid": pid}))
+    Ok(json!({"pane_id": pane_id, "seat_id": seat_id, "name": pane_name, "pid": pid}))
+}
+
+pub fn set_pane_name(data_dir: &Path, target: &str, name: &str) -> Result<Value, String> {
+    let clean = name.trim();
+    if clean.is_empty() || clean.len() > 80 {
+        return Err("pane name must be 1..=80 characters".to_string());
+    }
+    let _write_guard = session_write_lock();
+    let mut doc = load(data_dir);
+    let resolved = resolve_target(&doc, target)
+        .ok_or_else(|| format!("pane target '{target}' not found"))?;
+    for ws in &mut doc.workspaces {
+        for tab in &mut ws.tabs {
+            for pane in &mut tab.panes {
+                if pane.seat_id == resolved.seat_id {
+                    pane.name = clean.to_string();
+                    save(data_dir, &doc);
+                    return Ok(json!({
+                        "ok": true,
+                        "seat_id": resolved.seat_id,
+                        "target": resolved.target,
+                        "name": clean,
+                    }));
+                }
+            }
+        }
+    }
+    Err(format!("pane target '{target}' not found"))
+}
+
+#[allow(dead_code)]
+pub fn open_pane(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    pty: &PtyManager,
+    workspace_id: &str,
+    tab_id: &str,
+    cwd: &str,
+    program: &str,
+) -> Result<Value, String> {
+    open_pane_with_options(data_dir, runtime_dir, pty, workspace_id, tab_id, cwd, program, None, None)
 }
 
 /// Respawns a dead/exited pane's PTY in-place while preserving its immutable `pane_id` and `seat_id`.
@@ -692,11 +1014,12 @@ fn spawn_new_panes(pty: &PtyManager, runtime_dir: &Path, tabs: &[Tab]) -> Option
 fn spawn_panes(pty: &PtyManager, runtime_dir: &Path, panes: &[Pane]) -> Option<u32> {
     let mut first_pid = None;
     for pane in panes {
-        let env = pane_spawn_env(runtime_dir, pane);
+        let mut env = pane_spawn_env(runtime_dir, pane);
+        let args = auto_wire_harness_spawn(runtime_dir, pane, &pane.program, &pane.args, &mut env);
         let spec = PtySpawnSpec {
             seat_id: pane.seat_id.clone(),
             program: pane.program.clone(),
-            args: pane.args.clone(),
+            args,
             cwd: PathBuf::from(if pane.cwd.is_empty() { default_cwd() } else { pane.cwd.clone() }),
             cols: 100,
             rows: 30,
@@ -728,6 +1051,7 @@ pub struct ResolvedTarget {
     pub tab_id: String,
     pub tab_name: String,
     pub pane_id: String,
+    pub pane_name: String,
     pub seat_id: String,
     pub cwd: String,
     pub program: String,
@@ -741,6 +1065,7 @@ fn make_resolved(ws: &Workspace, tab: &Tab, pane: &Pane) -> ResolvedTarget {
         tab_id: tab.id.clone(),
         tab_name: tab.name.clone(),
         pane_id: pane.id.clone(),
+        pane_name: pane.name.clone(),
         seat_id: pane.seat_id.clone(),
         cwd: if pane.cwd.is_empty() {
             ws.cwd.clone()
@@ -749,6 +1074,78 @@ fn make_resolved(ws: &Workspace, tab: &Tab, pane: &Pane) -> ResolvedTarget {
         },
         program: pane.program.clone(),
     }
+}
+
+/// Resolve a target preferring panes inside the caller's own workspace when semantic names
+/// (e.g. `architect`, `backend`, `security`) exist in multiple workspaces.
+pub fn resolve_target_for_caller(
+    doc: &SessionDoc,
+    caller_seat_id: Option<&str>,
+    raw_target: &str,
+) -> Option<ResolvedTarget> {
+    let target = raw_target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(caller_sid) = caller_seat_id.map(str::trim).filter(|s| !s.is_empty()) {
+        // Locate caller's workspace
+        let caller_ws = doc.workspaces.iter().find(|w| {
+            w.tabs
+                .iter()
+                .any(|t| t.panes.iter().any(|p| p.seat_id.eq_ignore_ascii_case(caller_sid)))
+        });
+        if let Some(ws) = caller_ws {
+            // 1. Exact pane.name match inside caller's workspace
+            let mut ws_pane_matches = Vec::new();
+            for tab in &ws.tabs {
+                for pane in &tab.panes {
+                    if !pane.name.trim().is_empty()
+                        && pane.name.trim().eq_ignore_ascii_case(target)
+                    {
+                        ws_pane_matches.push(make_resolved(ws, tab, pane));
+                    }
+                }
+            }
+            if ws_pane_matches.len() == 1 {
+                return ws_pane_matches.into_iter().next();
+            }
+            // 2. Exact tab.name or program match inside caller's workspace
+            let mut ws_tab_matches = Vec::new();
+            for tab in &ws.tabs {
+                for pane in &tab.panes {
+                    if tab.name.eq_ignore_ascii_case(target)
+                        || pane.program.eq_ignore_ascii_case(target)
+                    {
+                        ws_tab_matches.push(make_resolved(ws, tab, pane));
+                    }
+                }
+            }
+            if ws_tab_matches.len() == 1 {
+                return ws_tab_matches.into_iter().next();
+            }
+        }
+    }
+    resolve_target(doc, raw_target)
+}
+
+/// Build a `seat_id -> semantic display name` lookup map from `SessionDoc`.
+pub fn seat_display_names(doc: &SessionDoc) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for ws in &doc.workspaces {
+        for tab in &ws.tabs {
+            for pane in &tab.panes {
+                let label = if !pane.name.trim().is_empty() {
+                    pane.name.trim().to_string()
+                } else if !tab.name.trim().is_empty() && tab.name != "1" {
+                    tab.name.trim().to_string()
+                } else {
+                    pane.seat_id.clone()
+                };
+                map.insert(pane.seat_id.clone(), label);
+            }
+        }
+    }
+    map
 }
 
 /// Resolve any pane target against the durable session:
@@ -910,7 +1307,21 @@ pub fn resolve_target(doc: &SessionDoc, raw_target: &str) -> Option<ResolvedTarg
         return Some(make_resolved(ws, tab, pane));
     }
 
-    // 4. Unique tab or program name match
+    // 4. Unique semantic pane name match first, then unique tab or program name match
+    let mut exact_pane_matches = Vec::new();
+    for ws in &doc.workspaces {
+        for tab in &ws.tabs {
+            for pane in &tab.panes {
+                if !pane.name.trim().is_empty() && pane.name.trim().eq_ignore_ascii_case(target) {
+                    exact_pane_matches.push(make_resolved(ws, tab, pane));
+                }
+            }
+        }
+    }
+    if exact_pane_matches.len() == 1 {
+        return exact_pane_matches.into_iter().next();
+    }
+
     let mut matches = Vec::new();
     for ws in &doc.workspaces {
         for tab in &ws.tabs {
@@ -1566,6 +1977,7 @@ pub fn rename_workspace(data_dir: &Path, workspace_id: &str, name: &str) -> Resu
     if clean.is_empty() {
         return Err("workspace name is required".into());
     }
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let ws = doc
         .workspaces
@@ -1579,6 +1991,7 @@ pub fn rename_workspace(data_dir: &Path, workspace_id: &str, name: &str) -> Resu
 }
 
 pub fn move_workspace(data_dir: &Path, workspace_id: &str, direction: &str) -> Result<Value, String> {
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let idx = doc
         .workspaces
@@ -1604,6 +2017,7 @@ pub fn close_workspace(
     pty: &PtyManager,
     workspace_id: &str,
 ) -> Result<Value, String> {
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let idx = doc
         .workspaces
@@ -1670,6 +2084,7 @@ pub fn rename_tab(
     if clean.is_empty() {
         return Err("tab name is required".into());
     }
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let ws = doc
         .workspaces
@@ -1752,6 +2167,7 @@ pub fn close_tab(
     workspace_id: &str,
     tab_id: &str,
 ) -> Result<Value, String> {
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let ws_idx = doc
         .workspaces
@@ -1814,6 +2230,7 @@ pub fn close_tab(
 
 pub fn rename_pane(data_dir: &Path, target: &str, name: &str) -> Result<Value, String> {
     let clean = name.trim();
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let resolved = resolve_target(&doc, target)
         .ok_or_else(|| format!("pane target '{target}' not found"))?;
@@ -1849,6 +2266,7 @@ pub fn focus_pane(
     tab_id: Option<&str>,
     pane_id: Option<&str>,
 ) -> Result<Value, String> {
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let ws = doc
         .workspaces
@@ -1876,6 +2294,7 @@ pub fn close_pane(
     pty: &PtyManager,
     target: &str,
 ) -> Result<Value, String> {
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let resolved = resolve_target(&doc, target)
         .ok_or_else(|| format!("pane target '{target}' not found"))?;
@@ -1923,6 +2342,7 @@ pub fn close_pane(
                 "respawned_seat_id": fresh_seat_id,
             }));
         }
+        drop(_write_guard);
         return close_tab(data_dir, runtime_dir, pty, &resolved.workspace_id, &resolved.tab_id);
     }
     let panes = &mut doc.workspaces[ws_idx].tabs[tab_idx].panes;
@@ -1947,6 +2367,7 @@ pub fn move_pane(
     target_workspace_id: Option<&str>,
     direction: Option<&str>,
 ) -> Result<Value, String> {
+    let _write_guard = session_write_lock();
     let mut doc = load(data_dir);
     let resolved = resolve_target(&doc, target)
         .ok_or_else(|| format!("pane target '{target}' not found"))?;
@@ -1966,6 +2387,7 @@ pub fn move_pane(
         && dst_id != resolved.workspace_id
     {
         if doc.workspaces[ws_idx].tabs[tab_idx].panes.len() <= 1 {
+            drop(_write_guard);
             return move_tab(data_dir, &resolved.workspace_id, &resolved.tab_id, Some(dst_id), None);
         }
         let dst_idx = doc

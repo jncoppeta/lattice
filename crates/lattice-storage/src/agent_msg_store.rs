@@ -38,6 +38,33 @@ fn inbox_key(to_target_slug: &str, msg_id: &str) -> String {
     format!("{to_target_slug}\0{msg_id}")
 }
 
+fn inbox_status_tag(status: &str) -> u8 {
+    match status {
+        "pending" => b'P',
+        "delivered" => b'D',
+        "acked" => b'A',
+        "failed" => b'F',
+        "expired" => b'E',
+        _ => b'P',
+    }
+}
+
+fn inbox_val(status: &str, msg_id: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(msg_id.len() + 2);
+    v.push(inbox_status_tag(status));
+    v.push(b':');
+    v.extend_from_slice(msg_id.as_bytes());
+    v
+}
+
+fn parse_inbox_val(bytes: &[u8]) -> (Option<u8>, &[u8]) {
+    if bytes.len() > 2 && bytes[1] == b':' {
+        (Some(bytes[0]), &bytes[2..])
+    } else {
+        (None, bytes)
+    }
+}
+
 fn corr_key(correlation_id: &str, created_at_ms: i64, msg_id: &str) -> String {
     let ts = u64::try_from(created_at_ms.max(0)).unwrap_or(0);
     format!("{correlation_id}\0{ts:020}\0{msg_id}")
@@ -136,15 +163,22 @@ pub struct AgentMessageMaintenanceReport {
     pub pruned_terminal: usize,
 }
 
-fn load_msgs_by_index_prefix(
+fn load_msgs_by_index_prefix_status(
     ks_msgs: &Keyspace,
     ks_index: &Keyspace,
     prefix: &str,
+    status_tag: Option<u8>,
 ) -> Result<Vec<QueuedAgentMessage>, StorageError> {
     let mut out = Vec::new();
     for guard in ks_index.prefix(prefix) {
         let val = guard.value()?;
-        if let Ok(msg_id) = std::str::from_utf8(&val)
+        let (tag, id_bytes) = parse_inbox_val(&val);
+        if let (Some(want), Some(have)) = (status_tag, tag)
+            && want != have
+        {
+            continue;
+        }
+        if let Ok(msg_id) = std::str::from_utf8(id_bytes)
             && let Some(bytes) = ks_msgs.get(msg_id)?
             && let Ok(msg) = serde_json::from_slice::<QueuedAgentMessage>(&bytes)
         {
@@ -152,6 +186,55 @@ fn load_msgs_by_index_prefix(
         }
     }
     Ok(out)
+}
+
+fn load_msgs_by_index_prefix(
+    ks_msgs: &Keyspace,
+    ks_index: &Keyspace,
+    prefix: &str,
+) -> Result<Vec<QueuedAgentMessage>, StorageError> {
+    load_msgs_by_index_prefix_status(ks_msgs, ks_index, prefix, None)
+}
+
+/// Scans `ks_inbox` once (typically at startup or after maintenance) to build an exact
+/// `to_target_slug -> pending_count` map without deserializing terminal messages.
+pub fn scan_pending_counts_by_slug(
+    ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
+) -> Result<std::collections::HashMap<String, usize>, StorageError> {
+    let now_ms = now_epoch_ms();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for guard in ks_inbox.iter() {
+        let (k, v) = guard.into_inner()?;
+        let (tag, id_bytes) = parse_inbox_val(&v);
+        let is_pending = match tag {
+            Some(b'P') => {
+                // Verify unexpired so expired TTL messages never leave phantom unread counts after restart
+                std::str::from_utf8(id_bytes)
+                    .ok()
+                    .and_then(|id| ks_msgs.get(id).ok().flatten())
+                    .and_then(|bytes| serde_json::from_slice::<QueuedAgentMessage>(&bytes).ok())
+                    .is_some_and(|m| {
+                        m.status == "pending" && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                    })
+            }
+            Some(_) => false,
+            None => std::str::from_utf8(id_bytes)
+                .ok()
+                .and_then(|id| ks_msgs.get(id).ok().flatten())
+                .and_then(|bytes| serde_json::from_slice::<QueuedAgentMessage>(&bytes).ok())
+                .is_some_and(|m| {
+                    m.status == "pending" && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                }),
+        };
+        if is_pending
+            && let Ok(key_str) = std::str::from_utf8(&k)
+            && let Some((slug, _)) = key_str.split_once('\0')
+        {
+            *counts.entry(slug.to_string()).or_insert(0) += 1;
+        }
+    }
+    Ok(counts)
 }
 
 /// Atomically enqueues an agent message across `agent_messages`, `agent_messages_inbox`, and
@@ -362,7 +445,7 @@ pub fn enqueue_agent_message_with_origin(
     batch.insert(
         ks_inbox,
         inbox_key(&msg.to_target_slug, &msg.msg_id),
-        msg.msg_id.as_bytes(),
+        inbox_val(&msg.status, &msg.msg_id),
     );
     if let Some(ref cid) = msg.correlation_id {
         batch.insert(
@@ -392,7 +475,8 @@ pub fn poll_pending_messages_for_target(
     let now_ms = now_epoch_ms();
     let machine_filter = opt_clean(to_machine);
     let prefix = format!("{slug}\0");
-    let mut rows: Vec<QueuedAgentMessage> = load_msgs_by_index_prefix(ks_msgs, ks_inbox, &prefix)?
+    let mut rows: Vec<QueuedAgentMessage> =
+        load_msgs_by_index_prefix_status(ks_msgs, ks_inbox, &prefix, Some(b'P'))?
         .into_iter()
         .filter(|m| {
             if m.status != "pending" {
@@ -428,6 +512,75 @@ pub fn poll_pending_messages_for_target(
 }
 
 /// Lists messages in a recipient's inbox (newest first), optionally filtered by `status`.
+/// Lazily transitions any encountered overdue TTL `"pending"` messages to `"expired"` (`E:`) in
+/// Fjall and returns `(rows, expired_count)` so cached `pending_agent_msg_counts` never drifts.
+pub fn list_inbox_messages_with_expiry(
+    db: &Database,
+    ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
+    recipient: &str,
+    status: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<QueuedAgentMessage>, usize), StorageError> {
+    let slug = canonical_seat_slug(recipient);
+    if slug.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let prefix = format!("{slug}\0");
+    let status_clean = status
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let status_tag = status_clean.map(|s| inbox_status_tag(&s.to_ascii_lowercase()));
+    let mut rows = load_msgs_by_index_prefix_status(ks_msgs, ks_inbox, &prefix, status_tag)?;
+    let mut expired_msgs: Vec<QueuedAgentMessage> = Vec::new();
+    if let Some(sf) = status_clean {
+        let now_ms = now_epoch_ms();
+        let is_pending = sf.eq_ignore_ascii_case("pending");
+        rows.retain(|m| {
+            if !m.status.eq_ignore_ascii_case(sf) {
+                return false;
+            }
+            if is_pending {
+                if m.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+                    expired_msgs.push(m.clone());
+                    return false;
+                }
+                if m.next_attempt_at_ms > now_ms {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+    let expired_count = expired_msgs.len();
+    if !expired_msgs.is_empty() {
+        let now_rfc = now_rfc3339();
+        let mut batch = db.batch();
+        for mut em in expired_msgs {
+            em.status = "expired".to_string();
+            em.delivery_lease_expires_at_ms = None;
+            em.updated_at = now_rfc.clone();
+            if let Ok(bytes) = serde_json::to_vec(&em) {
+                batch.insert(ks_msgs, &em.msg_id, bytes);
+                batch.insert(
+                    ks_inbox,
+                    inbox_key(&em.to_target_slug, &em.msg_id),
+                    inbox_val("expired", &em.msg_id),
+                );
+            }
+        }
+        let _ = batch.commit();
+    }
+    rows.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.msg_id.cmp(&a.msg_id))
+    });
+    rows.truncate(limit.clamp(1, 500));
+    Ok((rows, expired_count))
+}
+
+/// Lists messages in a recipient's inbox (newest first), optionally filtered by `status`.
 pub fn list_inbox_messages(
     ks_msgs: &Keyspace,
     ks_inbox: &Keyspace,
@@ -440,12 +593,28 @@ pub fn list_inbox_messages(
         return Ok(Vec::new());
     }
     let prefix = format!("{slug}\0");
-    let mut rows = load_msgs_by_index_prefix(ks_msgs, ks_inbox, &prefix)?;
-    if let Some(sf) = status
+    let status_clean = status
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-    {
-        rows.retain(|m| m.status.eq_ignore_ascii_case(sf));
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let status_tag = status_clean.map(|s| inbox_status_tag(&s.to_ascii_lowercase()));
+    let mut rows = load_msgs_by_index_prefix_status(ks_msgs, ks_inbox, &prefix, status_tag)?;
+    if let Some(sf) = status_clean {
+        let now_ms = now_epoch_ms();
+        let is_pending = sf.eq_ignore_ascii_case("pending");
+        rows.retain(|m| {
+            if !m.status.eq_ignore_ascii_case(sf) {
+                return false;
+            }
+            if is_pending {
+                if m.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+                    return false;
+                }
+                if m.next_attempt_at_ms > now_ms {
+                    return false;
+                }
+            }
+            true
+        });
     }
     rows.sort_by(|a, b| {
         b.created_at_ms
@@ -559,6 +728,7 @@ pub fn get_agent_message(
 pub fn mark_message_delivered(
     db: &Database,
     ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
     msg_id: &str,
     lease_ms: Option<u64>,
 ) -> Result<QueuedAgentMessage, StorageError> {
@@ -576,6 +746,11 @@ pub fn mark_message_delivered(
         msg.updated_at = now;
         let mut batch = db.batch();
         batch.insert(ks_msgs, &msg.msg_id, serde_json::to_vec(&msg)?);
+        batch.insert(
+            ks_inbox,
+            inbox_key(&msg.to_target_slug, &msg.msg_id),
+            inbox_val(&msg.status, &msg.msg_id),
+        );
         batch.commit()?;
         return Err(StorageError::InvalidInput(format!(
             "agent message '{msg_id}' has expired"
@@ -593,6 +768,11 @@ pub fn mark_message_delivered(
 
     let mut batch = db.batch();
     batch.insert(ks_msgs, &msg.msg_id, serde_json::to_vec(&msg)?);
+    batch.insert(
+        ks_inbox,
+        inbox_key(&msg.to_target_slug, &msg.msg_id),
+        inbox_val(&msg.status, &msg.msg_id),
+    );
     batch.commit()?;
     Ok(msg)
 }
@@ -600,13 +780,15 @@ pub fn mark_message_delivered(
 /// Acknowledges an active (`"pending"` or `"delivered"`) agent message.
 /// If `caller_seat_opt` is `Some`, enforces recipient ownership (returning `StorageError::Forbidden`
 /// if another seat attempts to ack someone else's message).
+/// Returns `(updated_msg, was_pending)`.
 pub fn ack_agent_message(
     db: &Database,
     ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
     msg_id: &str,
     caller_seat_opt: Option<&str>,
     result: Option<Value>,
-) -> Result<QueuedAgentMessage, StorageError> {
+) -> Result<(QueuedAgentMessage, bool), StorageError> {
     let mut msg = get_agent_message(ks_msgs, msg_id)?;
     if let Some(raw_caller) = caller_seat_opt {
         let caller = raw_caller.trim();
@@ -631,6 +813,7 @@ pub fn ack_agent_message(
             msg.status
         )));
     }
+    let was_pending = msg.status == "pending";
     let clean_result = result.filter(|v| !v.is_null());
     if let Some(ref rv) = clean_result
         && serde_json::to_vec(rv)?.len() > MAX_AGENT_MSG_PAYLOAD_BYTES
@@ -648,19 +831,26 @@ pub fn ack_agent_message(
 
     let mut batch = db.batch();
     batch.insert(ks_msgs, &msg.msg_id, serde_json::to_vec(&msg)?);
+    batch.insert(
+        ks_inbox,
+        inbox_key(&msg.to_target_slug, &msg.msg_id),
+        inbox_val(&msg.status, &msg.msg_id),
+    );
     batch.commit()?;
-    Ok(msg)
+    Ok((msg, was_pending))
 }
 
 /// Records a delivery/processing failure on an active message, either requeuing with exponential
 /// backoff or marking `"failed"` when `force_fail == true` or `attempts >= max_attempts`.
+/// Returns `(updated_msg, prev_status)`.
 pub fn fail_or_retry_agent_message(
     db: &Database,
     ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
     msg_id: &str,
     err: &str,
     force_fail: bool,
-) -> Result<QueuedAgentMessage, StorageError> {
+) -> Result<(QueuedAgentMessage, String), StorageError> {
     let mut msg = get_agent_message(ks_msgs, msg_id)?;
     if !matches!(msg.status.as_str(), "pending" | "delivered") {
         return Err(StorageError::InvalidInput(format!(
@@ -668,6 +858,7 @@ pub fn fail_or_retry_agent_message(
             msg.status
         )));
     }
+    let prev_status = msg.status.clone();
     let now_ms = now_epoch_ms();
     let now = now_rfc3339();
     let err_clean = err.trim();
@@ -690,8 +881,13 @@ pub fn fail_or_retry_agent_message(
 
     let mut batch = db.batch();
     batch.insert(ks_msgs, &msg.msg_id, serde_json::to_vec(&msg)?);
+    batch.insert(
+        ks_inbox,
+        inbox_key(&msg.to_target_slug, &msg.msg_id),
+        inbox_val(&msg.status, &msg.msg_id),
+    );
     batch.commit()?;
-    Ok(msg)
+    Ok((msg, prev_status))
 }
 
 /// Runs periodic maintenance across `agent_messages`, `agent_messages_inbox`, and
@@ -725,6 +921,11 @@ pub fn maintain_agent_messages(
             msg.delivery_lease_expires_at_ms = None;
             msg.updated_at = now_rfc.clone();
             batch.insert(ks_msgs, &msg.msg_id, serde_json::to_vec(&msg)?);
+            batch.insert(
+                ks_inbox,
+                inbox_key(&msg.to_target_slug, &msg.msg_id),
+                inbox_val(&msg.status, &msg.msg_id),
+            );
             has_writes = true;
             report.expired += 1;
         } else if msg.status == "delivered"
@@ -749,6 +950,11 @@ pub fn maintain_agent_messages(
             }
             msg.updated_at = now_rfc.clone();
             batch.insert(ks_msgs, &msg.msg_id, serde_json::to_vec(&msg)?);
+            batch.insert(
+                ks_inbox,
+                inbox_key(&msg.to_target_slug, &msg.msg_id),
+                inbox_val(&msg.status, &msg.msg_id),
+            );
             has_writes = true;
         } else if matches!(msg.status.as_str(), "acked" | "expired" | "failed") {
             let is_stale = match (UtcDateTime::parse_rfc3339(&msg.updated_at), cutoff_utc) {
