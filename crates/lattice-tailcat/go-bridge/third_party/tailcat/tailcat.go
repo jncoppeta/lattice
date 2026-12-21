@@ -1646,18 +1646,43 @@ func (b *locoBackend) peerForIP(ip netip.Addr) (_ wgengine.PeerForIP, ok bool) {
 	return zero, false
 }
 
+// allowAdvertisedEndpoint filters out local/LAN/RFC1918/link-local/CGNAT endpoints
+// from disco CallMeMaybe advertisements so peers never probe private LAN subnets
+// (preventing macOS Sequoia+ "Allow to find devices on local networks" prompts and
+// eliminating wasted disco probes to Docker bridges). Public STUN WAN endpoints
+// still upgrade to direct UDP paths; DERP handles same-LAN peers cleanly.
+func allowAdvertisedEndpoint(ep tailcfg.Endpoint) bool {
+	if ep.Type == tailcfg.EndpointLocal {
+		return false
+	}
+	ip := ep.Addr.Addr().Unmap()
+	if !ip.IsValid() || !ip.IsGlobalUnicast() {
+		return false
+	}
+	if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		if b[0] == 100 && (b[1]&0xC0) == 64 {
+			return false
+		}
+	}
+	return true
+}
+
 // onEngineStatus is the wgengine status callback. It watches for
 // changes to our magicsock UDP endpoints (learned via STUN and from
-// local interfaces) and advertises them to all current peers. Tailcat
-// has no control plane distributing endpoints, and magicsock never
-// attempts a direct path to a peer with no known endpoints, so these
-// advertisements are what make direct connections possible at all.
+// local interfaces) and advertises public STUN endpoints to all current peers.
 func (b *locoBackend) onEngineStatus(st *wgengine.Status, err error) {
 	if err != nil || st == nil {
 		return
 	}
 	var eps []netip.AddrPort
 	for _, ep := range st.LocalAddrs {
+		if !allowAdvertisedEndpoint(ep) {
+			continue
+		}
 		eps = append(eps, ep.Addr)
 	}
 	slices.SortFunc(eps, func(a, b netip.AddrPort) int { return a.Compare(b) })

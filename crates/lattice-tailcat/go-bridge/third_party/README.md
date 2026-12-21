@@ -40,6 +40,11 @@ tooling removed) with four Lattice patches:
    liveness via `cl.Ping` before replacing `curClient` (preventing single
    jittery dials or `SIGUSR1` wakes from tearing down active WebSockets), and
    drains replaced clients for 3s before closing.
+8. No LAN/local-network discovery (`allowAdvertisedEndpoint` in `tailcat.go`):
+   filters out `EndpointLocal`, RFC1918 private, link-local, CGNAT, multicast,
+   and loopback addresses from `CallMeMaybe` advertisements so peers never probe
+   private LAN subnets (prevents macOS Sequoia+ "Allow to find devices on local
+   networks" prompts and eliminates wasted probes to Docker bridges).
 
 Drop this copy and the `replace` in `../go.mod` if upstream adds an equivalent
 option.
