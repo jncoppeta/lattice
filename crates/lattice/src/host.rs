@@ -1329,6 +1329,247 @@ pub fn stop_all_local(
     }))
 }
 
+#[cfg(target_os = "linux")]
+fn resume_installed_system_services() -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    let units = ["lattice.service", "lattice-ui.service"];
+    let mut installed_sys = Vec::new();
+    let mut active_sys = Vec::new();
+    let mut inactive_sys = Vec::new();
+    for u in units {
+        let exists = Command::new("systemctl")
+            .args(["cat", u])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if exists {
+            installed_sys.push(u);
+            let active = Command::new("systemctl")
+                .args(["is-active", "--quiet", u])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if active {
+                active_sys.push(u.to_string());
+            } else {
+                inactive_sys.push(u);
+            }
+        }
+    }
+
+    let mut installed_user = Vec::new();
+    let mut active_user = Vec::new();
+    let mut inactive_user = Vec::new();
+    for u in units {
+        let exists = Command::new("systemctl")
+            .args(["--user", "cat", u])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if exists {
+            installed_user.push(u);
+            let active = Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", u])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if active {
+                active_user.push(format!("user:{u}"));
+            } else {
+                inactive_user.push(u);
+            }
+        }
+    }
+
+    if installed_sys.is_empty() && installed_user.is_empty() {
+        return None;
+    }
+
+    let mut started = Vec::new();
+    let mut already_active = active_sys;
+    already_active.extend(active_user);
+    let mut warnings = Vec::new();
+
+    if !inactive_sys.is_empty() {
+        let is_root = lattice_daemon::current_process_is_root();
+        let res = if is_root {
+            Command::new("systemctl")
+                .arg("start")
+                .args(&inactive_sys)
+                .stdin(Stdio::null())
+                .output()
+        } else {
+            Command::new("sudo")
+                .args(["-n", "systemctl", "start"])
+                .args(&inactive_sys)
+                .stdin(Stdio::null())
+                .output()
+        };
+        match res {
+            Ok(out) if out.status.success() => {
+                for u in inactive_sys {
+                    started.push(u.to_string());
+                }
+            }
+            _ => {
+                warnings.push(format!(
+                    "Installed systemd unit(s) ({}) require sudo to start: run `sudo systemctl start {}`",
+                    inactive_sys.join(", "),
+                    inactive_sys.join(" ")
+                ));
+            }
+        }
+    }
+
+    if !inactive_user.is_empty() {
+        match Command::new("systemctl")
+            .args(["--user", "start"])
+            .args(&inactive_user)
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                for u in inactive_user {
+                    started.push(format!("user:{u}"));
+                }
+            }
+            _ => {
+                warnings.push(format!(
+                    "Could not start user systemd unit(s): run `systemctl --user start {}`",
+                    inactive_user.join(" ")
+                ));
+            }
+        }
+    }
+
+    Some((started, already_active, warnings))
+}
+
+#[cfg(target_os = "macos")]
+fn resume_installed_system_services() -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    let home = std::env::var_os("HOME")?;
+    let agents_dir = PathBuf::from(home).join("Library/LaunchAgents");
+    let mut plists: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&agents_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".plist")
+                && (lower.starts_with("com.lattice.") || lower.starts_with("lattice"))
+            {
+                let label = name.trim_end_matches(".plist").to_string();
+                plists.push((label, entry.path()));
+            }
+        }
+    }
+    if plists.is_empty() {
+        return None;
+    }
+    let mut started = Vec::new();
+    let mut already_active = Vec::new();
+    let mut warnings = Vec::new();
+    let list_text = Command::new("launchctl")
+        .arg("list")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    for (label, plist) in plists {
+        let running = list_text.lines().any(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            cols.last().copied() == Some(label.as_str())
+                && cols.first().is_some_and(|pid| *pid != "-")
+        });
+        if running {
+            already_active.push(format!("launchd:{label}"));
+            continue;
+        }
+        let _ = Command::new("launchctl")
+            .args(["load", "-w"])
+            .arg(&plist)
+            .stdin(Stdio::null())
+            .output();
+        match Command::new("launchctl")
+            .args(["start", &label])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(o) if o.status.success() => started.push(format!("launchd:{label}")),
+            _ => warnings.push(format!("Could not start launchd agent '{label}'")),
+        }
+    }
+    Some((started, already_active, warnings))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn resume_installed_system_services() -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    None
+}
+
+/// Start or resume Lattice on this system.
+/// - If an established system service (systemd/launchd) is installed and `include_system_services`
+///   is true, resumes that service and waits briefly for the host bridge to come up.
+/// - Otherwise starts a standalone local Lattice service (daemon + embedded host API) so the
+///   caller can bring up Tailcat and print the tunnel token.
+pub fn up_local(opts: &HostOptions, include_system_services: bool) -> HostResult<Value> {
+    if include_system_services
+        && let Some((started, already_active, warnings)) = resume_installed_system_services()
+    {
+        let listen_addr: SocketAddr = format!("{}:{}", opts.bind, opts.port)
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], opts.port)));
+        if warnings.is_empty() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if matches!(probe_host(listen_addr, Duration::from_millis(250)), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        return Ok(json!({
+            "mode": "service",
+            "started": !started.is_empty(),
+            "already_running": started.is_empty() && !already_active.is_empty(),
+            "listen": format!("{}:{}", opts.bind, opts.port),
+            "port": opts.port,
+            "runtime_dir": opts.runtime_dir.display().to_string(),
+            "services": {
+                "started": started,
+                "already_active": already_active,
+                "warnings": warnings,
+            }
+        }));
+    }
+
+    let status = ensure_host(opts)?;
+    let host_started = status["started"].as_bool() == Some(true)
+        || status["daemon_started"].as_bool() == Some(true);
+    Ok(json!({
+        "mode": "standalone",
+        "started": host_started,
+        "already_running": !host_started,
+        "listen": status["listen"].as_str().unwrap_or(&format!("{}:{}", opts.bind, opts.port)),
+        "port": opts.port,
+        "runtime_dir": opts.runtime_dir.display().to_string(),
+        "host": status,
+    }))
+}
+
 fn detach(cmd: &mut Command) {
     // Own session: the host/daemon outlive the terminal that started them.
     lattice_core::platform::detach_std_command(cmd);

@@ -395,6 +395,24 @@ EXAMPLES:
         #[arg(long)]
         install: bool,
     },
+    /// Start or resume Lattice on this system (resumes established service if installed, or starts standalone + prints tunnel token)
+    #[command(
+        alias = "start",
+        after_help = "\
+EXAMPLES:
+  lattice up                     Resume installed service, or start standalone Lattice + print tunnel token
+  lattice up --port 3479         Start standalone Lattice on a custom unprivileged port
+  lattice up --regenerate        Rotate the Tailcat key and generate a fresh tunnel token
+  lattice up --json              Machine-readable startup summary"
+    )]
+    Up {
+        /// Loopback port for standalone host API / Tailcat (default: --web-port, 3478)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Rotate the Tailcat key and generate a fresh tunnel token
+        #[arg(long)]
+        regenerate: bool,
+    },
     /// Shut down everything Lattice on this system (Web UI / host API, Tailcat serve, and daemon)
     #[command(
         alias = "down",
@@ -4149,6 +4167,7 @@ fn parse_kv_inputs(pairs: &[String]) -> Result<Value, String> {
     Ok(Value::Object(map))
 }
 
+#[derive(Clone)]
 struct BindContext {
     runtime_dir: PathBuf,
     bus_sock: PathBuf,
@@ -7164,10 +7183,145 @@ fn print_host_summary(status: &Value, json_mode: bool) -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// `lattice stop`, `lattice host ...`, and the host half of `lattice tailcat serve` (ADR-0022).
+/// `lattice up`, `lattice stop`, `lattice host ...`, and the host half of `lattice tailcat serve` (ADR-0022).
 /// Returns true when the command was fully handled here.
 fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std::error::Error>> {
     match &cli.command {
+        Some(Commands::Up { port, regenerate }) => {
+            if bind.machine.is_some() {
+                return Err(
+                    "lattice up only starts Lattice on the local system (run it directly on the target machine)"
+                        .into(),
+                );
+            }
+            let effective_port = port.unwrap_or(cli.web_port);
+            lattice_daemon::validate_unprivileged_port(
+                effective_port,
+                lattice_daemon::current_process_is_root(),
+            )?;
+            let include_sys =
+                host::is_system_default_runtime(cli.runtime_dir.is_some(), &bind.runtime_dir);
+            let opts = host_options(cli, bind, "127.0.0.1", effective_port);
+            let mut out = host::up_local(&opts, include_sys)?;
+            let mode = out["mode"].as_str().unwrap_or("standalone").to_string();
+            let warnings: Vec<String> = out["services"]["warnings"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut local_bind = bind.clone();
+            local_bind.web_port = effective_port;
+
+            let mut tunnel_token: Option<String> = None;
+            let mut tunnel_note: Option<String> = None;
+
+            if warnings.is_empty() {
+                if mode == "service" {
+                    // Established service: inspect existing host Tailcat status (or start if --regenerate)
+                    let rpc_res = if *regenerate {
+                        call_session_rpc_sync(
+                            &local_bind,
+                            "machines.tailcat.start",
+                            json!({ "regenerate": true, "target_port": effective_port }),
+                        )
+                    } else {
+                        call_session_rpc_sync(&local_bind, "machines.tailcat.status", json!({}))
+                    };
+                    if let Ok(resp) = rpc_res {
+                        let addr = resp
+                            .get("result")
+                            .and_then(|r| r.get("address"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let connected = resp
+                            .get("result")
+                            .and_then(|r| r.get("connected"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if connected || *regenerate {
+                            tunnel_token = addr;
+                        }
+                    }
+                } else {
+                    // Standalone mode: ensure Tailcat tunnel is up and surface the tunnel token
+                    match call_session_rpc_sync(
+                        &local_bind,
+                        "machines.tailcat.start",
+                        json!({ "regenerate": *regenerate, "target_port": effective_port }),
+                    ) {
+                        Ok(resp) => {
+                            tunnel_token = resp
+                                .get("result")
+                                .and_then(|r| r.get("address"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            if tunnel_token.is_none() {
+                                if let Some(err) = resp
+                                    .get("error")
+                                    .and_then(|e| e.get("message").or(Some(e)))
+                                    .and_then(Value::as_str)
+                                {
+                                    tunnel_note = Some(err.to_string());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tunnel_note = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "tunnel_token".to_string(),
+                    tunnel_token
+                        .as_ref()
+                        .map(|t| Value::String(t.clone()))
+                        .unwrap_or(Value::Null),
+                );
+                if let Some(ref note) = tunnel_note {
+                    obj.insert("tunnel_warning".to_string(), Value::String(note.clone()));
+                }
+            }
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                if !warnings.is_empty() {
+                    for w in &warnings {
+                        eprintln!("! {w}");
+                    }
+                } else if mode == "service" {
+                    if out["already_running"].as_bool() == Some(true) {
+                        println!("Lattice service is already running");
+                    } else {
+                        println!("Lattice service resumed");
+                    }
+                    if let Some(ref tok) = tunnel_token {
+                        println!("Tunnel token: {tok}");
+                    }
+                } else {
+                    let listen = out["listen"].as_str().unwrap_or("127.0.0.1:3478");
+                    println!("Lattice standalone service is up (http://{listen})");
+                    if let Some(ref tok) = tunnel_token {
+                        println!("Tunnel token: {tok}");
+                    } else if let Some(ref note) = tunnel_note {
+                        eprintln!("Tunnel token unavailable: {note}");
+                    }
+                }
+            }
+            if !warnings.is_empty() {
+                std::process::exit(1);
+            }
+            Ok(true)
+        }
         Some(Commands::Stop { force }) => {
             if bind.machine.is_some() {
                 return Err(
@@ -7301,6 +7455,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Bindings
         | Commands::Events
         | Commands::Rpc { .. }
+        | Commands::Up { .. }
         | Commands::Stop { .. }
         | Commands::Host { .. }
         | Commands::Mcp { .. } => unreachable!(),
@@ -16396,7 +16551,28 @@ mod cli_completions_tests {
                 assert!(create_help.contains("(follow_redirects, max_redirects, same_origin_only)"));
                 assert!(create_help.contains("(mode, next_cursor_path, cursor_param, max_pages, ...)"));
 
-                // Verify `lattice stop` and its `down` alias parse cleanly
+                // Verify `lattice up` / `start` and `lattice stop` / `down` parse cleanly
+                let up_cli = Cli::try_parse_from(["lattice", "up", "--json"]).unwrap();
+                assert!(matches!(
+                    up_cli.command,
+                    Some(Commands::Up {
+                        port: None,
+                        regenerate: false
+                    })
+                ));
+                assert!(up_cli.json);
+
+                let start_cli =
+                    Cli::try_parse_from(["lattice", "start", "--port", "3479", "--regenerate"])
+                        .unwrap();
+                assert!(matches!(
+                    start_cli.command,
+                    Some(Commands::Up {
+                        port: Some(3479),
+                        regenerate: true
+                    })
+                ));
+
                 let stop_cli = Cli::try_parse_from(["lattice", "stop", "--json"]).unwrap();
                 assert!(matches!(stop_cli.command, Some(Commands::Stop { force: false })));
                 assert!(stop_cli.json);
