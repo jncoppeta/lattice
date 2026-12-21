@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Loader2, Monitor, PanelLeft, ZoomIn, ZoomOut } from 'lucide-svelte';
+	import AccessGate from '$lib/components/AccessGate.svelte';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import SplitTreeView from '$lib/components/SplitTreeView.svelte';
 	import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
@@ -325,6 +326,23 @@
 
 <svelte:window onkeydowncapture={handleGlobalKeydown} />
 
+{#if !lattice.authChecked}
+	<div
+		{@attach attachShell}
+		style="height: var(--app-height, 100dvh);"
+		class="grid w-screen place-items-center bg-canvas text-ink"
+		data-auth-starting
+	>
+		<div class="flex items-center gap-2.5 text-xs text-ink-dim">
+			<Loader2 class="h-4 w-4 animate-spin" />
+			<span>Connecting to Lattice…</span>
+		</div>
+	</div>
+{:else if lattice.pairingRequired}
+	<div {@attach attachShell} style="height: var(--app-height, 100dvh);" class="w-screen overflow-y-auto bg-canvas">
+		<AccessGate />
+	</div>
+{:else}
 <div
 	{@attach attachShell}
 	style="height: var(--app-height, 100dvh);"
@@ -635,7 +653,7 @@
 			{void 0}
 		{/await}
 	{/if}
-	{#if lattice.devicesModalOpen || lattice.pairingRequired}
+	{#if lattice.devicesModalOpen}
 		{#await safeLazyImport(() => import('$lib/components/DevicesModal.svelte')) then { default: DevicesModal }}
 			<DevicesModal />
 		{:catch}
@@ -655,3 +673,4 @@
 	<AgentNotifications />
 	<Toast />
 </div>
+{/if}

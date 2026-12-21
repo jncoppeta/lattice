@@ -142,22 +142,49 @@ export function isLoopbackAddress(addr) {
 
 export function isLoopbackAuthority(hostHeader) {
 	const raw = String(hostHeader || '').trim().toLowerCase()
-	return /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(raw)
+	if (!raw || raw.includes('@') || raw.includes('/')) return false
+	const m = /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::\d{1,5})?$/.exec(raw)
+	if (!m) return false
+	const name = m[1].replace(/\.$/, '')
+	return (
+		name === 'localhost' ||
+		name.endsWith('.localhost') ||
+		name === '[::1]' ||
+		/^127(?:\.\d{1,3}){3}$/.test(name) ||
+		/^\[::ffff:127(?:\.\d{1,3}){3}\]$/.test(name)
+	)
 }
+
+const PROXY_FORWARDING_HEADERS = [
+	'x-forwarded-for',
+	'x-forwarded-host',
+	'x-forwarded-proto',
+	'x-forwarded-port',
+	'x-forwarded-server',
+	'x-forwarded-scheme',
+	'x-original-forwarded-for',
+	'x-real-ip',
+	'forwarded',
+	'via',
+	'cf-connecting-ip',
+	'true-client-ip',
+	'x-client-ip',
+	'fly-client-ip',
+	'x-envoy-external-address',
+	'cdn-loop',
+	'tailscale-user-login',
+	'tailscale-funnel-request'
+]
 
 export function isDirectLoopbackRequest(req) {
 	const isLocalWebSock = req?._latticeWebSock === true
 	const remote = req?.socket?.remoteAddress || ''
 	if (!isLocalWebSock && !isLoopbackAddress(remote)) return false
 	const h = req?.headers || {}
-	if (
-		h['x-forwarded-for'] ||
-		h['x-forwarded-host'] ||
-		h['x-real-ip'] ||
-		h['forwarded'] ||
-		h['via']
-	) {
-		return false
+	for (const header of PROXY_FORWARDING_HEADERS) {
+		if (h[header] !== undefined && String(h[header]).trim() !== '') {
+			return false
+		}
 	}
 	return isLoopbackAuthority(h.host)
 }
@@ -168,7 +195,7 @@ export function createDeviceRegistry({
 	filePath = defaultDevicesFile(),
 	now = () => Date.now(),
 	mono = () => performance.now(),
-	allowOpenGate = true
+	allowOpenGate = false
 } = {}) {
 	const resolvedDbPath =
 		dbPath ||
@@ -427,14 +454,18 @@ export function createDeviceRegistry({
 		const ipArr = (failedRedemptionsByIp.get(ipKey) || []).filter((ts) => t - ts < PAIR_RATE_WINDOW_MS)
 		if (ipArr.length >= MAX_CODE_ATTEMPTS * 2) {
 			failedRedemptionsByIp.set(ipKey, ipArr)
-			const err = new Error('Too many failed pairing attempts from this client; try again later')
+			const retryAfter = Math.max(1, Math.ceil((PAIR_RATE_WINDOW_MS - (t - ipArr[0])) / 1000))
+			const err = new Error('Too many failed pairing attempts; wait a few minutes and try again.')
 			err.status = 429
+			err.retryAfter = retryAfter
 			throw err
 		}
 		failedRedemptionsAt = failedRedemptionsAt.filter((ts) => t - ts < PAIR_RATE_WINDOW_MS)
 		if (failedRedemptionsAt.length >= MAX_FAILED_PAIRS_PER_WINDOW * 5) {
-			const err = new Error('Too many failed pairing attempts; try again later')
+			const retryAfter = Math.max(1, Math.ceil((PAIR_RATE_WINDOW_MS - (t - failedRedemptionsAt[0])) / 1000))
+			const err = new Error('Too many failed pairing attempts; wait a few minutes and try again.')
 			err.status = 429
+			err.retryAfter = retryAfter
 			throw err
 		}
 
@@ -452,7 +483,7 @@ export function createDeviceRegistry({
 		const digits = String(code || '').replace(/\D/g, '')
 		if (!pending || digits.length !== 6) {
 			recordFailure()
-			const err = new Error('Invalid or expired pairing code')
+			const err = new Error('Invalid or expired pairing code. Generate a new code on the host.')
 			err.status = 401
 			throw err
 		}
@@ -464,7 +495,7 @@ export function createDeviceRegistry({
 			if (pending.attempts >= MAX_CODE_ATTEMPTS) {
 				pending = null
 			}
-			const err = new Error('Invalid pairing code')
+			const err = new Error('Invalid or expired pairing code. Generate a new code on the host.')
 			err.status = 401
 			throw err
 		}
@@ -570,12 +601,14 @@ export function createDeviceRegistry({
 
 	function isHttpsRequest(req) {
 		if (req?.socket?.encrypted) return true
-		if (process.env.LATTICE_TRUST_PROXY !== '1') return false
 		const firstProto = String(req?.headers?.['x-forwarded-proto'] || '')
 			.split(',')[0]
 			.trim()
 			.toLowerCase()
-		return firstProto === 'https'
+		if (firstProto === 'https' && (process.env.LATTICE_TRUST_PROXY === '1' || isLoopbackAddress(req?.socket?.remoteAddress))) {
+			return true
+		}
+		return false
 	}
 
 	function buildCookieHeader(token, req) {

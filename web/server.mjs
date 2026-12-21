@@ -77,7 +77,7 @@ import {
 import { createMachineSupervisor } from './machine-supervisor.mjs'
 import { createWakeDetector } from './wake-detector.mjs'
 import { createLatticeDb } from './lattice-db.mjs'
-import { createDeviceRegistry } from './devices.mjs'
+import { createDeviceRegistry, isDirectLoopbackRequest, isLoopbackAddress } from './devices.mjs'
 import { createPresenceHub } from './presence.mjs'
 import { createUsageService } from './usage-metrics.mjs'
 import { createUpdatesService } from './updates-service.mjs'
@@ -4075,7 +4075,9 @@ const serverBootId = `${Date.now().toString(36)}-${Math.random().toString(36).sl
 const latticeDb = createLatticeDb()
 const devices = createDeviceRegistry({
 	db: latticeDb,
-	allowOpenGate: bindScope === 'loopback' || process.env.LATTICE_ALLOW_OPEN_GATE === '1'
+	// Fail closed for every remote/proxied browser until paired (Ovis AccessGate model).
+	// Direct unproxied localhost continues to authenticate as `local`.
+	allowOpenGate: process.env.LATTICE_ALLOW_OPEN_GATE === '1'
 })
 let presenceRef = null
 const globalSseListeners = new Set()
@@ -5621,7 +5623,26 @@ async function requestHandler(req, res) {
 			sendJson(res, 200, auth)
 			return
 		}
-		if (url.pathname === '/api/devices/pair' && req.method === 'POST') {
+		if (url.pathname === '/api/devices/pair') {
+			if (req.method !== 'POST') {
+				res.setHeader('allow', 'POST')
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 405, { error: 'Method not allowed; submit pairing codes via POST JSON body' })
+				return
+			}
+			// Explicitly reject URL-path / query-string pairing attempts (Ovis hardened portal: form POST only)
+			if (url.search && url.search.length > 0) {
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 400, { error: 'Pairing codes must be submitted in the registration form, not via URL parameters' })
+				return
+			}
+			const isCliPair = String(req.headers['x-lattice-cli'] || '').trim() !== ''
+			const isAppPair = String(req.headers['x-lattice-pair'] || '').trim() === '1'
+			if (!isAppPair && !isCliPair) {
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 403, { error: 'Pair devices from the Lattice registration screen' })
+				return
+			}
 			const raw = await readBody(req)
 			let payload = {}
 			try {
@@ -5631,17 +5652,21 @@ async function requestHandler(req, res) {
 				return
 			}
 			try {
-				const wantsToken =
-					Boolean(payload.return_token) ||
-					/\bapplication\/json\b/i.test(String(req.headers['x-lattice-cli'] || ''))
+				// Never leak raw device tokens to browser JavaScript; only local CLI scripts may request a token
+				const wantsToken = Boolean(
+					isCliPair &&
+						isDirectLoopbackRequest(req) &&
+						(payload.return_token || /\bapplication\/json\b/i.test(String(req.headers['x-lattice-cli'] || '')))
+				)
 				const xffParts = String(req.headers['x-forwarded-for'] || '')
 					.split(',')
 					.map((s) => s.trim())
 					.filter(Boolean)
+				const cfIp = String(req.headers['cf-connecting-ip'] || '').trim()
 				const clientIp =
 					process.env.LATTICE_TRUST_PROXY === '1'
-						? xffParts[xffParts.length - 1] || req.socket?.remoteAddress || ''
-						: req.socket?.remoteAddress || ''
+						? cfIp || xffParts[xffParts.length - 1] || req.socket?.remoteAddress || ''
+						: cfIp || (isLoopbackAddress(req.socket?.remoteAddress) && xffParts[xffParts.length - 1]) || req.socket?.remoteAddress || ''
 				const result = devices.redeemPairingCode({
 					code: payload.code,
 					label: payload.label,
@@ -5659,6 +5684,10 @@ async function requestHandler(req, res) {
 					...(wantsToken ? { token: result.token } : {})
 				})
 			} catch (err) {
+				res.setHeader('cache-control', 'no-store')
+				if (err?.retryAfter) {
+					res.setHeader('retry-after', String(err.retryAfter))
+				}
 				sendJson(res, err?.status || 401, {
 					error: err instanceof Error ? err.message : 'pairing failed'
 				})
@@ -6355,11 +6384,9 @@ async function requestHandler(req, res) {
 			try {
 				const started = devices.startPairing()
 				broadcastDevicesUpdateNow('pair_started')
-				const origin = publicOriginForRequest(req)
 				res.setHeader('cache-control', 'no-store')
 				sendJson(res, 200, {
-					...started,
-					pair_url: `${origin}/?pair=${started.code}`
+					...started
 				})
 			} catch (err) {
 				sendJson(res, err?.status || 400, {

@@ -3633,18 +3633,75 @@ test('16-toggle Policy Access: policy_read=off redacts reads without breaking en
 		// 1. Default state: readable (15/15 default-on features ON, policy_remote_update OFF, can_remote_update=false)
 		const ov0 = await httpRequestJson(`${base}/api/policy/overview`)
 		assert.equal(ov0.status, 200)
-		// Also readable from proxied open-gate browser (e.g. Cloudflare Tunnel / nginx on mobile before pairing!)
-		const ovOpenProxy = await httpRequestJson(`${base}/api/policy/overview`, {
+		// Unregistered proxied browser (e.g. Cloudflare Tunnel / nginx before pairing) MUST fail closed with 401!
+		const ovUnpairedProxy = await httpRequestJson(`${base}/api/policy/overview`, {
 			headers: { 'x-forwarded-for': '203.0.113.5', 'x-forwarded-proto': 'https' }
 		})
-		assert.equal(ovOpenProxy.status, 200)
-		// Open-gate reverse-proxied browsers can also read /api/machines (with host mTLS fields stripped) so connected peers stay visible!
-		const machinesOpenProxy = await httpRequestJson(`${base}/api/machines`, {
+		assert.equal(ovUnpairedProxy.status, 401, 'unregistered proxied browser must hit enrollment gate on /api/policy/overview')
+		assert.equal(ovUnpairedProxy.json?.auth?.pairing_required, true)
+		const machinesUnpairedProxy = await httpRequestJson(`${base}/api/machines`, {
 			headers: { 'x-forwarded-for': '203.0.113.5', 'x-forwarded-proto': 'https' }
 		})
-		assert.equal(machinesOpenProxy.status, 200, 'proxied open-gate GET /api/machines must succeed')
-		assert.ok(Array.isArray(machinesOpenProxy.json?.machines))
-		assert.equal(machinesOpenProxy.json?.local?.mtls, undefined, 'proxied open-gate GET /api/machines must strip local mTLS fields')
+		assert.equal(machinesUnpairedProxy.status, 401, 'unregistered proxied browser must hit enrollment gate on /api/machines')
+		const bootUnpairedProxy = await httpRequestJson(`${base}/api/bootstrap`, {
+			headers: { 'x-forwarded-for': '203.0.113.5', 'x-forwarded-proto': 'https' }
+		})
+		assert.equal(bootUnpairedProxy.status, 401, 'unregistered proxied browser must hit enrollment gate on /api/bootstrap')
+
+		// Pairing endpoint rejects GET, URL query params, and missing x-lattice-pair header
+		const getPairBlocked = await httpRequestJson(`${base}/api/devices/pair?code=123456`, {
+			headers: { 'x-forwarded-for': '203.0.113.5' }
+		})
+		assert.equal(getPairBlocked.status, 405)
+		const queryPairBlocked = await httpRequestJson(`${base}/api/devices/pair?code=123456`, {
+			method: 'POST',
+			headers: { 'x-forwarded-for': '203.0.113.5', 'x-lattice-pair': '1' },
+			body: { code: '123456' }
+		})
+		assert.equal(queryPairBlocked.status, 400)
+		const noHeaderPairBlocked = await httpRequestJson(`${base}/api/devices/pair`, {
+			method: 'POST',
+			headers: { 'x-forwarded-for': '203.0.113.5' },
+			body: { code: '123456' }
+		})
+		assert.equal(noHeaderPairBlocked.status, 403)
+
+		// Mint pairing code locally (no pair_url emitted), redeem via hardened form POST, confirm cookie -> proxied browser unlocks!
+		const startPair = await httpRequestJson(`${base}/api/devices/pair/start`, { method: 'POST', body: {} })
+		assert.equal(startPair.status, 200)
+		assert.equal(startPair.json?.pair_url, undefined, 'pair_url must not be emitted')
+		const redeemRes = await httpRequestJson(`${base}/api/devices/pair`, {
+			method: 'POST',
+			headers: {
+				'x-forwarded-for': '203.0.113.5',
+				'x-forwarded-proto': 'https',
+				'x-lattice-pair': '1'
+			},
+			body: { code: startPair.json.code, label: 'Remote Browser', return_token: true }
+		})
+		assert.equal(redeemRes.status, 200)
+		assert.equal(redeemRes.json?.token, undefined, 'raw token must never be echoed to remote browsers')
+		const rawSetCookie = String(redeemRes.headers['set-cookie'] || '')
+		assert.match(rawSetCookie, /lattice_device=/)
+		assert.match(rawSetCookie, /HttpOnly/)
+		assert.match(rawSetCookie, /SameSite=Strict/)
+		assert.match(rawSetCookie, /Secure/)
+		const deviceCookie = rawSetCookie.split(';')[0]
+		const meConfirm = await httpRequestJson(`${base}/api/auth/me`, {
+			headers: { 'x-forwarded-for': '203.0.113.5', 'x-forwarded-proto': 'https', cookie: deviceCookie }
+		})
+		assert.equal(meConfirm.status, 200)
+		assert.equal(meConfirm.json?.authenticated, true)
+		assert.equal(meConfirm.json?.via, 'device')
+		const ovPairedProxy = await httpRequestJson(`${base}/api/policy/overview`, {
+			headers: { 'x-forwarded-for': '203.0.113.5', 'x-forwarded-proto': 'https', cookie: deviceCookie }
+		})
+		assert.equal(ovPairedProxy.status, 200)
+		const machinesPairedProxy = await httpRequestJson(`${base}/api/machines`, {
+			headers: { 'x-forwarded-for': '203.0.113.5', 'x-forwarded-proto': 'https', cookie: deviceCookie }
+		})
+		assert.equal(machinesPairedProxy.status, 200)
+		assert.ok(Array.isArray(machinesPairedProxy.json?.machines))
 		// Local host still receives full mTLS metadata on GET /api/machines
 		const machinesLocal = await httpRequestJson(`${base}/api/machines`)
 		assert.equal(machinesLocal.status, 200)

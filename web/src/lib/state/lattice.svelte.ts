@@ -207,18 +207,17 @@ function savePresenceIdentity(sessionId: string, name: string) {
 	}
 }
 
-function takePairCodeFromUrl(): string | null {
-	if (typeof window === 'undefined') return null;
+function stripPairParamFromUrl() {
+	// Never accept pairing codes via URL paths or query parameters; strip any stray `?pair=` cleanly.
+	if (typeof window === 'undefined') return;
 	try {
 		const url = new URL(window.location.href);
-		const code = url.searchParams.get('pair');
-		if (!code) return null;
+		if (!url.searchParams.has('pair')) return;
 		url.searchParams.delete('pair');
 		const clean = `${url.pathname}${url.search}${url.hash}`;
 		window.history.replaceState(null, '', clean);
-		return code.replace(/\D/g, '');
 	} catch {
-		return null;
+		/* ignore */
 	}
 }
 
@@ -362,7 +361,9 @@ export class LatticeStore {
 	networkSettings = $state<NetworkSettings | null>(null);
 	authState = $state<AuthMeState | null>(null);
 	storageInfo = $state<import('$lib/types').WebStorageInfo | null>(null);
+	authChecked = $state(false);
 	pairingRequired = $state(false);
+	pairingUnconfirmed = $state(false);
 	enrolledDevices = $state<EnrolledDevice[]>([]);
 	pairingCode = $state<PairingCodeState | null>(null);
 	selfPresence = $state<{
@@ -1244,15 +1245,41 @@ export class LatticeStore {
 		}
 	}
 
-	async connect() {
-		const urlPairCode = takePairCodeFromUrl();
-		if (urlPairCode && urlPairCode.length === 6) {
-			try {
-				await this.redeemPairingCode(urlPairCode);
-			} catch (err) {
-				this.showToast(err instanceof Error ? err.message : 'Pairing code invalid or expired');
-			}
+	private lockForEnrollment(auth?: AuthMeState | null) {
+		if (auth) this.authState = auth;
+		this.pairingRequired = true;
+		this.authChecked = true;
+		this.bootstrapped = false;
+		this.presenceClient?.dispose();
+		this.presenceClient = null;
+		this.stopSseFallback();
+		for (const client of this.remotePresenceClients.values()) {
+			client.dispose();
 		}
+		this.remotePresenceClients.clear();
+		if (this.refreshInterval) {
+			clearInterval(this.refreshInterval);
+			this.refreshInterval = null;
+		}
+		this.workspaces = [blankWorkspace()];
+		this.activeWorkspaceId = 'pending';
+		this.activeTabId = 'pending';
+		this.activePaneId = 'pending';
+		this.viewers = [];
+		this.enrolledDevices = [];
+		this.settingsModalOpen = false;
+		this.devicesModalOpen = false;
+		this.managingComputerId = null;
+		this.paletteOpen = false;
+		try {
+			window.sessionStorage.removeItem('lattice:boot-cache');
+		} catch {
+			/* ignore */
+		}
+	}
+
+	async connect() {
+		stripPairParamFromUrl();
 
 		// Single-RTT fast bootstrap (auth + stripped session + cached machines + viewers in 1 compressed call!)
 		let bootstrapped = false;
@@ -1261,12 +1288,14 @@ export class LatticeStore {
 			if (res.status === 401) {
 				const body = (await res.json().catch(() => ({}))) as { auth?: AuthMeState };
 				if (body.auth) {
-					this.authState = body.auth;
-					this.pairingRequired = Boolean(body.auth.pairing_required && !body.auth.authenticated);
-				} else {
-					await this.checkAuth();
+					this.lockForEnrollment(body.auth);
+					return;
 				}
-				if (this.pairingRequired) return;
+				const checked = await this.checkAuth();
+				if (this.pairingRequired || !checked?.authenticated) {
+					this.lockForEnrollment(checked);
+					return;
+				}
 			} else if (res.ok) {
 				const boot = (await res.json()) as {
 					auth?: AuthMeState;
@@ -1290,7 +1319,10 @@ export class LatticeStore {
 				if (boot.auth) {
 					this.authState = boot.auth;
 					this.pairingRequired = Boolean(boot.auth.pairing_required && !boot.auth.authenticated);
-					if (this.pairingRequired) return;
+					if (this.pairingRequired) {
+						this.lockForEnrollment(boot.auth);
+						return;
+					}
 				}
 				if (boot.storage) {
 					this.storageInfo = boot.storage;
@@ -1334,11 +1366,9 @@ export class LatticeStore {
 		}
 
 		if (!bootstrapped) {
-			await this.checkAuth();
-			if (this.pairingRequired) {
-				try {
-					window.sessionStorage.removeItem('lattice:boot-cache');
-				} catch {}
+			const checked = await this.checkAuth();
+			if (this.pairingRequired || (checked && !checked.authenticated)) {
+				this.lockForEnrollment(checked);
 				return;
 			}
 			await latticeSettings.pullDeviceSettings(true);
@@ -1350,6 +1380,8 @@ export class LatticeStore {
 			void this.loadComputers();
 		}
 
+		this.authChecked = true;
+		this.pairingUnconfirmed = false;
 		this.bootstrapped = true;
 		this.scheduleBootCacheSave();
 		initAgentChimeAudio();
@@ -1370,6 +1402,7 @@ export class LatticeStore {
 			const body = (await res.json()) as AuthMeState;
 			this.authState = body;
 			this.pairingRequired = Boolean(body.pairing_required && !body.authenticated);
+			this.authChecked = true;
 			return body;
 		} catch {
 			return null;
@@ -1498,10 +1531,18 @@ export class LatticeStore {
 			},
 			onClose: ({ code }) => {
 				if (code === 1008) {
-					this.presenceClient?.dispose();
-					this.presenceClient = null;
-					void this.checkAuth();
-					this.showToast('This device was revoked');
+					void this.checkAuth().then((checked) => {
+						this.lockForEnrollment(
+							checked ?? {
+								authenticated: false,
+								via: null,
+								device: null,
+								gate_closed: true,
+								pairing_required: true,
+								revoked: true
+							}
+						);
+					});
 				}
 			}
 		});
@@ -2719,16 +2760,27 @@ export class LatticeStore {
 	}
 
 	async redeemPairingCode(code: string, label?: string) {
+		this.pairingUnconfirmed = false;
 		const res = await fetch('/api/devices/pair', {
 			method: 'POST',
-			headers: { 'content-type': 'application/json' },
+			headers: {
+				'content-type': 'application/json',
+				'x-lattice-pair': '1'
+			},
 			body: JSON.stringify({ code, label })
 		});
 		const body = await res.json().catch(() => ({}));
 		if (!res.ok) throw new Error(body.error || res.statusText);
+		// Confirm the HttpOnly cookie actually stuck via /api/auth/me (Ovis unconfirmed first-pair confirmation)
+		const auth = await this.checkAuth();
+		if (!auth || !auth.authenticated) {
+			this.pairingUnconfirmed = true;
+			this.lockForEnrollment(auth);
+			return null;
+		}
+		this.pairingUnconfirmed = false;
 		this.pairingRequired = false;
-		// Confirm cookie immediately via /api/auth/me (Ovis unconfirmed first-pair confirmation)
-		await this.checkAuth();
+		this.authChecked = true;
 		// Hydrate THIS newly registered device's settings from SQLite DB
 		await latticeSettings.pullDeviceSettings(true);
 		this.terminalFontSize = latticeSettings.data.terminalFontSize;
@@ -2740,6 +2792,8 @@ export class LatticeStore {
 		}
 		await this.loadComputers();
 		await this.refresh();
+		this.bootstrapped = true;
+		this.scheduleBootCacheSave();
 		initAgentChimeAudio();
 		this.connectPresence();
 		this.syncRemoteMachines();

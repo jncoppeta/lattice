@@ -292,7 +292,6 @@ export interface PairingCodeState {
 	code?: string;
 	formatted_code?: string;
 	expires_at?: string;
-	pair_url?: string;
 	remaining_ms?: number;
 }
 

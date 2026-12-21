@@ -3,7 +3,6 @@
 		ArrowUpRight,
 		Check,
 		Copy,
-		KeyRound,
 		Laptop,
 		Loader2,
 		Pencil,
@@ -18,9 +17,6 @@
 	import { lattice } from '$lib/state/lattice.svelte';
 	import InfoPopover from '$lib/components/InfoPopover.svelte';
 
-	let pairInput = $state('');
-	let deviceLabelInput = $state('');
-	let pairBusy = $state(false);
 	let pairError = $state('');
 	let mintBusy = $state(false);
 	let selfEnrollBusy = $state(false);
@@ -35,23 +31,6 @@
 		const tab = ws?.tabs.find((t) => t.id === tabId);
 		if (ws && tab) return `${ws.name} / ${tab.title}`;
 		return target || 'Connected';
-	}
-
-	async function handleRedeemCode(e: Event) {
-		e.preventDefault();
-		const digits = pairInput.replace(/\D/g, '');
-		if (digits.length !== 6 || pairBusy) return;
-		pairBusy = true;
-		pairError = '';
-		try {
-			await lattice.redeemPairingCode(digits, deviceLabelInput.trim() || undefined);
-			pairInput = '';
-			deviceLabelInput = '';
-		} catch (err) {
-			pairError = err instanceof Error ? err.message : 'Invalid pairing code';
-		} finally {
-			pairBusy = false;
-		}
 	}
 
 	async function handleStartPairing() {
@@ -82,11 +61,6 @@
 		}
 	}
 
-	async function handleCopyPairUrl(url: string) {
-		const ok = await copyToClipboard(url);
-		if (ok) lattice.showToast('Copied enrollment link');
-	}
-
 	async function handleCopyCode(code: string) {
 		const ok = await copyToClipboard(code);
 		if (ok) lattice.showToast('Copied pairing code');
@@ -107,85 +81,6 @@
 		renamingDeviceId = null;
 	}
 </script>
-
-<!-- Full-screen Enrollment Gate when remote access requires a paired device -->
-{#if lattice.pairingRequired}
-	<div
-		class="fixed inset-0 z-50 flex items-center justify-center bg-canvas/95 px-4 backdrop-blur-sm"
-		role="dialog"
-		aria-modal="true"
-		aria-label="Enroll this device"
-		data-enrollment-gate
-	>
-		<form
-			onsubmit={handleRedeemCode}
-			class="flex w-full max-w-sm flex-col gap-4 rounded-xl border border-border-strong bg-panel p-5 shadow-2xl"
-		>
-			<div class="flex items-center gap-2.5">
-				<div class="flex h-9 w-9 items-center justify-center rounded-lg border border-border-strong bg-elevated text-ink">
-					<KeyRound class="h-4 w-4" />
-				</div>
-				<div>
-					<h1 class="text-sm font-semibold text-ink">Enroll this device</h1>
-					<p class="text-[11px] text-ink-dim">
-						{#if lattice.authState?.revoked}
-							This browser was removed from registered devices. Enter a new 6-digit code to re-register.
-						{:else}
-							Enter the 6-digit code from Lattice or `lattice devices pair`
-						{/if}
-					</p>
-				</div>
-			</div>
-
-			<div class="flex flex-col gap-1.5">
-				<label for="gate-pair-code" class="text-[11px] text-ink-muted">Pairing code</label>
-				<input
-					id="gate-pair-code"
-					type="text"
-					inputmode="numeric"
-					autocomplete="one-time-code"
-					maxlength="7"
-					bind:value={pairInput}
-					placeholder="000 000"
-					data-enroll-code-input
-					class="h-11 rounded-lg border border-border-strong bg-canvas px-3 text-center font-mono text-lg tracking-[0.25em] text-ink focus:border-ink-muted focus:outline-none"
-				/>
-			</div>
-
-			<div class="flex flex-col gap-1.5">
-				<label for="gate-device-label" class="text-[11px] text-ink-muted">Device name (optional)</label>
-				<input
-					id="gate-device-label"
-					type="text"
-					maxlength="48"
-					bind:value={deviceLabelInput}
-					placeholder="e.g. MacBook Pro, iPhone"
-					class="h-8 rounded-md border border-border-subtle bg-canvas px-2.5 text-xs text-ink focus:border-border-strong focus:outline-none"
-				/>
-			</div>
-
-			{#if pairError}
-				<p class="rounded border border-status-err/35 bg-status-err/12 px-2.5 py-1.5 text-[11px] text-status-err" role="alert">
-					{pairError}
-				</p>
-			{/if}
-
-			<button
-				type="submit"
-				disabled={pairInput.replace(/\D/g, '').length !== 6 || pairBusy}
-				data-enroll-submit
-				class="flex h-9 items-center justify-center gap-2 rounded-lg border border-border-strong bg-ink text-xs font-medium text-canvas hover:opacity-90 disabled:opacity-40"
-			>
-				{#if pairBusy}
-					<Loader2 class="h-3.5 w-3.5 animate-spin" />
-					<span>Enrolling…</span>
-				{:else}
-					<span>Enroll device</span>
-				{/if}
-			</button>
-		</form>
-	</div>
-{/if}
 
 <!-- Active Viewers & Enrolled Devices Modal -->
 {#if lattice.devicesModalOpen && !lattice.pairingRequired}
@@ -373,20 +268,8 @@
 										class="flex h-7 items-center gap-1 rounded border border-border-subtle px-2 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
 									>
 										<Copy class="h-3 w-3" />
-										<span>Code</span>
+										<span>Copy code</span>
 									</button>
-									{#if lattice.pairingCode.pair_url}
-										<button
-											type="button"
-											onclick={() =>
-												lattice.pairingCode?.pair_url &&
-												void handleCopyPairUrl(lattice.pairingCode.pair_url)}
-											class="flex h-7 items-center gap-1 rounded border border-border-subtle px-2 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
-										>
-											<Copy class="h-3 w-3" />
-											<span>Link</span>
-										</button>
-									{/if}
 									<button
 										type="button"
 										onclick={() => void lattice.cancelDevicePairing()}
@@ -397,7 +280,7 @@
 								</div>
 							</div>
 							<p class="font-mono text-[10px] text-ink-dim">
-								Single-use · expires in 10 min · open the link or enter code on the other device
+								Single-use · expires in 10 min · type this code into the pairing screen on the other browser
 							</p>
 						</div>
 					{/if}
