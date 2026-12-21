@@ -90,7 +90,8 @@ Every pane-target argument (`ask`, `tell`, `read`, `wait`, `reply --to`, `pane �
 | `lattice tailcat serve [--port N] [--regenerate]` | Starts the daemon and the host API on `127.0.0.1:N` (if not already running), asks the host to keep a Tailcat tunnel up, and prints the `tc…` address to paste into the Web UI. Returns; everything keeps running in the background. |
 | `lattice tailcat serve --standalone [--port N]` | Same host startup, but runs the tunnel in the foreground. |
 | `lattice tailcat serve --no-host` | Tunnel only (old behaviour). |
-| `lattice tailcat stop` / `lattice host stop` | Stop the tunnel / the host API. The daemon keeps running. |
+| `lattice stop [--force] [--json]` | Shuts down everything Lattice on this system (systemd/launchd services when targeting default runtime, standalone `tailcat serve`, host API, and daemon). Alias: `lattice down`. |
+| `lattice tailcat stop` / `lattice host stop` / `lattice daemon stop` | Stop a single component (tunnel, host API, or daemon). |
 | `lattice host start [--port N]` / `lattice host status` | Host API without Tailcat (for SSH remotes). |
 | `lattice machines add … --remote-port N` / `lattice tailcat join … --remote-port N` | Connect to a remote whose host listens on `N`. |
 

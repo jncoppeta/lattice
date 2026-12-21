@@ -133,6 +133,7 @@ Lattice includes a built-in pure-Rust trace collector (`local_traces` in Fjall) 
 - **Tailcat (default, unprivileged):** `lattice tailcat serve [--port N] [--seed <secret> | --key-file <path> | --private-key <key>]` — daemon + host API + Tailcat; prints `tc…` for Web UI → Add computer → Tailcat
 - **Pre-provision deterministic/explicit Tailcat key (no random generation):** `lattice tailcat setkey --seed <secret>` or `--private-key privkey:<64hex> [--preshared-key psk:<64hex>]` or `--from-file <path>`
 - **SSH (opt-in, loopback only):** `lattice host start|status|stop [--port N]` (or `lattice daemon start --ssh [--port N]`)
+- **Full local shutdown:** `lattice stop [--force]` (alias `lattice down`) shuts down everything Lattice on this system (systemd/launchd services + Tailcat serve + host API + daemon). Use `lattice host stop` or `lattice daemon stop` to stop a single component.
 - **Join from this host:** `lattice tailcat join <label> <tc…>` / `lattice machines add <label> --ssh user@host` (`--remote-port` if not 3478)
 - `--web-port` / `LATTICE_WEB_PORT` if this computer's listen port changed.
 

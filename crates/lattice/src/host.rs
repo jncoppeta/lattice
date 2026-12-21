@@ -969,11 +969,15 @@ pub fn host_status(opts: &HostOptions) -> HostResult<Value> {
 }
 
 pub fn stop_host(opts: &HostOptions) -> HostResult<Value> {
+    stop_host_with_force(opts, false)
+}
+
+pub fn stop_host_with_force(opts: &HostOptions, force: bool) -> HostResult<Value> {
     let Some(pid) = read_pid(&opts.runtime_dir) else {
         let _ = fs::remove_file(pid_path(&opts.runtime_dir));
         return Ok(json!({ "stopped": false, "reason": "no host started by lattice is running" }));
     };
-    if pid <= 1 {
+    if pid <= 1 || pid as u32 == std::process::id() {
         let _ = fs::remove_file(pid_path(&opts.runtime_dir));
         return Ok(json!({ "stopped": false, "reason": "invalid host pid" }));
     }
@@ -1019,16 +1023,310 @@ pub fn stop_host(opts: &HostOptions) -> HostResult<Value> {
             }));
         }
     }
-    let _ = lattice_core::platform::terminate_pid(pid as u32, false);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && lattice_core::platform::pid_is_alive(pid as u32) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if lattice_core::platform::pid_is_alive(pid as u32) {
-        let _ = lattice_core::platform::terminate_pid(pid as u32, true);
+    let _ = lattice_core::platform::terminate_pid(pid as u32, force);
+    if !force {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && lattice_core::platform::pid_is_alive(pid as u32) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if lattice_core::platform::pid_is_alive(pid as u32) {
+            let _ = lattice_core::platform::terminate_pid(pid as u32, true);
+        }
     }
     let _ = fs::remove_file(pid_path(&opts.runtime_dir));
     Ok(json!({ "stopped": true, "pid": pid }))
+}
+
+fn is_lattice_process_pid(pid: u32) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    if let Some(comm) = lattice_core::platform::process_image_name(pid) {
+        let base = Path::new(&comm)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&comm);
+        let lower = base.to_ascii_lowercase();
+        return !lower.is_empty() && lower.starts_with("lattice");
+    }
+    false
+}
+
+fn terminate_verified_lattice_pid(pid: u32, force: bool, wait_secs: u64) -> bool {
+    if !lattice_core::platform::pid_is_alive(pid) || !is_lattice_process_pid(pid) {
+        return false;
+    }
+    let _ = lattice_core::platform::terminate_pid(pid, force);
+    if !force {
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        while Instant::now() < deadline && lattice_core::platform::pid_is_alive(pid) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if lattice_core::platform::pid_is_alive(pid) {
+            let _ = lattice_core::platform::terminate_pid(pid, true);
+            let kill_deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < kill_deadline && lattice_core::platform::pid_is_alive(pid) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    true
+}
+
+fn stop_standalone_tailcat(runtime_dir: &Path, force: bool) -> Value {
+    let state_path = lattice_daemon::updater::standalone_tailcat_state_path(runtime_dir);
+    let Some(st) = lattice_daemon::updater::load_standalone_tailcat_state(runtime_dir) else {
+        return json!({ "stopped": false, "pid": Value::Null });
+    };
+    let pid = st.pid;
+    let stopped = terminate_verified_lattice_pid(pid, force, 3);
+    let _ = fs::remove_file(&state_path);
+    if stopped {
+        json!({ "stopped": true, "pid": pid })
+    } else {
+        json!({ "stopped": false, "pid": Value::Null, "reason": "stale tailcat-serve.json cleaned" })
+    }
+}
+
+fn stop_daemon_in_runtime(runtime_dir: &Path, force: bool) -> Value {
+    let pid_file = runtime_dir.join("daemon.pid");
+    let raw = match fs::read_to_string(&pid_file) {
+        Ok(s) => s,
+        Err(_) => {
+            return json!({ "stopped": false, "pid": Value::Null, "reason": "no daemon running in runtime_dir" });
+        }
+    };
+    let Ok(pid_i32) = raw.trim().parse::<i32>() else {
+        let _ = fs::remove_file(&pid_file);
+        return json!({ "stopped": false, "pid": Value::Null, "reason": "invalid daemon.pid cleaned" });
+    };
+    if pid_i32 <= 1 || pid_i32 as u32 == std::process::id() {
+        let _ = fs::remove_file(&pid_file);
+        return json!({ "stopped": false, "pid": Value::Null, "reason": "invalid daemon pid" });
+    }
+    let pid = pid_i32 as u32;
+    let stopped = if lattice_core::platform::pid_is_alive(pid) {
+        if !is_lattice_process_pid(pid) {
+            let _ = fs::remove_file(&pid_file);
+            return json!({
+                "stopped": false,
+                "pid": Value::Null,
+                "reason": format!("pid {pid} is not a lattice process (stale daemon.pid cleaned)")
+            });
+        }
+        terminate_verified_lattice_pid(pid, force, 5)
+    } else {
+        false
+    };
+    if !lattice_core::platform::pid_is_alive(pid) {
+        let _ = fs::remove_file(&pid_file);
+        for sock in ["control.sock", "pty.sock", "bus.sock", "web.sock"] {
+            let _ = fs::remove_file(runtime_dir.join(sock));
+        }
+    }
+    if stopped {
+        json!({ "stopped": true, "pid": pid })
+    } else {
+        json!({ "stopped": false, "pid": Value::Null, "reason": "daemon was not running (stale state cleaned)" })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stop_system_services() -> (Vec<String>, Vec<String>) {
+    let mut stopped = Vec::new();
+    let mut warnings = Vec::new();
+    let units = ["lattice-ui.service", "lattice.service"];
+
+    // 1. Check system-level systemd units (stop UI first, then daemon so Requires= stays clean)
+    let active_sys: Vec<&str> = units
+        .iter()
+        .copied()
+        .filter(|u| {
+            Command::new("systemctl")
+                .args(["is-active", "--quiet", u])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })
+        .collect();
+
+    if !active_sys.is_empty() {
+        let is_root = lattice_daemon::current_process_is_root();
+        let res = if is_root {
+            Command::new("systemctl")
+                .arg("stop")
+                .args(&active_sys)
+                .stdin(Stdio::null())
+                .output()
+        } else {
+            Command::new("sudo")
+                .args(["-n", "systemctl", "stop"])
+                .args(&active_sys)
+                .stdin(Stdio::null())
+                .output()
+        };
+        match res {
+            Ok(out) if out.status.success() => {
+                for u in active_sys {
+                    stopped.push(u.to_string());
+                }
+            }
+            _ => {
+                warnings.push(format!(
+                    "Active systemd unit(s) ({}) require sudo to stop: run `sudo systemctl stop {}`",
+                    active_sys.join(", "),
+                    active_sys.join(" ")
+                ));
+            }
+        }
+    }
+
+    // 2. Check user-level systemd units
+    let active_user: Vec<&str> = units
+        .iter()
+        .copied()
+        .filter(|u| {
+            Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", u])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })
+        .collect();
+
+    if !active_user.is_empty() {
+        match Command::new("systemctl")
+            .args(["--user", "stop"])
+            .args(&active_user)
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                for u in active_user {
+                    stopped.push(format!("user:{u}"));
+                }
+            }
+            _ => {
+                warnings.push(format!(
+                    "Could not stop user systemd unit(s): run `systemctl --user stop {}`",
+                    active_user.join(" ")
+                ));
+            }
+        }
+    }
+
+    (stopped, warnings)
+}
+
+#[cfg(target_os = "macos")]
+fn stop_system_services() -> (Vec<String>, Vec<String>) {
+    let mut stopped = Vec::new();
+    let mut warnings = Vec::new();
+    let Ok(out) = Command::new("launchctl")
+        .arg("list")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return (stopped, warnings);
+    };
+    if !out.status.success() {
+        return (stopped, warnings);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut labels: Vec<String> = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if let Some(label) = cols.last() {
+            let lower = label.to_ascii_lowercase();
+            if lower.starts_with("com.lattice.") || lower == "lattice" || lower == "lattice-ui" {
+                labels.push((*label).to_string());
+            }
+        }
+    }
+    for label in labels {
+        match Command::new("launchctl")
+            .args(["stop", &label])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(o) if o.status.success() => stopped.push(format!("launchd:{label}")),
+            _ => warnings.push(format!("Could not stop launchd agent '{label}'")),
+        }
+    }
+    (stopped, warnings)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn stop_system_services() -> (Vec<String>, Vec<String>) {
+    (Vec::new(), Vec::new())
+}
+
+/// Detect whether `runtime_dir` corresponds to the host's default/systemd Lattice installation
+/// (as opposed to an isolated `--runtime-dir` / custom `LATTICE_RUNTIME_DIR`).
+pub fn is_system_default_runtime(explicit_cli_runtime_dir: bool, runtime_dir: &Path) -> bool {
+    if explicit_cli_runtime_dir {
+        return false;
+    }
+    let Some(env_rt) = std::env::var_os("LATTICE_RUNTIME_DIR") else {
+        return true;
+    };
+    let env_path = PathBuf::from(&env_rt);
+    if env_path == lattice_ipc::default_runtime_dir() {
+        return true;
+    }
+    // Also match standard systemd unit runtime dir (~/.local/state/lattice/run)
+    if let Some(home) = std::env::var_os("HOME") {
+        let systemd_default = PathBuf::from(home).join(".local/state/lattice/run");
+        if env_path == systemd_default || runtime_dir == systemd_default {
+            return true;
+        }
+    }
+    false
+}
+
+/// Shut down everything Lattice on this system:
+/// 1. System/user services (`lattice-ui.service`, `lattice.service` / launchd) when targeting default runtime
+/// 2. Standalone `lattice tailcat serve` process in `runtime_dir`
+/// 3. Host API (`lattice-host`) in `runtime_dir`
+/// 4. Lattice daemon (`lattice-daemon`) in `runtime_dir`
+pub fn stop_all_local(
+    opts: &HostOptions,
+    include_system_services: bool,
+    force: bool,
+) -> HostResult<Value> {
+    let (svc_stopped, svc_warnings) = if include_system_services {
+        stop_system_services()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let tailcat = stop_standalone_tailcat(&opts.runtime_dir, force);
+    let host = stop_host_with_force(opts, force)?;
+    let daemon = stop_daemon_in_runtime(&opts.runtime_dir, force);
+
+    let any_stopped = !svc_stopped.is_empty()
+        || tailcat["stopped"].as_bool() == Some(true)
+        || host["stopped"].as_bool() == Some(true)
+        || daemon["stopped"].as_bool() == Some(true);
+
+    Ok(json!({
+        "stopped": any_stopped,
+        "runtime_dir": opts.runtime_dir.display().to_string(),
+        "services": {
+            "checked": include_system_services,
+            "stopped": svc_stopped,
+            "warnings": svc_warnings,
+        },
+        "tailcat": tailcat,
+        "host": host,
+        "daemon": daemon,
+    }))
 }
 
 fn detach(cmd: &mut Command) {
@@ -1236,5 +1534,43 @@ mod tests {
         assert!(err.is_err(), "mtls required must fail closed against plaintext HTTP");
         let _ = pt.join();
         let _ = fs::remove_dir_all(&tls_dir);
+    }
+
+    #[test]
+    fn stop_all_local_is_idempotent_and_cleans_stale_non_lattice_pids() {
+        let dir = std::env::temp_dir().join(format!(
+            "lattice-stop-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // Write stale/invalid PID files (self PID must NEVER be signaled!)
+        fs::write(dir.join("daemon.pid"), format!("{}\n", std::process::id())).unwrap();
+        fs::write(dir.join("host.pid"), "1\n").unwrap();
+        fs::write(dir.join("control.sock"), "").unwrap();
+
+        let opts = HostOptions {
+            runtime_dir: dir.clone(),
+            data_dir: None,
+            orchestrator_harness: None,
+            bind: "127.0.0.1".into(),
+            port: 3478,
+        };
+        let out = stop_all_local(&opts, false, false).unwrap();
+        assert_eq!(out["stopped"], json!(false));
+        assert_eq!(out["services"]["checked"], json!(false));
+        assert!(!dir.join("daemon.pid").exists(), "stale daemon.pid cleaned");
+        assert!(!dir.join("host.pid").exists(), "stale host.pid cleaned");
+
+        // Second call on empty dir is cleanly idempotent
+        let out2 = stop_all_local(&opts, false, false).unwrap();
+        assert_eq!(out2["stopped"], json!(false));
+
+        // Explicit --runtime-dir must never touch system services
+        assert!(!is_system_default_runtime(true, &dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

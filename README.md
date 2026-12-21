@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.2.7-111827?style=flat-square" alt="v0.2.7">
+  <img src="https://img.shields.io/badge/version-v0.2.8-111827?style=flat-square" alt="v0.2.8">
   <img src="https://img.shields.io/badge/rust-1.90%2B-111827?style=flat-square" alt="Rust 1.90+">
   <img src="https://img.shields.io/badge/storage-Fjall%20LSM%20(pure%20Rust)-111827?style=flat-square" alt="Fjall LSM">
   <img src="https://img.shields.io/badge/transport-PQC%20TLS%201.3%20%C2%B7%20X25519MLKEM768-0f766e?style=flat-square" alt="PQC TLS 1.3">
@@ -123,6 +123,9 @@ cd web && npm ci && npm run build && npm start   # http://127.0.0.1:3478
 ```bash
 lattice                         # open the TUI (auto-starts the daemon)
 lattice daemon status           # inspect daemon, storage, policies, and transport state
+lattice stop                    # shut down all Lattice services on this system (Web UI/host, Tailcat, daemon)
+lattice host stop               # stop only the host API (daemon keeps running)
+lattice daemon stop             # stop only the daemon
 lattice policy list             # view all 16 local Mesh RBAC toggles
 lattice trace enable --auto     # auto-wire tracing hooks/OTLP for installed coding harnesses
 lattice upgrade                 # self-upgrade CLI + daemon with health check & safe rollback

@@ -266,10 +266,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Stop { runtime_dir } => {
             let run = runtime_dir.unwrap_or_else(default_runtime_dir);
             let pid_path = run.join("daemon.pid");
-            let raw = fs::read_to_string(&pid_path)?;
-            let pid: i32 = raw.trim().parse()?;
-            if pid <= 1 {
-                return Err(format!("refusing to signal invalid daemon pid={pid}").into());
+            let raw = match fs::read_to_string(&pid_path) {
+                Ok(s) => s,
+                Err(_) => {
+                    println!("Lattice daemon is not running");
+                    return Ok(());
+                }
+            };
+            let Ok(pid) = raw.trim().parse::<i32>() else {
+                let _ = fs::remove_file(&pid_path);
+                println!("Lattice daemon is not running");
+                return Ok(());
+            };
+            if pid <= 1 || pid as u32 == std::process::id() {
+                let _ = fs::remove_file(&pid_path);
+                println!("Lattice daemon is not running");
+                return Ok(());
+            }
+            if !lattice_core::platform::pid_is_alive(pid as u32) {
+                let _ = fs::remove_file(&pid_path);
+                println!("Lattice daemon is not running");
+                return Ok(());
             }
             if let Some(comm) = lattice_core::platform::process_image_name(pid as u32) {
                 let base = std::path::Path::new(&comm)
@@ -278,16 +295,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or(&comm);
                 let lower = base.to_ascii_lowercase();
                 if !lower.is_empty() && !lower.starts_with("lattice") {
-                    return Err(format!(
-                        "refusing to signal pid={pid} (process '{comm}' is not lattice)"
-                    )
-                    .into());
+                    let _ = fs::remove_file(&pid_path);
+                    println!("Lattice daemon is not running");
+                    return Ok(());
                 }
             }
             if lattice_core::platform::terminate_pid(pid as u32, false) {
-                println!("sent stop signal to the Lattice daemon (pid={pid})");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline
+                    && lattice_core::platform::pid_is_alive(pid as u32)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if !lattice_core::platform::pid_is_alive(pid as u32) {
+                    let _ = fs::remove_file(&pid_path);
+                }
+                println!("Lattice daemon has stopped");
             } else {
-                eprintln!("failed to signal the Lattice daemon (pid={pid})");
+                return Err("Could not stop Lattice daemon".into());
             }
         }
         Commands::Status { runtime_dir } => {

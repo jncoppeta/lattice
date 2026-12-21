@@ -395,13 +395,29 @@ EXAMPLES:
         #[arg(long)]
         install: bool,
     },
+    /// Shut down everything Lattice on this system (Web UI / host API, Tailcat serve, and daemon)
+    #[command(
+        alias = "down",
+        after_help = "\
+EXAMPLES:
+  lattice stop                   Stop all Lattice services on this system (Web UI/host, Tailcat, daemon)
+  lattice stop --force           Force-kill any unresponsive local Lattice processes immediately
+  lattice stop --json            Machine-readable shutdown summary
+  lattice host stop              Stop only the host API (daemon keeps running)
+  lattice daemon stop            Stop only the daemon"
+    )]
+    Stop {
+        /// Send SIGKILL immediately instead of waiting for graceful shutdown
+        #[arg(long, short = 'f')]
+        force: bool,
+    },
     /// Manage the loopback host API for SSH remotes (unprivileged port 3478; never binds port 22)
     #[command(
         after_help = "\
 EXAMPLES:
   lattice host start [--port 3478]       Start daemon (--tui-only) + loopback host API on 127.0.0.1:<port>
   lattice host status [--port 3478]      Check daemon and loopback host API health
-  lattice host stop                      Stop host API (daemon keeps running)
+  lattice host stop                      Stop only the host API (daemon keeps running; use `lattice stop` to stop everything)
 
 NOTE: Privileged port 22 and ports < 1024 (non-root) are rejected. SSH remotes forward to 127.0.0.1:<port>."
     )]
@@ -7148,10 +7164,43 @@ fn print_host_summary(status: &Value, json_mode: bool) -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// `lattice host ...` and the host half of `lattice tailcat serve` (ADR-0022).
+/// `lattice stop`, `lattice host ...`, and the host half of `lattice tailcat serve` (ADR-0022).
 /// Returns true when the command was fully handled here.
 fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std::error::Error>> {
     match &cli.command {
+        Some(Commands::Stop { force }) => {
+            if bind.machine.is_some() {
+                return Err(
+                    "lattice stop only shuts down Lattice on the local system (run it directly on the target machine)"
+                        .into(),
+                );
+            }
+            let include_sys =
+                host::is_system_default_runtime(cli.runtime_dir.is_some(), &bind.runtime_dir);
+            let opts = host_options(cli, bind, "127.0.0.1", cli.web_port);
+            let out = host::stop_all_local(&opts, include_sys, *force)?;
+            let warnings: Vec<&str> = out["services"]["warnings"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                if out["stopped"].as_bool() == Some(true) {
+                    println!("All lattice services stopped");
+                } else if warnings.is_empty() {
+                    println!("All lattice services are already stopped");
+                }
+                for w in &warnings {
+                    eprintln!("! {w}");
+                }
+            }
+            if !warnings.is_empty() {
+                std::process::exit(1);
+            }
+            Ok(true)
+        }
         Some(Commands::Host { action }) => {
             let default_action = HostAction::Start {
                 port: None,
@@ -7166,7 +7215,13 @@ fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std:
                 }
                 HostAction::Stop => {
                     let out = host::stop_host(&host_options(cli, bind, "127.0.0.1", cli.web_port))?;
-                    println!("{}", serde_json::to_string_pretty(&out)?);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else if out["stopped"].as_bool() == Some(true) {
+                        println!("Lattice host process has stopped");
+                    } else {
+                        println!("Lattice host process is not running");
+                    }
                 }
                 HostAction::Status { port, bind: addr } => {
                     let out = host::host_status(&host_options(cli, bind, addr, port.unwrap_or(cli.web_port)))?;
@@ -7246,6 +7301,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Bindings
         | Commands::Events
         | Commands::Rpc { .. }
+        | Commands::Stop { .. }
         | Commands::Host { .. }
         | Commands::Mcp { .. } => unreachable!(),
         // Dispatched to the bundled daemon in main() before clap parsing.
@@ -16339,6 +16395,22 @@ mod cli_completions_tests {
                 let create_help = create_cmd.render_long_help().to_string();
                 assert!(create_help.contains("(follow_redirects, max_redirects, same_origin_only)"));
                 assert!(create_help.contains("(mode, next_cursor_path, cursor_param, max_pages, ...)"));
+
+                // Verify `lattice stop` and its `down` alias parse cleanly
+                let stop_cli = Cli::try_parse_from(["lattice", "stop", "--json"]).unwrap();
+                assert!(matches!(stop_cli.command, Some(Commands::Stop { force: false })));
+                assert!(stop_cli.json);
+
+                let down_cli = Cli::try_parse_from(["lattice", "down", "--force"]).unwrap();
+                assert!(matches!(down_cli.command, Some(Commands::Stop { force: true })));
+
+                let host_stop = Cli::try_parse_from(["lattice", "host", "stop"]).unwrap();
+                assert!(matches!(
+                    host_stop.command,
+                    Some(Commands::Host {
+                        action: Some(HostAction::Stop)
+                    })
+                ));
             })
             .expect("spawn help-check thread")
             .join()
