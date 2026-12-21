@@ -3735,12 +3735,12 @@ export class LatticeStore {
 		}
 	}
 
-	showToast(title: string) {
+	showToast(title: string, durationMs = 2600) {
 		if (this.toastTimer) clearTimeout(this.toastTimer);
 		this.toast = { id: this.nextId('toast'), title };
 		this.toastTimer = setTimeout(() => {
 			this.toast = null;
-		}, 2600);
+		}, durationMs);
 	}
 
 	dismissToast() {

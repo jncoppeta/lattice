@@ -282,7 +282,10 @@
 					<div class="mt-2 flex items-center gap-1.5">
 						<button
 							type="button"
-							onclick={() => void updatesStore.install('web')}
+							onclick={() => {
+								onClose();
+								void updatesStore.install('web');
+							}}
 							disabled={!web.canAutoUpdate || installActive || updatesStore.reloading}
 							data-updates-install-web
 							class="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors {web.canAutoUpdate
@@ -365,7 +368,10 @@
 					<div class="mt-2 flex items-center gap-1.5">
 						<button
 							type="button"
-							onclick={() => void updatesStore.install('cli')}
+							onclick={() => {
+								onClose();
+								void updatesStore.install('cli');
+							}}
 							disabled={installActive}
 							data-updates-install-cli
 							class="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors {cli.canAutoUpdate

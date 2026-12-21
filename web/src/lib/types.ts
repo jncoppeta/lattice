@@ -187,6 +187,8 @@ export interface ComputerStatus {
 	daemon_ok: boolean;
 	latency_ms: number | null;
 	runtime_dir?: string | null;
+	cli_version?: string | null;
+	cli_revision?: string | null;
 	mtls?: boolean;
 	mtls_required?: boolean;
 	mtls_fallback_active?: boolean;

@@ -35,6 +35,10 @@ pub struct UpdateState {
     pub binary_path: String,
     pub repo_dir: Option<String>,
     pub rollback_available: bool,
+    #[serde(default)]
+    pub progress_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,6 +78,8 @@ impl UpdaterRuntime {
                 binary_path: target.display().to_string(),
                 repo_dir: repo.map(|p| p.display().to_string()),
                 rollback_available: bak.exists(),
+                progress_pct: 0,
+                progress_detail: None,
             }),
         })
     }
@@ -89,6 +95,15 @@ impl UpdaterRuntime {
         if let Ok(mut st) = self.state.lock() {
             st.phase = phase.to_string();
             st.error = err;
+        }
+    }
+
+    pub fn set_progress(&self, pct: u8, detail: Option<String>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.progress_pct = pct.min(100);
+            if detail.is_some() {
+                st.progress_detail = detail;
+            }
         }
     }
 
@@ -256,12 +271,67 @@ fn validate_github_https_url(url: &str) -> Result<&str, String> {
     Ok(url)
 }
 
+fn probe_content_length(url: &str, accept: &str, token: Option<&str>) -> Option<u64> {
+    use std::io::Write;
+    let mut cfg = format!(
+        "url = \"{}\"\nlocation\nheader = \"Accept: {}\"\nheader = \"User-Agent: lattice-cli-updater\"\n",
+        escape_updater_curl_value("url", url).ok()?,
+        escape_updater_curl_value("accept", accept).ok()?
+    );
+    if let Some(tok) = token {
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            escape_updater_curl_value("token", tok).ok()?
+        ));
+    }
+    let mut child = Command::new("curl")
+        .args([
+            "-sSI",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "8",
+            "--config",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut found = None;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(n) = v.trim().parse::<u64>()
+            && n > 0
+        {
+            found = Some(n);
+        }
+    }
+    found
+}
+
 fn curl_with_stdin_config(
     url: &str,
     accept: &str,
     token: Option<&str>,
     max_time_secs: u32,
     dest_file: Option<&Path>,
+    runtime: Option<&UpdaterRuntime>,
 ) -> Result<Vec<u8>, String> {
     use std::io::Write;
     validate_github_https_url(url)?;
@@ -317,6 +387,12 @@ fn curl_with_stdin_config(
         (url.to_string(), token)
     };
 
+    let total_bytes = if dest_file.is_some() && runtime.is_some() {
+        probe_content_length(&final_url, accept, send_token)
+    } else {
+        None
+    };
+
     let mut cfg = format!(
         "url = \"{}\"\nlocation\nheader = \"Accept: {}\"\nheader = \"User-Agent: lattice-cli-updater\"\n",
         escape_updater_curl_value("url", &final_url)?,
@@ -359,9 +435,40 @@ fn curl_with_stdin_config(
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(cfg.as_bytes());
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("curl wait failed: {e}"))?;
+    let out = if let (Some(dest), Some(rt)) = (dest_file, runtime) {
+        let dl_started = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    let downloaded = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+                    let dl_mb = downloaded as f64 / 1_048_576.0;
+                    let elapsed_s = dl_started.elapsed().as_secs_f64().max(0.1);
+                    let mb_s = dl_mb / elapsed_s;
+                    let (pct, detail) = if let Some(total) = total_bytes {
+                        let frac = (downloaded as f64 / total as f64).clamp(0.0, 1.0);
+                        let tot_mb = total as f64 / 1_048_576.0;
+                        let p = 15u8.saturating_add((frac * 65.0).round() as u8).min(80);
+                        (p, format!("{dl_mb:.1} / {tot_mb:.1} MB · {mb_s:.1} MB/s"))
+                    } else {
+                        let frac = (downloaded as f64 / 155_000_000.0).clamp(0.0, 0.95);
+                        let p = 15u8.saturating_add((frac * 65.0).round() as u8).min(79);
+                        (p, format!("{dl_mb:.1} MB · {mb_s:.1} MB/s"))
+                    };
+                    rt.set_progress(pct, Some(detail));
+                    std::thread::sleep(std::time::Duration::from_millis(75));
+                }
+                Err(e) => return Err(format!("curl poll failed: {e}")),
+            }
+        }
+        child
+            .wait_with_output()
+            .map_err(|e| format!("curl wait failed: {e}"))?
+    } else {
+        child
+            .wait_with_output()
+            .map_err(|e| format!("curl wait failed: {e}"))?
+    };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -389,7 +496,7 @@ fn asset_matches_platform(
 fn fetch_github_latest_release() -> Option<GitHubReleaseInfo> {
     let url = format!("https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/latest");
     let token = resolve_github_token();
-    let bytes = curl_with_stdin_config(&url, "application/vnd.github+json", token.as_deref(), 8, None)
+    let bytes = curl_with_stdin_config(&url, "application/vnd.github+json", token.as_deref(), 8, None, None)
         .ok()?;
     let doc: Value = serde_json::from_slice(&bytes).ok()?;
     let tag = doc["tag_name"].as_str()?.trim().to_string();
@@ -556,7 +663,8 @@ pub fn check_for_update(
         }
     }
 
-    let phase = if error.is_some() {
+    let has_error = error.is_some();
+    let phase = if has_error {
         "failed"
     } else if available {
         "available"
@@ -580,6 +688,8 @@ pub fn check_for_update(
         binary_path: target.display().to_string(),
         repo_dir: repo.map(|p| p.display().to_string()),
         rollback_available,
+        progress_pct: if available { 12 } else if has_error { 0 } else { 100 },
+        progress_detail: None,
     }
 }
 
@@ -605,6 +715,7 @@ fn download_release_asset(
     url: &str,
     checksum_url: Option<&str>,
     dest: &Path,
+    runtime: Option<&UpdaterRuntime>,
 ) -> Result<(), String> {
     let Some(csum_url) = checksum_url else {
         return Err("refusing unverified release binary: matching .sha256 checksum asset is required".into());
@@ -616,14 +727,19 @@ fn download_release_asset(
         token.as_deref(),
         120,
         Some(dest),
+        runtime,
     )
     .map_err(|e| format!("download failed: {e}"))?;
 
+    if let Some(rt) = runtime {
+        rt.set_progress(82, Some("Verifying SHA-256 checksum…".to_string()));
+    }
     let raw = curl_with_stdin_config(
         csum_url,
         "application/octet-stream",
         token.as_deref(),
         15,
+        None,
         None,
     )
     .map_err(|e| format!("checksum download failed: {e}"))?;
@@ -1034,6 +1150,7 @@ pub fn perform_upgrade(
 ) -> UpdateState {
     if let Some(rt) = runtime {
         rt.set_phase("checking", None);
+        rt.set_progress(4, Some("Checking latest release…".to_string()));
     }
     let mut state = check_for_update(opts.repo_dir.as_deref(), opts.target_bin.as_deref());
     if let Some(rt) = runtime {
@@ -1081,12 +1198,16 @@ pub fn perform_upgrade(
         && let Some(ref url) = state.asset_url
     {
         state.phase = "downloading".to_string();
+        state.progress_pct = 15;
+        state.progress_detail = Some("Connecting to GitHub Release…".to_string());
         if let Some(rt) = runtime {
             rt.update_from_check(state.clone());
         }
-        download_release_asset(url, state.checksum_url.as_deref(), &staged)
+        download_release_asset(url, state.checksum_url.as_deref(), &staged, runtime)
     } else if let Some(ref rdir) = state.repo_dir {
         state.phase = "building".to_string();
+        state.progress_pct = 15;
+        state.progress_detail = Some("Compiling release binary…".to_string());
         if let Some(rt) = runtime {
             rt.update_from_check(state.clone());
         }
@@ -1107,6 +1228,8 @@ pub fn perform_upgrade(
 
     // 2. Verify candidate binary runs `--version` cleanly before touching live binary
     state.phase = "verifying".to_string();
+    state.progress_pct = 86;
+    state.progress_detail = Some("Verifying candidate binary…".to_string());
     if let Some(rt) = runtime {
         rt.update_from_check(state.clone());
     }
@@ -1122,6 +1245,8 @@ pub fn perform_upgrade(
 
     // 3. Atomic swap with `.bak` backup
     state.phase = "installing".to_string();
+    state.progress_pct = 91;
+    state.progress_detail = Some("Installing binary & saving rollback backup…".to_string());
     if let Some(rt) = runtime {
         rt.update_from_check(state.clone());
     }
@@ -1199,6 +1324,8 @@ pub fn perform_upgrade(
     let service_running = opts.restart_service && service_active();
     if service_running {
         state.phase = "restarting".to_string();
+        state.progress_pct = 95;
+        state.progress_detail = Some("Relaunching Lattice daemon & health-checking…".to_string());
         if let Some(rt) = runtime {
             rt.update_from_check(state.clone());
         }
@@ -1296,11 +1423,19 @@ pub fn perform_upgrade(
     }
 
     if opts.restart_service && !service_running {
+        state.phase = "restarting".to_string();
+        state.progress_pct = 96;
+        state.progress_detail = Some("Relaunching Lattice…".to_string());
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
         let _ = restart_standalone_tailcat_if_running(&target, opts.runtime_dir.as_deref());
     }
 
     state.available = false;
     state.phase = "installed".to_string();
+    state.progress_pct = 100;
+    state.progress_detail = Some("Relaunched & verified".to_string());
     state.error = None;
     if let Some(rt) = runtime {
         rt.update_from_check(state.clone());

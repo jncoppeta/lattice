@@ -127,6 +127,10 @@
 		window.addEventListener('pointercancel', onUp);
 	}
 
+	$effect(() => {
+		updatesStore.setToastHandler((msg, durationMs) => lattice.showToast(msg, durationMs));
+	});
+
 	function handleGlobalKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') {
 			const hadOverlay = Boolean(
@@ -146,16 +150,32 @@
 				e.preventDefault();
 				e.stopPropagation();
 			}
-			if (lattice.contextMenu) lattice.closeContextMenu();
-			if (lattice.promptDialog) lattice.closePromptDialog();
+			// Close topmost layered overlay first so closing MachineModal returns to SettingsModal underneath
+			if (lattice.contextMenu) {
+				lattice.closeContextMenu();
+				return;
+			}
+			if (lattice.promptDialog) {
+				lattice.closePromptDialog();
+				return;
+			}
+			if (lattice.managingComputerId) {
+				lattice.closeMachineModal();
+				return;
+			}
+			if (lattice.addComputerOpen) {
+				lattice.addComputerOpen = false;
+				return;
+			}
+			if (lattice.paletteOpen) {
+				lattice.paletteOpen = false;
+				return;
+			}
 			if (lattice.settingsModalOpen) lattice.closeSettings();
 			if (lattice.networkSettingsOpen) lattice.networkSettingsOpen = false;
-			if (lattice.managingComputerId) lattice.closeMachineModal();
 			if (lattice.devicesModalOpen) lattice.closeDevicesModal();
 			if (lattice.watchModalOpen) lattice.closeWatchModal();
 			if (lattice.traceModalOpen) lattice.closeTraceModal();
-			if (lattice.paletteOpen) lattice.paletteOpen = false;
-			if (lattice.addComputerOpen) lattice.addComputerOpen = false;
 			if (lattice.isMobile && lattice.sidebarOpen) lattice.sidebarOpen = false;
 			return;
 		}
@@ -634,22 +654,4 @@
 	<ContextMenu />
 	<AgentNotifications />
 	<Toast />
-
-	{#if updatesStore.installingTarget === 'web' || updatesStore.reloading}
-		<div
-			role="status"
-			aria-live="polite"
-			data-global-update-banner
-			class="fixed bottom-12 right-4 z-50 flex items-center gap-2 rounded-lg border border-border-strong bg-elevated px-3.5 py-2 text-xs font-medium text-ink shadow-2xl"
-		>
-			<Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-ink-muted" />
-			<span>
-				{updatesStore.reloading
-					? 'Update ready — reloading…'
-					: updatesStore.snapshot?.install?.phase === 'restarting'
-						? 'Restarting — will reload automatically…'
-						: 'Updating Lattice…'}
-			</span>
-		</div>
-	{/if}
 </div>

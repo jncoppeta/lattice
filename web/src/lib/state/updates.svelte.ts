@@ -100,6 +100,19 @@ class UpdatesStore {
 	private loadedOnce = false;
 	private deferredTimer: ReturnType<typeof setTimeout> | null = null;
 	private pollTimer: ReturnType<typeof setInterval> | null = null;
+	private toastHandler: ((msg: string, durationMs?: number) => void) | null = null;
+
+	setToastHandler(fn: ((msg: string, durationMs?: number) => void) | null) {
+		this.toastHandler = fn;
+	}
+
+	private notifyToast(msg: string, durationMs = 4200) {
+		try {
+			this.toastHandler?.(msg, durationMs);
+		} catch {
+			/* ignore */
+		}
+	}
 
 	get unreadCount(): number {
 		return this.snapshot?.unreadCount ?? 0;
@@ -123,7 +136,8 @@ class UpdatesStore {
 		this.reloading = true;
 		this.installingTarget = null;
 		this.stopInstallPoll();
-		void hardReloadApp({ delayMs: 450, waitForHealth: true }).then((started) => {
+		this.notifyToast('Upgrade finished — reloading Lattice Web UI…', 5000);
+		void hardReloadApp({ delayMs: 1400, waitForHealth: true }).then((started) => {
 			if (!started) {
 				this.reloading = false;
 			}
@@ -233,6 +247,11 @@ class UpdatesStore {
 		this.readyToReload = false;
 		this.reloading = false;
 		this.installingTarget = target;
+		this.notifyToast(
+			target === 'web'
+				? 'Upgrade starting — updating Lattice Web UI in background…'
+				: 'Upgrade starting — updating Lattice CLI in background…'
+		);
 		const prevWebRev = this.snapshot?.web?.revision || null;
 		const prevWebVersion = this.snapshot?.web?.currentVersion || null;
 		if (this.snapshot) {
@@ -269,6 +288,7 @@ class UpdatesStore {
 					};
 				}
 				this.actionError = body?.error || body?.blocked_reason || `Update failed (${res.status})`;
+				this.notifyToast(`Upgrade failed: ${this.actionError}`);
 				return false;
 			}
 			if (body?.install && this.snapshot) {
@@ -278,12 +298,19 @@ class UpdatesStore {
 				this.startInstallPoll(prevWebRev, prevWebVersion, target);
 			} else {
 				this.installingTarget = null;
+				const doneMsg = body?.install?.message || 'Lattice CLI updated';
+				this.notifyToast(
+					target === 'web'
+						? 'Upgrade finished — reloading Lattice Web UI…'
+						: `Upgrade finished — ${doneMsg}`
+				);
 				await this.checkNow();
 			}
 			return true;
 		} catch (err) {
 			this.installingTarget = null;
 			this.actionError = err instanceof Error ? err.message : 'Update request failed';
+			this.notifyToast(`Upgrade failed: ${this.actionError}`);
 			return false;
 		}
 	}
@@ -328,6 +355,13 @@ class UpdatesStore {
 						this.triggerAutoReload();
 						return;
 					}
+					this.stopInstallPoll();
+					this.installingTarget = null;
+					this.notifyToast(
+						`Upgrade finished — ${data.install?.message || 'Lattice CLI updated'}`
+					);
+					void this.checkNow();
+					return;
 				}
 				if (webUpdated) {
 					this.triggerAutoReload();
@@ -338,8 +372,13 @@ class UpdatesStore {
 					this.installingTarget = null;
 					if (phase === 'failed' && data.install?.error) {
 						this.actionError = data.install.error;
+						this.notifyToast(`Upgrade failed: ${data.install.error}`);
 					} else if (target === 'web' && phase === 'up_to_date') {
 						this.triggerAutoReload();
+					} else if (target === 'cli') {
+						this.notifyToast(
+							`Upgrade finished — ${data.install?.message || 'Lattice CLI updated'}`
+						);
 					}
 				}
 			} catch {

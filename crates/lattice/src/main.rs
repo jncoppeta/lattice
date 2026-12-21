@@ -16,7 +16,6 @@ use std::process::Command;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
-use lattice_core::PROTOCOL_VERSION;
 use lattice_core::validate::SchemaRegistry;
 use lattice_ipc::{ControlClient, default_runtime_dir};
 use serde_json::{Map, Value, json};
@@ -5620,7 +5619,7 @@ fn try_run_fast_bus_command(
             return Ok(true);
         }
         Commands::Version => {
-            println!("lattice {} (protocol={})", env!("CARGO_PKG_VERSION"), PROTOCOL_VERSION);
+            println!("lattice {}", env!("CARGO_PKG_VERSION"));
             return Ok(true);
         }
         Commands::Bindings => {
@@ -7355,60 +7354,143 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
             } else {
                 use std::io::{IsTerminal, Write};
                 let is_tty = std::io::stderr().is_terminal();
-                const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+                struct CursorGuard(bool);
+                impl Drop for CursorGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            eprint!("\x1b[?25h\x1b[0m");
+                            let _ = std::io::stderr().flush();
+                        }
+                    }
+                }
+                let _cursor_guard = CursorGuard(is_tty);
+                if is_tty {
+                    eprint!("\x1b[?25l");
+                    let _ = std::io::stderr().flush();
+                }
+
+                // Truecolor 0->100% gradient progress bar (electric cyan -> violet -> emerald)
+                let render_bar = |pct: f64, phase_text: &str, detail: Option<&str>, elapsed_s: f64, done: bool| {
+                    let clamped = pct.clamp(0.0, 100.0);
+                    const WIDTH: usize = 32;
+                    let filled_f = (clamped / 100.0) * (WIDTH as f64);
+                    let filled = filled_f.floor() as usize;
+                    let frac = filled_f - (filled as f64);
+
+                    let mut bar = String::with_capacity(WIDTH * 24);
+                    for i in 0..WIDTH {
+                        let t = i as f64 / (WIDTH.saturating_sub(1).max(1) as f64);
+                        // Smooth 3-stop gradient: cyan (56,189,248) -> indigo (129,140,248) -> emerald (52,211,153)
+                        let (r, g, b) = if done {
+                            // Completed state: rich glowing emerald gradient
+                            let r = (16.0 + t * 36.0) as u8;
+                            let g = (185.0 + t * 40.0) as u8;
+                            let b = (129.0 + t * 30.0) as u8;
+                            (r, g, b)
+                        } else if t < 0.5 {
+                            let u = t * 2.0;
+                            (
+                                (56.0 + (129.0 - 56.0) * u) as u8,
+                                (189.0 + (140.0 - 189.0) * u) as u8,
+                                248u8,
+                            )
+                        } else {
+                            let u = (t - 0.5) * 2.0;
+                            (
+                                (129.0 + (52.0 - 129.0) * u) as u8,
+                                (140.0 + (211.0 - 140.0) * u) as u8,
+                                (248.0 + (153.0 - 248.0) * u) as u8,
+                            )
+                        };
+                        if i < filled {
+                            bar.push_str(&format!("\x1b[38;2;{r};{g};{b}m█"));
+                        } else if i == filled && filled < WIDTH && frac >= 0.25 && !done {
+                            let ch = if frac >= 0.75 {
+                                "▓"
+                            } else if frac >= 0.5 {
+                                "▒"
+                            } else {
+                                "░"
+                            };
+                            bar.push_str(&format!("\x1b[38;2;{r};{g};{b}m{ch}"));
+                        } else {
+                            bar.push_str("\x1b[38;2;58;64;78m░");
+                        }
+                    }
+                    bar.push_str("\x1b[0m");
+
+                    let pct_int = clamped.round() as u8;
+                    let pct_color = if done {
+                        "\x1b[1;38;2;52;211;153m"
+                    } else if pct_int >= 75 {
+                        "\x1b[1;38;2;129;140;248m"
+                    } else {
+                        "\x1b[1;38;2;56;189;248m"
+                    };
+                    let detail_suffix = detail
+                        .filter(|s| !s.is_empty())
+                        .map(|d| format!(" \x1b[38;2;148;163;184m· {d}\x1b[0m"))
+                        .unwrap_or_default();
+                    let icon = if done {
+                        "\x1b[1;38;2;52;211;153m✓\x1b[0m"
+                    } else {
+                        "\x1b[1;38;2;56;189;248m⚡\x1b[0m"
+                    };
+                    eprint!(
+                        "\r\x1b[2K  {icon} [{bar}] {pct_color}{pct_int:>3}%\x1b[0m  \x1b[1m{phase_text}\x1b[0m{detail_suffix} \x1b[38;2;100;116;139m({elapsed_s:.1}s)\x1b[0m"
+                    );
+                    let _ = std::io::stderr().flush();
+                };
+
                 let phase_label = |phase: &str, ver: Option<&str>| -> String {
                     let v_tag = ver
                         .filter(|s| !s.is_empty())
-                        .map(|v| format!(" (v{v})"))
+                        .map(|v| format!(" v{v}"))
                         .unwrap_or_default();
                     match phase {
-                        "idle" | "checking" => "Checking for updates…".to_string(),
-                        "downloading" => format!("Downloading release binary{v_tag} & verifying SHA-256…"),
-                        "building" => format!("Building Lattice CLI{v_tag} from source…"),
-                        "verifying" => "Verifying candidate binary…".to_string(),
-                        "installing" => "Installing binary & saving rollback backup…".to_string(),
-                        "restarting" => "Restarting Lattice daemon & health-checking…".to_string(),
-                        other => format!("Upgrading ({other})…"),
-                    }
-                };
-                let phase_done_label = |phase: &str, ver: Option<&str>| -> String {
-                    let v_tag = ver
-                        .filter(|s| !s.is_empty())
-                        .map(|v| format!(" (v{v})"))
-                        .unwrap_or_default();
-                    match phase {
-                        "checking" => format!("Checked for updates{v_tag}"),
-                        "downloading" => format!("Downloaded release binary{v_tag} & verified SHA-256"),
-                        "building" => format!("Built Lattice CLI{v_tag} from source"),
-                        "verifying" => "Verified candidate binary".to_string(),
-                        "installing" => "Installed binary (rollback backup saved)".to_string(),
-                        "restarting" => "Restarted Lattice daemon & verified health".to_string(),
-                        other => format!("Completed {other}"),
+                        "idle" | "checking" => "Checking updates".to_string(),
+                        "downloading" => format!("Downloading{v_tag}"),
+                        "building" => format!("Building{v_tag}"),
+                        "verifying" => "Verifying binary".to_string(),
+                        "installing" => "Installing binary".to_string(),
+                        "restarting" => "Relaunching Lattice".to_string(),
+                        "installed" => format!("Upgraded{v_tag}"),
+                        "up_to_date" => "Up to date".to_string(),
+                        other => format!("Upgrading ({other})"),
                     }
                 };
 
-                let mut frame_idx: usize = 0;
+                let started = std::time::Instant::now();
+                let mut phase_started = started;
                 let mut last_phase = String::new();
-                let mut phase_started = std::time::Instant::now();
-                let mut tick = tokio::time::interval(std::time::Duration::from_millis(85));
+                let mut display_pct: f64 = 0.0;
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(55));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 let final_st = loop {
                     tokio::select! {
                         res = &mut upgrade_handle => {
                             let st = res?;
-                            if is_tty && !last_phase.is_empty() {
-                                eprint!("\r\x1b[2K");
-                                if matches!(st.phase.as_str(), "installed" | "up_to_date")
-                                    && !matches!(last_phase.as_str(), "idle" | "installed" | "up_to_date" | "failed" | "rolled_back")
-                                {
-                                    let secs = phase_started.elapsed().as_secs_f32();
-                                    eprintln!(
-                                        "  ✓ {} ({secs:.1}s)",
-                                        phase_done_label(&last_phase, st.latest_version.as_deref())
-                                    );
+                            if is_tty {
+                                if st.phase == "installed" {
+                                    // Smoothly sweep remaining progress to bright emerald 100%
+                                    let target_ver = st.latest_version.as_deref();
+                                    let finish_label = phase_label("installed", target_ver);
+                                    while display_pct < 99.5 {
+                                        display_pct = (display_pct + ((100.0 - display_pct) * 0.35).max(3.5)).min(100.0);
+                                        render_bar(display_pct, &finish_label, Some("Relaunched"), started.elapsed().as_secs_f64(), display_pct >= 99.5);
+                                        tokio::time::sleep(std::time::Duration::from_millis(28)).await;
+                                    }
+                                    render_bar(100.0, &finish_label, Some("Relaunched"), started.elapsed().as_secs_f64(), true);
+                                    eprintln!();
+                                } else if st.phase == "up_to_date" {
+                                    render_bar(100.0, "Up to date", None, started.elapsed().as_secs_f64(), true);
+                                    eprintln!();
+                                } else {
+                                    eprint!("\r\x1b[2K");
+                                    let _ = std::io::stderr().flush();
                                 }
-                                let _ = std::io::stderr().flush();
                             }
                             break st;
                         }
@@ -7417,28 +7499,39 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             let cur_phase = snap.phase.clone();
                             let latest_v = snap.latest_version.as_deref();
                             if cur_phase != last_phase {
-                                if !last_phase.is_empty()
-                                    && !matches!(last_phase.as_str(), "idle" | "available" | "installed" | "up_to_date" | "failed" | "rolled_back")
-                                {
-                                    let secs = phase_started.elapsed().as_secs_f32();
-                                    if is_tty {
-                                        eprint!("\r\x1b[2K");
-                                    }
-                                    eprintln!("  ✓ {} ({secs:.1}s)", phase_done_label(&last_phase, latest_v));
-                                }
                                 last_phase = cur_phase.clone();
                                 phase_started = std::time::Instant::now();
                                 if !is_tty && !matches!(cur_phase.as_str(), "idle" | "available" | "installed" | "up_to_date" | "failed" | "rolled_back") {
-                                    eprintln!("  → {}", phase_label(&cur_phase, latest_v));
+                                    eprintln!("  [{:>3}%] {}", snap.progress_pct, phase_label(&cur_phase, latest_v));
                                 }
                             }
                             if is_tty && !matches!(cur_phase.as_str(), "installed" | "up_to_date" | "failed" | "rolled_back") {
-                                let spin = FRAMES[frame_idx % FRAMES.len()];
-                                frame_idx = frame_idx.wrapping_add(1);
-                                let secs = phase_started.elapsed().as_secs();
+                                let p_elapsed = phase_started.elapsed().as_secs_f64();
+                                // Combine real updater progress_pct with smooth asymptotic motion for long phases
+                                let synthetic_target = match cur_phase.as_str() {
+                                    "idle" | "checking" => 4.0 + (p_elapsed * 3.0).min(10.0),
+                                    "downloading" => (snap.progress_pct as f64).max(15.0 + (p_elapsed * 2.5).min(62.0)),
+                                    "building" => 15.0 + 64.0 * (1.0 - (-p_elapsed / 42.0).exp()),
+                                    "verifying" => 85.0 + (p_elapsed * 2.0).min(4.0),
+                                    "installing" => 91.0 + (p_elapsed * 1.5).min(3.0),
+                                    "restarting" => 95.0 + (p_elapsed * 1.0).min(3.5),
+                                    _ => snap.progress_pct as f64,
+                                };
+                                let target_pct = synthetic_target.max(snap.progress_pct as f64).min(99.0);
+                                if target_pct > display_pct {
+                                    display_pct += ((target_pct - display_pct) * 0.22).max(0.4);
+                                    if display_pct > target_pct {
+                                        display_pct = target_pct;
+                                    }
+                                }
                                 let label = phase_label(&cur_phase, latest_v);
-                                eprint!("\r\x1b[2K  {spin} {label} ({secs}s)");
-                                let _ = std::io::stderr().flush();
+                                render_bar(
+                                    display_pct,
+                                    &label,
+                                    snap.progress_detail.as_deref(),
+                                    started.elapsed().as_secs_f64(),
+                                    false,
+                                );
                             }
                         }
                     }
@@ -7449,24 +7542,41 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
                 match st.phase.as_str() {
-                    "installed" => println!(
-                        "✓ Lattice upgraded cleanly -> {} (backup saved for --rollback)",
-                        st.binary_path
-                    ),
+                    "installed" => {
+                        // Execute the newly installed binary to confirm the relaunched version
+                        let relaunched_ver = std::process::Command::new(&st.binary_path)
+                            .arg("--version")
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        if let Some(ver) = relaunched_ver {
+                            println!(
+                                "  ✓ Relaunched {} -> {} (backup saved for --rollback)",
+                                ver, st.binary_path
+                            );
+                        } else {
+                            println!(
+                                "  ✓ Lattice upgraded cleanly -> {} (backup saved for --rollback)",
+                                st.binary_path
+                            );
+                        }
+                    }
                     "up_to_date" => println!(
-                        "✓ Lattice v{} ({}) is already up to date (pass --force to rebuild/reinstall)",
+                        "  ✓ Lattice v{} ({}) is already up to date (pass --force to reinstall)",
                         st.current_version, st.current_revision
                     ),
                     "rolled_back" => {
                         eprintln!(
-                            "✗ Upgrade failed health check and was rolled back: {}",
+                            "  ✗ Upgrade failed health check and was rolled back: {}",
                             st.error.as_deref().unwrap_or("unknown error")
                         );
                         std::process::exit(1);
                     }
                     _ => {
                         eprintln!(
-                            "✗ Upgrade {}: {}",
+                            "  ✗ Upgrade {}: {}",
                             st.phase,
                             st.error.as_deref().unwrap_or("unknown error")
                         );

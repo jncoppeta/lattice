@@ -16,6 +16,7 @@
 	import { DEFAULT_LATTICE_PORT } from '$lib/ports';
 	import { copyToClipboard } from '$lib/terminal/clipboard';
 	import { lattice } from '$lib/state/lattice.svelte';
+	import { updatesStore } from '$lib/state/updates.svelte';
 	import InfoPopover from './InfoPopover.svelte';
 	import MtlsConnectionSection from './MtlsConnectionSection.svelte';
 
@@ -41,6 +42,26 @@
 			? Math.max(0, policySummary.totalCount - policySummary.enabledCount)
 			: 0
 	);
+	let cliVersionDisplay = $derived.by(() => {
+		const comp = lattice.managingComputer;
+		if (!comp) return null;
+		const statusVer = status?.cli_version?.trim() || null;
+		const statusRev = status?.cli_revision?.trim() || null;
+		if (statusVer) {
+			return { version: statusVer, revision: statusRev };
+		}
+		if (comp.isLocal) {
+			const v = updatesStore.snapshot?.cli?.currentVersion?.trim() || null;
+			const r = updatesStore.snapshot?.cli?.revision?.trim() || null;
+			if (v) return { version: v, revision: r };
+		} else {
+			const linked = updatesStore.snapshot?.cli?.linkedMachines?.find((m) => m.id === comp.id);
+			if (linked?.currentVersion) {
+				return { version: linked.currentVersion, revision: linked.revision || null };
+			}
+		}
+		return null;
+	});
 	let loading = $state(false);
 	let error = $state('');
 	let editing = $state(false);
@@ -451,7 +472,7 @@
 	{@const hasExistingTailcat = Boolean(hostTailcat?.connected || hostTailcat?.has_identity)}
 	<div
 		{@attach attachModal}
-		class="fixed inset-0 z-50 flex items-center justify-center px-4"
+		class="fixed inset-0 z-[60] flex items-center justify-center px-4"
 		role="dialog"
 		aria-modal="true"
 		aria-label="Manage machine {comp.label}"
@@ -611,6 +632,21 @@
 							</span>
 						</div>
 					{/if}
+
+					<div class="flex items-center justify-between gap-2">
+						<span class="text-ink-dim">Lattice CLI</span>
+						<span class="font-mono text-ink" data-machine-cli-version>
+							{#if cliVersionDisplay}
+								v{cliVersionDisplay.version}{#if cliVersionDisplay.revision && cliVersionDisplay.revision !== 'unknown'}
+									<span class="text-ink-dim"> ({cliVersionDisplay.revision})</span>
+								{/if}
+							{:else if loading}
+								<span class="text-ink-dim">checking…</span>
+							{:else}
+								<span class="text-ink-dim">unavailable</span>
+							{/if}
+						</span>
+					</div>
 
 					{#if comp.isLocal && hostTailcat?.address}
 						<div class="flex items-center justify-between gap-2">

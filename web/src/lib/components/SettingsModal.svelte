@@ -3541,7 +3541,6 @@
 												<button
 													type="button"
 													onclick={() => {
-														onClose();
 														lattice.openMachineModal(comp.id);
 													}}
 													class="rounded-md border border-border-subtle px-2 py-1 text-[11.5px] text-ink-muted hover:bg-hover hover:text-ink"

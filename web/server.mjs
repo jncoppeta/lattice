@@ -3860,7 +3860,9 @@ async function probeLocalDaemonHealth() {
 			latency_ms: latencyMs,
 			runtime_dir: info?.runtime_dir || defaultRuntimeDir(),
 			pid: info?.pid ?? null,
-			started_at: info?.started_at ?? null
+			started_at: info?.started_at ?? null,
+			cli_version: typeof info?.daemon_version === 'string' ? info.daemon_version : null,
+			cli_revision: typeof info?.git_revision === 'string' ? info.git_revision : null
 		}
 	} catch (err) {
 		return {
@@ -4041,7 +4043,9 @@ async function probeBridgeHealth(baseUrl, timeoutMs = 2000, machine = null) {
 			ws_error: wsError,
 			latency_ms: res.latencyMs,
 			runtime_dir: res.body?.runtime_dir || null,
-			encryption: res.body?.encryption || null
+			encryption: res.body?.encryption || null,
+			cli_version: typeof res.body?.cli_version === 'string' ? res.body.cli_version : null,
+			cli_revision: typeof res.body?.cli_revision === 'string' ? res.body.cli_revision : null
 		}
 	} catch {
 		return {
@@ -4051,7 +4055,9 @@ async function probeBridgeHealth(baseUrl, timeoutMs = 2000, machine = null) {
 			ws_error: null,
 			latency_ms: null,
 			runtime_dir: null,
-			encryption: null
+			encryption: null,
+			cli_version: null,
+			cli_revision: null
 		}
 	}
 }
@@ -4136,9 +4142,19 @@ function requireHostAdmin(reqAuth, res, req = null) {
 export const HOST_ADMIN_RPC_RE =
 	/^(?:policy\.(?:set|reset|overview)|mesh\.peers|devices\.(?:pair|cancel|rename|revoke)|machines\.(?:add|rename|remove|tailcat\.start|tailcat\.stop)|system\.update\.(?:check|install)|secret\..+|bindings\.info|vault\..+|adapter\.(?:create|upsert|delete|cursor\.reset|overview)|harness\.(?:upsert|delete)|endpoint\.(?:upsert|delete)|schedule\.(?:upsert|toggle|delete|run_now)|registry\.(?:register|register_examples|delete|clear|set_default|rename)|webhook\.(?:create|upsert|delete|test|overview)|loop\.(?:create|upsert|delete|pause|resume|run_now|overview)|flow\.(?:apply|delete|overview)|queue\.(?:create|delete|purge|pause|resume|dlq\.replay|overview)|msg\.overview|trace\.(?:enable|disable|purge|prune)|memory\.(?:delete|prune|maintain|pin)|watch\.(?:global|kill\.schedule|remove_all|clear)|eval\.(?:judge\.set|job\.(?:create|update|delete)|template\.create|dataset\.delete|dataset\.item\.(?:delete|archive|update)|score\.delete|score_config\.archive|flag\.delete|queue\.create|run(?:\.(?:start|resume|cancel))?|target\.(?:create|upsert|delete|toggle))|orchestrator\.switch_harness|settings\.(?:get|update|set)|tls\..+|.+\.overview)$/
 
-export function isHostAdminRpc(method, params) {
+const REMOTE_POLICY_GATED_UPDATE_RPCS = new Set([
+	'system.update.status',
+	'system.update.check',
+	'system.update.install'
+])
+
+export function isHostAdminRpc(method, params, opts = null) {
 	if (typeof method !== 'string') return false
 	const trimmed = method.trim().toLowerCase()
+	if (opts?.isInboundRemoteSelfRpc && REMOTE_POLICY_GATED_UPDATE_RPCS.has(trimmed)) {
+		// Inbound authenticated mesh peers are authorized by the `system_remote_upgrade` RBAC policy gate
+		return false
+	}
 	if (HOST_ADMIN_RPC_RE.test(trimmed)) return true
 	if (!isAllowedRemoteRpcMethod(trimmed)) return true
 	if (trimmed === 'session.batch' || trimmed === 'batch') {
@@ -4147,7 +4163,7 @@ export function isHostAdminRpc(method, params) {
 			: Array.isArray(params?.commands)
 				? params.commands
 				: []
-		return nested.some((op) => isHostAdminRpc(op?.method, op?.params))
+		return nested.some((op) => isHostAdminRpc(op?.method, op?.params, opts))
 	}
 	return false
 }
@@ -7778,7 +7794,7 @@ async function requestHandler(req, res) {
 					return
 				}
 				if (!canManageDevices) {
-					if (parsed.some((item) => isHostAdminRpc(item?.method, item?.params))) {
+					if (parsed.some((item) => isHostAdminRpc(item?.method, item?.params, { isInboundRemoteSelfRpc }))) {
 						sendJson(res, 403, { error: 'Host administrative RPCs require local host or paired device authentication' })
 						return
 					}
@@ -7841,7 +7857,7 @@ async function requestHandler(req, res) {
 				sendJson(res, 200, out, req)
 				return
 			}
-			if (!canManageDevices && isHostAdminRpc(parsed.method, parsed.params)) {
+			if (!canManageDevices && isHostAdminRpc(parsed.method, parsed.params, { isInboundRemoteSelfRpc })) {
 				sendJson(res, 403, { error: 'Host administrative RPCs require local host or paired device authentication' })
 				return
 			}

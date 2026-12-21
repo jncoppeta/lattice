@@ -1715,6 +1715,9 @@ mod tests {
 
         // 3) capture() updates screen when virtual output advances last_output_epoch_ms,
         // and skips snapshotting/saving when output timestamp hasn't changed.
+        // Stop live `sh` processes first so asynchronous shell prompts cannot advance
+        // `last_output_epoch_ms` between the two virtual-screen capture checks.
+        pty.kill_all();
         pty.ensure_virtual_screen(&seat_id, 80, 24);
         pty.feed_virtual(&seat_id, b"hello perf world\r\n");
         capture(&tmp, &pty);
