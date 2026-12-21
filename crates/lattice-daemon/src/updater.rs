@@ -342,6 +342,8 @@ fn curl_with_stdin_config(
             "--proto-redir",
             "=https",
             "--tlsv1.2",
+            "--connect-timeout",
+            "15",
             "--max-redirs",
             "5",
             "--max-time",

@@ -7344,10 +7344,107 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 target_bin,
                 runtime_dir: Some(runtime_dir.clone()),
             };
-            let st = tokio::task::spawn_blocking(move || {
-                lattice_daemon::updater::perform_upgrade(None, opts, false)
-            })
-            .await?;
+            let updater_rt = lattice_daemon::updater::UpdaterRuntime::new();
+            let rt_bg = updater_rt.clone();
+            let mut upgrade_handle = tokio::task::spawn_blocking(move || {
+                lattice_daemon::updater::perform_upgrade(Some(&rt_bg), opts, false)
+            });
+
+            let st = if cli.json {
+                upgrade_handle.await?
+            } else {
+                use std::io::{IsTerminal, Write};
+                let is_tty = std::io::stderr().is_terminal();
+                const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let phase_label = |phase: &str, ver: Option<&str>| -> String {
+                    let v_tag = ver
+                        .filter(|s| !s.is_empty())
+                        .map(|v| format!(" (v{v})"))
+                        .unwrap_or_default();
+                    match phase {
+                        "idle" | "checking" => "Checking for updates…".to_string(),
+                        "downloading" => format!("Downloading release binary{v_tag} & verifying SHA-256…"),
+                        "building" => format!("Building Lattice CLI{v_tag} from source…"),
+                        "verifying" => "Verifying candidate binary…".to_string(),
+                        "installing" => "Installing binary & saving rollback backup…".to_string(),
+                        "restarting" => "Restarting Lattice daemon & health-checking…".to_string(),
+                        other => format!("Upgrading ({other})…"),
+                    }
+                };
+                let phase_done_label = |phase: &str, ver: Option<&str>| -> String {
+                    let v_tag = ver
+                        .filter(|s| !s.is_empty())
+                        .map(|v| format!(" (v{v})"))
+                        .unwrap_or_default();
+                    match phase {
+                        "checking" => format!("Checked for updates{v_tag}"),
+                        "downloading" => format!("Downloaded release binary{v_tag} & verified SHA-256"),
+                        "building" => format!("Built Lattice CLI{v_tag} from source"),
+                        "verifying" => "Verified candidate binary".to_string(),
+                        "installing" => "Installed binary (rollback backup saved)".to_string(),
+                        "restarting" => "Restarted Lattice daemon & verified health".to_string(),
+                        other => format!("Completed {other}"),
+                    }
+                };
+
+                let mut frame_idx: usize = 0;
+                let mut last_phase = String::new();
+                let mut phase_started = std::time::Instant::now();
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(85));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                let final_st = loop {
+                    tokio::select! {
+                        res = &mut upgrade_handle => {
+                            let st = res?;
+                            if is_tty && !last_phase.is_empty() {
+                                eprint!("\r\x1b[2K");
+                                if matches!(st.phase.as_str(), "installed" | "up_to_date")
+                                    && !matches!(last_phase.as_str(), "idle" | "installed" | "up_to_date" | "failed" | "rolled_back")
+                                {
+                                    let secs = phase_started.elapsed().as_secs_f32();
+                                    eprintln!(
+                                        "  ✓ {} ({secs:.1}s)",
+                                        phase_done_label(&last_phase, st.latest_version.as_deref())
+                                    );
+                                }
+                                let _ = std::io::stderr().flush();
+                            }
+                            break st;
+                        }
+                        _ = tick.tick() => {
+                            let snap = updater_rt.snapshot();
+                            let cur_phase = snap.phase.clone();
+                            let latest_v = snap.latest_version.as_deref();
+                            if cur_phase != last_phase {
+                                if !last_phase.is_empty()
+                                    && !matches!(last_phase.as_str(), "idle" | "available" | "installed" | "up_to_date" | "failed" | "rolled_back")
+                                {
+                                    let secs = phase_started.elapsed().as_secs_f32();
+                                    if is_tty {
+                                        eprint!("\r\x1b[2K");
+                                    }
+                                    eprintln!("  ✓ {} ({secs:.1}s)", phase_done_label(&last_phase, latest_v));
+                                }
+                                last_phase = cur_phase.clone();
+                                phase_started = std::time::Instant::now();
+                                if !is_tty && !matches!(cur_phase.as_str(), "idle" | "available" | "installed" | "up_to_date" | "failed" | "rolled_back") {
+                                    eprintln!("  → {}", phase_label(&cur_phase, latest_v));
+                                }
+                            }
+                            if is_tty && !matches!(cur_phase.as_str(), "installed" | "up_to_date" | "failed" | "rolled_back") {
+                                let spin = FRAMES[frame_idx % FRAMES.len()];
+                                frame_idx = frame_idx.wrapping_add(1);
+                                let secs = phase_started.elapsed().as_secs();
+                                let label = phase_label(&cur_phase, latest_v);
+                                eprint!("\r\x1b[2K  {spin} {label} ({secs}s)");
+                                let _ = std::io::stderr().flush();
+                            }
+                        }
+                    }
+                };
+                final_st
+            };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
