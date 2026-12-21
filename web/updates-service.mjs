@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { withMacOsPathEnv } from './tailcat-host.mjs'
 
@@ -7,6 +9,55 @@ const DEFAULT_CHECK_TTL_MS = 15 * 60 * 1000
 const JUST_UPDATED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 const CMD_TIMEOUT_MS = 12_000
 const BUILD_TIMEOUT_MS = 180_000
+const DEFAULT_UPDATE_REPO = process.env.LATTICE_UPDATE_REPO || 'jncoppeta/lattice'
+
+/** Verify a SHA-256 digest file (e.g. `sha256sum` output) against a local file buffer. */
+export function verifySha256Content(fileBuffer, sha256Text, expectedName = '') {
+	const actual = crypto.createHash('sha256').update(fileBuffer).digest('hex').toLowerCase()
+	const lines = String(sha256Text || '')
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean)
+	let expected = null
+	for (const line of lines) {
+		const m = line.match(/^([0-9a-f]{64})(?:\s+\*?(.+))?$/i)
+		if (!m) continue
+		const hash = m[1].toLowerCase()
+		const fname = (m[2] || '').trim()
+		if (!expectedName || !fname || path.basename(fname) === path.basename(expectedName)) {
+			expected = hash
+			break
+		}
+	}
+	if (!expected) {
+		throw new Error('Release checksum file did not contain a valid SHA-256 digest.')
+	}
+	if (actual !== expected) {
+		throw new Error(`SHA-256 mismatch (expected ${expected.slice(0, 12)}…, got ${actual.slice(0, 12)}…)`)
+	}
+	return { actual, expected }
+}
+
+/** Reject any tar entry with absolute paths or `..` traversal before extracting. */
+export function validateTarEntries(tarListStdout) {
+	const entries = String(tarListStdout || '')
+		.split(/\r?\n/)
+		.map((s) => s.trim())
+		.filter(Boolean)
+	if (entries.length === 0) {
+		throw new Error('Release archive is empty.')
+	}
+	for (const entry of entries) {
+		if (entry.startsWith('/') || entry.startsWith('\\') || /^[a-zA-Z]:/.test(entry)) {
+			throw new Error(`Unsafe absolute path in release archive: ${entry}`)
+		}
+		const segs = entry.split(/[\\/]/)
+		if (segs.some((s) => s === '..')) {
+			throw new Error(`Unsafe path traversal in release archive: ${entry}`)
+		}
+	}
+	return entries
+}
 
 /**
  * Parse a semver string like "0.1.0" or "v1.2.3-rc.1" into comparable parts.
@@ -83,10 +134,20 @@ export function pickLatestSemverTag(lsRemoteStdout) {
 
 /**
  * Ovis-style update safety invariant:
- * Never overwrite dirty working trees or non-main branches automatically.
+ * - Packaged (non-git) installs can auto-update when a verified GitHub Release Web UI bundle is available.
+ * - Git checkouts must be on `main` and have no tracked uncommitted changes in `web/` (or repo when `webDirty` is unspecified).
  */
-export function evaluateWebUpdateSafety({ isGitRepo, branch, dirty }) {
+export function evaluateWebUpdateSafety({
+	isGitRepo,
+	branch,
+	dirty,
+	webDirty = undefined,
+	hasReleaseAsset = false
+}) {
 	if (!isGitRepo) {
+		if (hasReleaseAsset) {
+			return { canAutoUpdate: true, blockedReason: null }
+		}
 		return {
 			canAutoUpdate: false,
 			blockedReason: 'Web UI is not running from a git checkout; update manually or via package release.'
@@ -98,10 +159,11 @@ export function evaluateWebUpdateSafety({ isGitRepo, branch, dirty }) {
 			blockedReason: `Automatic update requires the main branch (currently on "${branch || 'detached HEAD'}").`
 		}
 	}
-	if (dirty) {
+	const effectiveDirty = webDirty !== undefined ? Boolean(webDirty) : Boolean(dirty)
+	if (effectiveDirty) {
 		return {
 			canAutoUpdate: false,
-			blockedReason: 'Local uncommitted changes detected — commit or stash changes before auto-updating.'
+			blockedReason: 'Local uncommitted changes detected — commit or stash changes before pulling, or rebuild local UI.'
 		}
 	}
 	return { canAutoUpdate: true, blockedReason: null }
@@ -351,19 +413,24 @@ export function createUpdatesService({
 		let headShort = null
 		let branch = null
 		let dirty = false
+		let webDirty = false
 		let remoteUrl = null
 
 		try {
-			const [fullRes, branchRes, statusRes] = await Promise.all([
+			const [fullRes, branchRes, statusRes, webStatusRes] = await Promise.all([
 				execCmd('git', ['rev-parse', 'HEAD'], { cwd: repoDir }),
 				execCmd('git', ['branch', '--show-current'], { cwd: repoDir }),
-				execCmd('git', ['status', '--porcelain'], { cwd: repoDir })
+				execCmd('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: repoDir }),
+				execCmd('git', ['status', '--porcelain', '--untracked-files=no', '--', 'web'], {
+					cwd: repoDir
+				}).catch(() => null)
 			])
 			isGitRepo = true
 			headFull = fullRes.stdout.trim() || null
 			headShort = headFull ? headFull.slice(0, 7) : null
 			branch = branchRes.stdout.trim() || null
 			dirty = statusRes.stdout.trim().length > 0
+			webDirty = webStatusRes ? webStatusRes.stdout.trim().length > 0 : dirty
 			try {
 				const rem = await execCmd('git', ['remote', 'get-url', 'origin'], { cwd: repoDir })
 				remoteUrl = rem.stdout.trim() || null
@@ -380,9 +447,39 @@ export function createUpdatesService({
 			headFull,
 			branch,
 			dirty,
+			webDirty,
 			isGitRepo,
 			remoteUrl,
-			repoSlug: normalizeGitHubRepo(remoteUrl)
+			repoSlug: normalizeGitHubRepo(remoteUrl) || DEFAULT_UPDATE_REPO
+		}
+	}
+
+	async function checkGitHubWebRelease(repoSlug) {
+		const slug = repoSlug || DEFAULT_UPDATE_REPO
+		if (!slug) return { latestTag: null, hasReleaseAsset: false, assetName: null, checksumName: null }
+		try {
+			const res = await execCmd(
+				'gh',
+				['release', 'view', '--repo', slug, '--json', 'tagName,assets'],
+				{ cwd: webDir, timeoutMs: 8000 }
+			)
+			const parsed = JSON.parse(res.stdout || '{}')
+			const tagName = String(parsed?.tagName || '').trim()
+			const ver = parseSemver(tagName)
+			if (!ver) return { latestTag: null, hasReleaseAsset: false, assetName: null, checksumName: null }
+			const normalized = `${ver.major}.${ver.minor}.${ver.patch}${ver.prerelease ? `-${ver.prerelease}` : ''}`
+			const assets = Array.isArray(parsed?.assets) ? parsed.assets.map((a) => String(a?.name || '')) : []
+			const expectedAsset = `lattice-web-v${normalized}.tar.gz`
+			const expectedSha = `${expectedAsset}.sha256`
+			const hasReleaseAsset = assets.includes(expectedAsset) && assets.includes(expectedSha)
+			return {
+				latestTag: normalized,
+				hasReleaseAsset,
+				assetName: hasReleaseAsset ? expectedAsset : null,
+				checksumName: hasReleaseAsset ? expectedSha : null
+			}
+		} catch {
+			return { latestTag: null, hasReleaseAsset: false, assetName: null, checksumName: null }
 		}
 	}
 
@@ -578,16 +675,21 @@ export function createUpdatesService({
 		const [localWeb, localCli] = await Promise.all([inspectLocalWeb(), inspectLocalCli()])
 
 		let upstream = { remoteMainFull: null, remoteMainShort: null, latestTag: null, checkError: null }
+		let ghRelease = { latestTag: null, hasReleaseAsset: false, assetName: null, checksumName: null }
 		let daemonCli = null
 		let linkedMachines = Array.isArray(cachedSnapshot?.cli?.linkedMachines)
 			? cachedSnapshot.cli.linkedMachines
 			: []
 
 		if (!skipRemote) {
-			;[upstream, daemonCli] = await Promise.all([
+			;[upstream, daemonCli, ghRelease] = await Promise.all([
 				checkUpstreamGit(localWeb),
-				queryDaemonCliUpdate(force)
+				queryDaemonCliUpdate(force),
+				!localWeb.isGitRepo ? checkGitHubWebRelease(localWeb.repoSlug) : Promise.resolve(ghRelease)
 			])
+			if (!upstream.latestTag && ghRelease.latestTag) {
+				upstream.latestTag = ghRelease.latestTag
+			}
 			// If `system.update.status` returned a stale cached check where `available` is false,
 			// but upstream git already has a newer tag or commit than the running CLI, force-refresh
 			// `system.update.check` on the daemon so the UI immediately shows the real CLI update!
@@ -633,7 +735,25 @@ export function createUpdatesService({
 			upstream.latestTag && compareSemver(upstream.latestTag, localWeb.currentVersion) > 0
 		)
 		const webUpdateAvailable = webCommitBehind || webTagNewer
-		const webSafety = evaluateWebUpdateSafety(localWeb)
+		const webSafety = evaluateWebUpdateSafety({
+			isGitRepo: localWeb.isGitRepo,
+			branch: localWeb.branch,
+			dirty: localWeb.dirty,
+			webDirty: localWeb.webDirty,
+			hasReleaseAsset: ghRelease.hasReleaseAsset
+		})
+		const canRebuildLocal = Boolean(
+			localWeb.isGitRepo && fs.existsSync(path.join(webDir, 'package.json'))
+		)
+		const updateMethod = !localWeb.isGitRepo
+			? ghRelease.hasReleaseAsset
+				? 'github_release'
+				: 'manual'
+			: webSafety.canAutoUpdate
+				? 'git'
+				: canRebuildLocal
+					? 'rebuild'
+					: 'manual'
 
 		const webInfo = {
 			currentVersion: localWeb.currentVersion,
@@ -641,6 +761,7 @@ export function createUpdatesService({
 			headFull: localWeb.headFull,
 			branch: localWeb.branch,
 			dirty: localWeb.dirty,
+			webDirty: localWeb.webDirty,
 			isGitRepo: localWeb.isGitRepo,
 			repoSlug: localWeb.repoSlug,
 			latestVersion: webTagNewer ? upstream.latestTag : localWeb.currentVersion,
@@ -649,6 +770,8 @@ export function createUpdatesService({
 			latestHeadFull: upstream.remoteMainFull,
 			updateAvailable: webUpdateAvailable,
 			canAutoUpdate: webSafety.canAutoUpdate,
+			canRebuildLocal,
+			updateMethod,
 			blockedReason: webSafety.blockedReason,
 			checkError: upstream.checkError,
 			checkedAt: skipRemote ? cachedSnapshot?.web?.checkedAt || null : nowIso
@@ -824,9 +947,225 @@ export function createUpdatesService({
 		return cachedSnapshot
 	}
 
-	async function runWebAutoUpdate() {
+	async function runBuildStep() {
+		const atomicScript = path.join(webDir, 'scripts', 'build-atomic.mjs')
+		if (fs.existsSync(atomicScript)) {
+			await execCmd(process.execPath || 'node', ['scripts/build-atomic.mjs'], {
+				cwd: webDir,
+				timeoutMs: BUILD_TIMEOUT_MS
+			})
+			return
+		}
+		await execCmd('npm', ['run', 'build'], {
+			cwd: webDir,
+			timeoutMs: BUILD_TIMEOUT_MS
+		})
+	}
+
+	async function runWebLocalRebuild() {
+		if (!fs.existsSync(path.join(webDir, 'package.json'))) {
+			return {
+				ok: false,
+				status: 409,
+				error: 'Web UI source directory is not available for local rebuild.'
+			}
+		}
+		installState = {
+			active: true,
+			target: 'web',
+			phase: 'building',
+			message: 'Rebuilding Lattice Web UI atomically…',
+			error: null,
+			startedAt: new Date(nowFn()).toISOString(),
+			finishedAt: null
+		}
+		;(async () => {
+			try {
+				await runBuildStep()
+				installState = {
+					...installState,
+					active: true,
+					phase: 'restarting',
+					message: 'Restarting Lattice Web UI service…',
+					finishedAt: new Date(nowFn()).toISOString()
+				}
+				onRestart()
+			} catch (err) {
+				installState = {
+					...installState,
+					active: false,
+					phase: 'failed',
+					message: null,
+					error: err instanceof Error ? err.message : 'Web UI rebuild failed',
+					finishedAt: new Date(nowFn()).toISOString()
+				}
+			}
+		})()
+		return {
+			ok: true,
+			status: 202,
+			install: { ...installState }
+		}
+	}
+
+	async function runWebReleaseUpdate(localWeb) {
+		const rel = await checkGitHubWebRelease(localWeb.repoSlug)
+		if (!rel.hasReleaseAsset || !rel.latestTag || !rel.assetName || !rel.checksumName) {
+			return {
+				ok: false,
+				status: 409,
+				error: 'No verified GitHub Release Web UI bundle available for this install.',
+				blocked_reason: 'Web UI is not running from a git checkout and no release archive was found.'
+			}
+		}
+		installState = {
+			active: true,
+			target: 'web',
+			phase: 'pulling',
+			message: `Downloading Lattice Web UI v${rel.latestTag} release bundle…`,
+			error: null,
+			startedAt: new Date(nowFn()).toISOString(),
+			finishedAt: null
+		}
+		;(async () => {
+			const stageTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-web-release-'))
+			try {
+				fs.chmodSync(stageTmp, 0o700)
+				const tag = `v${rel.latestTag}`
+				await execCmd(
+					'gh',
+					[
+						'release',
+						'download',
+						tag,
+						'--repo',
+						localWeb.repoSlug || DEFAULT_UPDATE_REPO,
+						'--pattern',
+						rel.assetName,
+						'--pattern',
+						rel.checksumName,
+						'--dir',
+						stageTmp,
+						'--clobber'
+					],
+					{ cwd: stageTmp, timeoutMs: 90_000 }
+				)
+				const tarPath = path.join(stageTmp, rel.assetName)
+				const shaPath = path.join(stageTmp, rel.checksumName)
+				verifySha256Content(
+					fs.readFileSync(tarPath),
+					fs.readFileSync(shaPath, 'utf8'),
+					rel.assetName
+				)
+				const listRes = await execCmd('tar', ['-tzf', tarPath], {
+					cwd: stageTmp,
+					timeoutMs: 15_000
+				})
+				validateTarEntries(listRes.stdout)
+				const extractDir = path.join(stageTmp, 'extracted')
+				fs.mkdirSync(extractDir, { recursive: true, mode: 0o700 })
+				await execCmd('tar', ['-xzf', tarPath, '-C', extractDir], {
+					cwd: stageTmp,
+					timeoutMs: 30_000
+				})
+				const stagedBuild = path.join(extractDir, 'build')
+				if (!fs.existsSync(path.join(stagedBuild, 'handler.js'))) {
+					throw new Error('Release bundle is missing build/handler.js')
+				}
+				const buildIdFile = path.join(stagedBuild, '.lattice-build-id')
+				if (!fs.existsSync(buildIdFile)) {
+					fs.writeFileSync(
+						buildIdFile,
+						`rel-${rel.latestTag}-${Date.now().toString(36)}\n`,
+						'utf8'
+					)
+				}
+				const prevLock = fs.existsSync(path.join(webDir, 'package-lock.json'))
+					? fs.readFileSync(path.join(webDir, 'package-lock.json'), 'utf8')
+					: ''
+				const nextLock = fs.existsSync(path.join(extractDir, 'package-lock.json'))
+					? fs.readFileSync(path.join(extractDir, 'package-lock.json'), 'utf8')
+					: ''
+
+				installState = {
+					...installState,
+					phase: 'installing',
+					message: `Applying Lattice Web UI v${rel.latestTag}…`
+				}
+				const liveBuild = path.join(webDir, 'build')
+				const backupBuild = path.join(webDir, 'build.prev')
+				fs.rmSync(backupBuild, { recursive: true, force: true })
+				const hadPrev = fs.existsSync(liveBuild)
+				try {
+					if (hadPrev) fs.renameSync(liveBuild, backupBuild)
+					fs.cpSync(stagedBuild, liveBuild, { recursive: true })
+					for (const name of fs.readdirSync(extractDir)) {
+						if (name === 'build' || name === 'node_modules') continue
+						if (name.endsWith('.mjs') || name === 'package.json' || name === 'package-lock.json') {
+							fs.copyFileSync(path.join(extractDir, name), path.join(webDir, name))
+						}
+					}
+				} catch (swapErr) {
+					if (hadPrev && fs.existsSync(backupBuild)) {
+						fs.rmSync(liveBuild, { recursive: true, force: true })
+						fs.renameSync(backupBuild, liveBuild)
+					}
+					throw swapErr
+				}
+				fs.rmSync(backupBuild, { recursive: true, force: true })
+
+				if (nextLock && nextLock !== prevLock) {
+					await execCmd('npm', ['ci', '--no-audit', '--no-fund', '--omit=dev'], {
+						cwd: webDir,
+						timeoutMs: BUILD_TIMEOUT_MS
+					})
+				}
+
+				installState = {
+					...installState,
+					active: true,
+					phase: 'restarting',
+					message: 'Restarting Lattice Web UI service…',
+					finishedAt: new Date(nowFn()).toISOString()
+				}
+				onRestart()
+			} catch (err) {
+				installState = {
+					...installState,
+					active: false,
+					phase: 'failed',
+					message: null,
+					error: err instanceof Error ? err.message : 'Web UI release update failed',
+					finishedAt: new Date(nowFn()).toISOString()
+				}
+			} finally {
+				fs.rmSync(stageTmp, { recursive: true, force: true })
+			}
+		})()
+
+		return {
+			ok: true,
+			status: 202,
+			install: { ...installState }
+		}
+	}
+
+	async function runWebAutoUpdate({ strategy = 'auto' } = {}) {
+		if (strategy === 'rebuild') {
+			return runWebLocalRebuild()
+		}
 		const localWeb = await inspectLocalWeb()
-		const safety = evaluateWebUpdateSafety(localWeb)
+		if (!localWeb.isGitRepo || strategy === 'release') {
+			if (!localWeb.isGitRepo) {
+				return runWebReleaseUpdate(localWeb)
+			}
+		}
+		const safety = evaluateWebUpdateSafety({
+			isGitRepo: localWeb.isGitRepo,
+			branch: localWeb.branch,
+			dirty: localWeb.dirty,
+			webDirty: localWeb.webDirty
+		})
 		if (!safety.canAutoUpdate) {
 			return {
 				ok: false,
@@ -889,10 +1228,7 @@ export function createUpdatesService({
 					phase: 'building',
 					message: 'Building updated Lattice Web UI…'
 				}
-				await execCmd('npm', ['run', 'build'], {
-					cwd: webDir,
-					timeoutMs: BUILD_TIMEOUT_MS
-				})
+				await runBuildStep()
 
 				installState = {
 					...installState,
@@ -1204,7 +1540,7 @@ export function createUpdatesService({
 
 	let installPreparing = false
 
-	async function install({ target = 'web' } = {}) {
+	async function install({ target = 'web', strategy = 'auto' } = {}) {
 		if (installPreparing || installState.active) {
 			return {
 				ok: false,
@@ -1219,7 +1555,7 @@ export function createUpdatesService({
 		installPreparing = true
 		try {
 			if (target === 'cli') return await runCliAutoUpdate()
-			return await runWebAutoUpdate()
+			return await runWebAutoUpdate({ strategy })
 		} finally {
 			installPreparing = false
 		}

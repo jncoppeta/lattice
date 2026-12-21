@@ -195,7 +195,9 @@ export function createDeviceRegistry({
 	filePath = defaultDevicesFile(),
 	now = () => Date.now(),
 	mono = () => performance.now(),
-	allowOpenGate = false
+	allowOpenGate = false,
+	strictLocalhostAuth = false,
+	hostTokenManager = null
 } = {}) {
 	const resolvedDbPath =
 		dbPath ||
@@ -332,21 +334,57 @@ export function createDeviceRegistry({
 			}
 		}
 
+		const authHeader = String(req?.headers?.authorization || '').trim()
+		if (/^Bearer\s+/i.test(authHeader) && hostTokenManager) {
+			const bearer = authHeader.replace(/^Bearer\s+/i, '').trim()
+			if (hostTokenManager.verifyBearerToken(bearer)) {
+				return {
+					authenticated: true,
+					via: 'local',
+					device: {
+						id: 'local-host',
+						label: 'This computer',
+						kind: 'computer',
+						color: DEVICE_COLORS[0],
+						created_at: null,
+						last_seen_at: new Date(now()).toISOString(),
+						current: true
+					},
+					gate_closed: isGated(),
+					pairing_required: false,
+					revoked: false
+				}
+			}
+		}
+
 		if (isDirectLoopbackRequest(req)) {
+			const isUds = req?._latticeWebSock === true
+			const isMtlsAuthorized = req?.socket?.encrypted === true && req?.socket?.authorized === true
+			if (!strictLocalhostAuth || isUds || isMtlsAuthorized) {
+				return {
+					authenticated: true,
+					via: 'local',
+					device: {
+						id: 'local-host',
+						label: 'This computer',
+						kind: 'computer',
+						color: DEVICE_COLORS[0],
+						created_at: null,
+						last_seen_at: new Date(now()).toISOString(),
+						current: true
+					},
+					gate_closed: isGated(),
+					pairing_required: false,
+					revoked: false
+				}
+			}
 			return {
-				authenticated: true,
-				via: 'local',
-				device: {
-					id: 'local-host',
-					label: 'This computer',
-					kind: 'computer',
-					color: DEVICE_COLORS[0],
-					created_at: null,
-					last_seen_at: new Date(now()).toISOString(),
-					current: true
-				},
-				gate_closed: isGated(),
-				pairing_required: false,
+				authenticated: false,
+				via: null,
+				device: null,
+				gate_closed: true,
+				pairing_required: true,
+				localhost_token_required: true,
 				revoked: false
 			}
 		}

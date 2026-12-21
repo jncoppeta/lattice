@@ -306,6 +306,7 @@ export class LatticeStore {
 	private disconnectClockTimer: ReturnType<typeof setInterval> | null = null;
 	private disconnectClockStepMs = 0;
 	private dismissedOfflineNoticeKeys = new Set<string>();
+	private seenActiveOrGraceComputerIds = new Set<string>();
 	private offlineNoticeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private bootCacheTimer: ReturnType<typeof setTimeout> | null = null;
 	sidebarOpen = $state(typeof window === 'undefined' ? true : window.innerWidth > 768);
@@ -533,7 +534,9 @@ export class LatticeStore {
 	private loadDismissedOfflineNoticeKeys() {
 		if (typeof window === 'undefined') return;
 		try {
-			const raw = window.sessionStorage.getItem('lattice:dismissed-offline-notices');
+			const raw =
+				window.localStorage.getItem('lattice:dismissed-offline-notices') ||
+				window.sessionStorage.getItem('lattice:dismissed-offline-notices');
 			if (!raw) return;
 			const parsed = JSON.parse(raw);
 			if (Array.isArray(parsed)) {
@@ -548,11 +551,14 @@ export class LatticeStore {
 
 	private saveDismissedOfflineNoticeKeys() {
 		if (typeof window === 'undefined') return;
+		const serialized = JSON.stringify(Array.from(this.dismissedOfflineNoticeKeys).slice(-64));
 		try {
-			window.sessionStorage.setItem(
-				'lattice:dismissed-offline-notices',
-				JSON.stringify(Array.from(this.dismissedOfflineNoticeKeys).slice(-64))
-			);
+			window.localStorage.setItem('lattice:dismissed-offline-notices', serialized);
+		} catch {
+			/* ignore quota errors */
+		}
+		try {
+			window.sessionStorage.setItem('lattice:dismissed-offline-notices', serialized);
 		} catch {
 			/* ignore */
 		}
@@ -616,6 +622,7 @@ export class LatticeStore {
 			);
 
 			if (!ev.disconnected) {
+				this.seenActiveOrGraceComputerIds.add(comp.id);
 				// Machine is back online: clear hidden state, clear stale dismissed keys, and trigger rediscovery
 				let clearedDismissed = false;
 				for (const key of Array.from(this.dismissedOfflineNoticeKeys)) {
@@ -651,6 +658,7 @@ export class LatticeStore {
 			}
 
 			if (!ev.hidden) {
+				this.seenActiveOrGraceComputerIds.add(comp.id);
 				anyPendingExpiry = true;
 				continue;
 			}
@@ -692,7 +700,15 @@ export class LatticeStore {
 			const alreadyNotified = this.offlineWorkspaceNotices.some(
 				(n) => n.computerId === comp.id && n.kind === 'hidden'
 			);
-			if (!prevHidden.has(comp.id) || (!alreadyNotified && !this.dismissedOfflineNoticeKeys.has(episodeKey))) {
+			// Only show a floating top banner if workspaces were actually hidden in this session
+			// OR the machine transitioned from online/grace -> hidden during this session.
+			// Never spam stale floating banners on cold page load for long-offline machines with 0 workspaces!
+			const shouldPopNotice =
+				visibleCount > 0 || workspacesEvicted || this.seenActiveOrGraceComputerIds.has(comp.id);
+			if (
+				shouldPopNotice &&
+				(!prevHidden.has(comp.id) || (!alreadyNotified && !this.dismissedOfflineNoticeKeys.has(episodeKey)))
+			) {
 				if (!this.dismissedOfflineNoticeKeys.has(episodeKey)) {
 					this.pushOfflineWorkspaceNotice({
 						id: `offline-ws-hidden:${episodeKey}`,
@@ -1195,6 +1211,90 @@ export class LatticeStore {
 		return Boolean(this.remotePresenceClients.get(computerId)?.isOpen);
 	}
 
+	private resumeWakeCleanup: (() => void) | null = null;
+	private resumeLastHiddenAt = 0;
+	private resumeLastSyncAt = 0;
+
+	/**
+	 * Ovis-inspired browser resume & OS sleep/wake coordinator:
+	 * when the user returns to the tab after minutes/hours away or after laptop sleep,
+	 * immediately wake local + remote presence WebSockets, re-sync machine states,
+	 * and refresh live sessions so zero manual page reload is ever needed.
+	 */
+	private setupResumeWakeCoordinator() {
+		if (typeof window === 'undefined' || this.resumeWakeCleanup) return;
+		const WAKE_JUMP_MS = 12_000;
+		const AWAY_RESYNC_MS = 6_000;
+		const MIN_SYNC_GAP_MS = 2_000;
+		let lastTickAt = Date.now();
+
+		const triggerResume = (reason: 'visibility' | 'pageshow' | 'online' | 'wake-jump', forceRefresh: boolean) => {
+			if (this.pairingRequired || !this.bootstrapped) return;
+			const now = Date.now();
+			const throttled = now - this.resumeLastSyncAt < MIN_SYNC_GAP_MS;
+			if (!throttled) this.resumeLastSyncAt = now;
+
+			// 1. Immediately wake local and all connected remote presence sockets
+			this.presenceClient?.wake(true);
+			for (const client of this.remotePresenceClients.values()) {
+				client.wake(true);
+			}
+
+			// 2. Refresh machine catalog & sessions silently when returning from sleep/away/offline
+			if (forceRefresh && !throttled) {
+				void this.loadComputers().then(() => {
+					this.syncRemoteMachines();
+					void this.refreshMachine('local', { silent: true });
+					for (const comp of this.computers) {
+						if (!comp.isLocal && comp.status === 'connected' && comp.wsOk !== false) {
+							void this.refreshMachine(comp.id, { silent: true });
+						}
+					}
+					void this.refreshActiveHostMetrics(true);
+				});
+			} else if (reason === 'visibility' && !this.presenceClient?.isOpen && !throttled) {
+				void this.refreshMachine('local', { silent: true });
+			}
+		};
+
+		const onVisibility = () => {
+			if (document.visibilityState !== 'visible') {
+				this.resumeLastHiddenAt = Date.now();
+				return;
+			}
+			const awayMs = this.resumeLastHiddenAt > 0 ? Date.now() - this.resumeLastHiddenAt : 0;
+			this.resumeLastHiddenAt = 0;
+			triggerResume('visibility', awayMs >= AWAY_RESYNC_MS);
+		};
+		const onPageShow = (ev: PageTransitionEvent) => {
+			if (ev.persisted || document.visibilityState === 'visible') {
+				triggerResume('pageshow', Boolean(ev.persisted));
+			}
+		};
+		const onOnline = () => {
+			triggerResume('online', true);
+		};
+
+		const tickTimer = setInterval(() => {
+			const now = Date.now();
+			const elapsed = now - lastTickAt;
+			lastTickAt = now;
+			if (elapsed > WAKE_JUMP_MS) {
+				triggerResume('wake-jump', true);
+			}
+		}, 5_000);
+
+		document.addEventListener('visibilitychange', onVisibility);
+		window.addEventListener('pageshow', onPageShow);
+		window.addEventListener('online', onOnline);
+		this.resumeWakeCleanup = () => {
+			clearInterval(tickTimer);
+			document.removeEventListener('visibilitychange', onVisibility);
+			window.removeEventListener('pageshow', onPageShow);
+			window.removeEventListener('online', onOnline);
+		};
+	}
+
 	private ensureFallbackRefreshLoop() {
 		// Zero-polling push drives all live updates via /ws/presence (`session_snapshot`).
 		// Only poll as a degraded-WS fallback if a presence WebSocket is offline.
@@ -1260,6 +1360,10 @@ export class LatticeStore {
 		if (this.refreshInterval) {
 			clearInterval(this.refreshInterval);
 			this.refreshInterval = null;
+		}
+		if (this.resumeWakeCleanup) {
+			this.resumeWakeCleanup();
+			this.resumeWakeCleanup = null;
 		}
 		this.workspaces = [blankWorkspace()];
 		this.activeWorkspaceId = 'pending';
@@ -1393,6 +1497,7 @@ export class LatticeStore {
 			this.syncRemoteMachines();
 		}, 450);
 		this.ensureFallbackRefreshLoop();
+		this.setupResumeWakeCoordinator();
 	}
 
 	async checkAuth(): Promise<AuthMeState | null> {
@@ -2061,10 +2166,11 @@ export class LatticeStore {
 	}
 
 	async reconnectMachine(computerId: string) {
+		const targetLabel = this.computerById(computerId)?.label || computerId;
 		try {
 			const res = await fetch(`/api/machines/${encodeURIComponent(computerId)}/reconnect`, {
 				method: 'POST',
-				signal: AbortSignal.timeout(12_000)
+				signal: AbortSignal.timeout(20_000)
 			});
 			const body = await res.json().catch(() => ({}));
 			if (res.ok && body && body.id) {
@@ -2086,16 +2192,23 @@ export class LatticeStore {
 				this.showToast(errMsg);
 				return false;
 			}
+			await this.loadComputers();
 			if (computerId !== 'local') {
+				this.machineSessionRevs.set(computerId, -1);
 				this.connectRemotePresence(computerId, true);
+				await this.refreshMachine(computerId, { silent: true });
 			}
 			if (computerId === this.activeComputerId) {
 				this.activeComputerError = null;
 				await this.refresh({ silent: true });
-				for (const api of this.terminalApis.values()) {
+			}
+			for (const [paneKey, api] of this.terminalApis.entries()) {
+				const parsed = this.parsePaneKey(paneKey);
+				if (parsed.computerId === computerId) {
 					api.retryNow?.();
 				}
 			}
+			this.showToast(`Reconnected to ${targetLabel}`);
 			return true;
 		} catch (err) {
 			const errMsg = err instanceof Error ? err.message : 'Reconnect failed';
@@ -2878,10 +2991,13 @@ export class LatticeStore {
 			direct?: boolean | null;
 			peer_endpoint?: string | null;
 			derp_region?: string | null;
+			derp_mode?: 'public' | 'private' | 'hybrid' | 'off' | null;
+			derp_server?: string | null;
 			last_error?: string | null;
 			last_seen_at?: number | null;
 			mtls?: boolean;
 			mtls_required?: boolean;
+			mtls_locked_by_host?: boolean;
 			mtls_port?: number | null;
 			mtls_has_custom_certs?: boolean;
 			mtls_ca_fingerprint?: string | null;
@@ -2912,6 +3028,8 @@ export class LatticeStore {
 			direct?: boolean | null;
 			peer_endpoint?: string | null;
 			derp_region?: string | null;
+			derp_mode?: 'public' | 'private' | 'hybrid' | 'off' | null;
+			derp_server?: string | null;
 			last_error?: string | null;
 			retry_in_ms?: number | null;
 			last_seen_at?: number | null;
@@ -2919,6 +3037,7 @@ export class LatticeStore {
 			disconnected_since?: number | null;
 			mtls?: boolean;
 			mtls_required?: boolean;
+			mtls_locked_by_host?: boolean;
 			mtls_fallback_active?: boolean;
 			mtls_fallback_reason?: string | null;
 			mtls_port?: number | null;
@@ -2950,6 +3069,8 @@ export class LatticeStore {
 			direct: machine.direct ?? null,
 			peerEndpoint: machine.peer_endpoint ?? null,
 			derpRegion: machine.derp_region ?? null,
+			derpMode: machine.derp_mode ?? null,
+			derpServer: machine.derp_server ?? null,
 			lastError: machine.last_error ?? null,
 			retryInMs: machine.retry_in_ms ?? null,
 			retryDeadlineAt: machine.retry_in_ms != null ? now + machine.retry_in_ms : null,
@@ -2958,6 +3079,7 @@ export class LatticeStore {
 			disconnectedSince: machine.disconnected_since ?? null,
 			mtls: Boolean(machine.mtls),
 			mtlsRequired: Boolean(machine.mtls_required),
+			mtlsLockedByHost: Boolean(machine.mtls_locked_by_host),
 			mtlsFallbackActive: Boolean(machine.mtls_fallback_active),
 			mtlsFallbackReason: machine.mtls_fallback_reason ?? null,
 			mtlsPort: machine.mtls_port ?? null,
@@ -2994,6 +3116,7 @@ export class LatticeStore {
 				lastSeenAt: body.local?.last_seen_at ?? null,
 				mtls: Boolean(body.local?.mtls),
 				mtlsRequired: Boolean(body.local?.mtls_required),
+				mtlsLockedByHost: Boolean(body.local?.mtls_locked_by_host),
 				mtlsPort: body.local?.mtls_port ?? null,
 				mtlsHasCustomCerts: Boolean(body.local?.mtls_has_custom_certs),
 				mtlsCaFingerprint: body.local?.mtls_ca_fingerprint ?? null,
@@ -3003,6 +3126,21 @@ export class LatticeStore {
 			},
 			...remote
 		];
+
+		// Emit a ONE-TIME system notification per connection establishment cycle whenever
+		// mTLS falls back to the primary transport (ADR-0024). Never spams on periodic polls.
+		for (const comp of remote) {
+			if (comp.mtlsFallbackActive && comp.status === 'connected') {
+				const cycleKey = `${comp.mtlsFallbackReason || 'fallback'}:${comp.mode}`;
+				if (this.mtlsFallbackNotified.get(comp.id) !== cycleKey) {
+					this.mtlsFallbackNotified.set(comp.id, cycleKey);
+					this.notifyMtlsFallback(comp.label || comp.id, comp.mode, comp.mtlsFallbackReason);
+				}
+			} else if (!comp.mtlsFallbackActive || comp.status === 'offline') {
+				// Reset when mTLS recovers or machine disconnects so a future new connection notifies once.
+				this.mtlsFallbackNotified.delete(comp.id);
+			}
+		}
 
 		// Reconcile `this.computers` IN PLACE so unchanged machines keep object identity
 		// and NEVER cause spurious sidebar re-renders, flicker, or bouncing!
@@ -3030,6 +3168,8 @@ export class LatticeStore {
 				if (cur.direct !== nxt.direct) cur.direct = nxt.direct;
 				if (cur.peerEndpoint !== nxt.peerEndpoint) cur.peerEndpoint = nxt.peerEndpoint;
 				if (cur.derpRegion !== nxt.derpRegion) cur.derpRegion = nxt.derpRegion;
+				if (cur.derpMode !== nxt.derpMode) cur.derpMode = nxt.derpMode;
+				if (cur.derpServer !== nxt.derpServer) cur.derpServer = nxt.derpServer;
 				if (cur.lastError !== nxt.lastError) cur.lastError = nxt.lastError;
 				if (cur.retryInMs !== nxt.retryInMs) cur.retryInMs = nxt.retryInMs;
 				if (cur.retryDeadlineAt !== nxt.retryDeadlineAt) cur.retryDeadlineAt = nxt.retryDeadlineAt;
@@ -4523,7 +4663,10 @@ export class LatticeStore {
 					tailcat?: string;
 					ssh?: string;
 					remotePort?: number;
+					derp_mode?: 'public' | 'private' | 'hybrid' | 'off' | null;
+					derp_server?: string | null;
 					mtls?: boolean;
+					mtls_required?: boolean;
 					mtls_port?: number | null;
 					mtls_server_name?: string | null;
 					mtls_fingerprint?: string | null;
@@ -4533,7 +4676,10 @@ export class LatticeStore {
 		targetArg?: string,
 		remotePortArg = DEFAULT_LATTICE_PORT,
 		mtlsArg?: {
+			derp_mode?: 'public' | 'private' | 'hybrid' | 'off' | null;
+			derp_server?: string | null;
 			mtls?: boolean;
+			mtls_required?: boolean;
 			mtls_port?: number | null;
 			mtls_server_name?: string | null;
 			mtls_fingerprint?: string | null;
@@ -4567,7 +4713,14 @@ export class LatticeStore {
 			mode === 'ssh'
 				? { mode, label: cleanLabel, ssh: cleanTarget, remote_port: portNum }
 				: { mode, label: cleanLabel, tailcat: cleanTarget, remote_port: portNum };
+		if (mode === 'tailcat' && mtlsOpts?.derp_mode) {
+			body.derp_mode = mtlsOpts.derp_mode;
+		}
+		if (mode === 'tailcat' && mtlsOpts?.derp_server) {
+			body.derp_server = mtlsOpts.derp_server;
+		}
 		if (mtlsOpts?.mtls !== undefined) body.mtls = Boolean(mtlsOpts.mtls);
+		if (mtlsOpts?.mtls_required !== undefined) body.mtls_required = Boolean(mtlsOpts.mtls_required);
 		if (mtlsOpts?.mtls) {
 			if (mtlsOpts.mtls_port !== undefined && mtlsOpts.mtls_port !== null) {
 				body.mtls_port = mtlsOpts.mtls_port;
@@ -4610,8 +4763,11 @@ export class LatticeStore {
 			tailcat?: string;
 			endpoint?: string;
 			ssh?: string;
+			derp_mode?: 'public' | 'private' | 'hybrid' | 'off' | null;
+			derp_server?: string | null;
 			never_auto_remove?: boolean;
 			mtls?: boolean;
+			mtls_required?: boolean;
 			mtls_port?: number | null;
 			mtls_server_name?: string | null;
 			mtls_fingerprint?: string | null;
@@ -4624,6 +4780,7 @@ export class LatticeStore {
 		if (isLocal) {
 			if (patch.label !== undefined) payload.label = patch.label;
 			if (patch.mtls !== undefined) payload.mtls = patch.mtls;
+			if (patch.mtls_required !== undefined) payload.mtls_required = patch.mtls_required;
 			if (patch.mtls_port !== undefined) payload.mtls_port = patch.mtls_port;
 			if (patch.mtls_certs !== undefined) payload.mtls_certs = patch.mtls_certs;
 			if (patch.mtls_clear_certs !== undefined) payload.mtls_clear_certs = patch.mtls_clear_certs;
@@ -4638,6 +4795,7 @@ export class LatticeStore {
 		await this.loadComputers();
 		const hasMtlsUpdate =
 			patch.mtls !== undefined ||
+			patch.mtls_required !== undefined ||
 			patch.mtls_port !== undefined ||
 			patch.mtls_server_name !== undefined ||
 			patch.mtls_fingerprint !== undefined ||
@@ -4656,6 +4814,205 @@ export class LatticeStore {
 		} else {
 			this.showToast('Updated connection');
 		}
+	}
+
+	// Tracks one-time mTLS fallback toast notifications per machine connection cycle (ADR-0024).
+	private mtlsFallbackNotified = new Map<string, string>();
+	derpConfig = $state<{
+		mode: 'public' | 'private' | 'hybrid' | 'off';
+		active_server: string | null;
+		servers: Array<{
+			id: string;
+			name: string;
+			hostname?: string | null;
+			derp_map_url?: string | null;
+			region_id: number;
+			derp_port: number;
+			stun_port: number;
+			ipv4?: string | null;
+			ipv6?: string | null;
+			cert_sha256?: string | null;
+			derp_path?: string | null;
+			auth_header?: string | null;
+			has_auth_key?: boolean;
+			has_client_mtls?: boolean;
+			allow_private_ip?: boolean;
+		}>;
+	} | null>(null);
+
+	notifyMtlsFallback(hostLabel: string, transport: string | null | undefined, reason: string | null | undefined) {
+		const primary =
+			transport === 'ssh-tunnel' || transport === 'ssh'
+				? 'SSH tunnel'
+				: transport === 'tailcat-wireguard' || transport === 'tailcat'
+					? 'Tailcat WireGuard'
+					: transport || 'primary transport';
+		const detail = reason ? ` (${reason})` : '';
+		this.showToast(`mTLS fell back to ${primary} for ${hostLabel}${detail}`, 6000);
+	}
+
+	async decodeMtlsPairingBundle(bundle: string, passphrase = ''): Promise<{
+		host_label: string;
+		server_name: string;
+		mtls_port: number;
+		server_fingerprint_sha256: string;
+		ca_fingerprint_sha256: string;
+		client_cn: string;
+		not_after: string;
+		ca_pem: string;
+		client_cert_pem: string;
+		client_key_pem: string;
+	}> {
+		const res = await fetch('/api/tls/decode-pairing-bundle', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ bundle, passphrase })
+		});
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok || !body.ok) {
+			throw new Error(body.error || 'Could not decode mTLS pairing bundle');
+		}
+		return body;
+	}
+
+	async inspectTailcatAddress(address: string): Promise<{
+		is_self_hosted: boolean;
+		derp_host: string | null;
+		derp_port: number | null;
+		derp_url: string | null;
+		region_id: number | null;
+		matched_server_id: string | null;
+		matched_server_name: string | null;
+		has_preshared_key: boolean;
+	} | null> {
+		try {
+			const res = await fetch('/api/tailcat/inspect', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ address })
+			});
+			if (!res.ok) return null;
+			const body = await res.json();
+			return body?.ok ? body : null;
+		} catch {
+			return null;
+		}
+	}
+
+	async loadDerpConfig() {
+		try {
+			const res = await fetch('/api/tailcat/derp', { cache: 'no-store' });
+			if (!res.ok) return null;
+			const body = await res.json();
+			this.derpConfig = {
+				mode: body.mode ?? 'public',
+				active_server: body.active_server ?? null,
+				servers: Array.isArray(body.servers) ? body.servers : []
+			};
+			return this.derpConfig;
+		} catch {
+			return null;
+		}
+	}
+
+	async saveDerpSettings(patch: { mode?: 'public' | 'private' | 'hybrid' | 'off'; active_server?: string | null }) {
+		const res = await fetch('/api/tailcat/derp', {
+			method: 'PUT',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify(patch)
+		});
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) throw new Error(body.error || 'Could not save DERP settings');
+		this.derpConfig = {
+			mode: body.mode ?? 'public',
+			active_server: body.active_server ?? null,
+			servers: Array.isArray(body.servers) ? body.servers : []
+		};
+		return this.derpConfig;
+	}
+
+	async upsertPrivateDerpServer(server: {
+		id?: string;
+		name: string;
+		hostname?: string;
+		derp_map_url?: string;
+		region_id?: number;
+		derp_port?: number;
+		stun_port?: number;
+		ipv4?: string;
+		ipv6?: string;
+		cert_sha256?: string;
+		ca_pem?: string;
+		auth_key?: string;
+		clear_auth_key?: boolean;
+		auth_header?: string;
+		derp_path?: string;
+		client_cert_pem?: string;
+		client_key_pem?: string;
+		clear_client_mtls?: boolean;
+		allow_private_ip?: boolean;
+	}) {
+		const res = await fetch('/api/tailcat/derp/servers', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify(server)
+		});
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) throw new Error(body.error || 'Could not save private DERP server');
+		this.derpConfig = {
+			mode: body.mode ?? 'public',
+			active_server: body.active_server ?? null,
+			servers: Array.isArray(body.servers) ? body.servers : []
+		};
+		return this.derpConfig;
+	}
+
+	async testPrivateDerpServer(payload: {
+		id?: string;
+		hostname?: string;
+		derp_map_url?: string;
+		derp_port?: number;
+		derp_path?: string;
+		auth_key?: string;
+		auth_header?: string;
+		cert_sha256?: string;
+		ca_pem?: string;
+		client_cert_pem?: string;
+		client_key_pem?: string;
+	}): Promise<{
+		ok: boolean;
+		latency_ms?: number;
+		transport?: string;
+		status_code?: number;
+		authenticated?: boolean;
+		error?: string;
+	}> {
+		const res = await fetch('/api/tailcat/derp/test', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify(payload)
+		});
+		const body = await res.json().catch(() => ({ ok: false, error: 'DERP probe failed' }));
+		return {
+			ok: Boolean(res.ok && body.ok),
+			latency_ms: body.latency_ms,
+			transport: body.transport,
+			status_code: body.status_code,
+			authenticated: body.authenticated,
+			error: body.error
+		};
+	}
+
+	async deletePrivateDerpServer(id: string) {
+		const res = await fetch(`/api/tailcat/derp/servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+		const body = await res.json().catch(() => ({}));
+		if (!res.ok) throw new Error(body.error || 'Could not delete private DERP server');
+		this.derpConfig = {
+			mode: body.mode ?? 'public',
+			active_server: body.active_server ?? null,
+			servers: Array.isArray(body.servers) ? body.servers : []
+		};
+		return this.derpConfig;
 	}
 
 	async testMachineMtls(

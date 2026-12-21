@@ -1,9 +1,11 @@
 <script lang="ts">
 	import {
+		AlertCircle,
 		ArrowLeft,
 		Bell,
 		Bot,
 		Check,
+		CheckCircle2,
 		ChevronDown,
 		ChevronLeft,
 		ChevronRight,
@@ -16,6 +18,7 @@
 		Keyboard,
 		Laptop,
 		Layers,
+		Loader2,
 		Lock,
 		MessageSquare,
 		Minus,
@@ -37,6 +40,8 @@
 	import HarnessIcon from '$lib/components/HarnessIcon.svelte';
 	import InfoPopover from '$lib/components/InfoPopover.svelte';
 	import MtlsConnectionSection from '$lib/components/MtlsConnectionSection.svelte';
+	import DerpConnectionSection from '$lib/components/DerpConnectionSection.svelte';
+	import type { MtlsTestResult } from '$lib/types';
 	import { lattice } from '$lib/state/lattice.svelte';
 	import {
 		HIGH_USAGE_PERCENT,
@@ -372,15 +377,133 @@
 	let addTarget = $state('');
 	let addRemotePort = $state(3478);
 	let addMtlsEnabled = $state(false);
+	let addMtlsRequired = $state(true);
 	let addMtlsPort = $state('');
 	let addMtlsServerName = $state('');
 	let addMtlsFingerprint = $state('');
 	let addMtlsCaPem = $state('');
 	let addMtlsCertPem = $state('');
 	let addMtlsKeyPem = $state('');
+	let addCustomDerp = $state(false);
+	let addDerpServer = $state('');
+	let addDerpPrefill = $state('');
+	let addDerpDraftEndpoint = $state('');
+	let addDerpDraftName = $state('');
+	let addDerpDraftAuthKey = $state('');
+	let addDerpDraftAuthHeader = $state('');
+	let addDerpDraftDerpPath = $state('');
+	let addDerpDraftCaPem = $state('');
+	let addDerpDraftCertPin = $state('');
+	let addDerpDraftClientCertPem = $state('');
+	let addDerpDraftClientKeyPem = $state('');
+	let addDerpDraftRegionId = $state('901');
+	let addDerpDraftAllowPrivate = $state(false);
+	let lastInspectedAddAddr = '';
+	let lastDecodedSuperBundle = '';
+
+	// Round 4 & 5: Super-Paste magic — pasting `lattice up secure` output (containing `tc...` + `ltmtls1:...`)
+	// auto-extracts BOTH, auto-decodes fail-shut PQC mTLS certs, auto-fills Name, and auto-detects self-hosted DERP!
+	$effect(() => {
+		if (addMode !== 'tailcat') return;
+		const raw = addTarget.trim();
+		const tcMatch = raw.match(/(tc[A-Za-z0-9_-]{40,})/);
+		const bundleMatch = raw.match(/(ltmtls1:[A-Za-z0-9_-]{20,})/);
+
+		if (bundleMatch?.[1] && bundleMatch[1] !== lastDecodedSuperBundle) {
+			const token = bundleMatch[1];
+			lastDecodedSuperBundle = token;
+			void lattice
+				.decodeMtlsPairingBundle(token)
+				.then((decoded) => {
+					addMtlsEnabled = true;
+					addMtlsRequired = true;
+					addMtlsCaPem = decoded.ca_pem;
+					addMtlsCertPem = decoded.client_cert_pem;
+					addMtlsKeyPem = decoded.client_key_pem;
+					if (decoded.mtls_port) addMtlsPort = String(decoded.mtls_port);
+					if (decoded.server_name) addMtlsServerName = decoded.server_name;
+					if (decoded.server_fingerprint_sha256) addMtlsFingerprint = decoded.server_fingerprint_sha256;
+					if (!addLabel.trim() && decoded.host_label) addLabel = decoded.host_label;
+					if (tcMatch?.[1]) addTarget = tcMatch[1];
+					lattice.showToast(`Auto-configured fail-shut mTLS for ${decoded.host_label || 'host'}`);
+				})
+				.catch(() => {
+					/* encrypted bundle — user can paste into mTLS section with passphrase */
+				});
+		}
+
+		const addr = tcMatch?.[1] ?? '';
+		if (!addr || addr === lastInspectedAddAddr) return;
+		lastInspectedAddAddr = addr;
+		void lattice.inspectTailcatAddress(addr).then((info) => {
+			if (!info) return;
+			if (info.is_self_hosted) {
+				addCustomDerp = true;
+				if (info.matched_server_id) {
+					addDerpServer = info.matched_server_id;
+					addDerpPrefill = '';
+					lattice.showToast(`Detected self-hosted DERP: ${info.matched_server_name || info.matched_server_id}`);
+				} else if (info.derp_url) {
+					addDerpServer = '';
+					addDerpPrefill = info.derp_url;
+				}
+			}
+		});
+	});
 	let addBusy = $state(false);
 	let addError = $state<string | null>(null);
 	let showAddForm = $state(false);
+
+	// Per-computer inline mTLS connection test & reconnect state directly in Settings -> PCs & devices
+	let mtlsTestingByComp = $state<Record<string, boolean>>({});
+	let mtlsTestResultByComp = $state<Record<string, MtlsTestResult | null>>({});
+	let reconnectingByComp = $state<Record<string, boolean>>({});
+
+	async function handleSettingsReconnect(compId: string) {
+		if (reconnectingByComp[compId]) return;
+		reconnectingByComp = { ...reconnectingByComp, [compId]: true };
+		try {
+			await lattice.reconnectMachine(compId);
+		} finally {
+			reconnectingByComp = { ...reconnectingByComp, [compId]: false };
+		}
+	}
+
+	async function handleSettingsTestMtls(compId: string, isLocal: boolean) {
+		if (mtlsTestingByComp[compId]) return;
+		mtlsTestingByComp = { ...mtlsTestingByComp, [compId]: true };
+		try {
+			const res = await lattice.testMachineMtls(isLocal ? 'local' : compId, {});
+			mtlsTestResultByComp = { ...mtlsTestResultByComp, [compId]: res };
+		} catch (err) {
+			mtlsTestResultByComp = {
+				...mtlsTestResultByComp,
+				[compId]: {
+					ok: false,
+					stage: 'connect',
+					certs_valid: false,
+					handshake_ok: false,
+					bridge_ok: false,
+					target: null,
+					protocol: null,
+					cipher: null,
+					key_exchange: null,
+					pqc: false,
+					latency_ms: null,
+					peer_subject: null,
+					peer_fingerprint: null,
+					peer_not_after: null,
+					client_subject: null,
+					client_fingerprint: null,
+					ca_fingerprint: null,
+					using_custom_certs: false,
+					error: err instanceof Error ? err.message : 'mTLS test failed'
+				}
+			};
+		} finally {
+			mtlsTestingByComp = { ...mtlsTestingByComp, [compId]: false };
+		}
+	}
 
 	// Tailcat host status
 	let hostTailcatLoading = $state(false);
@@ -1359,10 +1482,16 @@
 	async function handleAddComputer(e: Event) {
 		e.preventDefault();
 		addError = null;
-		const label = addLabel.trim();
-		const target = addTarget.trim();
+		const rawTarget = addTarget.trim();
+		const target =
+			addMode === 'tailcat'
+				? (rawTarget.match(/(tc[A-Za-z0-9_-]+)/)?.[1] ?? rawTarget)
+				: rawTarget;
+		const label =
+			addLabel.trim() ||
+			(addMode === 'ssh' ? target.split('@').pop()?.split(':')[0] || '' : `host-${target.slice(-6)}`);
 		if (!label || !target) {
-			addError = 'Label and address are required';
+			addError = 'Address is required';
 			return;
 		}
 		const uploadedCount = [addMtlsCaPem, addMtlsCertPem, addMtlsKeyPem].filter((v) => v.trim().length > 0).length;
@@ -1379,10 +1508,51 @@
 			addError = 'mTLS port must be between 1024 and 65535 (not 22)';
 			return;
 		}
+		let resolvedDerpServer = addDerpServer.trim();
+		if (addMode === 'tailcat' && addCustomDerp && !resolvedDerpServer && !addDerpDraftEndpoint.trim()) {
+			addError = 'Enter a custom DERP URL or turn Custom DERP off for public relays';
+			return;
+		}
 		addBusy = true;
 		try {
+			// Round 3: Auto-save unsaved DERP URL on Connect so users never need an extra "Save server" click!
+			if (addMode === 'tailcat' && addCustomDerp && !resolvedDerpServer && addDerpDraftEndpoint.trim()) {
+				const rawUrl = addDerpDraftEndpoint.trim();
+				const u = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
+				const host = u.hostname.replace(/^\[|\]$/g, '');
+				const port = u.port ? Number(u.port) : 443;
+				const isMap = u.pathname && u.pathname !== '/' && u.pathname.endsWith('.json');
+				const parsedPath = !isMap && u.pathname && u.pathname !== '/' ? u.pathname : undefined;
+				const srvName = addDerpDraftName.trim() || host;
+				const updatedDerp = await lattice.upsertPrivateDerpServer({
+					name: srvName,
+					hostname: isMap ? undefined : host,
+					derp_map_url: isMap ? u.toString() : undefined,
+					derp_port: port,
+					derp_path: addDerpDraftDerpPath.trim() || parsedPath || undefined,
+					auth_key: addDerpDraftAuthKey.trim() || undefined,
+					auth_header: addDerpDraftAuthHeader.trim() || undefined,
+					region_id: Number(addDerpDraftRegionId) || 901,
+					cert_sha256: addDerpDraftCertPin.trim() || undefined,
+					ca_pem: addDerpDraftCaPem.trim() || undefined,
+					client_cert_pem: addDerpDraftClientCertPem.trim() || undefined,
+					client_key_pem: addDerpDraftClientKeyPem.trim() || undefined,
+					allow_private_ip: addDerpDraftAllowPrivate
+				});
+				const savedSrv =
+					updatedDerp.servers.find((s) => s.name === srvName) ??
+					updatedDerp.servers[updatedDerp.servers.length - 1];
+				if (savedSrv) resolvedDerpServer = savedSrv.id;
+			}
 			await lattice.addComputer(addMode, label, target, Number(addRemotePort) || 3478, {
+				...(addMode === 'tailcat'
+					? {
+							derp_mode: addCustomDerp ? 'private' : 'public',
+							derp_server: addCustomDerp ? resolvedDerpServer : null
+						}
+					: {}),
 				mtls: addMtlsEnabled,
+				mtls_required: addMtlsEnabled ? addMtlsRequired : false,
 				mtls_port: addMtlsEnabled ? parsedMtlsPort : null,
 				mtls_server_name: addMtlsEnabled && addMtlsServerName.trim() ? addMtlsServerName.trim() : null,
 				mtls_fingerprint: addMtlsEnabled && addMtlsFingerprint.trim() ? addMtlsFingerprint.trim() : null,
@@ -1393,7 +1563,24 @@
 			});
 			addLabel = '';
 			addTarget = '';
+			addCustomDerp = false;
+			addDerpServer = '';
+			addDerpPrefill = '';
+			addDerpDraftEndpoint = '';
+			addDerpDraftName = '';
+			addDerpDraftAuthKey = '';
+			addDerpDraftAuthHeader = '';
+			addDerpDraftDerpPath = '';
+			addDerpDraftCaPem = '';
+			addDerpDraftCertPin = '';
+			addDerpDraftClientCertPem = '';
+			addDerpDraftClientKeyPem = '';
+			addDerpDraftRegionId = '901';
+			addDerpDraftAllowPrivate = false;
+			lastInspectedAddAddr = '';
+			lastDecodedSuperBundle = '';
 			addMtlsEnabled = false;
+			addMtlsRequired = true;
 			addMtlsPort = '';
 			addMtlsServerName = '';
 			addMtlsFingerprint = '';
@@ -3358,12 +3545,32 @@
 											<input
 												type="text"
 												bind:value={addTarget}
-												placeholder={addMode === 'tailcat' ? 'tc… address' : 'user@host'}
+												placeholder={addMode === 'tailcat' ? 'Paste tc… address or pairing output' : 'user@host'}
 												class="h-8 rounded-lg border border-border-strong bg-panel px-2.5 font-mono text-xs text-ink focus:outline-none sm:col-span-2"
 											/>
 										</div>
+										{#if addMode === 'tailcat'}
+											<DerpConnectionSection
+												bind:enabled={addCustomDerp}
+												bind:derpServer={addDerpServer}
+												bind:draftEndpoint={addDerpDraftEndpoint}
+												bind:draftName={addDerpDraftName}
+												bind:draftAuthKey={addDerpDraftAuthKey}
+												bind:draftAuthHeader={addDerpDraftAuthHeader}
+												bind:draftDerpPath={addDerpDraftDerpPath}
+												bind:draftCaPem={addDerpDraftCaPem}
+												bind:draftCertPin={addDerpDraftCertPin}
+												bind:draftClientCertPem={addDerpDraftClientCertPem}
+												bind:draftClientKeyPem={addDerpDraftClientKeyPem}
+												bind:draftRegionId={addDerpDraftRegionId}
+												bind:draftAllowPrivateIp={addDerpDraftAllowPrivate}
+												prefillEndpoint={addDerpPrefill}
+												disabled={addBusy}
+											/>
+										{/if}
 										<MtlsConnectionSection
 											bind:enabled={addMtlsEnabled}
+											bind:requireMtls={addMtlsRequired}
 											bind:mtlsPort={addMtlsPort}
 											bind:serverName={addMtlsServerName}
 											bind:fingerprint={addMtlsFingerprint}
@@ -3443,6 +3650,15 @@
 														<span class="rounded border border-border-subtle px-1.5 py-0.2 text-[10px] text-ink-dim uppercase">
 															{comp.mode}
 														</span>
+														{#if comp.mode === 'tailcat' && comp.derpServer && (comp.derpMode === 'private' || comp.derpMode === 'hybrid')}
+															<span
+																data-computer-derp-badge={comp.id}
+																title={`Custom DERP (${comp.derpMode}): ${comp.derpServer}`}
+																class="rounded border border-border-strong bg-canvas px-1.5 py-0.2 font-mono text-[9.5px] text-ink-muted"
+															>
+																DERP · {comp.derpServer}
+															</span>
+														{/if}
 														{#if comp.mtlsFallbackActive}
 															<span
 																data-computer-mtls-fallback-badge={comp.id}
@@ -3457,10 +3673,13 @@
 														{:else if comp.mtls}
 															<span
 																data-computer-mtls-badge={comp.id}
+																title={comp.mtlsRequired !== false
+																	? 'mTLS enabled · fail-shut (no plaintext fallback)'
+																	: 'mTLS enabled · explicit fallback allowed'}
 																class="inline-flex items-center gap-0.5 rounded border border-status-ok/40 bg-status-ok/10 px-1.5 py-0.2 font-mono text-[9.5px] font-medium text-status-ok"
 															>
 																<Lock class="h-2.5 w-2.5" />
-																mTLS
+																{comp.mtlsRequired !== false ? 'mTLS · fail-shut' : 'mTLS'}
 															</span>
 														{/if}
 													</div>
@@ -3502,10 +3721,13 @@
 													</button>
 													<button
 														type="button"
-														onclick={() => void lattice.reconnectMachine(comp.id)}
-														class="rounded-md border border-border-subtle px-2 py-1 text-[11.5px] text-ink-muted hover:bg-hover hover:text-ink"
+														disabled={Boolean(reconnectingByComp[comp.id])}
+														data-settings-computer-reconnect={comp.id}
+														onclick={() => void handleSettingsReconnect(comp.id)}
+														class="inline-flex items-center gap-1 rounded-md border border-border-subtle px-2 py-1 text-[11.5px] text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-40"
 													>
-														Reconnect
+														<RefreshCw class="h-3 w-3 {reconnectingByComp[comp.id] ? 'animate-spin' : ''}" />
+														<span>{reconnectingByComp[comp.id] ? 'Reconnecting…' : 'Reconnect'}</span>
 													</button>
 												{/if}
 												<button
@@ -3540,6 +3762,23 @@
 												</button>
 												<button
 													type="button"
+													disabled={Boolean(mtlsTestingByComp[comp.id])}
+													data-settings-computer-test-mtls={comp.id}
+													onclick={() => void handleSettingsTestMtls(comp.id, comp.isLocal)}
+													aria-label="Test mTLS connection for {comp.label}"
+													title="Test TLS 1.3 + PQC mTLS handshake"
+													class="inline-flex items-center gap-1 rounded-md border border-border-subtle px-2 py-1 text-[11.5px] text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-40"
+												>
+													{#if mtlsTestingByComp[comp.id]}
+														<Loader2 class="h-3 w-3 animate-spin" />
+														<span>Testing…</span>
+													{:else}
+														<ShieldCheck class="h-3 w-3" />
+														<span>Test mTLS</span>
+													{/if}
+												</button>
+												<button
+													type="button"
 													onclick={() => {
 														lattice.openMachineModal(comp.id);
 													}}
@@ -3559,6 +3798,62 @@
 												{/if}
 											</div>
 										</div>
+										{@const compMtlsRes = mtlsTestResultByComp[comp.id]}
+										{#if compMtlsRes}
+											<div
+												data-settings-mtls-test-result={comp.id}
+												data-mtls-test-ok={compMtlsRes.ok ? 'true' : 'false'}
+												role="status"
+												class="mx-4 mb-3 flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2 text-[11px] {compMtlsRes.ok
+													? 'border-status-ok/40 bg-status-ok/10 text-ink'
+													: 'border-status-err/40 bg-status-err/10 text-ink'}"
+											>
+												<div class="min-w-0 flex-1 space-y-1">
+													<div class="flex flex-wrap items-center gap-1.5 font-medium {compMtlsRes.ok ? 'text-status-ok' : 'text-status-err'}">
+														{#if compMtlsRes.ok}
+															<CheckCircle2 class="h-3.5 w-3.5 shrink-0" />
+															<span>mTLS verified</span>
+															{#if compMtlsRes.protocol}
+																<span class="rounded border border-border-subtle bg-panel px-1 py-0.2 font-mono text-[10px] text-ink">{compMtlsRes.protocol}</span>
+															{/if}
+															{#if compMtlsRes.key_exchange}
+																<span class="rounded border border-border-subtle bg-panel px-1 py-0.2 font-mono text-[10px] {compMtlsRes.pqc ? 'text-status-ok' : 'text-ink-muted'}">
+																	{compMtlsRes.key_exchange}{compMtlsRes.pqc ? ' (PQC)' : ''}
+																</span>
+															{/if}
+															{#if compMtlsRes.latency_ms != null}
+																<span class="font-mono text-[10px] text-ink-muted">{compMtlsRes.latency_ms}ms</span>
+															{/if}
+														{:else}
+															<AlertCircle class="h-3.5 w-3.5 shrink-0" />
+															<span>mTLS check failed ({compMtlsRes.stage})</span>
+															{#if compMtlsRes.fallback_available === false}
+																<span class="rounded border border-status-err/40 bg-panel px-1.5 py-0.2 font-mono text-[9.5px] text-status-err">
+																	Fail-shut · no fallback
+																</span>
+															{:else if compMtlsRes.fallback_active === true}
+																<span class="rounded border border-status-warn/40 bg-panel px-1.5 py-0.2 font-mono text-[9.5px] text-status-warn">
+																	Fallback active
+																</span>
+															{/if}
+														{/if}
+													</div>
+													{#if !compMtlsRes.ok && compMtlsRes.error}
+														<p class="text-[10.5px] leading-relaxed text-status-err">{compMtlsRes.error}</p>
+													{/if}
+												</div>
+												<button
+													type="button"
+													aria-label="Dismiss mTLS test result"
+													onclick={() => {
+														mtlsTestResultByComp = { ...mtlsTestResultByComp, [comp.id]: null };
+													}}
+													class="shrink-0 rounded p-0.5 text-ink-dim hover:bg-hover hover:text-ink"
+												>
+													<X class="h-3 w-3" />
+												</button>
+											</div>
+										{/if}
 									{/each}
 								</div>
 							</div>
@@ -4206,7 +4501,7 @@
 							</div>
 							<div class="flex flex-col gap-1 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 								<span class="font-medium text-ink">Tailcat transport</span>
-								<span class="font-mono text-[12px] break-words text-ink-muted">tailcat-native/0.8.0 (pooled 256 KiB + fast-reconnect)</span>
+								<span class="font-mono text-[12px] break-words text-ink-muted">tailcat-rust/1.0.0 (100% pure-Rust Noise_IKpsk2 + smoltcp + DERP v2)</span>
 							</div>
 							<div class="flex flex-col gap-1 px-4 py-3 text-[13px] sm:flex-row sm:items-center sm:justify-between">
 								<span class="font-medium text-ink">This device's load speed</span>

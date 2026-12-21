@@ -11,6 +11,123 @@
 
 	let busy = $state(false);
 	let error = $state('');
+	let derpBusy = $state(false);
+	let derpTesting = $state(false);
+	let derpTestResult = $state<{ ok: boolean; message: string } | null>(null);
+	let derpError = $state('');
+	let showAddDerp = $state(false);
+	let newDerpName = $state('');
+	let newDerpHost = $state('');
+	let newDerpUrl = $state('');
+	let newDerpAuthKey = $state('');
+	let newDerpPath = $state('');
+	let newDerpPort = $state('443');
+	let newDerpStunPort = $state('3478');
+	let newDerpRegionId = $state('901');
+	let newDerpCertPin = $state('');
+	let newDerpAllowPrivateIp = $state(false);
+
+	$effect(() => {
+		if (lattice.networkSettingsOpen && !lattice.derpConfig) {
+			void lattice.loadDerpConfig();
+		}
+	});
+
+	async function handleDerpModeSelect(mode: 'public' | 'private' | 'hybrid' | 'off') {
+		if (derpBusy) return;
+		derpError = '';
+		derpBusy = true;
+		try {
+			await lattice.saveDerpSettings({ mode });
+			lattice.showToast(`Tailcat DERP relay mode set to ${mode}`);
+		} catch (err) {
+			derpError = err instanceof Error ? err.message : 'Could not update DERP mode';
+		} finally {
+			derpBusy = false;
+		}
+	}
+
+	async function handleSelectPrivateDerp(serverId: string) {
+		if (derpBusy) return;
+		derpError = '';
+		derpBusy = true;
+		try {
+			await lattice.saveDerpSettings({ active_server: serverId || null });
+		} catch (err) {
+			derpError = err instanceof Error ? err.message : 'Could not select DERP server';
+		} finally {
+			derpBusy = false;
+		}
+	}
+
+	async function handleAddPrivateDerp() {
+		if (derpBusy) return;
+		derpError = '';
+		if (!newDerpName.trim() || (!newDerpHost.trim() && !newDerpUrl.trim())) {
+			derpError = 'Enter a name and either a private DERP hostname or https:// map URL.';
+			return;
+		}
+		derpBusy = true;
+		try {
+			await lattice.upsertPrivateDerpServer({
+				name: newDerpName.trim(),
+				hostname: newDerpHost.trim() || undefined,
+				derp_map_url: newDerpUrl.trim() || undefined,
+				auth_key: newDerpAuthKey.trim() || undefined,
+				derp_path: newDerpPath.trim() || undefined,
+				derp_port: Number(newDerpPort) || 443,
+				stun_port: Number(newDerpStunPort) || 3478,
+				region_id: Number(newDerpRegionId) || 901,
+				cert_sha256: newDerpCertPin.trim() || undefined,
+				allow_private_ip: newDerpAllowPrivateIp
+			});
+			newDerpName = '';
+			newDerpHost = '';
+			newDerpUrl = '';
+			newDerpAuthKey = '';
+			newDerpPath = '';
+			newDerpCertPin = '';
+			newDerpAllowPrivateIp = false;
+			derpTestResult = null;
+			showAddDerp = false;
+			lattice.showToast('Private DERP server saved');
+		} catch (err) {
+			derpError = err instanceof Error ? err.message : 'Could not save private DERP server';
+		} finally {
+			derpBusy = false;
+		}
+	}
+
+	async function handleTestPrivateDerp(id: string) {
+		if (derpTesting || derpBusy) return;
+		derpError = '';
+		derpTestResult = null;
+		derpTesting = true;
+		try {
+			const res = await lattice.testPrivateDerpServer({ id });
+			derpTestResult = res.ok
+				? { ok: true, message: `Connected · ${res.latency_ms ?? 1}ms${res.authenticated ? ' · key verified' : ''}` }
+				: { ok: false, message: res.error || 'DERP test failed' };
+		} catch (err) {
+			derpTestResult = { ok: false, message: err instanceof Error ? err.message : 'DERP test failed' };
+		} finally {
+			derpTesting = false;
+		}
+	}
+
+	async function handleDeletePrivateDerp(id: string) {
+		if (derpBusy) return;
+		derpError = '';
+		derpBusy = true;
+		try {
+			await lattice.deletePrivateDerpServer(id);
+			lattice.showToast('Private DERP server removed');
+		} catch (err) {
+			derpError = err instanceof Error ? err.message : 'Could not remove private DERP server';
+		} finally {
+			derpBusy = false;
+		}
+	}
 
 	let settings = $derived(lattice.networkSettings);
 	// Writable deriveds: reset to the saved values whenever settings (re)load.
@@ -208,6 +325,185 @@
 									{/each}
 								</div>
 							</div>
+						{/if}
+					</div>
+
+					<!-- Tailcat DERP Relay Mode (Public / Private / Hybrid / Direct-Only) -->
+					<div class="flex flex-col gap-2.5 border-t border-border-subtle pt-3" data-tailcat-derp-section>
+						<div class="flex items-center justify-between gap-2">
+							<div class="flex items-center gap-1.5">
+								<span class="text-xs font-medium text-ink-muted">Tailcat DERP relay</span>
+								<InfoPopover
+									title="Tailcat DERP relay policy"
+									items={[
+										'Public: uses Tailscale public DERP relays (tailcat.dev).',
+										'Private: forbids public relays and uses only your configured private DERP server.',
+										'Hybrid: prefers your private DERP with public fallback.',
+										'Direct Only: disables DERP relays completely.'
+									]}
+									command="lattice tailcat derp mode private"
+									commandLabel="CLI equivalent"
+								/>
+							</div>
+							<button
+								type="button"
+								onclick={() => (showAddDerp = !showAddDerp)}
+								data-derp-add-toggle
+								class="rounded border border-border-subtle bg-canvas px-2 py-0.5 text-[10.5px] text-ink-muted hover:bg-hover hover:text-ink"
+							>
+								{showAddDerp ? 'Cancel' : '+ Private DERP'}
+							</button>
+						</div>
+
+						<div class="grid grid-cols-4 gap-1">
+							{#each [{ id: 'public', label: 'Public' }, { id: 'private', label: 'Private' }, { id: 'hybrid', label: 'Hybrid' }, { id: 'off', label: 'Direct only' }] as opt (opt.id)}
+								<button
+									type="button"
+									disabled={derpBusy}
+									data-derp-mode-btn={opt.id}
+									onclick={() => void handleDerpModeSelect(opt.id as 'public' | 'private' | 'hybrid' | 'off')}
+									class="h-7 rounded border px-1.5 text-[11px] transition-colors {(lattice.derpConfig?.mode ?? 'public') === opt.id
+										? 'border-border-strong bg-elevated font-medium text-ink'
+										: 'border-border-subtle bg-canvas text-ink-muted hover:text-ink'}"
+								>
+									{opt.label}
+								</button>
+							{/each}
+						</div>
+
+						{#if lattice.derpConfig && (lattice.derpConfig.servers.length > 0 || lattice.derpConfig.mode === 'private' || lattice.derpConfig.mode === 'hybrid')}
+							<div class="flex flex-col gap-1.5">
+								{#if lattice.derpConfig.servers.length > 0}
+									<div class="flex items-center gap-1.5">
+										<select
+											aria-label="Private DERP server"
+											data-derp-server-select
+											value={lattice.derpConfig.active_server ?? ''}
+											onchange={(e) => void handleSelectPrivateDerp((e.currentTarget as HTMLSelectElement).value)}
+											class="h-7 flex-1 rounded border border-border-strong bg-canvas px-2 text-xs text-ink focus:border-ink-muted focus:outline-none"
+										>
+											{#each lattice.derpConfig.servers as srv (srv.id)}
+												<option value={srv.id}>
+													{srv.name} ({srv.hostname || srv.derp_map_url}){srv.has_auth_key ? ' [key]' : ''}
+												</option>
+											{/each}
+										</select>
+										{#if lattice.derpConfig.active_server}
+											<button
+												type="button"
+												disabled={derpBusy || derpTesting}
+												onclick={() => void handleTestPrivateDerp(lattice.derpConfig!.active_server!)}
+												class="h-7 rounded border border-border-strong bg-elevated px-2 text-[10.5px] text-ink hover:bg-hover disabled:opacity-50"
+											>
+												{derpTesting ? 'Testing…' : 'Test'}
+											</button>
+											<button
+												type="button"
+												disabled={derpBusy}
+												onclick={() => void handleDeletePrivateDerp(lattice.derpConfig!.active_server!)}
+												class="h-7 rounded border border-border-subtle px-2 text-[10.5px] text-status-err hover:bg-hover"
+											>
+												Remove
+											</button>
+										{/if}
+									</div>
+								{:else}
+									<p class="text-[11px] text-status-warn">
+										No private DERP servers configured yet. Click "+ Private DERP" to add one.
+									</p>
+								{/if}
+							</div>
+						{/if}
+
+						{#if showAddDerp}
+							<div class="flex flex-col gap-2 rounded border border-border-subtle bg-canvas p-2.5 text-[11px]">
+								<input
+									type="text"
+									bind:value={newDerpName}
+									placeholder="Name (e.g. corp-derp-us)"
+									data-derp-new-name
+									class="h-7 rounded border border-border-strong bg-panel px-2 text-xs text-ink placeholder:text-ink-dim"
+								/>
+								<input
+									type="text"
+									bind:value={newDerpHost}
+									placeholder="DERP Hostname (e.g. derp.omni-project.com)"
+									data-derp-new-host
+									class="h-7 rounded border border-border-strong bg-panel px-2 font-mono text-xs text-ink placeholder:text-ink-dim"
+								/>
+								<input
+									type="password"
+									autocomplete="off"
+									bind:value={newDerpAuthKey}
+									placeholder="Access key (optional, sent as Bearer token)"
+									data-derp-new-auth-key
+									class="h-7 rounded border border-border-strong bg-panel px-2 font-mono text-xs text-ink placeholder:text-ink-dim"
+								/>
+								<input
+									type="text"
+									bind:value={newDerpPath}
+									placeholder="Optional DERP path (default /derp)"
+									class="h-7 rounded border border-border-strong bg-panel px-2 font-mono text-xs text-ink placeholder:text-ink-dim"
+								/>
+								<input
+									type="url"
+									bind:value={newDerpUrl}
+									placeholder="Or custom https:// DERP map JSON URL (optional)"
+									data-derp-new-url
+									class="h-7 rounded border border-border-strong bg-panel px-2 font-mono text-xs text-ink placeholder:text-ink-dim"
+								/>
+								<div class="grid grid-cols-3 gap-1.5">
+									<input
+										type="number"
+										bind:value={newDerpPort}
+										placeholder="DERP 443"
+										class="h-7 rounded border border-border-strong bg-panel px-2 font-mono text-xs text-ink"
+									/>
+									<input
+										type="number"
+										bind:value={newDerpStunPort}
+										placeholder="STUN 3478"
+										class="h-7 rounded border border-border-strong bg-panel px-2 font-mono text-xs text-ink"
+									/>
+									<input
+										type="number"
+										bind:value={newDerpRegionId}
+										placeholder="Region 901"
+										class="h-7 rounded border border-border-strong bg-panel px-2 font-mono text-xs text-ink"
+									/>
+								</div>
+								<input
+									type="text"
+									bind:value={newDerpCertPin}
+									placeholder="Optional TLS cert SHA-256 pin (64 hex)"
+									class="h-7 rounded border border-border-strong bg-panel px-2 font-mono text-[11px] text-ink placeholder:text-ink-dim"
+								/>
+								<label class="flex items-center gap-2 text-[11px] text-ink-muted">
+									<input type="checkbox" bind:checked={newDerpAllowPrivateIp} />
+									<span>Allow corporate RFC1918 IP (loopback &amp; cloud IMDS stay blocked)</span>
+								</label>
+								<button
+									type="button"
+									disabled={derpBusy}
+									data-derp-save-server-btn
+									onclick={() => void handleAddPrivateDerp()}
+									class="h-7 rounded border border-border-strong bg-elevated px-2.5 text-xs font-medium text-ink hover:bg-hover disabled:opacity-40"
+								>
+									Save private DERP server
+								</button>
+							</div>
+						{/if}
+
+						{#if derpTestResult}
+							<p
+								class="text-[11px] {derpTestResult.ok ? 'text-status-ok' : 'text-status-err'}"
+								role="status"
+							>
+								{derpTestResult.message}
+							</p>
+						{/if}
+						{#if derpError}
+							<p class="text-[11px] text-status-err" role="alert">{derpError}</p>
 						{/if}
 					</div>
 

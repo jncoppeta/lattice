@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::fs;
 use std::io::{Read, Write};
@@ -140,6 +140,252 @@ impl EventListener for PtyReplyListener {
     }
 }
 
+/// Output format for non-disruptive full-pane history reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryFormat {
+    Text,
+    Ansi,
+}
+
+/// Options for `PtyManager::read_history` (zero viewport scrolling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadHistoryOpts {
+    pub format: HistoryFormat,
+    pub unwrap: bool,
+    pub visible_only: bool,
+}
+
+impl Default for ReadHistoryOpts {
+    fn default() -> Self {
+        Self {
+            format: HistoryFormat::Text,
+            unwrap: false,
+            visible_only: false,
+        }
+    }
+}
+
+/// Result of a non-disruptive full-pane history read.
+#[derive(Debug, Clone)]
+pub struct PaneHistorySnapshot {
+    pub lines: Vec<String>,
+    pub alt_screen: bool,
+    pub scrollback_lines: usize,
+    pub viewport_rows: usize,
+    pub used_passive_alt_ring: bool,
+}
+
+pub(crate) fn format_row_text(cells: &[TerminalCell]) -> String {
+    let mut s = String::with_capacity(cells.len());
+    for c in cells {
+        s.push_str(&c.text);
+    }
+    s.trim_end().to_string()
+}
+
+pub(crate) fn format_row_ansi(cells: &[TerminalCell]) -> String {
+    let mut out = String::with_capacity(cells.len() + 32);
+    let mut cur_fg = TerminalColor::Default;
+    let mut cur_bg = TerminalColor::Default;
+    let mut cur_bold = false;
+    let mut cur_italic = false;
+    let mut cur_underline = false;
+    let mut cur_inverse = false;
+    let mut any_style = false;
+
+    // Trim trailing default-styled spaces to keep output compact.
+    let mut end = cells.len();
+    while end > 0 {
+        let c = &cells[end - 1];
+        if c.text.trim().is_empty()
+            && c.bg == TerminalColor::Default
+            && !c.inverse
+            && !c.underline
+        {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+
+    for c in &cells[..end] {
+        if c.fg != cur_fg
+            || c.bg != cur_bg
+            || c.bold != cur_bold
+            || c.italic != cur_italic
+            || c.underline != cur_underline
+            || c.inverse != cur_inverse
+        {
+            let mut codes: Vec<String> = vec!["0".to_string()];
+            if c.bold {
+                codes.push("1".to_string());
+            }
+            if c.italic {
+                codes.push("3".to_string());
+            }
+            if c.underline {
+                codes.push("4".to_string());
+            }
+            if c.inverse {
+                codes.push("7".to_string());
+            }
+            match c.fg {
+                TerminalColor::Default => {}
+                TerminalColor::Indexed(i) => codes.push(format!("38;5;{i}")),
+                TerminalColor::Rgb(r, g, b) => codes.push(format!("38;2;{r};{g};{b}")),
+            }
+            match c.bg {
+                TerminalColor::Default => {}
+                TerminalColor::Indexed(i) => codes.push(format!("48;5;{i}")),
+                TerminalColor::Rgb(r, g, b) => codes.push(format!("48;2;{r};{g};{b}")),
+            }
+            out.push_str("\x1b[");
+            out.push_str(&codes.join(";"));
+            out.push('m');
+            cur_fg = c.fg;
+            cur_bg = c.bg;
+            cur_bold = c.bold;
+            cur_italic = c.italic;
+            cur_underline = c.underline;
+            cur_inverse = c.inverse;
+            any_style = true;
+        }
+        out.push_str(&c.text);
+    }
+    if any_style {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+#[cfg_attr(not(feature = "ghostty"), allow(dead_code))]
+pub(crate) fn split_formatted_lines(s: &str) -> Vec<String> {
+    let mut lines: Vec<String> = s
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim_end().to_string())
+        .collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+const MAX_ALT_HISTORY_LINES: usize = 4000;
+
+/// Passive per-seat alt-screen stitched history ring buffer (~4000 lines, zero wheel injection).
+/// Captures alt-screen frames passively as output flows so agents can inspect prior alt-screen
+/// TUI output without scrolling the user's viewport.
+#[derive(Debug, Default)]
+pub struct AltScreenHistoryRing {
+    lines: VecDeque<String>,
+    last_frame: Vec<String>,
+    was_alt: bool,
+}
+
+impl AltScreenHistoryRing {
+    pub fn ingest_frame(&mut self, frame: &[String]) {
+        let mut clean: Vec<String> = frame.iter().map(|l| l.trim_end().to_string()).collect();
+        while clean.last().is_some_and(|l| l.is_empty()) {
+            clean.pop();
+        }
+        if clean.is_empty() {
+            return;
+        }
+        if !self.was_alt || self.lines.is_empty() {
+            self.lines.clear();
+            for l in &clean {
+                self.push_back_capped(l.clone());
+            }
+            self.last_frame = clean;
+            self.was_alt = true;
+            return;
+        }
+        if clean == self.last_frame {
+            return;
+        }
+
+        // Compare interior body (skipping top 1 header line and bottom up-to-2 footer/status lines
+        // when frames are tall enough) so spinning status bars don't break scroll stitching.
+        let (body_start, body_end) = if clean.len() >= 8 {
+            (1, clean.len() - 2)
+        } else {
+            (0, clean.len())
+        };
+        let body = &clean[body_start..body_end];
+
+        let ring_len = self.lines.len();
+        let search_tail = ring_len.min(body.len().saturating_add(12));
+        let tail_start = ring_len - search_tail;
+
+        // Find longest suffix of existing ring matching a prefix of the new body (scrolling down).
+        let max_ov = search_tail.min(body.len());
+        let mut best_ov = 0usize;
+        for ov in (2..=max_ov).rev() {
+            let mut all_match = true;
+            let mut non_empty = 0usize;
+            for k in 0..ov {
+                let rline = &self.lines[ring_len - ov + k];
+                if rline != &body[k] {
+                    all_match = false;
+                    break;
+                }
+                if !rline.trim().is_empty() {
+                    non_empty += 1;
+                }
+            }
+            if all_match && non_empty >= 1 {
+                best_ov = ov;
+                break;
+            }
+        }
+
+        if best_ov >= 2 {
+            // Append only the newly revealed lines below the overlap!
+            for l in &body[best_ov..] {
+                self.push_back_capped(l.clone());
+            }
+        } else {
+            // Check if the last non-empty lines of `clean` differ from the tail of the ring;
+            // append any genuinely novel non-empty lines that aren't already in the recent tail window.
+            let tail_window: Vec<&str> = self
+                .lines
+                .iter()
+                .skip(tail_start)
+                .map(String::as_str)
+                .collect();
+            let mut novel = Vec::new();
+            for l in body {
+                if !l.trim().is_empty() && !tail_window.contains(&l.as_str()) {
+                    novel.push(l.clone());
+                }
+            }
+            // Only append when a meaningful chunk changed (avoids duplicating single-line spinner noise)
+            if novel.len() >= 2 || (novel.len() == 1 && body.len() <= 4) {
+                for l in novel {
+                    self.push_back_capped(l);
+                }
+            }
+        }
+
+        self.last_frame = clean;
+    }
+
+    pub fn note_normal_screen(&mut self) {
+        self.was_alt = false;
+    }
+
+    pub fn snapshot_lines(&self) -> Vec<String> {
+        self.lines.iter().cloned().collect()
+    }
+
+    fn push_back_capped(&mut self, line: String) {
+        if self.lines.len() >= MAX_ALT_HISTORY_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+}
+
 pub struct AlacrittyEmulator {
     term: Term<PtyReplyListener>,
     listener: PtyReplyListener,
@@ -193,12 +439,20 @@ impl AlacrittyEmulator {
         self.term.scroll_display(AlacScroll::Bottom);
     }
 
-    fn read_row(&self, row: usize) -> Vec<TerminalCell> {
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    fn read_grid_line(&self, line_idx: i32) -> (Vec<TerminalCell>, bool) {
         let grid = self.term.grid();
         let mut cells = Vec::with_capacity(self.cols as usize);
+        let mut wrapped = false;
         for col in 0..self.cols as usize {
-            let cell = &grid[Point::new(Line(row as i32), Column(col))];
+            let cell = &grid[Point::new(Line(line_idx), Column(col))];
             let flags = cell.flags;
+            if col + 1 == self.cols as usize && flags.contains(AlacFlags::WRAPLINE) {
+                wrapped = true;
+            }
             let mut text = String::new();
             if !flags.contains(AlacFlags::WIDE_CHAR_SPACER) {
                 text.push(cell.c);
@@ -224,7 +478,55 @@ impl AlacrittyEmulator {
                 inverse: flags.contains(AlacFlags::INVERSE),
             });
         }
-        cells
+        (cells, wrapped)
+    }
+
+    pub fn read_history(&mut self, opts: ReadHistoryOpts) -> PaneHistorySnapshot {
+        let alt_screen = self.is_alt_screen();
+        let (history_size, screen_lines) = {
+            let grid = self.term.grid();
+            (grid.history_size(), grid.screen_lines())
+        };
+        let start_line: i32 = if opts.visible_only || alt_screen {
+            0
+        } else {
+            -(history_size as i32)
+        };
+        let end_line: i32 = screen_lines as i32;
+
+        let mut lines: Vec<String> = Vec::with_capacity((end_line - start_line).max(0) as usize);
+        let mut continuation = false;
+        for idx in start_line..end_line {
+            let (cells, wrapped) = self.read_grid_line(idx);
+            let rendered = match opts.format {
+                HistoryFormat::Text => format_row_text(&cells),
+                HistoryFormat::Ansi => format_row_ansi(&cells),
+            };
+            if opts.unwrap && continuation {
+                if let Some(last) = lines.last_mut() {
+                    last.push_str(&rendered);
+                } else {
+                    lines.push(rendered);
+                }
+            } else {
+                lines.push(rendered);
+            }
+            continuation = wrapped;
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        PaneHistorySnapshot {
+            lines,
+            alt_screen,
+            scrollback_lines: if alt_screen { 0 } else { history_size },
+            viewport_rows: screen_lines,
+            used_passive_alt_ring: false,
+        }
+    }
+
+    fn read_row(&self, row: usize) -> Vec<TerminalCell> {
+        self.read_grid_line(row as i32).0
     }
 }
 
@@ -325,6 +627,10 @@ pub struct PtySpawnSpec {
     pub env: HashMap<String, String>,
     /// Environment variables to scrub before spawn (e.g. `OPENAI_BASE_URL` for native subscription mode).
     pub env_remove: Vec<String>,
+    /// Optional native OS sandbox policy (`lattice-sandbox`, ADR-0016/ADR-0025).
+    /// When `Some`, wraps the spawned process in Linux `bwrap`/namespaces or macOS Seatbelt
+    /// and fails closed when `SandboxMode::Strict` cannot be enforced.
+    pub sandbox: Option<lattice_sandbox::SandboxPolicy>,
 }
 
 #[derive(Debug, Clone)]
@@ -341,6 +647,7 @@ const MAX_OSC7501_BYTES: usize = 4 * 1024;
 /// Daemon control/vault/bus/tailcat/tls secret env vars ALWAYS scrubbed from child PTYs (SEC-04).
 const SCRUBBED_SECRET_ENVS: &[&str] = &[
     "LATTICE_CONTROL_TOKEN",
+    "LATTICE_HOST_TOKEN",
     "LATTICE_SEAT_TOKEN",
     "LATTICE_BUS_TOKEN",
     "LATTICE_VAULT_MASTER_KEY",
@@ -348,10 +655,12 @@ const SCRUBBED_SECRET_ENVS: &[&str] = &[
     "LATTICE_TAILCAT_PRIVATE_KEY",
     "LATTICE_TAILCAT_PSK",
     "LATTICE_TAILCAT_KEY_FILE",
+    "LATTICE_TAILCAT_CLIENT_KEY",
     "LATTICE_EVAL_ALLOW_SANDBOX",
     "LATTICE_TLS_KEY",
     "LATTICE_TLS_CA_KEY",
     "LATTICE_MTLS_KEY_PASS",
+    "LATTICE_RELEASE_SIGNING_KEY",
 ];
 
 fn now_epoch_ms() -> i64 {
@@ -664,6 +973,8 @@ const MAX_RETAINED_DEAD_SEATS: usize = 32;
 struct SeatPtyInner {
     emulator: Mutex<Option<ActiveEmulator>>,
     final_snapshot: Mutex<Option<ScreenSnapshot>>,
+    final_history: Mutex<Option<PaneHistorySnapshot>>,
+    alt_history: Mutex<AltScreenHistoryRing>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer_tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     alive: Mutex<bool>,
@@ -687,14 +998,15 @@ impl SeatPtyInner {
         let _ = self.master.lock().unwrap().take();
         let _ = self.emulator.lock().unwrap().take();
         let _ = self.final_snapshot.lock().unwrap().take();
+        let _ = self.final_history.lock().unwrap().take();
         let code = *self.exit_code.lock().unwrap();
         let _ = self.events.send(PtyEvent::Exited(code));
         pid
     }
 
     /// Finalize a seat whose process exited naturally: close the master PTY FD and
-    /// writer channel (stopping the writer thread), capture the final visible grid,
-    /// and drop the heavy VT emulator (2 MiB scrollback buffer).
+    /// writer channel (stopping the writer thread), capture the final visible grid
+    /// and scrollback history, and drop the heavy VT emulator (2 MiB scrollback buffer).
     fn finalize_exited(&self, code: Option<i32>) {
         *self.alive.lock().unwrap() = false;
         *self.pid.lock().unwrap() = None;
@@ -702,6 +1014,7 @@ impl SeatPtyInner {
         let _ = self.writer_tx.lock().unwrap().take();
         let _ = self.master.lock().unwrap().take();
         if let Some(mut emu) = self.emulator.lock().unwrap().take() {
+            *self.final_history.lock().unwrap() = Some(emu.read_history(ReadHistoryOpts::default()));
             *self.final_snapshot.lock().unwrap() = Some(emu.snapshot());
         }
         let _ = self.events.send(PtyEvent::Exited(code));
@@ -764,6 +1077,8 @@ impl PtyManager {
                 Arc::new(SeatPtyInner {
                     emulator: Mutex::new(Some(ActiveEmulator::new(safe_cols, safe_rows))),
                     final_snapshot: Mutex::new(None),
+                    final_history: Mutex::new(None),
+                    alt_history: Mutex::new(AltScreenHistoryRing::default()),
                     master: Mutex::new(None),
                     writer_tx: Mutex::new(None),
                     alive: Mutex::new(true),
@@ -823,8 +1138,34 @@ impl PtyManager {
             })
             .map_err(|e| PtyError::Pty(e.to_string()))?;
 
-        let mut cmd = CommandBuilder::new(&spec.program);
-        for arg in &spec.args {
+        let effective_sandbox = spec.sandbox.clone().or_else(|| {
+            std::env::var("LATTICE_SANDBOX_MODE")
+                .ok()
+                .and_then(|raw| lattice_sandbox::SandboxMode::parse(&raw).ok())
+                .filter(|m| *m != lattice_sandbox::SandboxMode::Off)
+                .map(|m| lattice_sandbox::SandboxPolicy::for_worktree(m, spec.cwd.clone()))
+        });
+
+        let (spawn_program, spawn_args): (std::ffi::OsString, Vec<std::ffi::OsString>) =
+            if let Some(ref pol) = effective_sandbox {
+                let raw_args: Vec<std::ffi::OsString> =
+                    spec.args.iter().map(std::ffi::OsString::from).collect();
+                let wrapped = lattice_sandbox::wrap_command(
+                    pol,
+                    std::path::Path::new(&spec.program),
+                    &raw_args,
+                )
+                .map_err(|e| PtyError::Pty(format!("sandbox launch failed: {e}")))?;
+                (wrapped.program.into_os_string(), wrapped.args)
+            } else {
+                (
+                    std::ffi::OsString::from(&spec.program),
+                    spec.args.iter().map(std::ffi::OsString::from).collect(),
+                )
+            };
+
+        let mut cmd = CommandBuilder::new(&spawn_program);
+        for arg in &spawn_args {
             cmd.arg(arg);
         }
         cmd.cwd(&spec.cwd);
@@ -924,6 +1265,8 @@ impl PtyManager {
         let inner = Arc::new(SeatPtyInner {
             emulator: Mutex::new(Some(ActiveEmulator::new(safe_cols, safe_rows))),
             final_snapshot: Mutex::new(None),
+            final_history: Mutex::new(None),
+            alt_history: Mutex::new(AltScreenHistoryRing::default()),
             master: Mutex::new(Some(pair.master)),
             writer_tx: Mutex::new(Some(writer_tx)),
             alive: Mutex::new(true),
@@ -959,6 +1302,7 @@ impl PtyManager {
         thread::spawn(move || {
             let mut buf = [0u8; 32768];
             let mut scanner = OutputProtocolScanner::default();
+            let mut last_alt_capture_ms: i64 = 0;
             loop {
                 let n = match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -968,22 +1312,43 @@ impl PtyManager {
                     Err(_) => break,
                 };
                 let chunk = buf[..n].to_vec();
+                let now_ms = now_epoch_ms();
                 reader_inner
                     .last_output_epoch_ms
-                    .store(now_epoch_ms(), Ordering::Relaxed);
+                    .store(now_ms, Ordering::Relaxed);
                 let scan = scanner.feed(&chunk, &reader_inner.bracketed_paste);
                 if let Some(new_osc7501) = scan.osc7501_update {
                     *reader_inner.osc7501_state.lock().unwrap() = new_osc7501;
                 }
+                let mut alt_frame_to_record: Option<Vec<String>> = None;
+                let mut left_alt_screen = false;
                 let replies = {
                     let mut emu_guard = reader_inner.emulator.lock().unwrap();
                     if let Some(emu) = emu_guard.as_mut() {
+                        let was_alt = emu.is_alt_screen();
                         emu.feed(&chunk);
+                        let is_alt = emu.is_alt_screen();
+                        if is_alt && now_ms.saturating_sub(last_alt_capture_ms) >= 180 {
+                            last_alt_capture_ms = now_ms;
+                            let h = emu.read_history(ReadHistoryOpts {
+                                format: HistoryFormat::Text,
+                                unwrap: false,
+                                visible_only: true,
+                            });
+                            alt_frame_to_record = Some(h.lines);
+                        } else if was_alt && !is_alt {
+                            left_alt_screen = true;
+                        }
                         emu.take_pty_replies()
                     } else {
                         Vec::new()
                     }
                 };
+                if let Some(frame) = alt_frame_to_record {
+                    reader_inner.alt_history.lock().unwrap().ingest_frame(&frame);
+                } else if left_alt_screen {
+                    reader_inner.alt_history.lock().unwrap().note_normal_screen();
+                }
                 if !replies.is_empty()
                     && let Some(wtx) = reader_inner.writer_tx.lock().unwrap().as_ref()
                 {
@@ -1165,6 +1530,61 @@ impl PtyManager {
         };
         let alive = *inner.alive.lock().unwrap();
         Ok((snap, alive))
+    }
+
+    /// Reads full pane scrollback + active viewport directly from the emulator with ZERO
+    /// viewport scrolling. When a pane is on alternate screen and `visible_only == false`,
+    /// merges the latest visible frame into the seat's passive alt-screen stitched history
+    /// ring buffer (~4000 lines, zero wheel injection) and returns the stitched history if
+    /// it holds more lines than the current visible frame.
+    pub fn read_history(
+        &self,
+        seat_id: &str,
+        opts: ReadHistoryOpts,
+    ) -> Result<(PaneHistorySnapshot, bool), PtyError> {
+        let inner = self
+            .seats
+            .lock()
+            .unwrap()
+            .get(seat_id)
+            .cloned()
+            .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
+        let mut hist = if let Some(emu) = inner.emulator.lock().unwrap().as_mut() {
+            emu.read_history(opts)
+        } else if let Some(saved_h) = inner.final_history.lock().unwrap().as_ref() {
+            saved_h.clone()
+        } else if let Some(saved) = inner.final_snapshot.lock().unwrap().as_ref() {
+            let lines = saved
+                .grid
+                .iter()
+                .map(|r| match opts.format {
+                    HistoryFormat::Text => format_row_text(r),
+                    HistoryFormat::Ansi => format_row_ansi(r),
+                })
+                .collect();
+            PaneHistorySnapshot {
+                lines,
+                alt_screen: false,
+                scrollback_lines: 0,
+                viewport_rows: saved.rows as usize,
+                used_passive_alt_ring: false,
+            }
+        } else {
+            return Err(PtyError::SeatNotFound(seat_id.to_string()));
+        };
+
+        if hist.alt_screen && !opts.visible_only && opts.format == HistoryFormat::Text {
+            let mut ring = inner.alt_history.lock().unwrap();
+            ring.ingest_frame(&hist.lines);
+            let stitched = ring.snapshot_lines();
+            if stitched.len() > hist.lines.len() {
+                hist.lines = stitched;
+                hist.used_passive_alt_ring = true;
+            }
+        }
+
+        let alive = *inner.alive.lock().unwrap();
+        Ok((hist, alive))
     }
 
     /// Paint saved screen text into the emulator only. The seat process does not see it.
@@ -1971,6 +2391,7 @@ mod tests {
             rows: 24,
             env: HashMap::new(),
             env_remove: Vec::new(),
+            sandbox: None,
         })
         .unwrap();
 
@@ -2170,6 +2591,107 @@ mod tests {
     }
 
     #[test]
+    fn alacritty_read_history_captures_full_scrollback_unwrap_and_ansi_without_scrolling() {
+        let mut emu = AlacrittyEmulator::new(20, 5);
+        for i in 1..=250 {
+            emu.feed(format!("line-{i:03}\r\n").as_bytes());
+        }
+        // Long line that wraps across 2 rows on a 20-col screen
+        emu.feed(b"12345678901234567890WRAPPED_TAIL\r\n");
+        emu.feed(b"\x1b[32mGREEN_TEXT\x1b[0m\r\n");
+
+        let full = emu.read_history(ReadHistoryOpts::default());
+        assert!(!full.alt_screen);
+        assert!(full.scrollback_lines >= 200, "scrollback={}", full.scrollback_lines);
+        assert_eq!(full.viewport_rows, 5);
+        assert!(full.lines.iter().any(|l| l == "line-001"), "missing oldest scrollback line");
+        assert!(full.lines.iter().any(|l| l == "line-250"));
+
+        let vis = emu.read_history(ReadHistoryOpts {
+            visible_only: true,
+            ..Default::default()
+        });
+        assert!(vis.lines.len() <= 5);
+        assert!(!vis.lines.iter().any(|l| l == "line-001"));
+
+        let unwrapped = emu.read_history(ReadHistoryOpts {
+            unwrap: true,
+            ..Default::default()
+        });
+        assert!(
+            unwrapped.lines.iter().any(|l| l == "12345678901234567890WRAPPED_TAIL"),
+            "expected unwrapped line, got tail: {:?}",
+            &unwrapped.lines[unwrapped.lines.len().saturating_sub(5)..]
+        );
+
+        let ansi = emu.read_history(ReadHistoryOpts {
+            format: HistoryFormat::Ansi,
+            ..Default::default()
+        });
+        assert!(ansi.lines.iter().any(|l| l.contains("\x1b[") && l.contains("GREEN_TEXT")));
+    }
+
+    #[test]
+    fn alt_screen_history_ring_stitches_scrolled_frames_without_duplicating_chrome() {
+        let mut ring = AltScreenHistoryRing::default();
+        let frame1: Vec<String> = vec![
+            "HEADER".into(),
+            "turn 1 line a".into(),
+            "turn 1 line b".into(),
+            "turn 1 line c".into(),
+            "turn 2 line a".into(),
+            "turn 2 line b".into(),
+            "status: working...".into(),
+            "footer".into(),
+        ];
+        ring.ingest_frame(&frame1);
+        // Same content with spinner change in footer -> zero duplication!
+        let mut frame1_spin = frame1.clone();
+        frame1_spin[6] = "status: thinking...".into();
+        ring.ingest_frame(&frame1_spin);
+        let snap1 = ring.snapshot_lines();
+        assert_eq!(snap1.iter().filter(|l| *l == "turn 1 line a").count(), 1);
+
+        // Scrolled down by 2 lines
+        let frame2: Vec<String> = vec![
+            "HEADER".into(),
+            "turn 1 line c".into(),
+            "turn 2 line a".into(),
+            "turn 2 line b".into(),
+            "turn 3 line a".into(),
+            "turn 3 line b".into(),
+            "status: done".into(),
+            "footer".into(),
+        ];
+        ring.ingest_frame(&frame2);
+        let snap2 = ring.snapshot_lines();
+        assert!(snap2.iter().any(|l| l == "turn 1 line a"));
+        assert!(snap2.iter().any(|l| l == "turn 3 line b"));
+        assert_eq!(snap2.iter().filter(|l| *l == "turn 2 line a").count(), 1);
+    }
+
+    #[cfg(feature = "ghostty")]
+    #[test]
+    fn ghostty_read_history_reads_scrollback_and_alt_screen_without_scrolling() {
+        let mut emu = GhosttyEmulator::new(40, 6);
+        for i in 1..=220 {
+            emu.feed(format!("gh-line-{i:03}\r\n").as_bytes());
+        }
+        let full = emu.read_history(ReadHistoryOpts::default());
+        assert!(!full.alt_screen);
+        assert!(full.scrollback_lines >= 200);
+        assert!(full.lines.iter().any(|l| l.contains("gh-line-001")));
+        assert!(full.lines.iter().any(|l| l.contains("gh-line-220")));
+
+        // Enter alt screen
+        emu.feed(b"\x1b[?1049h\x1b[2J\x1b[HALT_SCREEN_BODY\r\n");
+        assert!(emu.is_alt_screen());
+        let alt = emu.read_history(ReadHistoryOpts::default());
+        assert!(alt.alt_screen);
+        assert!(alt.lines.iter().any(|l| l.contains("ALT_SCREEN_BODY")));
+    }
+
+    #[test]
     fn secret_env_scrub_list_includes_lattice_bus_token() {
         assert!(SCRUBBED_SECRET_ENVS.contains(&"LATTICE_BUS_TOKEN"));
         assert!(SCRUBBED_SECRET_ENVS.contains(&"LATTICE_CONTROL_TOKEN"));
@@ -2195,6 +2717,7 @@ mod tests {
             rows: 24,
             env: HashMap::new(),
             env_remove: Vec::new(),
+            sandbox: None,
         })
         .unwrap();
         assert!(mgr.last_output_epoch_ms("seat_tls:1").is_some());
@@ -2413,6 +2936,7 @@ mod tests {
             rows: 24,
             env: HashMap::new(),
             env_remove: Vec::new(),
+            sandbox: None,
         })
         .unwrap();
         assert_eq!(mgr.seat_count(), 1);
@@ -2434,6 +2958,7 @@ mod tests {
             rows: 24,
             env: HashMap::new(),
             env_remove: Vec::new(),
+            sandbox: None,
         })
         .unwrap();
 
@@ -2465,5 +2990,70 @@ mod tests {
         assert_eq!(mgr.reap_dead_seats(), 1);
         assert_eq!(mgr.seat_count(), 0);
         assert!(mgr.snapshot("seat:short-lived").is_err());
+    }
+
+    #[test]
+    fn spawn_with_strict_sandbox_isolates_child_pty() {
+        let caps = lattice_sandbox::probe_capabilities();
+        if !caps.strict_available {
+            return;
+        }
+        let base = std::env::current_dir()
+            .unwrap()
+            .join(format!(".tmp-pty-sbx-test-{}", std::process::id()));
+        let wt = base.join("wt");
+        let secret_dir = base.join("secret");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret_file = secret_dir.join("control.token");
+        std::fs::write(&secret_file, "SECRET_PTY_LEAK_TOKEN").unwrap();
+
+        let mut pol = lattice_sandbox::SandboxPolicy::for_worktree(
+            lattice_sandbox::SandboxMode::Strict,
+            wt.clone(),
+        );
+        pol.allow_network = false;
+        pol.extra_denied_paths.push(secret_dir.clone());
+
+        let mgr = PtyManager::new();
+        mgr.spawn(PtySpawnSpec {
+            seat_id: "seat:sandboxed-pty".to_string(),
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!(
+                    "echo WT_OK > ./wt_probe.txt; cat '{}' 2>&1 || echo READ_DENIED",
+                    secret_file.display()
+                ),
+            ],
+            cwd: wt.clone(),
+            cols: 80,
+            rows: 24,
+            env: HashMap::new(),
+            env_remove: Vec::new(),
+            sandbox: Some(pol),
+        })
+        .expect("spawn sandboxed PTY");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while mgr.is_alive("seat:sandboxed-pty") && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let (snap, _) = mgr.snapshot("seat:sandboxed-pty").unwrap();
+        let text: String = snap
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        let wt_wrote = wt.join("wt_probe.txt").is_file();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(wt_wrote, "sandboxed PTY should write inside its assigned worktree");
+        assert!(
+            !text.contains("SECRET_PTY_LEAK_TOKEN"),
+            "SECURITY FAILURE: sandboxed PTY read host secret: {text}"
+        );
+        assert!(text.contains("READ_DENIED"));
     }
 }

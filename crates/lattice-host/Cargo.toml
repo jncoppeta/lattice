@@ -1,0 +1,24 @@
+[package]
+name = "lattice-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-CVE pure-Rust headless Lattice host HTTP/1.1 + RFC 6455 WebSocket server (zero new third-party crates, TLS 1.3 PQC mTLS, single-controller lock, Mesh RBAC)."
+
+[dependencies]
+lattice-core.workspace = true
+lattice-ipc.workspace = true
+lattice-sandbox.workspace = true
+lattice-storage.workspace = true
+lattice-tailcat.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

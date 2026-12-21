@@ -322,17 +322,21 @@ test('Part 1: PATCH /api/machines/local { mtls: false } over mtlsServer replies 
 		await waitForHealth(httpPort)
 
 		// Enable live mTLS listener on mtlsPort via PATCH /api/machines/local
+		// Fail-shut default: enabling mTLS defaults mtls_required=true (no fallback)
 		const en = await httpReq(`http://127.0.0.1:${httpPort}/api/machines/local`, {
 			method: 'PATCH',
 			body: { mtls: true, mtls_port: mtlsPort }
 		})
 		assert.equal(en.status, 200, `enable mTLS failed: ${en.status} ${en.text}`)
+		assert.equal(en.json?.mtls, true)
+		assert.equal(en.json?.mtls_required, true, 'enabling local mTLS must default to fail-shut (mtls_required=true)')
 
 		// Verify mTLS listener is live first
 		const pre = await httpReq(`https://127.0.0.1:${mtlsPort}/api/health`, { agent: mtlsAgent })
 		assert.equal(pre.status, 200)
 
-		// Turn mTLS OFF via the mTLS listener itself — must NOT cause UnexpectedEof / ECONNRESET!
+		// Turn mTLS OFF via the mTLS listener itself — must NOT cause UnexpectedEof / ECONNRESET
+		// and must cleanly clear mtls_required=false (when not locked by LATTICE_MTLS_REQUIRED=1)!
 		const res = await httpReq(`https://127.0.0.1:${mtlsPort}/api/machines/local`, {
 			method: 'PATCH',
 			agent: mtlsAgent,
@@ -341,6 +345,7 @@ test('Part 1: PATCH /api/machines/local { mtls: false } over mtlsServer replies 
 		assert.equal(res.status, 200, `expected 200 over mtlsServer, got ${res.status}: ${res.text}`)
 		assert.equal(res.json?.id, 'local')
 		assert.equal(res.json?.mtls, false)
+		assert.equal(res.json?.mtls_required, false)
 
 		// Give deferred listener shutdown a moment, then verify mtlsPort is closed & discovery cleared
 		await new Promise((r) => setTimeout(r, 350))
@@ -374,7 +379,7 @@ test('Part 1: PATCH /api/machines/local { mtls: false } over mtlsServer replies 
 	}
 })
 
-test('Part 2: safe mTLS fallback retries over primary transport, strict mtls_required fails closed, and auto-recovers when mTLS is restored', async () => {
+test('Part 2: fail-shut default when mtls:true (no fallback), explicit mtls_required:false allows safe fallback & auto-recovery', async () => {
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-mtls-fallback-'))
 	const runtimeDir = path.join(tmpDir, 'runtime')
 	const configDir = path.join(tmpDir, 'config')
@@ -425,8 +430,8 @@ if (args[0] === 'tailcat' && args[1] === 'forward') {
 	)
 
 	// Pre-populate tunnels.json with:
-	//  - tc1: optional mTLS (`mtls: true`) pointing at an HTTP-only mock peer (simulates broken TLS / wrong cert)
-	//  - tc2: strict mTLS (`mtls: true, mtls_required: true`) pointing at an HTTP-only mock peer
+	//  - tc1: explicit allow-fallback (`mtls: true, mtls_required: false`) pointing at an HTTP-only mock peer
+	//  - tc2: default fail-shut (`mtls: true`, NO mtls_required field!) pointing at an HTTP-only mock peer
 	const tunnelsPath = path.join(configDir, 'lattice', 'tunnels.json')
 	fs.writeFileSync(
 		tunnelsPath,
@@ -434,24 +439,24 @@ if (args[0] === 'tailcat' && args[1] === 'forward') {
 			[
 				{
 					id: 'tc1',
-					label: 'Optional Peer',
+					label: 'Explicit Fallback Peer',
 					mode: 'tailcat',
 					tailcat: 'tc-opt-peer.local',
 					endpoint: 'tc-opt-peer.local',
 					remote_port: optPeerPort,
 					local_port: optLocalPort,
-					mtls: true
+					mtls: true,
+					mtls_required: false
 				},
 				{
 					id: 'tc2',
-					label: 'Strict Peer',
+					label: 'Default Fail-Shut Peer',
 					mode: 'tailcat',
 					tailcat: 'tc-strict-peer.local',
 					endpoint: 'tc-strict-peer.local',
 					remote_port: strictPeerPort,
 					local_port: strictLocalPort,
-					mtls: true,
-					mtls_required: true
+					mtls: true
 				}
 			],
 			null,
@@ -539,10 +544,10 @@ if (args[0] === 'tailcat' && args[1] === 'forward') {
 		assert.equal(testFailRes.json?.fallback_active, true)
 		assert.equal(testFailRes.json?.fallback_transport, 'tailcat-wireguard')
 
-		// 2. Strict mtls_required: true machine MUST refuse fallback and fail closed!
+		// 2. Default fail-shut machine (mtls: true without mtls_required) MUST refuse fallback and fail closed!
 		const strictStatus = await httpReq(`http://127.0.0.1:${httpPort}/api/machines/tc2/status`)
 		assert.equal(strictStatus.status, 200)
-		assert.equal(strictStatus.json?.reachable, false, 'strict mtls_required machine MUST fail closed')
+		assert.equal(strictStatus.json?.reachable, false, 'default fail-shut mtls:true machine MUST fail closed')
 		assert.equal(strictStatus.json?.mtls_required, true)
 		assert.equal(strictStatus.json?.mtls_fallback_active, false)
 		assert.equal(strictStatus.json?.encryption?.fallback_active, false)
@@ -552,7 +557,7 @@ if (args[0] === 'tailcat' && args[1] === 'forward') {
 			method: 'POST',
 			body: { method: 'system.info', params: {} }
 		})
-		assert.equal(strictRpc.status, 502, 'strict mtls_required proxy MUST fail closed with 502')
+		assert.equal(strictRpc.status, 502, 'default fail-shut mtls:true proxy MUST fail closed with 502')
 
 		const strictTest = await httpReq(`http://127.0.0.1:${httpPort}/api/machines/tc2/test-mtls`, {
 			method: 'POST',
@@ -563,6 +568,24 @@ if (args[0] === 'tailcat' && args[1] === 'forward') {
 		assert.equal(strictTest.json?.fallback_available, false)
 		assert.equal(strictTest.json?.fallback_active, false)
 		assert.equal(strictTest.json?.primary_transport_ok, false)
+
+		// Turning mTLS OFF from UI on a default fail-shut machine works cleanly and clears mtls_required
+		const disableTc2 = await httpReq(`http://127.0.0.1:${httpPort}/api/machines/tc2`, {
+			method: 'PATCH',
+			body: { mtls: false }
+		})
+		assert.equal(disableTc2.status, 200, `expected 200 disabling mTLS on tc2, got ${disableTc2.status}: ${disableTc2.text}`)
+		assert.equal(disableTc2.json?.mtls, false)
+		assert.equal(disableTc2.json?.mtls_required, false)
+
+		// Turning mTLS back ON defaults mtls_required=true (fail-shut) again!
+		const reenableTc2 = await httpReq(`http://127.0.0.1:${httpPort}/api/machines/tc2`, {
+			method: 'PATCH',
+			body: { mtls: true }
+		})
+		assert.equal(reenableTc2.status, 200)
+		assert.equal(reenableTc2.json?.mtls, true)
+		assert.equal(reenableTc2.json?.mtls_required, true)
 
 		// 3. Auto-recovery: upgrade tc1 mock peer to valid TLS 1.3 mTLS and verify recovery!
 		await closeServer(optPeerServer)
@@ -760,9 +783,13 @@ test('Part 2 & 3 UI wiring: fallback badges/notes and Slow-4G deferred boot help
 
 	assert.match(mtlsSection, /primary_transport_ok === true/)
 	assert.match(mtlsSection, /data-mtls-fallback-note/)
+	assert.match(mtlsSection, /data-mtls-fail-shut-note/)
+	assert.match(mtlsSection, /data-mtls-require-toggle/)
 	assert.match(machineModal, /mTLS fallback · primary only/)
 	assert.match(machineModal, /data-machine-mtls-fallback-banner/)
 	assert.match(settingsModal, /data-computer-mtls-fallback-badge/)
+	assert.match(settingsModal, /data-settings-computer-test-mtls/)
+	assert.match(settingsModal, /data-settings-mtls-test-result/)
 	assert.match(settingsModal, /mTLS fallback · primary only/)
 	assert.match(latticeState, /mtlsFallbackActive/)
 	assert.match(latticeState, /isConstrainedNetwork/)

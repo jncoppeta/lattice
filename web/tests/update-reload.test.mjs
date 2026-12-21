@@ -100,3 +100,62 @@ test('waitForServerHealthy returns false cleanly on timeout', async () => {
 	})
 	assert.equal(ok, false)
 })
+
+test('waitForServerHealthy waits while build_stale is true or boot_id/build_id have not advanced', async () => {
+	let calls = 0
+	const fakeFetch = async () => {
+		calls += 1
+		if (calls === 1) {
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({ ok: true, boot_id: 'boot-old', build_id: 'build-1', build_stale: true })
+			}
+		}
+		if (calls === 2) {
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({ ok: true, boot_id: 'boot-old', build_id: 'build-1', build_stale: false })
+			}
+		}
+		return {
+			ok: true,
+			status: 200,
+			json: async () => ({ ok: true, boot_id: 'boot-new', build_id: 'build-2', build_stale: false })
+		}
+	}
+	const ok = await waitForServerHealthy({
+		fetchImpl: fakeFetch,
+		prevBootId: 'boot-old',
+		prevBuildId: 'build-1',
+		timeoutMs: 1000,
+		intervalMs: 10
+	})
+	assert.equal(ok, true)
+	assert.equal(calls, 3)
+})
+
+test('hardReloadApp({ force: true }) resets exhausted auto-reload loop guard and reloads cleanly', async () => {
+	const storage = createMemStorage()
+	const t0 = 2_000_000
+	assert.equal(tryAcquireAutoReloadSlot(storage, t0).allowed, true)
+	assert.equal(tryAcquireAutoReloadSlot(storage, t0 + 1000).allowed, true)
+	assert.equal(tryAcquireAutoReloadSlot(storage, t0 + 2000).allowed, false)
+
+	let navigated = null
+	const started = await hardReloadApp({
+		force: true,
+		waitForHealth: false,
+		storage,
+		getHref: () => 'https://lui.omni-project.com/',
+		navigate: (u) => {
+			navigated = u
+		},
+		now: () => t0 + 3000
+	})
+	assert.equal(started, true)
+	assert.equal(navigated, `https://lui.omni-project.com/?_r=${t0 + 3000}`)
+	// Loop guard was reset, so a subsequent auto-reload slot is allowed again
+	assert.equal(tryAcquireAutoReloadSlot(storage, t0 + 4000).allowed, true)
+})

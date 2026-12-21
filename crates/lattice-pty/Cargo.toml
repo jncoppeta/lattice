@@ -13,6 +13,7 @@ ghostty = ["dep:vtmux-ghostty-vt"]
 alacritty_terminal.workspace = true
 lattice-core.workspace = true
 lattice-ipc.workspace = true
+lattice-sandbox.workspace = true
 portable-pty.workspace = true
 rustls.workspace = true
 serde.workspace = true

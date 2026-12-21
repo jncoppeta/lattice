@@ -11,6 +11,7 @@ lattice-adapters.workspace = true
 lattice-core.workspace = true
 lattice-ipc.workspace = true
 lattice-pty.workspace = true
+lattice-sandbox.workspace = true
 lattice-storage.workspace = true
 regex.workspace = true
 rustls.workspace = true

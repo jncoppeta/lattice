@@ -207,6 +207,7 @@ impl OrchestratorSeat {
             rows: rows.max(12),
             env: env_map,
             env_remove: pty_cmd.env_remove,
+            sandbox: None,
         };
 
         match self.pty.spawn(spec) {
@@ -477,6 +478,7 @@ impl OrchestratorSeat {
             is_orchestrator: true,
             activity: Some(self.activity.clone()),
             resolved_harness: resolved,
+            sandbox: None,
         };
 
         match run_adapter_turn(&inv, &self.pty).await {

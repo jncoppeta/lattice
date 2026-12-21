@@ -283,10 +283,16 @@
 	 */
 	let chunkReloadState = $state<'idle' | 'reloading' | 'manual'>('idle');
 
+	$effect(() => {
+		if (!lattice.settingsModalOpen && !lattice.traceModalOpen && chunkReloadState !== 'reloading') {
+			chunkReloadState = 'idle';
+		}
+	});
+
 	/**
 	 * Resilient lazy modal loader: if the server was rebuilt while this tab was open and a
-	 * hashed JS chunk no longer exists, wait for `/api/health` and perform a cache-busted
-	 * reload once instead of looping on cached HTML or crashing Svelte!
+	 * hashed JS chunk no longer exists, wait for `/api/health` (with `build_stale !== true`)
+	 * and perform a cache-busted reload once instead of looping on cached HTML or crashing Svelte!
 	 */
 	async function safeLazyImport<T>(loader: () => Promise<T>): Promise<T> {
 		try {
@@ -299,6 +305,8 @@
 						chunkReloadState = 'manual';
 					}
 				});
+			} else {
+				chunkReloadState = 'idle';
 			}
 			throw err;
 		}
@@ -505,6 +513,44 @@
 								mode="global"
 								onClose={() => lattice.closeTraceModal()}
 							/>
+						{:catch err}
+							<div class="grid flex-1 place-items-center p-4">
+								<div class="w-full max-w-xs rounded-xl border border-border-strong bg-panel p-5 text-sm text-ink shadow-xl">
+									<div class="flex items-center gap-2.5">
+										{#if chunkReloadState === 'reloading'}
+											<Loader2 class="h-4 w-4 shrink-0 animate-spin text-ink-muted" />
+											<p class="font-medium">Updating Lattice — reloading…</p>
+										{:else if isStaleChunkError(err)}
+											<p class="font-medium">Lattice updated — reload to continue</p>
+										{:else}
+											<p class="font-medium">Couldn’t load Traces view</p>
+										{/if}
+									</div>
+									<div class="mt-3 flex justify-end gap-2">
+										<button
+											type="button"
+											onclick={() => {
+												chunkReloadState = 'idle';
+												lattice.closeTraceModal();
+											}}
+											class="rounded-lg border border-border-subtle px-3 py-1.5 text-xs text-ink-muted hover:text-ink"
+										>
+											Close
+										</button>
+										<button
+											type="button"
+											disabled={chunkReloadState === 'reloading'}
+											onclick={() => {
+												chunkReloadState = 'reloading';
+												void hardReloadApp({ force: true, waitForHealth: true });
+											}}
+											class="rounded-lg border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink disabled:opacity-50"
+										>
+											{chunkReloadState === 'reloading' ? 'Reloading…' : 'Reload'}
+										</button>
+									</div>
+								</div>
+							</div>
 						{/await}
 					</div>
 				{/if}
@@ -596,19 +642,34 @@
 				startAtList={lattice.settingsStartAtList}
 				onClose={() => lattice.closeSettings()}
 			/>
-		{:catch}
+		{:catch err}
+			{@const isChunkErr = isStaleChunkError(err)}
 			<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
 				<div class="w-full max-w-xs rounded-xl border border-border-strong bg-panel p-5 text-sm text-ink shadow-xl">
 					<div class="flex items-center gap-2.5">
 						{#if chunkReloadState === 'reloading'}
 							<Loader2 class="h-4 w-4 shrink-0 animate-spin text-ink-muted" />
 							<p class="font-medium">Updating Lattice — reloading…</p>
-						{:else}
+						{:else if isChunkErr}
 							<p class="font-medium">Lattice updated — reload to continue</p>
+						{:else}
+							<p class="font-medium">Couldn’t open Settings</p>
 						{/if}
 					</div>
+					{#if !isChunkErr && err instanceof Error && err.message}
+						<p class="mt-1.5 text-xs text-ink-dim break-words">{err.message}</p>
+					{/if}
 					<div class="mt-3 flex justify-end gap-2">
-						<button type="button" onclick={() => lattice.closeSettings()} class="rounded-lg border border-border-subtle px-3 py-1.5 text-xs text-ink-muted hover:text-ink">Close</button>
+						<button
+							type="button"
+							onclick={() => {
+								chunkReloadState = 'idle';
+								lattice.closeSettings();
+							}}
+							class="rounded-lg border border-border-subtle px-3 py-1.5 text-xs text-ink-muted hover:text-ink"
+						>
+							Close
+						</button>
 						<button
 							type="button"
 							disabled={chunkReloadState === 'reloading'}

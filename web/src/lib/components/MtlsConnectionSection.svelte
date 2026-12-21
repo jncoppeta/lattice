@@ -17,6 +17,7 @@
 
 	interface Props {
 		enabled?: boolean;
+		requireMtls?: boolean;
 		mtlsPort?: string;
 		serverName?: string;
 		fingerprint?: string;
@@ -32,13 +33,16 @@
 		machineId?: string | null;
 		isLocal?: boolean;
 		required?: boolean;
+		lockedByHost?: boolean;
 		disabled?: boolean;
 		onToggle?: (next: boolean) => void | Promise<void>;
+		onRequireToggle?: (next: boolean) => void | Promise<void>;
 		onTest?: () => Promise<MtlsTestResult>;
 	}
 
 	let {
 		enabled = $bindable(false),
+		requireMtls = $bindable(true),
 		mtlsPort = $bindable(''),
 		serverName = $bindable(''),
 		fingerprint = $bindable(''),
@@ -54,8 +58,10 @@
 		machineId = null,
 		isLocal = false,
 		required = false,
+		lockedByHost = false,
 		disabled = false,
 		onToggle,
+		onRequireToggle,
 		onTest
 	}: Props = $props();
 
@@ -65,11 +71,94 @@
 	let fileError = $state('');
 	let testing = $state(false);
 	let testResult = $state<MtlsTestResult | null>(null);
+	let showBundlePaste = $state(false);
+	let bundleManuallyToggled = $state(false);
+	let pairingBundleInput = $state('');
+	let pairingPassphrase = $state('');
+	let bundleBusy = $state(false);
+	let bundleStatus = $state('');
+	let bundleNeedsPassphrase = $state(false);
+
+	function extractBundleToken(raw: string): string {
+		const trimmed = raw.trim();
+		const match = trimmed.match(/(ltmtls1:[A-Za-z0-9_-]+)/);
+		return match ? match[1] : trimmed;
+	}
+
+	function inspectBundleEncryption(token: string): 'plain' | 'encrypted' | 'invalid' {
+		if (!token.startsWith('ltmtls1:')) return 'invalid';
+		try {
+			const b64 = token.slice('ltmtls1:'.length).replace(/-/g, '+').replace(/_/g, '/');
+			const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+			const parsed = JSON.parse(atob(padded));
+			if (parsed && parsed.v === 1 && typeof parsed.enc === 'boolean') {
+				return parsed.enc ? 'encrypted' : 'plain';
+			}
+		} catch {
+			/* fall through */
+		}
+		return 'invalid';
+	}
+
+	async function handleApplyPairingBundle(rawOverride?: string) {
+		const token = extractBundleToken(rawOverride ?? pairingBundleInput);
+		if (!token || bundleBusy) return;
+		fileError = '';
+		bundleStatus = '';
+		bundleBusy = true;
+		try {
+			const decoded = await lattice.decodeMtlsPairingBundle(token, pairingPassphrase);
+			caPem = decoded.ca_pem;
+			certPem = decoded.client_cert_pem;
+			keyPem = decoded.client_key_pem;
+			caFileName = 'paired-ca.crt';
+			certFileName = `${decoded.client_cn || 'ui'}.crt`;
+			keyFileName = `${decoded.client_cn || 'ui'}.key`;
+			if (decoded.mtls_port) mtlsPort = String(decoded.mtls_port);
+			if (decoded.server_name) serverName = decoded.server_name;
+			if (decoded.server_fingerprint_sha256) fingerprint = decoded.server_fingerprint_sha256;
+			requireMtls = true;
+			clearCerts = false;
+			testResult = null;
+			pairingBundleInput = '';
+			pairingPassphrase = '';
+			bundleNeedsPassphrase = false;
+			showBundlePaste = false;
+			bundleManuallyToggled = false;
+			bundleStatus = `Loaded certs for ${decoded.client_cn} (port ${decoded.mtls_port}, pinned ${shortFp(decoded.server_fingerprint_sha256)})`;
+		} catch (err) {
+			fileError = err instanceof Error ? err.message : 'Failed to decode pairing bundle';
+		} finally {
+			bundleBusy = false;
+		}
+	}
+
+	function handleBundleInputChange() {
+		fileError = '';
+		const token = extractBundleToken(pairingBundleInput);
+		if (!token.startsWith('ltmtls1:')) {
+			bundleNeedsPassphrase = false;
+			return;
+		}
+		const kind = inspectBundleEncryption(token);
+		if (kind === 'plain') {
+			bundleNeedsPassphrase = false;
+			void handleApplyPairingBundle(token);
+		} else if (kind === 'encrypted') {
+			bundleNeedsPassphrase = true;
+		}
+	}
 
 	let uploadedCount = $derived(
 		[caPem, certPem, keyPem].filter((v) => v.trim().length > 0).length
 	);
 	let partialUpload = $derived(uploadedCount > 0 && uploadedCount < 3);
+
+	$effect(() => {
+		if (!isLocal && enabled && uploadedCount === 0 && !hasSavedCustomCerts && !bundleStatus && !bundleManuallyToggled) {
+			showBundlePaste = true;
+		}
+	});
 
 	function shortFp(fp: string | null | undefined): string {
 		if (!fp) return '';
@@ -80,15 +169,26 @@
 
 	async function handleToggleClick() {
 		if (disabled) return;
-		if (enabled && required) return;
+		if (enabled && lockedByHost) return;
 		const next = !enabled;
 		enabled = next;
-		if (!next) {
+		if (next) {
+			requireMtls = true;
+		} else {
 			testResult = null;
 			fileError = '';
 		}
 		if (onToggle) {
 			await onToggle(next);
+		}
+	}
+
+	async function handleRequireToggleClick() {
+		if (disabled || lockedByHost || !enabled) return;
+		const next = !requireMtls;
+		requireMtls = next;
+		if (onRequireToggle) {
+			await onRequireToggle(next);
 		}
 	}
 
@@ -190,6 +290,20 @@
 					use_host_certs: clearCerts ? true : undefined
 				});
 			}
+			if (
+				testResult &&
+				!testResult.ok &&
+				testResult.fallback_available !== false &&
+				testResult.primary_transport_ok === true
+			) {
+				const hostName =
+					(machineId
+						? lattice.computers.find((c) => c.id === machineId)?.label
+						: null) ||
+					serverName.trim() ||
+					'this host';
+				lattice.notifyMtlsFallback(hostName, testResult.fallback_transport, testResult.error);
+			}
 		} catch (err) {
 			testResult = {
 				ok: false,
@@ -228,17 +342,19 @@
 					<InfoPopover
 						title="Mutual TLS (TLS 1.3 + PQC)"
 						items={[
-							'Requires mutual TLS 1.3 client & server certificates.',
-							'Uses post-quantum hybrid key exchange when supported.',
-							'Falls back safely to host PKI unless custom PEMs are uploaded.'
+							'Enforces mutual TLS 1.3 with post-quantum hybrid key exchange.',
+							'Fail-shut by default: traffic blocks instead of falling back to plaintext.',
+							'Uses host PKI automatically unless custom PEMs are uploaded.'
 						]}
 					/>
 				</div>
 				<div class="text-[10.5px] text-ink-dim">
-					{#if required}
-						Required by host policy
+					{#if lockedByHost}
+						Required by host policy (fail-shut)
+					{:else if enabled && requireMtls}
+						Enabled · fail-shut (no fallback)
 					{:else if enabled}
-						Enabled
+						Enabled · fallback allowed
 					{:else}
 						Off
 					{/if}
@@ -250,7 +366,7 @@
 			role="switch"
 			aria-checked={enabled}
 			aria-label="Enable mTLS"
-			disabled={disabled || (enabled && required)}
+			disabled={disabled || (enabled && lockedByHost)}
 			data-mtls-toggle
 			onclick={() => void handleToggleClick()}
 			class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 {enabled
@@ -267,6 +383,48 @@
 
 	{#if enabled}
 		<div data-mtls-panel class="flex flex-col gap-2.5 border-t border-border-subtle pt-2.5">
+			<!-- Explicit Require mTLS (fail-shut) toggle — ON by default whenever mTLS is ON -->
+			<div class="flex items-center justify-between gap-2 rounded border border-border-subtle bg-panel px-2.5 py-2">
+				<div class="min-w-0">
+					<div class="flex items-center gap-1.5 text-[11px] font-medium text-ink">
+						<span>Require mTLS (fail-shut)</span>
+						<InfoPopover
+							title="Require mTLS (fail-shut)"
+							items={[
+								'On by default when mTLS is enabled: never silently falls back to plaintext.',
+								'Turn off only if you explicitly want fallback to the primary transport on handshake failure.'
+							]}
+						/>
+					</div>
+					<div class="text-[10px] text-ink-dim">
+						{#if lockedByHost}
+							Enforced by host policy
+						{:else if requireMtls}
+							Blocks traffic until mTLS succeeds or is turned off
+						{:else}
+							Falls back to primary transport if mTLS fails
+						{/if}
+					</div>
+				</div>
+				<button
+					type="button"
+					role="switch"
+					aria-checked={lockedByHost ? true : requireMtls}
+					aria-label="Require mTLS (fail-shut)"
+					disabled={disabled || lockedByHost}
+					data-mtls-require-toggle
+					onclick={() => void handleRequireToggleClick()}
+					class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 {(lockedByHost || requireMtls)
+						? 'border-ink bg-ink'
+						: 'border-border-strong bg-canvas'}"
+				>
+					<span
+						class="inline-block h-3.5 w-3.5 rounded-full transition-transform {(lockedByHost || requireMtls)
+							? 'translate-x-4 bg-canvas'
+							: 'translate-x-0.5 bg-ink-dim'}"
+					></span>
+				</button>
+			</div>
 			<!-- Saved certificate status / host PKI fallback notice -->
 			{#if hasSavedCustomCerts && !clearCerts}
 				<div class="flex items-center justify-between gap-2 rounded border border-border-subtle bg-panel px-2.5 py-1.5 text-[11px]">
@@ -317,6 +475,75 @@
 							'To override, upload all 3 files: CA, client cert, and private key.'
 						]}
 					/>
+				</div>
+			{/if}
+
+			<!-- Copy-Paste mTLS Pairing Bundle (`lattice up --mtls` / `lattice tls pair`) -->
+			{#if !isLocal}
+				<div class="flex flex-col gap-1.5 rounded border border-border-subtle bg-panel px-2.5 py-2">
+					<div class="flex items-center justify-between gap-2">
+						<div class="flex items-center gap-1.5">
+							<span class="text-[11px] font-medium text-ink">Client cert (ltmtls1:…)</span>
+							<InfoPopover
+								title="One-paste mTLS pairing"
+								items={[
+									'Run `lattice up --mtls` (or `lattice tls pair`) on the remote host and paste the `ltmtls1:...` client cert here.',
+									'Unencrypted bundles load automatically on paste — filling CA cert, client cert, key, port, SAN, and pinned SHA-256 fingerprint.'
+								]}
+								command="lattice up --mtls"
+								commandLabel="Run on remote host"
+							/>
+						</div>
+						<button
+							type="button"
+							disabled={disabled}
+							data-mtls-bundle-toggle
+							onclick={() => {
+								bundleManuallyToggled = true;
+								showBundlePaste = !showBundlePaste;
+								fileError = '';
+							}}
+							class="rounded border border-border-subtle bg-canvas px-2 py-0.5 text-[10.5px] text-ink-muted hover:bg-hover hover:text-ink"
+						>
+							{showBundlePaste ? 'Hide' : 'Paste ltmtls1:…'}
+						</button>
+					</div>
+					{#if bundleStatus}
+						<p class="font-mono text-[10px] text-status-ok">{bundleStatus}</p>
+					{/if}
+					{#if showBundlePaste}
+						<textarea
+							rows="2"
+							bind:value={pairingBundleInput}
+							oninput={handleBundleInputChange}
+							placeholder="Paste ltmtls1:... client cert here (auto-loads on paste)"
+							data-mtls-bundle-input
+							class="w-full rounded border border-border-strong bg-canvas p-1.5 font-mono text-[10.5px] text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
+						></textarea>
+						{#if bundleNeedsPassphrase}
+							<p class="text-[10.5px] text-ink-muted">
+								Encrypted bundle detected — enter passphrase and click Unlock.
+							</p>
+						{/if}
+						<div class="flex items-center gap-1.5">
+							<input
+								type="password"
+								bind:value={pairingPassphrase}
+								placeholder="Passphrase (only if encrypted)"
+								data-mtls-bundle-passphrase
+								class="h-7 flex-1 rounded border border-border-strong bg-canvas px-2 text-[11px] text-ink placeholder:text-ink-dim focus:border-ink-muted focus:outline-none"
+							/>
+							<button
+								type="button"
+								disabled={bundleBusy || !pairingBundleInput.trim()}
+								data-mtls-bundle-apply
+								onclick={() => void handleApplyPairingBundle()}
+								class="h-7 rounded border border-border-strong bg-elevated px-2.5 text-[11px] font-medium text-ink hover:bg-hover disabled:opacity-40"
+							>
+								{bundleBusy ? 'Loading…' : bundleNeedsPassphrase ? 'Unlock bundle' : 'Load bundle'}
+							</button>
+						</div>
+					{/if}
 				</div>
 			{/if}
 
@@ -572,7 +799,17 @@
 					{:else if testResult.error}
 						<p class="text-[10.5px] leading-relaxed text-status-err">{testResult.error}</p>
 					{/if}
-					{#if !testResult.ok && testResult.primary_transport_ok === true}
+					{#if !testResult.ok && testResult.fallback_available === false}
+						<div
+							data-mtls-fail-shut-note
+							class="flex items-start gap-1.5 rounded border border-status-err/40 bg-status-err/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-status-err"
+						>
+							<Lock class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+							<span>
+								Fail-shut active: traffic is blocked (no plaintext fallback) until mTLS succeeds, Require mTLS is turned off, or mTLS is disabled.
+							</span>
+						</div>
+					{:else if !testResult.ok && testResult.primary_transport_ok === true && testResult.fallback_active === true}
 						<div
 							data-mtls-fallback-note
 							class="flex items-start gap-1.5 rounded border border-status-warn/40 bg-status-warn/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-status-warn"

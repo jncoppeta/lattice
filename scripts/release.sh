@@ -89,7 +89,7 @@ if command -v cargo-audit >/dev/null 2>&1; then
   cargo audit --deny warnings
 fi
 
-echo "==> Running workspace tests"
+echo "==> Running workspace tests (100% pure-Rust CLI, zero Go/Bun required)"
 cargo test --workspace --exclude lattice-pty --quiet
 cargo test -p lattice-pty --no-default-features --quiet
 

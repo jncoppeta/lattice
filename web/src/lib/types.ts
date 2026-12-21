@@ -102,6 +102,8 @@ export interface Computer {
 	direct?: boolean | null;
 	peerEndpoint?: string | null;
 	derpRegion?: string | null;
+	derpMode?: 'public' | 'private' | 'hybrid' | 'off' | null;
+	derpServer?: string | null;
 	lastError?: string | null;
 	retryInMs?: number | null;
 	retryDeadlineAt?: number | null;
@@ -110,6 +112,7 @@ export interface Computer {
 	disconnectedSince?: number | null;
 	mtls?: boolean;
 	mtlsRequired?: boolean;
+	mtlsLockedByHost?: boolean;
 	mtlsFallbackActive?: boolean;
 	mtlsFallbackReason?: string | null;
 	mtlsPort?: number | null;
@@ -175,6 +178,8 @@ export interface ComputerStatus {
 	ssh?: string | null;
 	tailcat?: string | null;
 	endpoint?: string | null;
+	derp_mode?: 'public' | 'private' | 'hybrid' | 'off' | null;
+	derp_server?: string | null;
 	local_port?: number | null;
 	remote_port?: number | null;
 	connected_via: string;
@@ -191,6 +196,7 @@ export interface ComputerStatus {
 	cli_revision?: string | null;
 	mtls?: boolean;
 	mtls_required?: boolean;
+	mtls_locked_by_host?: boolean;
 	mtls_fallback_active?: boolean;
 	mtls_fallback_reason?: string | null;
 	mtls_port?: number | null;

@@ -22,7 +22,7 @@ use lattice_core::validate::{SchemaRegistry, parse_yaml_1_2};
 use lattice_core::{PROTOCOL_VERSION, STORAGE_SCHEMA_VERSION, sha256_hex};
 use lattice_ipc::tls::{
     MtlsDiscovery, build_mtls_server_config, default_tls_dir, load_mtls_discovery,
-    load_server_pem_triplet, mtls_env_enabled, mtls_env_required, pqc_env_required,
+    load_server_pem_triplet, mtls_env_enabled, pqc_env_required,
     remove_mtls_discovery, write_mtls_discovery,
 };
 use lattice_ipc::x509::{CertMeta, CertRole, inspect_cert_pem, validate_mtls_bundle};
@@ -234,6 +234,7 @@ pub fn resolve_transport(
 pub struct DaemonMtlsOptions {
     pub enabled: bool,
     pub required: bool,
+    pub allow_fallback: bool,
     pub tls_dir: Option<PathBuf>,
     pub tls_ca: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
@@ -386,7 +387,7 @@ fn resolve_effective_mtls_options(
 ) -> DaemonMtlsOptions {
     let settings = store.load_settings().unwrap_or_else(|_| json!({}));
     let settings_enabled = settings["mtls_enabled"].as_bool().unwrap_or(false);
-    let settings_required = settings["mtls_required"].as_bool().unwrap_or(false);
+    let settings_required_opt = settings.get("mtls_required").and_then(|v| v.as_bool());
     let opt_str = |k: &str| -> Option<String> {
         settings
             .get(k)
@@ -396,8 +397,19 @@ fn resolve_effective_mtls_options(
             .map(String::from)
     };
 
-    let required = opts.required || mtls_env_required() || settings_required;
-    let enabled = required || opts.enabled || mtls_env_enabled() || settings_enabled;
+    let explicit_required = opts.required
+        || lattice_ipc::tls::mtls_env_required_explicit_true()
+        || settings_required_opt == Some(true);
+    let enabled = explicit_required || opts.enabled || mtls_env_enabled() || settings_enabled;
+    // Fail-shut by default whenever mTLS is ON; only permit fallback if explicitly opted out.
+    let explicit_allow_fallback = opts.allow_fallback
+        || lattice_ipc::tls::mtls_env_required_explicit_false()
+        || settings_required_opt == Some(false);
+    let required = lattice_ipc::tls::resolve_mtls_required_default(
+        enabled,
+        explicit_required,
+        explicit_allow_fallback,
+    );
     let tls_dir = opts
         .tls_dir
         .clone()
@@ -418,6 +430,7 @@ fn resolve_effective_mtls_options(
     DaemonMtlsOptions {
         enabled,
         required,
+        allow_fallback: enabled && !required,
         tls_dir,
         tls_ca: opts.tls_ca.clone(),
         tls_cert: opts.tls_cert.clone(),
@@ -1309,6 +1322,13 @@ pub struct StartOptions {
     pub mtls: DaemonMtlsOptions,
     pub webhook_port: Option<u16>,
     pub disable_webhooks: bool,
+    pub profile: Option<String>,
+    pub pair_window: String,
+    pub allow_multi_pair: bool,
+    pub max_remote_controllers: u32,
+    pub derp_mode: Option<String>,
+    pub derp_server: Option<String>,
+    pub remote_ttl: Option<String>,
 }
 
 impl Default for StartOptions {
@@ -1330,12 +1350,47 @@ impl Default for StartOptions {
             mtls: DaemonMtlsOptions::default(),
             webhook_port: None,
             disable_webhooks: false,
+            profile: None,
+            pair_window: "5m".to_string(),
+            allow_multi_pair: false,
+            max_remote_controllers: 1,
+            derp_mode: None,
+            derp_server: None,
+            remote_ttl: None,
         }
     }
 }
 
 /// Start the daemon and block until SIGINT/SIGTERM, then shut down cleanly.
-pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run_daemon_foreground(mut opts: StartOptions) -> Result<(), Box<dyn std::error::Error>> {
+    // Harden daemon process against same-UID ptrace / memory scraping (ADR-0024).
+    let _ = lattice_core::platform::harden_process_anti_dump();
+
+    // Enforce profile startup constraints before binding network ports.
+    let startup_profile = opts
+        .profile
+        .as_deref()
+        .and_then(lattice_storage::find_builtin_profile);
+    if let Some(ref prof) = startup_profile {
+        if prof.name == "lockdown" {
+            opts.transport = DaemonTransport::TuiOnly;
+        }
+        if prof.mtls_required && opts.transport != DaemonTransport::TuiOnly {
+            opts.mtls.enabled = true;
+            opts.mtls.required = true;
+        }
+        if !prof.allow_public_derp
+            && opts.transport == DaemonTransport::Tailcat
+            && opts
+                .derp_mode
+                .as_deref()
+                .map(|m| m.eq_ignore_ascii_case("public"))
+                .unwrap_or(true)
+        {
+            opts.derp_mode = Some("private".to_string());
+        }
+    }
+
     // Validate port up-front BEFORE opening sockets when a network transport is enabled.
     let validated_port = match opts.transport {
         DaemonTransport::Tailcat | DaemonTransport::Ssh => {
@@ -1359,6 +1414,28 @@ pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std
         let loaded = daemon.register_starter_bundles();
         if !loaded.is_empty() {
             println!("loaded starter bundles: {}", loaded.join(", "));
+        }
+    }
+    if let Some(ref prof_name) = opts.profile {
+        let apply_res = {
+            let st = daemon.state.store.lock().unwrap();
+            st.apply_security_profile(prof_name)
+        };
+        match apply_res {
+            Ok((prof, _)) => {
+                let _ = lattice_storage::append_audit_event(
+                    lattice_storage::AuditSeverity::Info,
+                    "profile.applied_startup",
+                    "daemon",
+                    None,
+                    None,
+                    "local",
+                    "ok",
+                    Some(&format!("applied security profile '{}'", prof.name)),
+                );
+                println!("applied security profile: {} ({})", prof.name, prof.scenario);
+            }
+            Err(e) => return Err(e.into()),
         }
     }
     let effective_harness = opts.orchestrator_harness.unwrap_or_else(|| {
@@ -1433,6 +1510,21 @@ pub async fn run_daemon_foreground(opts: StartOptions) -> Result<(), Box<dyn std
             }
             if let Some(ref psk) = opts.tailcat_preshared_key {
                 cmd.env("LATTICE_TAILCAT_PSK", psk);
+            }
+            cmd.arg("--pair-window").arg(&opts.pair_window);
+            if opts.allow_multi_pair {
+                cmd.arg("--allow-multi-pair");
+            }
+            cmd.arg("--max-remote-controllers")
+                .arg(opts.max_remote_controllers.to_string());
+            if let Some(ref dm) = opts.derp_mode {
+                cmd.env("LATTICE_TAILCAT_DERP_MODE", dm);
+            }
+            if let Some(ref ds) = opts.derp_server {
+                cmd.env("LATTICE_TAILCAT_DERP_SERVER", ds);
+            }
+            if let Some(ref ttl) = opts.remote_ttl {
+                cmd.arg("--ttl").arg(ttl);
             }
             match cmd.spawn() {
                 Ok(mut child) => {
@@ -2306,12 +2398,38 @@ async fn dispatch(
                 .or_else(|| params.get("seat_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let lines = params
-                .get("lines")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::read_pane(&data, &state.pty, target, lines) {
+            let opts = session::PaneReadOpts {
+                source: params
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto")
+                    .to_string(),
+                format: params
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("text")
+                    .to_string(),
+                lines: params
+                    .get("lines")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+                offset: params
+                    .get("offset")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+                all: params
+                    .get("all")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                harvest_alt_screen: params
+                    .get("harvest_alt_screen")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            let store_guard = state.store.lock().unwrap();
+            let data = store_guard.data_dir().to_path_buf();
+            match session::read_pane_with_opts(&data, &state.pty, Some(&*store_guard), target, opts)
+            {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -3899,6 +4017,7 @@ async fn dispatch(
                 rows: rows.max(12),
                 env: env_map,
                 env_remove: pty_cmd.env_remove,
+                sandbox: None,
             };
             match tokio::task::spawn_blocking(move || pty.spawn(spec)).await {
                 Ok(Ok(pid)) => jsonrpc_ok(
@@ -3959,6 +4078,7 @@ async fn dispatch(
                 rows: 30,
                 env: shell_env,
                 env_remove: Vec::new(),
+                sandbox: None,
             };
             match tokio::task::spawn_blocking(move || pty.spawn(spec)).await {
                 Ok(Ok(pid)) => jsonrpc_ok(id, json!({ "seat_id": seat_id, "pid": pid, "attached_ready": true })),
@@ -9839,6 +9959,250 @@ async fn dispatch(
                 Err((code, msg, data)) => jsonrpc_err(id, code, msg, data),
             }
         }
+        (ClientRole::Control, "profile.list") => {
+            let st = state.store.lock().unwrap();
+            let active = st.active_security_profile_name();
+            let live_policy = st.get_mesh_policy().unwrap_or_default();
+            let profiles = st.list_security_profiles();
+            let items: Vec<Value> = profiles
+                .iter()
+                .map(|p| {
+                    let drift = lattice_storage::profile_policy_drift(p, &live_policy);
+                    json!({
+                        "name": p.name,
+                        "scenario": p.scenario,
+                        "description": p.description,
+                        "builtin": p.builtin,
+                        "active": p.name == active,
+                        "allow_public_derp": p.allow_public_derp,
+                        "mtls_required": p.mtls_required,
+                        "strict_localhost_auth": p.strict_localhost_auth,
+                        "require_signed_release": p.require_signed_release,
+                        "sandbox_mode": p.sandbox_mode.as_str(),
+                        "pair_once_default": p.pair_once_default,
+                        "pair_window_secs": p.pair_window_secs,
+                        "max_active_controllers": p.max_active_controllers,
+                        "default_remote_ttl_secs": p.default_remote_ttl_secs,
+                        "enabled_toggles": p.mesh_policy.enabled_count(),
+                        "total_toggles": MeshRbacPolicy::total_count(),
+                        "system_remote_upgrade": p.mesh_policy.system_remote_upgrade,
+                        "drift_count": if p.name == active { drift.len() } else { 0 },
+                    })
+                })
+                .collect();
+            jsonrpc_ok(
+                id,
+                json!({
+                    "active_profile": active,
+                    "profiles": items,
+                }),
+            )
+        }
+        (ClientRole::Control, "profile.get") => {
+            let st = state.store.lock().unwrap();
+            let active = st.active_security_profile_name();
+            let target_name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&active)
+                .to_string();
+            let live_policy = st.get_mesh_policy().unwrap_or_default();
+            match st.get_security_profile(&target_name) {
+                Some(prof) => {
+                    let drift = lattice_storage::profile_policy_drift(&prof, &live_policy);
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "active": prof.name == active,
+                            "profile": prof,
+                            "drift": drift,
+                        }),
+                    )
+                }
+                None => jsonrpc_err(
+                    id,
+                    ERR_NOT_FOUND,
+                    format!("security profile '{target_name}' not found"),
+                    None,
+                ),
+            }
+        }
+        (ClientRole::Control, "profile.apply") => {
+            let is_local_cli = !is_remote_mesh
+                && is_local_cli_control(
+                    matches!(role, ClientRole::Control),
+                    auth_role,
+                    client_name,
+                    provenance,
+                );
+            if !is_local_cli {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "Security profiles can only be applied locally via the Lattice CLI (`lattice profile apply <name>`).",
+                    Some(json!({ "policy_key": "policy_remote_update" })),
+                );
+            }
+            let Some(name) = params.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "profile.apply requires { name }", None);
+            };
+            let st = state.store.lock().unwrap();
+            match st.apply_security_profile(name) {
+                Ok((prof, policy)) => {
+                    let _ = lattice_storage::append_audit_event(
+                        lattice_storage::AuditSeverity::Info,
+                        "profile.applied",
+                        "cli",
+                        None,
+                        None,
+                        "local",
+                        "ok",
+                        Some(&format!("applied profile '{}'", prof.name)),
+                    );
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "applied": prof.name,
+                            "profile": prof,
+                            "policy": policy_get_payload(&st, &policy),
+                        }),
+                    )
+                }
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control, "profile.save") => {
+            let is_local_cli = !is_remote_mesh
+                && is_local_cli_control(
+                    matches!(role, ClientRole::Control),
+                    auth_role,
+                    client_name,
+                    provenance,
+                );
+            if !is_local_cli {
+                return jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, "profile.save is local CLI only", None);
+            }
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "profile.save requires { name }", None);
+            };
+            let desc = params.get("description").and_then(|v| v.as_str());
+            let st = state.store.lock().unwrap();
+            match st.save_custom_security_profile(name, desc) {
+                Ok(prof) => jsonrpc_ok(id, json!({ "saved": true, "profile": prof })),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control, "profile.delete") => {
+            let is_local_cli = !is_remote_mesh
+                && is_local_cli_control(
+                    matches!(role, ClientRole::Control),
+                    auth_role,
+                    client_name,
+                    provenance,
+                );
+            if !is_local_cli {
+                return jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, "profile.delete is local CLI only", None);
+            }
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "profile.delete requires { name }", None);
+            };
+            let st = state.store.lock().unwrap();
+            match st.delete_custom_security_profile(name) {
+                Ok(deleted) => jsonrpc_ok(id, json!({ "deleted": deleted, "name": name })),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control, "security.lockdown") => {
+            let is_local_cli = !is_remote_mesh
+                && is_local_cli_control(
+                    matches!(role, ClientRole::Control),
+                    auth_role,
+                    client_name,
+                    provenance,
+                );
+            if !is_local_cli {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "security.lockdown can only be executed locally via `lattice lockdown`",
+                    None,
+                );
+            }
+            let reason = params
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("operator invoked lattice lockdown");
+            let st = state.store.lock().unwrap();
+            match st.apply_security_profile("lockdown") {
+                Ok((prof, policy)) => {
+                    let audit_entry = lattice_storage::append_audit_event(
+                        lattice_storage::AuditSeverity::Critical,
+                        "security.lockdown",
+                        "cli",
+                        None,
+                        None,
+                        "local",
+                        "ok",
+                        Some(reason),
+                    )
+                    .ok();
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "locked_down": true,
+                            "active_profile": prof.name,
+                            "enabled_toggles": policy.enabled_count(),
+                            "audit_seq": audit_entry.map(|e| e.seq),
+                        }),
+                    )
+                }
+                Err(e) => jsonrpc_err(id, -32603, e, None),
+            }
+        }
+        (ClientRole::Control, "audit.tail") => {
+            if is_remote_mesh {
+                return jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, "audit.tail is local-only", None);
+            }
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, 500) as usize)
+                .unwrap_or(50);
+            let min_sev = params
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "info" => Some(lattice_storage::AuditSeverity::Info),
+                    "warn" | "warning" => Some(lattice_storage::AuditSeverity::Warn),
+                    "critical" | "crit" => Some(lattice_storage::AuditSeverity::Critical),
+                    _ => None,
+                });
+            let prefix = params.get("event").and_then(|v| v.as_str());
+            match lattice_storage::read_audit_tail(
+                &lattice_storage::default_audit_log_path(),
+                limit,
+                min_sev,
+                prefix,
+            ) {
+                Ok(entries) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "path": lattice_storage::default_audit_log_path().display().to_string(),
+                        "entries": entries,
+                    }),
+                ),
+                Err(e) => jsonrpc_err(id, -32603, e, None),
+            }
+        }
+        (ClientRole::Control, "audit.verify") => {
+            if is_remote_mesh {
+                return jsonrpc_err(id, ERR_FORBIDDEN_SCOPE, "audit.verify is local-only", None);
+            }
+            let report = lattice_storage::verify_audit_chain(&lattice_storage::default_audit_log_path());
+            jsonrpc_ok(id, serde_json::to_value(report).unwrap_or_default())
+        }
         (ClientRole::Control, "policy.overview") => {
             if is_remote_mesh {
                 return jsonrpc_err(
@@ -15708,5 +16072,55 @@ loops:
         drop(adapter_p1);
         drop(cli);
         daemon.shutdown().await;
+    }
+
+    #[test]
+    fn effective_mtls_defaults_to_fail_shut_until_required_turned_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Storage::open(&tmp.path().join("state")).unwrap();
+
+        // 1. mTLS off -> enabled=false, required=false
+        let off = resolve_effective_mtls_options(&store, &DaemonMtlsOptions::default());
+        assert!(!off.enabled);
+        assert!(!off.required);
+
+        // 2. Enabling mTLS via CLI --mtls (without --mtls-allow-fallback) -> FAIL-SHUT (required=true)
+        let cli_on = resolve_effective_mtls_options(
+            &store,
+            &DaemonMtlsOptions {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        assert!(cli_on.enabled);
+        assert!(cli_on.required, "mTLS ON must default to fail-shut");
+
+        // 3. Enabling mTLS via persisted settings without mtls_required -> FAIL-SHUT (required=true)
+        store
+            .save_settings(&json!({ "mtls_enabled": true }))
+            .unwrap();
+        let saved_on = resolve_effective_mtls_options(&store, &DaemonMtlsOptions::default());
+        assert!(saved_on.enabled);
+        assert!(saved_on.required, "persisted mtls_enabled=true must default to fail-shut");
+
+        // 4. Explicitly setting mtls_required=false -> permits fallback (required=false)
+        store
+            .save_settings(&json!({ "mtls_enabled": true, "mtls_required": false }))
+            .unwrap();
+        let saved_opt = resolve_effective_mtls_options(&store, &DaemonMtlsOptions::default());
+        assert!(saved_opt.enabled);
+        assert!(!saved_opt.required, "explicit mtls_required=false turns fail-shut off");
+
+        // 5. CLI --mtls-allow-fallback explicitly turns fail-shut off
+        let cli_fb = resolve_effective_mtls_options(
+            &store,
+            &DaemonMtlsOptions {
+                enabled: true,
+                allow_fallback: true,
+                ..Default::default()
+            },
+        );
+        assert!(cli_fb.enabled);
+        assert!(!cli_fb.required);
     }
 }

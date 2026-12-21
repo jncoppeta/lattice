@@ -1,0 +1,19 @@
+[package]
+name = "lattice-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-CVE container-free native OS sandboxing for Lattice agents (Linux bwrap + Landlock + seccomp-bpf, macOS Seatbelt)."
+
+[dependencies]
+lattice-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

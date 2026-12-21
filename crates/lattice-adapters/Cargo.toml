@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 lattice-core.workspace = true
 lattice-pty.workspace = true
+lattice-sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

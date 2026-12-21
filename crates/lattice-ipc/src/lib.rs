@@ -1,3 +1,4 @@
+pub mod pairing;
 pub mod pqc;
 pub mod tls;
 pub mod x509;

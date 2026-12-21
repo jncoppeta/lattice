@@ -169,6 +169,7 @@
 	let visibleRef = $derived(visible);
 	let focusedRef = $derived(focused);
 	let syncRendererFn: ((rebuildAtlas?: boolean) => void) | null = null;
+	let ensureSocketFn: (() => void) | null = null;
 	let setFontFamilyFn: ((family: string) => void) | null = null;
 	let setScrollbackFn: ((lines: number) => void) | null = null;
 	let setWheelSpeedFn: ((speed: number) => void) | null = null;
@@ -967,10 +968,17 @@
 						/* ignore malformed frame */
 					}
 				},
-				onClose: ({ permanent }) => {
+				onClose: ({ code, permanent }) => {
 					if (disposed) return;
 					connected = false;
 					if (permanent) {
+						// Only treat 4004 as a genuinely ended shell when the host is reachable;
+						// if a remote machine is offline/reconnecting, let it re-attach automatically on recovery!
+						if (code === 4004 && remoteWsBlocked) {
+							wsClient?.dispose();
+							wsClient = null;
+							return;
+						}
 						paneEnded = true;
 						heldDraft = '';
 						scheduleAutoRespawn();
@@ -1571,6 +1579,12 @@
 				if (term && !term.options.cursorBlink) {
 					term.options.cursorBlink = true;
 				}
+				// If WS was torn down while away/offline (e.g. after 2h sleep or machine reconnect), re-attach cleanly!
+				if (!wsClient && !paneEnded && !remoteWsBlocked && lattice.hasPane(pane.id)) {
+					connectSocket();
+				} else if (wsClient && !wsClient.isOpen && !remoteWsBlocked) {
+					wsClient.wake(true);
+				}
 				// Immediately clear observing mode synchronously ONCE so the very first keystroke is never dropped
 				if (wsClient?.isOpen && lastObservingSent !== false) {
 					const c = lastSentSize.cols || term?.cols || 120;
@@ -1585,11 +1599,19 @@
 			const onPageShow = (ev: PageTransitionEvent) => {
 				// Only force full resync on actual bfcache restore (`ev.persisted === true`), not initial pageshow!
 				if (ev.persisted && document.visibilityState === 'visible' && visibleRef) {
+					if (!wsClient && !paneEnded && !remoteWsBlocked && lattice.hasPane(pane.id)) {
+						connectSocket();
+					}
 					requestAnimationFrame(() => recoverVisibleSurface(true));
 				}
 			};
 			const onWindowFocus = () => {
 				if (disposed || !term || !isEffectivelyVisible()) return;
+				if (!wsClient && !paneEnded && !remoteWsBlocked && lattice.hasPane(pane.id)) {
+					connectSocket();
+				} else if (wsClient && !wsClient.isOpen && !remoteWsBlocked) {
+					wsClient.wake(true);
+				}
 				if (wsClient?.isOpen && lastObservingSent !== false) {
 					const grid = measureProposedGrid(host.clientWidth, host.clientHeight);
 					const c = grid?.cols || lastSentSize.cols || term.cols;
@@ -1736,6 +1758,14 @@
 					scheduleFitDebounced(60);
 				}
 			});
+			ensureSocketFn = () => {
+				if (disposed || paneEnded || remoteWsBlocked || !lattice.hasPane(pane.id)) return;
+				if (!wsClient) {
+					connectSocket();
+				} else if (!wsClient.isOpen) {
+					wsClient.wake(true);
+				}
+			};
 			connectSocket();
 			if (visibleRef && focused && !lattice.isMobile) term.focus();
 
@@ -1749,6 +1779,7 @@
 				outputCoalescer = null;
 				disposeWebgl();
 				syncRendererFn = null;
+				ensureSocketFn = null;
 				setFontFamilyFn = null;
 				setScrollbackFn = null;
 				setWheelSpeedFn = null;
@@ -1819,6 +1850,19 @@
 				(paneComputer.wsOk === false || paneComputer.status === 'degraded' || paneComputer.status === 'offline')
 		)
 	);
+
+	// Auto-reattach remote PTY WebSocket the instant its host recovers (or when a dormant pane becomes visible).
+	let prevRemoteWsBlocked = false;
+	$effect(() => {
+		const blocked = remoteWsBlocked;
+		const recovered = prevRemoteWsBlocked && !blocked;
+		prevRemoteWsBlocked = blocked;
+		if (recovered && !paneEnded && lattice.hasPane(pane.id)) {
+			ensureSocketFn?.();
+		} else if (!blocked && visible && !paneEnded && lattice.hasPane(pane.id)) {
+			ensureSocketFn?.();
+		}
+	});
 
 	function clearAutoRespawnTimer() {
 		if (autoRespawnTimer) {

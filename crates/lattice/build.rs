@@ -35,26 +35,29 @@ fn main() {
         }
     }
 
+    // Native pure-Rust `crates/lattice-host` is now linked directly inside `lattice`!
+    // Only embed a legacy Bun-compiled `web/server.mjs` host when explicitly requested via
+    // `LATTICE_HOST_BIN=...` or `LATTICE_EMBED_HOST=1`.
     let bytes = if let Some(prebuilt) = env::var_os("LATTICE_HOST_BIN").filter(|v| !v.is_empty()) {
         match fs::read(&prebuilt) {
             Ok(b) => b,
             Err(e) => {
                 println!(
-                    "cargo:warning=LATTICE_HOST_BIN={} unreadable ({e}); building without an embedded host",
+                    "cargo:warning=LATTICE_HOST_BIN={} unreadable ({e}); using built-in pure-Rust lattice-host",
                     PathBuf::from(&prebuilt).display()
                 );
                 Vec::new()
             }
         }
-    } else if env::var("LATTICE_EMBED_HOST").as_deref() == Ok("0") {
-        Vec::new()
-    } else {
+    } else if env::var("LATTICE_EMBED_HOST").as_deref() == Ok("1") {
         compile_with_bun(&web_dir, &out_bin).unwrap_or_else(|why| {
             println!(
-                "cargo:warning=lattice: no embedded host runtime ({why}). `lattice tailcat serve` will need a `lattice-host` binary next to `lattice`. Install Bun (https://bun.sh) and rebuild to embed it."
+                "cargo:warning=lattice: LATTICE_EMBED_HOST=1 requested but Bun embed failed ({why}); using built-in pure-Rust lattice-host"
             );
             Vec::new()
         })
+    } else {
+        Vec::new()
     };
 
     fs::write(&out_bin, &bytes).expect("write embedded host");

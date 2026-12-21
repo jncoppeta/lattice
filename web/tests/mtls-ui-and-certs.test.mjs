@@ -15,6 +15,7 @@ import {
 	loadPeerTlsMaterial,
 	normalizeSha256Fingerprint,
 	removePeerCertBundle,
+	resolveMtlsPolicy,
 	storePeerCertBundle,
 	testMtlsHandshake,
 	validatePeerCertBundle
@@ -549,6 +550,7 @@ test('server.mjs HTTP API: live PATCH /api/machines/local mTLS toggle + cert upl
 		assert.equal(ssrfRes.status, 400)
 
 		// 6. Live-enable local mTLS + upload certs via PATCH /api/machines/local (no restart!)
+		// Fail-shut default: enabling mTLS defaults mtls_required=true!
 		const enableRes = await httpJsonRequest(`${baseUrl}/api/machines/local`, {
 			method: 'PATCH',
 			body: {
@@ -563,11 +565,29 @@ test('server.mjs HTTP API: live PATCH /api/machines/local mTLS toggle + cert upl
 		})
 		assert.equal(enableRes.status, 200)
 		assert.equal(enableRes.body.mtls, true)
+		assert.equal(enableRes.body.mtls_required, true, 'enabling local mTLS defaults to fail-shut')
+		assert.equal(enableRes.body.mtls_locked_by_host, false)
 		assert.equal(enableRes.body.mtls_port, mtlsPort)
 		assert.equal(enableRes.body.mtls_has_custom_certs, true)
 		assert.match(enableRes.body.mtls_cert_fingerprint, /^[0-9a-f]{64}$/)
 		assert.equal('key_pem' in enableRes.body, false)
 		assert.equal(fs.statSync(path.join(tlsDir, 'ui.key')).mode & 0o777, 0o600)
+
+		// 6b. Explicitly toggling mtls_required=false on local host is allowed when not locked by env
+		const relaxLocal = await httpJsonRequest(`${baseUrl}/api/machines/local`, {
+			method: 'PATCH',
+			body: { mtls_required: false }
+		})
+		assert.equal(relaxLocal.status, 200)
+		assert.equal(relaxLocal.body.mtls, true)
+		assert.equal(relaxLocal.body.mtls_required, false)
+
+		const strictLocal = await httpJsonRequest(`${baseUrl}/api/machines/local`, {
+			method: 'PATCH',
+			body: { mtls_required: true }
+		})
+		assert.equal(strictLocal.status, 200)
+		assert.equal(strictLocal.body.mtls_required, true)
 
 		// 7. Live Test mTLS connection against newly started local listener PASSES with TLS 1.3 + PQC!
 		const liveTest = await httpJsonRequest(`${baseUrl}/api/machines/local/test-mtls`, {
@@ -617,6 +637,7 @@ test('server.mjs HTTP API: live PATCH /api/machines/local mTLS toggle + cert upl
 		const peerId = addPeer.body.id
 		assert.ok(peerId)
 		assert.equal(addPeer.body.mtls, true)
+		assert.equal(addPeer.body.mtls_required, true, 'new mTLS peer defaults to fail-shut (mtls_required=true)')
 		assert.equal(addPeer.body.mtls_has_custom_certs, true)
 		assert.equal('mtls_certs' in addPeer.body, false)
 		assert.equal('key_pem' in addPeer.body, false)
@@ -656,6 +677,7 @@ test('server.mjs HTTP API: live PATCH /api/machines/local mTLS toggle + cert upl
 		})
 		assert.equal(disableRes.status, 200)
 		assert.equal(disableRes.body.mtls, false)
+		assert.equal(disableRes.body.mtls_required, false)
 
 		const afterOffTest = await httpJsonRequest(`${baseUrl}/api/machines/local/test-mtls`, {
 			method: 'POST',
@@ -674,16 +696,79 @@ test('server.mjs HTTP API: live PATCH /api/machines/local mTLS toggle + cert upl
 	}
 })
 
-test('Web UI components wire MtlsConnectionSection with toggle-gated uploads and test button', () => {
+test('resolveMtlsPolicy defaults required=true (fail-shut) whenever mTLS is ON unless explicitly opted out', () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-mtls-policy-'))
+	const prevMtls = process.env.LATTICE_MTLS
+	const prevReq = process.env.LATTICE_MTLS_REQUIRED
+	try {
+		const pki = generateTestBundleSet(tmp)
+		delete process.env.LATTICE_MTLS
+		delete process.env.LATTICE_MTLS_REQUIRED
+
+		// 1. Persisted mtls_enabled=true without mtls_required -> defaults required=true (fail-shut)
+		const polDefault = resolveMtlsPolicy({
+			networkSettings: { mtls_enabled: true, mtls_tls_dir: pki.dir }
+		})
+		assert.equal(polDefault.enabled, true)
+		assert.equal(polDefault.required, true)
+		assert.equal(polDefault.envLockedRequired, false)
+
+		// 2. Persisted mtls_enabled=true + mtls_required=false -> explicit fallback opt-in
+		const polOptOut = resolveMtlsPolicy({
+			networkSettings: { mtls_enabled: true, mtls_required: false, mtls_tls_dir: pki.dir }
+		})
+		assert.equal(polOptOut.enabled, true)
+		assert.equal(polOptOut.required, false)
+
+		// 3. Env LATTICE_MTLS=1 without LATTICE_MTLS_REQUIRED -> defaults required=true (fail-shut)
+		process.env.LATTICE_MTLS = '1'
+		const polEnvDefault = resolveMtlsPolicy({
+			networkSettings: { mtls_tls_dir: pki.dir }
+		})
+		assert.equal(polEnvDefault.enabled, true)
+		assert.equal(polEnvDefault.required, true)
+
+		// 4. Env LATTICE_MTLS=1 + LATTICE_MTLS_REQUIRED=0 -> explicit fallback opt-in
+		process.env.LATTICE_MTLS_REQUIRED = '0'
+		const polEnvOptOut = resolveMtlsPolicy({
+			networkSettings: { mtls_tls_dir: pki.dir }
+		})
+		assert.equal(polEnvOptOut.enabled, true)
+		assert.equal(polEnvOptOut.required, false)
+
+		// 5. Env LATTICE_MTLS_REQUIRED=1 -> locked by host policy
+		process.env.LATTICE_MTLS_REQUIRED = '1'
+		const polEnvLocked = resolveMtlsPolicy({
+			networkSettings: { mtls_tls_dir: pki.dir }
+		})
+		assert.equal(polEnvLocked.enabled, true)
+		assert.equal(polEnvLocked.required, true)
+		assert.equal(polEnvLocked.envLockedRequired, true)
+	} finally {
+		if (prevMtls === undefined) delete process.env.LATTICE_MTLS
+		else process.env.LATTICE_MTLS = prevMtls
+		if (prevReq === undefined) delete process.env.LATTICE_MTLS_REQUIRED
+		else process.env.LATTICE_MTLS_REQUIRED = prevReq
+		fs.rmSync(tmp, { recursive: true, force: true })
+	}
+})
+
+test('Web UI components wire MtlsConnectionSection with fail-shut toggle, uploads, and System menu Test mTLS button', () => {
 	const compDir = path.resolve(import.meta.dirname, '..', 'src', 'lib', 'components')
 	const mtlsComp = fs.readFileSync(path.join(compDir, 'MtlsConnectionSection.svelte'), 'utf8')
 	assert.match(mtlsComp, /data-mtls-toggle/)
+	assert.match(mtlsComp, /data-mtls-require-toggle/)
+	assert.match(mtlsComp, /data-mtls-fail-shut-note/)
 	assert.match(mtlsComp, /\{#if enabled\}[\s\S]*data-mtls-panel/)
 	assert.match(mtlsComp, /data-mtls-upload-ca/)
 	assert.match(mtlsComp, /data-mtls-upload-cert/)
 	assert.match(mtlsComp, /data-mtls-upload-key/)
 	assert.match(mtlsComp, /data-mtls-test-btn/)
 	assert.match(mtlsComp, /data-mtls-test-result/)
+
+	const settingsSrc = fs.readFileSync(path.join(compDir, 'SettingsModal.svelte'), 'utf8')
+	assert.match(settingsSrc, /data-settings-computer-test-mtls/)
+	assert.match(settingsSrc, /data-settings-mtls-test-result/)
 
 	for (const file of ['AddComputerModal.svelte', 'MachineModal.svelte', 'SettingsModal.svelte']) {
 		const src = fs.readFileSync(path.join(compDir, file), 'utf8')

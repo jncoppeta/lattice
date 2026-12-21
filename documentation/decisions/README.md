@@ -39,6 +39,9 @@ This directory stores Lattice's Architecture Decision Records following **MADR 4
 | [0021](./0021-optional-web-bridge.md) | Optional Same-UID Web Bridge and SSH Remote Attach | `accepted` | 2026-12-17 |
 | [0022](./0022-all-in-one-cli-host.md) | All-in-One CLI Host and Default Lattice Port 3478 | `accepted` | 2026-12-19 |
 | [0023](./0023-machine-qualified-pane-addresses.md) | Machine-Qualified Pane Addresses (`m:w:t:p`) and Hub Relay | `proposed` | 2026-12-19 |
+| [0024](./0024-security-profiles-single-controller-and-audit.md) | Security Permission Profiles, Single-Controller Exclusivity, Localhost Auth Hardening, mTLS Pairing, Private DERP, Signed Releases & Audit Logging | `accepted` | 2026-12-21 |
+| [0025](./0025-native-os-sandboxing-and-zero-cve-policy.md) | Zero-CVE Native OS Sandboxing Crate (`lattice-sandbox`) and Pure-Rust Transport Transition Strategy | `accepted` | 2026-12-21 |
+| [0026](./0026-pure-rust-tailcat-rewrite.md) | 100% Pure-Rust Tailcat Rewrite (Zero Go/CGO/gVisor) & Pure-Rust Headless Host | `accepted` | 2026-12-21 |
 
 ## How to Add or Supersede a Decision
 

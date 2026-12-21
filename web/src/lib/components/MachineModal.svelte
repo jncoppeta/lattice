@@ -19,6 +19,7 @@
 	import { updatesStore } from '$lib/state/updates.svelte';
 	import InfoPopover from './InfoPopover.svelte';
 	import MtlsConnectionSection from './MtlsConnectionSection.svelte';
+	import DerpConnectionSection from './DerpConnectionSection.svelte';
 
 	interface MachinePolicySummary {
 		online: boolean;
@@ -70,10 +71,62 @@
 	let editTarget = $state('');
 	let busyAction = $state(false);
 	let mtlsSaving = $state(false);
+	let derpSaving = $state(false);
+	let derpCustomEnabled = $state(false);
+	let derpCustomServer = $state('');
+	let derpTouched = $state(false);
 	let handshakeBusy = $state(false);
+
+	let savedDerpMode = $derived(
+		status?.derp_mode ?? lattice.managingComputer?.derpMode ?? null
+	);
+	let savedDerpServer = $derived(
+		status?.derp_server ?? lattice.managingComputer?.derpServer ?? ''
+	);
+	let savedDerpCustomEnabled = $derived(
+		savedDerpMode === 'private' || savedDerpMode === 'hybrid'
+	);
+	let derpDirty = $derived.by(() => {
+		const comp = lattice.managingComputer;
+		if (!comp || comp.isLocal || comp.mode !== 'tailcat') return false;
+		if (derpCustomEnabled !== savedDerpCustomEnabled) return true;
+		if (!derpCustomEnabled) return false;
+		if (derpCustomServer.trim() !== (savedDerpServer || '')) return true;
+		return false;
+	});
+
+	$effect(() => {
+		const comp = lattice.managingComputer;
+		if (!comp || comp.isLocal || comp.mode !== 'tailcat' || derpTouched) return;
+		derpCustomEnabled = savedDerpCustomEnabled;
+		derpCustomServer = savedDerpServer || '';
+	});
+
+	async function handleSaveDerp() {
+		const comp = lattice.managingComputer;
+		if (!comp || comp.isLocal || comp.mode !== 'tailcat' || derpSaving) return;
+		if (derpCustomEnabled && !derpCustomServer.trim()) {
+			lattice.showToast('Select or save a custom DERP server first');
+			return;
+		}
+		derpSaving = true;
+		try {
+			await lattice.updateComputerConnection(comp.id, {
+				derp_mode: derpCustomEnabled ? 'private' : 'public',
+				derp_server: derpCustomEnabled ? derpCustomServer.trim() : null
+			});
+			derpTouched = false;
+			await loadStatus(comp.id);
+		} catch (err) {
+			lattice.showToast(err instanceof Error ? err.message : 'Could not update DERP settings');
+		} finally {
+			derpSaving = false;
+		}
+	}
 	let handshakeError = $state('');
 
 	let mtlsEnabled = $state(false);
+	let mtlsRequired = $state(true);
 	let mtlsPort = $state('');
 	let mtlsServerName = $state('');
 	let mtlsFingerprint = $state('');
@@ -87,7 +140,14 @@
 		Boolean(status?.mtls ?? lattice.managingComputer?.mtls ?? false)
 	);
 	let savedMtlsRequired = $derived(
-		Boolean(status?.mtls_required ?? lattice.managingComputer?.mtlsRequired ?? false)
+		Boolean(
+			status?.mtls_required ??
+				lattice.managingComputer?.mtlsRequired ??
+				savedMtlsEnabled
+		)
+	);
+	let savedMtlsLockedByHost = $derived(
+		Boolean(status?.mtls_locked_by_host ?? lattice.managingComputer?.mtlsLockedByHost ?? false)
 	);
 	let savedMtlsFallbackActive = $derived(
 		Boolean(
@@ -134,6 +194,7 @@
 		const comp = lattice.managingComputer;
 		if (!comp) return false;
 		if (mtlsEnabled !== savedMtlsEnabled) return true;
+		if (mtlsEnabled && mtlsRequired !== savedMtlsRequired) return true;
 		if (mtlsUploadedCount > 0 || mtlsClearCerts) return true;
 		const savedPortStr = savedMtlsPort != null ? String(savedMtlsPort) : '';
 		if (mtlsPort.trim() !== savedPortStr) return true;
@@ -146,11 +207,13 @@
 
 	function syncMtlsDraftFromSource(src: {
 		mtls?: boolean;
+		mtls_required?: boolean;
 		mtls_port?: number | null;
 		mtls_server_name?: string | null;
 		mtls_fingerprint?: string | null;
 	}) {
 		mtlsEnabled = Boolean(src.mtls);
+		mtlsRequired = src.mtls ? src.mtls_required !== false : true;
 		mtlsPort = src.mtls_port != null ? String(src.mtls_port) : '';
 		mtlsServerName = src.mtls_server_name ?? '';
 		mtlsFingerprint = src.mtls_fingerprint ?? '';
@@ -277,6 +340,7 @@
 		handshakeError = '';
 		syncMtlsDraftFromSource({
 			mtls: comp.mtls,
+			mtls_required: comp.mtlsRequired,
 			mtls_port: comp.mtlsPort ?? null,
 			mtls_server_name: comp.mtlsServerName ?? null,
 			mtls_fingerprint: comp.mtlsFingerprint ?? null
@@ -289,12 +353,15 @@
 		const comp = lattice.managingComputer;
 		if (!comp) return;
 		mtlsTouched = true;
+		if (next) {
+			mtlsRequired = true;
+		}
 		// When turning OFF a machine that previously had mTLS enabled, persist immediately
 		// so the toggle behaves cleanly as a direct on/off control.
 		if (!next && savedMtlsEnabled) {
 			mtlsSaving = true;
 			try {
-				await lattice.updateComputerConnection(comp.id, { mtls: false });
+				await lattice.updateComputerConnection(comp.id, { mtls: false, mtls_required: false });
 				mtlsTouched = false;
 				await loadStatus(comp.id);
 			} catch (err) {
@@ -326,6 +393,7 @@
 		try {
 			const patch: Parameters<typeof lattice.updateComputerConnection>[1] = {
 				mtls: mtlsEnabled,
+				mtls_required: mtlsEnabled ? mtlsRequired : false,
 				mtls_port: parsedPort
 			};
 			if (!comp.isLocal) {
@@ -838,10 +906,56 @@
 					</div>
 				</div>
 
+				<!-- Per-machine custom DERP relay selector (Tailcat remote computers) -->
+				{#if !comp.isLocal && comp.mode === 'tailcat'}
+					<div class="flex flex-col gap-2">
+						<DerpConnectionSection
+							bind:enabled={derpCustomEnabled}
+							bind:derpServer={derpCustomServer}
+							disabled={derpSaving || busyAction}
+							onToggle={() => {
+								derpTouched = true;
+							}}
+						/>
+						{#if derpDirty}
+							<div class="flex items-center justify-end gap-2">
+								<button
+									type="button"
+									disabled={derpSaving}
+									onclick={() => {
+										derpCustomEnabled = savedDerpCustomEnabled;
+										derpCustomServer = savedDerpServer || '';
+										derpTouched = false;
+									}}
+									class="h-7 rounded border border-border-subtle px-2.5 text-xs text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-40"
+								>
+									Reset
+								</button>
+								<button
+									type="button"
+									disabled={derpSaving || (derpCustomEnabled && !derpCustomServer.trim())}
+									data-derp-save-btn
+									onclick={() => void handleSaveDerp()}
+									class="inline-flex h-7 items-center gap-1 rounded border border-border-strong bg-elevated px-3 text-xs font-medium text-ink hover:bg-hover disabled:opacity-40"
+								>
+									{#if derpSaving}
+										<Loader2 class="h-3 w-3 animate-spin" />
+										<span>Saving…</span>
+									{:else}
+										<Check class="h-3.5 w-3.5" />
+										<span>Save DERP</span>
+									{/if}
+								</button>
+							</div>
+						{/if}
+					</div>
+				{/if}
+
 				<!-- Per-machine / local host mTLS toggle, cert uploads & live handshake test -->
 				<div class="flex flex-col gap-2">
 					<MtlsConnectionSection
 						bind:enabled={mtlsEnabled}
+						bind:requireMtls={mtlsRequired}
 						bind:mtlsPort
 						bind:serverName={mtlsServerName}
 						bind:fingerprint={mtlsFingerprint}
@@ -857,8 +971,12 @@
 						machineId={comp.isLocal ? 'local' : comp.id}
 						isLocal={comp.isLocal}
 						required={savedMtlsRequired}
+						lockedByHost={savedMtlsLockedByHost}
 						disabled={busyAction || mtlsSaving}
 						onToggle={handleMtlsToggle}
+						onRequireToggle={() => {
+							mtlsTouched = true;
+						}}
 					/>
 					{#if mtlsEnabled && mtlsDirty}
 						<div class="flex items-center justify-end gap-2">
@@ -868,6 +986,7 @@
 								onclick={() =>
 									syncMtlsDraftFromSource({
 										mtls: savedMtlsEnabled,
+										mtls_required: savedMtlsRequired,
 										mtls_port: savedMtlsPort,
 										mtls_server_name: savedMtlsServerName,
 										mtls_fingerprint: savedMtlsFingerprint

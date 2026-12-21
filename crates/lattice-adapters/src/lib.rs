@@ -273,6 +273,8 @@ pub struct AdapterInvocation {
     pub activity: Option<ActivityTracker>,
     /// Fully resolved harness profile (provider + subscription/endpoint + model + native profile).
     pub resolved_harness: Option<ResolvedHarnessConfig>,
+    /// Optional native OS sandbox policy enforced on non-orchestrator worker launches (ADR-0016/0025).
+    pub sandbox: Option<lattice_sandbox::SandboxPolicy>,
 }
 
 /// Command specification returned by `build_interactive_pty_command` for launching
@@ -2328,6 +2330,11 @@ async fn run_codex(
             rows: 32,
             env: env_set,
             env_remove,
+            sandbox: if inv.is_orchestrator {
+                None
+            } else {
+                inv.sandbox.clone()
+            },
         };
         tokio::task::spawn_blocking(move || pty_clone.spawn(spec))
             .await
@@ -2488,6 +2495,70 @@ async fn run_codex(
     })
 }
 
+/// Builds a `tokio::process::Command` wrapped in `lattice-sandbox` when `inv.sandbox` is active
+/// (and `!inv.is_orchestrator`). On Linux, attaches a `pre_exec` hook applying the audited
+/// `seccomp-bpf` anti-escape filter (and direct Landlock LSM if `bwrap` was unavailable).
+fn build_sandboxed_tokio_command(
+    inv: &AdapterInvocation,
+    program: &Path,
+    args: &[std::ffi::OsString],
+) -> Result<Command, AdapterError> {
+    let pol_opt = if inv.is_orchestrator {
+        None
+    } else {
+        inv.sandbox.as_ref().filter(|p| p.mode != lattice_sandbox::SandboxMode::Off)
+    };
+
+    let (cmd_prog, cmd_args, apply_seccomp, fallback_landlock_policy) = if let Some(pol) = pol_opt {
+        let wrapped = lattice_sandbox::wrap_command(pol, program, args).map_err(|e| {
+            AdapterError::ExecutionFailed {
+                code: None,
+                message: format!("OS sandbox failed closed: {e}"),
+            }
+        })?;
+        let fallback_ll = if !wrapped.enforced {
+            Some(pol.clone())
+        } else {
+            None
+        };
+        (wrapped.program, wrapped.args, true, fallback_ll)
+    } else {
+        (program.to_path_buf(), args.to_vec(), false, None)
+    };
+
+    let mut cmd = Command::new(&cmd_prog);
+    cmd.args(&cmd_args);
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    if apply_seccomp || fallback_landlock_policy.is_some() {
+        let ll_pol = fallback_landlock_policy;
+        let strict = pol_opt.is_some_and(|p| p.mode == lattice_sandbox::SandboxMode::Strict);
+        unsafe {
+            cmd.pre_exec(move || {
+                if let Some(ref pol) = ll_pol
+                    && let Err(e) = lattice_sandbox::apply_landlock_self(pol)
+                    && strict
+                {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e));
+                }
+                if apply_seccomp
+                    && let Err(e) = lattice_sandbox::apply_seccomp_anti_escape_filter()
+                    && strict
+                {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (apply_seccomp, fallback_landlock_policy);
+    }
+
+    Ok(cmd)
+}
+
 /// Built-in OpenCode adapter (`opencode v2.0.21` — Spike C verified, with live tool-call activity
 /// and endpoint/provider routing).
 async fn run_opencode(
@@ -2497,7 +2568,44 @@ async fn run_opencode(
 ) -> Result<AdapterTurnResult, AdapterError> {
     let t0 = Instant::now();
     let opencode_bin = resolve_harness_program_path("opencode");
-    let mut cmd = Command::new(&opencode_bin);
+    let mut oc_args: Vec<std::ffi::OsString> = vec![
+        "run".into(),
+        "--standalone".into(),
+        "--format".into(),
+        "json".into(),
+    ];
+    if let Some(sid) = inv
+        .resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_cli_value(s))
+    {
+        oc_args.push("--session".into());
+        oc_args.push(sid.into());
+    }
+    if let Some(mut m) = effective_model(inv.model.as_deref(), resolved) {
+        if let Some(effort) = inv
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| *e != "default" && is_safe_cli_value(e))
+            && !m.contains('#')
+        {
+            m.push('#');
+            m.push_str(effort);
+        }
+        oc_args.push("--model".into());
+        oc_args.push(m.into());
+    }
+    for a in &resolved.extra_args {
+        if !a.is_empty() && a.as_str() != "--" && !a.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            oc_args.push(a.into());
+        }
+    }
+    oc_args.push("--".into());
+    oc_args.push(inv.prompt.clone().into());
+
+    let mut cmd = build_sandboxed_tokio_command(inv, &opencode_bin, &oc_args)?;
     for s in SENSITIVE_DAEMON_ENV_VARS {
         cmd.env_remove(s);
     }
@@ -2518,35 +2626,6 @@ async fn run_opencode(
         cmd.env(k, v);
     }
     cmd.current_dir(&inv.cwd);
-    cmd.args(["run", "--standalone", "--format", "json"]);
-    if let Some(sid) = inv
-        .resume_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| is_safe_cli_value(s))
-    {
-        cmd.args(["--session", sid]);
-    }
-    if let Some(mut m) = effective_model(inv.model.as_deref(), resolved) {
-        if let Some(effort) = inv
-            .reasoning_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|e| *e != "default" && is_safe_cli_value(e))
-            && !m.contains('#')
-        {
-            m.push('#');
-            m.push_str(effort);
-        }
-        cmd.args(["--model", &m]);
-    }
-    for a in &resolved.extra_args {
-        if !a.is_empty() && a.as_str() != "--" && !a.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            cmd.arg(a);
-        }
-    }
-    cmd.arg("--");
-    cmd.arg(&inv.prompt);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2715,7 +2794,78 @@ async fn run_generic_cli_harness(
     let t0 = Instant::now();
     let bin = resolved.provider.as_str();
     let bin_path = resolve_harness_program_path(bin);
-    let mut cmd = Command::new(&bin_path);
+
+    let effort_val = inv
+        .reasoning_effort
+        .as_deref()
+        .or(resolved.reasoning_effort.as_deref())
+        .map(str::trim)
+        .filter(|e| *e != "default" && is_safe_cli_value(e));
+    let safe_resume_id = inv
+        .resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_cli_value(s));
+    let safe_extra_args: Vec<&String> = resolved
+        .extra_args
+        .iter()
+        .filter(|a| !a.is_empty() && a.as_str() != "--" && !a.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .collect();
+
+    let expects_json = matches!(bin, "claude" | "agy" | "grok" | "cursor-agent");
+    let mut cli_args: Vec<std::ffi::OsString> = Vec::new();
+    match bin {
+        "claude" | "agy" => {
+            cli_args.extend(["-p".into(), "--output-format".into(), "json".into()]);
+            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
+                cli_args.push("--dangerously-skip-permissions".into());
+            }
+            if let Some(sid) = safe_resume_id {
+                cli_args.extend(["--resume".into(), sid.into()]);
+            }
+            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
+                cli_args.extend(["--model".into(), m.into()]);
+            }
+            if let Some(e) = effort_val {
+                cli_args.extend(["--effort".into(), e.into()]);
+            }
+            for a in &safe_extra_args {
+                cli_args.push((*a).into());
+            }
+            cli_args.extend(["--".into(), inv.prompt.clone().into()]);
+        }
+        "grok" | "cursor-agent" => {
+            cli_args.extend(["--output-format".into(), "json".into()]);
+            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
+                cli_args.push("--always-approve".into());
+            }
+            cli_args.extend(["--cwd".into(), inv.cwd.as_os_str().to_os_string()]);
+            if let Some(sid) = safe_resume_id {
+                cli_args.extend(["--resume".into(), sid.into()]);
+            }
+            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
+                cli_args.extend(["--model".into(), m.into()]);
+            }
+            if let Some(e) = effort_val {
+                cli_args.extend(["--reasoning-effort".into(), e.into()]);
+            }
+            for a in &safe_extra_args {
+                cli_args.push((*a).into());
+            }
+            cli_args.extend(["-p".into(), inv.prompt.clone().into()]);
+        }
+        _ => {
+            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
+                cli_args.extend(["--model".into(), m.into()]);
+            }
+            for a in &safe_extra_args {
+                cli_args.push((*a).into());
+            }
+            cli_args.extend(["--".into(), inv.prompt.clone().into()]);
+        }
+    }
+
+    let mut cmd = build_sandboxed_tokio_command(inv, &bin_path, &cli_args)?;
     for s in SENSITIVE_DAEMON_ENV_VARS {
         cmd.env_remove(s);
     }
@@ -2736,94 +2886,6 @@ async fn run_generic_cli_harness(
         cmd.env(k, v);
     }
     cmd.current_dir(&inv.cwd);
-
-    let effort_val = inv
-        .reasoning_effort
-        .as_deref()
-        .or(resolved.reasoning_effort.as_deref())
-        .map(str::trim)
-        .filter(|e| *e != "default" && is_safe_cli_value(e));
-    let safe_resume_id = inv
-        .resume_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| is_safe_cli_value(s));
-    let safe_extra_args: Vec<&String> = resolved
-        .extra_args
-        .iter()
-        .filter(|a| !a.is_empty() && a.as_str() != "--" && !a.bytes().any(|b| b < 0x20 || b == 0x7f))
-        .collect();
-
-    let expects_json = matches!(bin, "claude" | "agy" | "grok" | "cursor-agent");
-    match bin {
-        "claude" => {
-            cmd.args(["-p", "--output-format", "json"]);
-            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
-                cmd.arg("--dangerously-skip-permissions");
-            }
-            if let Some(sid) = safe_resume_id {
-                cmd.args(["--resume", sid]);
-            }
-            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
-                cmd.args(["--model", &m]);
-            }
-            if let Some(e) = effort_val {
-                cmd.args(["--effort", e]);
-            }
-            for a in &safe_extra_args {
-                cmd.arg(a);
-            }
-            cmd.arg("--").arg(&inv.prompt);
-        }
-        "agy" => {
-            cmd.args(["-p", "--output-format", "json"]);
-            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
-                cmd.arg("--dangerously-skip-permissions");
-            }
-            if let Some(sid) = safe_resume_id {
-                cmd.args(["--resume", sid]);
-            }
-            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
-                cmd.args(["--model", &m]);
-            }
-            if let Some(e) = effort_val {
-                cmd.args(["--effort", e]);
-            }
-            for a in &safe_extra_args {
-                cmd.arg(a);
-            }
-            cmd.arg("--").arg(&inv.prompt);
-        }
-        "grok" | "cursor-agent" => {
-            cmd.args(["--output-format", "json"]);
-            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
-                cmd.arg("--always-approve");
-            }
-            cmd.arg("--cwd").arg(&inv.cwd);
-            if let Some(sid) = safe_resume_id {
-                cmd.args(["--resume", sid]);
-            }
-            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
-                cmd.args(["--model", &m]);
-            }
-            if let Some(e) = effort_val {
-                cmd.args(["--reasoning-effort", e]);
-            }
-            for a in &safe_extra_args {
-                cmd.arg(a);
-            }
-            cmd.args(["-p", &inv.prompt]);
-        }
-        _ => {
-            if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
-                cmd.args(["--model", &m]);
-            }
-            for a in &safe_extra_args {
-                cmd.arg(a);
-            }
-            cmd.arg("--").arg(&inv.prompt);
-        }
-    }
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())

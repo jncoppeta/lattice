@@ -262,6 +262,14 @@ export function onHostTailcatWake() {
 		reconnectTimer = null
 	}
 	reconnectAttempts = 0
+	if (activeChild && !activeChild.killed && activeChild.exitCode === null) {
+		try {
+			activeChild.kill('SIGUSR1')
+		} catch {
+			/* ignore */
+		}
+		return
+	}
 	if (!activeChild && (state.address || hasSavedKey())) {
 		void establishHostTailcat({
 			targetPort: lastTargetPort,
@@ -273,7 +281,14 @@ export function onHostTailcatWake() {
 	}
 }
 
-export async function establishHostTailcat({ targetPort = DEFAULT_PORT, mtlsPort = null, regenerate = false } = {}) {
+export async function establishHostTailcat({
+	targetPort = DEFAULT_PORT,
+	mtlsPort = null,
+	regenerate = false,
+	derpMode = null,
+	derpServer = null,
+	ttl = null
+} = {}) {
 	if (connectingPromise && !regenerate) {
 		return connectingPromise
 	}
@@ -321,6 +336,24 @@ export async function establishHostTailcat({ targetPort = DEFAULT_PORT, mtlsPort
 				String(portNum)
 			]
 			if (regenerate) args.push('--regenerate')
+			if (derpMode && typeof derpMode === 'string') {
+				const dm = derpMode.trim().toLowerCase()
+				if (['public', 'private', 'hybrid', 'off'].includes(dm)) {
+					args.push('--derp-mode', dm)
+				}
+			}
+			if (derpServer && typeof derpServer === 'string') {
+				const ds = derpServer.trim()
+				if (/^[A-Za-z0-9._-]{1,64}$/.test(ds) && !ds.startsWith('-')) {
+					args.push('--derp-server', ds)
+				}
+			}
+			if (ttl && typeof ttl === 'string') {
+				const t = ttl.trim()
+				if (/^[0-9]{1,8}[smhd]?$/i.test(t)) {
+					args.push('--ttl', t)
+				}
+			}
 
 			const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: withMacOsPathEnv(process.env) })
 			activeChild = child

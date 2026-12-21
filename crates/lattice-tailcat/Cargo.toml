@@ -4,6 +4,23 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "100% pure-Rust Tailcat WireGuard (Noise_IKpsk2) + DERP v2 + smoltcp userspace IPv6/TCP transport (zero Go, zero CGO, zero gVisor)."
 
 [dependencies]
+blake2.workspace = true
+lattice-core.workspace = true
+lattice-sandbox.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+smoltcp.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

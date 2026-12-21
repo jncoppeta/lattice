@@ -223,12 +223,12 @@ function timingSafeTokenEqual(a, b) {
  * Downstream side of the relay: an upstream hub long-polls this host and receives
  * the requests this host wants routed through it.
  */
-export function createRelayEndpoint({ now = () => Date.now(), peerTtlMs = 75_000 } = {}) {
+export function createRelayEndpoint({ now = () => Date.now(), peerTtlMs = 75_000, maxUpstreams = 32 } = {}) {
 	/** @type {Map<string, { hub: any, peers: any[], lastSeen: number, queue: any[], waiter: null | ((reqs: any[]) => void), owner: string | null, sessionToken: string | null }>} */
 	const upstreams = new Map()
 	/** @type {Map<string, { resolve: Function, reject: Function, timer: any, hubId: string, owner: string | null, sessionToken: string | null }>} */
 	const pending = new Map()
-	const MAX_UPSTREAMS = 32
+	const MAX_UPSTREAMS = Math.max(1, Math.min(32, Number(maxUpstreams) || 32))
 	const MAX_PEERS_PER_HUB = 64
 	const MAX_ALIASES_PER_PEER = 8
 	const MAX_QUEUE_PER_HUB = 128

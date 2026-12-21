@@ -343,14 +343,49 @@ fn env_is_one(name: &str) -> bool {
     env::var(name).map(|v| v.trim() == "1").unwrap_or(false)
 }
 
-/// Returns `true` when `LATTICE_MTLS=1` or `LATTICE_MTLS_REQUIRED=1`.
-pub fn mtls_env_enabled() -> bool {
-    env_is_one("LATTICE_MTLS") || env_is_one("LATTICE_MTLS_REQUIRED")
+fn parse_env_false(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
 }
 
-/// Returns `true` when `LATTICE_MTLS_REQUIRED=1`.
-pub fn mtls_env_required() -> bool {
+/// Returns `true` when `LATTICE_MTLS_REQUIRED` is explicitly set to `0`/`false`/`no`/`off`.
+pub fn mtls_env_required_explicit_false() -> bool {
+    env::var("LATTICE_MTLS_REQUIRED")
+        .ok()
+        .map(|v| parse_env_false(&v))
+        .unwrap_or(false)
+}
+
+/// Returns `true` when `LATTICE_MTLS_REQUIRED=1` is explicitly set.
+pub fn mtls_env_required_explicit_true() -> bool {
     env_is_one("LATTICE_MTLS_REQUIRED")
+}
+
+/// Returns `true` when `LATTICE_MTLS=1` or `LATTICE_MTLS_REQUIRED=1`.
+pub fn mtls_env_enabled() -> bool {
+    env_is_one("LATTICE_MTLS") || mtls_env_required_explicit_true()
+}
+
+/// Returns `true` when mTLS must fail shut (no plaintext/primary fallback).
+/// Whenever mTLS is enabled via env (`LATTICE_MTLS=1` or `LATTICE_MTLS_REQUIRED=1`),
+/// fail-shut is the default unless `LATTICE_MTLS_REQUIRED=0` is explicitly set.
+pub fn mtls_env_required() -> bool {
+    mtls_env_required_explicit_true()
+        || (env_is_one("LATTICE_MTLS") && !mtls_env_required_explicit_false())
+}
+
+/// Evaluates fail-shut policy for pure testing and consistent client/daemon defaults.
+pub fn resolve_mtls_required_default(
+    enabled: bool,
+    explicit_required: bool,
+    explicit_allow_fallback: bool,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    explicit_required || !explicit_allow_fallback
 }
 
 #[cfg(test)]
@@ -389,6 +424,20 @@ mod tests {
         let (_, cli_cert, cli_key) =
             load_client_pem_triplet(Some(dir.path()), "cli").expect("client triplet");
         (dir, ca, srv_cert, srv_key, cli_cert, cli_key)
+    }
+
+    #[test]
+    fn mtls_fail_shut_is_default_whenever_mtls_is_enabled() {
+        assert!(!resolve_mtls_required_default(false, false, false));
+        assert!(resolve_mtls_required_default(true, false, false));
+        assert!(resolve_mtls_required_default(true, true, false));
+        assert!(!resolve_mtls_required_default(true, false, true));
+        assert!(resolve_mtls_required_default(true, true, true));
+        assert!(parse_env_false("0"));
+        assert!(parse_env_false("false"));
+        assert!(parse_env_false("OFF"));
+        assert!(!parse_env_false("1"));
+        assert!(!parse_env_false("true"));
     }
 
     #[tokio::test]

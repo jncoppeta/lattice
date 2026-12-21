@@ -99,6 +99,8 @@ export async function waitForServerHealthy(
 		timeoutMs?: number;
 		intervalMs?: number;
 		healthUrl?: string;
+		prevBootId?: string | null;
+		prevBuildId?: string | null;
 	} = {}
 ): Promise<boolean> {
 	const fetchFn = opts.fetchImpl ?? (typeof fetch === 'function' ? fetch : null);
@@ -111,7 +113,33 @@ export async function waitForServerHealthy(
 	while (Date.now() < deadline) {
 		try {
 			const res = await fetchFn(healthUrl, { cache: 'no-store' });
-			if (res.ok) return true;
+			if (res.ok) {
+				let data: { boot_id?: string; build_id?: string; build_stale?: boolean } | null = null;
+				if (typeof (res as Response).json === 'function') {
+					try {
+						data = (await (res as Response).json()) as {
+							boot_id?: string;
+							build_id?: string;
+							build_stale?: boolean;
+						};
+					} catch {
+						data = null;
+					}
+				}
+				// Never reload while the server itself reports its in-memory SvelteKit handler is stale
+				if (data?.build_stale === true) {
+					/* wait for server auto-restart onto fresh build/ */
+				} else if (
+					(opts.prevBootId || opts.prevBuildId) &&
+					data &&
+					(!opts.prevBootId || data.boot_id === opts.prevBootId) &&
+					(!opts.prevBuildId || data.build_id === opts.prevBuildId)
+				) {
+					/* server hasn't restarted onto the new build yet */
+				} else {
+					return true;
+				}
+			}
 		} catch {
 			/* server still restarting */
 		}
@@ -139,6 +167,8 @@ export async function hardReloadApp(
 		getHref?: () => string;
 		navigate?: (url: string) => void;
 		now?: () => number;
+		prevBootId?: string | null;
+		prevBuildId?: string | null;
 	} = {}
 ): Promise<boolean> {
 	if (reloadInFlight && !opts.force) return reloadInFlight;
@@ -151,7 +181,9 @@ export async function hardReloadApp(
 					? window.sessionStorage
 					: null;
 
-		if (!opts.force) {
+		if (opts.force) {
+			resetAutoReloadGuard(storage);
+		} else {
 			const slot = tryAcquireAutoReloadSlot(storage, nowFn());
 			if (!slot.allowed) {
 				return false;
@@ -163,7 +195,11 @@ export async function hardReloadApp(
 		}
 
 		if (opts.waitForHealth !== false) {
-			await waitForServerHealthy({ fetchImpl: opts.fetchImpl });
+			await waitForServerHealthy({
+				fetchImpl: opts.fetchImpl,
+				prevBootId: opts.prevBootId,
+				prevBuildId: opts.prevBuildId
+			});
 		}
 
 		const href = opts.getHref

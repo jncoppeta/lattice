@@ -322,3 +322,213 @@ test('createMachineSupervisor rejects false connected state when ws_ok is false 
 	assert.equal(st3.ws_ok, false)
 	sup.stopAll()
 })
+
+test('ResilientWebSocket recovers dead socket on notifyVisibility(true) without manual refresh, while respecting permanent 4004 stop', () => {
+	const instances = []
+	class MockWs {
+		constructor(url) {
+			this.url = url
+			this.readyState = 0
+			this.sent = []
+			this.listeners = new Map()
+			instances.push(this)
+		}
+		addEventListener(type, fn) {
+			const arr = this.listeners.get(type) || []
+			arr.push(fn)
+			this.listeners.set(type, arr)
+		}
+		emit(type, ev = {}) {
+			for (const fn of this.listeners.get(type) || []) fn(ev)
+		}
+		send(d) {
+			this.sent.push(d)
+		}
+		close() {
+			this.readyState = 3
+		}
+	}
+
+	const client = new ResilientWebSocket({
+		getUrl: () => 'ws://127.0.0.1:3478/ws/presence',
+		onMessage: () => {},
+		WebSocketImpl: MockWs
+	})
+
+	client.connect()
+	assert.equal(instances.length, 1)
+	const sock1 = instances[0]
+	sock1.readyState = 1
+	sock1.emit('open')
+	assert.equal(client.isOpen, true)
+
+	// Simulate silent OS sleep leaving the underlying socket CLOSED (readyState=3)
+	sock1.readyState = 3
+	client.notifyVisibility(true)
+	assert.equal(instances.length, 2, 'notifyVisibility(true) immediately opens a fresh socket when previous socket died')
+
+	const sock2 = instances[1]
+	sock2.readyState = 1
+	sock2.emit('open')
+	assert.equal(client.isOpen, true)
+
+	// Permanent 4004 must still NEVER auto-reconnect on visibility resume
+	sock2.readyState = 3
+	sock2.emit('close', { code: 4004, reason: 'Seat not found' })
+	client.notifyVisibility(true)
+	assert.equal(instances.length, 2, 'permanent close code 4004 stays stopped across visibility changes')
+	client.dispose()
+})
+
+test('createMachineSupervisor clears stale tailcatPingCache on retryNow and onHostWake', async () => {
+	let fakeNow = 500_000
+	let pingCalls = 0
+	let peerReachable = false
+	const mockSpawn = () => ({
+		killed: false,
+		exitCode: null,
+		stdout: { on: () => {} },
+		stderr: { on: () => {} },
+		on: () => {},
+		kill() {
+			this.killed = true
+			this.exitCode = 0
+		}
+	})
+
+	const sup = createMachineSupervisor({
+		getMachines: () => [
+			{
+				id: 'tc-wake',
+				label: 'work',
+				mode: 'tailcat',
+				tailcat: 'tcWakePeerAddr1234567890',
+				local_port: 19412,
+				remote_port: 3478
+			}
+		],
+		localBridgeUrl: 'local://lattice',
+		spawnFn: mockSpawn,
+		now: () => fakeNow,
+		probeHealth: async () => ({
+			reachable: false,
+			daemon_ok: false,
+			latency_ms: null
+		}),
+		pingTailcat: async () => {
+			pingCalls += 1
+			return { reachable: peerReachable }
+		}
+	})
+
+	await sup.startTailcatTunnel({
+		id: 'tc-wake',
+		label: 'work',
+		mode: 'tailcat',
+		tailcat: 'tcWakePeerAddr1234567890',
+		local_port: 19412,
+		remote_port: 3478
+	})
+
+	// First failed probe caches peer offline (pingCalls = 1)
+	await sup.probeMachine('tc-wake')
+	assert.equal(pingCalls, 1)
+	assert.match(sup.getState('tc-wake').last_error, /offline or unreachable/i)
+
+	// Within the 30s TTL, peer wakes up (now reachable, just port not serving yet) ->
+	// retryNow MUST clear tailcatPingCache so it re-pings instead of returning stale "offline" error!
+	peerReachable = true
+	fakeNow += 1_000
+	await sup.retryNow('tc-wake')
+	assert.equal(pingCalls, 2, 'retryNow cleared stale tailcatPingCache and re-pinged')
+	assert.match(sup.getState('tc-wake').last_error, /peer is online/i)
+
+	sup.stopAll()
+})
+
+test('createMachineSupervisor retryNow waits for Tailcat ready event before probing (fixes premature EOF false-offline bug) and uses non-destructive SIGUSR1 first', async () => {
+	const net = await import('node:net')
+	const dummySrv = net.createServer((s) => s.end())
+	await new Promise((r) => dummySrv.listen(0, '127.0.0.1', r))
+	const boundPort = dummySrv.address().port
+
+	let tunnelReadyEmitted = false
+	let spawnCount = 0
+	let usr1Count = 0
+	const probeTimeline = []
+
+	const mockSpawn = () => {
+		spawnCount += 1
+		let stdoutCb = null
+		const child = {
+			killed: false,
+			exitCode: null,
+			signalCode: null,
+			stdout: {
+				on(ev, fn) {
+					if (ev === 'data') stdoutCb = fn
+				}
+			},
+			stderr: { on() {} },
+			on() {},
+			kill(sig = 'SIGTERM') {
+				if (sig === 'SIGUSR1') {
+					usr1Count += 1
+					return
+				}
+				this.killed = true
+				this.exitCode = 0
+			}
+		}
+		// Simulate Tailcat binding local TCP immediately while DERP MeowPing finishes 180ms later
+		tunnelReadyEmitted = false
+		setTimeout(() => {
+			tunnelReadyEmitted = true
+			stdoutCb?.(Buffer.from('{"event":"ready","latency_ms":42}\n'))
+		}, 180)
+		return child
+	}
+
+	const sup = createMachineSupervisor({
+		getMachines: () => [
+			{
+				id: 'tc-ready',
+				label: 'aws-node',
+				mode: 'tailcat',
+				tailcat: 'tcReadyTestPeer1234567890',
+				local_port: boundPort,
+				remote_port: 3478
+			}
+		],
+		localBridgeUrl: 'local://lattice',
+		spawnFn: mockSpawn,
+		probeHealth: async () => {
+			probeTimeline.push(tunnelReadyEmitted)
+			return {
+				reachable: tunnelReadyEmitted,
+				daemon_ok: tunnelReadyEmitted,
+				ws_ok: tunnelReadyEmitted,
+				latency_ms: tunnelReadyEmitted ? 42 : null
+			}
+		}
+	})
+
+	try {
+		// 1. Cold retryNow MUST wait for {"event":"ready"} instead of probing at t=2ms when TCP binds
+		const st1 = await sup.retryNow('tc-ready')
+		assert.equal(st1.status, 'connected', 'retryNow must succeed once Tailcat ready arrives')
+		assert.equal(st1.daemon_ok, true)
+		assert.equal(spawnCount, 1)
+		assert.ok(probeTimeline.length >= 1)
+		assert.equal(probeTimeline[0], true, 'first probe must happen AFTER Tailcat ready event, never before')
+
+		// 2. Subsequent retryNow on already-ready Tailcat uses non-destructive SIGUSR1 without respawning
+		const st2 = await sup.retryNow('tc-ready')
+		assert.equal(st2.status, 'connected')
+		assert.equal(usr1Count, 1, 'ready Tailcat child refreshed via SIGUSR1 without respawn')
+		assert.equal(spawnCount, 1, 'live Tailcat child not killed/respawned on manual Reconnect')
+	} finally {
+		sup.stopAll()
+		dummySrv.close()
+	}
+})

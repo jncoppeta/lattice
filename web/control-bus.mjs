@@ -39,7 +39,9 @@ import {
 	parseOsc7501FromRawChunk,
 	probeSeatPtyAlive,
 	readControlTokenCached,
+	readSeatPassiveHistory,
 	readSeatScreenLines,
+	mergeVisibleOntoHistory,
 	resolvePaneTarget,
 	subscribeSeatOutput,
 	writeToSeatFast
@@ -2064,6 +2066,7 @@ export function createControlBus({
 		'agent.tell',
 		'agent.read',
 		'agent.wait',
+		'session.pane.read',
 		'session.pane.ask',
 		'session.pane.tell',
 		'session.pane.wait'
@@ -3569,17 +3572,177 @@ export function createControlBus({
 			return result
 		}
 
+		function sliceLinesForRead(allLines, { lines: maxCount = 0, offset = null, all = false } = {}) {
+			const total = allLines.length
+			const hasOffset = offset !== null && offset !== undefined && offset !== '' && Number.isFinite(Number(offset))
+			const lim = maxCount > 0 ? Math.max(1, Math.min(20000, Math.floor(Number(maxCount)))) : 0
+			let sliced = allLines
+			let truncated = false
+			if (hasOffset) {
+				const start = Math.max(0, Math.floor(Number(offset)))
+				sliced = lim > 0 ? allLines.slice(start, start + lim) : allLines.slice(start)
+				truncated = start + sliced.length < total
+			} else if (!all && lim > 0 && total > lim) {
+				sliced = allLines.slice(total - lim)
+				truncated = true
+			} else if (total > 20000) {
+				sliced = allLines.slice(total - 20000)
+				truncated = true
+			}
+			return { lines: sliced, total_lines: total, truncated }
+		}
+
+		async function readPaneFull(r, params = {}) {
+			const validSources = new Set(['auto', 'visible', 'recent', 'recent_unwrapped', 'all', 'transcript'])
+			const rawSource = String(params.source || '').trim().toLowerCase()
+			const wantAll = params.all === true || params.all === '1' || params.all === 'true'
+			const source = validSources.has(rawSource) ? rawSource : wantAll ? 'all' : 'auto'
+			const format = String(params.format || 'text').trim().toLowerCase() === 'ansi' ? 'ansi' : 'text'
+			const maxLines = params.lines !== undefined && params.lines !== null && params.lines !== ''
+				? Math.max(1, Math.min(20000, Math.floor(Number(params.lines) || 0)))
+				: 0
+			const hasOffset =
+				params.offset !== undefined &&
+				params.offset !== null &&
+				params.offset !== '' &&
+				Number.isFinite(Number(params.offset))
+			const offset = hasOffset ? Math.max(0, Math.floor(Number(params.offset))) : undefined
+			const harvestAltScreen = params.harvest_alt_screen === true || params.harvest_alt_screen === '1'
+			const program = r.live_program || r.program || 'shell'
+
+			// 1. Prefer authoritative Rust daemon `session.pane.read` (full in-RAM scrollback, unwrapped, transcripts)
+			let daemonRes = null
+			try {
+				const rpcParams = {
+					seat_id: r.seat_id,
+					target: r.target,
+					source,
+					format,
+					all: wantAll || source === 'all',
+					harvest_alt_screen: harvestAltScreen
+				}
+				if (maxLines > 0) rpcParams.lines = maxLines
+				if (offset !== undefined) rpcParams.offset = offset
+				const res = await callDaemon('session.pane.read', rpcParams, 5000)
+				if (res && typeof res === 'object' && (Array.isArray(res.lines) || typeof res.text === 'string')) {
+					daemonRes = res
+				}
+			} catch {
+				/* fall back gracefully to warm screen_state + passive SeatHub ring buffer on older daemons */
+			}
+
+			// If daemon returned rich full-pane result, check if passive alt-screen history has even more context
+			if (daemonRes) {
+				const daemonLines = Array.isArray(daemonRes.lines)
+					? daemonRes.lines
+					: String(daemonRes.text || '').split('\n')
+				const viewportRows = Number(daemonRes.viewport_rows) || daemonLines.length
+				const totalLines = Number(daemonRes.total_lines) || daemonLines.length
+				const isAlt = Boolean(daemonRes.alt_screen)
+				const passive =
+					format === 'text' && source !== 'visible' && isAlt && totalLines <= viewportRows
+						? readSeatPassiveHistory(r.seat_id, { all: true })
+						: null
+				if (passive && passive.total_lines > totalLines) {
+					const merged = mergeVisibleOntoHistory(passive.lines, daemonLines)
+					const paged = sliceLinesForRead(merged, {
+						lines: maxLines,
+						offset,
+						all: wantAll || source === 'all' || (source === 'auto' && maxLines === 0)
+					})
+					return {
+						target: r.target,
+						address: r.address || r.target,
+						seat_id: r.seat_id,
+						program,
+						harness: program,
+						source,
+						resolved_source: 'alt_screen_passive',
+						format: 'text',
+						alt_screen: true,
+						total_lines: paged.total_lines,
+						scrollback_lines: Math.max(0, paged.total_lines - viewportRows),
+						viewport_rows: viewportRows,
+						truncated: paged.truncated,
+						lines: paged.lines,
+						text: paged.lines.join('\n')
+					}
+				}
+				return {
+					target: r.target,
+					address: r.address || r.target,
+					seat_id: r.seat_id,
+					program: daemonRes.program || program,
+					harness: daemonRes.program || program,
+					source: daemonRes.source || source,
+					resolved_source: daemonRes.resolved_source || (source === 'visible' ? 'visible' : 'scrollback'),
+					format: daemonRes.format || format,
+					alt_screen: isAlt,
+					total_lines: totalLines,
+					scrollback_lines:
+						Number.isFinite(Number(daemonRes.scrollback_lines))
+							? Number(daemonRes.scrollback_lines)
+							: Math.max(0, totalLines - viewportRows),
+					viewport_rows: viewportRows,
+					truncated: Boolean(daemonRes.truncated),
+					lines: daemonLines,
+					text: typeof daemonRes.text === 'string' ? daemonRes.text : daemonLines.join('\n')
+				}
+			}
+
+			// 2. Fallback: combine warm screen_state viewport + SeatHub passive history ring buffer
+			const visibleRaw = await readSeatScreenLines(r.seat_id, { runtimeDir })
+			const viewportRows = visibleRaw.length
+			const visible = visibleRaw.slice()
+			while (visible.length > 0 && visible[visible.length - 1] === '') visible.pop()
+
+			const passive = source === 'visible' ? null : readSeatPassiveHistory(r.seat_id, { all: true })
+			let fullLines = visible
+			let resolvedSource = 'visible'
+			if (passive && passive.total_lines > 0 && source !== 'visible') {
+				fullLines = mergeVisibleOntoHistory(passive.lines, visible)
+				resolvedSource = passive.alt_screen ? 'alt_screen_passive' : 'scrollback'
+			}
+			const paged = sliceLinesForRead(fullLines, {
+				lines: maxLines,
+				offset,
+				all: wantAll || source === 'all' || (source === 'auto' && maxLines === 0)
+			})
+			return {
+				target: r.target,
+				address: r.address || r.target,
+				seat_id: r.seat_id,
+				program,
+				harness: program,
+				source,
+				resolved_source: resolvedSource,
+				format: 'text',
+				alt_screen: Boolean(passive?.alt_screen),
+				total_lines: paged.total_lines,
+				scrollback_lines: Math.max(0, paged.total_lines - viewportRows),
+				viewport_rows: viewportRows,
+				truncated: paged.truncated,
+				lines: paged.lines,
+				text: paged.lines.join('\n')
+			}
+		}
+
 		// ── Pane I/O, Signals, Cross-Agent Messaging & Wait ────────────────────
 		if (method === 'session.pane.read') {
 			const doc = await getEnrichedSession()
-			const r = resolvePaneTarget(doc, p.target || p.seat_id)
-			if (!r) throw new Error(`unknown pane target: ${p.target || p.seat_id}`)
-			const lines = await readSeatScreenLines(r.seat_id, { runtimeDir })
-			const trimmed = lines.slice()
-			while (trimmed.length > 0 && trimmed[trimmed.length - 1] === '') trimmed.pop()
-			const maxLines = p.lines ? Math.max(1, Number(p.lines)) : 0
-			const sliced = maxLines > 0 ? trimmed.slice(-maxLines) : trimmed
-			return { target: r.target, seat_id: r.seat_id, lines: sliced, text: sliced.join('\n') }
+			const caller = resolveCallerSeat(doc, p)
+			const rawTarget = p.target || p.seat_id
+			let r = resolvePaneTarget(doc, rawTarget)
+			if (!r && rawTarget) {
+				r = resolveSmartAgentTarget(doc, rawTarget, {
+					callerSeatId: caller?.seat_id || null,
+					agentStatus,
+					machine: selfMachineName(),
+					allowSelf: true
+				}).resolved
+			}
+			if (!r) throw new Error(`unknown pane target: ${rawTarget}`)
+			return readPaneFull(r, p)
 		}
 
 		if (method === 'session.pane.clear') {
@@ -4271,12 +4434,7 @@ export function createControlBus({
 			const doc = await getEnrichedSession()
 			const caller = resolveCallerSeat(doc, p)
 			const r = resolveTargetOrThrow(doc, p.target || p.seat_id, caller?.seat_id || null, { allowSelf: true })
-			const lines = await readSeatScreenLines(r.seat_id, { runtimeDir })
-			const trimmed = lines.slice()
-			while (trimmed.length > 0 && trimmed[trimmed.length - 1] === '') trimmed.pop()
-			const maxLines = p.lines ? Math.max(1, Number(p.lines)) : 0
-			const sliced = maxLines > 0 ? trimmed.slice(-maxLines) : trimmed
-			return { target: r.target, address: r.address || r.target, seat_id: r.seat_id, harness: r.live_program || r.program, lines: sliced, text: sliced.join('\n') }
+			return readPaneFull(r, p)
 		}
 
 		if (method === 'session.pane.broadcast' || method === 'agent.broadcast') {

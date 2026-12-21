@@ -359,6 +359,7 @@ impl ExecutionEngine {
                 rows: 32,
                 env: env_map,
                 env_remove: pty_cmd.env_remove,
+                sandbox: None,
             };
             let _ = pty.spawn(spec);
         });
@@ -385,6 +386,67 @@ impl ExecutionEngine {
             "method": method,
             "params": params,
         }));
+    }
+
+    /// Resolves the effective native OS sandbox policy for a worker seat by taking the stricter
+    /// of the active `SecurityProfile.sandbox_mode` and the role's `permissions.sandbox`.
+    fn resolve_seat_sandbox_policy(
+        &self,
+        role_def: &Value,
+        worktree: &Path,
+    ) -> lattice_sandbox::SandboxPolicy {
+        let profile_mode_str = {
+            let st = self.store.lock().unwrap();
+            let active = st.active_security_profile_name();
+            st.get_security_profile(&active)
+                .map(|p| match p.sandbox_mode {
+                    lattice_storage::SandboxProfileMode::Strict => "strict",
+                    lattice_storage::SandboxProfileMode::Standard => "standard",
+                    lattice_storage::SandboxProfileMode::Off => "off",
+                })
+                .unwrap_or("standard")
+        };
+        let role_mode = role_def["permissions"]["sandbox"].as_str();
+        let mode = lattice_sandbox::resolve_effective_sandbox_mode(profile_mode_str, role_mode);
+        let mut pol = lattice_sandbox::SandboxPolicy::for_worktree(mode, worktree.to_path_buf());
+        if role_def["permissions"]["network"].as_str() == Some("none") {
+            pol.allow_network = false;
+        }
+        pol
+    }
+
+    /// Spawns a filtered `SeatSocketProxy` when OS sandboxing is active and a local daemon
+    /// `control.sock` exists, repointing `LATTICE_RUNTIME_DIR` inside the sandbox so worker
+    /// agents NEVER mount or see the real host runtime directory or `control.token`.
+    fn maybe_spawn_seat_proxy(
+        &self,
+        policy: &lattice_sandbox::SandboxPolicy,
+        seat_id: &str,
+        seat_token: &str,
+        extra_env: &mut HashMap<String, String>,
+    ) -> Option<lattice_sandbox::SeatSocketProxy> {
+        if policy.mode == lattice_sandbox::SandboxMode::Off {
+            return None;
+        }
+        let rt_dir = std::env::var("LATTICE_RUNTIME_DIR").ok()?;
+        let upstream_sock = PathBuf::from(rt_dir.trim()).join("control.sock");
+        if !upstream_sock.exists() {
+            return None;
+        }
+        match lattice_sandbox::SeatSocketProxy::spawn(
+            upstream_sock,
+            seat_id.to_string(),
+            seat_token.to_string(),
+        ) {
+            Ok(proxy) => {
+                extra_env.insert(
+                    "LATTICE_RUNTIME_DIR".to_string(),
+                    proxy.runtime_dir().display().to_string(),
+                );
+                Some(proxy)
+            }
+            Err(_) => None,
+        }
     }
 
     fn emit_graph_update(&self, run_id: &str) {
@@ -910,6 +972,7 @@ impl ExecutionEngine {
             let cwd = cwd.clone();
             let artifacts_dir = artifacts_dir.clone();
             let resolved_harness = resolved_harness.clone();
+            let target_role_def = target_role_def.clone();
             let seat_id = format!(
                 "{run_id}:{parent_role_name}.delegate.{delegate_role}.{batch_tag}.{}",
                 idx + 1
@@ -931,6 +994,18 @@ impl ExecutionEngine {
                         .unwrap_or_else(|_| format!("inst_{}", Uuid::now_v7().simple()))
                 };
 
+                let (sandbox_policy, _seat_proxy) = {
+                    let mut extra_env_tmp = HashMap::new();
+                    let pol = eng.resolve_seat_sandbox_policy(&target_role_def, &cwd);
+                    let proxy = eng.maybe_spawn_seat_proxy(&pol, &seat_id, &seat_token, &mut extra_env_tmp);
+                    let mut pol_final = pol;
+                    if let Some(ref p) = proxy {
+                        pol_final.seat_proxy_socket = Some(p.socket_path().to_path_buf());
+                    }
+                    ((pol_final, extra_env_tmp), proxy)
+                };
+                let (sandbox_policy, seat_extra_env) = sandbox_policy;
+
                 let prompt = format!(
                     "Role ({delegate_role}, delegated by {parent_role_name}): {role_instr}\n\nAssigned Recon / Sub-Job Task:\n{task}\n\nReturn a concise, evidence-backed summary with exact file paths and line numbers."
                 );
@@ -950,10 +1025,11 @@ impl ExecutionEngine {
                     resume_session_id: None,
                     previous_cumulative_tokens: None,
                     attempt_index: 1,
-                    extra_env: HashMap::new(),
+                    extra_env: seat_extra_env,
                     is_orchestrator: false,
                     activity: Some(eng.activity.clone()),
                     resolved_harness,
+                    sandbox: Some(sandbox_policy),
                 };
 
                 match run_adapter_turn(&inv, &eng.pty).await {
@@ -1815,6 +1891,17 @@ impl ExecutionEngine {
                         .filter(|m| !m.is_empty() && m != "default" && m != "auto")
                 })
             });
+            let mut sandbox_policy = self.resolve_seat_sandbox_policy(&role_def, &cwd);
+            let _seat_proxy = self.maybe_spawn_seat_proxy(
+                &sandbox_policy,
+                &seat_id,
+                &seat_token,
+                &mut step_extra_env,
+            );
+            if let Some(ref p) = _seat_proxy {
+                sandbox_policy.seat_proxy_socket = Some(p.socket_path().to_path_buf());
+            }
+
             let inv = AdapterInvocation {
                 run_id: run_id.to_string(),
                 step_id: step_id.to_string(),
@@ -1835,6 +1922,7 @@ impl ExecutionEngine {
                 is_orchestrator: false,
                 activity: Some(self.activity.clone()),
                 resolved_harness,
+                sandbox: Some(sandbox_policy),
             };
 
             let turn_started_at = std::time::SystemTime::now();

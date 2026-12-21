@@ -103,12 +103,15 @@ PORT SAFETY:
         /// Explicit Tailcat WireGuard preshared key (`psk:<64-hex>` or 64-char hex)
         #[arg(long, env = "LATTICE_TAILCAT_PSK", help_heading = "Tailcat Key Provisioning (Optional — Skips Random Generation)")]
         tailcat_preshared_key: Option<String>,
-        /// Enable strict TLS 1.3 mTLS listener for daemon control & PTY
+        /// Enable strict TLS 1.3 mTLS listener for daemon control & PTY (fail-shut by default unless --mtls-allow-fallback)
         #[arg(long, env = "LATTICE_MTLS", help_heading = "mTLS Transport (Optional)")]
         mtls: bool,
-        /// Disable plain Unix sockets (control.sock, pty.sock) completely and require TLS 1.3 mTLS (implies --mtls)
+        /// Require strict TLS 1.3 mTLS and fail shut with no plaintext fallback (default whenever --mtls is enabled)
         #[arg(long, env = "LATTICE_MTLS_REQUIRED", help_heading = "mTLS Transport (Optional)")]
         mtls_required: bool,
+        /// Explicitly disable fail-shut and allow fallback to plain Unix sockets / primary transport when --mtls is enabled
+        #[arg(long, conflicts_with = "mtls_required", help_heading = "mTLS Transport (Optional)")]
+        mtls_allow_fallback: bool,
         /// PKI directory containing ca.crt, daemon.crt, daemon.key (default ~/.config/lattice/tls)
         #[arg(long, env = "LATTICE_TLS_DIR", help_heading = "mTLS Transport (Optional)")]
         tls_dir: Option<PathBuf>,
@@ -142,6 +145,27 @@ PORT SAFETY:
         /// Disable built-in inbound HTTP webhook receiver
         #[arg(long, env = "LATTICE_NO_WEBHOOKS", help_heading = "Inbound Webhooks")]
         no_webhooks: bool,
+        /// Apply a named security & permission profile on startup (full | homelab | pair-coding | observer | ci-runner | work | lockdown | custom:<name>)
+        #[arg(long, env = "LATTICE_PROFILE", help_heading = "Security Profile & Access Control (ADR-0024)")]
+        profile: Option<String>,
+        /// Time-boxed pairing window for the first remote UI (default 5m; 0 disables auto-pairing)
+        #[arg(long, default_value = "5m", help_heading = "Security Profile & Access Control (ADR-0024)")]
+        pair_window: String,
+        /// Allow pairing multiple trusted UIs (default OFF: strict 1-UI pair-once; still enforces single active controller)
+        #[arg(long, help_heading = "Security Profile & Access Control (ADR-0024)")]
+        allow_multi_pair: bool,
+        /// Maximum concurrent active remote UI controllers (default 1 = strict single-controller lock)
+        #[arg(long, default_value_t = 1, help_heading = "Security Profile & Access Control (ADR-0024)")]
+        max_remote_controllers: u32,
+        /// DERP relay mode for Tailcat (public | private | hybrid | off)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_MODE", help_heading = "Security Profile & Access Control (ADR-0024)")]
+        derp_mode: Option<String>,
+        /// Saved private DERP server name/id to use when --derp-mode is private or hybrid
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_SERVER", help_heading = "Security Profile & Access Control (ADR-0024)")]
+        derp_server: Option<String>,
+        /// Optional ephemeral TTL for remote exposure (e.g. 2h, 30m)
+        #[arg(long, help_heading = "Security Profile & Access Control (ADR-0024)")]
+        ttl: Option<String>,
     },
     /// Stop the running daemon using runtime_dir/daemon.pid
     Stop {
@@ -218,6 +242,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             tailcat_preshared_key,
             mtls,
             mtls_required,
+            mtls_allow_fallback,
             tls_dir,
             tls_ca,
             tls_cert,
@@ -229,6 +254,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             pty_tls_port,
             webhook_port,
             no_webhooks,
+            profile,
+            pair_window,
+            allow_multi_pair,
+            max_remote_controllers,
+            derp_mode,
+            derp_server,
+            ttl,
         } => {
             let transport = resolve_transport(tailcat, ssh, no_tailcat, tui_only)?;
             run_daemon_foreground(StartOptions {
@@ -247,7 +279,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tailcat_preshared_key,
                 mtls: DaemonMtlsOptions {
                     enabled: mtls || mtls_required,
-                    required: mtls_required,
+                    required: lattice_ipc::tls::resolve_mtls_required_default(
+                        mtls || mtls_required,
+                        mtls_required,
+                        mtls_allow_fallback || lattice_ipc::tls::mtls_env_required_explicit_false(),
+                    ),
+                    allow_fallback: mtls_allow_fallback,
                     tls_dir,
                     tls_ca,
                     tls_cert,
@@ -260,6 +297,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 webhook_port,
                 disable_webhooks: no_webhooks,
+                profile,
+                pair_window,
+                allow_multi_pair,
+                max_remote_controllers,
+                derp_mode,
+                derp_server,
+                remote_ttl: ttl,
             })
             .await?;
         }
@@ -423,6 +467,7 @@ mod tests {
         let Commands::Start {
             mtls,
             mtls_required,
+            mtls_allow_fallback: _,
             tls_dir,
             control_tls_port,
             pty_tls_port,

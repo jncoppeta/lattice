@@ -7,7 +7,10 @@ export default defineConfig({
 	plugins: [
 		tailwindcss(),
 		sveltekit({
-			adapter: adapter({ precompress: true }),
+			adapter: adapter({
+				precompress: true,
+				out: process.env.LATTICE_BUILD_OUT_DIR || 'build'
+			}),
 			alias: { $lib: 'src/lib' }
 		})
 	],

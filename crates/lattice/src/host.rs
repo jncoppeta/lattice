@@ -839,11 +839,30 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
         }
     }
 
-    let bin = host_binary()?;
     let log_path = opts.runtime_dir.join("host.log");
     let log = open_private_log_append(&log_path)?;
     let lattice_bin = std::env::current_exe()?;
-    let mut cmd = Command::new(&bin);
+    let use_legacy_external_host = std::env::var_os("LATTICE_HOST_BIN")
+        .is_some_and(|v| !v.is_empty())
+        || env_is_one("LATTICE_BUN_HOST");
+    let (mut cmd, host_label) = if use_legacy_external_host {
+        let bin = host_binary()?;
+        let label = bin.display().to_string();
+        (Command::new(&bin), label)
+    } else {
+        let mut c = Command::new(&lattice_bin);
+        c.args([
+            "--runtime-dir",
+            &opts.runtime_dir.display().to_string(),
+            "host",
+            "serve-rust",
+            "--bind",
+            &opts.bind,
+            "--port",
+            &opts.port.to_string(),
+        ]);
+        (c, "built-in pure-Rust lattice-host".to_string())
+    };
     cmd.env("PORT", opts.port.to_string())
         .env("HOST", &opts.bind)
         .env("LATTICE_HOST", &opts.bind)
@@ -877,7 +896,7 @@ pub fn ensure_host(opts: &HostOptions) -> HostResult<Value> {
     detach(&mut cmd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to start host runtime {}: {e}", bin.display()))?;
+        .map_err(|e| format!("failed to start host runtime {host_label}: {e}"))?;
     let pid = child.id() as i32;
     let _ = lattice_core::platform::write_private_atomic(
         &pid_path(&opts.runtime_dir),
@@ -984,7 +1003,10 @@ pub fn stop_host_with_force(opts: &HostOptions, force: bool) -> HostResult<Value
     #[cfg(target_os = "linux")]
     if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
         let cmd_str = String::from_utf8_lossy(&cmdline);
-        if !cmd_str.contains("lattice-host") && !cmd_str.contains("server.mjs") {
+        if !cmd_str.contains("lattice-host")
+            && !cmd_str.contains("serve-rust")
+            && !cmd_str.contains("server.mjs")
+        {
             let _ = fs::remove_file(pid_path(&opts.runtime_dir));
             return Ok(json!({
                 "stopped": false,
@@ -1003,6 +1025,7 @@ pub fn stop_host_with_force(opts: &HostOptions, force: bool) -> HostResult<Value
         let cmd_str = String::from_utf8_lossy(&out.stdout);
         if !cmd_str.trim().is_empty()
             && !cmd_str.contains("lattice-host")
+            && !cmd_str.contains("serve-rust")
             && !cmd_str.contains("server.mjs")
         {
             let _ = fs::remove_file(pid_path(&opts.runtime_dir));
@@ -1015,7 +1038,11 @@ pub fn stop_host_with_force(opts: &HostOptions, force: bool) -> HostResult<Value
     #[cfg(target_os = "windows")]
     if let Some(comm) = lattice_core::platform::process_image_name(pid as u32) {
         let lower = comm.to_ascii_lowercase();
-        if !lower.is_empty() && !lower.contains("lattice-host") && !lower.contains("bun") && !lower.contains("node") {
+        if !lower.is_empty()
+            && !lower.contains("lattice")
+            && !lower.contains("bun")
+            && !lower.contains("node")
+        {
             let _ = fs::remove_file(pid_path(&opts.runtime_dir));
             return Ok(json!({
                 "stopped": false,
@@ -1086,6 +1113,126 @@ fn stop_standalone_tailcat(runtime_dir: &Path, force: bool) -> Value {
     } else {
         json!({ "stopped": false, "pid": Value::Null, "reason": "stale tailcat-serve.json cleaned" })
     }
+}
+
+fn extract_tailcat_listen_addr_from_log(log_text: &str) -> Option<String> {
+    for line in log_text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{')
+            && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            && let Some(addr) = v.get("listenAddr").and_then(Value::as_str)
+            && addr.starts_with("tc")
+        {
+            return Some(addr.to_string());
+        }
+    }
+    None
+}
+
+/// Returns the active standalone Tailcat `tc...` listen address if a detached
+/// `lattice tailcat serve` process is running in `runtime_dir`.
+pub fn current_standalone_tailcat_addr(runtime_dir: &Path) -> Option<String> {
+    let st = lattice_daemon::updater::load_standalone_tailcat_state(runtime_dir)?;
+    if st.pid <= 1
+        || !lattice_core::platform::pid_is_alive(st.pid)
+        || !is_lattice_process_pid(st.pid)
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(runtime_dir.join("tailcat-serve.log")).ok()?;
+    extract_tailcat_listen_addr_from_log(&raw)
+}
+
+/// Ensures a detached standalone `lattice tailcat serve` process is running for `target_port`
+/// and returns its live `tc...` listen address. Used by `lattice up` on pure-Rust headless
+/// hosts (where `web/server.mjs`'s `machines.tailcat.start` bus RPC is not running).
+pub fn ensure_detached_tailcat_serve(
+    runtime_dir: &Path,
+    key_name: &str,
+    target_port: u16,
+    regenerate: bool,
+    force_restart: bool,
+) -> HostResult<String> {
+    let port_str = target_port.to_string();
+
+    if !regenerate
+        && !force_restart
+        && let Some(st) = lattice_daemon::updater::load_standalone_tailcat_state(runtime_dir)
+        && st.pid > 1
+        && lattice_core::platform::pid_is_alive(st.pid)
+        && is_lattice_process_pid(st.pid)
+        && st.key == key_name
+        && st.port.trim() == port_str
+        && let Some(addr) = current_standalone_tailcat_addr(runtime_dir)
+    {
+        return Ok(addr);
+    }
+
+    let _ = stop_standalone_tailcat(runtime_dir, false);
+    lattice_core::platform::ensure_private_dir(runtime_dir)?;
+
+    let log_path = runtime_dir.join("tailcat-serve.log");
+    let log = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+
+    let lattice_bin = std::env::current_exe()?;
+    let mut cmd = Command::new(&lattice_bin);
+    cmd.args([
+        "--runtime-dir",
+        &runtime_dir.display().to_string(),
+        "tailcat",
+        "serve",
+        "--standalone",
+        "--no-host",
+        "--key",
+        key_name,
+        "--port",
+        &port_str,
+    ]);
+    if regenerate {
+        cmd.arg("--regenerate");
+    }
+    cmd.env("LATTICE_RUNTIME_DIR", runtime_dir)
+        .current_dir(runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    propagate_mtls_env(&mut cmd);
+    detach(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start detached tailcat serve: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(&log_path)
+            && let Some(addr) = extract_tailcat_listen_addr_from_log(&raw)
+        {
+            return Ok(addr);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = fs::read_to_string(&log_path).unwrap_or_default();
+            let detail = tail
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("see tailcat-serve.log");
+            return Err(format!("tailcat serve exited during startup ({status}): {detail}").into());
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    Err(format!(
+        "timed out waiting for tailcat serve to connect to DERP; see {}",
+        log_path.display()
+    )
+    .into())
 }
 
 fn stop_daemon_in_runtime(runtime_dir: &Path, force: bool) -> Value {

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lattice_core::terminal::TerminalCell;
-use lattice_pty::{PtyManager, PtySpawnSpec};
+use lattice_pty::{AltScreenHistoryRing, HistoryFormat, PtyManager, PtySpawnSpec, ReadHistoryOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -308,6 +308,7 @@ pub fn restore(data_dir: &Path, runtime_dir: &Path, pty: &PtyManager, cwd: &Path
                     rows: 30,
                     env: pane_spawn_env(runtime_dir, pane),
                     env_remove: Vec::new(),
+                    sandbox: None,
                 };
                 if pty.spawn(spec).is_ok() && !pane.screen.is_empty() {
                     pty.replay_history(&pane.seat_id, &pane.screen.join("\n"));
@@ -478,6 +479,7 @@ pub fn respawn_pane(
         rows: 30,
         env: pane_spawn_env(runtime_dir, &pane),
         env_remove: Vec::new(),
+        sandbox: None,
     };
     let pid = pty.spawn(spec).map_err(|e| e.to_string())?;
     Ok(json!({
@@ -700,6 +702,7 @@ fn spawn_panes(pty: &PtyManager, runtime_dir: &Path, panes: &[Pane]) -> Option<u
             rows: 30,
             env,
             env_remove: Vec::new(),
+            sandbox: None,
         };
         if let Ok(pid) = pty.spawn(spec) {
             if first_pid.is_none() {
@@ -971,41 +974,481 @@ pub fn get_pane(data_dir: &Path, pty: &PtyManager, target: &str) -> Result<Value
     }))
 }
 
+/// Options for non-disruptive full-pane screen reads (`session.pane.read`).
+#[derive(Debug, Clone)]
+pub struct PaneReadOpts {
+    /// `"auto" | "visible" | "recent" | "recent_unwrapped" | "all" | "transcript"`
+    pub source: String,
+    /// `"text" | "ansi"`
+    pub format: String,
+    pub lines: Option<usize>,
+    pub offset: Option<usize>,
+    pub all: bool,
+    /// Opt-in active SGR mouse-wheel harvest on alt-screen panes (default `false`: ZERO scrolling!).
+    pub harvest_alt_screen: bool,
+}
+
+impl Default for PaneReadOpts {
+    fn default() -> Self {
+        Self {
+            source: "auto".to_string(),
+            format: "text".to_string(),
+            lines: None,
+            offset: None,
+            all: false,
+            harvest_alt_screen: false,
+        }
+    }
+}
+
+const MAX_PANE_READ_LINES: usize = 50_000;
+const DEFAULT_RECENT_LINES: usize = 200;
+
+fn normalize_read_source(raw: &str, all_flag: bool) -> &'static str {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "visible" => "visible",
+        "recent" => {
+            if all_flag {
+                "all"
+            } else {
+                "recent"
+            }
+        }
+        "recent_unwrapped" | "unwrapped" => "recent_unwrapped",
+        "all" | "scrollback" | "full" => "all",
+        "transcript" => "transcript",
+        _ => {
+            if all_flag {
+                "all"
+            } else {
+                "auto"
+            }
+        }
+    }
+}
+
+fn read_seat_transcript_lines(
+    store: Option<&lattice_storage::Storage>,
+    seat_id: &str,
+) -> Vec<String> {
+    let Some(st) = store else {
+        return Vec::new();
+    };
+    let Ok((mut spans, _)) =
+        st.list_traces_filtered(None, None, None, Some(seat_id), None, None, None, None, 200)
+    else {
+        return Vec::new();
+    };
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    // Order oldest -> newest so transcript reads naturally top-to-bottom.
+    spans.sort_by_key(|s| {
+        s.get("started_at_ms")
+            .or_else(|| s.get("created_at_ms"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    });
+
+    // 1) If a span carries a confined native JSONL transcript_path (Claude/Grok/Agy), parse its turns.
+    for sp in spans.iter().rev() {
+        let tp = sp
+            .get("attributes")
+            .and_then(|a| a.get("transcript_path"))
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty());
+        if let Some(path_str) = tp {
+            let parsed = read_confined_jsonl_transcript_lines(path_str);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+
+    // 2) Fallback to structured trace spans recorded in Fjall (works for all 5 harnesses: Claude/Codex/OpenCode/Grok/Agy).
+    let mut lines: Vec<String> = Vec::new();
+    let mut last_prompt = String::new();
+    let mut last_output = String::new();
+    for sp in &spans {
+        let kind = sp.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind.starts_with("tool.") {
+            continue;
+        }
+        if let Some(inp) = sp
+            .get("input")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && inp != last_prompt
+        {
+            lines.push(format!("[user] {inp}"));
+            last_prompt = inp.to_string();
+        }
+        if let Some(out) = sp
+            .get("output")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && out != last_output
+        {
+            for l in out.lines() {
+                lines.push(l.trim_end().to_string());
+            }
+            last_output = out.to_string();
+        }
+    }
+    lines
+}
+
+fn read_confined_jsonl_transcript_lines(path_str: &str) -> Vec<String> {
+    let p = Path::new(path_str);
+    let Ok(canon) = fs::canonicalize(p) else {
+        return Vec::new();
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let allowed_roots = [
+        home.join(".claude/projects"),
+        home.join(".grok/agent-host"),
+        home.join(".gemini/antigravity-cli/brain"),
+        home.join(".codex"),
+    ];
+    let confined = allowed_roots.iter().any(|root| {
+        fs::canonicalize(root)
+            .map(|cr| canon.starts_with(&cr))
+            .unwrap_or(false)
+    });
+    if !confined {
+        return Vec::new();
+    }
+    let Ok(meta) = fs::symlink_metadata(&canon) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() || meta.len() > 16 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&canon) else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let role = v
+            .get("role")
+            .or_else(|| v.get("type"))
+            .or_else(|| v.get("message").and_then(|m| m.get("role")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !matches!(role, "user" | "assistant") {
+            continue;
+        }
+        let content_val = v
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .or_else(|| v.get("content"));
+        let mut text_parts: Vec<String> = Vec::new();
+        match content_val {
+            Some(Value::String(s)) if !s.trim().is_empty() => text_parts.push(s.clone()),
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(t) = item.get("text").and_then(Value::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        text_parts.push(t.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !text_parts.is_empty() {
+            let joined = text_parts.join("\n");
+            let mut first = true;
+            for l in joined.lines() {
+                if first {
+                    out.push(format!("[{role}] {}", l.trim_end()));
+                    first = false;
+                } else {
+                    out.push(l.trim_end().to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn opt_in_harvest_alt_screen(pty: &PtyManager, seat_id: &str) -> Vec<String> {
+    // Explicitly opt-in ONLY (`harvest_alt_screen: true`). Captures bounded wheel-up frames
+    // and ALWAYS scrolls back to bottom before returning.
+    let mut frames: Vec<Vec<String>> = Vec::new();
+    if let Ok((cur, _)) = pty.read_history(
+        seat_id,
+        ReadHistoryOpts {
+            format: HistoryFormat::Text,
+            unwrap: false,
+            visible_only: true,
+        },
+    ) {
+        frames.push(cur.lines);
+    }
+    let steps = 5usize;
+    let mut stepped = 0usize;
+    for _ in 0..steps {
+        if pty.scroll(seat_id, -5, 10, 10).is_err() {
+            break;
+        }
+        stepped += 1;
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        if let Ok((snap, _)) = pty.read_history(
+            seat_id,
+            ReadHistoryOpts {
+                format: HistoryFormat::Text,
+                unwrap: false,
+                visible_only: true,
+            },
+        ) {
+            if frames.last().is_some_and(|prev| prev == &snap.lines) {
+                break;
+            }
+            frames.push(snap.lines);
+        }
+    }
+    // Always restore back to bottom!
+    for _ in 0..stepped {
+        let _ = pty.scroll(seat_id, 5, 10, 10);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = pty.scroll(seat_id, i32::MAX, 10, 10);
+
+    // Stitch oldest (topmost) -> newest (bottom) using AltScreenHistoryRing.
+    let mut ring = AltScreenHistoryRing::default();
+    for f in frames.into_iter().rev() {
+        ring.ingest_frame(&f);
+    }
+    ring.snapshot_lines()
+}
+
+#[allow(dead_code)]
 pub fn read_pane(
     data_dir: &Path,
     pty: &PtyManager,
     target: &str,
     max_lines: Option<usize>,
 ) -> Result<Value, String> {
+    read_pane_with_opts(
+        data_dir,
+        pty,
+        None,
+        target,
+        PaneReadOpts {
+            lines: max_lines,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn read_pane_with_opts(
+    data_dir: &Path,
+    pty: &PtyManager,
+    store: Option<&lattice_storage::Storage>,
+    target: &str,
+    opts: PaneReadOpts,
+) -> Result<Value, String> {
     let doc = load(data_dir);
     let resolved = resolve_target(&doc, target)
         .ok_or_else(|| format!("pane target '{target}' not found"))?;
-    let mut lines: Vec<String> = if let Ok((snap, _)) = pty.snapshot(&resolved.seat_id) {
-        snap.grid.iter().map(|row| row_text(row)).collect()
+
+    let source = normalize_read_source(&opts.source, opts.all);
+    let format_is_ansi = opts.format.trim().eq_ignore_ascii_case("ansi")
+        || opts.format.trim().eq_ignore_ascii_case("vt");
+    let format_str = if format_is_ansi { "ansi" } else { "text" };
+    let history_format = if format_is_ansi {
+        HistoryFormat::Ansi
     } else {
-        doc.workspaces
-            .iter()
-            .flat_map(|w| w.tabs.iter())
-            .flat_map(|t| t.panes.iter())
-            .find(|p| p.seat_id == resolved.seat_id)
-            .map(|p| p.screen.clone())
-            .unwrap_or_default()
+        HistoryFormat::Text
     };
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
+    let unwrap = source == "recent_unwrapped";
+    let visible_only = source == "visible";
+
+    let mut alt_screen = false;
+    let mut scrollback_lines = 0usize;
+    let mut viewport_rows = 0usize;
+    let mut resolved_source = "visible";
+
+    let mut all_lines: Vec<String> = if source == "transcript" {
+        let tlines = read_seat_transcript_lines(store, &resolved.seat_id);
+        if !tlines.is_empty() {
+            resolved_source = "transcript";
+            if let Ok((h, _)) = pty.read_history(
+                &resolved.seat_id,
+                ReadHistoryOpts {
+                    format: HistoryFormat::Text,
+                    unwrap: false,
+                    visible_only: true,
+                },
+            ) {
+                alt_screen = h.alt_screen;
+                scrollback_lines = h.scrollback_lines;
+                viewport_rows = h.viewport_rows;
+            }
+            tlines
+        } else {
+            // Fall back cleanly to non-disruptive emulator history if no transcript exists yet.
+            match pty.read_history(
+                &resolved.seat_id,
+                ReadHistoryOpts {
+                    format: history_format,
+                    unwrap,
+                    visible_only: false,
+                },
+            ) {
+                Ok((h, _)) => {
+                    alt_screen = h.alt_screen;
+                    scrollback_lines = h.scrollback_lines;
+                    viewport_rows = h.viewport_rows;
+                    resolved_source = if h.used_passive_alt_ring {
+                        "alt_screen_passive"
+                    } else if !h.alt_screen && h.scrollback_lines > 0 {
+                        "scrollback"
+                    } else {
+                        "visible"
+                    };
+                    h.lines
+                }
+                Err(_) => fallback_saved_screen(&doc, &resolved.seat_id),
+            }
+        }
+    } else {
+        match pty.read_history(
+            &resolved.seat_id,
+            ReadHistoryOpts {
+                format: history_format,
+                unwrap,
+                visible_only,
+            },
+        ) {
+            Ok((h, _)) => {
+                alt_screen = h.alt_screen;
+                scrollback_lines = h.scrollback_lines;
+                viewport_rows = h.viewport_rows;
+                let mut lines = h.lines;
+                if visible_only {
+                    resolved_source = "visible";
+                } else if h.alt_screen {
+                    if h.used_passive_alt_ring {
+                        resolved_source = "alt_screen_passive";
+                    } else {
+                        resolved_source = "visible";
+                    }
+                    // On alt-screen panes, prefer richer native agent transcript in `auto`/`all`
+                    // (ZERO scrolling!) unless ANSI formatting was explicitly requested.
+                    if !format_is_ansi && matches!(source, "auto" | "all") {
+                        let tlines = read_seat_transcript_lines(store, &resolved.seat_id);
+                        if tlines.len() > lines.len() {
+                            lines = tlines;
+                            resolved_source = "transcript";
+                        }
+                    }
+                    // Strictly opt-in active wheel harvest (default FALSE!)
+                    if opts.harvest_alt_screen
+                        && resolved_source != "transcript"
+                        && !format_is_ansi
+                    {
+                        let harvested = opt_in_harvest_alt_screen(pty, &resolved.seat_id);
+                        if harvested.len() >= lines.len() && !harvested.is_empty() {
+                            lines = harvested;
+                            resolved_source = "alt_screen_harvest";
+                        }
+                    }
+                } else if h.scrollback_lines > 0 || lines.len() > h.viewport_rows {
+                    resolved_source = "scrollback";
+                } else {
+                    resolved_source = "visible";
+                }
+                lines
+            }
+            Err(_) => {
+                let saved = fallback_saved_screen(&doc, &resolved.seat_id);
+                viewport_rows = saved.len();
+                saved
+            }
+        }
+    };
+
+    while all_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        all_lines.pop();
     }
-    if let Some(limit) = max_lines
-        && lines.len() > limit
-    {
-        lines = lines.split_off(lines.len() - limit);
-    }
+
+    let total_lines = all_lines.len();
+    let (sliced, truncated) = if let Some(off) = opts.offset {
+        let start = off.min(total_lines);
+        let limit = opts
+            .lines
+            .unwrap_or(if opts.all || source == "all" {
+                MAX_PANE_READ_LINES
+            } else {
+                DEFAULT_RECENT_LINES
+            })
+            .min(MAX_PANE_READ_LINES);
+        let end = start.saturating_add(limit).min(total_lines);
+        let trunc = start > 0 || end < total_lines;
+        (all_lines[start..end].to_vec(), trunc)
+    } else if let Some(limit) = opts.lines {
+        let cap = limit.min(MAX_PANE_READ_LINES);
+        if total_lines > cap {
+            (all_lines[total_lines - cap..].to_vec(), true)
+        } else {
+            (all_lines, false)
+        }
+    } else if matches!(source, "recent" | "recent_unwrapped") && !opts.all {
+        if total_lines > DEFAULT_RECENT_LINES {
+            (
+                all_lines[total_lines - DEFAULT_RECENT_LINES..].to_vec(),
+                true,
+            )
+        } else {
+            (all_lines, false)
+        }
+    } else if total_lines > MAX_PANE_READ_LINES {
+        (
+            all_lines[total_lines - MAX_PANE_READ_LINES..].to_vec(),
+            true,
+        )
+    } else {
+        (all_lines, false)
+    };
+
     Ok(json!({
         "target": resolved.target,
         "seat_id": resolved.seat_id,
         "program": resolved.program,
-        "lines": lines,
-        "text": lines.join("\n"),
+        "source": source,
+        "resolved_source": resolved_source,
+        "format": format_str,
+        "alt_screen": alt_screen,
+        "total_lines": total_lines,
+        "scrollback_lines": scrollback_lines,
+        "viewport_rows": viewport_rows,
+        "truncated": truncated,
+        "lines": sliced,
+        "text": sliced.join("\n"),
     }))
+}
+
+fn fallback_saved_screen(doc: &SessionDoc, seat_id: &str) -> Vec<String> {
+    doc.workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter())
+        .flat_map(|t| t.panes.iter())
+        .find(|p| p.seat_id == seat_id)
+        .map(|p| p.screen.clone())
+        .unwrap_or_default()
 }
 
 pub fn send_text(
@@ -1737,6 +2180,122 @@ mod tests {
         capture(&tmp, &pty);
         let mtime_after = fs::metadata(session_path(&tmp)).unwrap().modified().unwrap();
         assert_eq!(mtime_before, mtime_after);
+
+        pty.kill_all();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_pane_with_opts_supports_scrollback_pagination_unwrap_ansi_and_transcript() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lattice-session-read-hist-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pty = PtyManager::new();
+        let ws = open_workspace(&tmp, &tmp, &pty, "hist-ws", &tmp.display().to_string());
+        let seat_id = ws["seat_id"].as_str().unwrap().to_string();
+        pty.kill_all();
+
+        pty.ensure_virtual_screen(&seat_id, 24, 6);
+        for i in 1..=260 {
+            pty.feed_virtual(&seat_id, format!("hist-{i:03}\r\n").as_bytes());
+        }
+        pty.feed_virtual(&seat_id, b"123456789012345678901234WRAPPED_END\r\n");
+        pty.feed_virtual(&seat_id, b"\x1b[36mCYAN_MARKER\x1b[0m\r\n");
+
+        // 1) source=all reads full scrollback with zero scrolling
+        let all_res = read_pane_with_opts(
+            &tmp,
+            &pty,
+            None,
+            &seat_id,
+            PaneReadOpts {
+                source: "all".into(),
+                all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all_res["resolved_source"].as_str(), Some("scrollback"));
+        assert_eq!(all_res["alt_screen"].as_bool(), Some(false));
+        assert!(all_res["total_lines"].as_u64().unwrap() >= 250);
+        assert_eq!(all_res["truncated"].as_bool(), Some(false));
+        assert!(all_res["text"].as_str().unwrap().contains("hist-001"));
+        assert!(all_res["text"].as_str().unwrap().contains("hist-260"));
+
+        // 2) source=visible returns only the 6-row viewport
+        let vis_res = read_pane_with_opts(
+            &tmp,
+            &pty,
+            None,
+            &seat_id,
+            PaneReadOpts {
+                source: "visible".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(vis_res["resolved_source"].as_str(), Some("visible"));
+        assert!(vis_res["lines"].as_array().unwrap().len() <= 6);
+        assert!(!vis_res["text"].as_str().unwrap().contains("hist-001"));
+
+        // 3) pagination with offset + lines sets truncated=true accurately
+        let page = read_pane_with_opts(
+            &tmp,
+            &pty,
+            None,
+            &seat_id,
+            PaneReadOpts {
+                source: "all".into(),
+                offset: Some(10),
+                lines: Some(25),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page["lines"].as_array().unwrap().len(), 25);
+        assert_eq!(page["truncated"].as_bool(), Some(true));
+
+        // 4) recent_unwrapped rejoins soft-wrapped rows
+        let unw = read_pane_with_opts(
+            &tmp,
+            &pty,
+            None,
+            &seat_id,
+            PaneReadOpts {
+                source: "recent_unwrapped".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            unw["text"]
+                .as_str()
+                .unwrap()
+                .contains("123456789012345678901234WRAPPED_END")
+        );
+
+        // 5) format=ansi preserves escape codes
+        let ansi = read_pane_with_opts(
+            &tmp,
+            &pty,
+            None,
+            &seat_id,
+            PaneReadOpts {
+                source: "all".into(),
+                format: "ansi".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ansi["format"].as_str(), Some("ansi"));
+        assert!(ansi["text"].as_str().unwrap().contains("\x1b["));
+
+        // 6) backwards-compatible read_pane wrapper still returns .lines & .text
+        let compat = read_pane(&tmp, &pty, &seat_id, Some(10)).unwrap();
+        assert_eq!(compat["lines"].as_array().unwrap().len(), 10);
 
         pty.kill_all();
         let _ = fs::remove_dir_all(&tmp);

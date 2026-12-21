@@ -14,7 +14,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use lattice_core::validate::SchemaRegistry;
 use lattice_ipc::{ControlClient, default_runtime_dir};
@@ -57,6 +57,14 @@ DAEMON & TRANSPORTS (mutually exclusive — never auto-starts port 22):
 TAILCAT KEYS & REMOTE ACCESS (default unprivileged port 3478):
   lattice tailcat setkey --seed <secret>            Pre-derive deterministic tunnel key (no random generation)
   lattice tailcat serve [--seed <secret>]           Daemon + host API + Tailcat; prints stable tc... address
+QUICK START (4 super-options):
+  lattice up                                              Start Lattice (Tailcat)
+  lattice up --self-hosted <url>                          Start with private DERP (fail-shut)
+  lattice up secure                                       Max security (PQC mTLS + pair-once)
+  lattice up secure --self-hosted <url>                   Max security + private DERP (fail-shut)
+  lattice join <name> <tc...> [--self-hosted] [--mtls-bundle]  Join a remote machine in one command
+  lattice stop                                            Stop all local Lattice services
+
   lattice tailcat serve --key-file <path>           Load pre-provisioned Tailcat key JSON from explicit path
   lattice tailcat join <label> <tc...>              Connect a remote Tailcat host to this Web UI
   lattice host start | status | stop [--port N]     Daemon + loopback host API for SSH port-forwarding
@@ -86,31 +94,31 @@ SHELL TAB AUTOCOMPLETE:
 )]
 struct Cli {
     /// Runtime directory holding daemon/session sockets (control.sock, pty.sock, bus.sock)
-    #[arg(long, global = true, help_heading = "Connection & Runtime")]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "Connection & Runtime")]
     runtime_dir: Option<PathBuf>,
     /// Explicit Unix socket path override (env: LATTICE_BUS_SOCKET / LATTICE_SOCKET)
-    #[arg(long, global = true, help_heading = "Connection & Runtime")]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "Connection & Runtime")]
     socket: Option<PathBuf>,
     /// Named Lattice session/instance (env: LATTICE_SESSION)
-    #[arg(long, global = true, help_heading = "Connection & Runtime")]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "Connection & Runtime")]
     session: Option<String>,
     /// Forward workspace/tab/pane/batch commands to a saved remote SSH or Tailcat machine
-    #[arg(long, global = true, help_heading = "Connection & Runtime")]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "Connection & Runtime")]
     machine: Option<String>,
     /// Port this computer's Web UI / host API listens on (default 3478; env: LATTICE_WEB_PORT)
-    #[arg(long, global = true, env = "LATTICE_WEB_PORT", default_value_t = DEFAULT_LATTICE_PORT, help_heading = "Connection & Runtime")]
+    #[arg(long, global = true, hide_short_help = true, env = "LATTICE_WEB_PORT", default_value_t = DEFAULT_LATTICE_PORT, help_heading = "Connection & Runtime")]
     web_port: u16,
     /// Daemon data directory (Fjall LSM state, runs, worktrees) used when auto-starting
-    #[arg(long, global = true, help_heading = "Startup & Mode")]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "Startup & Mode")]
     data_dir: Option<PathBuf>,
     /// Coding harness for the Orchestrator Seat when auto-starting (codex | opencode | claude | agy | grok | cursor-agent | mock | <profile>)
-    #[arg(long, global = true, help_heading = "Startup & Mode")]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "Startup & Mode")]
     orchestrator_harness: Option<String>,
     /// Do not auto-start the bundled daemon when attaching the TUI
-    #[arg(long, global = true, help_heading = "Startup & Mode")]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "Startup & Mode")]
     no_auto_start: bool,
     /// Force strict local-only TUI view (default for bare `lattice` auto-start; also hides existing host peers)
-    #[arg(long, alias = "local-only", global = true, help_heading = "Startup & Mode")]
+    #[arg(long, alias = "local-only", global = true, hide_short_help = true, help_heading = "Startup & Mode")]
     tui_only: bool,
     /// Print machine-readable JSON output
     #[arg(long, global = true, help_heading = "Output")]
@@ -120,6 +128,12 @@ struct Cli {
     skill: bool,
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum UpPreset {
+    /// Max security: auto-init PKI + fail-shut PQC mTLS + pair-once + single-controller lock
+    Secure,
 }
 
 #[derive(Subcommand)]
@@ -395,23 +409,136 @@ EXAMPLES:
         #[arg(long)]
         install: bool,
     },
-    /// Start or resume Lattice on this system (resumes established service if installed, or starts standalone + prints tunnel token)
+    /// Start Lattice on this machine
     #[command(
         alias = "start",
-        after_help = "\
-EXAMPLES:
-  lattice up                     Resume installed service, or start standalone Lattice + print tunnel token
-  lattice up --port 3479         Start standalone Lattice on a custom unprivileged port
-  lattice up --regenerate        Rotate the Tailcat key and generate a fresh tunnel token
-  lattice up --json              Machine-readable startup summary"
+        before_help = "\
+MODES:
+  lattice up                                  Start Lattice (Tailcat)
+  lattice up --self-hosted <url>              Start with private DERP (fail-shut)
+  lattice up secure                           Max security (PQC mTLS + pair-once)
+  lattice up secure --self-hosted <url>       Max security + private DERP (fail-shut)"
     )]
     Up {
-        /// Loopback port for standalone host API / Tailcat (default: --web-port, 3478)
-        #[arg(long)]
+        /// Optional preset: `secure` (auto PKI, fail-shut PQC mTLS, pair-once, 1 controller)
+        #[arg(value_enum)]
+        mode: Option<UpPreset>,
+        /// Self-hosted DERP server (URL, host[:port], or saved name; strict fail-shut)
+        #[arg(
+            long = "self-hosted",
+            alias = "derp",
+            alias = "tailcat-hosted",
+            env = "LATTICE_TAILCAT_DERP",
+            hide_env = true,
+            value_name = "URL"
+        )]
+        self_hosted: Option<String>,
+        /// Host loopback port (default: 3478)
+        #[arg(long, value_name = "PORT", help_heading = "Advanced Options")]
         port: Option<u16>,
-        /// Rotate the Tailcat key and generate a fresh tunnel token
-        #[arg(long)]
+        /// CA PEM file for a custom self-hosted DERP server
+        #[arg(long = "ca", alias = "derp-ca", env = "LATTICE_TAILCAT_DERP_CA", hide_env = true, value_name = "FILE", help_heading = "Advanced Options")]
+        ca: Option<PathBuf>,
+        /// Pinned 64-hex SHA-256 cert fingerprint for a custom DERP server
+        #[arg(long = "pin", alias = "derp-pin", env = "LATTICE_TAILCAT_DERP_PIN", hide_env = true, value_name = "SHA256", help_heading = "Advanced Options")]
+        pin: Option<String>,
+        /// Access key for an authenticated self-hosted DERP server
+        #[arg(long = "derp-key", env = "LATTICE_TAILCAT_DERP_KEY", hide_env = true, value_name = "KEY", help_heading = "Advanced Options")]
+        derp_key: Option<String>,
+        /// File containing the access key for an authenticated self-hosted DERP server
+        #[arg(long = "derp-key-file", value_name = "FILE", hide_short_help = true, help_heading = "Advanced Options")]
+        derp_key_file: Option<PathBuf>,
+        /// Force strict DERP relay-only privacy mode (no STUN, no UDP hole-punching, hides peer public IPs)
+        #[arg(long = "relay-only", env = "LATTICE_TAILCAT_RELAY_ONLY", hide_env = true, hide_short_help = true, help_heading = "Advanced Options")]
+        relay_only: bool,
+        /// Auto-stop after duration (e.g. 2h, 30m)
+        #[arg(long, value_name = "DUR", help_heading = "Advanced Options")]
+        ttl: Option<String>,
+        /// Tailcat key name (default: lattice)
+        #[arg(long, default_value = "lattice", value_name = "NAME", help_heading = "Advanced Options")]
+        key: String,
+        /// Enable fail-shut TLS 1.3 PQC mTLS (shorthand: `lattice up secure`)
+        #[arg(long, hide = true)]
+        mtls: bool,
+        /// Explicit mTLS port override
+        #[arg(long, value_name = "PORT", hide_short_help = true, help_heading = "Advanced Options")]
+        mtls_port: Option<u16>,
+        /// Client cert label (CN=lattice-ui-<label>)
+        #[arg(long, default_value = "webui", value_name = "NAME", hide_short_help = true, help_heading = "Advanced Options")]
+        label: String,
+        /// Encrypt the generated `ltmtls1:...` client cert bundle with a passphrase
+        #[arg(long, value_name = "PASS", hide_short_help = true, help_heading = "Advanced Options")]
+        passphrase: Option<String>,
+        /// Rotate Tailcat identity key and generate a new address
+        #[arg(long, hide_short_help = true, help_heading = "Advanced Options")]
         regenerate: bool,
+        /// Apply a named security profile (work | homelab | lockdown | ...)
+        #[arg(long, env = "LATTICE_PROFILE", value_name = "NAME", hide_short_help = true, help_heading = "Advanced Options")]
+        profile: Option<String>,
+        /// First-UI pairing window (default: 5m; 0 disables)
+        #[arg(long, default_value = "5m", value_name = "DUR", hide_short_help = true, help_heading = "Advanced Options")]
+        pair_window: String,
+        /// Allow pairing multiple UIs (ignored by `secure`)
+        #[arg(long, hide_short_help = true, help_heading = "Advanced Options")]
+        allow_multi_pair: bool,
+        /// Max concurrent remote controllers (ignored by `secure`)
+        #[arg(long, default_value_t = 1, value_name = "N", hide_short_help = true, help_heading = "Advanced Options")]
+        max_remote_controllers: u32,
+        /// Explicit DERP relay mode override (public | private | off)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_MODE", value_name = "MODE", hide = true)]
+        derp_mode: Option<String>,
+        /// Saved private DERP server name/id override
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_SERVER", value_name = "NAME", hide = true)]
+        derp_server: Option<String>,
+    },
+    /// Join a remote Lattice computer in one command
+    #[command(
+        before_help = "\
+EXAMPLES:
+  lattice join prod tc...
+  lattice join prod tc... --self-hosted https://derp.example.com:8443
+  lattice join prod tc... --mtls-bundle ltmtls1:...
+  lattice join prod tc... --self-hosted https://derp.example.com:8443 --mtls-bundle ltmtls1:..."
+    )]
+    Join {
+        /// Friendly name for this computer (e.g. prod, gpu-box, laptop)
+        name: String,
+        /// Remote Tailcat address (`tc...`, printed by `lattice up`)
+        address: String,
+        /// Self-hosted DERP server (URL, host[:port], or saved name; strict fail-shut)
+        #[arg(
+            long = "self-hosted",
+            alias = "derp",
+            alias = "tailcat-hosted",
+            env = "LATTICE_TAILCAT_DERP",
+            hide_env = true,
+            value_name = "URL"
+        )]
+        self_hosted: Option<String>,
+        /// Copy-pasted `ltmtls1:...` client cert bundle (printed by `lattice up secure`)
+        #[arg(long = "mtls-bundle", alias = "bundle", alias = "cert", value_name = "BUNDLE")]
+        mtls_bundle: Option<String>,
+        /// Access key for an authenticated self-hosted DERP server
+        #[arg(long = "derp-key", env = "LATTICE_TAILCAT_DERP_KEY", hide_env = true, value_name = "KEY")]
+        derp_key: Option<String>,
+        /// File containing the access key for an authenticated self-hosted DERP server
+        #[arg(long = "derp-key-file", value_name = "FILE", hide_short_help = true, help_heading = "Advanced Options")]
+        derp_key_file: Option<PathBuf>,
+        /// Force strict DERP relay-only privacy mode (no STUN, no UDP hole-punching, hides peer public IPs)
+        #[arg(long = "relay-only", env = "LATTICE_TAILCAT_RELAY_ONLY", hide_env = true, hide_short_help = true, help_heading = "Advanced Options")]
+        relay_only: bool,
+        /// Passphrase if `--mtls-bundle` was encrypted
+        #[arg(long, value_name = "PASS", hide_short_help = true, help_heading = "Advanced Options")]
+        passphrase: Option<String>,
+        /// CA PEM file for a custom self-hosted DERP server
+        #[arg(long = "ca", alias = "derp-ca", env = "LATTICE_TAILCAT_DERP_CA", hide_env = true, value_name = "FILE", hide_short_help = true, help_heading = "Advanced Options")]
+        ca: Option<PathBuf>,
+        /// Pinned 64-hex SHA-256 cert fingerprint for a custom DERP server
+        #[arg(long = "pin", alias = "derp-pin", env = "LATTICE_TAILCAT_DERP_PIN", hide_env = true, value_name = "SHA256", hide_short_help = true, help_heading = "Advanced Options")]
+        pin: Option<String>,
+        /// Remote host port override (default: 3478, or embedded port from `--mtls-bundle`)
+        #[arg(long, value_name = "PORT", hide_short_help = true, help_heading = "Advanced Options")]
+        remote_port: Option<u16>,
     },
     /// Shut down everything Lattice on this system (Web UI / host API, Tailcat serve, and daemon)
     #[command(
@@ -627,10 +754,38 @@ NOTE: Privileged port 22 and ports < 1024 (non-root) are rejected. SSH remotes f
         #[command(subcommand)]
         action: TlsAction,
     },
-    /// Manage local-only Mesh RBAC boolean exposure toggles (list, status, set, reset)
+    /// Manage local-only Mesh RBAC boolean exposure toggles (list, status, set, reset, profile)
     Policy {
         #[command(subcommand)]
         action: PolicyAction,
+    },
+    /// Manage named scenario security & permission profiles (list, show, apply, save, delete)
+    #[command(alias = "profiles")]
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// Emergency one-command panic switch: disable all 17 Mesh RBAC toggles, sever remote tunnels, evict controllers, and log CRITICAL audit event
+    Lockdown {
+        /// Also revoke all paired Tailcat client peer identities in peers.json
+        #[arg(long)]
+        revoke_peers: bool,
+        /// Also rotate the local Tailcat identity keypair
+        #[arg(long)]
+        rotate_keys: bool,
+        /// Optional incident reason recorded in the hash-chained audit log
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Inspect and cryptographically verify the tamper-evident hash-chained security audit log
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+    /// Inspect and live-test zero-CVE native OS sandboxing (Linux bwrap/Landlock/seccomp, macOS Seatbelt)
+    Sandbox {
+        #[command(subcommand)]
+        action: SandboxAction,
     },
     /// Inspect or update persistent Lattice settings (theme, harnesses, default bundle, animation)
     Settings {
@@ -1136,11 +1291,30 @@ enum PaneAction {
         #[arg(long)]
         session: Option<String>,
     },
-    /// Read visible screen output from a pane target ([m:]w:t:p)
+    /// Read screen & scrollback history from a pane target ([m:]w:t:p or seat_id) without scrolling
     Read {
         target: String,
+        /// Source: auto | visible | recent | recent-unwrapped | all | transcript
+        #[arg(long)]
+        source: Option<String>,
+        /// Read full pane history (shorthand for --source all)
+        #[arg(long)]
+        all: bool,
+        /// Maximum number of lines to return
         #[arg(long)]
         lines: Option<usize>,
+        /// 0-based line offset for pagination from the start of history
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Output format: text | ansi
+        #[arg(long)]
+        format: Option<String>,
+        /// Preserve ANSI escape codes (shorthand for --format ansi)
+        #[arg(long)]
+        ansi: bool,
+        /// Opt-in active wheel harvest on alt-screen panes (default OFF: zero scrolling)
+        #[arg(long)]
+        harvest_alt_screen: bool,
     },
     /// Send a message/prompt to a pane or coding agent (optionally with --attach files)
     Tell {
@@ -1429,11 +1603,30 @@ enum AgentAction {
         #[arg(long, alias = "timeout-ms", default_value_t = 180000)]
         timeout: u64,
     },
-    /// Read screen text from an agent pane
+    /// Read screen & scrollback history from an agent pane without scrolling
     Read {
         target: String,
+        /// Source: auto | visible | recent | recent-unwrapped | all | transcript
+        #[arg(long)]
+        source: Option<String>,
+        /// Read full pane history (shorthand for --source all)
+        #[arg(long)]
+        all: bool,
+        /// Maximum number of lines to return
         #[arg(long)]
         lines: Option<usize>,
+        /// 0-based line offset for pagination from the start of history
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Output format: text | ansi
+        #[arg(long)]
+        format: Option<String>,
+        /// Preserve ANSI escape codes (shorthand for --format ansi)
+        #[arg(long)]
+        ansi: bool,
+        /// Opt-in active wheel harvest on alt-screen panes (default OFF: zero scrolling)
+        #[arg(long)]
+        harvest_alt_screen: bool,
     },
     /// Read or clear an agent's inbox (defaults to your own pane)
     Inbox {
@@ -1517,6 +1710,27 @@ enum MachinesAction {
         /// Pinned 64-hex SHA-256 server certificate fingerprint
         #[arg(long)]
         mtls_fingerprint: Option<String>,
+        /// Self-hosted DERP endpoint URL, host[:port], /derpmap.json URL, or saved name (strict fail-shut private DERP)
+        #[arg(long, alias = "self-hosted", alias = "tailcat-hosted", env = "LATTICE_TAILCAT_DERP")]
+        derp: Option<String>,
+        /// Optional CA PEM file path for verifying the custom self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_CA")]
+        derp_ca: Option<PathBuf>,
+        /// Optional pinned 64-hex SHA-256 TLS certificate fingerprint for the custom DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_PIN")]
+        derp_pin: Option<String>,
+        /// Access key for an authenticated self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_KEY", hide_env = true)]
+        derp_key: Option<String>,
+        /// File containing the access key for an authenticated self-hosted DERP server
+        #[arg(long)]
+        derp_key_file: Option<PathBuf>,
+        /// Per-machine Tailcat DERP mode override (public | private | off)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_MODE")]
+        derp_mode: Option<String>,
+        /// Saved private DERP server name/id for this machine (implies --derp-mode private if unset)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_SERVER")]
+        derp_server: Option<String>,
     },
     /// Configure TLS 1.3 mTLS settings and certificates for `local` or a remote machine (`tc1`, `ssh1`, ...)
     Mtls {
@@ -1613,6 +1827,15 @@ enum HostAction {
         /// Host API port to check (default: --web-port, 3478)
         #[arg(long)]
         port: Option<u16>,
+        /// Address to probe (default: 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+    },
+    /// Run the built-in pure-Rust headless host API in the foreground (used by `lattice host start`)
+    #[command(name = "serve-rust", hide = true)]
+    ServeRust {
+        #[arg(long, default_value_t = 3478)]
+        port: u16,
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
     },
@@ -1665,6 +1888,82 @@ EXAMPLES:
         /// Explicit Tailcat WireGuard preshared key (`psk:<64-hex>` or 64-char hex)
         #[arg(long, env = "LATTICE_TAILCAT_PSK", help_heading = "Key Provisioning (Optional — Skips Random Generation)")]
         preshared_key: Option<String>,
+        /// Time-boxed pairing window for the first remote UI (default 5m; 0 closes auto-pairing)
+        #[arg(long, default_value = "5m", help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        pair_window: String,
+        /// Allow pairing multiple trusted UIs (default OFF: strict 1-UI pair-once; still enforces single active controller)
+        #[arg(long, help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        allow_multi_pair: bool,
+        /// Maximum concurrent active remote UI controllers (default 1)
+        #[arg(long, default_value_t = 1, help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        max_remote_controllers: u32,
+        /// Legacy compatibility: allow any peer knowing the tc... bearer address (forbidden in work/lockdown profiles)
+        #[arg(long, help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        allow_unpinned_bearer: bool,
+        /// Self-hosted DERP endpoint URL, host[:port], /derpmap.json URL, or saved name (strict fail-shut private DERP)
+        #[arg(long, alias = "self-hosted", alias = "tailcat-hosted", env = "LATTICE_TAILCAT_DERP", help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        derp: Option<String>,
+        /// Optional CA PEM file path for verifying the custom self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_CA", help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        derp_ca: Option<PathBuf>,
+        /// Optional pinned 64-hex SHA-256 TLS certificate fingerprint for the custom DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_PIN", help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        derp_pin: Option<String>,
+        /// Access key for an authenticated self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_KEY", hide_env = true, help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        derp_key: Option<String>,
+        /// File containing the access key for an authenticated self-hosted DERP server
+        #[arg(long, help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        derp_key_file: Option<PathBuf>,
+        /// Force strict DERP relay-only privacy mode (no STUN, no UDP hole-punching, hides peer public IPs)
+        #[arg(long, env = "LATTICE_TAILCAT_RELAY_ONLY", hide_env = true, help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        relay_only: bool,
+        /// DERP relay mode override (public | private | off)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_MODE", help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        derp_mode: Option<String>,
+        /// Saved private DERP server name/id override
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_SERVER", help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        derp_server: Option<String>,
+        /// Optional public DERP region ID pin (e.g. 1=NYC, 2=SFO, 4=FRA, 8=LDN; skips latency probe)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_REGION", help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        derp_region: Option<i64>,
+        /// Ephemeral session TTL (e.g. 2h, 30m); automatically stops serving when elapsed
+        #[arg(long, help_heading = "Peer Auth & Relay Policy (ADR-0024)")]
+        ttl: Option<String>,
+    },
+    /// Open a time-boxed pairing window (default 5m) so a Web UI can pair & pin its key
+    Pair {
+        /// Pairing window duration (default 5m; 0 closes window immediately)
+        #[arg(long, default_value = "5m")]
+        window: String,
+        /// Allow pairing multiple UIs instead of strict 1-UI pair-once
+        #[arg(long)]
+        allow_multi: bool,
+    },
+    /// Explicitly allowlist a client Web UI's Tailcat public key (`nodekey:<64-hex>`)
+    Allow {
+        /// Client Tailcat node public key (`nodekey:<64-hex>` or 64-char hex)
+        pubkey: String,
+        /// Friendly label for this UI peer
+        #[arg(long)]
+        label: Option<String>,
+        /// Optional pinned SHA-256 fingerprint of this peer's mTLS client certificate
+        #[arg(long)]
+        cert_fp: Option<String>,
+    },
+    /// List authorized Tailcat UI peers, active controller lock, and pairing window status
+    Peers,
+    /// Revoke a paired Tailcat UI peer (by id, pubkey, label, or 'all') and disconnect it live
+    Revoke {
+        /// Peer ID, label, nodekey:..., or 'all'
+        target: String,
+    },
+    /// Print this machine's persistent Tailcat client public key (`nodekey:...`) for remote allowlisting
+    Whoami,
+    /// Configure Public / Private / Hybrid / Direct-Only DERP relays and saved private DERP servers
+    Derp {
+        #[command(subcommand)]
+        action: TailcatDerpAction,
     },
     /// Stop this computer's Tailcat tunnel (the host API keeps running; stop it with `lattice host stop`)
     #[command(alias = "down", alias = "disconnect")]
@@ -1682,6 +1981,27 @@ EXAMPLES:
         /// Port the remote computer's Lattice host listens on (what it passed to `lattice tailcat serve --port`)
         #[arg(long, env = "LATTICE_REMOTE_PORT", default_value_t = DEFAULT_LATTICE_PORT)]
         remote_port: u16,
+        /// Self-hosted DERP endpoint URL, host[:port], /derpmap.json URL, or saved name (strict fail-shut private DERP)
+        #[arg(long, alias = "self-hosted", alias = "tailcat-hosted", env = "LATTICE_TAILCAT_DERP")]
+        derp: Option<String>,
+        /// Optional CA PEM file path for verifying the custom self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_CA")]
+        derp_ca: Option<PathBuf>,
+        /// Optional pinned 64-hex SHA-256 TLS certificate fingerprint for the custom DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_PIN")]
+        derp_pin: Option<String>,
+        /// Access key for an authenticated self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_KEY", hide_env = true)]
+        derp_key: Option<String>,
+        /// File containing the access key for an authenticated self-hosted DERP server
+        #[arg(long)]
+        derp_key_file: Option<PathBuf>,
+        /// Per-machine Tailcat DERP mode override (public | private | off)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_MODE")]
+        derp_mode: Option<String>,
+        /// Saved private DERP server name/id for this machine (implies --derp-mode private if unset)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_SERVER")]
+        derp_server: Option<String>,
     },
     /// Forward local TCP port(s) to a remote Tailcat address using the native embedded engine
     Forward {
@@ -1693,6 +2013,30 @@ EXAMPLES:
         /// Port mapping(s) in local:remote form (e.g. 17327:3478)
         #[arg(required = true)]
         mappings: Vec<String>,
+        /// Self-hosted DERP endpoint URL, host[:port], /derpmap.json URL, or saved name (strict fail-shut private DERP)
+        #[arg(long, alias = "self-hosted", alias = "tailcat-hosted", env = "LATTICE_TAILCAT_DERP")]
+        derp: Option<String>,
+        /// Optional CA PEM file path for verifying the custom self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_CA")]
+        derp_ca: Option<PathBuf>,
+        /// Optional pinned 64-hex SHA-256 TLS certificate fingerprint for the custom DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_PIN")]
+        derp_pin: Option<String>,
+        /// Access key for an authenticated self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_KEY", hide_env = true)]
+        derp_key: Option<String>,
+        /// File containing the access key for an authenticated self-hosted DERP server
+        #[arg(long)]
+        derp_key_file: Option<PathBuf>,
+        /// Force strict DERP relay-only privacy mode (no STUN, no UDP hole-punching, hides peer public IPs)
+        #[arg(long, env = "LATTICE_TAILCAT_RELAY_ONLY", hide_env = true)]
+        relay_only: bool,
+        /// Tailcat DERP mode override (public | private | off)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_MODE")]
+        derp_mode: Option<String>,
+        /// Saved private DERP server name/id (implies --derp-mode private if unset)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_SERVER")]
+        derp_server: Option<String>,
     },
     /// Ping a remote Tailcat address natively to verify direct/DERP WireGuard connectivity
     Ping {
@@ -1704,6 +2048,30 @@ EXAMPLES:
         /// Timeout in milliseconds (default: 10000)
         #[arg(long, default_value_t = 10000)]
         timeout_ms: i64,
+        /// Self-hosted DERP endpoint URL, host[:port], /derpmap.json URL, or saved name (strict fail-shut private DERP)
+        #[arg(long, alias = "self-hosted", alias = "tailcat-hosted", env = "LATTICE_TAILCAT_DERP")]
+        derp: Option<String>,
+        /// Optional CA PEM file path for verifying the custom self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_CA")]
+        derp_ca: Option<PathBuf>,
+        /// Optional pinned 64-hex SHA-256 TLS certificate fingerprint for the custom DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_PIN")]
+        derp_pin: Option<String>,
+        /// Access key for an authenticated self-hosted DERP server
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_KEY", hide_env = true)]
+        derp_key: Option<String>,
+        /// File containing the access key for an authenticated self-hosted DERP server
+        #[arg(long)]
+        derp_key_file: Option<PathBuf>,
+        /// Force strict DERP relay-only privacy mode (no STUN, no UDP hole-punching, hides peer public IPs)
+        #[arg(long, env = "LATTICE_TAILCAT_RELAY_ONLY", hide_env = true)]
+        relay_only: bool,
+        /// Tailcat DERP mode override (public | private | off)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_MODE")]
+        derp_mode: Option<String>,
+        /// Saved private DERP server name/id (implies --derp-mode private if unset)
+        #[arg(long, env = "LATTICE_TAILCAT_DERP_SERVER")]
+        derp_server: Option<String>,
     },
     /// Parse a Tailcat address locally into public metadata JSON (no network access)
     Parse {
@@ -1757,6 +2125,85 @@ EXAMPLES:
         /// Delete the saved key instead of generating one
         #[arg(long)]
         delete: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TailcatDerpAction {
+    /// Show active DERP relay mode and all saved private DERP servers
+    List,
+    /// Set active DERP relay mode: public | private | hybrid | off
+    Mode {
+        /// Relay mode: public | private | hybrid | off
+        mode: String,
+    },
+    /// Add or update a saved private DERP server (for corporate/self-hosted relays)
+    Add {
+        /// Unique name/id for this private DERP server (e.g. corp-us)
+        name: String,
+        /// Direct DERP node hostname (e.g. derp.corp.example)
+        #[arg(long)]
+        host: Option<String>,
+        /// Custom https:// DERP map JSON URL
+        #[arg(long)]
+        url: Option<String>,
+        /// DERP HTTPS port (default 443)
+        #[arg(long, default_value_t = 443)]
+        derp_port: u16,
+        /// STUN UDP port (default 3478)
+        #[arg(long, default_value_t = 3478)]
+        stun_port: u16,
+        /// DERP region ID (default 901)
+        #[arg(long, default_value_t = 901)]
+        region_id: u32,
+        /// Optional pinned IPv4 address for this private DERP node
+        #[arg(long)]
+        ipv4: Option<String>,
+        /// Optional pinned IPv6 address for this private DERP node
+        #[arg(long)]
+        ipv6: Option<String>,
+        /// Optional SHA-256 TLS certificate fingerprint pin (64 hex chars)
+        #[arg(long)]
+        cert_pin: Option<String>,
+        /// Optional private CA PEM path for verifying this DERP server
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// Permit corporate RFC1918 private IPs for this server (loopback & cloud IMDS stay unconditionally blocked)
+        #[arg(long)]
+        allow_private_ip: bool,
+        /// Access key sent when authenticating to this private DERP server (never logged or embedded in tc...)
+        #[arg(long = "auth-key", alias = "derp-key", env = "LATTICE_TAILCAT_DERP_KEY", hide_env = true)]
+        auth_key: Option<String>,
+        /// File containing the access key for this private DERP server
+        #[arg(long = "auth-key-file", alias = "derp-key-file")]
+        auth_key_file: Option<PathBuf>,
+        /// HTTP header name for the access key (default: Authorization with `Bearer <key>`)
+        #[arg(long)]
+        auth_header: Option<String>,
+        /// Custom DERP HTTP upgrade path (default: /derp)
+        #[arg(long)]
+        derp_path: Option<String>,
+        /// Optional client certificate PEM path for mTLS authentication to this private DERP server
+        #[arg(long)]
+        client_cert: Option<PathBuf>,
+        /// Optional client private key PEM path for mTLS authentication to this private DERP server
+        #[arg(long)]
+        client_key: Option<PathBuf>,
+    },
+    /// Live-test TLS, access key, HTTP 101 upgrade, and DERP🔑 magic for a saved private DERP server
+    Test {
+        /// Saved server ID or name
+        name: String,
+    },
+    /// Select the active saved private DERP server
+    Use {
+        /// Saved server ID or name
+        name: String,
+    },
+    /// Remove a saved private DERP server
+    Remove {
+        /// Saved server ID or name
+        name: String,
     },
 }
 
@@ -4004,11 +4451,14 @@ enum TlsAction {
         #[arg(long)]
         to_vault: bool,
     },
-    /// Validate local PKI, persist mTLS enabled settings, and hot-reload daemon if running
+    /// Validate local PKI, persist mTLS enabled settings (fail-shut by default), and hot-reload daemon if running
     Enable {
-        /// Fail closed: reject plaintext non-mTLS connections
+        /// Fail shut: reject plaintext non-mTLS connections (default when enabling mTLS)
         #[arg(long)]
         required: bool,
+        /// Explicitly turn mtls_required OFF to permit plaintext/primary fallback if mTLS fails
+        #[arg(long, alias = "no-require", conflicts_with = "required")]
+        allow_fallback: bool,
         /// Require strict mTLS on Web Hub listener as well
         #[arg(long)]
         strict_web: bool,
@@ -4078,6 +4528,91 @@ enum TlsAction {
         #[arg(long)]
         pqc_required: bool,
     },
+    /// Print step-by-step guide for mTLS cert generation, copy-paste pairing, and enterprise OpenSSL CAs
+    #[command(alias = "info", alias = "how-to")]
+    Guide,
+    /// Generate a host PKI (if needed) + dedicated Web UI client cert as a copy-pasteable `ltmtls1:...` bundle or raw PEMs
+    Pair {
+        /// Friendly label for the Web UI receiving this client cert (embedded in CN=lattice-ui-<label>)
+        #[arg(long, default_value = "webui")]
+        label: String,
+        /// Server SAN hostname the Web UI will verify (default: localhost)
+        #[arg(long, default_value = "localhost")]
+        san: String,
+        /// mTLS listener port embedded in pairing bundle (defaults to active host mTLS port, or 3478 on headless standalone / 3479 on Web UI)
+        #[arg(long)]
+        mtls_port: Option<u16>,
+        /// Client certificate validity in days (default: 90)
+        #[arg(long, default_value_t = 90)]
+        days: u32,
+        /// Key algorithm: p256 | ed25519
+        #[arg(long, default_value = "p256")]
+        alg: String,
+        /// Optional passphrase to ChaCha20-Poly1305 encrypt the `ltmtls1:...` bundle for safe copy-paste
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Output format: bundle (ltmtls1:...) | pem (raw CA, client cert, client key blocks)
+        #[arg(long, default_value = "bundle")]
+        format: String,
+        /// PKI directory (default: $LATTICE_TLS_DIR or ~/.config/lattice/tls)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// List all built-in scenario profiles (full, homelab, pair-coding, observer, ci-runner, work, lockdown) and custom profiles
+    List,
+    /// Show detailed policy & transport settings for a profile (defaults to active profile)
+    Show {
+        /// Profile name (defaults to currently active profile)
+        name: Option<String>,
+    },
+    /// Apply a named security & permission profile locally (local CLI only)
+    Apply {
+        /// Profile name (e.g. work, pair-coding, observer, ci-runner, homelab, full, lockdown)
+        name: String,
+    },
+    /// Save the machine's current Mesh RBAC toggle set as a reusable custom profile
+    Save {
+        /// Custom profile name
+        name: String,
+        /// Optional description
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Delete a user-saved custom profile
+    Delete {
+        /// Custom profile name
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditAction {
+    /// Show recent entries from the tamper-evident security audit log (`audit.jsonl`)
+    Tail {
+        /// Maximum entries to display (default: 50)
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+        /// Minimum severity filter: info | warn | critical
+        #[arg(long)]
+        severity: Option<String>,
+        /// Filter events by prefix (e.g. controller., profile., security.)
+        #[arg(long)]
+        event: Option<String>,
+    },
+    /// Cryptographically verify the entire SHA-256 hash chain of `audit.jsonl` (exits non-zero on tampering)
+    Verify,
+}
+
+#[derive(Subcommand)]
+enum SandboxAction {
+    /// Show detected zero-CVE native OS sandbox capabilities (Linux bwrap/Landlock/seccomp, macOS Seatbelt)
+    Status,
+    /// Run a live adversarial escape self-test inside the host's native OS sandbox
+    Test,
 }
 
 #[derive(Subcommand)]
@@ -4096,8 +4631,14 @@ enum PolicyAction {
         /// Toggle value: on | off | true | false | 1 | 0
         value: String,
     },
-    /// Reset Mesh RBAC policy toggles to defaults (15 ON + policy_remote_update=OFF; --machine <peer> requires policy_remote_update=on)
+    /// Reset Mesh RBAC policy toggles to defaults (16 ON + policy_remote_update=OFF; --machine <peer> requires policy_remote_update=on)
     Reset,
+    /// Manage named scenario permission profiles (alias for `lattice profile`)
+    #[command(alias = "profiles")]
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
 }
 
 fn parse_policy_bool(raw: &str) -> Result<bool, String> {
@@ -4108,6 +4649,179 @@ fn parse_policy_bool(raw: &str) -> Result<bool, String> {
             "invalid policy value '{other}'; expected on | off | true | false | 1 | 0"
         )),
     }
+}
+
+async fn handle_profile_action(
+    action: ProfileAction,
+    runtime_dir: &Path,
+    machine: Option<&str>,
+    web_port: u16,
+    as_json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let remote_machine = normalize_remote_machine(machine);
+    match action {
+        ProfileAction::List => {
+            let resp = if remote_machine.is_some() {
+                Some(
+                    call_daemon_or_remote_rpc(
+                        runtime_dir,
+                        remote_machine.as_deref(),
+                        web_port,
+                        "profile.list",
+                        json!({}),
+                    )
+                    .await?,
+                )
+            } else if let Ok(mut client) = ControlClient::connect_and_auth_cli(runtime_dir, "cli").await {
+                match client.call("profile.list", json!({})).await {
+                    Ok(v) if v.get("error").and_then(|e| e["code"].as_i64()) == Some(-32601) => None,
+                    Ok(v) => Some(v),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some(r) = resp {
+                if let Some(err) = r.get("error").filter(|e| !e.is_null()) {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&r)?);
+                    }
+                    return Err(err["message"].as_str().unwrap_or("profile.list failed").into());
+                }
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&r["result"])?);
+                } else {
+                    let active = r["result"]["active_profile"].as_str().unwrap_or("full");
+                    println!("Lattice Security & Permission Profiles (active: {active})");
+                    println!(
+                        "{:<2} {:<13} {:<8} {:<10} {:<9} {:<8} {}",
+                        "", "PROFILE", "TOGGLES", "PUB-DERP", "mTLS-REQ", "SANDBOX", "SCENARIO"
+                    );
+                    println!("{}", "-".repeat(100));
+                    if let Some(arr) = r["result"]["profiles"].as_array() {
+                        for p in arr {
+                            let mark = if p["active"].as_bool().unwrap_or(false) { "*" } else { " " };
+                            let name = p["name"].as_str().unwrap_or("");
+                            let en = p["enabled_toggles"].as_u64().unwrap_or(0);
+                            let tot = p["total_toggles"].as_u64().unwrap_or(17);
+                            let pub_derp = if p["allow_public_derp"].as_bool().unwrap_or(false) { "allow" } else { "BLOCKED" };
+                            let mtls = if p["mtls_required"].as_bool().unwrap_or(false) { "STRICT" } else { "fallback" };
+                            let sb = p["sandbox_mode"].as_str().unwrap_or("standard");
+                            let scen = p["scenario"].as_str().unwrap_or("");
+                            println!(
+                                "{mark:<2} {name:<13} {en:>2}/{tot:<5} {pub_derp:<10} {mtls:<9} {sb:<8} {scen}"
+                            );
+                        }
+                    }
+                }
+            } else {
+                // Offline fallback: print built-in profiles directly
+                let profiles = lattice_storage::builtin_security_profiles();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "active_profile": "full", "profiles": profiles }))?);
+                } else {
+                    println!("Lattice Built-In Security & Permission Profiles (daemon offline)");
+                    println!(
+                        "{:<13} {:<8} {:<10} {:<9} {:<8} {}",
+                        "PROFILE", "TOGGLES", "PUB-DERP", "mTLS-REQ", "SANDBOX", "SCENARIO"
+                    );
+                    println!("{}", "-".repeat(98));
+                    for p in &profiles {
+                        println!(
+                            "{:<13} {:>2}/{:<5} {:<10} {:<9} {:<8} {}",
+                            p.name,
+                            p.mesh_policy.enabled_count(),
+                            lattice_storage::MeshRbacPolicy::total_count(),
+                            if p.allow_public_derp { "allow" } else { "BLOCKED" },
+                            if p.mtls_required { "STRICT" } else { "fallback" },
+                            p.sandbox_mode.as_str(),
+                            p.scenario
+                        );
+                    }
+                }
+            }
+        }
+        ProfileAction::Show { name } => {
+            if let Ok(mut client) = ControlClient::connect_and_auth_cli(runtime_dir, "cli").await {
+                let resp = client
+                    .call("profile.get", json!({ "name": name }))
+                    .await?;
+                if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+                    return Err(err["message"].as_str().unwrap_or("profile.get failed").into());
+                }
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+                } else {
+                    let p = &resp["result"]["profile"];
+                    println!("Profile: {} (active={})", p["name"].as_str().unwrap_or("?"), resp["result"]["active"].as_bool().unwrap_or(false));
+                    println!("  Scenario               : {}", p["scenario"].as_str().unwrap_or(""));
+                    println!("  Description            : {}", p["description"].as_str().unwrap_or(""));
+                    println!("  Public DERP allowed    : {}", p["allow_public_derp"]);
+                    println!("  Strict mTLS required   : {}", p["mtls_required"]);
+                    println!("  Strict localhost auth  : {}", p["strict_localhost_auth"]);
+                    println!("  Signed releases req    : {}", p["require_signed_release"]);
+                    println!("  OS Sandbox mode        : {}", p["sandbox_mode"].as_str().unwrap_or("standard"));
+                    println!("  Pair-once / window     : {} ({}s)", p["pair_once_default"], p["pair_window_secs"]);
+                    println!("  Max active controllers : {}", p["max_active_controllers"]);
+                    println!("  Remote upgrades        : {}", p["mesh_policy"]["system_remote_upgrade"]);
+                }
+            } else if let Some(prof) = lattice_storage::find_builtin_profile(name.as_deref().unwrap_or("full")) {
+                println!("{}", serde_json::to_string_pretty(&prof)?);
+            } else {
+                return Err(format!("unknown security profile '{}'", name.as_deref().unwrap_or("?")).into());
+            }
+        }
+        ProfileAction::Apply { name } => {
+            if remote_machine.is_some() {
+                return Err("Security profiles can only be applied locally via the Lattice CLI.".into());
+            }
+            let mut client = ControlClient::connect_and_auth_cli(runtime_dir, "cli").await?;
+            let resp = client.call("profile.apply", json!({ "name": name })).await?;
+            if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+                return Err(err["message"].as_str().unwrap_or("profile.apply failed").into());
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+            } else {
+                println!(
+                    "Applied security profile '{}' locally ({}).",
+                    resp["result"]["applied"].as_str().unwrap_or(&name),
+                    resp["result"]["profile"]["scenario"].as_str().unwrap_or("")
+                );
+                if let Some(pol) = resp["result"].get("policy") {
+                    print_policy_table(pol);
+                }
+            }
+        }
+        ProfileAction::Save { name, description } => {
+            let mut client = ControlClient::connect_and_auth_cli(runtime_dir, "cli").await?;
+            let resp = client
+                .call("profile.save", json!({ "name": name, "description": description }))
+                .await?;
+            if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+                return Err(err["message"].as_str().unwrap_or("profile.save failed").into());
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+            } else {
+                println!("Saved custom security profile '{name}'.");
+            }
+        }
+        ProfileAction::Delete { name } => {
+            let mut client = ControlClient::connect_and_auth_cli(runtime_dir, "cli").await?;
+            let resp = client.call("profile.delete", json!({ "name": name })).await?;
+            if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+                return Err(err["message"].as_str().unwrap_or("profile.delete failed").into());
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp["result"])?);
+            } else {
+                println!("Deleted custom security profile '{name}': {}", resp["result"]["deleted"]);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn print_policy_table(payload: &Value) {
@@ -5617,10 +6331,36 @@ fn try_run_fast_bus_command(
                     call_session_rpc_sync(bind, "agent.wait", json!({ "target": resolve_target_arg(target.clone()), "match": r#match, "regex": regex, "until": until, "idle": idle, "timeout_ms": timeout }))?,
                     "ask",
                 ),
-                AgentAction::Read { target, lines } => (
-                    call_session_rpc_sync(bind, "agent.read", json!({ "target": resolve_target_arg(target.clone()), "lines": lines }))?,
-                    "read",
-                ),
+                AgentAction::Read {
+                    target,
+                    source,
+                    all,
+                    lines,
+                    offset,
+                    format,
+                    ansi,
+                    harvest_alt_screen,
+                } => {
+                    let eff_format = if *ansi {
+                        "ansi".to_string()
+                    } else {
+                        format.clone().unwrap_or_else(|| "text".to_string())
+                    };
+                    let mut p = json!({
+                        "target": resolve_target_arg(target.clone()),
+                        "lines": lines,
+                        "format": eff_format,
+                        "all": all,
+                        "harvest_alt_screen": harvest_alt_screen,
+                    });
+                    if let Some(src) = source {
+                        p["source"] = json!(src.replace('-', "_"));
+                    }
+                    if let Some(off) = offset {
+                        p["offset"] = json!(off);
+                    }
+                    (call_session_rpc_sync(bind, "agent.read", p)?, "read")
+                }
                 AgentAction::Inbox { target, clear } => (
                     call_session_rpc_sync(bind, "agent.inbox", json!({ "target": target.clone().map(resolve_target_arg), "clear": clear }))?,
                     "inbox",
@@ -6487,7 +7227,25 @@ fn try_run_fast_bus_command(
                     mtls_key,
                     mtls_server_name,
                     mtls_fingerprint,
+                    derp,
+                    derp_ca,
+                    derp_pin,
+                    derp_key,
+                    derp_key_file,
+                    derp_mode,
+                    derp_server,
                 } => {
+                    let resolved_key =
+                        read_derp_key_arg(derp_key.as_deref(), derp_key_file.as_deref())?;
+                    let (resolved_derp_mode, resolved_derp_server) =
+                        resolve_strict_derp_cli_options(
+                            derp.as_deref(),
+                            derp_ca.as_deref(),
+                            derp_pin.as_deref(),
+                            resolved_key.as_deref(),
+                            derp_mode.as_deref(),
+                            derp_server.as_deref(),
+                        )?;
                     let has_mtls_opts = *mtls
                         || mtls_port.is_some()
                         || mtls_ca.is_some()
@@ -6495,7 +7253,9 @@ fn try_run_fast_bus_command(
                         || mtls_key.is_some()
                         || mtls_server_name.is_some()
                         || mtls_fingerprint.is_some();
-                    if has_mtls_opts {
+                    let has_derp_opts =
+                        resolved_derp_mode.is_some() || resolved_derp_server.is_some();
+                    if has_mtls_opts || has_derp_opts {
                         let resp = run_hub_machine_add_mtls_sync(
                             &bind.runtime_dir,
                             bind.web_port,
@@ -6510,6 +7270,8 @@ fn try_run_fast_bus_command(
                             mtls_key.as_deref(),
                             mtls_server_name.as_deref(),
                             mtls_fingerprint.as_deref(),
+                            resolved_derp_mode.as_deref(),
+                            resolved_derp_server.as_deref(),
                         )?;
                         print_machine_add_mtls_summary(&resp, json_mode)?;
                     } else {
@@ -6632,8 +7394,150 @@ fn try_run_fast_bus_command(
                     seed,
                     private_key,
                     preshared_key,
+                    pair_window,
+                    allow_multi_pair,
+                    max_remote_controllers,
+                    allow_unpinned_bearer,
+                    derp,
+                    derp_ca,
+                    derp_pin,
+                    derp_key,
+                    derp_key_file,
+                    relay_only,
+                    derp_mode,
+                    derp_server,
+                    derp_region,
+                    ttl,
                     no_host: _,
                 } => {
+                    // Enforce active security profile invariants (`lockdown` / `work`) before opening Tailcat!
+                    let active_profile_obj = call_session_rpc_sync(bind, "profile.active", json!({}))
+                        .ok()
+                        .and_then(|resp| {
+                            resp.get("result")
+                                .and_then(|r| r.get("profile"))
+                                .and_then(|p| serde_json::from_value::<lattice_storage::SecurityProfile>(p.clone()).ok())
+                        });
+                    if let Some(ref prof) = active_profile_obj {
+                        if prof.max_active_controllers == 0 {
+                            return Err(format!(
+                                "refusing to start Tailcat under active security profile '{}' (remote controllers disabled; switch profile locally with `lattice profile use <name>`)",
+                                prof.name
+                            )
+                            .into());
+                        }
+                        if *allow_unpinned_bearer && (!prof.allow_public_derp || prof.name == "work" || prof.name == "lockdown") {
+                            return Err(format!(
+                                "--allow-unpinned-bearer is forbidden under active security profile '{}'",
+                                prof.name
+                            )
+                            .into());
+                        }
+                    }
+
+                    // Prepare peer pairing registry (default: 1-UI pair-once with 5m pairing window)
+                    let window_secs = lattice_tailcat::parse_duration_secs(pair_window)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    let mut reg = lattice_tailcat::PeerRegistry::load()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    reg.prepare_for_serve(
+                        window_secs,
+                        *allow_multi_pair,
+                        *max_remote_controllers,
+                        *allow_unpinned_bearer,
+                    );
+                    reg.save()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+                    // Apply optional CLI DERP & TTL overrides via process env for embedded Tailcat engine
+                    let resolved_key =
+                        read_derp_key_arg(derp_key.as_deref(), derp_key_file.as_deref())?;
+                    let (effective_derp_mode, effective_derp_server) =
+                        resolve_strict_derp_cli_options(
+                            derp.as_deref(),
+                            derp_ca.as_deref(),
+                            derp_pin.as_deref(),
+                            resolved_key.as_deref(),
+                            derp_mode.as_deref(),
+                            derp_server.as_deref(),
+                        )?;
+                    if let Some(ref dk) = resolved_key {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_KEY", dk);
+                        }
+                    }
+                    if *relay_only {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_RELAY_ONLY", "1");
+                        }
+                    }
+                    if let Some(ref dm) = effective_derp_mode {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_MODE", dm);
+                        }
+                    }
+                    if let Some(ref ds) = effective_derp_server {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_SERVER", ds);
+                        }
+                    }
+                    if let Some(rid) = derp_region {
+                        if *rid <= 0 {
+                            return Err("--derp-region must be a positive DERP region ID".into());
+                        }
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_REGION", rid.to_string());
+                        }
+                    }
+                    let effective_ttl = if let Some(ttl_raw) = ttl {
+                        let ttl_secs = lattice_tailcat::parse_duration_secs(ttl_raw)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                        if ttl_secs > 0 {
+                            unsafe {
+                                std::env::set_var("LATTICE_TAILCAT_TTL_SECS", ttl_secs.to_string());
+                            }
+                        }
+                        Some(ttl_raw.clone())
+                    } else if let Some(def_ttl) = active_profile_obj
+                        .as_ref()
+                        .and_then(|p| p.default_remote_ttl_secs)
+                        .filter(|&v| v > 0)
+                    {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_TTL_SECS", def_ttl.to_string());
+                        }
+                        Some(format!("{def_ttl}s"))
+                    } else {
+                        None
+                    };
+                    // Fail closed if DERP mode is `private` with no configured private server
+                    // OR if active security profile forbids public DERP (`work` / `lockdown`).
+                    let mut eff_derp = lattice_tailcat::DerpConfig::load()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    if let Some(dm) = derp_mode {
+                        eff_derp.mode = lattice_tailcat::DerpMode::parse(dm)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    }
+                    if let Some(ds) = derp_server {
+                        eff_derp.active_server = Some(ds.clone());
+                    }
+                    if let Some(ref prof) = active_profile_obj
+                        && !prof.allow_public_derp
+                        && matches!(
+                            eff_derp.mode,
+                            lattice_tailcat::DerpMode::Public | lattice_tailcat::DerpMode::Hybrid
+                        )
+                    {
+                        return Err(format!(
+                            "public DERP relays are forbidden under active security profile '{}' (configure a private DERP server via `lattice tailcat derp add ...` and `lattice tailcat derp mode private`)",
+                            prof.name
+                        )
+                        .into());
+                    }
+                    eff_derp
+                        .validate_effective()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
                     // The host (daemon + host API) was already ensured in main().
                     let port = port.clone().unwrap_or_else(|| bind.web_port.to_string());
                     let is_root = lattice_daemon::current_process_is_root();
@@ -6723,7 +7627,13 @@ fn try_run_fast_bus_command(
                         let resp = call_session_rpc_sync(
                             bind,
                             "machines.tailcat.start",
-                            json!({ "regenerate": effective_regen, "target_port": target_port }),
+                            json!({
+                                "regenerate": effective_regen,
+                                "target_port": target_port,
+                                "derp_mode": effective_derp_mode,
+                                "derp_server": effective_derp_server,
+                                "ttl": effective_ttl,
+                            }),
                         )?;
                         print_session_rpc_result(&resp)?;
                         if let Some(addr) = resp
@@ -6746,28 +7656,393 @@ fn try_run_fast_bus_command(
                     )?;
                     print_session_rpc_result(&resp)?;
                 }
+                TailcatAction::Pair { window, allow_multi } => {
+                    let secs = lattice_tailcat::parse_duration_secs(window)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    let mut reg = lattice_tailcat::PeerRegistry::load()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    reg.open_pair_window(secs, *allow_multi);
+                    reg.save()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    let _ = lattice_storage::append_audit_event(
+                        lattice_storage::AuditSeverity::Info,
+                        "tailcat.pair_window_updated",
+                        "cli",
+                        None,
+                        None,
+                        "local",
+                        "ok",
+                        Some(&format!("mode={} window_secs={secs}", reg.mode.as_str())),
+                    );
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&reg)?);
+                    } else if secs == 0 {
+                        println!("Tailcat pairing window CLOSED.");
+                    } else {
+                        println!(
+                            "Tailcat pairing window OPEN for {secs}s (mode={}, max_active_controllers={}).",
+                            reg.mode.as_str(),
+                            reg.max_active_controllers
+                        );
+                    }
+                }
+                TailcatAction::Allow { pubkey, label, cert_fp } => {
+                    let mut reg = lattice_tailcat::PeerRegistry::load()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    let peer = reg
+                        .allow_peer(pubkey, label.as_deref(), cert_fp.as_deref())
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    reg.save()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    let _ = lattice_storage::append_audit_event(
+                        lattice_storage::AuditSeverity::Info,
+                        "tailcat.peer_allowed",
+                        "cli",
+                        Some(&peer.tailcat_pubkey),
+                        peer.mtls_cert_sha256.as_deref(),
+                        "local",
+                        "ok",
+                        Some(&format!("label={}", peer.label)),
+                    );
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&peer)?);
+                    } else {
+                        println!(
+                            "Allowed Tailcat peer {} ({}) [{}]",
+                            peer.peer_id, peer.label, peer.tailcat_pubkey
+                        );
+                    }
+                }
+                TailcatAction::Peers => {
+                    let reg = lattice_tailcat::PeerRegistry::load()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&reg)?);
+                    } else {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let win_rem = reg.pair_window_until_unix.saturating_sub(now);
+                        println!(
+                            "Tailcat Peer Auth: mode={}  max_active_controllers={}  pair_window={}",
+                            reg.mode.as_str(),
+                            reg.max_active_controllers,
+                            if win_rem > 0 { format!("OPEN ({win_rem}s remaining)") } else { "CLOSED".to_string() }
+                        );
+                        if reg.peers.is_empty() {
+                            println!("  (no paired peers)");
+                        } else {
+                            for p in &reg.peers {
+                                println!(
+                                    "  {}  {:<16}  {:<8}  {}",
+                                    p.peer_id,
+                                    p.label,
+                                    if p.revoked { "REVOKED" } else { "ACTIVE" },
+                                    p.tailcat_pubkey
+                                );
+                            }
+                        }
+                    }
+                }
+                TailcatAction::Revoke { target } => {
+                    let mut reg = lattice_tailcat::PeerRegistry::load()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    let count = reg.revoke(target);
+                    reg.save()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    let _ = lattice_storage::append_audit_event(
+                        lattice_storage::AuditSeverity::Warn,
+                        "tailcat.peer_revoked",
+                        "cli",
+                        Some(target),
+                        None,
+                        "local",
+                        "ok",
+                        Some(&format!("revoked {count} peer(s)")),
+                    );
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&json!({ "revoked": count, "target": target }))?);
+                    } else {
+                        println!("Revoked {count} Tailcat peer(s) matching '{target}' (live connections disconnect within 1s).");
+                    }
+                }
+                TailcatAction::Whoami => {
+                    let pk = lattice_tailcat::client_identity_pubkey()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&json!({
+                            "public_key": pk,
+                            "client_key_path": lattice_tailcat::client_key_file_path().display().to_string(),
+                        }))?);
+                    } else {
+                        println!("{pk}");
+                    }
+                }
+                TailcatAction::Derp { action } => {
+                    let mut cfg = lattice_tailcat::DerpConfig::load()
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    match action {
+                        TailcatDerpAction::List => {
+                            if json_mode {
+                                let redacted = json!({
+                                    "mode": cfg.mode.as_str(),
+                                    "active_server": cfg.active_server,
+                                    "servers": cfg.servers.iter().map(|s| s.redacted_json()).collect::<Vec<_>>(),
+                                });
+                                println!("{}", serde_json::to_string_pretty(&redacted)?);
+                            } else {
+                                println!(
+                                    "Tailcat DERP mode: {}  active_server: {}",
+                                    cfg.mode.as_str(),
+                                    cfg.active_server.as_deref().unwrap_or("(none)")
+                                );
+                                if cfg.servers.is_empty() {
+                                    println!("  (no private DERP servers configured)");
+                                } else {
+                                    for s in &cfg.servers {
+                                        let mark = if cfg.active_server.as_deref() == Some(s.id.as_str()) { "*" } else { " " };
+                                        let target = s
+                                            .hostname
+                                            .as_deref()
+                                            .or(s.derp_map_url.as_deref())
+                                            .unwrap_or("?");
+                                        let auth_flag = if s.auth_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                                            ", auth=key"
+                                        } else {
+                                            ""
+                                        };
+                                        let path_flag = s
+                                            .derp_path
+                                            .as_deref()
+                                            .filter(|p| *p != "/derp")
+                                            .map(|p| format!(", path={p}"))
+                                            .unwrap_or_default();
+                                        println!(
+                                            "  {mark} {:<18} {} (port={}, stun={}, region={}, private_ip={}{auth_flag}{path_flag})",
+                                            s.id, target, s.derp_port, s.stun_port, s.region_id, s.allow_private_ip
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        TailcatDerpAction::Mode { mode } => {
+                            let parsed = lattice_tailcat::DerpMode::parse(mode)
+                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                            cfg.mode = parsed;
+                            cfg.validate_effective()
+                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                            cfg.save()
+                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                            if json_mode {
+                                let redacted = json!({
+                                    "mode": cfg.mode.as_str(),
+                                    "active_server": cfg.active_server,
+                                    "servers": cfg.servers.iter().map(|s| s.redacted_json()).collect::<Vec<_>>(),
+                                });
+                                println!("{}", serde_json::to_string_pretty(&redacted)?);
+                            } else {
+                                println!("Tailcat DERP relay mode set to '{}'.", cfg.mode.as_str());
+                            }
+                        }
+                        TailcatDerpAction::Add {
+                            name,
+                            host,
+                            url,
+                            derp_port,
+                            stun_port,
+                            region_id,
+                            ipv4,
+                            ipv6,
+                            cert_pin,
+                            ca,
+                            allow_private_ip,
+                            auth_key,
+                            auth_key_file,
+                            auth_header,
+                            derp_path,
+                            client_cert,
+                            client_key,
+                        } => {
+                            let resolved_key = read_derp_key_arg(
+                                auth_key.as_deref(),
+                                auth_key_file.as_deref(),
+                            )?;
+                            let id: String = name
+                                .trim()
+                                .to_ascii_lowercase()
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+                                .collect();
+                            let srv = lattice_tailcat::PrivateDerpServer {
+                                id,
+                                name: name.clone(),
+                                derp_map_url: url.clone(),
+                                hostname: host.clone(),
+                                region_id: *region_id,
+                                derp_port: *derp_port,
+                                stun_port: *stun_port,
+                                ipv4: ipv4.clone(),
+                                ipv6: ipv6.clone(),
+                                cert_sha256: cert_pin.clone(),
+                                ca_pem_path: ca.as_ref().map(|p| p.display().to_string()),
+                                allow_private_ip: *allow_private_ip,
+                                auth_key: resolved_key,
+                                auth_header: auth_header.clone(),
+                                derp_path: derp_path.clone(),
+                                client_cert_path: client_cert.as_ref().map(|p| p.display().to_string()),
+                                client_key_path: client_key.as_ref().map(|p| p.display().to_string()),
+                            };
+                            let saved = cfg
+                                .upsert_server(srv)
+                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                            cfg.save()
+                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                            if json_mode {
+                                println!("{}", serde_json::to_string_pretty(&saved.redacted_json())?);
+                            } else {
+                                println!("Saved private DERP server '{}' ({}).", saved.name, saved.id);
+                            }
+                        }
+                        TailcatDerpAction::Test { name } => {
+                            let res = lattice_tailcat::test_derp_server(name)
+                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                            println!("{}", serde_json::to_string_pretty(&res)?);
+                            if res["ok"].as_bool() != Some(true) {
+                                std::process::exit(1);
+                            }
+                        }
+                        TailcatDerpAction::Use { name } => {
+                            if let Some(found) = cfg.servers.iter().find(|s| s.id == *name || s.name.eq_ignore_ascii_case(name)) {
+                                cfg.active_server = Some(found.id.clone());
+                                cfg.save()
+                                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                                if json_mode {
+                                    let redacted = json!({
+                                        "mode": cfg.mode.as_str(),
+                                        "active_server": cfg.active_server,
+                                        "servers": cfg.servers.iter().map(|s| s.redacted_json()).collect::<Vec<_>>(),
+                                    });
+                                    println!("{}", serde_json::to_string_pretty(&redacted)?);
+                                } else {
+                                    println!("Selected active private DERP server '{}'.", found.id);
+                                }
+                            } else {
+                                return Err(format!("unknown private DERP server '{name}'").into());
+                            }
+                        }
+                        TailcatDerpAction::Remove { name } => {
+                            let removed = cfg.remove_server(name);
+                            cfg.save()
+                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                            if json_mode {
+                                println!("{}", serde_json::to_string_pretty(&json!({ "removed": removed, "name": name }))?);
+                            } else {
+                                println!("Removed private DERP server '{name}': {removed}");
+                            }
+                        }
+                    }
+                }
                 TailcatAction::Join {
                     label,
                     address,
                     remote_port,
+                    derp,
+                    derp_ca,
+                    derp_pin,
+                    derp_key,
+                    derp_key_file,
+                    derp_mode,
+                    derp_server,
                 } => {
-                    let resp = call_session_rpc_sync(
-                        bind,
-                        "machines.add",
-                        json!({
-                            "label": label,
-                            "mode": "tailcat",
-                            "tailcat": address,
-                            "remote_port": remote_port
-                        }),
-                    )?;
-                    print_session_rpc_result(&resp)?;
+                    let resolved_key =
+                        read_derp_key_arg(derp_key.as_deref(), derp_key_file.as_deref())?;
+                    let (resolved_derp_mode, resolved_derp_server) =
+                        resolve_strict_derp_cli_options(
+                            derp.as_deref(),
+                            derp_ca.as_deref(),
+                            derp_pin.as_deref(),
+                            resolved_key.as_deref(),
+                            derp_mode.as_deref(),
+                            derp_server.as_deref(),
+                        )?;
+                    if resolved_derp_mode.is_some() || resolved_derp_server.is_some() {
+                        let resp = run_hub_machine_add_mtls_sync(
+                            &bind.runtime_dir,
+                            bind.web_port,
+                            label,
+                            None,
+                            Some(address.as_str()),
+                            *remote_port,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            resolved_derp_mode.as_deref(),
+                            resolved_derp_server.as_deref(),
+                        )?;
+                        print_machine_add_mtls_summary(&resp, json_mode)?;
+                    } else {
+                        let resp = call_session_rpc_sync(
+                            bind,
+                            "machines.add",
+                            json!({
+                                "label": label,
+                                "mode": "tailcat",
+                                "tailcat": address,
+                                "remote_port": remote_port
+                            }),
+                        )?;
+                        print_session_rpc_result(&resp)?;
+                    }
                 }
                 TailcatAction::Forward {
                     bind: bind_addr,
                     address,
                     mappings,
+                    derp,
+                    derp_ca,
+                    derp_pin,
+                    derp_key,
+                    derp_key_file,
+                    relay_only,
+                    derp_mode,
+                    derp_server,
                 } => {
+                    let resolved_key =
+                        read_derp_key_arg(derp_key.as_deref(), derp_key_file.as_deref())?;
+                    let (resolved_derp_mode, resolved_derp_server) =
+                        resolve_strict_derp_cli_options(
+                            derp.as_deref(),
+                            derp_ca.as_deref(),
+                            derp_pin.as_deref(),
+                            resolved_key.as_deref(),
+                            derp_mode.as_deref(),
+                            derp_server.as_deref(),
+                        )?;
+                    if let Some(ref dk) = resolved_key {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_KEY", dk);
+                        }
+                    }
+                    if *relay_only {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_RELAY_ONLY", "1");
+                        }
+                    }
+                    if let Some(ref dm) = resolved_derp_mode {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_MODE", dm);
+                        }
+                    }
+                    if let Some(ref ds) = resolved_derp_server {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_SERVER", ds);
+                        }
+                    }
                     let specs_csv = mappings.join(",");
                     lattice_tailcat::forward(address, bind_addr, &specs_csv)
                         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -6776,7 +8051,46 @@ fn try_run_fast_bus_command(
                     address,
                     until_direct,
                     timeout_ms,
+                    derp,
+                    derp_ca,
+                    derp_pin,
+                    derp_key,
+                    derp_key_file,
+                    relay_only,
+                    derp_mode,
+                    derp_server,
                 } => {
+                    let resolved_key =
+                        read_derp_key_arg(derp_key.as_deref(), derp_key_file.as_deref())?;
+                    let (resolved_derp_mode, resolved_derp_server) =
+                        resolve_strict_derp_cli_options(
+                            derp.as_deref(),
+                            derp_ca.as_deref(),
+                            derp_pin.as_deref(),
+                            resolved_key.as_deref(),
+                            derp_mode.as_deref(),
+                            derp_server.as_deref(),
+                        )?;
+                    if let Some(ref dk) = resolved_key {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_KEY", dk);
+                        }
+                    }
+                    if *relay_only {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_RELAY_ONLY", "1");
+                        }
+                    }
+                    if let Some(ref dm) = resolved_derp_mode {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_MODE", dm);
+                        }
+                    }
+                    if let Some(ref ds) = resolved_derp_server {
+                        unsafe {
+                            std::env::set_var("LATTICE_TAILCAT_DERP_SERVER", ds);
+                        }
+                    }
                     let res = lattice_tailcat::ping(address, *until_direct, *timeout_ms)
                         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -6980,7 +8294,36 @@ fn try_run_fast_bus_command(
                     "session.pane.split",
                     json!({ "target": resolve_target_arg(target.clone()), "direction": direction, "ratio": ratio, "program": program, "cwd": cwd, "focus": focus, "session_id": session }),
                 )?,
-                PaneAction::Read { target, lines } => call_session_rpc_sync(bind, "session.pane.read", json!({ "target": resolve_target_arg(target.clone()), "lines": lines }))?,
+                PaneAction::Read {
+                    target,
+                    source,
+                    all,
+                    lines,
+                    offset,
+                    format,
+                    ansi,
+                    harvest_alt_screen,
+                } => {
+                    let eff_format = if *ansi {
+                        "ansi".to_string()
+                    } else {
+                        format.clone().unwrap_or_else(|| "text".to_string())
+                    };
+                    let mut p = json!({
+                        "target": resolve_target_arg(target.clone()),
+                        "lines": lines,
+                        "format": eff_format,
+                        "all": all,
+                        "harvest_alt_screen": harvest_alt_screen,
+                    });
+                    if let Some(src) = source {
+                        p["source"] = json!(src.replace('-', "_"));
+                    }
+                    if let Some(off) = offset {
+                        p["offset"] = json!(off);
+                    }
+                    call_session_rpc_sync(bind, "session.pane.read", p)?
+                }
                 PaneAction::Tell { target, message, attach, from, raw, no_enter, expect, if_state } => {
                     let t = resolve_target_arg(target.clone());
                     if !attach.is_empty() {
@@ -7183,17 +8526,442 @@ fn print_host_summary(status: &Value, json_mode: bool) -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// `lattice up`, `lattice stop`, `lattice host ...`, and the host half of `lattice tailcat serve` (ADR-0022).
+/// Resolves single-flag `--derp` (alias `--tailcat-hosted`) plus optional `--derp-ca`,
+/// `--derp-pin`, `--derp-mode`, and `--derp-server` options into strict `(derp_mode, derp_server)`.
+///
+/// Whenever `--derp` is specified:
+/// - Auto-parses URL (`https://host[:port]`, `https://.../derpmap.json`), `host[:port]`, or
+///   existing saved server name/id, upserts it into `derp-config.json` without clobbering the
+///   global default mode (preserving mixed public + private fleets on a Hub).
+/// - Enforces strict fail-shut `derp_mode = "private"` (zero fallback to public DERP).
+fn read_derp_key_arg(
+    derp_key: Option<&str>,
+    derp_key_file: Option<&Path>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    if let Some(path) = derp_key_file {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot stat --derp-key-file '{}': {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlinked --derp-key-file '{}'", path.display()).into());
+        }
+        if !meta.file_type().is_file() || meta.len() > 4096 {
+            return Err(format!(
+                "--derp-key-file '{}' must be a regular file <= 4096 bytes",
+                path.display()
+            )
+            .into());
+        }
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("read --derp-key-file '{}': {e}", path.display()))?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']).trim();
+        if trimmed.is_empty() {
+            return Err(format!("--derp-key-file '{}' is empty", path.display()).into());
+        }
+        if trimmed.contains(['\r', '\n', '\0']) {
+            return Err(format!(
+                "--derp-key-file '{}' cannot contain embedded CR, LF, or NUL",
+                path.display()
+            )
+            .into());
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if let Some(raw) = derp_key {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.contains(['\r', '\n', '\0']) {
+            return Err("--derp-key cannot contain CR, LF, or NUL".into());
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    Ok(None)
+}
+
+fn resolve_strict_derp_cli_options(
+    derp: Option<&str>,
+    derp_ca: Option<&Path>,
+    derp_pin: Option<&str>,
+    derp_key: Option<&str>,
+    derp_mode: Option<&str>,
+    derp_server: Option<&str>,
+) -> Result<(Option<String>, Option<String>), Box<dyn std::error::Error>> {
+    if let Some(spec) = derp.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(dm) = derp_mode.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = lattice_tailcat::DerpMode::parse(dm)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if parsed != lattice_tailcat::DerpMode::Private {
+                return Err(
+                    "--derp / --tailcat-hosted enforces strict fail-shut private DERP (zero fallback to public or hybrid DERP)"
+                        .into(),
+                );
+            }
+        }
+        let cfg_path = lattice_tailcat::peers::derp_config_file_path();
+        let mut cfg = lattice_tailcat::DerpConfig::load_from(&cfg_path)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let srv = cfg
+            .upsert_from_cli_spec_with_auth(
+                spec, derp_ca, derp_pin, derp_key, None, None, None, None,
+            )
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        cfg.save_to(&cfg_path)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        return Ok((Some("private".to_string()), Some(srv.id)));
+    }
+
+    let clean_server = derp_server
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if (derp_ca.is_some()
+        || derp_pin.is_some_and(|p| !p.trim().is_empty())
+        || derp_key.is_some_and(|k| !k.trim().is_empty()))
+        && let Some(ref srv_ref) = clean_server
+    {
+        let cfg_path = lattice_tailcat::peers::derp_config_file_path();
+        let mut cfg = lattice_tailcat::DerpConfig::load_from(&cfg_path)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let srv = cfg
+            .upsert_from_cli_spec_with_auth(
+                srv_ref, derp_ca, derp_pin, derp_key, None, None, None, None,
+            )
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        cfg.save_to(&cfg_path)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        return Ok((Some("private".to_string()), Some(srv.id)));
+    }
+
+    let resolved_mode = match derp_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dm) => Some(
+            lattice_tailcat::DerpMode::parse(dm)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+                .as_str()
+                .to_string(),
+        ),
+        None if clean_server.is_some() => Some("private".to_string()),
+        None => None,
+    };
+    Ok((resolved_mode, clean_server))
+}
+
+fn extract_token_with_prefix(raw: &str, prefix: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.find(prefix) {
+        let rest = &trimmed[idx..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')))
+            .unwrap_or(rest.len());
+        return rest[..end].to_string();
+    }
+    trimmed.to_string()
+}
+
+/// `lattice up`, `lattice join`, `lattice stop`, `lattice host ...`, and the host half of `lattice tailcat serve` (ADR-0022).
 /// Returns true when the command was fully handled here.
 fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std::error::Error>> {
     match &cli.command {
-        Some(Commands::Up { port, regenerate }) => {
+        Some(Commands::Join {
+            name,
+            address,
+            self_hosted,
+            mtls_bundle,
+            derp_key,
+            derp_key_file,
+            relay_only,
+            passphrase,
+            ca,
+            pin,
+            remote_port,
+        }) => {
+            if *relay_only {
+                unsafe {
+                    std::env::set_var("LATTICE_TAILCAT_RELAY_ONLY", "1");
+                }
+            }
+            let clean_name = name.trim();
+            if clean_name.is_empty() {
+                return Err("computer name cannot be empty".into());
+            }
+            let clean_addr = extract_token_with_prefix(address, "tc");
+            if clean_addr.is_empty() {
+                return Err("Tailcat address cannot be empty".into());
+            }
+            let resolved_key =
+                read_derp_key_arg(derp_key.as_deref(), derp_key_file.as_deref())?;
+            let (resolved_derp_mode, resolved_derp_server) = resolve_strict_derp_cli_options(
+                self_hosted.as_deref(),
+                ca.as_deref(),
+                pin.as_deref(),
+                resolved_key.as_deref(),
+                None,
+                None,
+            )?;
+
+            if mtls_bundle.is_some() || resolved_derp_mode.is_some() || resolved_derp_server.is_some() {
+                let mut body_obj = Map::new();
+                body_obj.insert("label".to_string(), json!(clean_name));
+                body_obj.insert("mode".to_string(), json!("tailcat"));
+                body_obj.insert("tailcat".to_string(), json!(clean_addr));
+                let mut eff_remote_port = remote_port.unwrap_or(DEFAULT_LATTICE_PORT);
+
+                if let Some(ref dm) = resolved_derp_mode {
+                    body_obj.insert("derp_mode".to_string(), json!(dm));
+                }
+                if let Some(ref ds) = resolved_derp_server {
+                    body_obj.insert("derp_server".to_string(), json!(ds));
+                }
+
+                if let Some(raw_bundle) = mtls_bundle.as_deref() {
+                    let clean_bundle = extract_token_with_prefix(raw_bundle, "ltmtls1:");
+                    let decoded = lattice_ipc::pairing::decode_pairing_bundle(
+                        &clean_bundle,
+                        passphrase.as_deref(),
+                    )
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    if remote_port.is_none() && decoded.mtls_port > 0 {
+                        eff_remote_port = decoded.mtls_port;
+                    }
+                    body_obj.insert("mtls".to_string(), json!(true));
+                    body_obj.insert("mtls_required".to_string(), json!(true));
+                    if decoded.mtls_port > 0 {
+                        body_obj.insert("mtls_port".to_string(), json!(decoded.mtls_port));
+                    }
+                    if !decoded.server_name.trim().is_empty() {
+                        body_obj.insert("mtls_server_name".to_string(), json!(decoded.server_name));
+                    }
+                    if !decoded.server_fingerprint_sha256.trim().is_empty() {
+                        body_obj.insert(
+                            "mtls_fingerprint".to_string(),
+                            json!(decoded.server_fingerprint_sha256),
+                        );
+                    }
+                    body_obj.insert(
+                        "mtls_certs".to_string(),
+                        json!({
+                            "ca_pem": decoded.ca_pem,
+                            "cert_pem": decoded.client_cert_pem,
+                            "key_pem": decoded.client_key_pem,
+                        }),
+                    );
+                }
+                body_obj.insert("remote_port".to_string(), json!(eff_remote_port));
+                let body_bytes = ZeroizingBytes(serde_json::to_vec(&Value::Object(body_obj))?);
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let (status, resp) = rt.block_on(hub_http_request_json(
+                    &bind.runtime_dir,
+                    bind.web_port,
+                    "POST",
+                    "/api/machines",
+                    Some(body_bytes.as_slice()),
+                ))?;
+                drop(body_bytes);
+                if status >= 400 {
+                    let msg = resp
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to join computer");
+                    return Err(format!("POST /api/machines failed (HTTP {status}): {msg}").into());
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    let id = resp["id"].as_str().unwrap_or("?");
+                    let mut badges: Vec<String> = vec!["Tailcat".to_string()];
+                    if mtls_bundle.is_some() {
+                        badges.push("mTLS fail-shut".to_string());
+                    }
+                    if let Some(ref ds) = resolved_derp_server {
+                        badges.push(format!("private DERP: {ds}"));
+                    }
+                    println!("Joined '{clean_name}' ({id}) · {}", badges.join(" · "));
+                }
+            } else {
+                let resp = call_session_rpc_sync(
+                    bind,
+                    "machines.add",
+                    json!({
+                        "label": clean_name,
+                        "mode": "tailcat",
+                        "tailcat": clean_addr,
+                        "remote_port": remote_port.unwrap_or(DEFAULT_LATTICE_PORT),
+                    }),
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    check_rpc_error(&resp)?;
+                    let id = resp
+                        .get("result")
+                        .and_then(|r| r.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("?");
+                    println!("Joined '{clean_name}' ({id}) · Tailcat");
+                }
+            }
+            Ok(true)
+        }
+        Some(Commands::Up {
+            mode: up_preset,
+            self_hosted,
+            port,
+            ca,
+            pin,
+            derp_key,
+            derp_key_file,
+            relay_only,
+            ttl,
+            key,
+            mtls,
+            mtls_port,
+            label,
+            passphrase,
+            regenerate,
+            profile,
+            pair_window,
+            allow_multi_pair,
+            max_remote_controllers,
+            derp_mode,
+            derp_server,
+        }) => {
+            if *relay_only {
+                unsafe {
+                    std::env::set_var("LATTICE_TAILCAT_RELAY_ONLY", "1");
+                }
+            }
             if bind.machine.is_some() {
                 return Err(
                     "lattice up only starts Lattice on the local system (run it directly on the target machine)"
                         .into(),
                 );
             }
+            let is_secure_preset = matches!(up_preset, Some(UpPreset::Secure));
+            if let Some(mp) = mtls_port {
+                lattice_daemon::validate_unprivileged_port(
+                    *mp,
+                    lattice_daemon::current_process_is_root(),
+                )?;
+            }
+            if let Some(ttl_raw) = ttl {
+                let ttl_secs = lattice_tailcat::parse_duration_secs(ttl_raw)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                if ttl_secs > 0 {
+                    unsafe {
+                        std::env::set_var("LATTICE_TAILCAT_TTL_SECS", ttl_secs.to_string());
+                    }
+                }
+            }
+            // Prepare default 5-minute 1-UI pair-once window & DERP overrides before bringing up host/Tailcat
+            let window_secs = lattice_tailcat::parse_duration_secs(pair_window)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let mut peer_reg = lattice_tailcat::PeerRegistry::load()
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let is_lockdown = profile
+                .as_deref()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("lockdown"));
+            // `lattice up secure` strictly enforces pair-once + single active controller lock.
+            let effective_allow_multi = if is_secure_preset { false } else { *allow_multi_pair };
+            let effective_max_ctrl = if is_lockdown {
+                0
+            } else if is_secure_preset {
+                1
+            } else {
+                *max_remote_controllers
+            };
+            let effective_win = if is_lockdown { 0 } else { window_secs };
+            peer_reg.prepare_for_serve(effective_win, effective_allow_multi, effective_max_ctrl, false);
+            peer_reg
+                .save()
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+            let resolved_key =
+                read_derp_key_arg(derp_key.as_deref(), derp_key_file.as_deref())?;
+            let (resolved_derp_mode, resolved_derp_server) = resolve_strict_derp_cli_options(
+                self_hosted.as_deref(),
+                ca.as_deref(),
+                pin.as_deref(),
+                resolved_key.as_deref(),
+                derp_mode.as_deref(),
+                derp_server.as_deref(),
+            )?;
+            let custom_derp_override =
+                resolved_derp_mode.is_some() || resolved_derp_server.is_some();
+            if let Some(ref dm) = resolved_derp_mode {
+                unsafe {
+                    std::env::set_var("LATTICE_TAILCAT_DERP_MODE", dm);
+                }
+            }
+            if let Some(ref ds) = resolved_derp_server {
+                unsafe {
+                    std::env::set_var("LATTICE_TAILCAT_DERP_SERVER", ds);
+                }
+            }
+            if let Some(ref dk) = resolved_key {
+                unsafe {
+                    std::env::set_var("LATTICE_TAILCAT_DERP_KEY", dk);
+                }
+            }
+            if let Some(prof_name) = profile {
+                unsafe {
+                    std::env::set_var("LATTICE_PROFILE", prof_name);
+                }
+                if let Some(prof) = lattice_storage::find_builtin_profile(prof_name)
+                    && !prof.allow_public_derp
+                    && resolved_derp_mode.is_none()
+                {
+                    unsafe {
+                        std::env::set_var("LATTICE_TAILCAT_DERP_MODE", "private");
+                    }
+                }
+            }
+
+            let existing_mtls_disc = lattice_ipc::tls::load_mtls_discovery(&bind.runtime_dir);
+            let armed_or_live_mtls = existing_mtls_disc.as_ref().is_some_and(|d| {
+                d.enabled
+                    && (d.pid == 0
+                        || (d.pid > 1 && lattice_core::platform::pid_is_alive(d.pid)))
+            });
+            let explicit_mtls = is_secure_preset || *mtls;
+            let want_mtls = explicit_mtls
+                || lattice_ipc::tls::mtls_env_enabled()
+                || armed_or_live_mtls;
+            // If a stopped previous `lattice up secure` left a dead-PID mtls.json behind and the
+            // user now explicitly ran normal `lattice up` (without `secure` / `--mtls`), clean the stale manifest.
+            if !want_mtls && existing_mtls_disc.is_some() {
+                lattice_ipc::tls::remove_mtls_discovery(&bind.runtime_dir);
+            }
+
+            let tls_dir = lattice_ipc::tls::default_tls_dir();
+            if want_mtls {
+                // Ensure host PKI exists before starting daemon/host in fail-shut mTLS mode.
+                if !tls_dir.join("ca.crt").exists()
+                    || !tls_dir.join("ca.key").exists()
+                    || !tls_dir.join("ui.crt").exists()
+                {
+                    let host_label = std::env::var("HOSTNAME")
+                        .or_else(|_| std::env::var("USER"))
+                        .unwrap_or_else(|_| "lattice-host".to_string());
+                    let _ = lattice_ipc::x509::init_pki_dir(
+                        &tls_dir,
+                        &host_label,
+                        3650,
+                        365,
+                        lattice_ipc::x509::KeyAlg::P256,
+                        false,
+                    )
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                }
+                unsafe {
+                    std::env::set_var("LATTICE_MTLS", "1");
+                    if !lattice_ipc::tls::mtls_env_required_explicit_false() {
+                        std::env::set_var("LATTICE_MTLS_REQUIRED", "1");
+                    }
+                }
+            }
+
             let effective_port = port.unwrap_or(cli.web_port);
             lattice_daemon::validate_unprivileged_port(
                 effective_port,
@@ -7203,6 +8971,66 @@ fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std:
                 host::is_system_default_runtime(cli.runtime_dir.is_some(), &bind.runtime_dir);
             let opts = host_options(cli, bind, "127.0.0.1", effective_port);
             let mut out = host::up_local(&opts, include_sys)?;
+
+            // If standalone host was already running in plaintext HTTP mode and --mtls was requested,
+            // restart the host cleanly so it immediately binds fail-shut TLS 1.3 PQC mTLS.
+            if want_mtls
+                && out["mode"].as_str() == Some("standalone")
+                && out["host"]["mtls"].as_bool() != Some(true)
+            {
+                let _ = host::stop_host(&opts);
+                let restarted = host::ensure_host(&opts)?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("host".to_string(), restarted);
+                }
+            }
+
+            // Persist fail-shut mTLS settings on the local daemon when mTLS is active.
+            if want_mtls {
+                let rt_dir = bind.runtime_dir.clone();
+                let tls_dir_str = tls_dir.display().to_string();
+                let req_flag = !lattice_ipc::tls::mtls_env_required_explicit_false();
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    let _ = rt.block_on(async move {
+                        if let Ok(mut c) = ControlClient::connect_and_auth_cli(&rt_dir, "cli").await
+                        {
+                            let _ = c
+                                .call(
+                                    "settings.update",
+                                    json!({
+                                        "mtls_enabled": true,
+                                        "mtls_required": req_flag,
+                                        "mtls_tls_dir": tls_dir_str,
+                                    }),
+                                )
+                                .await;
+                        }
+                    });
+                }
+            }
+
+            // If a named profile was requested on `lattice up --profile <name>`, apply it on the live daemon!
+            if let Some(prof_name) = profile {
+                let rt_dir = bind.runtime_dir.clone();
+                let pname = prof_name.clone();
+                let apply_rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let apply_res = apply_rt.block_on(async move {
+                    let mut c = ControlClient::connect_and_auth_cli(&rt_dir, "cli").await?;
+                    c.call("profile.apply", json!({ "name": pname })).await
+                })?;
+                if let Some(err) = apply_res.get("error").filter(|e| !e.is_null()) {
+                    return Err(err["message"]
+                        .as_str()
+                        .unwrap_or("failed to apply security profile")
+                        .into());
+                }
+                out["security_profile"] = apply_res["result"]["applied"].clone();
+            }
             let mode = out["mode"].as_str().unwrap_or("standalone").to_string();
             let warnings: Vec<String> = out["services"]["warnings"]
                 .as_array()
@@ -7216,17 +9044,69 @@ fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std:
             let mut local_bind = bind.clone();
             local_bind.web_port = effective_port;
 
+            let mut service_live_mtls_port: Option<u16> = None;
+            if warnings.is_empty() && want_mtls && mode == "service" {
+                let mut patch_body = json!({
+                    "mtls": true,
+                    "mtls_required": !lattice_ipc::tls::mtls_env_required_explicit_false(),
+                });
+                if let Some(mp) = mtls_port {
+                    patch_body["mtls_port"] = json!(mp);
+                }
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    let body_bytes = serde_json::to_vec(&patch_body)?;
+                    let rt_dir = bind.runtime_dir.clone();
+                    if let Ok((st, parsed)) = rt.block_on(hub_http_request_json(
+                        &rt_dir,
+                        effective_port,
+                        "PATCH",
+                        "/api/machines/local",
+                        Some(&body_bytes),
+                    )) && st < 400
+                    {
+                        service_live_mtls_port = parsed
+                            .get("mtls_port")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u16::try_from(n).ok())
+                            .filter(|&p| p > 0);
+                    }
+                }
+            }
+
+            let actual_mtls_port: Option<u16> = if want_mtls {
+                service_live_mtls_port
+                    .or_else(|| {
+                        lattice_ipc::tls::load_mtls_discovery(&bind.runtime_dir)
+                            .and_then(|d| d.web_mtls_port)
+                            .filter(|&p| p > 0)
+                    })
+                    .or(*mtls_port)
+                    .or(Some(effective_port))
+            } else {
+                None
+            };
+
             let mut tunnel_token: Option<String> = None;
             let mut tunnel_note: Option<String> = None;
 
             if warnings.is_empty() {
+                let tailcat_port = actual_mtls_port.unwrap_or(effective_port);
                 if mode == "service" {
-                    // Established service: inspect existing host Tailcat status (or start if --regenerate)
-                    let rpc_res = if *regenerate {
+                    // Established service: start/rebind Tailcat when --mtls, --derp, or --regenerate, else inspect status
+                    let rpc_res = if *regenerate || want_mtls || custom_derp_override {
                         call_session_rpc_sync(
                             &local_bind,
                             "machines.tailcat.start",
-                            json!({ "regenerate": true, "target_port": effective_port }),
+                            json!({
+                                "regenerate": *regenerate,
+                                "target_port": tailcat_port,
+                                "derp_mode": resolved_derp_mode,
+                                "derp_server": resolved_derp_server,
+                                "ttl": ttl,
+                            }),
                         )
                     } else {
                         call_session_rpc_sync(&local_bind, "machines.tailcat.status", json!({}))
@@ -7243,16 +9123,21 @@ fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std:
                             .and_then(|r| r.get("connected"))
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        if connected || *regenerate {
+                        if connected || *regenerate || want_mtls || custom_derp_override {
                             tunnel_token = addr;
                         }
                     }
-                } else {
-                    // Standalone mode: ensure Tailcat tunnel is up and surface the tunnel token
+                } else if bind.bus_sock.exists() {
+                    // Legacy Web/Bun host with control bus
                     match call_session_rpc_sync(
                         &local_bind,
                         "machines.tailcat.start",
-                        json!({ "regenerate": *regenerate, "target_port": effective_port }),
+                        json!({
+                            "regenerate": *regenerate,
+                            "target_port": tailcat_port,
+                            "derp_mode": resolved_derp_mode,
+                            "derp_server": resolved_derp_server,
+                        }),
                     ) {
                         Ok(resp) => {
                             tunnel_token = resp
@@ -7275,7 +9160,52 @@ fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std:
                             tunnel_note = Some(e.to_string());
                         }
                     }
+                } else {
+                    // Pure-Rust headless `lattice-host`: launch detached `lattice tailcat serve`
+                    match host::ensure_detached_tailcat_serve(
+                        &bind.runtime_dir,
+                        key,
+                        tailcat_port,
+                        *regenerate,
+                        custom_derp_override,
+                    ) {
+                        Ok(addr) => tunnel_token = Some(addr),
+                        Err(e) => tunnel_note = Some(e.to_string()),
+                    }
                 }
+            }
+
+            let mut pairing_bundle: Option<lattice_ipc::pairing::GeneratedPairingBundle> = None;
+            if warnings.is_empty() && explicit_mtls {
+                let host_label = std::env::var("HOSTNAME")
+                    .or_else(|_| std::env::var("USER"))
+                    .unwrap_or_else(|_| "lattice-host".to_string());
+                let bundle_port = actual_mtls_port.unwrap_or(effective_port);
+                let paired = lattice_ipc::pairing::generate_host_ui_pairing_bundle(
+                    &tls_dir,
+                    &host_label,
+                    label,
+                    "localhost",
+                    bundle_port,
+                    90,
+                    lattice_ipc::x509::KeyAlg::P256,
+                    passphrase.as_deref(),
+                )
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                let _ = lattice_storage::append_audit_event(
+                    lattice_storage::AuditSeverity::Info,
+                    "tls.pair_issued",
+                    "cli",
+                    Some(&paired.client_cn),
+                    Some(&paired.client_fingerprint_sha256),
+                    "local",
+                    "ok",
+                    Some(&format!(
+                        "via=up_mtls encrypted={} mtls_port={}",
+                        paired.encrypted, paired.mtls_port
+                    )),
+                );
+                pairing_bundle = Some(paired);
             }
 
             if let Some(obj) = out.as_object_mut() {
@@ -7286,6 +9216,33 @@ fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std:
                         .map(|t| Value::String(t.clone()))
                         .unwrap_or(Value::Null),
                 );
+                obj.insert("secure".to_string(), Value::Bool(is_secure_preset));
+                obj.insert("mtls".to_string(), Value::Bool(want_mtls));
+                obj.insert(
+                    "mtls_required".to_string(),
+                    Value::Bool(want_mtls && !lattice_ipc::tls::mtls_env_required_explicit_false()),
+                );
+                if let Some(mp) = actual_mtls_port {
+                    obj.insert("mtls_port".to_string(), Value::from(mp));
+                }
+                if let Some(ref p) = pairing_bundle {
+                    obj.insert(
+                        "client_cert_bundle".to_string(),
+                        Value::String(p.bundle.as_str().to_string()),
+                    );
+                    obj.insert(
+                        "server_fingerprint_sha256".to_string(),
+                        Value::String(p.server_fingerprint_sha256.clone()),
+                    );
+                    obj.insert("client_cn".to_string(), Value::String(p.client_cn.clone()));
+                    obj.insert("encrypted".to_string(), Value::Bool(p.encrypted));
+                }
+                if let Some(ref dm) = resolved_derp_mode {
+                    obj.insert("derp_mode".to_string(), Value::String(dm.clone()));
+                }
+                if let Some(ref ds) = resolved_derp_server {
+                    obj.insert("derp_server".to_string(), Value::String(ds.clone()));
+                }
                 if let Some(ref note) = tunnel_note {
                     obj.insert("tunnel_warning".to_string(), Value::String(note.clone()));
                 }
@@ -7293,27 +9250,79 @@ fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std:
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
+            } else if !warnings.is_empty() {
+                for w in &warnings {
+                    eprintln!("! {w}");
+                }
             } else {
-                if !warnings.is_empty() {
-                    for w in &warnings {
-                        eprintln!("! {w}");
-                    }
-                } else if mode == "service" {
-                    if out["already_running"].as_bool() == Some(true) {
-                        println!("Lattice service is already running");
+                let derp_tag = resolved_derp_server
+                    .as_deref()
+                    .map(|ds| format!("private DERP: {ds}, fail-shut"));
+                let header = if mode == "service" {
+                    let verb = if out["already_running"].as_bool() == Some(true) {
+                        "Lattice service is running"
                     } else {
-                        println!("Lattice service resumed");
-                    }
-                    if let Some(ref tok) = tunnel_token {
-                        println!("Tunnel token: {tok}");
+                        "Lattice service resumed"
+                    };
+                    match (want_mtls, derp_tag.as_deref()) {
+                        (true, Some(dt)) => {
+                            format!("{verb} (SECURE · TLS 1.3 PQC mTLS fail-shut · {dt})")
+                        }
+                        (true, None) => format!(
+                            "{verb} (SECURE · TLS 1.3 PQC mTLS fail-shut · pair-once · 1 controller)"
+                        ),
+                        (false, Some(dt)) => format!("{verb} (Tailcat · {dt})"),
+                        (false, None) => verb.to_string(),
                     }
                 } else {
                     let listen = out["listen"].as_str().unwrap_or("127.0.0.1:3478");
-                    println!("Lattice standalone service is up (http://{listen})");
-                    if let Some(ref tok) = tunnel_token {
-                        println!("Tunnel token: {tok}");
-                    } else if let Some(ref note) = tunnel_note {
-                        eprintln!("Tunnel token unavailable: {note}");
+                    match (want_mtls, derp_tag.as_deref()) {
+                        (true, Some(dt)) => format!(
+                            "Lattice is up (SECURE · https://{listen} · PQC mTLS fail-shut · {dt})"
+                        ),
+                        (true, None) => format!(
+                            "Lattice is up (SECURE · https://{listen} · PQC mTLS fail-shut · pair-once · 1 controller)"
+                        ),
+                        (false, Some(dt)) => {
+                            format!("Lattice is up (http://{listen} · Tailcat · {dt})")
+                        }
+                        (false, None) => format!("Lattice is up (http://{listen} · Tailcat)"),
+                    }
+                };
+                println!("{header}");
+
+                if let Some(ref tok) = tunnel_token {
+                    println!("  Address     : {tok}");
+                } else if let Some(ref note) = tunnel_note {
+                    eprintln!("  Tunnel unavailable: {note}");
+                }
+                if let Some(ref p) = pairing_bundle {
+                    println!("  Client cert : {}", p.bundle.as_str());
+                }
+
+                if tunnel_token.is_some() {
+                    println!("\nConnect in 3 steps:");
+                    match (pairing_bundle.is_some(), self_hosted.as_deref()) {
+                        (true, Some(url)) => {
+                            println!("  1. Open Lattice Web UI -> Add computer -> Tailcat -> toggle mTLS ON");
+                            println!("  2. Paste Address + Client cert (private DERP & certs auto-fill; zero fallback)");
+                            println!("  3. Click Connect (or CLI: lattice join <name> <address> --self-hosted {url} --mtls-bundle <cert>)");
+                        }
+                        (true, None) => {
+                            println!("  1. Open Lattice Web UI -> Add computer -> Tailcat -> toggle mTLS ON");
+                            println!("  2. Paste Address + Client cert (certs, port & SHA-256 pin auto-fill)");
+                            println!("  3. Click Connect (or CLI: lattice join <name> <address> --mtls-bundle <cert>)");
+                        }
+                        (false, Some(url)) => {
+                            println!("  1. Open Lattice Web UI -> Add computer -> Tailcat");
+                            println!("  2. Paste Address (private DERP auto-detects; fail-shut, zero fallback)");
+                            println!("  3. Click Connect (or CLI: lattice join <name> <address> --self-hosted {url})");
+                        }
+                        (false, None) => {
+                            println!("  1. Open Lattice Web UI -> Add computer -> Tailcat");
+                            println!("  2. Paste Address above");
+                            println!("  3. Click Connect (or CLI: lattice join <name> <address>)");
+                        }
                     }
                 }
             }
@@ -7380,6 +9389,17 @@ fn run_host_commands(cli: &Cli, bind: &BindContext) -> Result<bool, Box<dyn std:
                 HostAction::Status { port, bind: addr } => {
                     let out = host::host_status(&host_options(cli, bind, addr, port.unwrap_or(cli.web_port)))?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                HostAction::ServeRust { port, bind: addr } => {
+                    let mut cfg = lattice_host::HostServeConfig::default();
+                    cfg.bind = addr.clone();
+                    cfg.port = *port;
+                    cfg.runtime_dir = bind.runtime_dir.clone();
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(lattice_host::serve_headless_host(cfg, None))
+                        .map_err(|e| std::io::Error::other(e))?;
                 }
             }
             Ok(true)
@@ -7456,6 +9476,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         | Commands::Events
         | Commands::Rpc { .. }
         | Commands::Up { .. }
+        | Commands::Join { .. }
         | Commands::Stop { .. }
         | Commands::Host { .. }
         | Commands::Mcp { .. } => unreachable!(),
@@ -11908,9 +13929,15 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                 }
                 TlsAction::Enable {
                     required,
+                    allow_fallback,
                     strict_web,
                     dir,
                 } => {
+                    let effective_required = lattice_ipc::tls::resolve_mtls_required_default(
+                        true,
+                        required,
+                        allow_fallback,
+                    );
                     let tls_dir = dir.unwrap_or_else(lattice_ipc::tls::default_tls_dir);
                     if remote_machine.is_none() {
                         validate_local_pki_dir(&tls_dir)?;
@@ -11922,7 +13949,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         "settings.update",
                         json!({
                             "mtls_enabled": true,
-                            "mtls_required": required,
+                            "mtls_required": effective_required,
                             "mtls_strict_web": strict_web,
                             "mtls_tls_dir": tls_dir.display().to_string(),
                         }),
@@ -11940,7 +13967,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     let out = json!({
                         "ok": settings_resp.get("error").is_none_or(|e| e.is_null()),
                         "mtls_enabled": true,
-                        "mtls_required": required,
+                        "mtls_required": effective_required,
                         "mtls_strict_web": strict_web,
                         "tls_dir": tls_dir.display().to_string(),
                         "settings": settings_resp,
@@ -12165,8 +14192,419 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         std::process::exit(1);
                     }
                 }
+                TlsAction::Guide => {
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&json!({
+                            "guide": lattice_ipc::pairing::tls_guide_text()
+                        }))?);
+                    } else {
+                        println!("{}", lattice_ipc::pairing::tls_guide_text());
+                    }
+                }
+                TlsAction::Pair {
+                    label,
+                    san,
+                    mtls_port,
+                    days,
+                    alg,
+                    passphrase,
+                    format,
+                    dir,
+                } => {
+                    let tls_dir = dir.unwrap_or_else(lattice_ipc::tls::default_tls_dir);
+                    let key_alg = match alg.trim().to_ascii_lowercase().as_str() {
+                        "ed25519" => lattice_ipc::x509::KeyAlg::Ed25519,
+                        _ => lattice_ipc::x509::KeyAlg::P256,
+                    };
+                    let host_label = std::env::var("HOSTNAME")
+                        .or_else(|_| std::env::var("USER"))
+                        .unwrap_or_else(|_| "lattice-host".to_string());
+
+                    // Ensure PKI exists before activating fail-shut mTLS on the local host.
+                    if !tls_dir.join("ca.crt").exists()
+                        || !tls_dir.join("ca.key").exists()
+                        || !tls_dir.join("ui.crt").exists()
+                    {
+                        let _ = lattice_ipc::x509::init_pki_dir(
+                            &tls_dir,
+                            &host_label,
+                            3650,
+                            days.max(365),
+                            key_alg,
+                            false,
+                        )
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    }
+
+                    // Auto-enable fail-shut mTLS on the local host (works whether `lattice up` ran before OR after `lattice tls pair`!).
+                    let mut live_mtls_port: Option<u16> = None;
+                    let mut live_tailcat_key: Option<String> = None;
+                    if remote_machine.is_none() {
+                        // 1) If full Web UI (`web/server.mjs`) is running on `web_port`, activate live fail-shut mTLS via PATCH /api/machines/local.
+                        let mut patch_body = json!({
+                            "mtls": true,
+                            "mtls_required": true,
+                        });
+                        if let Some(mp) = mtls_port {
+                            patch_body["mtls_port"] = json!(mp);
+                        }
+                        if let Ok(body_bytes) = serde_json::to_vec(&patch_body)
+                            && let Ok((st, parsed)) = hub_http_request_json(
+                                &runtime_dir,
+                                web_port,
+                                "PATCH",
+                                "/api/machines/local",
+                                Some(&body_bytes),
+                            )
+                            .await
+                            && st < 400
+                        {
+                            live_mtls_port = parsed
+                                .get("mtls_port")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| u16::try_from(n).ok())
+                                .filter(|&p| p > 0);
+                            if let Ok((tc_st, tc_parsed)) = hub_http_request_json(
+                                &runtime_dir,
+                                web_port,
+                                "GET",
+                                "/api/tailcat/host",
+                                None,
+                            )
+                            .await
+                                && tc_st < 400
+                            {
+                                live_tailcat_key = tc_parsed
+                                    .get("address")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| s.starts_with("tc"))
+                                    .map(str::to_string);
+                            }
+                        } else {
+                            // 2) Pure-Rust headless host or pre-start: persist fail-shut mTLS preference on daemon + mtls.json,
+                            //    and if standalone host is running in plaintext HTTP mode, restart it in mTLS mode!
+                            let chosen_port = mtls_port
+                                .or_else(|| {
+                                    lattice_ipc::tls::load_mtls_discovery(&runtime_dir)
+                                        .and_then(|d| d.web_mtls_port)
+                                        .filter(|&p| p > 0)
+                                })
+                                .unwrap_or(web_port);
+                            live_mtls_port = Some(chosen_port);
+                            let mut disc = lattice_ipc::tls::load_mtls_discovery(&runtime_dir)
+                                .unwrap_or(lattice_ipc::tls::MtlsDiscovery {
+                                    version: 1,
+                                    enabled: true,
+                                    required: true,
+                                    pqc_required: lattice_ipc::tls::pqc_env_required(),
+                                    min_tls_version: "1.3".to_string(),
+                                    bind: "127.0.0.1".to_string(),
+                                    control_tls_port: 0,
+                                    pty_tls_port: 0,
+                                    web_mtls_port: Some(chosen_port),
+                                    unix_sockets_enabled: true,
+                                    ca_fingerprint_sha256: String::new(),
+                                    daemon_cert_fingerprint_sha256: String::new(),
+                                    daemon_cert_not_after: String::new(),
+                                    pid: 0,
+                                    updated_at: String::new(),
+                                });
+                            disc.enabled = true;
+                            disc.required = true;
+                            disc.web_mtls_port = Some(chosen_port);
+                            let _ = lattice_core::platform::ensure_private_dir(&runtime_dir);
+                            let _ = lattice_ipc::tls::write_mtls_discovery(&runtime_dir, &disc);
+
+                            if let Ok(mut c) =
+                                ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await
+                            {
+                                let _ = c
+                                    .call(
+                                        "settings.update",
+                                        json!({
+                                            "mtls_enabled": true,
+                                            "mtls_required": true,
+                                            "mtls_tls_dir": tls_dir.display().to_string(),
+                                        }),
+                                    )
+                                    .await;
+                            }
+
+                            // If standalone host is currently running in plaintext HTTP, bounce it into mTLS mode
+                            let host_opts = host::HostOptions {
+                                runtime_dir: runtime_dir.clone(),
+                                data_dir: cli.data_dir.clone(),
+                                orchestrator_harness: cli.orchestrator_harness.clone(),
+                                bind: "127.0.0.1".to_string(),
+                                port: chosen_port,
+                            };
+                            if let Ok(st) = host::host_status(&host_opts)
+                                && st["running"].as_bool() == Some(true)
+                                && st["mtls"].as_bool() != Some(true)
+                            {
+                                unsafe {
+                                    std::env::set_var("LATTICE_MTLS", "1");
+                                    std::env::set_var("LATTICE_MTLS_REQUIRED", "1");
+                                }
+                                let _ = host::stop_host(&host_opts);
+                                let _ = host::ensure_host(&host_opts);
+                            }
+
+                            // Check if detached Tailcat is already running so we can print both keys together
+                            if let Some(addr) = host::current_standalone_tailcat_addr(&runtime_dir)
+                            {
+                                live_tailcat_key = Some(addr);
+                            }
+                        }
+                    }
+
+                    let resolved_mtls_port = live_mtls_port
+                        .or(mtls_port)
+                        .or_else(|| {
+                            lattice_ipc::tls::load_mtls_discovery(&runtime_dir)
+                                .and_then(|d| d.web_mtls_port)
+                                .filter(|&p| p > 0)
+                        })
+                        .unwrap_or(web_port);
+
+                    let paired = lattice_ipc::pairing::generate_host_ui_pairing_bundle(
+                        &tls_dir,
+                        &host_label,
+                        &label,
+                        &san,
+                        resolved_mtls_port,
+                        days,
+                        key_alg,
+                        passphrase.as_deref(),
+                    )
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    let _ = lattice_storage::append_audit_event(
+                        lattice_storage::AuditSeverity::Info,
+                        "tls.pair_issued",
+                        "cli",
+                        Some(&paired.client_cn),
+                        Some(&paired.client_fingerprint_sha256),
+                        "local",
+                        "ok",
+                        Some(&format!("encrypted={} mtls_port={}", paired.encrypted, paired.mtls_port)),
+                    );
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "bundle": paired.bundle.as_str(),
+                                "tailcat_key": live_tailcat_key,
+                                "mtls_enabled": true,
+                                "mtls_required": true,
+                                "encrypted": paired.encrypted,
+                                "server_name": paired.server_name,
+                                "mtls_port": paired.mtls_port,
+                                "server_fingerprint_sha256": paired.server_fingerprint_sha256,
+                                "ca_fingerprint_sha256": paired.ca_fingerprint_sha256,
+                                "client_cn": paired.client_cn,
+                                "client_fingerprint_sha256": paired.client_fingerprint_sha256,
+                                "not_after": paired.not_after,
+                            }))?
+                        );
+                    } else if format.eq_ignore_ascii_case("pem") {
+                        println!("# Host Server SHA-256 Fingerprint: {}", paired.server_fingerprint_sha256);
+                        println!("# mTLS Port: {}  SAN: {}  Client CN: {}\n", paired.mtls_port, paired.server_name, paired.client_cn);
+                        println!("--- CA CERTIFICATE (ca.crt) ---\n{}", paired.ca_pem);
+                        println!("--- WEB UI CLIENT CERTIFICATE ({}.crt) ---\n{}", paired.client_cn, paired.client_cert_pem);
+                        println!("--- WEB UI CLIENT PRIVATE KEY ({}.key) [SECRET] ---\n{}", paired.client_cn, paired.client_key_pem.as_str());
+                    } else {
+                        println!("mTLS Pairing Bundle generated (Client CN: {}, expires: {}, policy: fail-shut)", paired.client_cn, paired.not_after);
+                        println!("  Server SHA-256 pin : {}", paired.server_fingerprint_sha256);
+                        println!("  mTLS Port / SAN    : {} / {}", paired.mtls_port, paired.server_name);
+                        println!("  Encrypted          : {}", if paired.encrypted { "YES (ChaCha20-Poly1305 + PBKDF2-SHA256)" } else { "NO (treat bundle as secret!)" });
+                        println!();
+                        if let Some(ref tk) = live_tailcat_key {
+                            println!("Tailcat key : {tk}");
+                        }
+                        println!("Client cert : {}\n", paired.bundle.as_str());
+                    }
+                }
             }
         }
+        Commands::Profile { action } => {
+            handle_profile_action(action, &runtime_dir, cli.machine.as_deref(), cli.web_port, cli.json).await?;
+        }
+        Commands::Lockdown {
+            revoke_peers,
+            rotate_keys,
+            reason,
+        } => {
+            let reason_str = reason
+                .as_deref()
+                .unwrap_or("operator invoked lattice lockdown");
+            // 1. Apply lockdown profile on daemon (sets all 17 Mesh RBAC toggles OFF + logs CRITICAL audit)
+            let mut daemon_locked = false;
+            if let Ok(mut client) = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await {
+                if let Ok(resp) = client
+                    .call("security.lockdown", json!({ "reason": reason_str }))
+                    .await
+                    && resp.get("error").is_none()
+                {
+                    daemon_locked = true;
+                }
+            } else {
+                let _ = lattice_storage::append_audit_event(
+                    lattice_storage::AuditSeverity::Critical,
+                    "security.lockdown",
+                    "cli",
+                    None,
+                    None,
+                    "local",
+                    "ok",
+                    Some(reason_str),
+                );
+            }
+            // 2. Close Tailcat pairing window, optionally revoke all paired peers & rotate key
+            let mut revoked_count = 0usize;
+            if let Ok(mut reg) = lattice_tailcat::PeerRegistry::load() {
+                reg.close_pair_window();
+                reg.max_active_controllers = 0;
+                if revoke_peers {
+                    revoked_count = reg.revoke("all");
+                }
+                let _ = reg.save();
+            }
+            if rotate_keys {
+                let kp = lattice_tailcat::key_file_path("lattice");
+                let _ = lattice_tailcat::genkey(&kp, true);
+            }
+            // 3. Stop active host Tailcat server + evict remote controller lease
+            let bind = BindContext {
+                runtime_dir: runtime_dir.clone(),
+                bus_sock: runtime_dir.join("bus.sock"),
+                machine: None,
+                web_port: cli.web_port,
+            };
+            let _ = call_session_rpc_sync(&bind, "machines.tailcat.stop", json!({ "remove_identity": false }));
+            let summary = json!({
+                "locked_down": true,
+                "active_profile": "lockdown",
+                "daemon_policy_locked": daemon_locked,
+                "revoked_peers": revoked_count,
+                "keys_rotated": rotate_keys,
+                "pair_window_closed": true,
+                "reason": reason_str,
+            });
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("LOCKDOWN ACTIVE:");
+                println!("  • Active profile        : lockdown (all 17 Mesh RBAC toggles OFF)");
+                println!("  • Remote Tailcat tunnel : stopped & pairing window closed");
+                println!("  • Active controllers    : evicted (max_active_controllers=0)");
+                if revoke_peers {
+                    println!("  • Revoked peers         : {revoked_count}");
+                }
+                if rotate_keys {
+                    println!("  • Tailcat identity key  : rotated");
+                }
+                println!("  • Security audit log    : CRITICAL entry recorded");
+                println!("\nTo re-enable later, run locally: lattice profile apply <work|pair-coding|homelab|full>");
+            }
+        }
+        Commands::Audit { action } => {
+            let log_path = lattice_storage::default_audit_log_path();
+            match action {
+                AuditAction::Tail { limit, severity, event } => {
+                    let min_sev = severity.as_deref().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                        "info" => Some(lattice_storage::AuditSeverity::Info),
+                        "warn" | "warning" => Some(lattice_storage::AuditSeverity::Warn),
+                        "critical" | "crit" => Some(lattice_storage::AuditSeverity::Critical),
+                        _ => None,
+                    });
+                    let entries = lattice_storage::read_audit_tail(
+                        &log_path,
+                        limit,
+                        min_sev,
+                        event.as_deref(),
+                    )
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&json!({ "path": log_path.display().to_string(), "entries": entries }))?);
+                    } else if entries.is_empty() {
+                        println!("No audit entries found at {}", log_path.display());
+                    } else {
+                        for e in &entries {
+                            println!(
+                                "#{}  {}  {:<8}  {:<28}  actor={}  outcome={}  {}",
+                                e.seq,
+                                e.ts_utc,
+                                e.severity.as_str(),
+                                e.event,
+                                e.actor_role,
+                                e.outcome,
+                                e.reason.as_deref().unwrap_or("")
+                            );
+                        }
+                    }
+                }
+                AuditAction::Verify => {
+                    let report = lattice_storage::verify_audit_chain(&log_path);
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else if report.ok {
+                        println!(
+                            "Audit chain VERIFIED OK ({} entries at {}).",
+                            report.total_entries, report.path
+                        );
+                    } else {
+                        eprintln!(
+                            "Audit chain VERIFICATION FAILED at seq {:?}: {}",
+                            report.broken_at_seq,
+                            report.error.as_deref().unwrap_or("chain integrity violation")
+                        );
+                    }
+                    if !report.ok {
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        Commands::Sandbox { action } => match action {
+            SandboxAction::Status => {
+                let caps = lattice_sandbox::probe_capabilities();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&caps)?);
+                } else {
+                    println!("Lattice Zero-CVE Native OS Sandbox Capabilities ({})", caps.platform);
+                    println!("  Zero 3rd-party crates : {}", caps.zero_third_party_crates);
+                    println!("  Strict mode available : {}", caps.strict_available);
+                    println!("  Linux bwrap           : {:?} (working={})", caps.bwrap_path, caps.bwrap_works);
+                    println!("  Linux Landlock ABI    : {:?}", caps.landlock_abi);
+                    println!("  Linux seccomp-bpf     : {}", caps.seccomp_supported);
+                    println!("  macOS Seatbelt        : {:?}", caps.seatbelt_path);
+                }
+            }
+            SandboxAction::Test => {
+                let report = lattice_sandbox::run_sandbox_self_test()
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "OS Sandbox Self-Test [{}] — backend: {}",
+                        if report.ok { "PASS" } else { "FAIL" },
+                        report.backend
+                    );
+                    for c in &report.checks {
+                        println!(
+                            "  [{}] {}: {}",
+                            if c.passed { "OK" } else { "FAIL" },
+                            c.name,
+                            c.detail
+                        );
+                    }
+                }
+                if !report.ok {
+                    std::process::exit(1);
+                }
+            }
+        },
         Commands::Policy { action } => {
             let remote_machine = normalize_remote_machine(cli.machine.as_deref());
             let web_port = cli.web_port;
@@ -12301,6 +14739,16 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     } else {
                         print_policy_table(result_val);
                     }
+                }
+                PolicyAction::Profile { action } => {
+                    handle_profile_action(
+                        action,
+                        &runtime_dir,
+                        cli.machine.as_deref(),
+                        cli.web_port,
+                        cli.json,
+                    )
+                    .await?;
                 }
             }
         }
@@ -13352,6 +15800,8 @@ fn build_machine_add_mtls_body(
     mtls_key: Option<&Path>,
     mtls_server_name: Option<&str>,
     mtls_fingerprint: Option<&str>,
+    derp_mode: Option<&str>,
+    derp_server: Option<&str>,
 ) -> Result<ZeroizingBytes, String> {
     let mut obj = Map::new();
     obj.insert("label".to_string(), json!(label));
@@ -13365,6 +15815,13 @@ fn build_machine_add_mtls_body(
         return Err("specify either --ssh <user@host> or --tailcat <tc-addr>".to_string());
     }
     obj.insert("remote_port".to_string(), json!(remote_port));
+    if let Some(dm) = derp_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = lattice_tailcat::DerpMode::parse(dm)?;
+        obj.insert("derp_mode".to_string(), json!(parsed.as_str()));
+    }
+    if let Some(ds) = derp_server.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("derp_server".to_string(), json!(ds));
+    }
 
     let bundle = load_optional_mtls_cert_bundle(mtls_ca, mtls_cert, mtls_key, "mtls-")?;
     if mtls || bundle.is_some() {
@@ -13419,6 +15876,8 @@ async fn run_hub_machine_add_mtls(
     mtls_key: Option<&Path>,
     mtls_server_name: Option<&str>,
     mtls_fingerprint: Option<&str>,
+    derp_mode: Option<&str>,
+    derp_server: Option<&str>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let body = build_machine_add_mtls_body(
         label,
@@ -13432,6 +15891,8 @@ async fn run_hub_machine_add_mtls(
         mtls_key,
         mtls_server_name,
         mtls_fingerprint,
+        derp_mode,
+        derp_server,
     )?;
     let (status, resp) =
         hub_http_request_json(runtime_dir, web_port, "POST", "/api/machines", Some(body.as_slice()))
@@ -13462,6 +15923,8 @@ fn run_hub_machine_add_mtls_sync(
     mtls_key: Option<&Path>,
     mtls_server_name: Option<&str>,
     mtls_fingerprint: Option<&str>,
+    derp_mode: Option<&str>,
+    derp_server: Option<&str>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -13480,6 +15943,8 @@ fn run_hub_machine_add_mtls_sync(
         mtls_key,
         mtls_server_name,
         mtls_fingerprint,
+        derp_mode,
+        derp_server,
     ))
 }
 
@@ -13765,6 +16230,7 @@ async fn probe_direct_fallback_status(
     host: &str,
     probe_fallback_port: Option<u16>,
     effective_pqc_required: bool,
+    mtls_required: bool,
 ) -> (bool, bool, Option<String>) {
     if effective_pqc_required {
         return (false, false, None);
@@ -13773,7 +16239,8 @@ async fn probe_direct_fallback_status(
         return (false, false, None);
     };
     let healthy = probe_primary_fallback_http(host, fb_port).await;
-    let fallback_available = healthy && !lattice_ipc::tls::mtls_env_required();
+    // Fail-shut when mTLS is required (default whenever mTLS is ON): fallback is NOT available.
+    let fallback_available = healthy && !mtls_required && !lattice_ipc::tls::mtls_env_required();
     (
         healthy,
         fallback_available,
@@ -13827,6 +16294,7 @@ async fn run_direct_mtls_test(
         };
 
     let effective_pqc_required = opts.pqc_required || lattice_ipc::tls::pqc_env_required();
+    let effective_mtls_required = !lattice_ipc::tls::mtls_env_required_explicit_false();
     let provider = lattice_ipc::tls::pqc_crypto_provider(effective_pqc_required);
     let client_cfg = lattice_ipc::tls::build_mtls_client_config_with_provider(
         &ca_bytes,
@@ -13862,8 +16330,13 @@ async fn run_direct_mtls_test(
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
             let (primary_ok, fallback_available, fallback_transport) =
-                probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
-                    .await;
+                probe_direct_fallback_status(
+                    &opts.host,
+                    probe_fallback_port,
+                    effective_pqc_required,
+                    effective_mtls_required,
+                )
+                .await;
             return Ok(json!({
                 "ok": false,
                 "mode": "direct",
@@ -13881,8 +16354,13 @@ async fn run_direct_mtls_test(
         }
         Err(_) => {
             let (primary_ok, fallback_available, fallback_transport) =
-                probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
-                    .await;
+                probe_direct_fallback_status(
+                    &opts.host,
+                    probe_fallback_port,
+                    effective_pqc_required,
+                    effective_mtls_required,
+                )
+                .await;
             return Ok(json!({
                 "ok": false,
                 "mode": "direct",
@@ -13910,8 +16388,13 @@ async fn run_direct_mtls_test(
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
             let (primary_ok, fallback_available, fallback_transport) =
-                probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
-                    .await;
+                probe_direct_fallback_status(
+                    &opts.host,
+                    probe_fallback_port,
+                    effective_pqc_required,
+                    effective_mtls_required,
+                )
+                .await;
             return Ok(json!({
                 "ok": false,
                 "mode": "direct",
@@ -13929,8 +16412,13 @@ async fn run_direct_mtls_test(
         }
         Err(_) => {
             let (primary_ok, fallback_available, fallback_transport) =
-                probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
-                    .await;
+                probe_direct_fallback_status(
+                    &opts.host,
+                    probe_fallback_port,
+                    effective_pqc_required,
+                    effective_mtls_required,
+                )
+                .await;
             return Ok(json!({
                 "ok": false,
                 "mode": "direct",
@@ -14039,9 +16527,15 @@ async fn run_direct_mtls_test(
     });
     if !ok {
         let (primary_ok, fallback_available, fallback_transport) =
-            probe_direct_fallback_status(&opts.host, probe_fallback_port, effective_pqc_required)
-                .await;
+            probe_direct_fallback_status(
+                &opts.host,
+                probe_fallback_port,
+                effective_pqc_required,
+                effective_mtls_required,
+            )
+            .await;
         if let Some(obj) = out.as_object_mut() {
+            obj.insert("mtls_required".into(), json!(effective_mtls_required));
             obj.insert("primary_transport_ok".into(), json!(primary_ok));
             obj.insert("fallback_available".into(), json!(fallback_available));
             obj.insert("fallback_transport".into(), json!(fallback_transport));
@@ -14211,9 +16705,7 @@ fn print_mtls_test_result(
     if !ok {
         let primary_ok = resp["primary_transport_ok"].as_bool();
         let fallback_avail = resp["fallback_available"].as_bool();
-        if primary_ok == Some(true)
-            || (fallback_avail == Some(true) && primary_ok != Some(false))
-        {
+        if fallback_avail == Some(true) && primary_ok != Some(false) {
             let fallback_transport = resp["fallback_transport"]
                 .as_str()
                 .or_else(|| resp["primary_transport"].as_str())
@@ -14221,7 +16713,11 @@ fn print_mtls_test_result(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("primary");
             println!(
-                "  fallback: primary transport healthy ({fallback_transport}) — safe fallback active"
+                "  fallback    : allowed (mtls_required=off; primary transport healthy at {fallback_transport})"
+            );
+        } else if fallback_avail == Some(false) {
+            println!(
+                "  policy      : fail-shut (no fallback until mTLS is fixed or mtls_required is turned off)"
             );
         }
     }
@@ -15862,6 +18358,8 @@ mod cli_completions_tests {
                 Some(&key_p),
                 Some("gpu.local"),
                 Some(&fp),
+                Some("private"),
+                Some("aws-derp"),
             )
             .await
             .expect("POST /api/machines");
@@ -16382,7 +18880,8 @@ mod cli_completions_tests {
                 }
             });
 
-            // 1. Handshake fails (CA B vs CA A) + healthy primary_port -> ok: false, primary_transport_ok: true, fallback_available: true
+            // 1. Handshake fails (CA B vs CA A) + healthy primary_port -> fail-shut by default:
+            //    ok: false, primary_transport_ok: true, fallback_available: false (no automatic fallback!)
             let mismatch_res = run_direct_mtls_test(DirectMtlsTestOpts {
                 host: "127.0.0.1".to_string(),
                 port: mtls_port,
@@ -16399,7 +18898,11 @@ mod cli_completions_tests {
             .expect("direct test returns structured result");
             assert_eq!(mismatch_res["ok"], json!(false));
             assert_eq!(mismatch_res["primary_transport_ok"], json!(true));
-            assert_eq!(mismatch_res["fallback_available"], json!(true));
+            assert_eq!(
+                mismatch_res["fallback_available"],
+                json!(false),
+                "mTLS ON defaults to fail-shut with no fallback unless mtls_required is turned off"
+            );
             assert_eq!(
                 mismatch_res["fallback_transport"],
                 json!(format!("http://127.0.0.1:{primary_port}"))
@@ -16427,7 +18930,8 @@ mod cli_completions_tests {
             assert_eq!(strict_pqc_res["ok"], json!(false));
             assert_eq!(strict_pqc_res["fallback_available"], json!(false));
 
-            // 3. Port refused on mTLS port + healthy primary_port -> ok: false, primary_transport_ok: true, fallback_available: true
+            // 3. Port refused on mTLS port + healthy primary_port -> fail-shut by default:
+            //    ok: false, primary_transport_ok: true, fallback_available: false (no automatic fallback!)
             let dead_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .await
                 .expect("bind dead");
@@ -16450,7 +18954,7 @@ mod cli_completions_tests {
             .expect("refused port returns structured result");
             assert_eq!(refused_res["ok"], json!(false));
             assert_eq!(refused_res["primary_transport_ok"], json!(true));
-            assert_eq!(refused_res["fallback_available"], json!(true));
+            assert_eq!(refused_res["fallback_available"], json!(false));
 
             // 4. Port refused on both mTLS and fallback port -> primary_transport_ok: false, fallback_available: false
             let both_dead_res = run_direct_mtls_test(DirectMtlsTestOpts {
@@ -16557,19 +19061,35 @@ mod cli_completions_tests {
                     up_cli.command,
                     Some(Commands::Up {
                         port: None,
-                        regenerate: false
+                        regenerate: false,
+                        profile: None,
+                        ..
                     })
                 ));
                 assert!(up_cli.json);
 
+                let up_mtls_cli =
+                    Cli::try_parse_from(["lattice", "up", "--mtls", "--label", "aws-test"]).unwrap();
+                assert!(matches!(
+                    up_mtls_cli.command,
+                    Some(Commands::Up {
+                        mtls: true,
+                        mtls_port: None,
+                        ..
+                    })
+                ));
+
                 let start_cli =
-                    Cli::try_parse_from(["lattice", "start", "--port", "3479", "--regenerate"])
+                    Cli::try_parse_from(["lattice", "start", "--port", "3479", "--regenerate", "--profile", "work"])
                         .unwrap();
                 assert!(matches!(
                     start_cli.command,
                     Some(Commands::Up {
                         port: Some(3479),
-                        regenerate: true
+                        mtls: false,
+                        regenerate: true,
+                        profile: Some(_),
+                        ..
                     })
                 ));
 
@@ -16585,6 +19105,423 @@ mod cli_completions_tests {
                     host_stop.command,
                     Some(Commands::Host {
                         action: Some(HostAction::Stop)
+                    })
+                ));
+
+                // `lattice tls enable` defaults to fail-shut (allow_fallback: false -> mtls_required: true)
+                let tls_en = Cli::try_parse_from(["lattice", "tls", "enable"]).unwrap();
+                assert!(matches!(
+                    tls_en.command,
+                    Some(Commands::Tls {
+                        action: TlsAction::Enable {
+                            required: false,
+                            allow_fallback: false,
+                            ..
+                        }
+                    })
+                ));
+                let tls_fb =
+                    Cli::try_parse_from(["lattice", "tls", "enable", "--allow-fallback"]).unwrap();
+                assert!(matches!(
+                    tls_fb.command,
+                    Some(Commands::Tls {
+                        action: TlsAction::Enable {
+                            required: false,
+                            allow_fallback: true,
+                            ..
+                        }
+                    })
+                ));
+
+                // Per-computer self-hosted DERP flags on tailcat join/forward/ping & machines add
+                let tc_join = Cli::try_parse_from([
+                    "lattice", "tailcat", "join", "aws-priv", "tc123",
+                    "--derp-mode", "private", "--derp-server", "aws-derp",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    tc_join.command,
+                    Some(Commands::Tailcat {
+                        action: TailcatAction::Join {
+                            derp_mode: Some(_),
+                            derp_server: Some(_),
+                            ..
+                        }
+                    })
+                ));
+                let tc_fwd = Cli::try_parse_from([
+                    "lattice", "tailcat", "forward", "tc123", "13478:3478",
+                    "--derp-mode", "hybrid", "--derp-server", "aws-derp",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    tc_fwd.command,
+                    Some(Commands::Tailcat {
+                        action: TailcatAction::Forward {
+                            derp_mode: Some(_),
+                            derp_server: Some(_),
+                            ..
+                        }
+                    })
+                ));
+                let tc_ping = Cli::try_parse_from([
+                    "lattice", "tailcat", "ping", "tc123",
+                    "--derp-mode", "private", "--derp-server", "aws-derp",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    tc_ping.command,
+                    Some(Commands::Tailcat {
+                        action: TailcatAction::Ping {
+                            derp_mode: Some(_),
+                            derp_server: Some(_),
+                            ..
+                        }
+                    })
+                ));
+                let mach_add = Cli::try_parse_from([
+                    "lattice", "machines", "add", "aws-priv", "--tailcat", "tc123",
+                    "--derp-mode", "private", "--derp-server", "aws-derp",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    mach_add.command,
+                    Some(Commands::Machines {
+                        action: MachinesAction::Add {
+                            derp_mode: Some(_),
+                            derp_server: Some(_),
+                            ..
+                        }
+                    })
+                ));
+
+                // 4 super-options on `lattice up` + backwards-compat `--mtls`/`--derp`/`--tailcat-hosted`
+                let up_secure = Cli::try_parse_from(["lattice", "up", "secure"]).unwrap();
+                assert!(matches!(
+                    up_secure.command,
+                    Some(Commands::Up {
+                        mode: Some(UpPreset::Secure),
+                        self_hosted: None,
+                        ..
+                    })
+                ));
+                let up_self_hosted = Cli::try_parse_from([
+                    "lattice",
+                    "up",
+                    "--self-hosted",
+                    "https://derp.example.com:8443",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    up_self_hosted.command,
+                    Some(Commands::Up {
+                        mode: None,
+                        self_hosted: Some(_),
+                        mtls: false,
+                        ..
+                    })
+                ));
+                let up_sec_self = Cli::try_parse_from([
+                    "lattice",
+                    "up",
+                    "secure",
+                    "--self-hosted",
+                    "https://derp.example.com:8443",
+                    "--ca",
+                    "/tmp/derp-ca.pem",
+                    "--pin",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    up_sec_self.command,
+                    Some(Commands::Up {
+                        mode: Some(UpPreset::Secure),
+                        self_hosted: Some(_),
+                        ca: Some(_),
+                        pin: Some(_),
+                        ..
+                    })
+                ));
+                let up_comp = Cli::try_parse_from([
+                    "lattice",
+                    "up",
+                    "--mtls",
+                    "--derp",
+                    "https://derp.example.com:8443",
+                    "--derp-ca",
+                    "/tmp/derp-ca.pem",
+                    "--derp-pin",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    up_comp.command,
+                    Some(Commands::Up {
+                        mtls: true,
+                        self_hosted: Some(_),
+                        ca: Some(_),
+                        pin: Some(_),
+                        ..
+                    })
+                ));
+
+                // Top-level 1-command `lattice join` across all 4 variants + prefix extraction
+                let top_join = Cli::try_parse_from([
+                    "lattice",
+                    "join",
+                    "prod",
+                    "tc123",
+                    "--self-hosted",
+                    "https://derp.example.com:8443",
+                    "--mtls-bundle",
+                    "ltmtls1:abc",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    top_join.command,
+                    Some(Commands::Join {
+                        self_hosted: Some(_),
+                        mtls_bundle: Some(_),
+                        ..
+                    })
+                ));
+                assert_eq!(
+                    extract_token_with_prefix("  Address : tcABC_123  ", "tc"),
+                    "tcABC_123"
+                );
+                assert_eq!(
+                    extract_token_with_prefix("Client cert : ltmtls1:xyz-9", "ltmtls1:"),
+                    "ltmtls1:xyz-9"
+                );
+
+                // Clean 2-tier `-h` / `--help` on `lattice up` and `lattice join` (no walls of text!)
+                let up_cmd = root.find_subcommand_mut("up").expect("up subcommand");
+                let up_short_help = up_cmd.render_help().to_string();
+                let up_long_help = up_cmd.render_long_help().to_string();
+                assert!(up_short_help.contains("MODES:"));
+                assert!(up_short_help.contains("lattice up secure --self-hosted <url>"));
+                assert!(up_short_help.contains("Advanced Options:"));
+                assert!(up_short_help.lines().count() <= 30, "up -h too verbose:\n{up_short_help}");
+                assert!(up_long_help.contains("Advanced Options:"));
+
+                let join_cmd = root.find_subcommand_mut("join").expect("join subcommand");
+                let join_short_help = join_cmd.render_help().to_string();
+                let join_long_help = join_cmd.render_long_help().to_string();
+                assert!(join_short_help.contains("--self-hosted"));
+                assert!(join_short_help.contains("--mtls-bundle"));
+                assert!(join_short_help.lines().count() <= 25, "join -h too verbose:\n{join_short_help}");
+                assert!(join_long_help.contains("Advanced Options:"));
+
+                let serve_alias = Cli::try_parse_from([
+                    "lattice",
+                    "tailcat",
+                    "serve",
+                    "--tailcat-hosted",
+                    "derp.example.com:8443",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    serve_alias.command,
+                    Some(Commands::Tailcat {
+                        action: TailcatAction::Serve { derp: Some(_), .. }
+                    })
+                ));
+                let join_alias = Cli::try_parse_from([
+                    "lattice",
+                    "tailcat",
+                    "join",
+                    "aws-priv",
+                    "tc123",
+                    "--derp",
+                    "https://derp.example.com:8443",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    join_alias.command,
+                    Some(Commands::Tailcat {
+                        action: TailcatAction::Join { derp: Some(_), .. }
+                    })
+                ));
+                let fwd_alias = Cli::try_parse_from([
+                    "lattice",
+                    "tailcat",
+                    "forward",
+                    "tc123",
+                    "13478:3478",
+                    "--tailcat-hosted",
+                    "derp.example.com:8443",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    fwd_alias.command,
+                    Some(Commands::Tailcat {
+                        action: TailcatAction::Forward { derp: Some(_), .. }
+                    })
+                ));
+                let ping_alias = Cli::try_parse_from([
+                    "lattice",
+                    "tailcat",
+                    "ping",
+                    "tc123",
+                    "--derp",
+                    "derp.example.com:8443",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    ping_alias.command,
+                    Some(Commands::Tailcat {
+                        action: TailcatAction::Ping { derp: Some(_), .. }
+                    })
+                ));
+                let mach_alias = Cli::try_parse_from([
+                    "lattice",
+                    "machines",
+                    "add",
+                    "aws-priv",
+                    "--tailcat",
+                    "tc123",
+                    "--tailcat-hosted",
+                    "https://derp.example.com:8443",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    mach_alias.command,
+                    Some(Commands::Machines {
+                        action: MachinesAction::Add { derp: Some(_), .. }
+                    })
+                ));
+                // Strict fail-shut: --derp with --derp-mode hybrid MUST be rejected
+                assert!(
+                    resolve_strict_derp_cli_options(
+                        Some("https://derp.example.com:8443"),
+                        None,
+                        None,
+                        None,
+                        Some("hybrid"),
+                        None,
+                    )
+                    .is_err()
+                );
+
+                // Authenticated self-hosted DERP CLI flags (`--derp-key`, `--derp-key-file`, `derp add`, `derp test`)
+                let up_auth = Cli::try_parse_from([
+                    "lattice",
+                    "up",
+                    "secure",
+                    "--self-hosted",
+                    "https://derp.omni-project.com",
+                    "--derp-key",
+                    "secret-token-1",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    up_auth.command,
+                    Some(Commands::Up {
+                        mode: Some(UpPreset::Secure),
+                        self_hosted: Some(_),
+                        derp_key: Some(_),
+                        ..
+                    })
+                ));
+                let join_auth = Cli::try_parse_from([
+                    "lattice",
+                    "join",
+                    "omni-box",
+                    "tc123",
+                    "--self-hosted",
+                    "https://derp.omni-project.com",
+                    "--derp-key-file",
+                    "/tmp/derp.key",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    join_auth.command,
+                    Some(Commands::Join {
+                        self_hosted: Some(_),
+                        derp_key_file: Some(_),
+                        ..
+                    })
+                ));
+                let derp_add_auth = Cli::try_parse_from([
+                    "lattice",
+                    "tailcat",
+                    "derp",
+                    "add",
+                    "omni",
+                    "--host",
+                    "derp.omni-project.com",
+                    "--auth-key",
+                    "secret-token-1",
+                    "--auth-header",
+                    "X-DERP-Key",
+                    "--derp-path",
+                    "/relay/derp",
+                    "--client-cert",
+                    "/tmp/c.crt",
+                    "--client-key",
+                    "/tmp/c.key",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    derp_add_auth.command,
+                    Some(Commands::Tailcat {
+                        action: TailcatAction::Derp {
+                            action: TailcatDerpAction::Add {
+                                auth_key: Some(_),
+                                auth_header: Some(_),
+                                derp_path: Some(_),
+                                client_cert: Some(_),
+                                client_key: Some(_),
+                                ..
+                            }
+                        }
+                    })
+                ));
+                let derp_test_cli = Cli::try_parse_from([
+                    "lattice", "tailcat", "derp", "test", "omni",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    derp_test_cli.command,
+                    Some(Commands::Tailcat {
+                        action: TailcatAction::Derp {
+                            action: TailcatDerpAction::Test { .. }
+                        }
+                    })
+                ));
+
+                // Non-disruptive full-pane read flags on pane read & agent read
+                let pr = Cli::try_parse_from([
+                    "lattice", "pane", "read", "w1:t1:p1",
+                    "--source", "recent-unwrapped", "--lines", "100", "--offset", "5", "--ansi",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    pr.command,
+                    Some(Commands::Pane {
+                        action: PaneAction::Read {
+                            source: Some(_),
+                            lines: Some(100),
+                            offset: Some(5),
+                            ansi: true,
+                            harvest_alt_screen: false,
+                            ..
+                        }
+                    })
+                ));
+                let ar = Cli::try_parse_from([
+                    "lattice", "agent", "read", "w1:t1:p1", "--all",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    ar.command,
+                    Some(Commands::Agent {
+                        action: AgentAction::Read {
+                            all: true,
+                            harvest_alt_screen: false,
+                            ..
+                        }
                     })
                 ));
             })

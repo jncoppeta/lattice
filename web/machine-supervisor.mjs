@@ -164,6 +164,8 @@ export function createMachineSupervisor({
 				starting: false,
 				probePromise: null,
 				tunnelChild: null,
+				tunnelReady: false,
+				readyWaiters: [],
 				tunnelStderr: '',
 				tunnelStdoutBuf: '',
 				direct: null,
@@ -263,12 +265,47 @@ export function createMachineSupervisor({
 		killTimer.unref?.()
 	}
 
-	function nudgeTailcatUsr1(rt) {
+	function resolveReadyWaiters(rt, ready) {
+		if (!rt || !Array.isArray(rt.readyWaiters) || rt.readyWaiters.length === 0) return
+		const waiters = rt.readyWaiters.splice(0, rt.readyWaiters.length)
+		for (const fn of waiters) {
+			try {
+				fn(Boolean(ready))
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+
+	function waitForTailcatReady(rt, gen, timeoutMs = 4500) {
+		if (!rt || rt.generation !== gen) return Promise.resolve(false)
+		if (rt.tunnelReady) return Promise.resolve(true)
+		if (!rt.tunnelChild || rt.tunnelChild.exitCode !== null || rt.tunnelChild.signalCode !== null) {
+			return Promise.resolve(false)
+		}
+		return new Promise((resolve) => {
+			let settled = false
+			const finish = (val) => {
+				if (settled) return
+				settled = true
+				clearTimeout(timer)
+				const idx = rt.readyWaiters.indexOf(onReady)
+				if (idx !== -1) rt.readyWaiters.splice(idx, 1)
+				resolve(Boolean(val))
+			}
+			const onReady = (val) => finish(val)
+			rt.readyWaiters.push(onReady)
+			const timer = setTimeout(() => finish(rt.tunnelReady), timeoutMs)
+			timer.unref?.()
+		})
+	}
+
+	function nudgeTailcatUsr1(rt, { force = false } = {}) {
 		const t = now()
 		if (!rt.tunnelChild || rt.tunnelChild.exitCode !== null || rt.tunnelChild.signalCode !== null) {
 			return false
 		}
-		if (t - (rt.lastUsr1At || 0) < 5_000) return false
+		if (!force && t - (rt.lastUsr1At || 0) < 5_000) return false
 		rt.lastUsr1At = t
 		try {
 			rt.tunnelChild.kill('SIGUSR1')
@@ -388,6 +425,8 @@ export function createMachineSupervisor({
 		rt.generation += 1
 		const gen = rt.generation
 		rt.starting = true
+		rt.tunnelReady = false
+		resolveReadyWaiters(rt, false)
 		clearRetryTimer(rt)
 		if (rt.tunnelChild) {
 			killChild(rt.tunnelChild)
@@ -499,6 +538,8 @@ export function createMachineSupervisor({
 		rt.generation += 1
 		const gen = rt.generation
 		rt.starting = true
+		rt.tunnelReady = false
+		resolveReadyWaiters(rt, false)
 		clearRetryTimer(rt)
 		if (rt.tunnelChild) {
 			killChild(rt.tunnelChild)
@@ -554,7 +595,17 @@ export function createMachineSupervisor({
 			tailcatArgs.push(`${webLocalPort}:${DEFAULT_LATTICE_PORT}`)
 		}
 
-		const child = spawnFn(bin, tailcatArgs, { stdio: ['ignore', 'pipe', 'pipe'], env: withMacOsPathEnv(process.env) })
+		// Per-machine DERP isolation: lets one Web UI connect to BOTH public Tailscale DERP
+		// peers AND self-hosted private DERP peers simultaneously without global mode conflicts.
+		const childEnv = withMacOsPathEnv({ ...process.env })
+		if (machine.derp_mode && ['public', 'private', 'hybrid', 'off'].includes(String(machine.derp_mode).toLowerCase())) {
+			childEnv.LATTICE_TAILCAT_DERP_MODE = String(machine.derp_mode).toLowerCase()
+		}
+		if (machine.derp_server && String(machine.derp_server).trim()) {
+			childEnv.LATTICE_TAILCAT_DERP_SERVER = String(machine.derp_server).trim()
+		}
+
+		const child = spawnFn(bin, tailcatArgs, { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv })
 		rt.tunnelChild = child
 		rt.starting = false
 
@@ -562,6 +613,8 @@ export function createMachineSupervisor({
 		const handleStdoutEvent = (ev) => {
 			if (!ev || typeof ev !== 'object' || stopped || rt.generation !== gen) return
 			if (ev.event === 'ready' || ev.event === 'reconnected') {
+				rt.tunnelReady = true
+				resolveReadyWaiters(rt, true)
 				if (!probedOnReady || rt.status !== 'connected') {
 					probedOnReady = true
 					void probeMachine(machine.id)
@@ -602,12 +655,16 @@ export function createMachineSupervisor({
 		child.on('error', (err) => {
 			if (rt.generation !== gen) return
 			if (rt.tunnelChild === child) rt.tunnelChild = null
+			rt.tunnelReady = false
+			resolveReadyWaiters(rt, false)
 			recordFailure(rt, `tailcat spawn failed: ${err.message}`)
 		})
 
 		child.on('exit', (code, signal) => {
 			if (rt.generation !== gen) return
 			if (rt.tunnelChild === child) rt.tunnelChild = null
+			rt.tunnelReady = false
+			resolveReadyWaiters(rt, false)
 			const detail =
 				rt.tunnelStderr
 					.split('\n')
@@ -621,7 +678,7 @@ export function createMachineSupervisor({
 		// Fallback probe if stdout ready event hasn't arrived yet (e.g. older CLI binary)
 		const probeTimer = setTimeout(() => {
 			if (!stopped && rt.generation === gen && !probedOnReady) void probeMachine(machine.id)
-		}, 600)
+		}, 3500)
 		probeTimer.unref?.()
 		return true
 	}
@@ -630,6 +687,8 @@ export function createMachineSupervisor({
 		const rt = runtimes.get(id)
 		if (!rt) return
 		rt.generation += 1
+		rt.tunnelReady = false
+		resolveReadyWaiters(rt, false)
 		clearRetryTimer(rt)
 		if (rt.tunnelChild) {
 			killChild(rt.tunnelChild)
@@ -706,13 +765,51 @@ export function createMachineSupervisor({
 		rt.lastManualRetryAt = t
 		rt.attempts = 0
 		clearRetryTimer(rt)
+		const addrKey = String(cfg.tailcat || cfg.endpoint || '').trim()
+		if (addrKey) tailcatPingCache.delete(addrKey)
+
+		const childAlive = Boolean(
+			rt.tunnelChild && rt.tunnelChild.exitCode === null && rt.tunnelChild.signalCode === null
+		)
+
+		// Fast non-destructive recovery first for an already-running Tailcat tunnel:
+		// send SIGUSR1 to refresh DERP/direct paths in-process without tearing down live streams.
+		if (cfg.mode === 'tailcat' && childAlive && rt.tunnelReady) {
+			nudgeTailcatUsr1(rt, { force: true })
+			await new Promise((r) => setTimeout(r, 250))
+			const quick = await probeMachine(id)
+			if (quick && quick.status === 'connected' && quick.daemon_ok && quick.ws_ok !== false) {
+				return quick
+			}
+		}
+
 		if (cfg.mode === 'ssh' || cfg.mode === 'tailcat') {
 			const started = await startTunnel(cfg)
 			if (started) {
+				const gen = rt.generation
 				const portToCheck = rt.runtimeLocalPort || cfg.local_port
-				const waitMs = cfg.mode === 'tailcat' ? 4000 : 2000
-				await waitForPortOpen(portToCheck, waitMs, () => !stopped && Boolean(rt.tunnelChild))
+				const waitMs = cfg.mode === 'tailcat' ? 4000 : 5000
+				const portOpened = await waitForPortOpen(portToCheck, waitMs, () => !stopped && Boolean(rt.tunnelChild))
+				// CRITICAL: `lattice tailcat forward` binds 127.0.0.1:<localPort> in ~2ms BEFORE
+				// completing the DERP/WireGuard handshake. Wait for its `{"event":"ready"}` event
+				// so we never fire a premature probe that gets immediate EOF and marks the peer offline!
+				if (cfg.mode === 'tailcat' && portOpened && !rt.tunnelReady) {
+					await waitForTailcatReady(rt, gen, 5000)
+				}
 			}
+			let res = (await probeMachine(id)) || serializeRuntime(rt)
+			// One short settle retry if the tunnel just came up and the very first probe raced accept()
+			if (
+				res.status !== 'connected' &&
+				rt.tunnelChild &&
+				rt.tunnelChild.exitCode === null &&
+				rt.tunnelChild.signalCode === null &&
+				(cfg.mode === 'ssh' || rt.tunnelReady)
+			) {
+				await new Promise((r) => setTimeout(r, 350))
+				res = (await probeMachine(id)) || serializeRuntime(rt)
+			}
+			return res
 		} else {
 			rt.generation += 1
 			rt.probing = false
@@ -753,6 +850,7 @@ export function createMachineSupervisor({
 	}
 
 	function onHostWake() {
+		tailcatPingCache.clear()
 		for (const rt of runtimes.values()) {
 			rt.attempts = 0
 			clearRetryTimer(rt)

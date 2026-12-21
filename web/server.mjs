@@ -78,6 +78,7 @@ import { createMachineSupervisor } from './machine-supervisor.mjs'
 import { createWakeDetector } from './wake-detector.mjs'
 import { createLatticeDb } from './lattice-db.mjs'
 import { createDeviceRegistry, isDirectLoopbackRequest, isLoopbackAddress } from './devices.mjs'
+import { createControllerLock, createHostTokenManager } from './controller-lock.mjs'
 import { createPresenceHub } from './presence.mjs'
 import { createUsageService } from './usage-metrics.mjs'
 import { createUpdatesService } from './updates-service.mjs'
@@ -113,6 +114,7 @@ import {
 	buildMtlsServerOptions,
 	buildMtlsTlsOptions,
 	createMtlsHttpsAgent,
+	decodeMtlsPairingBundle,
 	inspectTlsSocketPqc,
 	loadPeerTlsMaterial,
 	loadTlsMaterial,
@@ -132,6 +134,30 @@ import {
 // keeps `bun build --compile` from bundling the UI into the host binary.
 const headless = process.env.LATTICE_HEADLESS === '1'
 const noListen = process.env.LATTICE_SERVER_NO_LISTEN === '1'
+const earlyWebDir = path.dirname(fileURLToPath(import.meta.url))
+
+export function readUiBuildId(webDir = earlyWebDir) {
+	try {
+		const stampPath = path.join(webDir, 'build', '.lattice-build-id')
+		if (fs.existsSync(stampPath)) {
+			const val = fs.readFileSync(stampPath, 'utf8').trim()
+			if (val) return val
+		}
+		const handlerStat = fs.statSync(path.join(webDir, 'build', 'handler.js'))
+		let manifestPart = ''
+		try {
+			const mStat = fs.statSync(path.join(webDir, 'build', 'server', 'manifest.js'))
+			manifestPart = `:${Math.round(mStat.mtimeMs)}:${mStat.size}`
+		} catch {
+			/* optional */
+		}
+		return `${Math.round(handlerStat.mtimeMs)}:${handlerStat.size}${manifestPart}`
+	} catch {
+		return null
+	}
+}
+
+let loadedUiBuildId = null
 let handler = (_req, res) =>
 	sendJson(res, 200, {
 		lattice_host: true,
@@ -142,9 +168,44 @@ if (!headless && !noListen) {
 	const uiHandlerPath = ['.', 'build', 'handler.js'].join('/')
 	try {
 		;({ handler } = await import(uiHandlerPath))
+		loadedUiBuildId = readUiBuildId(earlyWebDir)
 	} catch (err) {
 		console.warn(`lattice: Web UI assets unavailable (${err?.message || err}); serving API only`)
 	}
+}
+
+const autoRestartOnBuildChange =
+	!headless &&
+	!noListen &&
+	Boolean(process.env.INVOCATION_ID || process.env.LATTICE_AUTO_RESTART_ON_BUILD === '1')
+let staleBuildRestartTimer = null
+function maybeScheduleRestartForStaleBuild(reason = 'build changed on disk') {
+	if (!autoRestartOnBuildChange || !loadedUiBuildId || staleBuildRestartTimer) return false
+	const diskBuildId = readUiBuildId(earlyWebDir)
+	if (!diskBuildId || diskBuildId === loadedUiBuildId) return false
+	if (!fs.existsSync(path.join(earlyWebDir, 'build', 'handler.js'))) return false
+	staleBuildRestartTimer = setTimeout(() => {
+		const confirmedId = readUiBuildId(earlyWebDir)
+		if (
+			confirmedId &&
+			confirmedId !== loadedUiBuildId &&
+			fs.existsSync(path.join(earlyWebDir, 'build', 'handler.js'))
+		) {
+			console.log(
+				`lattice: ${reason} (${loadedUiBuildId} -> ${confirmedId}); restarting to serve fresh Web UI bundle`
+			)
+			process.exit(1)
+		}
+		staleBuildRestartTimer = null
+	}, 850)
+	staleBuildRestartTimer.unref?.()
+	return true
+}
+if (autoRestartOnBuildChange && loadedUiBuildId) {
+	const buildWatchTimer = setInterval(() => {
+		maybeScheduleRestartForStaleBuild('detected new Web UI build on disk')
+	}, 2500)
+	buildWatchTimer.unref?.()
 }
 
 if (!noListen && process.env.LATTICE_SKIP_HARNESS_SYNC !== '1') {
@@ -470,7 +531,15 @@ export function isMtlsFailureError(err, machine = null) {
 }
 
 function isMtlsRequiredForMachine(machine) {
-	return Boolean(mtlsPolicy.required || machine?.mtls_required === true)
+	if (mtlsPolicy.envLockedRequired) return true
+	if (!machine) return Boolean(mtlsPolicy.enabled && mtlsPolicy.required)
+	if (machine.id === 'local') return Boolean(mtlsPolicy.enabled && mtlsPolicy.required)
+	if (typeof machine.mtls_required === 'boolean') return machine.mtls_required
+	// Fail-shut default: whenever mTLS is ON for a machine, require it (no silent fallback)
+	// unless mtls_required: false was explicitly configured.
+	if (typeof machine.mtls === 'boolean') return machine.mtls
+	if (readNetworkSettings().mtls_default_for_peers) return true
+	return Boolean(mtlsPolicy.enabled && mtlsPolicy.required)
 }
 
 function isMtlsFallbackActive(machine) {
@@ -742,7 +811,7 @@ function ensureLocalPkiInitialized() {
 }
 
 async function stopLiveMtlsListener() {
-	if (mtlsPolicy.required) {
+	if (mtlsPolicy.envLockedRequired) {
 		const err = new Error('mTLS is required by host policy and cannot be turned off')
 		err.status = 403
 		throw err
@@ -777,6 +846,7 @@ async function stopLiveMtlsListener() {
 		})
 	}
 	mtlsPolicy.enabled = false
+	mtlsPolicy.required = false
 	splitMtlsPort = null
 	mtlsListenerPort = null
 	activeTlsMaterial = null
@@ -1120,15 +1190,25 @@ function validateMachineMtlsPatch(payload, existing = null) {
 	if (payload.mtls !== undefined) {
 		out.mtls = Boolean(payload.mtls)
 	}
-	const effectiveRequired =
-		out.mtls_required !== undefined ? out.mtls_required : Boolean(existing?.mtls_required)
-	if (effectiveRequired && out.mtls === false) {
-		const err = new Error('mTLS is required for this machine and cannot be disabled')
-		err.status = 403
-		throw err
-	}
-	if (out.mtls_required === true) {
+	if (out.mtls === false) {
+		if (mtlsPolicy.envLockedRequired || out.mtls_required === true) {
+			const err = new Error('mTLS is required for this machine and cannot be disabled')
+			err.status = 403
+			throw err
+		}
+		// Turning mTLS OFF clears mtls_required cleanly so UI toggles work without deadlocking.
+		out.mtls_required = false
+	} else if (out.mtls_required === true) {
 		out.mtls = true
+	} else if (out.mtls === true && out.mtls_required === undefined) {
+		// Fail-shut default whenever mTLS is turned ON (new machine or OFF -> ON transition)
+		// unless mtls_required: false was explicitly persisted or requested.
+		const wasAlreadyMtlsOn = Boolean(existing?.mtls === true)
+		if (!wasAlreadyMtlsOn) {
+			out.mtls_required = true
+		} else if (existing?.mtls_required === undefined) {
+			out.mtls_required = true
+		}
 	}
 	if (payload.mtls_port !== undefined) {
 		if (payload.mtls_port === null || payload.mtls_port === '') {
@@ -2688,6 +2768,7 @@ export function requiredMeshPolicyForRequest(method, pathname, rpcMethod = null)
 	if (httpMethod === 'POST' && HTTP_PANES_SPAWN_RE.test(lowerPath)) return 'panes_spawn'
 	if (httpMethod === 'POST' && HTTP_PANES_INPUT_RE.test(lowerPath)) return 'panes_input'
 	if (httpMethod === 'POST' && lowerPath === '/api/pane/seen') return 'panes_view'
+	if (httpMethod === 'GET' && lowerPath === '/api/pane/read') return 'panes_view'
 	if (lowerPath === '/api/pane/inbox' || lowerPath.startsWith('/api/pane/inbox/')) return 'messaging_expose'
 	if (
 		(httpMethod === 'GET' || httpMethod === 'HEAD') &&
@@ -3893,7 +3974,13 @@ function pingTailcatPeer(address) {
 					return
 				}
 				try {
-					const out = JSON.parse(String(stdout).trim().split('\n').pop() || '{}')
+					const raw = String(stdout).trim()
+					let out
+					try {
+						out = JSON.parse(raw || '{}')
+					} catch {
+						out = JSON.parse(raw.split('\n').pop() || '{}')
+					}
 					resolve({ reachable: true, direct: Boolean(out.direct), latency_ms: out.latency_ms ?? null })
 				} catch {
 					resolve({ reachable: true })
@@ -3945,7 +4032,7 @@ function probeWebSocketUpgrade(baseUrl, timeoutMs = 2000, machine = null) {
 				false,
 				'Remote host HTTP responded, but WebSocket upgrade timed out — update remote lattice binary and restart host'
 			)
-		}, Math.max(500, Math.min(timeoutMs, 2500)))
+		}, Math.max(500, Math.min(timeoutMs, 4500)))
 		timer.unref?.()
 		sock.setNoDelay(true)
 		sock.once(isHttps ? 'secureConnect' : 'connect', () => {
@@ -4021,7 +4108,8 @@ async function probeBridgeHealth(baseUrl, timeoutMs = 2000, machine = null) {
 					? machineSupervisor.getEffectiveLocalPort(resolvedMachine.id, parsedPort || resolvedMachine.local_port)
 					: parsedPort
 			const wsBaseUrl = resolvedMachine && wsPort ? machineBaseUrl(resolvedMachine, wsPort) : effectiveUrl
-			let wsRes = await probeWebSocketUpgrade(wsBaseUrl, Math.min(timeoutMs, 2200), resolvedMachine)
+			const wsProbeTimeout = Math.min(Math.max(timeoutMs, 3500), 4500)
+			let wsRes = await probeWebSocketUpgrade(wsBaseUrl, wsProbeTimeout, resolvedMachine)
 			if (
 				!wsRes.ok &&
 				wsBaseUrl.startsWith('https://') &&
@@ -4031,7 +4119,11 @@ async function probeBridgeHealth(baseUrl, timeoutMs = 2000, machine = null) {
 			) {
 				activateMtlsFallback(resolvedMachine, wsRes.error || 'mTLS WebSocket probe failed')
 				const httpWsUrl = wsBaseUrl.replace(/^https:\/\//i, 'http://')
-				wsRes = await probeWebSocketUpgrade(httpWsUrl, Math.min(timeoutMs, 2200), resolvedMachine)
+				wsRes = await probeWebSocketUpgrade(httpWsUrl, wsProbeTimeout, resolvedMachine)
+			} else if (!wsRes.ok) {
+				// Retry once after a brief pause so a single WAN/DERP jitter never falsely degrades a healthy host
+				await new Promise((r) => setTimeout(r, 250))
+				wsRes = await probeWebSocketUpgrade(wsBaseUrl, wsProbeTimeout, resolvedMachine)
 			}
 			wsOk = wsRes.ok
 			wsError = wsRes.error
@@ -4073,11 +4165,31 @@ function pushInboxMessage(seatId, entry) {
 
 const serverBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 const latticeDb = createLatticeDb()
+const hostTokenManager = createHostTokenManager({ runtimeDir: defaultRuntimeDir() })
+const strictLocalhostAuth =
+	process.env.LATTICE_STRICT_LOCALHOST_AUTH === '1' ||
+	process.env.LATTICE_STRICT_LOCALHOST_AUTH === 'true' ||
+	['work', 'lockdown', 'ci-runner'].includes(String(process.env.LATTICE_PROFILE || '').trim().toLowerCase())
+const maxRemoteControllers = (() => {
+	const raw = Number(process.env.LATTICE_MAX_REMOTE_CONTROLLERS)
+	if (Number.isInteger(raw) && raw >= 0 && raw <= 32) return raw
+	return 1
+})()
+const controllerLock = createControllerLock({
+	maxControllers: maxRemoteControllers,
+	allowTakeover: process.env.LATTICE_ALLOW_CONTROLLER_TAKEOVER === '1',
+	onEvent: (event, detail) => {
+		emitGlobalSseEvent({ kind: 'security_notice', event, detail, ts: Date.now() })
+	}
+})
 const devices = createDeviceRegistry({
 	db: latticeDb,
 	// Fail closed for every remote/proxied browser until paired (Ovis AccessGate model).
-	// Direct unproxied localhost continues to authenticate as `local`.
-	allowOpenGate: process.env.LATTICE_ALLOW_OPEN_GATE === '1'
+	// When LATTICE_STRICT_LOCALHOST_AUTH=1 (or work/lockdown profile), loopback TCP also
+	// requires host.token Bearer auth, web.sock UDS, or mTLS.
+	allowOpenGate: process.env.LATTICE_ALLOW_OPEN_GATE === '1',
+	strictLocalhostAuth,
+	hostTokenManager
 })
 let presenceRef = null
 const globalSseListeners = new Set()
@@ -4209,6 +4321,7 @@ function serializeMachineMtlsFields(item) {
 	return {
 		mtls: machineWantsMtls(item),
 		mtls_required: mtlsRequired,
+		mtls_locked_by_host: Boolean(mtlsPolicy.envLockedRequired),
 		mtls_fallback_active: fallbackActive,
 		mtls_fallback_reason: fb?.reason ?? null,
 		mtls_port: item.mtls_port ?? null,
@@ -4246,7 +4359,8 @@ function serializeLocalMtlsFields() {
 	const fallbackPort = port + 1 <= 65535 ? port + 1 : DEFAULT_MTLS_PORT
 	return {
 		mtls: Boolean(mtlsPolicy.enabled),
-		mtls_required: Boolean(mtlsPolicy.required),
+		mtls_required: Boolean(mtlsPolicy.enabled && mtlsPolicy.required),
+		mtls_locked_by_host: Boolean(mtlsPolicy.envLockedRequired),
 		mtls_fallback_active: false,
 		mtls_fallback_reason: null,
 		mtls_port: mtlsListenerPort || mtlsPolicy.mtlsPort || fallbackPort,
@@ -4493,6 +4607,408 @@ const mtlsRecoveryTimer = setInterval(() => {
 }, MTLS_RECOVERY_INTERVAL_MS)
 mtlsRecoveryTimer.unref?.()
 
+export function classifyTailcatDerpNode(parsed, derpCfg = null) {
+	const regions = Array.isArray(parsed?.regions) ? parsed.regions : []
+	const firstRegion = regions[0] || null
+	const firstNode = Array.isArray(firstRegion?.nodes) ? firstRegion.nodes[0] : null
+	const host = String(firstNode?.host_name || '').trim()
+	const port = Number(firstNode?.derp_port) > 0 ? Number(firstNode.derp_port) : 443
+	const regionId = Number(firstRegion?.region_id || parsed?.region_id || 0) || null
+	const lower = host.toLowerCase().replace(/\.$/, '')
+	const isPublicTailscale =
+		!lower ||
+		lower.endsWith('.ipn.dev') ||
+		lower.endsWith('.tailscale.com') ||
+		lower.endsWith('.tailscale.io') ||
+		lower === 'tailcat.dev' ||
+		lower.endsWith('.tailcat.dev')
+	const isSelfHosted = Boolean(lower && !isPublicTailscale)
+	const servers = Array.isArray(derpCfg?.servers) ? derpCfg.servers : []
+	const matched = isSelfHosted
+		? servers.find((s) => {
+				const sh = String(s?.hostname || '').trim().toLowerCase().replace(/\.$/, '')
+				const ipv4 = String(s?.ipv4 || '').trim().toLowerCase()
+				const ipv6 = String(s?.ipv6 || '').trim().toLowerCase()
+				return (sh && sh === lower) || (ipv4 && ipv4 === lower) || (ipv6 && ipv6 === lower)
+			}) || null
+		: null
+	const derpUrl = isSelfHosted ? `https://${host}${port !== 443 ? `:${port}` : ''}` : null
+	return {
+		is_self_hosted: isSelfHosted,
+		derp_host: host || null,
+		derp_port: host ? port : null,
+		derp_url: derpUrl,
+		region_id: regionId,
+		matched_server_id: matched?.id || null,
+		matched_server_name: matched?.name || null,
+		has_preshared_key: Boolean(parsed?.has_preshared_key)
+	}
+}
+
+export function sanitizeDerpServerForClient(s) {
+	if (!s || typeof s !== 'object') return s
+	const { auth_key, client_cert_path, client_key_path, ...rest } = s
+	return {
+		...rest,
+		has_auth_key: Boolean(auth_key && String(auth_key).trim()),
+		has_client_mtls: Boolean(client_cert_path && client_key_path)
+	}
+}
+
+export function sanitizeDerpConfigForClient(cfg) {
+	return {
+		version: cfg?.version ?? 1,
+		mode: cfg?.mode ?? 'public',
+		active_server: cfg?.active_server ?? null,
+		servers: Array.isArray(cfg?.servers) ? cfg.servers.map(sanitizeDerpServerForClient) : []
+	}
+}
+
+const DERP_FORBIDDEN_AUTH_HEADERS = new Set([
+	'host',
+	'upgrade',
+	'connection',
+	'content-length',
+	'transfer-encoding',
+	'sec-websocket-key',
+	'sec-websocket-version'
+])
+
+export function validateDerpAuthAndPath(body = {}) {
+	let authKey = null
+	if (body.auth_key !== undefined && body.auth_key !== null && String(body.auth_key).trim() !== '') {
+		const raw = String(body.auth_key).trim()
+		if (raw.length > 512) throw new Error('DERP access key exceeds 512 characters')
+		if (/[\r\n\x00]/.test(raw)) throw new Error('DERP access key cannot contain control or newline characters')
+		authKey = raw
+	}
+	let authHeader = null
+	if (body.auth_header !== undefined && body.auth_header !== null && String(body.auth_header).trim() !== '') {
+		const raw = String(body.auth_header).trim()
+		if (raw.length > 64 || !/^[A-Za-z0-9-]+$/.test(raw)) {
+			throw new Error('DERP auth header must be a valid HTTP header name (letters, digits, hyphens)')
+		}
+		if (DERP_FORBIDDEN_AUTH_HEADERS.has(raw.toLowerCase())) {
+			throw new Error(`DERP auth header '${raw}' is reserved`)
+		}
+		authHeader = raw
+	}
+	let derpPath = null
+	if (body.derp_path !== undefined && body.derp_path !== null && String(body.derp_path).trim() !== '') {
+		const raw = String(body.derp_path).trim()
+		if (raw.length > 256 || !raw.startsWith('/') || /[\s\r\n\x00?#]/.test(raw) || raw.includes('..')) {
+			throw new Error('DERP path must start with "/" and contain no spaces, query strings, or ".."')
+		}
+		derpPath = raw
+	}
+	const clientCertPem = typeof body.client_cert_pem === 'string' ? body.client_cert_pem.trim() : ''
+	const clientKeyPem = typeof body.client_key_pem === 'string' ? body.client_key_pem.trim() : ''
+	if ((clientCertPem && !clientKeyPem) || (!clientCertPem && clientKeyPem)) {
+		throw new Error('DERP client mTLS requires both a client certificate PEM and private key PEM')
+	}
+	if (clientCertPem) {
+		if (clientCertPem.length > 65536 || !clientCertPem.includes('-----BEGIN CERTIFICATE-----')) {
+			throw new Error('DERP client certificate must be a valid X.509 PEM certificate (<= 64 KiB)')
+		}
+		if (
+			clientKeyPem.length > 65536 ||
+			!clientKeyPem.includes('-----BEGIN ') ||
+			!clientKeyPem.includes('PRIVATE KEY-----')
+		) {
+			throw new Error('DERP client private key must be a valid PEM private key (<= 64 KiB)')
+		}
+	}
+	return {
+		authKey,
+		authHeader,
+		derpPath,
+		clientCertPem: clientCertPem || null,
+		clientKeyPem: clientKeyPem || null
+	}
+}
+
+export function formatDerpAuthHeaderValue(authKey, authHeader = null) {
+	const key = String(authKey || '').trim()
+	if (!key) return null
+	const hdr = String(authHeader || 'Authorization').trim() || 'Authorization'
+	// If custom header (e.g. X-DERP-Key) or key already has a scheme ("Bearer ...", "Basic ..."), send as-is.
+	if (hdr.toLowerCase() !== 'authorization' || /\s/.test(key)) {
+		return { name: hdr, value: key }
+	}
+	return { name: hdr, value: `Bearer ${key}` }
+}
+
+const DERP_SERVER_KEY_MAGIC = Buffer.from([0x44, 0x45, 0x52, 0x50, 0xf0, 0x9f, 0x94, 0x91]) // "DERP🔑"
+
+export async function probeDerpServer(opts = {}) {
+	const hostname = String(opts.hostname || '').trim()
+	const port = Math.max(1, Math.min(65535, Number(opts.derp_port) || 443))
+	const derpPath = String(opts.derp_path || '/derp').trim() || '/derp'
+	const authKey = opts.auth_key ? String(opts.auth_key).trim() : null
+	const authHeader = opts.auth_header ? String(opts.auth_header).trim() : null
+	const normPin = opts.cert_sha256 ? normalizeSha256Fingerprint(String(opts.cert_sha256)) : null
+	const timeoutMs = Math.max(1000, Math.min(15000, Number(opts.timeout_ms) || 6000))
+	if (!hostname) {
+		return { ok: false, error: 'DERP hostname is required' }
+	}
+	let ca = undefined
+	if (opts.ca_pem) {
+		ca = String(opts.ca_pem)
+	} else if (opts.ca_pem_path) {
+		try {
+			const st = fs.lstatSync(opts.ca_pem_path)
+			if (!st.isSymbolicLink()) ca = fs.readFileSync(opts.ca_pem_path, 'utf8')
+		} catch (e) {
+			return { ok: false, error: `Could not read DERP CA PEM: ${e?.message || e}` }
+		}
+	}
+	let cert = undefined
+	let key = undefined
+	if (opts.client_cert_pem && opts.client_key_pem) {
+		cert = String(opts.client_cert_pem)
+		key = String(opts.client_key_pem)
+	} else if (opts.client_cert_path && opts.client_key_path) {
+		try {
+			if (
+				!fs.lstatSync(opts.client_cert_path).isSymbolicLink() &&
+				!fs.lstatSync(opts.client_key_path).isSymbolicLink()
+			) {
+				cert = fs.readFileSync(opts.client_cert_path, 'utf8')
+				key = fs.readFileSync(opts.client_key_path, 'utf8')
+			}
+		} catch (e) {
+			return { ok: false, error: `Could not read DERP client mTLS credentials: ${e?.message || e}` }
+		}
+	}
+
+	const tryUpgrade = (mode) =>
+		new Promise((resolve) => {
+			const started = Date.now()
+			let settled = false
+			let buf = Buffer.alloc(0)
+			const finish = (res) => {
+				if (settled) return
+				settled = true
+				try {
+					sock.destroy()
+				} catch {
+					/* ignore */
+				}
+				resolve(res)
+			}
+			const isIp = net.isIP(hostname) !== 0
+			const sock = tls.connect(
+				{
+					host: hostname,
+					port,
+					...(isIp ? {} : { servername: hostname }),
+					rejectUnauthorized: true,
+					...(ca ? { ca } : {}),
+					...(cert && key ? { cert, key } : {})
+				},
+				() => {
+					if (normPin) {
+						const peer = sock.getPeerCertificate(true)
+						const got = peer?.fingerprint256 ? normalizeSha256Fingerprint(peer.fingerprint256) : null
+						if (!got || got !== normPin) {
+							finish({
+								ok: false,
+								error: `TLS certificate SHA-256 pin mismatch (got ${got || 'none'})`
+							})
+							return
+						}
+					}
+					const hostHeader = port === 443 ? hostname : `${hostname}:${port}`
+					const auth = formatDerpAuthHeaderValue(authKey, authHeader)
+					const lines = [`GET ${derpPath} HTTP/1.1`, `Host: ${hostHeader}`]
+					if (mode === 'websocket') {
+						lines.push(
+							'Connection: Upgrade',
+							'Upgrade: websocket',
+							'Sec-WebSocket-Version: 13',
+							'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+							'Sec-WebSocket-Protocol: derp'
+						)
+					} else {
+						lines.push('Connection: Upgrade', 'Upgrade: DERP')
+					}
+					if (auth) {
+						lines.push(`${auth.name}: ${auth.value}`)
+					}
+					lines.push('', '')
+					sock.write(lines.join('\r\n'))
+				}
+			)
+			sock.setTimeout(timeoutMs)
+			sock.on('timeout', () => finish({ ok: false, error: `Timed out after ${timeoutMs}ms connecting to ${hostname}:${port}` }))
+			sock.on('error', (err) => finish({ ok: false, error: err?.message || 'TLS connection failed' }))
+			sock.on('data', (chunk) => {
+				buf = Buffer.concat([buf, chunk])
+				const hdrEnd = buf.indexOf('\r\n\r\n')
+				if (hdrEnd < 0) {
+					if (buf.length > 16384) finish({ ok: false, error: 'Malformed HTTP response from DERP server' })
+					return
+				}
+				const headerText = buf.subarray(0, hdrEnd).toString('utf8')
+				const statusLine = headerText.split('\r\n')[0] || ''
+				const m = statusLine.match(/^HTTP\/\d\.\d\s+(\d{3})\s*(.*)$/i)
+				const statusCode = m ? Number(m[1]) : 0
+				if (statusCode === 401 || statusCode === 403) {
+					finish({
+						ok: false,
+						status_code: statusCode,
+						authenticated: false,
+						error: authKey
+							? `HTTP ${statusCode} — DERP server rejected the access key`
+							: `HTTP ${statusCode} — DERP server requires an access key`
+					})
+					return
+				}
+				if (statusCode !== 101) {
+					finish({
+						ok: false,
+						status_code: statusCode,
+						retry_websocket: mode === 'derp' && (statusCode === 400 || statusCode === 426 || statusCode === 501),
+						error: `Unexpected HTTP ${statusCode || 'response'} from ${hostname}:${port}${derpPath}`
+					})
+					return
+				}
+				const rest = buf.subarray(hdrEnd + 4)
+				if (mode === 'websocket') {
+					// WebSocket upgrade succeeded on DERP endpoint; if binary frame with DERP magic arrived or 101 accepted, pass.
+					finish({
+						ok: true,
+						latency_ms: Math.max(1, Date.now() - started),
+						transport: 'websocket',
+						status_code: 101,
+						authenticated: Boolean(authKey || (cert && key))
+					})
+					return
+				}
+				// Wait briefly for the 45-byte DERP ServerKey frame containing "DERP🔑" magic
+				if (rest.includes(DERP_SERVER_KEY_MAGIC)) {
+					finish({
+						ok: true,
+						latency_ms: Math.max(1, Date.now() - started),
+						transport: 'derp',
+						status_code: 101,
+						authenticated: Boolean(authKey || (cert && key))
+					})
+				} else if (rest.length >= 64) {
+					finish({
+						ok: false,
+						status_code: 101,
+						error: 'Server upgraded HTTP 101 but did not send a valid DERP v2 ServerKey frame'
+					})
+				}
+			})
+			sock.on('end', () => {
+				if (!settled) {
+					finish({ ok: false, error: 'Connection closed before DERP ServerKey handshake completed' })
+				}
+			})
+		})
+
+	const first = await tryUpgrade('derp')
+	if (first.ok || !first.retry_websocket) {
+		delete first.retry_websocket
+		return first
+	}
+	const ws = await tryUpgrade('websocket')
+	delete ws.retry_websocket
+	return ws
+}
+
+export function readDerpConfigSync() {
+	const derpCfgPath =
+		String(process.env.LATTICE_TAILCAT_DERP_CONFIG || '').trim() ||
+		path.join(
+			process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
+			'lattice',
+			'tailcat',
+			'derp-config.json'
+		)
+	try {
+		const st = fs.lstatSync(derpCfgPath)
+		if (st.isSymbolicLink()) return { version: 1, mode: 'public', active_server: null, servers: [] }
+		const parsed = JSON.parse(fs.readFileSync(derpCfgPath, 'utf8'))
+		return {
+			version: 1,
+			mode: ['public', 'private', 'hybrid', 'off'].includes(parsed?.mode) ? parsed.mode : 'public',
+			active_server: parsed?.active_server || null,
+			servers: Array.isArray(parsed?.servers) ? parsed.servers : []
+		}
+	} catch {
+		return { version: 1, mode: 'public', active_server: null, servers: [] }
+	}
+}
+
+export function validateMachineDerpPatch(payload, existing = null) {
+	const out = {}
+	let nextMode = existing?.derp_mode ?? null
+	let nextServer = existing?.derp_server ?? null
+
+	if (payload.derp_mode !== undefined) {
+		if (payload.derp_mode === null || payload.derp_mode === '') {
+			out.derp_mode = null
+			nextMode = null
+		} else {
+			const m = String(payload.derp_mode).trim().toLowerCase()
+			if (!['public', 'private', 'hybrid', 'off'].includes(m)) {
+				const err = new Error('derp_mode must be public, private, hybrid, or off')
+				err.status = 400
+				throw err
+			}
+			out.derp_mode = m
+			nextMode = m
+		}
+	}
+	if (payload.derp_server !== undefined) {
+		if (payload.derp_server === null || payload.derp_server === '') {
+			out.derp_server = null
+			nextServer = null
+		} else {
+			const s = String(payload.derp_server).trim()
+			if (!s || s.length > 64 || /[\x00-\x1f/\\]/.test(s)) {
+				const err = new Error('derp_server must be a valid saved DERP server ID or name')
+				err.status = 400
+				throw err
+			}
+			out.derp_server = s
+			nextServer = s
+		}
+	}
+	// If switching back to public/off without explicitly passing derp_server, clear stale server pin
+	if ((nextMode === 'public' || nextMode === 'off') && payload.derp_server === undefined && existing?.derp_server) {
+		out.derp_server = null
+		nextServer = null
+	}
+	// Validate referenced server exists in derp-config.json when private or explicitly named
+	if (nextServer || nextMode === 'private') {
+		const cfg = readDerpConfigSync()
+		if (nextServer) {
+			const matched = cfg.servers.find((srv) => srv.id === nextServer || srv.name === nextServer)
+			if (!matched) {
+				const err = new Error(`Unknown private DERP server '${nextServer}'. Add it first in Custom DERP settings.`)
+				err.status = 400
+				throw err
+			}
+			out.derp_server = matched.id
+		} else if (nextMode === 'private') {
+			const fallback = cfg.active_server
+				? cfg.servers.find((srv) => srv.id === cfg.active_server)
+				: cfg.servers[0]
+			if (!fallback) {
+				const err = new Error('Add a self-hosted DERP server before connecting in Private DERP mode.')
+				err.status = 400
+				throw err
+			}
+			out.derp_server = fallback.id
+		}
+	}
+	return out
+}
+
 async function addRemoteMachine(payload) {
 	const list = readTunnels()
 	const upstreamMachines = await fetchUpstreamMachines()
@@ -4533,12 +5049,57 @@ async function addRemoteMachine(payload) {
 		if (v !== undefined) cleanMtlsEntries[k] = v
 	}
 
+	const derpFields = validateMachineDerpPatch(payload, null)
+
 	if (mode === 'tailcat') {
 		const tailcatAddr = cleanTailcatTarget(payload.tailcat || payload.endpoint || payload.target || '')
 		if (!tailcatAddr) {
 			const err = new Error('Tailcat requires a valid tc... address or DNS name')
 			err.status = 400
 			throw err
+		}
+		// Synchronously validate real CBOR `tc...` addresses locally (zero network) before saving:
+		// rejects corrupt CBOR, missing/zero PSK, and `InsecureForTests` MITM addresses immediately!
+		if (/^tc[A-Za-z0-9_-]{40,}$/.test(tailcatAddr)) {
+			const bin = resolveLatticeCliBinary()
+			const parseEnv = withMacOsPathEnv({ ...process.env })
+			if (derpFields.derp_mode) parseEnv.LATTICE_TAILCAT_DERP_MODE = derpFields.derp_mode
+			if (derpFields.derp_server) parseEnv.LATTICE_TAILCAT_DERP_SERVER = derpFields.derp_server
+			const parsed = await new Promise((resolve) => {
+				execFile(
+					bin,
+					['tailcat', 'parse', tailcatAddr],
+					{ timeout: 4000, maxBuffer: 256 * 1024, env: parseEnv },
+					(err, stdout, stderr) => {
+						if (err) {
+							resolve({ ok: false, error: String(stderr || stdout || err.message || 'invalid tc... address').trim() })
+							return
+						}
+						try {
+							resolve({ ok: true, data: JSON.parse(String(stdout || '{}')) })
+						} catch {
+							resolve({ ok: false, error: 'invalid JSON from lattice tailcat parse' })
+						}
+					}
+				)
+			})
+			if (!parsed.ok) {
+				const err = new Error(`Invalid Tailcat address: ${parsed.error}`)
+				err.status = 400
+				throw err
+			}
+			if (parsed.data?.has_preshared_key !== true) {
+				const err = new Error('Tailcat address rejected: missing mandatory 256-bit post-quantum PSK')
+				err.status = 400
+				throw err
+			}
+			const hasInsecureNode = Array.isArray(parsed.data?.regions) &&
+				parsed.data.regions.some((r) => Array.isArray(r?.nodes) && r.nodes.some((n) => n?.insecure_for_tests))
+			if (hasInsecureNode) {
+				const err = new Error('Tailcat address rejected: embedded DERP node disables TLS verification')
+				err.status = 400
+				throw err
+			}
 		}
 		const candidate = {
 			id: nextTunnelId(list, 'tc'),
@@ -4548,6 +5109,8 @@ async function addRemoteMachine(payload) {
 			endpoint: tailcatAddr,
 			remote_port: remotePort,
 			local_port: allocPort(list),
+			...(derpFields.derp_mode ? { derp_mode: derpFields.derp_mode } : {}),
+			...(derpFields.derp_server ? { derp_server: derpFields.derp_server } : {}),
 			...cleanMtlsEntries
 		}
 		const preConflict = findHostConflict(allExisting, candidate)
@@ -4669,7 +5232,7 @@ async function addRemoteMachine(payload) {
 // Downstream: an upstream hub long-polls `/api/mesh/poll` and executes what this host queues.
 // Upstream: this host polls every connected remote so those remotes can route through it.
 const MESH_ENABLED = process.env.LATTICE_MESH !== '0'
-const relayEndpoint = createRelayEndpoint()
+const relayEndpoint = createRelayEndpoint({ maxUpstreams: Math.max(1, maxRemoteControllers) })
 
 function tunnelIsOpen(id) {
 	const st = machineSupervisor ? machineSupervisor.snapshot()[id] : null
@@ -5292,11 +5855,14 @@ const controlBus = createControlBus({
 			return { removed }
 		},
 		tailcatStatus: () => getHostTailcatStatus(),
-		tailcatStart: ({ regenerate = false } = {}) =>
+		tailcatStart: ({ regenerate = false, derp_mode = null, derp_server = null, ttl = null } = {}) =>
 			establishHostTailcat({
 				targetPort: mtlsListenerPort || port,
 				mtlsPort: splitMtlsPort,
-				regenerate: Boolean(regenerate)
+				regenerate: Boolean(regenerate),
+				derpMode: derp_mode,
+				derpServer: derp_server,
+				ttl
 			}),
 		tailcatStop: ({ remove_identity = false } = {}) =>
 			disconnectHostTailcat({ removeIdentity: Boolean(remove_identity) })
@@ -5613,7 +6179,19 @@ async function requestHandler(req, res) {
 		}
 		// Fast local liveness check for browser offline verification (works even if lattice daemon is restarting)
 		if (url.pathname === '/api/health' && req.method === 'GET') {
-			sendJson(res, 200, { ok: true, ts: Date.now(), boot_id: serverBootId })
+			const diskBuildId = !headless && !noListen ? readUiBuildId(serverWebDir) : null
+			const buildStale = Boolean(loadedUiBuildId && diskBuildId && diskBuildId !== loadedUiBuildId)
+			if (buildStale) {
+				maybeScheduleRestartForStaleBuild('health probe detected stale Web UI build')
+			}
+			sendJson(res, 200, {
+				ok: true,
+				ts: Date.now(),
+				boot_id: serverBootId,
+				build_id: loadedUiBuildId,
+				disk_build_id: diskBuildId,
+				build_stale: buildStale
+			})
 			return
 		}
 		// Public auth status & pairing redemption endpoints
@@ -5716,6 +6294,90 @@ async function requestHandler(req, res) {
 		) {
 			sendJson(res, 401, { error: 'Device enrollment required', auth: reqAuth })
 			return
+		}
+
+		// Single Active Controller Lock endpoints (ADR-0024)
+		if (url.pathname === '/api/controller/status' && req.method === 'GET') {
+			sendJson(res, 200, { ok: true, ...controllerLock.status() })
+			return
+		}
+		if (url.pathname === '/api/controller/kick' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			sendJson(res, 200, controllerLock.kick('local_operator_kick'))
+			return
+		}
+		if (url.pathname === '/api/controller/claim' && req.method === 'POST') {
+			let body = {}
+			try {
+				body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			const peerCert =
+				req.socket?.encrypted && req.socket.authorized === true && typeof req.socket.getPeerCertificate === 'function'
+					? req.socket.getPeerCertificate()
+					: null
+			const certFp = typeof peerCert?.fingerprint256 === 'string' ? peerCert.fingerprint256.trim() : null
+			const cid =
+				String(body.controller_id || req.headers['x-lattice-mesh-peer'] || (certFp ? `cert:${certFp}` : '')).trim()
+			const claimRes = controllerLock.claim({
+				controllerId: cid,
+				label: body.label || null,
+				certFp,
+				forceTakeover: Boolean(body.force_takeover)
+			})
+			sendJson(res, claimRes.status || (claimRes.ok ? 200 : 409), claimRes)
+			return
+		}
+		if (url.pathname === '/api/controller/release' && req.method === 'POST') {
+			let body = {}
+			try {
+				body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			const cid = String(body.controller_id || req.headers['x-lattice-mesh-peer'] || '').trim()
+			const leaseToken = String(body.lease_token || req.headers['x-lattice-controller-lease'] || '').trim() || null
+			const relRes = controllerLock.release({ controllerId: cid, leaseToken })
+			sendJson(res, relRes.status || 200, relRes)
+			return
+		}
+
+		// Enforce Single Active Controller Lock on remote-accessible control & data endpoints.
+		// Uses read-only `checkIfOccupied` before route auth so rejected/403 requests can NEVER
+		// squat on the single-controller lock to DoS the legitimate UI!
+		const isRemoteControllerScopedPath =
+			url.pathname === '/api/rpc' ||
+			url.pathname === '/api/batch' ||
+			url.pathname === '/api/bridge' ||
+			url.pathname === '/api/events' ||
+			url.pathname === '/api/panes' ||
+			url.pathname === '/api/dags' ||
+			url.pathname === '/api/dag-templates' ||
+			url.pathname === '/api/policy' ||
+			url.pathname.startsWith('/api/pane/') ||
+			url.pathname.startsWith('/api/fs/') ||
+			url.pathname.startsWith('/api/attachments')
+		if (isRemoteControllerScopedPath && isRemoteMeshRequest(req)) {
+			const peerCert =
+				req.socket?.encrypted && req.socket.authorized === true && typeof req.socket.getPeerCertificate === 'function'
+					? req.socket.getPeerCertificate()
+					: null
+			const certFp = typeof peerCert?.fingerprint256 === 'string' ? peerCert.fingerprint256.trim() : null
+			const remoteCid =
+				String(req.headers['x-lattice-mesh-peer'] || (certFp ? `cert:${certFp}` : '')).trim()
+			const leaseToken = String(req.headers['x-lattice-controller-lease'] || '').trim() || null
+			const authz = controllerLock.checkIfOccupied({
+				controllerId: remoteCid,
+				certFp,
+				leaseToken
+			})
+			if (!authz.ok) {
+				sendJson(res, authz.status || 409, authz)
+				return
+			}
 		}
 
 		// Multi-Node Mesh RBAC policy overview endpoint (`GET /api/policy/overview`)
@@ -6263,6 +6925,8 @@ async function requestHandler(req, res) {
 					direct: rt?.direct ?? null,
 					peer_endpoint: rt?.peer_endpoint ?? null,
 					derp_region: rt?.derp_region ?? null,
+					derp_mode: mode === 'tailcat' ? (item.derp_mode || null) : null,
+					derp_server: mode === 'tailcat' ? (item.derp_server || null) : null,
 					last_error: rt?.last_error ?? null,
 					retry_in_ms: rt?.retry_in_ms ?? null,
 					last_seen_at: rt?.last_seen_at ?? null,
@@ -6548,7 +7212,8 @@ async function requestHandler(req, res) {
 				payload = {}
 			}
 			const target = String(payload?.target || 'web').trim()
-			const result = await updatesService.install({ target })
+			const strategy = String(payload?.strategy || 'auto').trim()
+			const result = await updatesService.install({ target, strategy })
 			res.setHeader('cache-control', 'no-store')
 			sendJson(res, result.status || (result.ok ? 200 : 409), result, req)
 			return
@@ -6564,6 +7229,39 @@ async function requestHandler(req, res) {
 			const seatId = String(payload.seat_id || '').trim()
 			const changed = seatId ? agentStatus.markSeen(seatId) : false
 			sendJson(res, 200, { ok: true, changed })
+			return
+		}
+		if (url.pathname === '/api/pane/read' && req.method === 'GET') {
+			const target = String(url.searchParams.get('target') || '').trim()
+			const seatId = String(url.searchParams.get('seat_id') || '').trim()
+			if (!target && !seatId) {
+				sendJson(res, 400, { error: 'missing target or seat_id query parameter' })
+				return
+			}
+			const params = {}
+			if (target) params.target = target
+			if (seatId) params.seat_id = seatId
+			const src = url.searchParams.get('source')
+			if (src) params.source = src
+			const fmt = url.searchParams.get('format')
+			if (fmt) params.format = fmt
+			const linesParam = url.searchParams.get('lines')
+			if (linesParam !== null && linesParam !== '') params.lines = Number(linesParam)
+			const offsetParam = url.searchParams.get('offset')
+			if (offsetParam !== null && offsetParam !== '') params.offset = Number(offsetParam)
+			const allParam = url.searchParams.get('all')
+			if (allParam === '1' || allParam === 'true') params.all = true
+			const harvestParam = url.searchParams.get('harvest_alt_screen')
+			if (harvestParam === '1' || harvestParam === 'true') params.harvest_alt_screen = true
+			try {
+				const result = await controlBus.dispatch('session.pane.read', params)
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 200, result, req)
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : 'failed to read pane'
+				const status = /unknown pane target/i.test(msg) ? 404 : err?.status || 500
+				sendJson(res, status, { error: msg, code: err?.code })
+			}
 			return
 		}
 		if (url.pathname === '/api/panes' && req.method === 'GET') {
@@ -6969,6 +7667,8 @@ async function requestHandler(req, res) {
 					direct: rt?.direct ?? null,
 					peer_endpoint: rt?.peer_endpoint ?? null,
 					derp_region: rt?.derp_region ?? null,
+					derp_mode: mode === 'tailcat' ? (item.derp_mode || null) : null,
+					derp_server: mode === 'tailcat' ? (item.derp_server || null) : null,
 					last_error: rt?.last_error ?? null,
 					retry_in_ms: rt?.retry_in_ms ?? null,
 					last_seen_at: rt?.last_seen_at ?? null,
@@ -7078,6 +7778,522 @@ async function requestHandler(req, res) {
 				})
 			}
 			return
+		}
+		if (url.pathname === '/api/tls/decode-pairing-bundle' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			let payload = {}
+			try {
+				payload = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { error: 'expected json body' })
+				return
+			}
+			try {
+				const decoded = decodeMtlsPairingBundle(payload.bundle, payload.passphrase || '')
+				res.setHeader('cache-control', 'no-store')
+				sendJson(res, 200, { ok: true, ...decoded })
+			} catch (err) {
+				sendJson(res, 400, {
+					ok: false,
+					error: err instanceof Error ? err.message : 'failed to decode pairing bundle'
+				})
+			}
+			return
+		}
+		// Tailcat Peer Registry, Single-Peer Pair Window, Revocation & Client Identity (local admin only)
+		if (
+			url.pathname === '/api/tailcat/peers' ||
+			url.pathname === '/api/tailcat/pair' ||
+			url.pathname === '/api/tailcat/allow' ||
+			url.pathname === '/api/tailcat/revoke' ||
+			url.pathname === '/api/tailcat/whoami'
+		) {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			const peersPath =
+				String(process.env.LATTICE_TAILCAT_PEERS_FILE || '').trim() ||
+				path.join(
+					process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
+					'lattice',
+					'tailcat',
+					'peers.json'
+				)
+			const readPeersReg = () => {
+				try {
+					const st = fs.lstatSync(peersPath)
+					if (st.isSymbolicLink()) throw new Error('refusing to read symlinked peers.json')
+					const parsed = JSON.parse(fs.readFileSync(peersPath, 'utf8'))
+					return {
+						version: 1,
+						mode: ['pair_once', 'allowlist', 'open_bearer'].includes(parsed?.mode) ? parsed.mode : 'pair_once',
+						max_active_controllers: Number(parsed?.max_active_controllers) || 1,
+						pair_window_until_unix: Number(parsed?.pair_window_until_unix) || 0,
+						peers: Array.isArray(parsed?.peers) ? parsed.peers : []
+					}
+				} catch (err) {
+					if (err?.code === 'ENOENT') {
+						return {
+							version: 1,
+							mode: 'pair_once',
+							max_active_controllers: 1,
+							pair_window_until_unix: 0,
+							peers: []
+						}
+					}
+					throw err
+				}
+			}
+			const writePeersReg = (reg) => {
+				fs.mkdirSync(path.dirname(peersPath), { recursive: true, mode: 0o700 })
+				try {
+					if (fs.lstatSync(peersPath).isSymbolicLink()) {
+						throw new Error('refusing to overwrite symlinked peers.json')
+					}
+				} catch (e) {
+					if (e?.code !== 'ENOENT') throw e
+				}
+				const tmp = `${peersPath}.${process.pid}.tmp`
+				fs.writeFileSync(tmp, `${JSON.stringify(reg, null, 2)}\n`, { mode: 0o600 })
+				fs.renameSync(tmp, peersPath)
+			}
+			const normNodeKey = (raw) => {
+				const s = String(raw || '').trim()
+				const hex = s.startsWith('nodekey:') ? s.slice('nodekey:'.length) : s
+				if (!/^[0-9a-fA-F]{64}$/.test(hex) || /^0{64}$/.test(hex)) return null
+				return `nodekey:${hex.toLowerCase()}`
+			}
+			try {
+				if (url.pathname === '/api/tailcat/whoami' && req.method === 'GET') {
+					const bin = resolveLatticeCliBinary()
+					const out = await new Promise((resolve, reject) => {
+						execFile(
+							bin,
+							['tailcat', 'whoami', '--json'],
+							{ timeout: 5000, maxBuffer: 64 * 1024, env: withMacOsPathEnv(process.env) },
+							(err, stdout, stderr) => {
+								if (err) reject(new Error(String(stderr || stdout || err.message).trim()))
+								else resolve(String(stdout || '{}'))
+							}
+						)
+					})
+					sendJson(res, 200, { ok: true, ...JSON.parse(out) })
+					return
+				}
+				if (url.pathname === '/api/tailcat/peers' && req.method === 'GET') {
+					const reg = readPeersReg()
+					const nowSec = Math.floor(Date.now() / 1000)
+					sendJson(res, 200, {
+						ok: true,
+						...reg,
+						pair_window_remaining_secs: Math.max(0, reg.pair_window_until_unix - nowSec)
+					})
+					return
+				}
+				if (url.pathname === '/api/tailcat/pair' && req.method === 'POST') {
+					const body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+					const secs = Math.max(0, Math.min(86400, Number(body.window_secs ?? 300) || 0))
+					const reg = readPeersReg()
+					reg.mode = body.allow_multi ? 'allowlist' : 'pair_once'
+					reg.pair_window_until_unix = secs > 0 ? Math.floor(Date.now() / 1000) + secs : 0
+					writePeersReg(reg)
+					sendJson(res, 200, { ok: true, ...reg, pair_window_remaining_secs: secs })
+					return
+				}
+				if (url.pathname === '/api/tailcat/allow' && req.method === 'POST') {
+					const body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+					const pubkey = normNodeKey(body.pubkey || body.tailcat_pubkey)
+					if (!pubkey) {
+						sendJson(res, 400, { error: 'invalid Tailcat pubkey (expected nodekey:<64-hex>)' })
+						return
+					}
+					const reg = readPeersReg()
+					const nowSec = Math.floor(Date.now() / 1000)
+					const label = String(body.label || 'paired-ui').trim().slice(0, 64) || 'paired-ui'
+					let peer = reg.peers.find((p) => p.tailcat_pubkey === pubkey)
+					if (peer) {
+						peer.revoked = false
+						peer.label = label
+						peer.last_seen_unix = nowSec
+					} else {
+						const activeCount = reg.peers.filter((p) => !p.revoked).length
+						if (reg.mode === 'pair_once' && activeCount >= 1) {
+							sendJson(res, 409, { error: 'pair_once mode allows at most 1 authorized peer; revoke the existing peer first' })
+							return
+						}
+						peer = {
+							peer_id: `peer-${pubkey.slice('nodekey:'.length, 'nodekey:'.length + 12)}`,
+							label,
+							tailcat_pubkey: pubkey,
+							paired_at_unix: nowSec,
+							last_seen_unix: nowSec,
+							revoked: false
+						}
+						reg.peers.push(peer)
+					}
+					if (reg.mode === 'pair_once') reg.pair_window_until_unix = 0
+					writePeersReg(reg)
+					sendJson(res, 200, { ok: true, peer, ...reg })
+					return
+				}
+				if (url.pathname === '/api/tailcat/revoke' && req.method === 'POST') {
+					const body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+					const sel = String(body.target || '').trim()
+					if (!sel) {
+						sendJson(res, 400, { error: 'target is required (peer_id, label, nodekey:..., or "all")' })
+						return
+					}
+					const reg = readPeersReg()
+					const nk = normNodeKey(sel)
+					let revoked = 0
+					for (const p of reg.peers) {
+						if (p.revoked) continue
+						if (
+							sel.toLowerCase() === 'all' ||
+							p.peer_id === sel ||
+							String(p.label || '').toLowerCase() === sel.toLowerCase() ||
+							(nk && p.tailcat_pubkey === nk)
+						) {
+							p.revoked = true
+							revoked += 1
+						}
+					}
+					if (sel.toLowerCase() === 'all') reg.pair_window_until_unix = 0
+					writePeersReg(reg)
+					sendJson(res, 200, { ok: true, revoked, ...reg })
+					return
+				}
+			} catch (err) {
+				sendJson(res, 400, { error: err instanceof Error ? err.message : 'Tailcat peer operation failed' })
+				return
+			}
+		}
+		if (url.pathname === '/api/tailcat/inspect' && req.method === 'POST') {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			let payload = {}
+			try {
+				payload = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+			} catch {
+				sendJson(res, 400, { ok: false, error: 'expected json body' })
+				return
+			}
+			const rawAddr = String(payload.address || payload.tailcat || '').trim()
+			const tc = cleanTailcatTarget(rawAddr.match(/(tc[A-Za-z0-9_-]+)/)?.[1] || rawAddr)
+			if (!tc || !/^tc[A-Za-z0-9_-]{40,}$/.test(tc)) {
+				sendJson(res, 400, { ok: false, error: 'expected a valid tc... Tailcat address' })
+				return
+			}
+			const bin = resolveLatticeCliBinary()
+			const parsed = await new Promise((resolve) => {
+				execFile(
+					bin,
+					['tailcat', 'parse', tc],
+					{ timeout: 4000, maxBuffer: 256 * 1024, env: withMacOsPathEnv(process.env) },
+					(err, stdout, stderr) => {
+						if (err) {
+							resolve({ ok: false, error: String(stderr || stdout || err.message || 'invalid tc... address').trim() })
+							return
+						}
+						try {
+							resolve({ ok: true, data: JSON.parse(String(stdout || '{}')) })
+						} catch {
+							resolve({ ok: false, error: 'invalid JSON from lattice tailcat parse' })
+						}
+					}
+				)
+			})
+			if (!parsed.ok) {
+				sendJson(res, 400, { ok: false, error: parsed.error })
+				return
+			}
+			const info = classifyTailcatDerpNode(parsed.data, readDerpConfigSync())
+			res.setHeader('cache-control', 'no-store')
+			sendJson(res, 200, { ok: true, ...info })
+			return
+		}
+		// Tailcat DERP Relay Mode & Private DERP Server Management (synced with `lattice tailcat derp`)
+		if (
+			url.pathname === '/api/tailcat/derp' ||
+			url.pathname === '/api/tailcat/derp/test' ||
+			url.pathname.startsWith('/api/tailcat/derp/servers')
+		) {
+			if (!requireHostAdmin(reqAuth, res, req)) return
+			const derpCfgPath =
+				String(process.env.LATTICE_TAILCAT_DERP_CONFIG || '').trim() ||
+				path.join(
+					process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
+					'lattice',
+					'tailcat',
+					'derp-config.json'
+				)
+			const readDerpCfg = () => {
+				try {
+					const st = fs.lstatSync(derpCfgPath)
+					if (st.isSymbolicLink()) throw new Error('refusing to read symlinked DERP config')
+					const parsed = JSON.parse(fs.readFileSync(derpCfgPath, 'utf8'))
+					return {
+						version: 1,
+						mode: ['public', 'private', 'hybrid', 'off'].includes(parsed?.mode) ? parsed.mode : 'public',
+						active_server: parsed?.active_server || null,
+						servers: Array.isArray(parsed?.servers) ? parsed.servers : []
+					}
+				} catch (err) {
+					if (err?.code === 'ENOENT') {
+						return { version: 1, mode: 'public', active_server: null, servers: [] }
+					}
+					throw err
+				}
+			}
+			const writeDerpCfg = (cfg) => {
+				fs.mkdirSync(path.dirname(derpCfgPath), { recursive: true, mode: 0o700 })
+				try {
+					if (fs.lstatSync(derpCfgPath).isSymbolicLink()) {
+						throw new Error('refusing to overwrite symlinked DERP config')
+					}
+				} catch (e) {
+					if (e?.code !== 'ENOENT') throw e
+				}
+				const tmp = `${derpCfgPath}.${process.pid}.tmp`
+				fs.writeFileSync(tmp, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 })
+				fs.renameSync(tmp, derpCfgPath)
+			}
+			const writeManagedDerpPem = (filename, content) => {
+				const targetFile = path.join(path.dirname(derpCfgPath), filename)
+				fs.mkdirSync(path.dirname(targetFile), { recursive: true, mode: 0o700 })
+				try {
+					if (fs.lstatSync(targetFile).isSymbolicLink()) {
+						throw new Error(`refusing to overwrite symlinked ${filename}`)
+					}
+				} catch (e) {
+					if (e?.code !== 'ENOENT') throw e
+				}
+				const tmpFile = `${targetFile}.${process.pid}.tmp`
+				fs.writeFileSync(tmpFile, `${content}\n`, { mode: 0o600 })
+				fs.renameSync(tmpFile, targetFile)
+				return targetFile
+			}
+			const isBlockedImdsOrLoopback = (val) => {
+				const s = String(val || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+				if (!s || s === 'none') return false
+				return (
+					s === 'localhost' ||
+					s.endsWith('.localhost') ||
+					s === 'metadata.google.internal' ||
+					s.startsWith('127.') ||
+					s.startsWith('0.') ||
+					s.startsWith('169.254.') ||
+					s.startsWith('100.100.100.') ||
+					s === '::1' ||
+					s === '::' ||
+					s.startsWith('fe80:') ||
+					s.startsWith('fd00:ec2:') ||
+					s.includes('%')
+				)
+			}
+			try {
+				if (url.pathname === '/api/tailcat/derp' && req.method === 'GET') {
+					res.setHeader('cache-control', 'no-store')
+					sendJson(res, 200, { ok: true, ...sanitizeDerpConfigForClient(readDerpCfg()) })
+					return
+				}
+				if (url.pathname === '/api/tailcat/derp' && req.method === 'PUT') {
+					const body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+					const cfg = readDerpCfg()
+					if (body.mode !== undefined) {
+						const m = String(body.mode).trim().toLowerCase()
+						if (!['public', 'private', 'hybrid', 'off'].includes(m)) {
+							sendJson(res, 400, { error: 'mode must be public, private, hybrid, or off' })
+							return
+						}
+						if (m === 'private' && cfg.servers.length === 0) {
+							sendJson(res, 400, { error: 'Add at least one private DERP server before switching to Private DERP mode' })
+							return
+						}
+						cfg.mode = m
+					}
+					if (body.active_server !== undefined) {
+						const act = body.active_server ? String(body.active_server).trim() : null
+						if (act && !cfg.servers.some((s) => s.id === act || s.name === act)) {
+							sendJson(res, 400, { error: `unknown private DERP server '${act}'` })
+							return
+						}
+						cfg.active_server = act
+					}
+					writeDerpCfg(cfg)
+					sendJson(res, 200, { ok: true, ...sanitizeDerpConfigForClient(cfg) })
+					return
+				}
+				if (url.pathname === '/api/tailcat/derp/test' && req.method === 'POST') {
+					const body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+					const cfg = readDerpCfg()
+					const saved = body.id
+						? cfg.servers.find((s) => s.id === body.id || s.name === body.id) || null
+						: null
+					if (body.id && !saved) {
+						sendJson(res, 404, { ok: false, error: `Unknown private DERP server '${body.id}'` })
+						return
+					}
+					const validated = validateDerpAuthAndPath(body)
+					let hostname = String(body.hostname || saved?.hostname || '').trim()
+					let derpPort = Number(body.derp_port) || Number(saved?.derp_port) || 443
+					if (!hostname && (body.derp_map_url || saved?.derp_map_url)) {
+						try {
+							const u = new URL(String(body.derp_map_url || saved.derp_map_url))
+							hostname = u.hostname.replace(/^\[|\]$/g, '')
+							if (u.port) derpPort = Number(u.port)
+						} catch {
+							sendJson(res, 400, { ok: false, error: 'Invalid DERP map URL' })
+							return
+						}
+					}
+					if (!hostname) {
+						sendJson(res, 400, { ok: false, error: 'DERP server hostname is required to test' })
+						return
+					}
+					if (isBlockedImdsOrLoopback(hostname)) {
+						sendJson(res, 400, { ok: false, error: 'DERP server cannot target loopback, link-local, or cloud metadata addresses' })
+						return
+					}
+					const certPin = String(body.cert_sha256 || saved?.cert_sha256 || '').trim()
+					const normPin = certPin ? normalizeSha256Fingerprint(certPin) : null
+					if (certPin && !normPin) {
+						sendJson(res, 400, { ok: false, error: 'Invalid SHA-256 certificate pin (expected 64 hex chars)' })
+						return
+					}
+					const result = await probeDerpServer({
+						hostname,
+						derp_port: derpPort,
+						derp_path: validated.derpPath || saved?.derp_path || '/derp',
+						auth_key: body.clear_auth_key ? null : validated.authKey || saved?.auth_key || null,
+						auth_header: validated.authHeader || saved?.auth_header || null,
+						cert_sha256: normPin,
+						ca_pem: typeof body.ca_pem === 'string' && body.ca_pem.trim() ? body.ca_pem.trim() : null,
+						ca_pem_path: saved?.ca_pem_path || null,
+						client_cert_pem: validated.clientCertPem,
+						client_key_pem: validated.clientKeyPem,
+						client_cert_path: saved?.client_cert_path || null,
+						client_key_path: saved?.client_key_path || null
+					})
+					res.setHeader('cache-control', 'no-store')
+					sendJson(res, result.ok ? 200 : 502, result)
+					return
+				}
+				if (url.pathname === '/api/tailcat/derp/servers' && req.method === 'POST') {
+					const body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+					const name = String(body.name || '').trim().slice(0, 64)
+					const id =
+						String(body.id || name)
+							.trim()
+							.toLowerCase()
+							.replace(/[^a-z0-9_-]+/g, '-')
+							.replace(/^-+|-+$/g, '')
+							.slice(0, 48) || ''
+					const hostname = String(body.hostname || '').trim() || null
+					const derpMapUrl = String(body.derp_map_url || '').trim() || null
+					if (!id || (!hostname && !derpMapUrl)) {
+						sendJson(res, 400, { error: 'Private DERP server requires a name and either a hostname or https:// DERP map URL' })
+						return
+					}
+					if (derpMapUrl && !derpMapUrl.startsWith('https://')) {
+						sendJson(res, 400, { error: 'Private DERP map URL must use https://' })
+						return
+					}
+					if (isBlockedImdsOrLoopback(hostname) || isBlockedImdsOrLoopback(body.ipv4) || isBlockedImdsOrLoopback(body.ipv6)) {
+						sendJson(res, 400, { error: 'DERP server cannot target loopback, link-local, or cloud metadata addresses' })
+						return
+					}
+					const validated = validateDerpAuthAndPath(body)
+					const certPin = String(body.cert_sha256 || '').trim()
+					const normPin = certPin ? normalizeSha256Fingerprint(certPin) : null
+					if (certPin && !normPin) {
+						sendJson(res, 400, { error: 'Invalid SHA-256 certificate pin (expected 64 hex chars)' })
+						return
+					}
+					const cfg = readDerpCfg()
+					const idx = cfg.servers.findIndex((s) => s.id === id)
+					const prev = idx >= 0 ? cfg.servers[idx] : null
+					let caPemPath = body.ca_pem_path ? String(body.ca_pem_path).trim() : prev?.ca_pem_path || null
+					const rawCaPem = typeof body.ca_pem === 'string' ? body.ca_pem.trim() : ''
+					if (rawCaPem) {
+						if (rawCaPem.length > 65536 || !rawCaPem.includes('-----BEGIN CERTIFICATE-----')) {
+							sendJson(res, 400, { error: 'CA PEM must be a valid X.509 PEM certificate (<= 64 KiB)' })
+							return
+						}
+						caPemPath = writeManagedDerpPem(`derp-ca-${id}.pem`, rawCaPem)
+					}
+					let clientCertPath = body.clear_client_mtls ? null : prev?.client_cert_path || null
+					let clientKeyPath = body.clear_client_mtls ? null : prev?.client_key_path || null
+					if (validated.clientCertPem && validated.clientKeyPem) {
+						clientCertPath = writeManagedDerpPem(`derp-client-${id}.crt`, validated.clientCertPem)
+						clientKeyPath = writeManagedDerpPem(`derp-client-${id}.key`, validated.clientKeyPem)
+					}
+					const authKey = body.clear_auth_key ? null : validated.authKey || prev?.auth_key || null
+					const authHeader = body.clear_auth_key
+						? null
+						: validated.authHeader || (body.auth_header === '' ? null : prev?.auth_header || null)
+					const derpPath = validated.derpPath || (body.derp_path === '' ? null : prev?.derp_path || null)
+					const entry = {
+						id,
+						name: name || id,
+						...(derpMapUrl ? { derp_map_url: derpMapUrl } : {}),
+						...(hostname ? { hostname } : {}),
+						region_id: Math.max(1, Math.min(65535, Number(body.region_id) || 901)),
+						derp_port: Math.max(1, Math.min(65535, Number(body.derp_port) || 443)),
+						stun_port: Math.max(0, Math.min(65535, body.stun_port === 0 ? 0 : Number(body.stun_port) || 3478)),
+						...(body.ipv4 ? { ipv4: String(body.ipv4).trim() } : {}),
+						...(body.ipv6 ? { ipv6: String(body.ipv6).trim() } : {}),
+						...(normPin ? { cert_sha256: normPin } : {}),
+						...(caPemPath ? { ca_pem_path: caPemPath } : {}),
+						...(authKey ? { auth_key: authKey } : {}),
+						...(authHeader ? { auth_header: authHeader } : {}),
+						...(derpPath ? { derp_path: derpPath } : {}),
+						...(clientCertPath && clientKeyPath ? { client_cert_path: clientCertPath, client_key_path: clientKeyPath } : {}),
+						allow_private_ip: Boolean(body.allow_private_ip)
+					}
+					if (idx >= 0) cfg.servers[idx] = entry
+					else cfg.servers.push(entry)
+					if (!cfg.active_server) cfg.active_server = id
+					writeDerpCfg(cfg)
+					res.setHeader('cache-control', 'no-store')
+					sendJson(res, 200, {
+						ok: true,
+						server: sanitizeDerpServerForClient(entry),
+						...sanitizeDerpConfigForClient(cfg)
+					})
+					return
+				}
+				const delMatch = url.pathname.match(/^\/api\/tailcat\/derp\/servers\/([^/]+)$/)
+				if (delMatch && req.method === 'DELETE') {
+					const targetId = decodeURIComponent(delMatch[1])
+					const cfg = readDerpCfg()
+					const removed = cfg.servers.find((s) => s.id === targetId)
+					cfg.servers = cfg.servers.filter((s) => s.id !== targetId)
+					if (cfg.active_server === targetId) {
+						cfg.active_server = cfg.servers[0]?.id || null
+					}
+					if (cfg.mode === 'private' && cfg.servers.length === 0) {
+						cfg.mode = 'off'
+					}
+					writeDerpCfg(cfg)
+					// Clean up managed inline PEM files if they belonged to this deleted server
+					for (const [field, expectedName] of [
+						['ca_pem_path', `derp-ca-${targetId}.pem`],
+						['client_cert_path', `derp-client-${targetId}.crt`],
+						['client_key_path', `derp-client-${targetId}.key`]
+					]) {
+						if (removed?.[field] && path.basename(removed[field]) === expectedName) {
+							try {
+								fs.unlinkSync(removed[field])
+							} catch {
+								/* ignore */
+							}
+						}
+					}
+					sendJson(res, 200, { ok: true, ...sanitizeDerpConfigForClient(cfg) })
+					return
+				}
+			} catch (err) {
+				sendJson(res, 400, { error: err instanceof Error ? err.message : 'DERP config operation failed' })
+				return
+			}
 		}
 		if (url.pathname === '/api/tailcat/host' && req.method === 'GET') {
 			if (!requireHostAdmin(reqAuth, res, req)) return
@@ -8000,6 +9216,7 @@ async function requestHandler(req, res) {
 			const hasLabel = payload.label !== undefined
 			const hasMtlsMutation =
 				payload.mtls !== undefined ||
+				payload.mtls_required !== undefined ||
 				payload.mtls_port !== undefined ||
 				payload.mtls_certs !== undefined ||
 				payload.mtls_clear_certs === true
@@ -8019,7 +9236,7 @@ async function requestHandler(req, res) {
 			let deferStopMtlsListener = false
 			try {
 				if (hasMtlsMutation) {
-					if (payload.mtls === false && mtlsPolicy.required) {
+					if (payload.mtls === false && (mtlsPolicy.envLockedRequired || payload.mtls_required === true)) {
 						sendJson(res, 403, { error: 'mTLS is required by host policy and cannot be turned off' })
 						return
 					}
@@ -8046,21 +9263,42 @@ async function requestHandler(req, res) {
 						}
 					}
 
+					const wasEnabled = Boolean(mtlsPolicy.enabled)
 					const wantEnabled =
-						payload.mtls !== undefined ? Boolean(payload.mtls) : Boolean(mtlsPolicy.enabled)
+						payload.mtls !== undefined
+							? Boolean(payload.mtls)
+							: payload.mtls_required === true
+								? true
+								: wasEnabled
+					const nextRequired = !wantEnabled
+						? false
+						: mtlsPolicy.envLockedRequired
+							? true
+							: payload.mtls_required !== undefined
+								? Boolean(payload.mtls_required)
+								: !wasEnabled
+									? true
+									: Boolean(mtlsPolicy.required)
 					const netPatch = {}
-					if (payload.mtls !== undefined) netPatch.mtls_enabled = wantEnabled
+					if (payload.mtls !== undefined || payload.mtls_required === true) {
+						netPatch.mtls_enabled = wantEnabled
+					}
+					if (payload.mtls !== undefined || payload.mtls_required !== undefined) {
+						netPatch.mtls_required = nextRequired
+					}
 					if (requestedPort !== undefined) netPatch.mtls_port = requestedPort
 					else if (payload.mtls_port === null || payload.mtls_port === '') netPatch.mtls_port = null
 
+					const prevMtlsListenerPort = mtlsListenerPort
 					if (wantEnabled) {
+						mtlsPolicy.required = nextRequired
 						await startLiveMtlsListener(requestedPort)
 					} else if (mtlsPolicy.enabled || mtlsServer) {
 						if (req._latticeMtlsListener === true) {
 							// Request arrived ON mtlsServer: update policy/settings/discovery immediately,
 							// write the 200 JSON response FIRST, and shut down mtlsServer after the response
 							// finishes flushing (so the TLS client never gets UnexpectedEof!).
-							if (mtlsPolicy.required) {
+							if (mtlsPolicy.envLockedRequired) {
 								const err = new Error('mTLS is required by host policy and cannot be turned off')
 								err.status = 403
 								throw err
@@ -8073,6 +9311,7 @@ async function requestHandler(req, res) {
 								throw err
 							}
 							mtlsPolicy.enabled = false
+							mtlsPolicy.required = false
 							splitMtlsPort = null
 							mtlsListenerPort = null
 							try {
@@ -8089,6 +9328,22 @@ async function requestHandler(req, res) {
 					}
 					if (Object.keys(netPatch).length > 0) {
 						writeNetworkSettings(netPatch)
+					}
+					// If host Tailcat is already active and the mTLS port changed (enabled/disabled/re-ported),
+					// rebind Tailcat with the SAME identity so the tunnel immediately forwards to the live port.
+					if (!deferStopMtlsListener && prevMtlsListenerPort !== mtlsListenerPort) {
+						try {
+							const tc = await getHostTailcatStatus()
+							if (tc && (tc.connected || tc.status === 'connecting')) {
+								void establishHostTailcat({
+									targetPort: mtlsListenerPort || port,
+									mtlsPort: splitMtlsPort,
+									regenerate: false
+								}).catch(() => {})
+							}
+						} catch {
+							/* non-fatal Tailcat rebind */
+						}
 					}
 					broadcastMachinesCatalogNow()
 				}
@@ -8143,7 +9398,7 @@ async function requestHandler(req, res) {
 			const decorateTestResult = async (baseResult, probedPortHint = null) => {
 				const targetObj =
 					targetMachineId === 'local'
-						? { id: 'local', mtls_required: Boolean(mtlsPolicy.required) }
+						? { id: 'local', mtls: Boolean(mtlsPolicy.enabled), mtls_required: Boolean(mtlsPolicy.enabled && mtlsPolicy.required) }
 						: savedMachineForTest
 				let fallbackTransport = 'local-loopback'
 				if (targetMachineId === 'local') {
@@ -8544,6 +9799,8 @@ async function requestHandler(req, res) {
 						ssh: saved.ssh || null,
 						tailcat: mode === 'tailcat' ? tailcatAddr : null,
 						endpoint: tailcatAddr,
+						derp_mode: mode === 'tailcat' ? (saved.derp_mode || null) : null,
+						derp_server: mode === 'tailcat' ? (saved.derp_server || null) : null,
 						local_port: effectivePort || saved.local_port || null,
 						remote_port: resolveMachineRemotePort(saved),
 						...(canViewHostSecrets ? serializeMachineMtlsFields(saved) : {}),
@@ -8608,6 +9865,28 @@ async function requestHandler(req, res) {
 				}
 				updated.tailcat = tc
 				updated.endpoint = tc
+			}
+			if (mode === 'tailcat' && (payload.derp_mode !== undefined || payload.derp_server !== undefined)) {
+				let derpPatch
+				try {
+					derpPatch = validateMachineDerpPatch(payload, existing)
+				} catch (err) {
+					sendJson(res, err?.status || 400, { error: err instanceof Error ? err.message : 'invalid DERP configuration' })
+					return
+				}
+				const prevMode = existing.derp_mode || null
+				const prevSrv = existing.derp_server || null
+				if (derpPatch.derp_mode !== undefined) {
+					if (derpPatch.derp_mode) updated.derp_mode = derpPatch.derp_mode
+					else delete updated.derp_mode
+				}
+				if (derpPatch.derp_server !== undefined) {
+					if (derpPatch.derp_server) updated.derp_server = derpPatch.derp_server
+					else delete updated.derp_server
+				}
+				if ((updated.derp_mode || null) !== prevMode || (updated.derp_server || null) !== prevSrv) {
+					restartTunnel = true
+				}
 			}
 			if (mode === 'ssh' && payload.ssh !== undefined) {
 				if (!validSsh(payload.ssh)) {
@@ -8814,6 +10093,11 @@ async function requestHandler(req, res) {
 	}
 	if (staticAssetHandler && staticAssetHandler.serve(req, res, url.pathname)) {
 		return
+	}
+	if (url.pathname.startsWith('/_app/immutable/')) {
+		// If a hashed immutable chunk missed staticAssetHandler because build/ was swapped on disk,
+		// trigger immediate supervised restart so the next load gets fresh HTML + matching chunks.
+		maybeScheduleRestartForStaleBuild('missing immutable chunk after build swap')
 	}
 	if (
 		req.method === 'GET' &&

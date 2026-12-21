@@ -12,8 +12,11 @@ import {
 	normalizeGitHubRepo,
 	parseCliVersion,
 	parseSemver,
-	pickLatestSemverTag
+	pickLatestSemverTag,
+	validateTarEntries,
+	verifySha256Content
 } from '../updates-service.mjs'
+import crypto from 'node:crypto'
 
 test('semver parsing, comparison, CLI version, GitHub slug, and tag picking', () => {
 	assert.deepEqual(parseSemver('v1.2.3'), { major: 1, minor: 2, patch: 3, prerelease: '' })
@@ -319,6 +322,82 @@ test('createUpdatesService fans out CLI upgrades across linked machines and resp
 	assert.equal(res.machineResults.find((m) => m.id === 'tc2')?.status, 'blocked_by_policy')
 	assert.match(res.install.message || '', /1 linked updated/)
 	assert.match(res.install.message || '', /1 skipped by policy/)
+
+	fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+test('verifySha256Content and validateTarEntries enforce strict integrity and path safety', () => {
+	const buf = Buffer.from('lattice-web-archive-payload')
+	const digest = crypto.createHash('sha256').update(buf).digest('hex')
+	const verified = verifySha256Content(buf, `${digest}  lattice-web-v0.2.12.tar.gz\n`, 'lattice-web-v0.2.12.tar.gz')
+	assert.equal(verified.actual, digest)
+
+	assert.throws(
+		() => verifySha256Content(buf, `${'0'.repeat(64)}  lattice-web-v0.2.12.tar.gz\n`, 'lattice-web-v0.2.12.tar.gz'),
+		/SHA-256 mismatch/
+	)
+	assert.throws(() => verifySha256Content(buf, 'not-a-hash'), /valid SHA-256/)
+
+	assert.deepEqual(validateTarEntries('package.json\nbuild/handler.js\nserver.mjs\n'), [
+		'package.json',
+		'build/handler.js',
+		'server.mjs'
+	])
+	assert.throws(() => validateTarEntries('/etc/passwd\n'), /absolute path/i)
+	assert.throws(() => validateTarEntries('build/../../evil.mjs\n'), /path traversal/i)
+	assert.throws(() => validateTarEntries(''), /empty/i)
+})
+
+test('evaluateWebUpdateSafety allows packaged release bundles and non-web-dirty repos; strategy=rebuild works when web/ is dirty', async () => {
+	assert.deepEqual(
+		evaluateWebUpdateSafety({ isGitRepo: false, branch: null, dirty: false, hasReleaseAsset: true }),
+		{ canAutoUpdate: true, blockedReason: null }
+	)
+	assert.deepEqual(
+		evaluateWebUpdateSafety({ isGitRepo: true, branch: 'main', dirty: true, webDirty: false }),
+		{ canAutoUpdate: true, blockedReason: null }
+	)
+
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-updates-rebuild-'))
+	const webDir = path.join(tmpDir, 'web')
+	fs.mkdirSync(webDir, { recursive: true })
+	fs.writeFileSync(path.join(webDir, 'package.json'), JSON.stringify({ version: '0.2.11' }))
+
+	let rebuilt = false
+	let restarted = false
+	const svc = createUpdatesService({
+		stateFile: path.join(tmpDir, 'update-state.json'),
+		repoDir: tmpDir,
+		webDir,
+		execCmd: async (cmd, args) => {
+			if (cmd === 'git' && args[0] === 'rev-parse') return { stdout: `${'a'.repeat(40)}\n`, stderr: '' }
+			if (cmd === 'git' && args[0] === 'branch') return { stdout: 'main\n', stderr: '' }
+			if (cmd === 'git' && args[0] === 'status') return { stdout: ' M web/server.mjs\n', stderr: '' }
+			if (cmd === 'git' && args[0] === 'remote') return { stdout: 'https://github.com/jncoppeta/lattice.git\n', stderr: '' }
+			if (cmd === 'git' && args[0] === 'ls-remote') return { stdout: '', stderr: '' }
+			if (cmd === 'npm' && args[0] === 'run' && args[1] === 'build') {
+				rebuilt = true
+				return { stdout: 'ok', stderr: '' }
+			}
+			if (cmd === 'lattice') return { stdout: 'lattice 0.2.12\n', stderr: '' }
+			throw new Error(`unexpected ${cmd} ${args.join(' ')}`)
+		},
+		onRestart: () => {
+			restarted = true
+		}
+	})
+
+	const snap = await svc.check({ force: true })
+	assert.equal(snap.web.canAutoUpdate, false)
+	assert.equal(snap.web.canRebuildLocal, true)
+	assert.equal(snap.web.updateMethod, 'rebuild')
+
+	const res = await svc.install({ target: 'web', strategy: 'rebuild' })
+	assert.equal(res.ok, true)
+	assert.equal(res.status, 202)
+	await new Promise((r) => setTimeout(r, 30))
+	assert.equal(rebuilt, true)
+	assert.equal(restarted, true)
 
 	fs.rmSync(tmpDir, { recursive: true, force: true })
 })

@@ -518,26 +518,32 @@ export function createPresenceHub({
 			socket,
 			closed: false,
 			alive: true,
+			missedPings: 0,
 			pingTimer: null,
 			unsubRevoke: null
 		}
 
 		clients.set(sessionId, client)
 
-		// Reap half-open / sleeping browser sockets every 20s so ghost viewers & idle polls vanish
+		// Keep reverse proxies alive every 25s and reap genuinely dead sockets after 2 missed pongs (50s)
 		client.pingTimer = setInterval(() => {
 			if (client.closed || socket.destroyed) {
 				cleanup()
 				return
 			}
 			if (!client.alive) {
-				cleanup()
-				try {
-					socket.destroy()
-				} catch {
-					/* ignore */
+				client.missedPings = (client.missedPings || 0) + 1
+				if (client.missedPings >= 2) {
+					cleanup()
+					try {
+						socket.destroy()
+					} catch {
+						/* ignore */
+					}
+					return
 				}
-				return
+			} else {
+				client.missedPings = 0
 			}
 			client.alive = false
 			try {
@@ -545,7 +551,7 @@ export function createPresenceHub({
 			} catch {
 				cleanup()
 			}
-		}, 20_000)
+		}, 25_000)
 		client.pingTimer.unref?.()
 
 		if (devices && auth?.via === 'device' && auth.device?.id) {
@@ -592,6 +598,7 @@ export function createPresenceHub({
 			}
 			for (const frame of frames) {
 				client.alive = true
+				client.missedPings = 0
 				if (frame.opcode === 0x08) {
 					cleanup()
 					socket.end()

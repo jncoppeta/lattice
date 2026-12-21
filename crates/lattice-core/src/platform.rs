@@ -554,3 +554,31 @@ pub fn detach_std_command(cmd: &mut std::process::Command) {
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
 }
+
+/// Hardens the current process against same-UID `ptrace` attachment, `/proc/<pid>/mem`
+/// scraping, and core-dump secret leakage (ADR-0024).
+///
+/// Opt-out for local debugging only via `LATTICE_ALLOW_DEBUG_DUMP=1`.
+pub fn harden_process_anti_dump() -> bool {
+    if std::env::var("LATTICE_ALLOW_DEBUG_DUMP")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        rc == 0
+    }
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    {
+        const PT_DENY_ATTACH: libc::c_int = 31;
+        let rc = unsafe { libc::ptrace(PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
+        rc == 0
+    }
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", not(debug_assertions)))))]
+    {
+        false
+    }
+}

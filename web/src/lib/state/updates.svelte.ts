@@ -5,6 +5,7 @@ export interface WebUpdateInfo {
 	revision: string | null;
 	branch: string | null;
 	dirty: boolean;
+	webDirty?: boolean;
 	isGitRepo: boolean;
 	repoSlug: string | null;
 	latestVersion: string;
@@ -12,6 +13,8 @@ export interface WebUpdateInfo {
 	latestRevision: string | null;
 	updateAvailable: boolean;
 	canAutoUpdate: boolean;
+	canRebuildLocal?: boolean;
+	updateMethod?: 'git' | 'github_release' | 'rebuild' | 'manual';
 	blockedReason: string | null;
 	checkError: string | null;
 	checkedAt: string | null;
@@ -126,9 +129,17 @@ class UpdatesStore {
 		return this.readyToReload || this.reloading || this.unreadCount > 0 || this.hasUpdate;
 	}
 
+	private prevBootId: string | null = null;
+	private prevBuildId: string | null = null;
+
 	async reloadNow(): Promise<void> {
 		this.reloading = true;
-		await hardReloadApp({ force: true, waitForHealth: true });
+		await hardReloadApp({
+			force: true,
+			waitForHealth: true,
+			prevBootId: this.prevBootId,
+			prevBuildId: this.prevBuildId
+		});
 	}
 
 	private triggerAutoReload(): void {
@@ -137,11 +148,28 @@ class UpdatesStore {
 		this.installingTarget = null;
 		this.stopInstallPoll();
 		this.notifyToast('Upgrade finished — reloading Lattice Web UI…', 5000);
-		void hardReloadApp({ delayMs: 1400, waitForHealth: true }).then((started) => {
+		void hardReloadApp({
+			delayMs: 1200,
+			waitForHealth: true,
+			prevBootId: this.prevBootId,
+			prevBuildId: this.prevBuildId
+		}).then((started) => {
 			if (!started) {
 				this.reloading = false;
 			}
 		});
+	}
+
+	private async captureCurrentHealthIds(): Promise<void> {
+		try {
+			const res = await fetch('/api/health', { cache: 'no-store' });
+			if (!res.ok) return;
+			const data = (await res.json()) as { boot_id?: string; build_id?: string };
+			this.prevBootId = data?.boot_id || null;
+			this.prevBuildId = data?.build_id || null;
+		} catch {
+			/* ignore */
+		}
 	}
 
 	ensureLoaded(delayMs = 2500) {
@@ -241,15 +269,20 @@ class UpdatesStore {
 		}
 	}
 
-	async install(target: 'web' | 'cli'): Promise<boolean> {
+	async install(target: 'web' | 'cli', strategy: 'auto' | 'rebuild' | 'release' = 'auto'): Promise<boolean> {
 		if (typeof window === 'undefined') return false;
 		this.actionError = null;
 		this.readyToReload = false;
 		this.reloading = false;
 		this.installingTarget = target;
+		if (target === 'web') {
+			await this.captureCurrentHealthIds();
+		}
 		this.notifyToast(
 			target === 'web'
-				? 'Upgrade starting — updating Lattice Web UI in background…'
+				? strategy === 'rebuild'
+					? 'Rebuilding and restarting Lattice Web UI in background…'
+					: 'Upgrade starting — updating Lattice Web UI in background…'
 				: 'Upgrade starting — updating Lattice CLI in background…'
 		);
 		const prevWebRev = this.snapshot?.web?.revision || null;
@@ -260,9 +293,13 @@ class UpdatesStore {
 				install: {
 					active: true,
 					target,
-					phase: target === 'web' ? 'pulling' : 'installing',
+					phase: target === 'web' ? (strategy === 'rebuild' ? 'building' : 'pulling') : 'installing',
 					message:
-						target === 'web' ? 'Updating Lattice Web UI…' : 'Updating Lattice CLI…',
+						target === 'web'
+							? strategy === 'rebuild'
+								? 'Rebuilding Lattice Web UI…'
+								: 'Updating Lattice Web UI…'
+							: 'Updating Lattice CLI…',
 					error: null,
 					startedAt: new Date().toISOString(),
 					finishedAt: null
@@ -276,7 +313,7 @@ class UpdatesStore {
 					'content-type': 'application/json',
 					'x-lattice-update': '1'
 				},
-				body: JSON.stringify({ target })
+				body: JSON.stringify({ target, strategy })
 			});
 			const body = await res.json().catch(() => ({}));
 			if (!res.ok || body?.ok === false) {

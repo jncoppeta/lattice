@@ -6,7 +6,7 @@
 	"scripts": {
 		"dev": "vite dev --host 127.0.0.1 --port 3478",
 		"build:host": "bun build --compile --minify server.mjs --outfile ../target/lattice-host/lattice-host",
-		"build": "vite build",
+		"build": "node scripts/build-atomic.mjs",
 		"start": "node server.mjs"
 	},
 	"devDependencies": {

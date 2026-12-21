@@ -4,13 +4,81 @@
 	import { DEFAULT_LATTICE_PORT } from '$lib/ports';
 	import InfoPopover from './InfoPopover.svelte';
 	import MtlsConnectionSection from './MtlsConnectionSection.svelte';
+	import DerpConnectionSection from './DerpConnectionSection.svelte';
 
 	let mode = $state<'ssh' | 'tailcat'>('ssh');
 	let label = $state('');
 	let target = $state('');
 	let defaultRemotePort = $derived(lattice.networkSettings?.default_remote_port ?? DEFAULT_LATTICE_PORT);
 	let remotePortInput = $state('');
+	let customDerp = $state(false);
+	let derpServer = $state('');
+	let derpPrefill = $state('');
+	let derpDraftEndpoint = $state('');
+	let derpDraftName = $state('');
+	let derpDraftAuthKey = $state('');
+	let derpDraftAuthHeader = $state('');
+	let derpDraftDerpPath = $state('');
+	let derpDraftCaPem = $state('');
+	let derpDraftCertPin = $state('');
+	let derpDraftClientCertPem = $state('');
+	let derpDraftClientKeyPem = $state('');
+	let derpDraftRegionId = $state('901');
+	let derpDraftAllowPrivate = $state(false);
+	let lastInspectedAddr = '';
+	let lastDecodedSuperBundle = '';
+
+	// Round 4 & 5: Super-Paste magic — pasting `lattice up secure` output (`tc...` + `ltmtls1:...`)
+	// auto-extracts BOTH, decodes fail-shut PQC mTLS certs, fills Name, and auto-detects self-hosted DERP!
+	$effect(() => {
+		if (mode !== 'tailcat') return;
+		const raw = target.trim();
+		const tcMatch = raw.match(/(tc[A-Za-z0-9_-]{40,})/);
+		const bundleMatch = raw.match(/(ltmtls1:[A-Za-z0-9_-]{20,})/);
+
+		if (bundleMatch?.[1] && bundleMatch[1] !== lastDecodedSuperBundle) {
+			const token = bundleMatch[1];
+			lastDecodedSuperBundle = token;
+			void lattice
+				.decodeMtlsPairingBundle(token)
+				.then((decoded) => {
+					mtlsEnabled = true;
+					mtlsRequired = true;
+					mtlsCaPem = decoded.ca_pem;
+					mtlsCertPem = decoded.client_cert_pem;
+					mtlsKeyPem = decoded.client_key_pem;
+					if (decoded.mtls_port) mtlsPort = String(decoded.mtls_port);
+					if (decoded.server_name) mtlsServerName = decoded.server_name;
+					if (decoded.server_fingerprint_sha256) mtlsFingerprint = decoded.server_fingerprint_sha256;
+					if (!label.trim() && decoded.host_label) label = decoded.host_label;
+					if (tcMatch?.[1]) target = tcMatch[1];
+					lattice.showToast(`Auto-configured fail-shut mTLS for ${decoded.host_label || 'host'}`);
+				})
+				.catch(() => {
+					/* encrypted bundle — paste into mTLS section with passphrase */
+				});
+		}
+
+		const addr = tcMatch?.[1] ?? '';
+		if (!addr || addr === lastInspectedAddr) return;
+		lastInspectedAddr = addr;
+		void lattice.inspectTailcatAddress(addr).then((info) => {
+			if (!info) return;
+			if (info.is_self_hosted) {
+				customDerp = true;
+				if (info.matched_server_id) {
+					derpServer = info.matched_server_id;
+					derpPrefill = '';
+					lattice.showToast(`Detected self-hosted DERP: ${info.matched_server_name || info.matched_server_id}`);
+				} else if (info.derp_url) {
+					derpServer = '';
+					derpPrefill = info.derp_url;
+				}
+			}
+		});
+	});
 	let mtlsEnabled = $state(false);
+	let mtlsRequired = $state(true);
 	let mtlsPort = $state('');
 	let mtlsServerName = $state('');
 	let mtlsFingerprint = $state('');
@@ -51,6 +119,7 @@
 
 	// Mounted only while the modal is open (see +page.svelte), so this runs per open.
 	void lattice.loadNetworkSettings();
+	void lattice.loadDerpConfig();
 
 	async function handleSubmit(e: Event) {
 		e.preventDefault();
@@ -69,10 +138,58 @@
 			lattice.showToast('mTLS port must be between 1024 and 65535 (not 22)');
 			return;
 		}
+		const cleanTarget =
+			mode === 'tailcat'
+				? (target.trim().match(/(tc[A-Za-z0-9_-]+)/)?.[1] ?? target.trim())
+				: target.trim();
+		const effectiveLabel =
+			label.trim() ||
+			(mode === 'ssh' ? cleanTarget.split('@').pop()?.split(':')[0] || '' : `host-${cleanTarget.slice(-6)}`);
+		if (!effectiveLabel || !cleanTarget) return;
+		let resolvedDerpServer = derpServer.trim();
+		if (mode === 'tailcat' && customDerp && !resolvedDerpServer && !derpDraftEndpoint.trim()) {
+			lattice.showToast('Enter a custom DERP URL or turn Custom DERP off');
+			return;
+		}
 		busy = true;
 		try {
-			await lattice.addComputer(mode, label, target, parsedPort, {
+			if (mode === 'tailcat' && customDerp && !resolvedDerpServer && derpDraftEndpoint.trim()) {
+				const rawUrl = derpDraftEndpoint.trim();
+				const u = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
+				const host = u.hostname.replace(/^\[|\]$/g, '');
+				const port = u.port ? Number(u.port) : 443;
+				const isMap = u.pathname && u.pathname !== '/' && u.pathname.endsWith('.json');
+				const parsedPath = !isMap && u.pathname && u.pathname !== '/' ? u.pathname : undefined;
+				const srvName = derpDraftName.trim() || host;
+				const updatedDerp = await lattice.upsertPrivateDerpServer({
+					name: srvName,
+					hostname: isMap ? undefined : host,
+					derp_map_url: isMap ? u.toString() : undefined,
+					derp_port: port,
+					derp_path: derpDraftDerpPath.trim() || parsedPath || undefined,
+					auth_key: derpDraftAuthKey.trim() || undefined,
+					auth_header: derpDraftAuthHeader.trim() || undefined,
+					region_id: Number(derpDraftRegionId) || 901,
+					cert_sha256: derpDraftCertPin.trim() || undefined,
+					ca_pem: derpDraftCaPem.trim() || undefined,
+					client_cert_pem: derpDraftClientCertPem.trim() || undefined,
+					client_key_pem: derpDraftClientKeyPem.trim() || undefined,
+					allow_private_ip: derpDraftAllowPrivate
+				});
+				const savedSrv =
+					updatedDerp.servers.find((s) => s.name === srvName) ??
+					updatedDerp.servers[updatedDerp.servers.length - 1];
+				if (savedSrv) resolvedDerpServer = savedSrv.id;
+			}
+			await lattice.addComputer(mode, effectiveLabel, cleanTarget, parsedPort, {
+				...(mode === 'tailcat'
+					? {
+							derp_mode: customDerp ? 'private' : 'public',
+							derp_server: customDerp ? resolvedDerpServer : null
+						}
+					: {}),
 				mtls: mtlsEnabled,
+				mtls_required: mtlsEnabled ? mtlsRequired : false,
 				mtls_port: mtlsEnabled ? parsedMtlsPort : null,
 				mtls_server_name: mtlsEnabled && mtlsServerName.trim() ? mtlsServerName.trim() : null,
 				mtls_fingerprint: mtlsEnabled && mtlsFingerprint.trim() ? mtlsFingerprint.trim() : null,
@@ -84,7 +201,24 @@
 			label = '';
 			target = '';
 			remotePortInput = '';
+			customDerp = false;
+			derpServer = '';
+			derpPrefill = '';
+			derpDraftEndpoint = '';
+			derpDraftName = '';
+			derpDraftAuthKey = '';
+			derpDraftAuthHeader = '';
+			derpDraftDerpPath = '';
+			derpDraftCaPem = '';
+			derpDraftCertPin = '';
+			derpDraftClientCertPem = '';
+			derpDraftClientKeyPem = '';
+			derpDraftRegionId = '901';
+			derpDraftAllowPrivate = false;
+			lastInspectedAddr = '';
+			lastDecodedSuperBundle = '';
 			mtlsEnabled = false;
+			mtlsRequired = true;
 			mtlsPort = '';
 			mtlsServerName = '';
 			mtlsFingerprint = '';
@@ -158,11 +292,11 @@
 						items={[
 							'One connection method per host (Tailcat or SSH, not both).',
 							mode === 'tailcat'
-								? 'Run lattice tailcat serve on the remote host and paste its tc… address.'
+								? 'Run lattice up --mtls (or lattice up) on the remote host and paste its tc… key.'
 								: 'Run lattice host start on the remote host, then enter user@host.'
 						]}
 						command={mode === 'tailcat'
-							? `lattice tailcat serve${parsedPort !== DEFAULT_LATTICE_PORT ? ` --port ${parsedPort}` : ''}`
+							? `lattice up${mtlsEnabled ? ' --mtls' : ''}${parsedPort !== DEFAULT_LATTICE_PORT ? ` --port ${parsedPort}` : ''}`
 							: `lattice host start${parsedPort !== DEFAULT_LATTICE_PORT ? ` --port ${parsedPort}` : ''}`}
 						commandLabel="Run on remote host"
 					/>
@@ -218,8 +352,29 @@
 					/>
 				</div>
 
+				{#if mode === 'tailcat'}
+					<DerpConnectionSection
+						bind:enabled={customDerp}
+						bind:derpServer
+						bind:draftEndpoint={derpDraftEndpoint}
+						bind:draftName={derpDraftName}
+						bind:draftAuthKey={derpDraftAuthKey}
+						bind:draftAuthHeader={derpDraftAuthHeader}
+						bind:draftDerpPath={derpDraftDerpPath}
+						bind:draftCaPem={derpDraftCaPem}
+						bind:draftCertPin={derpDraftCertPin}
+						bind:draftClientCertPem={derpDraftClientCertPem}
+						bind:draftClientKeyPem={derpDraftClientKeyPem}
+						bind:draftRegionId={derpDraftRegionId}
+						bind:draftAllowPrivateIp={derpDraftAllowPrivate}
+						prefillEndpoint={derpPrefill}
+						disabled={busy}
+					/>
+				{/if}
+
 				<MtlsConnectionSection
 					bind:enabled={mtlsEnabled}
+					bind:requireMtls={mtlsRequired}
 					bind:mtlsPort
 					bind:serverName={mtlsServerName}
 					bind:fingerprint={mtlsFingerprint}
@@ -250,7 +405,7 @@
 					</button>
 					<button
 						type="submit"
-						disabled={!label.trim() || !target.trim() || !portValid || busy || Boolean(conflict)}
+						disabled={!target.trim() || !portValid || busy || Boolean(conflict)}
 						class="h-8 rounded border border-border-strong bg-elevated px-3.5 text-xs font-medium text-ink hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
 					>
 						{mode === 'ssh' ? 'Connect with SSH' : 'Connect with Tailcat'}

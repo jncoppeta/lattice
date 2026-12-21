@@ -221,6 +221,29 @@ impl MeshRbacPolicy {
         }
     }
 
+    /// Returns a fail-closed policy with EVERY toggle disabled (`false`).
+    pub const fn all_disabled() -> Self {
+        Self {
+            policy_read: false,
+            policy_remote_update: false,
+            system_remote_upgrade: false,
+            panes_view: false,
+            panes_spawn: false,
+            panes_input: false,
+            files_read: false,
+            files_write: false,
+            files_upload: false,
+            files_download: false,
+            dags_templates: false,
+            queues_expose: false,
+            messaging_expose: false,
+            loops_expose: false,
+            adapters_expose: false,
+            traces_evals_expose: false,
+            memory_expose: false,
+        }
+    }
+
     /// Total number of boolean policy toggles.
     pub const fn total_count() -> usize {
         MESH_POLICY_DESCRIPTORS.len()
@@ -402,6 +425,13 @@ impl MeshRbacPolicy {
         matches!(
             m,
             "policy.overview"
+                | "profile.apply"
+                | "profile.save"
+                | "profile.delete"
+                | "security.lockdown"
+                | "audit.tail"
+                | "audit.verify"
+                | "controller.kick"
                 | "mesh.peers"
                 | "queue.overview"
                 | "queue.create"
@@ -499,6 +529,11 @@ impl MeshRbacPolicy {
             || Self::is_remote_always_forbidden_rpc(m)
         {
             return None;
+        }
+
+        // Security profiles & policy read
+        if matches!(m, "policy.get" | "profile.list" | "profile.get") {
+            return Some("policy_read");
         }
 
         // Memory & transcripts (MUST be checked BEFORE `adapter.*` and `seat.*`)

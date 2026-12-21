@@ -1974,6 +1974,7 @@ async fn execute_headless_agent_action(
         is_orchestrator: false,
         activity: None,
         resolved_harness: Some(resolved),
+        sandbox: None,
     };
 
     let turn = tokio::time::timeout(
@@ -5264,6 +5265,7 @@ mod tests {
             rows: 24,
             env: HashMap::new(),
             env_remove: Vec::new(),
+            sandbox: None,
         })
         .unwrap();
         assert!(!pty.bracketed_paste_enabled("raw-sh-test"));

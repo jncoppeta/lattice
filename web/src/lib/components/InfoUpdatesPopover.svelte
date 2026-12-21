@@ -273,36 +273,58 @@
 				{#if web.checkError}
 					<p class="mt-1 text-[10.5px] text-ink-dim">{web.checkError}</p>
 				{/if}
-				{#if web.updateAvailable}
-					{#if web.blockedReason}
+				{#if web.updateAvailable || web.canRebuildLocal}
+					{#if web.updateAvailable && !web.canAutoUpdate && web.blockedReason}
 						<p class="mt-1.5 rounded border border-border-subtle bg-panel/60 px-2 py-1 text-[10.5px] leading-snug text-ink-dim">
 							{web.blockedReason}
 						</p>
 					{/if}
 					<div class="mt-2 flex items-center gap-1.5">
-						<button
-							type="button"
-							onclick={() => {
-								onClose();
-								void updatesStore.install('web');
-							}}
-							disabled={!web.canAutoUpdate || installActive || updatesStore.reloading}
-							data-updates-install-web
-							class="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors {web.canAutoUpdate
-								? 'border-border-strong bg-ink text-canvas hover:opacity-90'
-								: 'border-border-subtle bg-panel text-ink hover:border-border-strong hover:bg-hover'} disabled:cursor-not-allowed disabled:opacity-45"
-						>
-							{#if updatesStore.reloading}
-								<Loader2 class="h-3 w-3 animate-spin" />
-								<span>Reloading…</span>
-							{:else if updatesStore.installingTarget === 'web'}
-								<Loader2 class="h-3 w-3 animate-spin" />
-								<span>Updating…</span>
-							{:else}
-								<Download class="h-3 w-3" />
-								<span>Update Web UI</span>
-							{/if}
-						</button>
+						{#if web.updateAvailable && web.canAutoUpdate}
+							<button
+								type="button"
+								onclick={() => {
+									onClose();
+									void updatesStore.install('web', 'auto');
+								}}
+								disabled={installActive || updatesStore.reloading}
+								data-updates-install-web
+								class="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md border border-border-strong bg-ink px-2.5 text-[11px] font-medium text-canvas transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+							>
+								{#if updatesStore.reloading}
+									<Loader2 class="h-3 w-3 animate-spin" />
+									<span>Reloading…</span>
+								{:else if updatesStore.installingTarget === 'web'}
+									<Loader2 class="h-3 w-3 animate-spin" />
+									<span>Updating…</span>
+								{:else}
+									<Download class="h-3 w-3" />
+									<span>Update Web UI</span>
+								{/if}
+							</button>
+						{:else if web.canRebuildLocal}
+							<button
+								type="button"
+								onclick={() => {
+									onClose();
+									void updatesStore.install('web', 'rebuild');
+								}}
+								disabled={installActive || updatesStore.reloading}
+								data-updates-rebuild-web
+								class="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md border border-border-strong bg-panel px-2.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-45"
+							>
+								{#if updatesStore.reloading}
+									<Loader2 class="h-3 w-3 animate-spin" />
+									<span>Reloading…</span>
+								{:else if updatesStore.installingTarget === 'web'}
+									<Loader2 class="h-3 w-3 animate-spin" />
+									<span>Rebuilding…</span>
+								{:else}
+									<RotateCw class="h-3 w-3" />
+									<span>Rebuild &amp; Restart UI</span>
+								{/if}
+							</button>
+						{/if}
 					</div>
 				{/if}
 			</section>

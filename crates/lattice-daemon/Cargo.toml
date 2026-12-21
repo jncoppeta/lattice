@@ -15,6 +15,7 @@ lattice-ipc.workspace = true
 lattice-pty.workspace = true
 lattice-runtime.workspace = true
 lattice-storage.workspace = true
+ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

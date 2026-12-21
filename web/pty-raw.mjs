@@ -917,6 +917,243 @@ export async function writeToSeatFast(seatId, bytes, { runtimeDir = defaultRunti
 }
 
 /**
+ * Strip ANSI/VT escape sequences (CSI, OSC, DCS, single-char escapes) while preserving
+ * printable text and translating cursor-forward (`\x1b[NC`) into spaces.
+ */
+function stripTerminalAnsi(input) {
+	if (!input) return ''
+	return String(input)
+		// OSC sequences (BEL or ST terminated)
+		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+		// DCS / SOS / PM / APC sequences
+		.replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|$)/g, '')
+		// Cursor forward -> single space so adjacent columns don't glue together
+		.replace(/\x1b\[\d*C/g, ' ')
+		// Other CSI sequences
+		.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+		// Two-byte ESC sequences
+		.replace(/\x1b[@-Z\\-_]/g, '')
+		// Remaining control chars except \n, \r, \t
+		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+}
+
+/**
+ * Deduplicate & append `incomingLines` onto `baseLines` by finding the longest matching
+ * suffix/prefix overlap (similar to Herdr's overlap stitcher) so alt-screen redraws never
+ * explode the passive ring buffer with duplicate viewport frames.
+ */
+export function mergeVisibleOntoHistory(baseLines, incomingLines) {
+	const base = Array.isArray(baseLines) ? baseLines.slice() : []
+	const incoming = Array.isArray(incomingLines) ? incomingLines.slice() : []
+	while (incoming.length > 0 && incoming[incoming.length - 1] === '') incoming.pop()
+	if (incoming.length === 0) return base
+	if (base.length === 0) return incoming
+
+	// Trim trailing empty lines from base for overlap matching
+	let baseEnd = base.length
+	while (baseEnd > 0 && base[baseEnd - 1] === '') baseEnd--
+	const effectiveBase = base.slice(0, baseEnd)
+	if (effectiveBase.length === 0) return incoming
+
+	// Check if incoming is an exact suffix of effectiveBase already
+	const maxOverlap = Math.min(effectiveBase.length, incoming.length, 200)
+	let bestOverlap = 0
+	for (let k = maxOverlap; k >= 1; k--) {
+		let matched = true
+		for (let i = 0; i < k; i++) {
+			if (effectiveBase[effectiveBase.length - k + i] !== incoming[i]) {
+				matched = false
+				break
+			}
+		}
+		if (matched) {
+			bestOverlap = k
+			break
+		}
+	}
+	if (bestOverlap > 0) {
+		return effectiveBase.concat(incoming.slice(bestOverlap))
+	}
+	// If the exact incoming block already appears near the tail of effectiveBase, don't duplicate
+	const searchWindowStart = Math.max(0, effectiveBase.length - Math.max(incoming.length * 2, 80))
+	if (incoming.length >= 2) {
+		for (let idx = effectiveBase.length - incoming.length; idx >= searchWindowStart; idx--) {
+			let allSame = true
+			for (let j = 0; j < incoming.length; j++) {
+				if (effectiveBase[idx + j] !== incoming[j]) {
+					allSame = false
+					break
+				}
+			}
+			if (allSame) return effectiveBase
+		}
+	}
+	return effectiveBase.concat(incoming)
+}
+
+/**
+ * Passive, zero-disruption per-seat terminal history ring buffer.
+ * Captures both normal scrollback and alt-screen TUI output passively from the PTY stream
+ * without EVER injecting mouse wheel scroll events or moving the user's viewport.
+ */
+export function createPassivePaneHistory({ maxLines = 4000 } = {}) {
+	const limit = Math.max(100, Math.min(20000, Number(maxLines) || 4000))
+	let lines = []
+	let partialLine = ''
+	let altScreen = false
+	let lastSnapshotSig = ''
+
+	function trimToLimit() {
+		if (lines.length > limit) {
+			lines = lines.slice(lines.length - limit)
+		}
+	}
+
+	function pushChunk(rawText) {
+		if (!rawText) return
+		const str = String(rawText)
+		// Track alt-screen enter/leave transitions passively
+		const enterIdx = Math.max(
+			str.lastIndexOf('\x1b[?1049h'),
+			str.lastIndexOf('\x1b[?47h'),
+			str.lastIndexOf('\x1b[?1047h')
+		)
+		const exitIdx = Math.max(
+			str.lastIndexOf('\x1b[?1049l'),
+			str.lastIndexOf('\x1b[?47l'),
+			str.lastIndexOf('\x1b[?1047l')
+		)
+		if (enterIdx > exitIdx) altScreen = true
+		else if (exitIdx > enterIdx) altScreen = false
+
+		const clean = stripTerminalAnsi(str)
+		if (!clean) return
+
+		const combined = partialLine + clean
+		const parts = combined.split('\n')
+		partialLine = parts.pop() || ''
+
+		const completed = []
+		for (const rawLine of parts) {
+			// Handle carriage-return progress overwrites (`foo\rbar` -> `bar`)
+			const crSegments = rawLine.split('\r')
+			let finalLine = ''
+			for (const seg of crSegments) {
+				if (seg.length > 0) finalLine = seg
+			}
+			completed.push(finalLine.replace(/\s+$/, ''))
+		}
+		if (completed.length > 0) {
+			if (altScreen) {
+				// Alt-screen redraws often repaint full viewports; stitch with overlap dedupe
+				const nonBlank = completed.filter((l) => l.length > 0)
+				if (nonBlank.length > 0) {
+					lines = mergeVisibleOntoHistory(lines, nonBlank)
+				}
+			} else {
+				for (const l of completed) {
+					lines.push(l)
+				}
+			}
+			trimToLimit()
+		}
+		if (partialLine.length > 16384) {
+			partialLine = partialLine.slice(-4096)
+		}
+	}
+
+	function pushScreenSnapshot(screenLines) {
+		if (!Array.isArray(screenLines) || screenLines.length === 0) return
+		const trimmed = screenLines.map((l) => String(l ?? '').replace(/\s+$/, ''))
+		while (trimmed.length > 0 && trimmed[trimmed.length - 1] === '') trimmed.pop()
+		if (trimmed.length === 0) return
+		const sig = `${trimmed.length}:${trimmed[0]}|${trimmed[trimmed.length - 1]}`
+		if (sig === lastSnapshotSig) return
+		lastSnapshotSig = sig
+		lines = mergeVisibleOntoHistory(lines, trimmed)
+		trimToLimit()
+	}
+
+	function getAllLines() {
+		const out = lines.slice()
+		const tail = partialLine.split('\r').filter(Boolean).pop()
+		if (tail && tail.trim().length > 0) {
+			const cleanTail = tail.replace(/\s+$/, '')
+			if (out.length === 0 || out[out.length - 1] !== cleanTail) {
+				out.push(cleanTail)
+			}
+		}
+		return out
+	}
+
+	function snapshot({ lines: maxCount = 0, offset = null, all = false } = {}) {
+		const full = getAllLines()
+		const total = full.length
+		let sliced = full
+		let truncated = false
+		const hasOffset = offset !== null && offset !== undefined && Number.isFinite(Number(offset))
+		const lim = maxCount > 0 ? Math.max(1, Math.floor(Number(maxCount))) : 0
+		if (hasOffset) {
+			const start = Math.max(0, Math.floor(Number(offset)))
+			sliced = lim > 0 ? full.slice(start, start + lim) : full.slice(start)
+			truncated = start + sliced.length < total
+		} else if (!all && lim > 0 && total > lim) {
+			sliced = full.slice(total - lim)
+			truncated = true
+		}
+		return {
+			total_lines: total,
+			alt_screen: altScreen,
+			truncated,
+			lines: sliced,
+			text: sliced.join('\n')
+		}
+	}
+
+	return {
+		pushChunk,
+		pushScreenSnapshot,
+		getAllLines,
+		snapshot,
+		isAltScreen: () => altScreen
+	}
+}
+
+const MAX_PASSIVE_HISTORY_SEATS = 128
+const seatPassiveHistoryMap = new Map()
+
+function getOrCreateSeatPassiveHistory(seatId) {
+	if (!seatId) return null
+	let h = seatPassiveHistoryMap.get(seatId)
+	if (h) {
+		// Refresh LRU order
+		seatPassiveHistoryMap.delete(seatId)
+		seatPassiveHistoryMap.set(seatId, h)
+		return h
+	}
+	h = createPassivePaneHistory({ maxLines: 4000 })
+	seatPassiveHistoryMap.set(seatId, h)
+	if (seatPassiveHistoryMap.size > MAX_PASSIVE_HISTORY_SEATS) {
+		const oldest = seatPassiveHistoryMap.keys().next().value
+		if (oldest) seatPassiveHistoryMap.delete(oldest)
+	}
+	return h
+}
+
+export function recordSeatPassiveOutput(seatId, rawText) {
+	const h = getOrCreateSeatPassiveHistory(seatId)
+	if (h) h.pushChunk(rawText)
+}
+
+export function readSeatPassiveHistory(seatId, opts = {}) {
+	const h = seatPassiveHistoryMap.get(seatId)
+	if (!h) {
+		return { total_lines: 0, alt_screen: false, truncated: false, lines: [], text: '' }
+	}
+	return h.snapshot(opts)
+}
+
+/**
  * Warm incremental `screen_state` cache pool (`seatScreenPool`).
  * Subscribes once per recently-read seat to `lattice daemon`'s binary `ScreenSnapshot` +
  * incremental `ScreenDiff` stream (auto-closed after 30s idle), turning repeated
@@ -1004,6 +1241,7 @@ function getOrOpenSeatScreen(seatId, runtimeDir, timeoutMs = 1500) {
 					if (frame.frameType === PtyFrameType.ScreenSnapshot) {
 						const decoded = decodeScreenSnapshotPlain(frame.payload)
 						entry.lines = decoded?.lines ? decoded.lines.slice() : []
+						getOrCreateSeatPassiveHistory(seatId)?.pushScreenSnapshot(entry.lines)
 						if (!settled) {
 							settled = true
 							clearTimeout(timer)
@@ -1021,6 +1259,7 @@ function getOrOpenSeatScreen(seatId, runtimeDir, timeoutMs = 1500) {
 								while (entry.lines.length <= ch.row) entry.lines.push('')
 								entry.lines[ch.row] = ch.text
 							}
+							getOrCreateSeatPassiveHistory(seatId)?.pushScreenSnapshot(entry.lines)
 						}
 					} else if (frame.frameType === PtyFrameType.Error || frame.frameType === PtyFrameType.StreamEof) {
 						fail(new Error(frame.payload.toString('utf8') || 'seat error'))
@@ -1111,6 +1350,7 @@ export function closeSeatHub(seatId) {
 	if (hub) hub.shutdown()
 	seatWriterPool.get(seatId)?.close()
 	seatScreenPool.get(seatId)?.close()
+	seatPassiveHistoryMap.delete(seatId)
 }
 
 export function isInvalidPtyError(err) {
@@ -1548,6 +1788,8 @@ function getOrCreateSeatHub({ seatId, runtimeDir, token, initialCols, initialRow
 			let decodedText = null
 			const getText = () => (decodedText === null ? (decodedText = combined.toString('utf8')) : decodedText)
 			hub.broadcastPtyChunk(combined, getText)
+			// Passively accumulate full history (normal + alt-screen) with zero visual scroll disruption
+			recordSeatPassiveOutput(seatId, getText())
 			if (hub.outputListeners.size > 0) {
 				const text = getText()
 				for (const listener of Array.from(hub.outputListeners)) {
@@ -1849,7 +2091,8 @@ export function handleRawPtyWs(
 
 	activePtyWsClients += 1
 
-	// Reap dead/sleeping browser sockets so a disconnected phone/tab never clamps live viewers
+	// Keep proxies alive every 25s and tolerate 1 throttled ping before reaping after 2 missed pongs (50s)
+	client.missedPings = 0
 	client.pingTimer = setInterval(() => {
 		if (client.closed || socket.destroyed) {
 			client.shutdown()
@@ -1860,8 +2103,13 @@ export function handleRawPtyWs(
 			return
 		}
 		if (!client.alive) {
-			client.shutdown()
-			return
+			client.missedPings += 1
+			if (client.missedPings >= 2) {
+				client.shutdown()
+				return
+			}
+		} else {
+			client.missedPings = 0
 		}
 		client.alive = false
 		try {
@@ -1869,7 +2117,7 @@ export function handleRawPtyWs(
 		} catch {
 			client.shutdown()
 		}
-	}, 20000)
+	}, 25000)
 	client.pingTimer.unref?.()
 
 	hub.clients.add(client)
@@ -1979,6 +2227,7 @@ export function handleRawPtyWs(
 		}
 		for (const frame of frames) {
 			client.alive = true
+			client.missedPings = 0
 			if (frame.opcode === 0x8) {
 				client.shutdown()
 				return
@@ -2248,6 +2497,7 @@ export function handleScreenStateWs(
 		sendViewDeniedAndClose(socket, shutdown)
 	}
 
+	let missedPings = 0
 	const pingTimer = setInterval(() => {
 		if (closed || socket.destroyed) {
 			shutdown()
@@ -2258,8 +2508,13 @@ export function handleScreenStateWs(
 			return
 		}
 		if (!alive) {
-			shutdown()
-			return
+			missedPings += 1
+			if (missedPings >= 2) {
+				shutdown()
+				return
+			}
+		} else {
+			missedPings = 0
 		}
 		alive = false
 		try {
@@ -2267,7 +2522,7 @@ export function handleScreenStateWs(
 		} catch {
 			shutdown()
 		}
-	}, 20_000)
+	}, 25_000)
 	pingTimer.unref?.()
 
 	let unsubRevoke = null
@@ -2377,6 +2632,7 @@ export function handleScreenStateWs(
 		}
 		for (const frame of frames) {
 			alive = true
+			missedPings = 0
 			if (frame.opcode === 0x8) {
 				shutdown()
 				return

@@ -5,8 +5,139 @@ use std::sync::{Arc, Mutex};
 
 use lattice_core::sha256_hex;
 use lattice_core::utc::UtcDateTime;
+use ring::rand::SystemRandom;
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Ed25519 signed release manifest (`release-manifest-v<ver>.json` + `.sig`, ADR-0024).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedReleaseAsset {
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedReleaseManifest {
+    pub schema: String,
+    pub version: String,
+    pub git_sha: String,
+    pub key_id: String,
+    pub signed_at: String,
+    pub assets: std::collections::BTreeMap<String, SignedReleaseAsset>,
+}
+
+/// Generates a fresh Ed25519 release signing keypair (PKCS#8 DER hex + 32-byte raw pubkey hex).
+pub fn generate_release_signing_keypair() -> Result<(String, String), String> {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| "failed to generate Ed25519 release signing key".to_string())?;
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| "failed to parse generated Ed25519 keypair".to_string())?;
+    let priv_hex = hex_encode(pkcs8.as_ref());
+    let pub_hex = hex_encode(kp.public_key().as_ref());
+    Ok((priv_hex, pub_hex))
+}
+
+/// Signs canonical release manifest bytes with an offline PKCS#8 Ed25519 private key (hex-encoded).
+pub fn sign_release_manifest_ed25519(
+    manifest_bytes: &[u8],
+    pkcs8_hex: &str,
+) -> Result<String, String> {
+    let pkcs8 = hex_decode(pkcs8_hex.trim())?;
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8)
+        .map_err(|_| "invalid Ed25519 PKCS#8 signing key".to_string())?;
+    let sig = kp.sign(manifest_bytes);
+    Ok(hex_encode(sig.as_ref()))
+}
+
+/// Verifies an Ed25519 release manifest signature against trusted public keys (64-hex each)
+/// AND enforces anti-rollback SemVer floor unless `allow_downgrade` is explicitly true.
+pub fn verify_signed_release_manifest(
+    manifest_bytes: &[u8],
+    sig_hex: &str,
+    trusted_pubkeys_hex: &[String],
+    current_version: &str,
+    allow_downgrade: bool,
+) -> Result<SignedReleaseManifest, String> {
+    if trusted_pubkeys_hex.is_empty() {
+        return Err("no trusted Ed25519 release public keys configured".to_string());
+    }
+    let sig_bytes = hex_decode(sig_hex.trim())?;
+    if sig_bytes.len() != 64 {
+        return Err(format!(
+            "invalid Ed25519 signature length {} (expected 64 bytes)",
+            sig_bytes.len()
+        ));
+    }
+    let mut verified = false;
+    for pk_hex in trusted_pubkeys_hex {
+        let Ok(pk_bytes) = hex_decode(pk_hex.trim()) else {
+            continue;
+        };
+        if pk_bytes.len() != 32 {
+            continue;
+        }
+        let verifier = UnparsedPublicKey::new(&ED25519, &pk_bytes);
+        if verifier.verify(manifest_bytes, &sig_bytes).is_ok() {
+            verified = true;
+            break;
+        }
+    }
+    if !verified {
+        return Err(
+            "Ed25519 release signature verification FAILED: untrusted or tampered release manifest"
+                .to_string(),
+        );
+    }
+    let manifest: SignedReleaseManifest = serde_json::from_slice(manifest_bytes)
+        .map_err(|e| format!("invalid signed release manifest JSON: {e}"))?;
+    if manifest.schema != "lattice.release/v1" {
+        return Err(format!(
+            "unsupported release manifest schema '{}'",
+            manifest.schema
+        ));
+    }
+    if !allow_downgrade && is_semver_newer(current_version, &manifest.version) {
+        return Err(format!(
+            "anti-rollback protection rejected release {} (older than current version {})",
+            manifest.version, current_version
+        ));
+    }
+    Ok(manifest)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err("odd-length hex string".to_string());
+    }
+    let raw = s.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let nib = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    for i in (0..raw.len()).step_by(2) {
+        let hi = nib(raw[i]).ok_or_else(|| "invalid hex character".to_string())?;
+        let lo = nib(raw[i + 1]).ok_or_else(|| "invalid hex character".to_string())?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
 
 pub const DEFAULT_GITHUB_REPO: &str = "jncoppeta/lattice";
 pub const DEFAULT_GITHUB_URL: &str = "https://github.com/jncoppeta/lattice.git";
@@ -1563,5 +1694,56 @@ mod tests {
         );
         // Synchronous rollback_binary must also reject symlink .bak
         assert!(rollback_binary(Some(&target), false).is_err());
+    }
+
+    #[test]
+    fn ed25519_signed_manifest_verifies_and_blocks_tamper_and_rollback() {
+        let (priv_hex, pub_hex) = generate_release_signing_keypair().unwrap();
+        let mut assets = std::collections::BTreeMap::new();
+        assets.insert(
+            "lattice-linux-x86_64".to_string(),
+            SignedReleaseAsset {
+                sha256: "a".repeat(64),
+                size_bytes: 1024,
+            },
+        );
+        let manifest = SignedReleaseManifest {
+            schema: "lattice.release/v1".to_string(),
+            version: "0.3.0".to_string(),
+            git_sha: "deadbeef".to_string(),
+            key_id: "release-key-1".to_string(),
+            signed_at: "2026-12-21T02:00:00Z".to_string(),
+            assets,
+        };
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let sig = sign_release_manifest_ed25519(&bytes, &priv_hex).unwrap();
+
+        // Valid upgrade 0.2.11 -> 0.3.0 succeeds
+        let ok = verify_signed_release_manifest(&bytes, &sig, &[pub_hex.clone()], "0.2.11", false)
+            .unwrap();
+        assert_eq!(ok.version, "0.3.0");
+
+        // Tampered manifest fails closed
+        let mut tampered = bytes.clone();
+        tampered[5] ^= 0x01;
+        assert!(
+            verify_signed_release_manifest(&tampered, &sig, &[pub_hex.clone()], "0.2.11", false)
+                .is_err()
+        );
+
+        // Wrong pubkey fails closed
+        let (_, wrong_pub) = generate_release_signing_keypair().unwrap();
+        assert!(
+            verify_signed_release_manifest(&bytes, &sig, &[wrong_pub], "0.2.11", false).is_err()
+        );
+
+        // Anti-rollback blocks 0.4.0 -> 0.3.0 unless allow_downgrade=true
+        assert!(
+            verify_signed_release_manifest(&bytes, &sig, &[pub_hex.clone()], "0.4.0", false)
+                .is_err()
+        );
+        assert!(
+            verify_signed_release_manifest(&bytes, &sig, &[pub_hex], "0.4.0", true).is_ok()
+        );
     }
 }

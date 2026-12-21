@@ -1,10 +1,13 @@
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use lattice_core::terminal::{
     DirtyRow, ScreenSnapshot, TerminalCell, TerminalColor, TerminalEmulator,
 };
+use libghostty_vt::fmt::{Format as GhosttyFormat, Formatter, FormatterOptions};
 use libghostty_vt::render::{CellIterator, CursorViewport, Dirty, RenderState, RowIterator};
 use libghostty_vt::screen::{CellContentTag, CellWide, Screen};
 use libghostty_vt::style::{PaletteIndex, RgbColor, StyleColor, Underline};
@@ -15,7 +18,10 @@ use libghostty_vt::terminal::{
 };
 use libghostty_vt::{Terminal, TerminalOptions};
 
-use crate::ScrollOutcome;
+use crate::{
+    HistoryFormat, PaneHistorySnapshot, ReadHistoryOpts, ScrollOutcome, format_row_ansi,
+    format_row_text, split_formatted_lines,
+};
 
 enum GhosttyCmd {
     Feed {
@@ -37,6 +43,10 @@ enum GhosttyCmd {
     Snapshot {
         tx: SyncSender<ScreenSnapshot>,
     },
+    ReadHistory {
+        opts: ReadHistoryOpts,
+        tx: SyncSender<PaneHistorySnapshot>,
+    },
     TakeDirtyRows {
         tx: SyncSender<Vec<DirtyRow>>,
     },
@@ -52,6 +62,7 @@ enum GhosttyCmd {
 pub struct GhosttyEmulator {
     tx: Sender<GhosttyCmd>,
     pending_replies: Vec<Vec<u8>>,
+    alt_screen: Arc<AtomicBool>,
     cols: u16,
     rows: u16,
     handle: Option<JoinHandle<()>>,
@@ -62,16 +73,39 @@ impl GhosttyEmulator {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let (tx, rx) = mpsc::channel::<GhosttyCmd>();
+        let alt_screen = Arc::new(AtomicBool::new(false));
+        let alt_for_actor = alt_screen.clone();
         let handle = thread::Builder::new()
             .name("lattice-ghostty-vt".to_string())
-            .spawn(move || run_ghostty_actor(cols, rows, rx))
+            .spawn(move || run_ghostty_actor(cols, rows, rx, alt_for_actor))
             .expect("spawn ghostty vt actor thread");
         Self {
             tx,
             pending_replies: Vec::new(),
+            alt_screen,
             cols,
             rows,
             handle: Some(handle),
+        }
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.alt_screen.load(Ordering::Relaxed)
+    }
+
+    pub fn read_history(&mut self, opts: ReadHistoryOpts) -> PaneHistorySnapshot {
+        let (htx, hrx) = mpsc::sync_channel(1);
+        if self.tx.send(GhosttyCmd::ReadHistory { opts, tx: htx }).is_ok()
+            && let Ok(hist) = hrx.recv()
+        {
+            return hist;
+        }
+        PaneHistorySnapshot {
+            lines: Vec::new(),
+            alt_screen: self.is_alt_screen(),
+            scrollback_lines: 0,
+            viewport_rows: self.rows as usize,
+            used_passive_alt_ring: false,
         }
     }
 
@@ -186,7 +220,12 @@ fn map_style_color(c: StyleColor) -> TerminalColor {
     }
 }
 
-fn run_ghostty_actor(initial_cols: u16, initial_rows: u16, rx: Receiver<GhosttyCmd>) {
+fn run_ghostty_actor(
+    initial_cols: u16,
+    initial_rows: u16,
+    rx: Receiver<GhosttyCmd>,
+    alt_screen_flag: Arc<AtomicBool>,
+) {
     // Declared BEFORE `term` so Rust drops `term` before `replies` (callback lifetime safety).
     let replies: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
 
@@ -268,6 +307,8 @@ fn run_ghostty_actor(initial_cols: u16, initial_rows: u16, rx: Receiver<GhosttyC
         match cmd {
             GhosttyCmd::Feed { bytes, replies_tx } => {
                 term.vt_write(&bytes);
+                let in_alt = term.active_screen().ok() == Some(Screen::Alternate);
+                alt_screen_flag.store(in_alt, Ordering::Relaxed);
                 let out = std::mem::take(&mut *replies.borrow_mut());
                 let _ = replies_tx.send(out);
             }
@@ -338,6 +379,76 @@ fn run_ghostty_actor(initial_cols: u16, initial_rows: u16, rx: Receiver<GhosttyC
                     cursor_x,
                     cursor_y,
                     grid: cached_grid.clone(),
+                });
+            }
+            GhosttyCmd::ReadHistory { opts, tx } => {
+                let in_alt = term.active_screen().ok() == Some(Screen::Alternate);
+                alt_screen_flag.store(in_alt, Ordering::Relaxed);
+                let scrollback_lines = term.scrollback_rows().unwrap_or(0);
+                let viewport_rows = term.rows().unwrap_or(rows) as usize;
+                let lines = if opts.visible_only {
+                    let _ = sync_render_state(
+                        &term,
+                        &mut render_state,
+                        &mut row_iter,
+                        &mut cell_iter,
+                        &mut cols,
+                        &mut rows,
+                        &mut cached_grid,
+                        &mut grapheme_buf,
+                        &mut force_full_sync,
+                    );
+                    cached_grid
+                        .iter()
+                        .map(|r| match opts.format {
+                            HistoryFormat::Text => format_row_text(r),
+                            HistoryFormat::Ansi => format_row_ansi(r),
+                        })
+                        .collect()
+                } else {
+                    let fmt_kind = match opts.format {
+                        HistoryFormat::Text => GhosttyFormat::Plain,
+                        HistoryFormat::Ansi => GhosttyFormat::Vt,
+                    };
+                    let fmt_opts = FormatterOptions::new()
+                        .with_format(fmt_kind)
+                        .with_unwrap(opts.unwrap)
+                        .with_trim(true);
+                    match Formatter::new(&term, fmt_opts)
+                        .and_then(|mut f| f.format_alloc(None))
+                    {
+                        Ok(bytes) => {
+                            let s = String::from_utf8_lossy(bytes.as_slice());
+                            split_formatted_lines(&s)
+                        }
+                        Err(_) => {
+                            let _ = sync_render_state(
+                                &term,
+                                &mut render_state,
+                                &mut row_iter,
+                                &mut cell_iter,
+                                &mut cols,
+                                &mut rows,
+                                &mut cached_grid,
+                                &mut grapheme_buf,
+                                &mut force_full_sync,
+                            );
+                            cached_grid
+                                .iter()
+                                .map(|r| match opts.format {
+                                    HistoryFormat::Text => format_row_text(r),
+                                    HistoryFormat::Ansi => format_row_ansi(r),
+                                })
+                                .collect()
+                        }
+                    }
+                };
+                let _ = tx.send(PaneHistorySnapshot {
+                    lines,
+                    alt_screen: in_alt,
+                    scrollback_lines,
+                    viewport_rows,
+                    used_passive_alt_ring: false,
                 });
             }
             GhosttyCmd::TakeDirtyRows { tx } => {

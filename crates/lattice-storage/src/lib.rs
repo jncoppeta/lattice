@@ -1,5 +1,6 @@
 pub mod adapter_store;
 pub mod agent_msg_store;
+pub mod audit;
 pub mod eval_langfuse;
 pub mod eval_store;
 pub mod loop_store;
@@ -7,6 +8,7 @@ pub mod memory;
 pub mod mesh_policy;
 pub mod queue_store;
 pub mod schedule;
+pub mod security_profile;
 pub mod transform;
 pub mod vault_store;
 
@@ -52,6 +54,17 @@ pub use memory::{
 };
 pub use mesh_policy::{
     MESH_POLICY_DESCRIPTORS, MESH_POLICY_STORAGE_KEY, MeshPolicyDescriptor, MeshRbacPolicy,
+};
+pub use audit::{
+    AuditEntry, AuditSeverity, AuditVerifyReport, append_audit_event, append_audit_event_to,
+    default_audit_log_path, read_audit_tail, redact_audit_text, verify_audit_chain,
+};
+pub use security_profile::{
+    ACTIVE_PROFILE_STORAGE_KEY, CUSTOM_PROFILES_STORAGE_KEY, SandboxProfileMode, SecurityProfile,
+    apply_profile, builtin_security_profiles, delete_custom_profile, find_builtin_profile,
+    list_all_profiles, load_active_profile_name, load_custom_profiles, normalize_profile_name,
+    profile_policy_drift, resolve_profile, save_active_profile_name,
+    save_current_as_custom_profile,
 };
 pub use adapter_store::{
     ADAPTER_PAGINATION_MODES, ADAPTER_PROTOCOLS, AdapterPaginationConfig, AdapterRedirectPolicy,
@@ -4486,6 +4499,42 @@ impl Storage {
 
     pub fn reset_mesh_policy(&self) -> Result<MeshRbacPolicy, StorageError> {
         mesh_policy::reset_mesh_policy_ks(&self.meta)
+    }
+
+    // ── Named Security & Permission Profiles (ADR-0024) ──
+
+    pub fn active_security_profile_name(&self) -> String {
+        security_profile::load_active_profile_name(&self.meta)
+    }
+
+    pub fn list_security_profiles(&self) -> Vec<SecurityProfile> {
+        security_profile::list_all_profiles(&self.meta)
+    }
+
+    pub fn get_security_profile(&self, name: &str) -> Option<SecurityProfile> {
+        security_profile::resolve_profile(&self.meta, name)
+    }
+
+    pub fn apply_security_profile(
+        &self,
+        name: &str,
+    ) -> Result<(SecurityProfile, MeshRbacPolicy), String> {
+        security_profile::apply_profile(&self.meta, name)
+    }
+
+    pub fn save_custom_security_profile(
+        &self,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<SecurityProfile, String> {
+        let current = self
+            .get_mesh_policy()
+            .map_err(|e| format!("load current mesh policy: {e}"))?;
+        security_profile::save_current_as_custom_profile(&self.meta, name, description, &current)
+    }
+
+    pub fn delete_custom_security_profile(&self, name: &str) -> Result<bool, String> {
+        security_profile::delete_custom_profile(&self.meta, name)
     }
 
     // ── Write-Only Encrypted Secret Vault (ChaCha20-Poly1305 AEAD) ──
