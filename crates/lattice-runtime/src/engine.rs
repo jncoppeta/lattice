@@ -750,8 +750,26 @@ impl ExecutionEngine {
                 overrides.remove(rid);
             }
         }
+        let data_dir = self.store.lock().unwrap().data_dir().to_path_buf();
         for rid in &deleted_runs {
+            crate::worktree::cleanup_run_worktrees(&data_dir, rid);
             self.emit_event("event.run.deleted", json!({ "run_id": rid }));
+        }
+        // Re-sweep after 600ms in case an in-flight cancelling step wrote a final artifact right after cancel_run.
+        if !deleted_runs.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let dd = data_dir;
+            let rids = deleted_runs.clone();
+            handle.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    for rid in &rids {
+                        crate::worktree::cleanup_run_worktrees(&dd, rid);
+                    }
+                })
+                .await;
+            });
         }
         Ok(deleted_runs)
     }

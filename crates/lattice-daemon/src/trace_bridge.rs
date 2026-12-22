@@ -2203,9 +2203,10 @@ pub fn spawn_otlp_ingest_server(
                         };
                         let st = store.clone();
                         let br = bridge.clone();
+                        let pty_ref = pty.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_otlp_http(stream, st, br).await;
+                            handle_otlp_http(stream, st, br, pty_ref).await;
                         });
                     }
                 }
@@ -2219,11 +2220,12 @@ async fn handle_otlp_http(
     stream: TcpStream,
     store: Arc<Mutex<Storage>>,
     bridge: Arc<TraceBridgeRuntime>,
+    pty: PtyManager,
 ) {
     // Bound entire request read + handling + response write to 10s (blocks slowloris slot exhaustion).
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        handle_otlp_http_inner(stream, store, bridge),
+        handle_otlp_http_inner(stream, store, bridge, pty),
     )
     .await;
 }
@@ -2232,6 +2234,7 @@ async fn handle_otlp_http_inner(
     mut stream: TcpStream,
     store: Arc<Mutex<Storage>>,
     bridge: Arc<TraceBridgeRuntime>,
+    pty: PtyManager,
 ) {
     const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
     const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -2432,7 +2435,7 @@ async fn handle_otlp_http_inner(
                     return;
                 }
             };
-            let ingested = ingest_otlp_traces_json(&store, &bridge, &parsed);
+            let ingested = ingest_otlp_traces_json(&store, &bridge, Some(&pty), &parsed);
             let _ = write_http_json(&mut stream, 200, &json!({ "ingested": ingested })).await;
         }
         "/v1/logs" => {
@@ -2541,6 +2544,7 @@ const MAX_OTLP_ITEMS_PER_POST: usize = 512;
 fn ingest_otlp_traces_json(
     store: &Arc<Mutex<Storage>>,
     bridge: &Arc<TraceBridgeRuntime>,
+    pty: Option<&PtyManager>,
     payload: &Value,
 ) -> usize {
     let Some(resource_spans) = payload.get("resourceSpans").and_then(|v| v.as_array()) else {
@@ -2606,11 +2610,23 @@ fn ingest_otlp_traces_json(
                     .unwrap_or(service_name);
                 let harness = normalize_otlp_harness(raw_harness);
                 attrs.insert("harness".to_string(), json!(harness));
-                let seat_id = attrs
+                let mut seat_id = attrs
                     .get("lattice.seat_id")
                     .or_else(|| attrs.get("lattice.pane"))
                     .and_then(|v| v.as_str())
                     .map(String::from);
+                // Guard against shared background services (e.g. `opencode serve --service`) inheriting
+                // a closed pane's `OTEL_RESOURCE_ATTRIBUTES=lattice.seat_id=...` forever: if the seat is
+                // no longer alive in PtyManager, strip the stale seat tag!
+                let mut came_from_dead_seat = false;
+                if let (Some(sid), Some(pty_mgr)) = (seat_id.as_deref(), pty)
+                    && !pty_mgr.is_alive(sid)
+                {
+                    came_from_dead_seat = true;
+                    seat_id = None;
+                    attrs.remove("lattice.seat_id");
+                    attrs.remove("lattice.pane");
+                }
                 let input_tokens = attrs
                     .get("gen_ai.usage.input_tokens")
                     .or_else(|| attrs.get("input_tokens"))
@@ -2678,10 +2694,11 @@ fn ingest_otlp_traces_json(
                 } else {
                     "agent"
                 };
-                // Filter out noisy internal loopback HTTP polling & local provider discovery probe spans
-                // (e.g. OpenCode Effect SDK `GET /api/session/:id/message`, `/api/event`,
-                // `PersistentPty.daemon.wait`, `LocalProviderPlugin.discover|refresh`) that carry zero
-                // LLM/tool telemetry and otherwise flood local_traces.
+                // Filter out noisy internal loopback HTTP polling, local provider probes, and Effect SDK
+                // background housekeeping spans (e.g. OpenCode 2.6 `Credential.list`,
+                // `Integration.connection.active`, `PersistentPty.daemon.wait`) that carry zero LLM/tool
+                // telemetry and otherwise flood local_traces — plus background `agent` spans leaking from
+                // dead/closed seats inherited by shared daemon services.
                 if kind == "agent" {
                     let is_local_provider_probe = matches!(
                         name,
@@ -2695,6 +2712,31 @@ fn ingest_otlp_traces_json(
                             .get("server.port")
                             .and_then(|v| v.as_i64())
                             .is_some_and(|p| matches!(p, 1234 | 11434 | 8000 | 8080)));
+                    let is_effect_internal_micro_span = status == "ok"
+                        && model.is_none()
+                        && !attrs.contains_key("gen_ai.operation.name")
+                        && attrs
+                            .get("telemetry.sdk.name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|sdk| sdk.eq_ignore_ascii_case("effect"));
+                    let is_effect_housekeeping = is_effect_internal_micro_span
+                        || (status == "ok"
+                            && model.is_none()
+                            && (name.starts_with("Credential.")
+                                || name.starts_with("Integration.")
+                                || name.starts_with("Auth.")
+                                || name.starts_with("Config.")
+                                || name.starts_with("Project.")
+                                || name.starts_with("Provider.")
+                                || name.starts_with("Health.")
+                                || name.starts_with("Metrics.")
+                                || name.starts_with("Storage.")
+                                || name.starts_with("Database.")
+                                || name.starts_with("Migration.")
+                                || matches!(
+                                    name,
+                                    "Session.list" | "Session.get" | "Mcp.status" | "Heartbeat"
+                                )));
                     let is_loopback_poll = status == "ok"
                         && (name == "PersistentPty.daemon.wait"
                             || (matches!(name, "GET" | "POST" | "OPTIONS" | "HEAD")
@@ -2707,7 +2749,11 @@ fn ingest_otlp_traces_json(
                                                 || u.contains("/api/event")
                                                 || u.contains("/api/health"))
                                     })));
-                    if is_local_provider_probe || is_loopback_poll {
+                    if is_local_provider_probe
+                        || is_effect_housekeeping
+                        || is_loopback_poll
+                        || (came_from_dead_seat && status == "ok" && model.is_none())
+                    {
                         continue;
                     }
                 }

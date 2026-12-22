@@ -219,3 +219,41 @@ test('AgentStatusTracker applies Herdr working->idle hysteresis and tracks done 
 	assert.equal(tracker.markSeen('pane-1'), true)
 	assert.equal(tracker.get('pane-1').state, 'idle')
 })
+
+test('OpenCode 2.6 interactive Questions and Permission prompts transition cleanly idle -> blocked -> working -> idle', () => {
+	// Live OpenCode 2.6.7 Question tool screen (24-row PTY where footer may be clipped)
+	const qRes = evaluateHarnessStatus({
+		program: 'opencode',
+		screenLines: [
+			'   → Asked 1 question',
+			'┃  Questions',
+			'┃  Which environment should I deploy to?',
+			'┃  1. Staging',
+			'┃     Deploy to the staging environment first',
+			'┃  2. Production',
+			'┃  3. Type your own answer'
+		]
+	})
+	assert.equal(qRes.state, 'blocked')
+	assert.equal(qRes.kind, 'question')
+
+	// OpenCode Permission prompt without triangle glyph
+	const pRes = evaluateHarnessStatus({
+		program: 'opencode',
+		screenLines: ['Permission required', 'Bash: write /tmp/x', 'Allow once   Allow always   Reject']
+	})
+	assert.equal(pRes.state, 'blocked')
+	assert.equal(pRes.kind, 'permission')
+
+	// Once answered and back at rest (`ctrl+p commands`), scrolled-up `→ Asked 1 question` must NOT stick as blocked
+	const idleRes = evaluateHarnessStatus({
+		program: 'opencode',
+		screenLines: [
+			'   → Asked 1 question',
+			'   Answered: Staging',
+			'Build · SubQ Savant 1.4 Free · 4.2s',
+			'shift+tab agents  ctrl+p commands'
+		]
+	})
+	assert.equal(idleRes.state, 'idle')
+})

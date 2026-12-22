@@ -72,6 +72,7 @@ async function main() {
 			const stalePanes = (pl.result?.panes || []).filter(
 				(p) =>
 					/^(rev|bld|review-panel|build-offload|probe|stage|oc)-/.test(p.name || '') ||
+					/^(ops|workers)$/.test(p.name || '') ||
 					/-(L|E)\d+-/.test(p.name || '')
 			)
 			await Promise.all(

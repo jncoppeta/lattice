@@ -25,7 +25,7 @@ export const noServerErrorBanners: Formula = always(
 // while strictly excluding ALL destructive, device-revocation, machine-removal, policy-mutation,
 // update/restart, and session-closing actions (by BOTH label AND DOM attribute/class).
 const DESTRUCTIVE_RE =
-  /\b(revoke|remove|delete|uninstall|force close|close workspace|close tab|close pane|pane actions|more options|manage workspace|manage tab|spawn agent|new agent|start agent|add agent|open agent|insert path|paste path|update now|apply update|check for updates|restart|shutdown|stop server|logout|sign out|reset|clear all|master switch|disconnect|reconnect|new workspace|new tab|new pane|new shell|new folder|new file|add tab|add pane|add workspace|split|launch|upload|paste into terminal|attach image|rename|create|enrolled devices|active viewers|devices|policies|policy|cancel run|kill|stop|terminate|pause|resume|add computer|add machine|enroll|pair|mTLS|derp|token|key|copy|codex|agy|claude|grok)\b|^\+$|^[×✕]$/i;
+  /\b(revoke|remove|delete|uninstall|force close|close workspace|close tab|close pane|pane actions|more options|manage workspace|manage tab|spawn agent|new agent|start agent|add agent|open agent|insert path|paste path|update now|apply update|check for updates|restart|shutdown|stop server|logout|sign out|reset|clear all|master switch|disconnect|reconnect|new workspace|new tab|new pane|new shell|new folder|new file|add tab|add pane|add workspace|split|launch|upload|paste into terminal|attach image|rename|create|enrolled devices|active viewers|devices|policies|policy|cancel run|kill|stop|terminate|pause|resume|add computer|add machine|enroll|pair|mTLS|derp|token|key|copy|codex|agy|claude|grok|opencode|command palette|quick switcher)\b|^\+$|^[×✕]$|⌘K/i;
 
 const safeClickables = extract((state) => {
   const win = state.window;
@@ -53,7 +53,9 @@ const safeClickables = extract((state) => {
       htmlEl.hasAttribute("data-reset-policy") ||
       htmlEl.hasAttribute("data-force-close") ||
       htmlEl.hasAttribute("data-pane-close-btn") ||
-      htmlEl.closest("[data-devices-modal], [data-destructive]")
+      htmlEl.hasAttribute("data-insert-path") ||
+      htmlEl.hasAttribute("data-launch-harness") ||
+      htmlEl.closest("[data-devices-modal], [data-destructive], [data-command-palette], [data-file-explorer]")
     ) {
       continue;
     }

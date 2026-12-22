@@ -1458,13 +1458,112 @@ async function main() {
 		}
 		if (!g8Pass) report.issues_found.push(`G8 UI Agents Dropdown check failed: ${JSON.stringify(report.gates.G8_ui_agents_dropdown_and_harness)}`)
 
+		// ── G10 INTERACTIVE NON-AUTO OPENCODE PERMISSION / QUESTION -> `blocked` (`Needs input` / `attention`) ──
+		log('Running G10 Interactive Non-Auto OpenCode Blocked/Question State Audit...')
+		const g10Dir = `/tmp/lattice-enh-${runTag}-g10-interactive`
+		fs.mkdirSync(g10Dir, { recursive: true })
+		let g10WsId = null
+		let g10BlockedDetected = false
+		let g10BlockedMessage = ''
+		let g10UiAttentionSeen = false
+		let g10ClearedAfterAnswer = false
+		try {
+			const g10WsR = await httpReq('POST', '/api/rpc', JSON.stringify({
+				method: 'session.workspace.open',
+				params: { name: `E${LOOP_NUM}-interactive-ask`, cwd: g10Dir }
+			}), { 'Content-Type': 'application/json' })
+			g10WsId = g10WsR.json?.result?.workspace_id || null
+			const g10TabId = g10WsR.json?.result?.tab_id || null
+			if (g10WsId && g10TabId) {
+				// Spawn OpenCode WITHOUT `--auto` so it must ask the user interactively!
+				const g10PaneR = await httpReq('POST', '/api/rpc', JSON.stringify({
+					method: 'session.pane.open',
+					params: { workspace_id: g10WsId, tab_id: g10TabId, name: 'oc-interactive-ask', program: 'opencode', cwd: g10Dir }
+				}), { 'Content-Type': 'application/json' })
+				const g10Seat = g10PaneR.json?.result?.seat_id || null
+				if (g10Seat) {
+					await sleep(5000)
+					await httpReq('POST', '/api/rpc', JSON.stringify({
+						method: 'session.pane.send_text',
+						params: {
+							target: g10Seat,
+							text: 'Use the question tool to ask me whether to deploy to staging or production, and wait for my answer. Do not assume.',
+							submit: true
+						}
+					}), { 'Content-Type': 'application/json' })
+					const deadline = Date.now() + 28000
+					while (Date.now() < deadline) {
+						await sleep(1500)
+						const pl = await httpReq('POST', '/api/rpc', JSON.stringify({ method: 'session.pane.list', params: {} }), { 'Content-Type': 'application/json' })
+						const panes = pl.json?.result?.panes || []
+						const me = panes.find((x) => x.seat_id === g10Seat)
+						if (me?.state === 'blocked') {
+							g10BlockedDetected = true
+							g10BlockedMessage = me.status_message || ''
+							break
+						}
+					}
+					if (g10BlockedDetected && browserOpen) {
+						await sleep(1200)
+						const uiChk = runAgentBrowser([
+							'eval',
+							`(() => {
+								const body = (document.body?.innerText || '').replace(/\\s+/g, ' ');
+								return JSON.stringify({
+									hasAttention: /\\b\\d+\\s+attention\\b|Needs input|Waiting for answer|Permission required/i.test(body),
+									hasBlockedPane: /oc-interactive-ask/i.test(body)
+								});
+							})()`
+						], 10000)
+						try {
+							const parsed = JSON.parse(uiChk.stdout.replace(/^"|"$/g, '').replace(/\\"/g, '"'))
+							g10UiAttentionSeen = Boolean(parsed.hasAttention)
+						} catch {}
+						runAgentBrowser(['screenshot', path.join(ARTIFACTS_DIR, `enhanced_loop${LOOP_NUM}_blocked_state.png`)], 12000)
+					}
+					if (g10BlockedDetected) {
+						// Answer option 1 (`Staging`) with Enter and verify blocked state clears
+						await httpReq('POST', '/api/rpc', JSON.stringify({
+							method: 'session.pane.send_keys',
+							params: { target: g10Seat, keys: ['Enter'] }
+						}), { 'Content-Type': 'application/json' })
+						const clearDeadline = Date.now() + 18000
+						while (Date.now() < clearDeadline) {
+							await sleep(1500)
+							const pl = await httpReq('POST', '/api/rpc', JSON.stringify({ method: 'session.pane.list', params: {} }), { 'Content-Type': 'application/json' })
+							const me = (pl.json?.result?.panes || []).find((x) => x.seat_id === g10Seat)
+							if (me && me.state !== 'blocked') {
+								g10ClearedAfterAnswer = true
+								break
+							}
+						}
+					}
+				}
+			}
+		} finally {
+			if (g10WsId) {
+				await httpReq('POST', '/api/rpc', JSON.stringify({ method: 'session.workspace.close', params: { workspace_id: g10WsId, force: true } }), { 'Content-Type': 'application/json' }).catch(() => {})
+			}
+			try { fs.rmSync(g10Dir, { recursive: true, force: true }) } catch {}
+		}
+		const g10Pass = g10BlockedDetected && g10ClearedAfterAnswer && (!browserOpen || g10UiAttentionSeen)
+		report.gates.G10_interactive_permission_blocked_state = {
+			pass: g10Pass,
+			blocked_detected: g10BlockedDetected,
+			blocked_message: g10BlockedMessage,
+			ui_attention_seen: g10UiAttentionSeen,
+			cleared_after_answer: g10ClearedAfterAnswer
+		}
+		log(`G10 Interactive Blocked State: pass=${g10Pass} (blocked=${g10BlockedDetected}, msg="${g10BlockedMessage}", ui_attention=${g10UiAttentionSeen}, cleared=${g10ClearedAfterAnswer})`)
+		if (!g10Pass) report.issues_found.push(`G10 Interactive Blocked State failed: ${JSON.stringify(report.gates.G10_interactive_permission_blocked_state)}`)
+
 		// ── Cleanup all loop workspaces, runs, queues, webhooks, loops, schedules ──
 		log('Cleaning up loop workspaces, runs, queues, webhooks, loops & schedules...')
 		for (const r of createdRuns) {
 			await hostRpc(r.machineId, 'bundle.delete', { run_id: r.runId }).catch(() => {})
 		}
 		for (const w of createdWorkspaces) {
-			await hostRpc(w.machineId, 'session.workspace.close', { workspace_id: w.wsId }).catch(() => {})
+			await hostRpc(w.machineId, 'session.workspace.close', { workspace_id: w.wsId, force: true }).catch(() => {})
 		}
 		for (const qn of createdQueues) {
 			await local.call('queue.delete', { queue: qn }).catch(() => {})
@@ -1480,7 +1579,34 @@ async function main() {
 		}
 		await local.call('vault.delete', { name: `enh-wh-sec-${runTag}` }).catch(() => {})
 
-		await sleep(2000)
+		await sleep(2500)
+		// Verify ZERO leftover loop workspaces & ZERO leftover worktrees for deleted runs BEFORE postclean screenshot
+		const leftoverWs = []
+		for (const h of hosts) {
+			const sDoc = h.isLocal
+				? await local.call('session.get', {})
+				: await hostRpc(h.id, 'session.get', {})
+			const wss = sDoc.result?.workspaces || []
+			for (const w of wss) {
+				if (String(w.name || '').startsWith(`E${LOOP_NUM}-`)) {
+					leftoverWs.push(`${h.name}:${w.name}`)
+					await hostRpc(h.id, 'session.workspace.close', { workspace_id: w.id, force: true }).catch(() => {})
+				}
+			}
+		}
+		const leftoverWorktrees = []
+		for (const r of createdRuns) {
+			if (r.machineId === 'local') {
+				if (fs.existsSync(path.join(os.homedir(), '.local/share/lattice/worktrees', r.runId))) {
+					leftoverWorktrees.push(`local:${r.runId}`)
+				}
+			} else {
+				try {
+					const out = execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'pop-os-agent', `test -d ~/.local/share/lattice/worktrees/${r.runId} && echo EXISTS || true`], { encoding: 'utf8', timeout: 8000 }).trim()
+					if (out === 'EXISTS') leftoverWorktrees.push(`${r.machineId}:${r.runId}`)
+				} catch {}
+			}
+		}
 		const postCleanPng = path.join(ARTIFACTS_DIR, `enhanced_loop${LOOP_NUM}_postclean.png`)
 		if (browserOpen) {
 			runAgentBrowser(['screenshot', postCleanPng], 12000)
@@ -1501,9 +1627,11 @@ async function main() {
 			if (c > 0) anyLingering = true
 		}
 		report.gates.G9_postclean_health = {
-			pass: finalHostsOk && !anyLingering,
+			pass: finalHostsOk && !anyLingering && leftoverWs.length === 0 && leftoverWorktrees.length === 0,
 			fleet_healthy: finalHostsOk,
-			final_lingering_seat_procs: finalLingering
+			final_lingering_seat_procs: finalLingering,
+			leftover_loop_workspaces: leftoverWs,
+			leftover_run_worktrees: leftoverWorktrees
 		}
 		if (!report.gates.G9_postclean_health.pass) {
 			report.issues_found.push(`G9 Post-clean health failed: ${JSON.stringify(report.gates.G9_postclean_health)}`)

@@ -151,6 +151,96 @@ pub fn inspect_change_ref(worktree_path: &Path, base_sha: &str, artifacts_dir: &
     None
 }
 
+/// Removes all provisioned git worktrees, `lattice/<run_id>/*` branches, and run artifact dirs
+/// (`<data_dir>/worktrees/<run_id>`, `<data_dir>/runs/<run_id>`) when a bundle run is deleted.
+pub fn cleanup_run_worktrees(data_dir: &Path, run_id: &str) {
+    let rid = run_id.trim();
+    if rid.is_empty()
+        || rid.contains('/')
+        || rid.contains('\\')
+        || rid.contains("..")
+    {
+        return;
+    }
+    let run_wt_root = data_dir.join("worktrees").join(rid);
+    if run_wt_root.is_dir() {
+        let mut repos_to_prune: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&run_wt_root) {
+            for entry in entries.flatten() {
+                let seat_dir = entry.path();
+                if !seat_dir.is_dir() {
+                    continue;
+                }
+                let seat_seg = entry.file_name().to_string_lossy().to_string();
+                let branch = format!("lattice/{rid}/{seat_seg}");
+                // Parse `<seat_dir>/.git` (`gitdir: <repo>/.git/worktrees/<name>`) to locate the parent repo
+                if let Some(repo_root) = resolve_worktree_parent_repo(&seat_dir) {
+                    let _ = Command::new("git")
+                        .args(SAFE_GIT_ARGS)
+                        .args([
+                            "-C",
+                            repo_root.to_str().unwrap_or("."),
+                            "worktree",
+                            "remove",
+                            "--force",
+                            "--",
+                            seat_dir.to_str().unwrap_or("."),
+                        ])
+                        .output();
+                    let _ = Command::new("git")
+                        .args(SAFE_GIT_ARGS)
+                        .args([
+                            "-C",
+                            repo_root.to_str().unwrap_or("."),
+                            "branch",
+                            "-D",
+                            "--",
+                            &branch,
+                        ])
+                        .output();
+                    if !repos_to_prune.contains(&repo_root) {
+                        repos_to_prune.push(repo_root);
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&run_wt_root);
+        for repo_root in repos_to_prune {
+            let _ = Command::new("git")
+                .args(SAFE_GIT_ARGS)
+                .args(["-C", repo_root.to_str().unwrap_or("."), "worktree", "prune"])
+                .output();
+        }
+    }
+    let run_artifacts_dir = data_dir.join("runs").join(rid);
+    if run_artifacts_dir.exists() {
+        let _ = fs::remove_dir_all(&run_artifacts_dir);
+    }
+}
+
+fn resolve_worktree_parent_repo(worktree_dir: &Path) -> Option<PathBuf> {
+    let dot_git = worktree_dir.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(&dot_git).ok()?;
+    let gitdir_line = content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+        .trim();
+    let gitdir_path = Path::new(gitdir_line);
+    // Expected: <repo>/.git/worktrees/<worktree_name>
+    let worktrees_dir = gitdir_path.parent()?;
+    if worktrees_dir.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+        return None;
+    }
+    let dot_git_dir = worktrees_dir.parent()?;
+    if dot_git_dir.file_name().and_then(|n| n.to_str()) != Some(".git") {
+        return None;
+    }
+    dot_git_dir.parent().map(Path::to_path_buf)
+}
+
 fn sanitize_segment(s: &str) -> String {
     let has_upper = s.chars().any(|c| c.is_ascii_uppercase());
     let lowered: String = s
@@ -189,5 +279,34 @@ mod tests {
         assert_ne!(b, c);
         // Deterministic across calls
         assert_eq!(a, sanitize_segment("AgentA"));
+    }
+
+    #[test]
+    fn provision_and_cleanup_removes_worktree_and_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.email", "test@lattice.local"]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.name", "Lattice Test"]).current_dir(&repo).status().unwrap().success());
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&repo).status().unwrap().success());
+
+        let wt = provision_worktree(&data, &repo, "run_test_cleanup", "coder-backend").unwrap();
+        assert!(wt.is_git_worktree);
+        assert!(wt.path.exists());
+        fs::create_dir_all(data.join("runs").join("run_test_cleanup")).unwrap();
+
+        cleanup_run_worktrees(&data, "run_test_cleanup");
+        assert!(!data.join("worktrees").join("run_test_cleanup").exists());
+        assert!(!data.join("runs").join("run_test_cleanup").exists());
+
+        let branches = Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "branch", "--list", "lattice/run_test_cleanup/*"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
     }
 }

@@ -117,15 +117,33 @@ export function evaluateHarnessStatus({
 
 	// OpenCode rules (Herdr opencode.toml + live OpenCode 2.x UI)
 	if (prog === 'opencode') {
+		const bottom14 = tailNonEmpty(screenLines, 14).join('\n')
+		const atRestFooter = /ctrl\+p\s+commands/i.test(bottom4Text(allNonEmpty))
+		const activeWorkingHint =
+			/(?:press\s+)?(?:esc|ctrl\+c)\s+(?:again\s+)?to\s+interrupt/i.test(bottom8) ||
+			/\besc\s+interrupt\b/i.test(bottom8)
 		if (
 			/△\s*Permission required/i.test(recentText) ||
+			(!atRestFooter &&
+				!activeWorkingHint &&
+				(/\bPermission required\b/i.test(bottom14) ||
+					(/\bAllow once\b/i.test(bottom14) && /\b(?:Allow always|Reject)\b/i.test(bottom14)))) ||
 			(/esc\s+dismiss/i.test(bottom12) &&
 				/enter\s+(?:confirm|submit|toggle)/i.test(bottom12) &&
 				/(?:↑↓|select|⇆\s*tab)/i.test(bottom12))
 		) {
 			return { state: 'blocked', kind: 'permission', message: 'Permission required' }
 		}
-		const bottom14 = tailNonEmpty(screenLines, 14).join('\n')
+		// Interactive OpenCode 2.6+ Question tool prompt (`→ Asked 1 question` / `Questions` / `Type your own answer`)
+		if (
+			!atRestFooter &&
+			!activeWorkingHint &&
+			(/\bType your own answer\b/i.test(bottom14) ||
+				(/^\s*┃?\s*Questions\s*$/m.test(bottom14) && /\b1\.\s+\S/.test(bottom14)) ||
+				(/→\s*Asked\s+\d+\s+question/i.test(bottom14) && /\b1\.\s+\S/.test(bottom14)))
+		) {
+			return { state: 'blocked', kind: 'question', message: 'Waiting for answer' }
+		}
 		if (
 			/(?:press\s+)?(?:esc|ctrl\+c)\s+(?:again\s+)?to\s+interrupt/i.test(bottom14) ||
 			/\besc\s+interrupt\b/i.test(bottom14) ||
@@ -141,7 +159,7 @@ export function evaluateHarnessStatus({
 			return { state: 'working', message: '' }
 		}
 		// OpenCode at rest shows `ctrl+p commands` footer and no interrupt hint
-		if (/ctrl\+p\s+commands/i.test(bottom4Text(allNonEmpty))) {
+		if (atRestFooter) {
 			return { state: 'idle', visibleIdle: true, message: '' }
 		}
 		return { state: 'idle', visibleIdle: false, message: '' }
