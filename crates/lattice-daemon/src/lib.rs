@@ -1237,12 +1237,15 @@ impl RunningDaemon {
                     }
                     _ = reap_interval.tick() => {
                         let _ = reaper_state.pty.reap_dead_seats();
-                        // Verify no live `run_*` seat PTY lingers after its seat or run finished
+                        // Verify no live `run_*` / `ctrl_*` seat PTY lingers after its seat or run finished
                         let live_run_ptys: Vec<String> = reaper_state
                             .pty
                             .real_pty_seat_ids()
                             .into_iter()
-                            .filter(|sid| sid.starts_with("run_") && !reaper_state.engine.is_seat_active(sid))
+                            .filter(|sid| {
+                                (sid.starts_with("run_") || sid.starts_with("ctrl_"))
+                                    && !reaper_state.engine.is_seat_active(sid)
+                            })
                             .collect();
                         if !live_run_ptys.is_empty() {
                             let stale_sids: Vec<String> = {
@@ -2495,6 +2498,12 @@ async fn dispatch(
         "pane.respawn",
         "session.pane.move",
         "session.focus",
+        "seat.spawn",
+        "seat.list",
+        "seat.status",
+        "seat.wait",
+        "seat.read",
+        "seat.stop",
         "dag.create",
         "dag.set",
         "dag.update",
@@ -4356,15 +4365,344 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
-        (ClientRole::Control, "seat.list") => {
-            let Some(run_id) = params.get("run_id").and_then(|v| v.as_str()) else {
-                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.run_id", None);
+        (ClientRole::Control, "seat.spawn") => {
+            let role_name = params
+                .get("role")
+                .or_else(|| params.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("worker")
+                .to_string();
+            let prompt = params
+                .get("prompt")
+                .or_else(|| params.get("task"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let parent_seat = params
+                .get("parent_seat")
+                .or_else(|| params.get("from_seat"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let harness = params
+                .get("harness")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let model = params
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let reasoning_effort = params
+                .get("reasoning_effort")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            // Default cwd to parent pane's cwd when available
+            let cwd = params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    let ps = parent_seat.as_deref()?;
+                    let doc = session::load_arc(&state.data_dir);
+                    doc.workspaces.iter().find_map(|w| {
+                        w.tabs.iter().find_map(|t| {
+                            t.panes.iter().find_map(|p| {
+                                p.seat_id.eq_ignore_ascii_case(ps).then(|| {
+                                    if !p.cwd.trim().is_empty() {
+                                        p.cwd.clone()
+                                    } else {
+                                        w.cwd.clone()
+                                    }
+                                })
+                            })
+                        })
+                    })
+                });
+            let workspace_mode = params
+                .get("workspace_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("shared")
+                .to_string();
+            let timeout_secs = params
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(600);
+            let wait = params
+                .get("wait")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let notify_parent = params
+                .get("notify_parent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let cb: Option<std::sync::Arc<dyn Fn(lattice_runtime::ControllerSeatRecord) + Send + Sync>> =
+                if notify_parent && parent_seat.is_some() {
+                    let st_clone = state.clone();
+                    Some(std::sync::Arc::new(move |rec: lattice_runtime::ControllerSeatRecord| {
+                        let Some(ref target_parent) = rec.parent_seat else {
+                            return;
+                        };
+                        let body = if rec.status == "completed" {
+                            let res_txt = rec.result_text.as_deref().unwrap_or("(no output)");
+                            format!(
+                                "[Seat Agent `{}` (`{}`) completed in {}ms]\n\n{}",
+                                rec.role,
+                                rec.seat_id,
+                                rec.latency_ms.unwrap_or(0),
+                                res_txt
+                            )
+                        } else {
+                            format!(
+                                "[Seat Agent `{}` (`{}`) ended with status `{}`: {}]",
+                                rec.role,
+                                rec.seat_id,
+                                rec.status,
+                                rec.error.as_deref().unwrap_or("unknown error")
+                            )
+                        };
+                        let lane_str = format!("seat:{}", rec.role);
+                        let subject_str = format!("Seat `{}` {}", rec.role, rec.status);
+                        let payload = json!({
+                            "text": body,
+                            "subject": subject_str,
+                            "kind": "seat_result",
+                            "seat_id": rec.seat_id,
+                            "run_id": rec.run_id,
+                            "role": rec.role,
+                            "status": rec.status,
+                            "latency_ms": rec.latency_ms,
+                            "_lane": lane_str,
+                            "_delivery_mode": "mailbox",
+                            "_no_reply_needed": true,
+                            "_reply_to_seat": rec.seat_id,
+                        });
+                        let input = AgentMessageEnqueueInput {
+                            from_seat: rec.seat_id.clone(),
+                            to_machine: None,
+                            to_target: target_parent.clone(),
+                            correlation_id: Some(rec.run_id.clone()),
+                            reply_to: Some(rec.seat_id.clone()),
+                            subject: Some(subject_str),
+                            priority: Some(10),
+                            max_attempts: Some(3),
+                            deliver_when_idle: false,
+                            wake_agent: true,
+                            delay_ms: None,
+                            ttl_ms: Some(86_400_000),
+                            idempotency_key: Some(format!("seat_done:{}", rec.seat_id)),
+                            text: body,
+                            payload,
+                        };
+                        if let Ok((msg, dedup)) = st_clone
+                            .concurrent_store
+                            .enqueue_agent_message_concurrent(&input, false)
+                            && !dedup
+                        {
+                            if let Ok(mut counts) = st_clone.pending_msg_counts.write() {
+                                let slug = lattice_storage::canonical_seat_slug(&msg.to_target);
+                                *counts.entry(slug).or_insert(0) += 1;
+                            }
+                            let _ = st_clone.mailbox_hub.notify_seat(&msg.to_target);
+                            st_clone.loop_supervisor.notify_queue_activity();
+                        }
+                    }))
+                } else {
+                    None
+                };
+
+            let req = lattice_runtime::ControllerSeatRequest {
+                role: role_name,
+                prompt,
+                parent_seat,
+                harness,
+                model,
+                reasoning_effort,
+                cwd,
+                workspace_mode,
+                timeout_secs,
+                wait,
+                notify_parent,
             };
+            match state.engine.spawn_controller_seat(req, cb).await {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "seat.status") => {
+            let target = params
+                .get("seat_id")
+                .or_else(|| params.get("target"))
+                .or_else(|| params.get("role"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if target.trim().is_empty() {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.seat_id", None);
+            }
+            if let Some(v) = state.engine.get_controller_seat_status(target) {
+                return jsonrpc_ok(id, v);
+            }
+            let res = { state.store.lock().unwrap().get_seat(target) };
+            match res {
+                Ok(mut seat) => {
+                    let sid = seat["seat_id"].as_str().unwrap_or(target).to_string();
+                    if let Some(obj) = seat.as_object_mut() {
+                        obj.insert("kind".to_string(), json!("seat"));
+                        obj.insert("pty_alive".to_string(), json!(state.pty.is_alive(&sid)));
+                        obj.insert("active".to_string(), json!(state.engine.is_seat_active(&sid)));
+                    }
+                    jsonrpc_ok(id, seat)
+                }
+                Err(StorageError::NotFound(msg)) => jsonrpc_err(id, ERR_NOT_FOUND, msg, None),
+                Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "seat.wait") => {
+            let mut ids: Vec<String> = Vec::new();
+            if let Some(one) = params
+                .get("seat_id")
+                .or_else(|| params.get("target"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(one.to_string());
+            }
+            if let Some(arr) = params.get("seat_ids").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        && !ids.iter().any(|x| x == s)
+                    {
+                        ids.push(s.to_string());
+                    }
+                }
+            }
+            if ids.is_empty() {
+                return jsonrpc_err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "seat.wait requires `seat_id` or non-empty `seat_ids`",
+                    None,
+                );
+            }
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120_000);
+            let wait_all = params
+                .get("wait_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let res = state
+                .engine
+                .wait_controller_seats(&ids, timeout_ms, wait_all)
+                .await;
+            jsonrpc_ok(id, res)
+        }
+        (ClientRole::Control, "seat.read") => {
+            let target = params
+                .get("seat_id")
+                .or_else(|| params.get("target"))
+                .or_else(|| params.get("role"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if target.trim().is_empty() {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.seat_id", None);
+            }
+            let lines = params
+                .get("lines")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120) as usize;
+            match state.engine.read_controller_seat(target, lines) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "seat.stop") => {
+            let target = params
+                .get("seat_id")
+                .or_else(|| params.get("target"))
+                .or_else(|| params.get("role"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if target.trim().is_empty() {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.seat_id", None);
+            }
+            let reason = params
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("stopped by controller");
+            match state.engine.stop_controller_seat(target, reason) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e.to_string(), None),
+            }
+        }
+        (ClientRole::Control, "seat.list") => {
+            let run_id_opt = params
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let parent_seat = params
+                .get("parent_seat")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let include_inactive = params
                 .get("include_inactive")
                 .or_else(|| params.get("all"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+
+            let Some(run_id) = run_id_opt else {
+                // No run_id specified: return ALL active (or historical) controller-spawned seats
+                // plus any live orchestrator bundle seats!
+                let mut seats = state
+                    .engine
+                    .list_controller_seats(parent_seat, include_inactive);
+                let mut seen: std::collections::HashSet<String> = seats
+                    .iter()
+                    .filter_map(|v| v["seat_id"].as_str().map(String::from))
+                    .collect();
+                if parent_seat.is_none() {
+                    for active in state.engine.active_seats_snapshot() {
+                        if seen.insert(active.seat_id.clone()) {
+                            seats.push(json!({
+                                "kind": "seat",
+                                "seat_id": active.seat_id,
+                                "run_id": active.run_id,
+                                "role": active.role,
+                                "parent_seat": active.parent_seat,
+                                "harness": active.harness,
+                                "current_harness": active.harness,
+                                "status": active.status,
+                                "worktree_path": active.worktree_path,
+                                "started_at_ms": active.started_at_ms,
+                                "active": true,
+                                "pty_alive": state.pty.is_alive(&active.seat_id),
+                            }));
+                        }
+                    }
+                }
+                let total = seats.len();
+                return jsonrpc_ok(
+                    id,
+                    json!({
+                        "ok": true,
+                        "seats": seats,
+                        "count": total,
+                    }),
+                );
+            };
             let res = { state.store.lock().unwrap().list_seats(run_id) };
             match res {
                 Ok(mut seats) => {
@@ -19368,6 +19706,289 @@ loops:
             json!(true),
             "session.pane.send_text submit:true MUST report submitted=true: {send_sub}"
         );
+
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pane_controller_spawns_waits_reads_stops_and_receives_inbox_from_seat_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let run_dir = dir.path().join("run");
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // 1. Create a Controller Pane Agent
+        let ws = cli
+            .call(
+                "session.workspace.open",
+                json!({ "name": "ctrl-ws", "cwd": dir.path() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["result"]["workspace_id"].as_str().unwrap().to_string();
+        let tab_id = ws["result"]["tab_id"].as_str().unwrap().to_string();
+        let ctrl_pane = cli
+            .call(
+                "session.pane.open",
+                json!({
+                    "workspace_id": ws_id,
+                    "tab_id": tab_id,
+                    "name": "lead-controller",
+                    "program": "/bin/sh",
+                    "cwd": dir.path()
+                }),
+            )
+            .await
+            .unwrap();
+        let ctrl_seat = ctrl_pane["result"]["seat_id"].as_str().unwrap().to_string();
+
+        // 2. Verify MCP initialize returns clear Pane vs Seat vs Messaging instructions
+        let init_resp = mcp_http::handle_mcp_jsonrpc_for_test(
+            &daemon.state,
+            "team",
+            Some(&ctrl_seat),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .await;
+        let instr = init_resp["result"]["instructions"].as_str().unwrap_or("");
+        assert!(
+            instr.contains("PANE AGENTS") && instr.contains("SEAT AGENTS") && instr.contains("MESSAGING"),
+            "MCP initialize must explain Pane vs Seat vs Messaging: {init_resp}"
+        );
+
+        // 3. Verify `team` MCP exposes all 6 controller `seat_*` tools and `list_teammates` tags panes as `kind: "pane"`
+        let tools_resp = mcp_http::handle_mcp_jsonrpc_for_test(
+            &daemon.state,
+            "team",
+            Some(&ctrl_seat),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        let tool_names: Vec<&str> = tools_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for required in [
+            "seat_spawn",
+            "seat_list",
+            "seat_status",
+            "seat_wait",
+            "seat_read",
+            "seat_stop",
+            "pane_read",
+            "send_message",
+            "list_teammates",
+        ] {
+            assert!(
+                tool_names.contains(&required),
+                "missing expected MCP tool '{required}' in team mode: {tool_names:?}"
+            );
+        }
+
+        let teammates_resp = mcp_http::handle_mcp_jsonrpc_for_test(
+            &daemon.state,
+            "team",
+            Some(&ctrl_seat),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "list_teammates", "arguments": { "include_self": true } } }),
+        )
+        .await;
+        let teammates_val: Value =
+            serde_json::from_str(teammates_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            teammates_val["self"]["kind"].as_str(),
+            Some("pane"),
+            "pane agents must be explicitly tagged kind='pane': {teammates_val}"
+        );
+
+        // 4. Controller Pane fans out 2 parallel headless Seat Agents via `seat_spawn` (mock harness)
+        let sp1 = mcp_http::handle_mcp_jsonrpc_for_test(
+            &daemon.state,
+            "team",
+            Some(&ctrl_seat),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "seat_spawn",
+                    "arguments": {
+                        "role": "researcher",
+                        "prompt": "Audit architecture and report findings",
+                        "harness": "mock",
+                        "cwd": dir.path().display().to_string(),
+                        "wait": false,
+                        "notify_parent": true
+                    }
+                }
+            }),
+        )
+        .await;
+        let sp1_val: Value =
+            serde_json::from_str(sp1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let seat1_id = sp1_val["seat_id"].as_str().unwrap().to_string();
+        assert!(seat1_id.starts_with("ctrl_") && seat1_id.ends_with(":researcher"));
+        assert_eq!(sp1_val["kind"], "seat");
+        assert_eq!(sp1_val["parent_seat"].as_str(), Some(ctrl_seat.as_str()));
+
+        let sp2 = mcp_http::handle_mcp_jsonrpc_for_test(
+            &daemon.state,
+            "team",
+            Some(&ctrl_seat),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "seat_spawn",
+                    "arguments": {
+                        "role": "reviewer",
+                        "prompt": "Review security invariants",
+                        "harness": "mock",
+                        "cwd": dir.path().display().to_string(),
+                        "wait": false,
+                        "notify_parent": true
+                    }
+                }
+            }),
+        )
+        .await;
+        let sp2_val: Value =
+            serde_json::from_str(sp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let seat2_id = sp2_val["seat_id"].as_str().unwrap().to_string();
+        assert!(seat2_id.starts_with("ctrl_") && seat2_id.ends_with(":reviewer"));
+
+        // 5. Event-driven `seat_wait` collects BOTH seats cleanly!
+        let wait_resp = mcp_http::handle_mcp_jsonrpc_for_test(
+            &daemon.state,
+            "team",
+            Some(&ctrl_seat),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "seat_wait",
+                    "arguments": {
+                        "seat_ids": [seat1_id, seat2_id],
+                        "wait_all": true,
+                        "timeout_ms": 15000
+                    }
+                }
+            }),
+        )
+        .await;
+        let wait_val: Value =
+            serde_json::from_str(wait_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(wait_val["ok"], json!(true), "seat_wait failed: {wait_val}");
+        assert_eq!(wait_val["completed_count"], json!(2));
+        for s in wait_val["seats"].as_array().unwrap() {
+            assert_eq!(s["status"], "completed", "seat should be completed: {s}");
+            assert_eq!(s["active"], false, "completed seat must auto-shutdown: {s}");
+            assert_eq!(s["pty_alive"], false, "completed seat PTY must be killed: {s}");
+            assert!(
+                s["result"].as_str().is_some_and(|r| !r.is_empty()),
+                "completed seat must carry result text: {s}"
+            );
+        }
+
+        // 6. Active `seat_list` immediately returns 0 lingering seats, while `include_inactive: true` preserves history
+        let active_list = cli.call("seat.list", json!({})).await.unwrap();
+        assert_eq!(
+            active_list["result"]["seats"].as_array().unwrap().len(),
+            0,
+            "completed controller seats must immediately unreference from active seat.list: {active_list}"
+        );
+        let hist_list = cli
+            .call(
+                "seat.list",
+                json!({ "parent_seat": ctrl_seat, "include_inactive": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hist_list["result"]["seats"].as_array().unwrap().len(), 2);
+
+        // 7. `seat_read` still reads persisted final result & transcripts after auto-shutdown
+        let read1 = mcp_http::handle_mcp_jsonrpc_for_test(
+            &daemon.state,
+            "team",
+            Some(&ctrl_seat),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "seat_read", "arguments": { "seat_id": seat1_id } }
+            }),
+        )
+        .await;
+        let read1_val: Value =
+            serde_json::from_str(read1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(read1_val["ok"], json!(true));
+        assert!(read1_val["result"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // 8. Controller Pane's inbox AUTOMATICALLY received structured completion messages from BOTH seats!
+        let inbox_resp = mcp_http::handle_mcp_jsonrpc_for_test(
+            &daemon.state,
+            "team",
+            Some(&ctrl_seat),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "check_inbox", "arguments": { "as_seat": ctrl_seat } }
+            }),
+        )
+        .await;
+        let inbox_val: Value =
+            serde_json::from_str(inbox_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let msgs = inbox_val["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs.len(),
+            2,
+            "controller pane inbox must auto-receive both seat completion reports: {inbox_val}"
+        );
+        let lanes: Vec<&str> = msgs.iter().filter_map(|m| m["lane"].as_str()).collect();
+        assert!(lanes.contains(&"seat:researcher"), "missing seat:researcher lane: {lanes:?}");
+        assert!(lanes.contains(&"seat:reviewer"), "missing seat:reviewer lane: {lanes:?}");
+
+        // 9. Synchronous `seat_spawn(wait=true)` works in 1 call too!
+        let sync_sp = mcp_http::handle_mcp_jsonrpc_for_test(
+            &daemon.state,
+            "team",
+            Some(&ctrl_seat),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "seat_spawn",
+                    "arguments": {
+                        "role": "sync-check",
+                        "prompt": "Quick sync check",
+                        "harness": "mock",
+                        "cwd": dir.path().display().to_string(),
+                        "wait": true,
+                        "notify_parent": false
+                    }
+                }
+            }),
+        )
+        .await;
+        let sync_val: Value =
+            serde_json::from_str(sync_sp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(sync_val["ok"], json!(true), "sync seat_spawn failed: {sync_val}");
+        assert_eq!(sync_val["waited"], json!(true));
+        assert_eq!(sync_val["status"], "completed");
 
         drop(cli);
         daemon.shutdown().await;

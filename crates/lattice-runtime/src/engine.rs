@@ -45,6 +45,87 @@ pub struct ActiveBundleSeat {
     pub status: String,
     pub worktree_path: Option<String>,
     pub started_at_ms: i64,
+    pub parent_seat: Option<String>,
+}
+
+/// Request to spawn a headless background Seat Agent on behalf of a Controller Pane
+/// (or another controller agent), giving pane agents the same background worker capability
+/// as the Orchestrator without opening visible terminal tabs.
+#[derive(Debug, Clone)]
+pub struct ControllerSeatRequest {
+    pub role: String,
+    pub prompt: String,
+    pub parent_seat: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub cwd: Option<String>,
+    pub workspace_mode: String,
+    pub timeout_secs: u64,
+    pub wait: bool,
+    pub notify_parent: bool,
+}
+
+/// Persisted-in-memory status & outcome record for a controller-spawned Seat Agent.
+/// Remains queryable via `seat.status` / `seat.wait` / `seat.read` even after the seat's
+/// background process has been immediately shut down & unreferenced from active seats.
+#[derive(Debug, Clone)]
+pub struct ControllerSeatRecord {
+    pub seat_id: String,
+    pub run_id: String,
+    pub role: String,
+    pub parent_seat: Option<String>,
+    pub harness: String,
+    pub model: Option<String>,
+    pub cwd: String,
+    pub workspace_mode: String,
+    pub worktree_path: Option<String>,
+    pub status: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub latency_ms: Option<u64>,
+    pub result_text: Option<String>,
+    pub error: Option<String>,
+    pub notify_parent: bool,
+}
+
+impl ControllerSeatRecord {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "completed" | "failed" | "cancelled" | "timed_out"
+        )
+    }
+
+    pub fn to_json(&self, pty_alive: bool, active: bool) -> Value {
+        let elapsed_ms = self
+            .finished_at_ms
+            .unwrap_or_else(now_epoch_ms)
+            .saturating_sub(self.started_at_ms)
+            .max(0);
+        json!({
+            "kind": "seat",
+            "seat_id": self.seat_id,
+            "run_id": self.run_id,
+            "role": self.role,
+            "parent_seat": self.parent_seat,
+            "harness": self.harness,
+            "current_harness": self.harness,
+            "model": self.model,
+            "cwd": self.cwd,
+            "workspace_mode": self.workspace_mode,
+            "worktree_path": self.worktree_path,
+            "status": self.status,
+            "active": active,
+            "pty_alive": pty_alive,
+            "started_at_ms": self.started_at_ms,
+            "finished_at_ms": self.finished_at_ms,
+            "elapsed_ms": elapsed_ms,
+            "latency_ms": self.latency_ms,
+            "result": self.result_text,
+            "error": self.error,
+        })
+    }
 }
 
 impl ActiveBundleSeat {
@@ -88,6 +169,8 @@ pub struct ExecutionEngine {
     interactive_waiters: Arc<Mutex<HashMap<(String, String), oneshot::Sender<Option<String>>>>>,
     run_overrides: Arc<Mutex<HashMap<String, Option<String>>>>,
     active_seats: Arc<RwLock<HashMap<String, ActiveBundleSeat>>>,
+    controller_seats: Arc<RwLock<HashMap<String, ControllerSeatRecord>>>,
+    controller_seat_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ExecutionEngine {
@@ -118,6 +201,8 @@ impl ExecutionEngine {
             interactive_waiters: Arc::new(Mutex::new(HashMap::new())),
             run_overrides: Arc::new(Mutex::new(HashMap::new())),
             active_seats: Arc::new(RwLock::new(HashMap::new())),
+            controller_seats: Arc::new(RwLock::new(HashMap::new())),
+            controller_seat_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -131,6 +216,27 @@ impl ExecutionEngine {
         status: &str,
         worktree_path: Option<String>,
     ) {
+        self.register_active_seat_with_parent(
+            run_id,
+            seat_id,
+            role,
+            harness,
+            status,
+            worktree_path,
+            None,
+        );
+    }
+
+    pub fn register_active_seat_with_parent(
+        &self,
+        run_id: &str,
+        seat_id: &str,
+        role: &str,
+        harness: &str,
+        status: &str,
+        worktree_path: Option<String>,
+        parent_seat: Option<String>,
+    ) {
         if let Ok(mut map) = self.active_seats.write() {
             map.insert(
                 seat_id.to_string(),
@@ -142,6 +248,7 @@ impl ExecutionEngine {
                     status: status.to_string(),
                     worktree_path,
                     started_at_ms: now_epoch_ms(),
+                    parent_seat,
                 },
             );
         }
@@ -213,7 +320,7 @@ impl ExecutionEngine {
         // 2. Same-run exact seat-key suffix preference (e.g. `coder-backend` vs `coder-tui`), then role
         let caller_run = caller_seat
             .and_then(|cs| cs.split_once(':'))
-            .filter(|(prefix, _)| prefix.starts_with("run_"))
+            .filter(|(prefix, _)| prefix.starts_with("run_") || prefix.starts_with("ctrl_"))
             .map(|(prefix, _)| prefix);
         if let Some(crun) = caller_run {
             let full_candidate = format!("{crun}:{trimmed}");
@@ -258,6 +365,634 @@ impl ExecutionEngine {
     pub fn with_runtime_dir(mut self, runtime_dir: PathBuf) -> Self {
         self.runtime_dir = Some(runtime_dir);
         self
+    }
+
+    /// Spawn a headless, task-scoped background Seat Agent on behalf of a Controller Pane
+    /// (giving pane agents the same background worker capability as the Orchestrator).
+    /// Automatically shuts down and unreferences the seat immediately on completion/failure/timeout.
+    pub async fn spawn_controller_seat(
+        &self,
+        req: ControllerSeatRequest,
+        on_complete: Option<Arc<dyn Fn(ControllerSeatRecord) + Send + Sync>>,
+    ) -> Result<Value, RuntimeError> {
+        let prompt = req.prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err(RuntimeError::Execution(
+                "seat.spawn requires a non-empty `prompt` describing the seat agent's task"
+                    .to_string(),
+            ));
+        }
+
+        let role_raw = req.role.trim();
+        let role_slug: String = if role_raw.is_empty() {
+            "worker".to_string()
+        } else {
+            role_raw
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>()
+                .trim_matches('-')
+                .chars()
+                .take(32)
+                .collect()
+        };
+        let role = if role_slug.is_empty() {
+            "worker".to_string()
+        } else {
+            role_slug
+        };
+
+        let harness = req
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(lattice_adapters::default_installed_orchestrator_harness);
+
+        let short_id = &Uuid::now_v7().simple().to_string()[..8];
+        let run_id = format!("ctrl_{short_id}");
+        let seat_id = format!("{run_id}:{role}");
+        let seat_token = format!("st_{}", Uuid::now_v7().simple());
+
+        let base_cwd = req
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        let workspace_mode = match req.workspace_mode.trim().to_ascii_lowercase().as_str() {
+            "isolated_worktree" | "worktree" => "isolated_worktree".to_string(),
+            "read_only" | "shared_read_only" => "shared_read_only".to_string(),
+            _ => "shared".to_string(),
+        };
+
+        // Optional isolated git worktree when requested inside a git repo
+        let mut effective_cwd = base_cwd.clone();
+        let mut worktree_path_opt: Option<String> = None;
+        let data_dir = { self.store.lock().unwrap().data_dir().to_path_buf() };
+        let artifacts_dir = data_dir.join("runs").join(&run_id).join("artifacts");
+        let _ = fs::create_dir_all(&artifacts_dir);
+
+        if workspace_mode == "isolated_worktree" {
+            let wt_dir = data_dir.join("runs").join(&run_id).join("worktrees").join(&role);
+            let branch = format!("lattice/ctrl_{short_id}_{role}");
+            if let Some(parent) = wt_dir.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let out = std::process::Command::new("git")
+                .args(["worktree", "add", "-b", &branch])
+                .arg(&wt_dir)
+                .arg("HEAD")
+                .current_dir(&base_cwd)
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+                && wt_dir.exists()
+            {
+                worktree_path_opt = Some(wt_dir.display().to_string());
+                effective_cwd = wt_dir;
+            }
+        }
+
+        let cwd_str = effective_cwd.display().to_string();
+        let resolved_harness = { self.store.lock().unwrap().resolve_harness(&harness).ok() };
+        let instance_id = {
+            let mut st = self.store.lock().unwrap();
+            let _ = st.ensure_delegate_seat(&run_id, &seat_id, &role, &harness, Some(&cwd_str));
+            st.register_agent_instance(&seat_id, &harness, &seat_token)
+                .unwrap_or_else(|_| format!("inst_{}", Uuid::now_v7().simple()))
+        };
+
+        let started_at_ms = now_epoch_ms();
+        let rec = ControllerSeatRecord {
+            seat_id: seat_id.clone(),
+            run_id: run_id.clone(),
+            role: role.clone(),
+            parent_seat: req.parent_seat.clone(),
+            harness: harness.clone(),
+            model: req.model.clone(),
+            cwd: cwd_str.clone(),
+            workspace_mode: workspace_mode.clone(),
+            worktree_path: worktree_path_opt.clone(),
+            status: "running".to_string(),
+            started_at_ms,
+            finished_at_ms: None,
+            latency_ms: None,
+            result_text: None,
+            error: None,
+            notify_parent: req.notify_parent,
+        };
+        if let Ok(mut map) = self.controller_seats.write() {
+            map.insert(seat_id.clone(), rec.clone());
+        }
+
+        self.register_active_seat_with_parent(
+            &run_id,
+            &seat_id,
+            &role,
+            &harness,
+            "running",
+            Some(cwd_str.clone()),
+            req.parent_seat.clone(),
+        );
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.active_cancels
+            .lock()
+            .unwrap()
+            .insert(run_id.clone(), cancel_tx);
+
+        let mut extra_env = HashMap::new();
+        extra_env.insert("LATTICE_RUN_ID".to_string(), run_id.clone());
+        extra_env.insert("LATTICE_SEAT_ID".to_string(), seat_id.clone());
+        extra_env.insert("LATTICE_SEAT_TOKEN".to_string(), seat_token.clone());
+        if let Some(ref ps) = req.parent_seat {
+            extra_env.insert("LATTICE_PARENT_SEAT".to_string(), ps.clone());
+        }
+        if let Some(ref rt) = self.runtime_dir {
+            extra_env.insert("LATTICE_RUNTIME_DIR".to_string(), rt.display().to_string());
+        }
+        if let Some(mcp_url) = build_seat_mcp_url(self.runtime_dir.as_deref(), &seat_id) {
+            extra_env.insert("LATTICE_MCP_URL".to_string(), mcp_url);
+        }
+
+        let parent_hint = req
+            .parent_seat
+            .as_deref()
+            .map(|p| format!("Controller parent seat: `{p}`. You can message your controller or teammates directly via Lattice MCP (`send_message` / `check_inbox` / `list_teammates`).\n"))
+            .unwrap_or_default();
+        let full_prompt = format!(
+            "[Lattice Background Seat Agent: role=`{role}`, seat_id=`{seat_id}`]\n\
+             {parent_hint}\
+             Complete the task below concisely and return a clear, evidence-backed final answer (your process auto-shuts down cleanly once you finish).\n\n\
+             {prompt}"
+        );
+
+        let timeout_secs = req.timeout_secs.clamp(5, 3600);
+        let inv = AdapterInvocation {
+            run_id: run_id.clone(),
+            step_id: format!("ctrl.{role}"),
+            role: role.clone(),
+            seat_id: seat_id.clone(),
+            instance_id: instance_id.clone(),
+            harness: harness.clone(),
+            model: req.model.clone(),
+            reasoning_effort: req.reasoning_effort.clone(),
+            prompt: full_prompt,
+            cwd: effective_cwd,
+            artifacts_dir,
+            workspace_mode: workspace_mode.clone(),
+            resume_session_id: None,
+            previous_cumulative_tokens: None,
+            attempt_index: 1,
+            extra_env,
+            is_orchestrator: false,
+            activity: Some(self.activity.clone()),
+            resolved_harness,
+            sandbox: None,
+        };
+
+        let eng = self.clone();
+        let seat_id_bg = seat_id.clone();
+        let run_id_bg = run_id.clone();
+        let role_bg = role.clone();
+        let instance_id_bg = instance_id.clone();
+        let wait_sync = req.wait;
+
+        tokio::spawn(async move {
+            let turn_outcome = tokio::select! {
+                res = run_adapter_turn(&inv, &eng.pty) => Ok(res),
+                _ = cancel_rx.changed() => Err("cancelled"),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => Err("timed_out"),
+            };
+
+            let (terminal_status, result_text, err_msg, latency_ms, native_sid) = match turn_outcome
+            {
+                Ok(Ok(turn)) => (
+                    "completed".to_string(),
+                    Some(turn.assistant_text),
+                    None,
+                    Some(turn.metrics.latency_ms),
+                    turn.native_session_id,
+                ),
+                Ok(Err(e)) => (
+                    "failed".to_string(),
+                    None,
+                    Some(e.to_string()),
+                    None,
+                    None,
+                ),
+                Err("cancelled") => (
+                    "cancelled".to_string(),
+                    None,
+                    Some("stopped by controller".to_string()),
+                    None,
+                    None,
+                ),
+                Err(_) => (
+                    "timed_out".to_string(),
+                    None,
+                    Some(format!("seat timed out after {timeout_secs}s")),
+                    None,
+                    None,
+                ),
+            };
+
+            {
+                let mut st = eng.store.lock().unwrap();
+                let inst_state = if terminal_status == "completed" {
+                    "exited"
+                } else {
+                    "crashed"
+                };
+                let _ = st.update_instance_session(
+                    &instance_id_bg,
+                    native_sid.as_deref(),
+                    inst_state,
+                );
+                let transcript_body = result_text
+                    .as_deref()
+                    .or(err_msg.as_deref())
+                    .unwrap_or("");
+                let _ = st.append_transcript(
+                    &run_id_bg,
+                    &seat_id_bg,
+                    Some(&instance_id_bg),
+                    "assistant",
+                    transcript_body,
+                    &json!({
+                        "record_kind": "controller_seat_result",
+                        "role": role_bg,
+                        "status": terminal_status,
+                        "latency_ms": latency_ms,
+                    }),
+                );
+            }
+
+            // Immediately shut down background process & unreference from active_seats!
+            eng.shutdown_seat(&run_id_bg, &seat_id_bg, &terminal_status);
+            eng.active_cancels.lock().unwrap().remove(&run_id_bg);
+
+            let finished_at_ms = now_epoch_ms();
+            let final_rec = {
+                let mut map = eng.controller_seats.write().unwrap();
+                if let Some(entry) = map.get_mut(&seat_id_bg) {
+                    entry.status = terminal_status.clone();
+                    entry.finished_at_ms = Some(finished_at_ms);
+                    entry.latency_ms = latency_ms.or_else(|| {
+                        Some(finished_at_ms.saturating_sub(entry.started_at_ms).max(0) as u64)
+                    });
+                    entry.result_text = result_text;
+                    entry.error = err_msg;
+                }
+                let snap = map.get(&seat_id_bg).cloned();
+                // Keep completed seat history bounded to 256 entries
+                if map.len() > 256 {
+                    let mut terminal_keys: Vec<(i64, String)> = map
+                        .values()
+                        .filter(|r| r.is_terminal())
+                        .map(|r| (r.finished_at_ms.unwrap_or(r.started_at_ms), r.seat_id.clone()))
+                        .collect();
+                    terminal_keys.sort_by_key(|(ts, _)| *ts);
+                    let drop_n = map.len().saturating_sub(256);
+                    for (_, k) in terminal_keys.into_iter().take(drop_n) {
+                        map.remove(&k);
+                    }
+                }
+                snap
+            };
+
+            eng.controller_seat_notify.notify_waiters();
+            if let (Some(cb), Some(r)) = (on_complete, final_rec) {
+                cb(r);
+            }
+        });
+
+        if wait_sync {
+            let waited = self
+                .wait_controller_seats(&[seat_id.clone()], timeout_secs.saturating_mul(1000) + 2000, true)
+                .await;
+            if let Some(first) = waited["seats"].as_array().and_then(|a| a.first()) {
+                return Ok(json!({
+                    "ok": first["status"].as_str() == Some("completed"),
+                    "waited": true,
+                    "seat": first,
+                    "seat_id": seat_id,
+                    "run_id": run_id,
+                    "role": role,
+                    "status": first["status"],
+                    "result": first["result"],
+                    "error": first["error"],
+                    "elapsed_ms": first["elapsed_ms"],
+                }));
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "kind": "seat",
+            "seat_id": seat_id,
+            "run_id": run_id,
+            "role": role,
+            "parent_seat": req.parent_seat,
+            "harness": harness,
+            "model": req.model,
+            "cwd": cwd_str,
+            "workspace_mode": workspace_mode,
+            "worktree_path": worktree_path_opt,
+            "status": "running",
+            "message_target": seat_id,
+            "notify_parent": req.notify_parent,
+            "note": "Background seat agent spawned. It will auto-shutdown on completion and send its result to your inbox (or use seat_wait / seat_status / seat_read / seat_stop).",
+        }))
+    }
+
+    /// Resolve a controller seat ID by exact `seat_id`, `run_id`, or unique role suffix.
+    fn resolve_controller_seat_id(&self, query: &str) -> Option<String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let map = self.controller_seats.read().ok()?;
+        if map.contains_key(q) {
+            return Some(q.to_string());
+        }
+        if let Some(r) = map.values().find(|r| r.seat_id.eq_ignore_ascii_case(q) || r.run_id.eq_ignore_ascii_case(q)) {
+            return Some(r.seat_id.clone());
+        }
+        let mut by_role: Vec<&ControllerSeatRecord> = map
+            .values()
+            .filter(|r| r.role.eq_ignore_ascii_case(q))
+            .collect();
+        by_role.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        by_role.first().map(|r| r.seat_id.clone())
+    }
+
+    pub fn stop_controller_seat(&self, seat_query: &str, reason: &str) -> Result<Value, RuntimeError> {
+        let sid = self
+            .resolve_controller_seat_id(seat_query)
+            .or_else(|| {
+                self.resolve_active_seat(seat_query, None)
+                    .map(|s| s.seat_id)
+            })
+            .ok_or_else(|| RuntimeError::Execution(format!("seat '{seat_query}' not found")))?;
+
+        let run_id = sid
+            .split_once(':')
+            .map(|(r, _)| r.to_string())
+            .unwrap_or_else(|| sid.clone());
+
+        if let Some(tx) = self.active_cancels.lock().unwrap().remove(&run_id) {
+            let _ = tx.send(true);
+        }
+        self.shutdown_seat(&run_id, &sid, "cancelled");
+
+        let mut prev_status = "running".to_string();
+        if let Ok(mut map) = self.controller_seats.write()
+            && let Some(rec) = map.get_mut(&sid)
+        {
+            prev_status = rec.status.clone();
+            if !rec.is_terminal() {
+                rec.status = "cancelled".to_string();
+                rec.finished_at_ms = Some(now_epoch_ms());
+                rec.error = Some(if reason.trim().is_empty() {
+                    "stopped by controller".to_string()
+                } else {
+                    reason.trim().to_string()
+                });
+            }
+        }
+        self.controller_seat_notify.notify_waiters();
+
+        Ok(json!({
+            "ok": true,
+            "seat_id": sid,
+            "run_id": run_id,
+            "previous_status": prev_status,
+            "status": "cancelled",
+            "pty_alive": false,
+            "active": false,
+        }))
+    }
+
+    pub fn get_controller_seat_status(&self, seat_query: &str) -> Option<Value> {
+        let sid = self.resolve_controller_seat_id(seat_query)?;
+        let rec = self.controller_seats.read().ok()?.get(&sid)?.clone();
+        let pty_alive = self.pty.is_alive(&sid);
+        let active = self.is_seat_active(&sid);
+        let mut val = rec.to_json(pty_alive, active);
+        if active
+            && let Ok((snap, _)) = self.pty.snapshot(&sid)
+        {
+            let tail: Vec<String> = snap
+                .grid
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|c| c.text.as_str())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .filter(|l| !l.is_empty())
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("live_tail".to_string(), json!(tail));
+            }
+        }
+        Some(val)
+    }
+
+    pub fn list_controller_seats(&self, parent_seat: Option<&str>, include_inactive: bool) -> Vec<Value> {
+        let Ok(map) = self.controller_seats.read() else {
+            return Vec::new();
+        };
+        let mut items: Vec<&ControllerSeatRecord> = map
+            .values()
+            .filter(|r| {
+                if let Some(ps) = parent_seat
+                    && !ps.trim().is_empty()
+                    && !r
+                        .parent_seat
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(ps.trim()))
+                {
+                    return false;
+                }
+                include_inactive || !r.is_terminal()
+            })
+            .collect();
+        items.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        items
+            .into_iter()
+            .map(|r| {
+                r.to_json(
+                    self.pty.is_alive(&r.seat_id),
+                    self.is_seat_active(&r.seat_id),
+                )
+            })
+            .collect()
+    }
+
+    pub async fn wait_controller_seats(
+        &self,
+        seat_queries: &[String],
+        timeout_ms: u64,
+        wait_all: bool,
+    ) -> Value {
+        let resolved: Vec<String> = seat_queries
+            .iter()
+            .map(|q| self.resolve_controller_seat_id(q).unwrap_or_else(|| q.clone()))
+            .collect();
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.clamp(50, 3_600_000));
+        let mut timed_out = false;
+
+        loop {
+            let mut snapshots = Vec::with_capacity(resolved.len());
+            let mut done_count = 0usize;
+            {
+                let map = self.controller_seats.read().unwrap();
+                for sid in &resolved {
+                    if let Some(rec) = map.get(sid) {
+                        if rec.is_terminal() {
+                            done_count += 1;
+                        }
+                        snapshots.push(rec.to_json(
+                            self.pty.is_alive(sid),
+                            self.is_seat_active(sid),
+                        ));
+                    } else {
+                        done_count += 1;
+                        snapshots.push(json!({
+                            "seat_id": sid,
+                            "status": "not_found",
+                            "active": false,
+                            "pty_alive": false,
+                        }));
+                    }
+                }
+            }
+            let satisfied = if resolved.is_empty() {
+                true
+            } else if wait_all {
+                done_count == resolved.len()
+            } else {
+                done_count > 0
+            };
+            if satisfied || timed_out {
+                return json!({
+                    "ok": !timed_out,
+                    "timed_out": timed_out,
+                    "completed_count": done_count,
+                    "total": resolved.len(),
+                    "seats": snapshots,
+                });
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let _ = tokio::time::timeout(remaining, self.controller_seat_notify.notified()).await;
+            if tokio::time::Instant::now() >= deadline {
+                timed_out = true;
+            }
+        }
+    }
+
+    pub fn read_controller_seat(&self, seat_query: &str, lines: usize) -> Result<Value, RuntimeError> {
+        let sid = self
+            .resolve_controller_seat_id(seat_query)
+            .or_else(|| {
+                self.resolve_active_seat(seat_query, None)
+                    .map(|s| s.seat_id)
+            })
+            .unwrap_or_else(|| seat_query.trim().to_string());
+
+        let max_lines = lines.clamp(1, 2000);
+        let active = self.is_seat_active(&sid);
+        let pty_alive = self.pty.is_alive(&sid);
+
+        let mut live_lines: Vec<String> = Vec::new();
+        if pty_alive
+            && let Ok((snap, _)) = self.pty.snapshot(&sid)
+        {
+            let all: Vec<String> = snap
+                .grid
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|c| c.text.as_str())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect();
+            let start = all.len().saturating_sub(max_lines);
+            live_lines = all[start..].to_vec();
+        }
+
+        let ctrl_rec = self
+            .controller_seats
+            .read()
+            .ok()
+            .and_then(|m| m.get(&sid).cloned());
+        let transcripts = self
+            .store
+            .lock()
+            .unwrap()
+            .list_seat_transcripts(&sid)
+            .unwrap_or_default();
+
+        if ctrl_rec.is_none() && !pty_alive && transcripts.is_empty() {
+            return Err(RuntimeError::Execution(format!("seat '{seat_query}' not found")));
+        }
+
+        let status = ctrl_rec
+            .as_ref()
+            .map(|r| r.status.clone())
+            .unwrap_or_else(|| if active { "running".to_string() } else { "completed".to_string() });
+        let result_text = ctrl_rec
+            .as_ref()
+            .and_then(|r| r.result_text.clone())
+            .or_else(|| {
+                transcripts
+                    .last()
+                    .and_then(|t| t["content"].as_str().map(String::from))
+            });
+
+        Ok(json!({
+            "ok": true,
+            "kind": "seat",
+            "seat_id": sid,
+            "status": status,
+            "active": active,
+            "pty_alive": pty_alive,
+            "role": ctrl_rec.as_ref().map(|r| r.role.as_str()),
+            "parent_seat": ctrl_rec.as_ref().and_then(|r| r.parent_seat.as_deref()),
+            "harness": ctrl_rec.as_ref().map(|r| r.harness.as_str()),
+            "result": result_text,
+            "error": ctrl_rec.as_ref().and_then(|r| r.error.as_deref()),
+            "live_lines": live_lines,
+            "transcript_count": transcripts.len(),
+            "transcripts": transcripts,
+        }))
     }
 
     /// Builds a complete, self-contained context brief for a Bundle Coordinator Seat (`{run_id}:coordinator`),

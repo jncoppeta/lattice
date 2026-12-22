@@ -14,7 +14,7 @@ pub use api_adapter::{
     decode_protobuf_to_json, encode_protobuf_from_json, global_resilience_registry,
     invoke_api_adapter,
 };
-pub use engine::{ExecutionEngine, RuntimeError};
+pub use engine::{ControllerSeatRecord, ControllerSeatRequest, ExecutionEngine, RuntimeError};
 pub use eval::{
     EvalError, EvalLoopStartRequest, EvalRunner, GuardrailDecision, GuardrailReport,
     LiveTraceEvalSnapshot, ParsedJudgeDecision, build_decision_judge_prompt,

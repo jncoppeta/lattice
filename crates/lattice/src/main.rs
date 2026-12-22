@@ -2240,9 +2240,88 @@ enum DevicesAction {
 
 #[derive(Subcommand)]
 enum SeatAction {
-    /// List Seats belonging to a Bundle Run
-    List { run_id: String },
-    /// Show detailed status for a single Seat
+    /// Spawn a headless background Seat Agent (controller worker with auto-shutdown & inbox report)
+    Spawn {
+        /// Short role name (e.g. reviewer, security, test-writer, backend)
+        #[arg(long, default_value = "worker")]
+        role: String,
+        /// Full task prompt for the background Seat Agent
+        #[arg(long)]
+        prompt: String,
+        /// Optional coding harness (opencode, codex, claude, agy, grok, cursor-agent, mock)
+        #[arg(long)]
+        harness: Option<String>,
+        /// Optional model override
+        #[arg(long)]
+        model: Option<String>,
+        /// Working directory (defaults to caller pane or current dir)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Workspace mode: shared, isolated_worktree, or read_only
+        #[arg(long, default_value = "shared")]
+        workspace_mode: String,
+        /// Timeout in seconds before automatic kill (default 600)
+        #[arg(long, default_value_t = 600)]
+        timeout_secs: u64,
+        /// Block synchronously until the seat completes and print its result
+        #[arg(long)]
+        wait: bool,
+        /// Do not auto-send completion message to parent controller's inbox
+        #[arg(long)]
+        no_notify: bool,
+        /// Optional remote machine name/ID to spawn the seat on
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// List active (or historical) Seat Agents (controller-spawned and/or bundle run seats)
+    List {
+        /// Optional bundle or controller run ID (`run_...` / `ctrl_...`); omit to list all active seats
+        run_id: Option<String>,
+        /// Filter to seats spawned by a specific parent controller seat
+        #[arg(long)]
+        parent: Option<String>,
+        /// Include completed/failed/cancelled seats
+        #[arg(long)]
+        all: bool,
+        /// Optional remote machine name/ID
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Check status and result of a Seat Agent
+    Status {
+        seat_id: String,
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Event-driven wait for one or more Seat Agents to finish
+    Wait {
+        #[arg(required = true)]
+        seat_ids: Vec<String>,
+        /// Return as soon as the first seat completes instead of waiting for all
+        #[arg(long)]
+        any: bool,
+        #[arg(long, default_value_t = 120000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Read a Seat Agent's live output (while running) or final result & transcript (after shutdown)
+    Read {
+        seat_id: String,
+        #[arg(long, default_value_t = 120)]
+        lines: usize,
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Immediately cancel and shut down a running Seat Agent
+    Stop {
+        seat_id: String,
+        #[arg(long, default_value = "stopped by controller")]
+        reason: String,
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Show detailed storage record for a single Seat
     Get { seat_id: String },
     /// Show live tool-call activity for a Seat
     Activity { seat_id: String },
@@ -5934,30 +6013,36 @@ fn load_always_on_mcp_manifest(runtime_dir: &Path) -> Option<(String, String, u1
 
 const BUILTIN_LATTICE_SKILL_MD: &str = r#"---
 name: lattice
-description: Manage live Lattice Task DAGs, ultra-low-latency cross-agent messaging, non-disruptive pane read-back, file sync, queues, webhooks, and headless code execution via Lattice MCP tools or CLI.
+description: Manage live Lattice Task DAGs, Controller-spawned background Seat Agents, persistent terminal Pane Agents, ultra-low-latency 4-way messaging, file sync, queues, webhooks, and headless code execution via Lattice MCP tools or CLI.
 ---
-<!-- lattice-builtin-skill:v1 -->
+<!-- lattice-builtin-skill:v2 -->
 # Lattice Agent Operating Guide
 
-## 1. Identity & Multi-Agent Messaging (`team` MCP)
-- Call `whoami(name="<role>")` first. On shared MCP sessions (`multiplexed_session: true`), pass `as_seat: "<seat_id>"` on `send_message`, `check_inbox`, `inbox_peek`, `wait_for_message`, and `list_teammates` to pin your identity deterministically.
-- Use `list_teammates(compact=true)` (or `workspace_id="..."`) for compact rosters without duplicated arrays.
-- Use `inbox_peek` to inspect unread messages without acknowledging them, or `check_inbox(as_seat="...", mark_read=true)` to read & ack your own inbox.
-- Use `send_message(to="<name|seat|name@machine>", lane="<lane>", message="...")`, `reply_message`, or `broadcast_message`/`bubble` for multi-lane communication.
+## 1. Clear Mental Model: Pane Agents vs Seat Agents vs Messaging
+- **Pane Agents (`kind: "pane"`, tools: `pane_open`, `pane_run`, `pane_read`, `pane_close`, `pane_write_file`)**: Persistent, visible terminal tabs/splits for interactive shells, dev servers, or long-lived human-facing sessions.
+- **Seat Agents (`kind: "seat"`, tools: `seat_spawn`, `seat_list`, `seat_status`, `seat_wait`, `seat_read`, `seat_stop`)**: Headless, task-scoped background AI workers that ANY Pane Agent acting as a Controller can spin up in parallel (just like the Orchestrator, locally or remotely via `machine`, optionally with `workspace_mode: "isolated_worktree"`). Seat Agents wire Lattice MCP automatically, deliver their final result directly to your inbox on lane `seat:<role>`, and **auto-shutdown immediately on completion** (zero tab clutter, zero idle RAM leak).
+- **Unified 4-Way Messaging (`whoami`, `list_teammates`, `send_message`, `reply_message`, `broadcast_message`, `bubble`, `check_inbox`, `inbox_peek`, `wait_for_message`)**: Sub-ms structured bus across ALL Pane Agents and live Seat Agents (`Pane↔Pane`, `Pane↔Seat`, `Seat↔Seat`, local or `name@machine`). Never use `pane_run` or shell commands to message agents.
 
-## 2. Live Task DAGs (`dag_*` MCP & `lattice dag`)
+## 2. Acting as a Controller (Spawning & Supervising Seat Agents)
+- Fan out parallel background workers: `seat_spawn(role="reviewer", prompt="...", workspace_mode="isolated_worktree")` (or `machine="pop-os"` for remote offload; pass `wait=true` for a single synchronous call).
+- Collect results without polling: `seat_wait(seat_ids=[...], wait_all=true)` OR `wait_for_message(min_messages=N)` (results auto-arrive on `seat:<role>` lanes).
+- Inspect or stop: `seat_list(mine_only=true)`, `seat_status(seat_id="...")`, `seat_read(seat_id="...")`, `seat_stop(seat_id="...")`.
+- CLI equivalents: `lattice seat spawn --role <r> --prompt "..." [--wait] [--machine <m>]`, `lattice seat list`, `lattice seat status <id>`, `lattice seat wait <id...>`, `lattice seat read <id>`, `lattice seat stop <id>`.
+
+## 3. Identity & Multi-Agent Messaging (`team` MCP)
+- Call `whoami(name="<role>")` first. On shared MCP sessions (`multiplexed_session: true`), pass `as_seat: "<seat_id>"` on `send_message`, `check_inbox`, `inbox_peek`, `wait_for_message`, and `list_teammates`.
+- `list_teammates(compact=true)` returns live peers tagged explicitly with `kind: "pane" | "seat" | "orchestrator" | "virtual_mcp"` and `parent_seat`.
+
+## 4. Live Task DAGs (`dag_*` MCP & `lattice dag`)
+- NEVER print ASCII/Mermaid DAG diagrams instead of managing the live DAG.
 - `dag_create(name="...", nodes="spec:Spec,code:Code>spec,test:Test>code,ship:Ship>test")`
-- `dag_batch` accepts EITHER:
-  - Structured JSON array (recommended when notes include `,`, `=`, `@`): `[{"action":"run","node":"spec","result":"ok, 0 errs"},{"action":"run","node":"code","result":"green"}]`
-  - Shorthand string: `run:spec="spec locked, 0 errs",run:code=green` (verbs: `start`, `pass`, `done`, `run`/`complete` atomic start+done, `fail`, `skip`, `rework`, `pending`, `note`).
-  - Pass `dry_run: true` to validate & preview unlocked nodes without mutating.
+- `dag_batch` accepts a structured JSON array `[{"action":"run","node":"spec","result":"ok"}]` OR shorthand `run:spec="ok",run:code=green` (`dry_run: true` validates without mutating).
 - `dag_status`, `dag_list`, `dag_inspect`, `dag_export(format="mermaid"|"json")`, `dag_artifact_attach`, `dag_delete`.
 
-## 3. Non-Disruptive Pane Read-Back, Sync Execution & Mesh Tools
-- `pane_read(target="...", source="recent_unwrapped", logical_lines=true, strip_chrome=true)` reads 10,000-line scrollback or passive alt-screen history with ZERO scrolling and clean logical lines. Supports `query` + `context_lines` full-history search and `machine` cross-host targeting.
+## 5. Non-Disruptive Pane Read-Back, Sync Execution & Mesh Tools
+- `pane_read(target="...", source="recent_unwrapped", logical_lines=true, strip_chrome=true)` reads 10,000-line scrollback or passive alt-screen history with ZERO scrolling (supports `query` + `context_lines` and `machine`).
 - `pane_run(target="...", command="...", wait_ms=5000)` waits synchronously for command completion and returns `{ completed, exit_code, output, elapsed_ms }`.
-- `file_sync` / `pane_write_file` transfers UTF-8/base64 or `local_path` across machines with SHA-256 verification.
-- `code_exec` / `test_run`, `diff_review`, `service_probe` / `http_request`, `benchmark_run`, `webhook_*`, and `queue_*` are available natively on the orchestrator MCP endpoint (`?mode=orchestrator`).
+- `file_sync` / `pane_write_file`, `code_exec` / `test_run`, `diff_review`, `service_probe` / `http_request`, `benchmark_run`, `webhook_*`, and `queue_*` are available natively on the orchestrator MCP endpoint (`?mode=orchestrator`).
 "#;
 
 fn install_builtin_lattice_skill(home_dir: &Path) -> Vec<String> {
@@ -6511,6 +6596,80 @@ fn run_rust_mcp_stdio(
                     "no_reply_needed": { "type": "boolean", "description": "Set true on final closing acknowledgements so the teammate knows the thread is closed (prevents ping-pong loops)." }
                 },
                 "required": ["message"]
+            }
+        })),
+        ("seat_spawn", "seat.spawn", false, true, json!({
+            "name": "seat_spawn",
+            "description": "[SEAT AGENT] Spin up a headless background SEAT AGENT (like the Orchestrator does) to run a scoped task in parallel without opening a visible terminal tab. Auto-notifies your inbox when done and shuts down immediately on completion.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "role": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "model": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "workspace_mode": { "type": "string", "enum": ["shared", "isolated_worktree", "read_only"] },
+                    "timeout_secs": { "type": "integer" },
+                    "wait": { "type": "boolean" },
+                    "notify_parent": { "type": "boolean" },
+                    "machine": { "type": "string" }
+                },
+                "required": ["role", "prompt"]
+            }
+        })),
+        ("seat_list", "seat.list", true, true, json!({
+            "name": "seat_list",
+            "description": "[SEAT AGENT] List live (or historical with include_inactive=true) background SEAT AGENTS.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "parent_seat": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "include_inactive": { "type": "boolean" },
+                    "machine": { "type": "string" }
+                }
+            }
+        })),
+        ("seat_status", "seat.status", true, true, json!({
+            "name": "seat_status",
+            "description": "[SEAT AGENT] Inspect one background SEAT AGENT's live status, tail preview, or final result/error.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "seat_id": { "type": "string" }, "machine": { "type": "string" } },
+                "required": ["seat_id"]
+            }
+        })),
+        ("seat_wait", "seat.wait", true, true, json!({
+            "name": "seat_wait",
+            "description": "[SEAT AGENT] Event-driven wait for one or more SEAT AGENTs to finish.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seat_id": { "type": "string" },
+                    "seat_ids": { "type": "array", "items": { "type": "string" } },
+                    "wait_all": { "type": "boolean" },
+                    "timeout_ms": { "type": "integer" },
+                    "machine": { "type": "string" }
+                }
+            }
+        })),
+        ("seat_read", "seat.read", true, true, json!({
+            "name": "seat_read",
+            "description": "[SEAT AGENT] Read a SEAT AGENT's live terminal output or persisted final result & transcript.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "seat_id": { "type": "string" }, "lines": { "type": "integer" }, "machine": { "type": "string" } },
+                "required": ["seat_id"]
+            }
+        })),
+        ("seat_stop", "seat.stop", false, true, json!({
+            "name": "seat_stop",
+            "description": "[SEAT AGENT] Immediately cancel and shut down a running background SEAT AGENT.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "seat_id": { "type": "string" }, "reason": { "type": "string" }, "machine": { "type": "string" } },
+                "required": ["seat_id"]
             }
         })),
     ];
@@ -11560,9 +11719,116 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
         Commands::Seat { action } => {
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {
-                SeatAction::List { run_id } => {
+                SeatAction::Spawn {
+                    role,
+                    prompt,
+                    harness,
+                    model,
+                    cwd,
+                    workspace_mode,
+                    timeout_secs,
+                    wait,
+                    no_notify,
+                    machine,
+                } => {
+                    let parent_seat = std::env::var("LATTICE_SEAT_ID")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+                    let eff_cwd = cwd
+                        .map(|p| p.display().to_string())
+                        .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()));
+                    let rpc_timeout = if wait {
+                        std::time::Duration::from_secs(timeout_secs.saturating_add(15))
+                    } else {
+                        std::time::Duration::from_secs(30)
+                    };
                     client
-                        .call("seat.list", json!({ "run_id": run_id, "include_inactive": true }))
+                        .call_with_timeout(
+                            "seat.spawn",
+                            json!({
+                                "role": role,
+                                "prompt": prompt,
+                                "parent_seat": parent_seat,
+                                "harness": harness,
+                                "model": model,
+                                "cwd": eff_cwd,
+                                "workspace_mode": workspace_mode,
+                                "timeout_secs": timeout_secs,
+                                "wait": wait,
+                                "notify_parent": !no_notify,
+                                "machine": machine,
+                            }),
+                            rpc_timeout,
+                        )
+                        .await?
+                }
+                SeatAction::List {
+                    run_id,
+                    parent,
+                    all,
+                    machine,
+                } => {
+                    client
+                        .call(
+                            "seat.list",
+                            json!({
+                                "run_id": run_id,
+                                "parent_seat": parent,
+                                "include_inactive": all || run_id.is_some(),
+                                "machine": machine,
+                            }),
+                        )
+                        .await?
+                }
+                SeatAction::Status { seat_id, machine } => {
+                    client
+                        .call(
+                            "seat.status",
+                            json!({ "seat_id": seat_id, "machine": machine }),
+                        )
+                        .await?
+                }
+                SeatAction::Wait {
+                    seat_ids,
+                    any,
+                    timeout_ms,
+                    machine,
+                } => {
+                    client
+                        .call_with_timeout(
+                            "seat.wait",
+                            json!({
+                                "seat_ids": seat_ids,
+                                "wait_all": !any,
+                                "timeout_ms": timeout_ms,
+                                "machine": machine,
+                            }),
+                            std::time::Duration::from_millis(timeout_ms.saturating_add(5000)),
+                        )
+                        .await?
+                }
+                SeatAction::Read {
+                    seat_id,
+                    lines,
+                    machine,
+                } => {
+                    client
+                        .call(
+                            "seat.read",
+                            json!({ "seat_id": seat_id, "lines": lines, "machine": machine }),
+                        )
+                        .await?
+                }
+                SeatAction::Stop {
+                    seat_id,
+                    reason,
+                    machine,
+                } => {
+                    client
+                        .call(
+                            "seat.stop",
+                            json!({ "seat_id": seat_id, "reason": reason, "machine": machine }),
+                        )
                         .await?
                 }
                 SeatAction::Get { seat_id } => {

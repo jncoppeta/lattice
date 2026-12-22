@@ -171,7 +171,7 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "list_teammates",
-            "description": "List live teammate agents currently online in your workspace (or across all workspaces with `scope: 'all'`) with semantic names, seat IDs, status, unread counts, and addresses so you can message them directly.",
+            "description": "List all live agents currently online with explicit `kind` (`'pane'` = persistent visible terminal tab/split, `'seat'` = headless background worker spawned by a controller/orchestrator, `'orchestrator'` = main orchestrator, `'virtual_mcp'` = direct MCP session), semantic names, `seat_id`, `parent_seat`, status, unread counts, and addresses so you can message ANY of them directly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -186,7 +186,7 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "send_message",
-            "description": "Send a direct, structured, ultra-low-latency message to a teammate by name, role, seat ID, pane address, or `name@machine`. Supports arbitrary multiline Markdown/JSON/code and isolated multi-lane conversations (`lane`, `thread_id`, `priority`). Never use shell commands to message teammates.",
+            "description": "[MESSAGING] Send a direct, structured, sub-millisecond message to ANY live Pane Agent (`kind:'pane'`) OR background Seat Agent (`kind:'seat'`) — local or cross-machine (`name@machine`). Works 4-way (Pane↔Pane, Pane↔Seat, Seat↔Seat). Supports arbitrary multiline Markdown/JSON/code and isolated lanes (`lane`, `thread_id`, `priority`). Never use `pane_run` or shell commands to message agents.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -278,7 +278,7 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "pane_read",
-            "description": "Non-disruptive full-session read-back of any local or remote pane (10,000-line scrollback, passive alt-screen stitched history, or native agent transcript) with ZERO viewport scrolling or interruption. Supports `all: true`, pagination (`offset`/`lines`), soft-wrap & alt-screen logical-line unwrapping (`source: 'recent_unwrapped'` or `logical_lines: true`), TUI chrome stripping (`strip_chrome: true`), native transcript (`source: 'transcript'`), and context-window-safe full-history search (`query` + `context_lines`).",
+            "description": "[PANE AGENT] Non-disruptive full-session read-back of a persistent visible terminal PANE (10,000-line scrollback, alt-screen history, or transcript) with ZERO viewport scrolling or interruption. (For headless background Seat Agents spawned via `seat_spawn`, use `seat_read`.)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -295,6 +295,95 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
                     "machine": { "type": "string", "description": "Optional remote machine name/ID to read across the mesh." }
                 },
                 "required": ["target"]
+            }
+        }),
+        // ── Controller Seat Agent Tools (Headless Background Workers, Auto-Shutdown on Finish) ──
+        json!({
+            "name": "seat_spawn",
+            "description": "[SEAT AGENT] Spin up a headless, task-scoped background SEAT AGENT (like the Orchestrator does) so a Pane Agent acting as a Controller can delegate parallel work without opening visible terminal tabs. Runs a real coding harness (opencode/codex/claude/agy/grok/mock), wires Lattice MCP automatically, auto-notifies your inbox on lane `seat:<role>` when finished, and IMMEDIATELY shuts down its background process on completion (zero idle RAM leak). Supports `machine` for remote offload and `workspace_mode: 'isolated_worktree'` for safe parallel git edits. (Use `pane_open` only for persistent visible terminal tabs; use `send_message` to talk to live seats or panes.)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "role": { "type": "string", "description": "Short worker role name (e.g. 'reviewer', 'security-audit', 'test-writer', 'backend')." },
+                    "prompt": { "type": "string", "description": "Complete task prompt for the background Seat Agent." },
+                    "harness": { "type": "string", "description": "Optional coding harness ('opencode', 'codex', 'claude', 'agy', 'grok', 'cursor-agent', 'mock'). Defaults to host's default installed harness." },
+                    "model": { "type": "string", "description": "Optional model override for the seat harness." },
+                    "reasoning_effort": { "type": "string", "description": "Optional reasoning effort override ('low', 'medium', 'high')." },
+                    "cwd": { "type": "string", "description": "Working directory (defaults to your pane's cwd)." },
+                    "workspace_mode": { "type": "string", "enum": ["shared", "isolated_worktree", "read_only"], "description": "'shared' (default), 'isolated_worktree' (dedicated git worktree branch for safe parallel edits), or 'read_only'." },
+                    "timeout_secs": { "type": "integer", "description": "Safety timeout in seconds (default 600, max 3600). Seat auto-kills on timeout." },
+                    "wait": { "type": "boolean", "description": "If false (default), return immediately with `seat_id` so you can fan out multiple seats in parallel. If true, block until finished and return the final result directly." },
+                    "notify_parent": { "type": "boolean", "description": "If true (default), automatically send the seat's final result to your inbox on lane `seat:<role>` when finished." },
+                    "machine": { "type": "string", "description": "Optional remote machine name/ID (from machines_list) to spawn the background Seat Agent on." },
+                    "as_seat": { "type": "string", "description": "Optional explicit controller parent seat ID." }
+                },
+                "required": ["role", "prompt"]
+            }
+        }),
+        json!({
+            "name": "seat_list",
+            "description": "[SEAT AGENT] List live (and optionally completed) background SEAT AGENTS spawned by you or by orchestrator runs. Distinct from persistent terminal PANE AGENTS (`list_teammates` returns both panes and live seats with explicit `kind: 'pane' | 'seat'`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mine_only": { "type": "boolean", "description": "If true, only list seats spawned by your own controller seat." },
+                    "parent_seat": { "type": "string", "description": "Optional explicit parent controller seat ID filter." },
+                    "run_id": { "type": "string", "description": "Optional specific run_id (`run_...` or `ctrl_...`) filter." },
+                    "include_inactive": { "type": "boolean", "description": "Include recently completed/failed/cancelled seats (default false — only live running seats)." },
+                    "machine": { "type": "string", "description": "Optional remote machine name/ID." }
+                }
+            }
+        }),
+        json!({
+            "name": "seat_status",
+            "description": "[SEAT AGENT] Inspect one background SEAT AGENT's live state (`running`, `completed`, `failed`, `cancelled`, `timed_out`), harness, parent controller, elapsed time, live tail preview, and final `result`/`error` (even after auto-shutdown).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seat_id": { "type": "string", "description": "Seat ID (`ctrl_...:role` or `run_...:role`) or role name." },
+                    "machine": { "type": "string", "description": "Optional remote machine name/ID." }
+                },
+                "required": ["seat_id"]
+            }
+        }),
+        json!({
+            "name": "seat_wait",
+            "description": "[SEAT AGENT] Event-driven, zero-polling wait for one or more spawned SEAT AGENTs (`seat_id` or `seat_ids`) to finish and return all structured results. Ideal after parallel `seat_spawn` fan-out.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seat_id": { "type": "string", "description": "Single seat ID to wait for." },
+                    "seat_ids": { "type": "array", "items": { "type": "string" }, "description": "Array of seat IDs to collect." },
+                    "wait_all": { "type": "boolean", "description": "If true (default), wait until ALL listed seats finish; if false, return as soon as the first finishes." },
+                    "timeout_ms": { "type": "integer", "description": "Max wait time in ms (default 120000)." },
+                    "machine": { "type": "string", "description": "Optional remote machine name/ID." }
+                }
+            }
+        }),
+        json!({
+            "name": "seat_read",
+            "description": "[SEAT AGENT] Read a background SEAT AGENT's live terminal output (while running) or its captured final result and persisted transcript (after auto-shutdown). (For persistent visible terminal panes, use `pane_read`.)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seat_id": { "type": "string", "description": "Seat ID (`ctrl_...:role` or `run_...:role`) or role name." },
+                    "lines": { "type": "integer", "description": "Max live tail lines to return (default 120)." },
+                    "machine": { "type": "string", "description": "Optional remote machine name/ID." }
+                },
+                "required": ["seat_id"]
+            }
+        }),
+        json!({
+            "name": "seat_stop",
+            "description": "[SEAT AGENT] Immediately cancel and shut down a running background SEAT AGENT, killing its PTY/process and unreferencing it from active seats.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seat_id": { "type": "string", "description": "Seat ID (`ctrl_...:role` or `run_...:role`) or role name to stop." },
+                    "reason": { "type": "string", "description": "Optional cancellation reason." },
+                    "machine": { "type": "string", "description": "Optional remote machine name/ID." }
+                },
+                "required": ["seat_id"]
             }
         }),
     ]
@@ -376,7 +465,7 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "pane_open",
-            "description": "Open a new named helper pane/tab locally or on a connected remote machine (`machine`) running a shell or command.",
+            "description": "[PANE AGENT] Open a persistent, visible terminal tab/pane locally or on a remote machine (`machine`) for interactive shells, dev servers, or long-lived interactive sessions. (To delegate a scoped background AI task with auto-shutdown and zero tab clutter, use `seat_spawn` instead.)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -390,7 +479,7 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "pane_run",
-            "description": "Execute a shell command inside a local or remote pane (`machine`). Pass optional `wait_ms` (e.g. 5000, max 30000) to wait synchronously for command completion and return `{ completed, exit_code, output, timed_out, elapsed_ms }`.",
+            "description": "[PANE AGENT] Execute a shell command inside a persistent terminal PANE (`machine` optional). Pass `wait_ms` (1..30000) to capture exit code & output cleanly. (Never use `pane_run` to talk to agents — use `send_message`.)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -404,7 +493,7 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "pane_close",
-            "description": "Close a temporary helper pane locally or on a remote machine by name, seat ID, or address.",
+            "description": "[PANE AGENT] Close a persistent visible terminal PANE locally or on a remote machine by name, seat ID, or address. (To stop a background Seat Agent, use `seat_stop`.)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1475,6 +1564,18 @@ async fn handle_http_connection(
     }
 }
 
+#[cfg(test)]
+pub async fn handle_mcp_jsonrpc_for_test(
+    state: &DaemonState,
+    mcp_mode: &str,
+    caller_seat: Option<&str>,
+    req: Value,
+) -> Value {
+    let id = req.get("id").cloned();
+    let method = req["method"].as_str().unwrap_or("");
+    handle_mcp_jsonrpc(state, caller_seat, mcp_mode, caller_seat.is_some(), false, id, method, &req).await
+}
+
 async fn handle_mcp_jsonrpc(
     state: &DaemonState,
     caller_seat: Option<&str>,
@@ -1493,7 +1594,12 @@ async fn handle_mcp_jsonrpc(
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": if orch_mode { "lattice-orchestrator" } else { "team" }, "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": if orch_mode { "lattice-orchestrator" } else { "team" }, "version": env!("CARGO_PKG_VERSION") },
+                "instructions": "Lattice Agent Platform Mental Model:\n\
+1. PANE AGENTS (`kind:'pane'`, tools: `pane_open`, `pane_run`, `pane_read`, `pane_close`, `pane_write_file`): Persistent, visible terminal tabs/splits for interactive shells, dev servers, or long-lived human-facing sessions.\n\
+2. SEAT AGENTS (`kind:'seat'`, tools: `seat_spawn`, `seat_list`, `seat_status`, `seat_wait`, `seat_read`, `seat_stop`): Headless, task-scoped background AI workers that any Pane Agent acting as a Controller can spin up in parallel (locally or remotely via `machine`, optionally with `workspace_mode:'isolated_worktree'`). Seat agents automatically report results to your inbox (`seat:<role>` lane) and IMMEDIATELY shut down when done — zero tab clutter, zero idle RAM leak.\n\
+3. MESSAGING (`whoami`, `list_teammates`, `send_message`, `reply_message`, `broadcast_message`, `check_inbox`, `inbox_peek`, `wait_for_message`): Unified sub-ms bus across ALL Pane Agents and live Seat Agents (Pane↔Pane, Pane↔Seat, Seat↔Seat, local or `name@machine`). Always call `whoami` + `list_teammates` first; never use `pane_run` to talk to agents.\n\
+4. LIVE DAGs (`dag_create`, `dag_batch`, `dag_status`): When asked to create or follow a task DAG, always manage the live DAG via MCP/CLI rather than printing ASCII/Mermaid diagrams."
             }
         }),
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -1894,6 +2000,85 @@ async fn handle_mcp_jsonrpc(
                         "machine": args.get("machine"),
                     }),
                 ),
+                "seat_spawn" => (
+                    "seat.spawn",
+                    json!({
+                        "role": args.get("role").or_else(|| args.get("name")),
+                        "prompt": args.get("prompt").or_else(|| args.get("task")),
+                        "parent_seat": args
+                            .get("parent_seat")
+                            .or_else(|| args.get("as_seat"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .or_else(|| effective_caller.clone()),
+                        "harness": args.get("harness"),
+                        "model": args.get("model"),
+                        "reasoning_effort": args.get("reasoning_effort"),
+                        "cwd": args.get("cwd"),
+                        "workspace_mode": args.get("workspace_mode"),
+                        "timeout_secs": args.get("timeout_secs"),
+                        "wait": args.get("wait"),
+                        "notify_parent": args.get("notify_parent"),
+                        "machine": args.get("machine"),
+                    }),
+                ),
+                "seat_list" => {
+                    let mine_only = args
+                        .get("mine_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let parent_seat = args
+                        .get("parent_seat")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| if mine_only { effective_caller.clone() } else { None });
+                    (
+                        "seat.list",
+                        json!({
+                            "run_id": args.get("run_id"),
+                            "parent_seat": parent_seat,
+                            "include_inactive": args.get("include_inactive").or_else(|| args.get("all")),
+                            "machine": args.get("machine"),
+                        }),
+                    )
+                }
+                "seat_status" => (
+                    "seat.status",
+                    json!({
+                        "seat_id": args.get("seat_id").or_else(|| args.get("target")).or_else(|| args.get("role")),
+                        "machine": args.get("machine"),
+                    }),
+                ),
+                "seat_wait" => (
+                    "seat.wait",
+                    json!({
+                        "seat_id": args.get("seat_id").or_else(|| args.get("target")),
+                        "seat_ids": args.get("seat_ids"),
+                        "wait_all": args.get("wait_all"),
+                        "timeout_ms": args.get("timeout_ms"),
+                        "machine": args.get("machine"),
+                    }),
+                ),
+                "seat_read" => (
+                    "seat.read",
+                    json!({
+                        "seat_id": args.get("seat_id").or_else(|| args.get("target")).or_else(|| args.get("role")),
+                        "lines": args.get("lines"),
+                        "machine": args.get("machine"),
+                    }),
+                ),
+                "seat_stop" => (
+                    "seat.stop",
+                    json!({
+                        "seat_id": args.get("seat_id").or_else(|| args.get("target")).or_else(|| args.get("role")),
+                        "reason": args.get("reason"),
+                        "machine": args.get("machine"),
+                    }),
+                ),
                 "machines_list" => ("machines.list", json!({})),
                 "orchestrator_status" => ("orchestrator.status", json!({})),
                 other => {
@@ -1977,6 +2162,8 @@ struct FastPeerEntry<'a> {
     kind: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_seat: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<std::borrow::Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2160,8 +2347,9 @@ fn fast_list_teammates_json(
                 let mk = || FastPeerEntry {
                     seat_id: pane.seat_id.as_str(),
                     name: display_name,
-                    kind: None,
+                    kind: Some("pane"),
                     run_id: None,
+                    parent_seat: None,
                     target: Some(std::borrow::Cow::Owned(format!("{}:{}:{}", ws.id, tab.id, pane.id))),
                     workspace_id: Some(ws.id.as_str()),
                     same_workspace: Some(same_ws),
@@ -2209,8 +2397,9 @@ fn fast_list_teammates_json(
                 FastPeerEntry {
                     seat_id: rec.seat_id.as_str(),
                     name: rec.name.as_str(),
-                    kind: None,
+                    kind: Some("virtual_mcp"),
                     run_id: None,
+                    parent_seat: None,
                     target: None,
                     workspace_id: None,
                     same_workspace: None,
@@ -2229,8 +2418,9 @@ fn fast_list_teammates_json(
                 FastPeerEntry {
                     seat_id: rec.seat_id.as_str(),
                     name: rec.name.as_str(),
-                    kind: None,
+                    kind: Some("virtual_mcp"),
                     run_id: None,
+                    parent_seat: None,
                     target: Some(std::borrow::Cow::Borrowed(rec.seat_id.as_str())),
                     workspace_id: Some(rec.workspace_id.as_str()),
                     same_workspace: Some(same_ws),
@@ -2278,6 +2468,7 @@ fn fast_list_teammates_json(
             name: seat.seat_key(),
             kind: Some("seat"),
             run_id: Some(seat.run_id.as_str()),
+            parent_seat: seat.parent_seat.as_deref(),
             target: if compact_mode {
                 None
             } else {
@@ -2320,6 +2511,7 @@ fn fast_list_teammates_json(
                 name: "Orchestrator",
                 kind: Some("orchestrator"),
                 run_id: None,
+                parent_seat: None,
                 target: if compact_mode {
                     None
                 } else {
