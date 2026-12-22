@@ -441,12 +441,53 @@ impl AlacrittyEmulator {
         grid.display_offset().min(grid.history_size())
     }
 
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         self.term.scroll_display(AlacScroll::Bottom);
     }
 
     pub fn is_alt_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    pub fn mouse_tracking_enabled(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Seeds the emulator with prior scrollback ANSI lines (from `session.pane.history`)
+    /// followed by an exact `ScreenSnapshot` viewport and cursor position, with auto-wrap
+    /// disabled during seeding so rows never drift by a single line.
+    pub fn seed_scrollback_and_snapshot(
+        &mut self,
+        scrollback_ansi_lines: &[String],
+        snap: &ScreenSnapshot,
+    ) {
+        let mut seq = String::with_capacity(
+            scrollback_ansi_lines.len() * 64 + snap.grid.len() * 64 + 64,
+        );
+        seq.push_str("\x1b[?7l");
+        for line in scrollback_ansi_lines {
+            seq.push_str(line);
+            seq.push_str("\x1b[0m\r\n");
+        }
+        for (idx, row) in snap.grid.iter().enumerate() {
+            if idx > 0 {
+                seq.push_str("\r\n");
+            }
+            seq.push_str(&format_row_ansi(row));
+            seq.push_str("\x1b[0m");
+        }
+        seq.push_str("\x1b[?7h");
+        seq.push_str(&format!(
+            "\x1b[{};{}H",
+            snap.cursor_y.saturating_add(1),
+            snap.cursor_x.saturating_add(1)
+        ));
+        self.feed(seq.as_bytes());
+        self.scroll_to_bottom();
     }
 
     fn read_grid_line(&self, line_idx: i32) -> (Vec<TerminalCell>, bool) {
@@ -1542,6 +1583,12 @@ impl PtyManager {
                 Ok(false)
             }
             ScrollOutcome::ForwardAltArrows => {
+                // Never synthesize Up/Down arrow keys into coding-agent TUIs (agy/claude/codex/gemini)
+                // when they temporarily enter alt-screen without mouse tracking: Up/Down arrows cycle
+                // prompt history or trigger Rewind menus instead of scrolling!
+                if self.is_coding_agent_program(seat_id) || self.osc7501_state(seat_id).is_some() {
+                    return Ok(false);
+                }
                 let arrow: &[u8] = if delta < 0 { b"\x1b[A" } else { b"\x1b[B" };
                 let repeats = delta.unsigned_abs().clamp(1, 5);
                 let mut seq = Vec::with_capacity(arrow.len() * repeats as usize);
@@ -1569,6 +1616,34 @@ impl PtyManager {
             .as_ref()
             .map(|emu| emu.display_offset())
             .unwrap_or(0)
+    }
+
+    pub fn is_alt_screen(&self, seat_id: &str) -> bool {
+        let inner = self.seats.lock().unwrap().get(seat_id).cloned();
+        let Some(inner) = inner else {
+            return false;
+        };
+        inner
+            .emulator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|emu| emu.is_alt_screen())
+            .unwrap_or(false)
+    }
+
+    pub fn mouse_tracking_enabled(&self, seat_id: &str) -> bool {
+        let inner = self.seats.lock().unwrap().get(seat_id).cloned();
+        let Some(inner) = inner else {
+            return false;
+        };
+        inner
+            .emulator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|emu| emu.mouse_tracking_enabled())
+            .unwrap_or(false)
     }
 
     pub fn is_coding_agent_program(&self, seat_id: &str) -> bool {
@@ -2293,6 +2368,8 @@ where
             "stream_id": 1,
             "seat_id": attach.seat_id,
             "process_alive": alive,
+            "alt_screen": pty_manager.is_alt_screen(&attach.seat_id),
+            "mouse_mode": pty_manager.mouse_tracking_enabled(&attach.seat_id),
             "vt_engine": emulator_engine_name(),
         }))?,
     };
@@ -3467,5 +3544,51 @@ mod tests {
             .flat_map(|r| r.iter().map(|c| c.text.as_str()))
             .collect();
         assert!(back_txt.contains("HIST_LINE_60"), "back={back_txt}");
+    }
+
+    #[test]
+    fn alacritty_seed_scrollback_and_snapshot_preserves_exact_history_and_viewport() {
+        let mut src = AlacrittyEmulator::new(60, 10);
+        let mut out = String::new();
+        for i in 1..=40 {
+            out.push_str(&format!("SEED_ROW_{i:02}\r\n"));
+        }
+        src.feed(out.as_bytes());
+        let hist = src.read_history(ReadHistoryOpts {
+            format: HistoryFormat::Ansi,
+            unwrap: false,
+            visible_only: false,
+        });
+        assert!(!hist.alt_screen);
+        assert!(hist.scrollback_lines >= 25, "sb={}", hist.scrollback_lines);
+        let sb_lines = &hist.lines[..hist.scrollback_lines.min(hist.lines.len())];
+        let snap = src.snapshot();
+
+        // Seed a brand-new client-side AlacrittyEmulator (simulating TUI attach to a running pane)
+        let mut dst = AlacrittyEmulator::new(snap.cols, snap.rows);
+        dst.seed_scrollback_and_snapshot(sb_lines, &snap);
+        assert_eq!(dst.display_offset(), 0);
+        assert_eq!(dst.cursor(), (snap.cursor_x, snap.cursor_y));
+        let dst_live: String = dst
+            .snapshot()
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(dst_live.contains("SEED_ROW_40"), "live={dst_live}");
+
+        // Scrolling UP on the freshly-attached client emulator MUST reveal earlier seeded history!
+        assert_eq!(dst.scroll_or_route(-25), ScrollOutcome::ScrolledViewport);
+        assert!(dst.display_offset() >= 20, "off={}", dst.display_offset());
+        let dst_up: String = dst
+            .snapshot()
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(
+            dst_up.contains("SEED_ROW_10") || dst_up.contains("SEED_ROW_15"),
+            "expected seeded scrollback lines on scroll up, got: {dst_up}"
+        );
     }
 }

@@ -348,12 +348,24 @@ async fn bridge_pty_ws<S>(
     let pty_to_ws = tokio::spawn(async move {
         let mut sent_init = false;
         let mut last_dims = (cols, rows);
+        let mut auth_alt_screen = false;
+        let mut auth_mouse_mode = false;
         while let Ok(frame) = PtyFrame::read_from(&mut pty_r).await {
             match frame.frame_type {
                 PtyFrameType::AuthOk => {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&frame.payload) {
+                        auth_alt_screen = v["alt_screen"].as_bool().unwrap_or(false);
+                        auth_mouse_mode = v["mouse_mode"].as_bool().unwrap_or(false);
+                    }
                     let _ = pty_ws_tx.send(WsOut::Text(
-                        json!({ "type": "attached", "seat_id": seat_c, "mode": "raw_pty" })
-                            .to_string(),
+                        json!({
+                            "type": "attached",
+                            "seat_id": seat_c,
+                            "mode": "raw_pty",
+                            "alt_screen": auth_alt_screen,
+                            "mouse_mode": auth_mouse_mode,
+                        })
+                        .to_string(),
                     ));
                 }
                 PtyFrameType::ScreenSnapshot => {
@@ -374,6 +386,8 @@ async fn bridge_pty_ws<S>(
                                     "rows": snap.rows,
                                     "owner": !initial_observe,
                                     "viewers": 1,
+                                    "alt_screen": auth_alt_screen,
+                                    "mouse_mode": auth_mouse_mode,
                                     "data": ansi,
                                 })
                                 .to_string(),
@@ -394,6 +408,8 @@ async fn bridge_pty_ws<S>(
                                 "rows": last_dims.1,
                                 "owner": !initial_observe,
                                 "viewers": 1,
+                                "alt_screen": auth_alt_screen,
+                                "mouse_mode": auth_mouse_mode,
                                 "data": "",
                             })
                             .to_string(),

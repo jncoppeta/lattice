@@ -130,6 +130,10 @@ impl GhosttyEmulator {
     pub fn display_offset(&self) -> usize {
         0
     }
+
+    pub fn mouse_tracking_enabled(&self) -> bool {
+        false
+    }
 }
 
 impl Drop for GhosttyEmulator {

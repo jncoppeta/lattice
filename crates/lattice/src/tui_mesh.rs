@@ -1025,6 +1025,48 @@ pub fn spawn_remote_pane_worker(
                         inner: raw_r,
                     };
                     let mut emu = AlacrittyEmulator::new(cur_size.0, cur_size.1);
+                    // Fetch prior remote scrollback ANSI lines (best-effort, bounded timeout)
+                    // so scrolling up on remote panes immediately reveals real remote history!
+                    let (mut remote_alt_screen, mut pending_scrollback): (bool, Vec<String>) =
+                        match bus_rpc_call(
+                            &runtime_dir,
+                            "session.pane.read",
+                            json!({
+                                "_machine": machine_id,
+                                "target": seat_id,
+                                "source": "scrollback",
+                                "format": "ansi",
+                                "lines": 800,
+                            }),
+                            Duration::from_millis(650),
+                        )
+                        .await
+                        {
+                            Ok(r) => {
+                                let alt = r["alt_screen"].as_bool().unwrap_or(false);
+                                let sb_total = r["scrollback_lines"].as_u64().unwrap_or(0) as usize;
+                                let total_lines = r["total_lines"].as_u64().unwrap_or(0) as usize;
+                                let lines = if alt || sb_total == 0 {
+                                    Vec::new()
+                                } else {
+                                    r["lines"]
+                                        .as_array()
+                                        .map(|arr| {
+                                            let start_idx = total_lines.saturating_sub(arr.len());
+                                            let sb_in_arr =
+                                                sb_total.saturating_sub(start_idx).min(arr.len());
+                                            arr.iter()
+                                                .take(sb_in_arr)
+                                                .filter_map(|v| v.as_str().map(String::from))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                };
+                                (alt, lines)
+                            }
+                            Err(_) => (false, Vec::new()),
+                        };
+                    let mut seeded_scrollback = false;
                     let _ = pty_tx.send(PtyInbound::Status {
                         seat_id: key.clone(),
                         alive: true,
@@ -1185,11 +1227,29 @@ pub fn spawn_remote_pane_worker(
                                     total_delta = total_delta.saturating_add(d);
                                     last_pos = (c, r);
                                 }
+                                let prev_off = emu.display_offset();
                                 match emu.scroll_or_route(total_delta) {
                                     ScrollOutcome::ScrolledViewport => {
-                                        sent_initial_snap = false;
-                                        if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
-                                            return;
+                                        let new_off = emu.display_offset();
+                                        if new_off != prev_off {
+                                            sent_initial_snap = false;
+                                            if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                                return;
+                                            }
+                                        } else if emu.history_size() == 0 && new_off == 0 {
+                                            // Local scrollback is empty (e.g. already-running remote mouse-mode/
+                                            // alt-screen app like opencode/vim on an older host): forward scroll
+                                            // to the remote host so its PTY routes wheel/arrow events natively!
+                                            let payload = json!({
+                                                "type": "scroll",
+                                                "delta": total_delta,
+                                                "col": last_pos.0.saturating_add(1),
+                                                "row": last_pos.1.saturating_add(1),
+                                            })
+                                            .to_string();
+                                            if ws_write_client_frame(&mut ws_w, 0x1, payload.as_bytes()).await.is_err() {
+                                                break;
+                                            }
                                         }
                                     }
                                     ScrollOutcome::ForwardMouseWheel => {
@@ -1238,6 +1298,32 @@ pub fn spawn_remote_pane_worker(
                                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                             match v["type"].as_str().unwrap_or("") {
                                                 "init" | "output" => {
+                                                    if v["type"].as_str() == Some("init") && !seeded_scrollback {
+                                                        seeded_scrollback = true;
+                                                        let init_alt = v["alt_screen"].as_bool().unwrap_or(remote_alt_screen);
+                                                        let init_mouse = v["mouse_mode"].as_bool().unwrap_or(false);
+                                                        remote_alt_screen = init_alt;
+                                                        if init_alt {
+                                                            emu.feed(b"\x1b[?1049h");
+                                                        } else if !pending_scrollback.is_empty() {
+                                                            let mut seed = String::with_capacity(pending_scrollback.len() * 64 + 64);
+                                                            seed.push_str("\x1b[?7l");
+                                                            for line in pending_scrollback.drain(..) {
+                                                                seed.push_str(&line);
+                                                                seed.push_str("\x1b[0m\r\n");
+                                                            }
+                                                            // Push all scrollback lines cleanly above the visible viewport
+                                                            // before init's `\x1b[2J\x1b[H` paints the live viewport!
+                                                            for _ in 0..cur_size.1 {
+                                                                seed.push_str("\r\n");
+                                                            }
+                                                            seed.push_str("\x1b[?7h");
+                                                            emu.feed(seed.as_bytes());
+                                                        }
+                                                        if init_mouse {
+                                                            emu.feed(b"\x1b[?1000h\x1b[?1006h");
+                                                        }
+                                                    }
                                                     if let Some(d) = v["data"].as_str()
                                                         && !d.is_empty()
                                                     {

@@ -13,11 +13,12 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use lattice_core::terminal::ScreenSnapshot;
+use lattice_core::terminal::{ScreenSnapshot, TerminalEmulator};
 use lattice_ipc::{
     ControlClient, PtyFrame, PtyFrameType, ScreenDiffPacket, decode_screen_diff_binary,
     decode_screen_snapshot_binary,
 };
+use lattice_pty::{AlacrittyEmulator, ScrollOutcome};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
@@ -7592,11 +7593,58 @@ fn spawn_single_pty_conn(
     let seat_c = seat_id;
 
     let handle = tokio::spawn(async move {
+        // Fetch prior scrollback ANSI lines over control.sock (<2ms) so client-side scrollback
+        // works smoothly on EVERY local pane (independent per viewer AND even against older daemons!).
+        let (hist_alt_screen, scrollback_lines): (bool, Vec<String>) =
+            match tokio::time::timeout(Duration::from_millis(300), async {
+                let mut hc = ControlClient::connect_and_auth_cli(&rt_dir, "tui")
+                    .await
+                    .ok()?;
+                let resp = hc
+                    .call(
+                        "session.pane.read",
+                        json!({
+                            "target": seat_c,
+                            "source": "scrollback",
+                            "format": "ansi",
+                            "lines": 1000,
+                        }),
+                    )
+                    .await
+                    .ok()?;
+                let r = resp.get("result")?;
+                let alt = r["alt_screen"].as_bool().unwrap_or(false);
+                let sb_total = r["scrollback_lines"].as_u64().unwrap_or(0) as usize;
+                let total_lines = r["total_lines"].as_u64().unwrap_or(0) as usize;
+                let lines: Vec<String> = if alt || sb_total == 0 {
+                    Vec::new()
+                } else {
+                    r["lines"]
+                        .as_array()
+                        .map(|arr| {
+                            let start_idx = total_lines.saturating_sub(arr.len());
+                            let sb_in_arr = sb_total.saturating_sub(start_idx).min(arr.len());
+                            arr.iter()
+                                .take(sb_in_arr)
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                Some((alt, lines))
+            })
+            .await
+            {
+                Ok(Some(v)) => v,
+                _ => (false, Vec::new()),
+            };
+
         let Ok(stream) = lattice_ipc::connect_pty_stream(&rt_dir).await else {
             let _ = out_tx.send(PtyInbound::Disconnected { seat_id: pk_c });
             return;
         };
         let (mut reader, mut writer) = stream.into_split();
+        let mut cur_size = (cols.max(10), rows.max(4));
         let attach = PtyFrame {
             frame_type: PtyFrameType::AuthAttach,
             flags: 0,
@@ -7604,9 +7652,9 @@ fn spawn_single_pty_conn(
             payload: serde_json::to_vec(&json!({
                 "control_token": token,
                 "seat_id": seat_c,
-                "mode": "screen_state",
-                "cols": cols.max(10),
-                "rows": rows.max(4),
+                "mode": "raw_pty",
+                "cols": cur_size.0,
+                "rows": cur_size.1,
             }))
             .unwrap_or_default(),
         };
@@ -7617,14 +7665,114 @@ fn spawn_single_pty_conn(
         }
         let _ = writer.flush().await;
 
+        let mut emu = AlacrittyEmulator::new(cur_size.0, cur_size.1);
+        let mut auth_alt_screen = hist_alt_screen;
+        let mut auth_mouse_mode = false;
+        let mut seeded_init = false;
+        let mut sent_initial_snap = false;
+        let mut last_cursor: (u16, u16) = (u16::MAX, u16::MAX);
+        let mut last_scroll_off: usize = 0;
+        let mut dirty = false;
+        let mut last_emit = Instant::now() - Duration::from_millis(50);
+        let mut sync_active = false;
+        let mut sync_started_at = Instant::now();
+        let mut sync_tail: Vec<u8> = Vec::with_capacity(8);
+
+        let scan_sync = |chunk: &[u8],
+                         active: &mut bool,
+                         started: &mut Instant,
+                         tail: &mut Vec<u8>| {
+            const BEGIN: &[u8] = b"\x1b[?2026h";
+            const END: &[u8] = b"\x1b[?2026l";
+            let mut combined = Vec::with_capacity(tail.len() + chunk.len());
+            combined.extend_from_slice(tail);
+            combined.extend_from_slice(chunk);
+            let mut i = 0usize;
+            while i + 8 <= combined.len() {
+                if &combined[i..i + 8] == BEGIN {
+                    if !*active {
+                        *started = Instant::now();
+                    }
+                    *active = true;
+                    i += 8;
+                } else if &combined[i..i + 8] == END {
+                    *active = false;
+                    i += 8;
+                } else {
+                    i += 1;
+                }
+            }
+            tail.clear();
+            let keep = combined.len().min(7);
+            tail.extend_from_slice(&combined[combined.len() - keep..]);
+        };
+
+        let emit_emu_update = |emu: &mut AlacrittyEmulator,
+                               sent_snap: &mut bool,
+                               prev_cursor: &mut (u16, u16),
+                               prev_scroll: &mut usize,
+                               dims: (u16, u16),
+                               tx: &mpsc::UnboundedSender<PtyInbound>,
+                               k: &str|
+         -> bool {
+            let scroll_offset = emu.display_offset();
+            if !*sent_snap || scroll_offset != *prev_scroll {
+                let snap = emu.snapshot();
+                *prev_cursor = (snap.cursor_x, snap.cursor_y);
+                *prev_scroll = scroll_offset;
+                *sent_snap = true;
+                return tx
+                    .send(PtyInbound::Snapshot {
+                        seat_id: k.to_string(),
+                        snap,
+                        scroll_offset,
+                    })
+                    .is_ok();
+            }
+            let dirty_rows = emu.take_dirty_rows();
+            let cur = emu.cursor();
+            if dirty_rows.is_empty() && cur == *prev_cursor {
+                return true;
+            }
+            *prev_cursor = cur;
+            tx.send(PtyInbound::Diff {
+                seat_id: k.to_string(),
+                diff: ScreenDiffPacket {
+                    cols: dims.0,
+                    rows: dims.1,
+                    cursor_x: cur.0,
+                    cursor_y: cur.1,
+                    dirty_rows,
+                },
+                scroll_offset,
+            })
+            .is_ok()
+        };
+
         loop {
+            let flush_sleep = if dirty {
+                if sync_active {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(8)
+                }
+            } else {
+                Duration::from_secs(30)
+            };
             tokio::select! {
+                biased;
                 frame = PtyFrame::read_from(&mut reader) => {
                     match frame {
                         Ok(f) => match f.frame_type {
                             PtyFrameType::AuthOk => {
                                 if let Ok(v) = serde_json::from_slice::<Value>(&f.payload) {
                                     let alive = v["process_alive"].as_bool().unwrap_or(false);
+                                    if v["alt_screen"].as_bool().unwrap_or(false) {
+                                        auth_alt_screen = true;
+                                    }
+                                    if v["mouse_mode"].as_bool().unwrap_or(false) {
+                                        auth_mouse_mode = true;
+                                    }
                                     let _ = out_tx.send(PtyInbound::Status { seat_id: pk_c.clone(), alive });
                                 }
                             }
@@ -7634,13 +7782,61 @@ fn spawn_single_pty_conn(
                                 } else {
                                     serde_json::from_slice::<ScreenSnapshot>(&f.payload).ok()
                                 };
-                                let scroll_offset = (f.flags >> 1) as usize;
                                 if let Some(snap) = decoded {
-                                    let _ = out_tx.send(PtyInbound::Snapshot {
-                                        seat_id: pk_c.clone(),
-                                        snap,
-                                        scroll_offset,
-                                    });
+                                    if (snap.cols, snap.rows) != cur_size {
+                                        cur_size = (snap.cols.max(10), snap.rows.max(4));
+                                        emu.resize(cur_size.0, cur_size.1);
+                                    }
+                                    if !seeded_init {
+                                        seeded_init = true;
+                                        if auth_alt_screen {
+                                            emu.feed(b"\x1b[?1049h");
+                                            emu.seed_scrollback_and_snapshot(&[], &snap);
+                                        } else {
+                                            emu.seed_scrollback_and_snapshot(&scrollback_lines, &snap);
+                                        }
+                                        if auth_mouse_mode {
+                                            emu.feed(b"\x1b[?1000h\x1b[?1006h");
+                                        }
+                                        let _ = emu.take_pty_replies();
+                                    }
+                                    sent_initial_snap = false;
+                                    if !emit_emu_update(
+                                        &mut emu,
+                                        &mut sent_initial_snap,
+                                        &mut last_cursor,
+                                        &mut last_scroll_off,
+                                        cur_size,
+                                        &out_tx,
+                                        &pk_c,
+                                    ) {
+                                        break;
+                                    }
+                                }
+                            }
+                            PtyFrameType::PtyOutput => {
+                                if !f.payload.is_empty() {
+                                    scan_sync(&f.payload, &mut sync_active, &mut sync_started_at, &mut sync_tail);
+                                    emu.feed(&f.payload);
+                                    let _ = emu.take_pty_replies();
+                                    dirty = true;
+                                    let hold = sync_active
+                                        && sync_started_at.elapsed() < Duration::from_millis(45);
+                                    if !hold && last_emit.elapsed() >= Duration::from_millis(8) {
+                                        dirty = false;
+                                        last_emit = Instant::now();
+                                        if !emit_emu_update(
+                                            &mut emu,
+                                            &mut sent_initial_snap,
+                                            &mut last_cursor,
+                                            &mut last_scroll_off,
+                                            cur_size,
+                                            &out_tx,
+                                            &pk_c,
+                                        ) {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             PtyFrameType::ScreenDiff => {
@@ -7664,6 +7860,17 @@ fn spawn_single_pty_conn(
                                 }
                             }
                             PtyFrameType::StreamEof => {
+                                if dirty {
+                                    let _ = emit_emu_update(
+                                        &mut emu,
+                                        &mut sent_initial_snap,
+                                        &mut last_cursor,
+                                        &mut last_scroll_off,
+                                        cur_size,
+                                        &out_tx,
+                                        &pk_c,
+                                    );
+                                }
                                 let _ = out_tx.send(PtyInbound::Status { seat_id: pk_c.clone(), alive: false });
                                 break;
                             }
@@ -7676,6 +7883,21 @@ fn spawn_single_pty_conn(
                 maybe_write = write_rx.recv() => {
                     match maybe_write {
                         Some(cmd) => {
+                            if emu.display_offset() > 0 {
+                                emu.scroll_to_bottom();
+                                sent_initial_snap = false;
+                                if !emit_emu_update(
+                                    &mut emu,
+                                    &mut sent_initial_snap,
+                                    &mut last_cursor,
+                                    &mut last_scroll_off,
+                                    cur_size,
+                                    &out_tx,
+                                    &pk_c,
+                                ) {
+                                    break;
+                                }
+                            }
                             let f = match cmd {
                                 PtyWriteCmd::Raw(bytes) => PtyFrame {
                                     frame_type: PtyFrameType::PtyInput,
@@ -7701,18 +7923,38 @@ fn spawn_single_pty_conn(
                 maybe_res = res_rx.recv() => {
                     match maybe_res {
                         Some((c, r)) => {
-                            let mut p = Vec::with_capacity(4);
-                            p.extend_from_slice(&c.max(10).to_be_bytes());
-                            p.extend_from_slice(&r.max(4).to_be_bytes());
-                            let f = PtyFrame {
-                                frame_type: PtyFrameType::PtyResize,
-                                flags: 0,
-                                stream_id: 1,
-                                payload: p,
-                            };
-                            if let Ok(enc) = f.encode() {
-                                if writer.write_all(&enc).await.is_err() { break; }
-                                let _ = writer.flush().await;
+                            let mut latest = (c.max(10), r.max(4));
+                            while let Ok((nc, nr)) = res_rx.try_recv() {
+                                latest = (nc.max(10), nr.max(4));
+                            }
+                            if latest != cur_size {
+                                cur_size = latest;
+                                emu.resize(cur_size.0, cur_size.1);
+                                sent_initial_snap = false;
+                                let mut p = Vec::with_capacity(4);
+                                p.extend_from_slice(&cur_size.0.to_be_bytes());
+                                p.extend_from_slice(&cur_size.1.to_be_bytes());
+                                let f = PtyFrame {
+                                    frame_type: PtyFrameType::PtyResize,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: p,
+                                };
+                                if let Ok(enc) = f.encode() {
+                                    if writer.write_all(&enc).await.is_err() { break; }
+                                    let _ = writer.flush().await;
+                                }
+                                if !emit_emu_update(
+                                    &mut emu,
+                                    &mut sent_initial_snap,
+                                    &mut last_cursor,
+                                    &mut last_scroll_off,
+                                    cur_size,
+                                    &out_tx,
+                                    &pk_c,
+                                ) {
+                                    break;
+                                }
                             }
                         }
                         None => break,
@@ -7721,22 +7963,70 @@ fn spawn_single_pty_conn(
                 maybe_scroll = scroll_rx.recv() => {
                     match maybe_scroll {
                         Some((delta, col, row)) => {
-                            let mut p = Vec::with_capacity(8);
-                            p.extend_from_slice(&delta.to_be_bytes());
-                            p.extend_from_slice(&col.to_be_bytes());
-                            p.extend_from_slice(&row.to_be_bytes());
-                            let f = PtyFrame {
-                                frame_type: PtyFrameType::PtyScroll,
-                                flags: 0,
-                                stream_id: 1,
-                                payload: p,
-                            };
-                            if let Ok(enc) = f.encode() {
-                                if writer.write_all(&enc).await.is_err() { break; }
-                                let _ = writer.flush().await;
+                            let mut total_delta = delta;
+                            let mut last_pos = (col, row);
+                            while let Ok((d, c, r)) = scroll_rx.try_recv() {
+                                total_delta = total_delta.saturating_add(d);
+                                last_pos = (c, r);
+                            }
+                            let prev_off = emu.display_offset();
+                            let outcome = emu.scroll_or_route(total_delta);
+                            let new_off = emu.display_offset();
+                            if matches!(outcome, ScrollOutcome::ScrolledViewport) && new_off != prev_off {
+                                sent_initial_snap = false;
+                                if !emit_emu_update(
+                                    &mut emu,
+                                    &mut sent_initial_snap,
+                                    &mut last_cursor,
+                                    &mut last_scroll_off,
+                                    cur_size,
+                                    &out_tx,
+                                    &pk_c,
+                                ) {
+                                    break;
+                                }
+                            } else if matches!(
+                                outcome,
+                                ScrollOutcome::ForwardMouseWheel | ScrollOutcome::ForwardAltArrows
+                            ) || (emu.history_size() == 0 && new_off == 0)
+                            {
+                                // Forward mouse-wheel / alt-arrow scroll (or scroll when an older daemon
+                                // didn't report mouse_mode on an already-running TUI like opencode/vim)
+                                // directly to the daemon PTY. Panes with real scrollback stop cleanly at
+                                // top/bottom without injecting stray arrows into shells or agents.
+                                let mut p = Vec::with_capacity(8);
+                                p.extend_from_slice(&total_delta.to_be_bytes());
+                                p.extend_from_slice(&last_pos.0.saturating_add(1).to_be_bytes());
+                                p.extend_from_slice(&last_pos.1.saturating_add(1).to_be_bytes());
+                                let f = PtyFrame {
+                                    frame_type: PtyFrameType::PtyScroll,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: p,
+                                };
+                                if let Ok(enc) = f.encode() {
+                                    if writer.write_all(&enc).await.is_err() { break; }
+                                    let _ = writer.flush().await;
+                                }
                             }
                         }
                         None => break,
+                    }
+                }
+                _ = tokio::time::sleep(flush_sleep), if dirty => {
+                    dirty = false;
+                    sync_active = false;
+                    last_emit = Instant::now();
+                    if !emit_emu_update(
+                        &mut emu,
+                        &mut sent_initial_snap,
+                        &mut last_cursor,
+                        &mut last_scroll_off,
+                        cur_size,
+                        &out_tx,
+                        &pk_c,
+                    ) {
+                        break;
                     }
                 }
             }
