@@ -4715,10 +4715,29 @@ async fn dispatch(
             match res {
                 Ok(mut seat) => {
                     let sid = seat["seat_id"].as_str().unwrap_or(target).to_string();
+                    let pty_alive = state.pty.is_alive(&sid);
+                    let active = state.engine.is_seat_active(&sid);
                     if let Some(obj) = seat.as_object_mut() {
                         obj.insert("kind".to_string(), json!("seat"));
-                        obj.insert("pty_alive".to_string(), json!(state.pty.is_alive(&sid)));
-                        obj.insert("active".to_string(), json!(state.engine.is_seat_active(&sid)));
+                        obj.insert("pty_alive".to_string(), json!(pty_alive));
+                        obj.insert("active".to_string(), json!(active));
+                        let stored_status = obj
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if !active
+                            && !pty_alive
+                            && matches!(stored_status.as_str(), "running" | "active" | "starting")
+                        {
+                            obj.insert("status".to_string(), json!("interrupted"));
+                            obj.entry("error".to_string()).or_insert_with(|| {
+                                json!("seat process is no longer alive (daemon restarted or process exited)")
+                            });
+                            if let Ok(mut st) = state.store.lock() {
+                                let _ = st.update_seat_state(&sid, "interrupted", None, None);
+                            }
+                        }
                     }
                     jsonrpc_ok(id, seat)
                 }
@@ -4784,7 +4803,63 @@ async fn dispatch(
                 .unwrap_or(120) as usize;
             match state.engine.read_controller_seat(target, lines) {
                 Ok(v) => jsonrpc_ok(id, v),
-                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e.to_string(), None),
+                Err(e) => {
+                    // Fallback to persisted Fjall seat + transcripts (e.g. after a daemon restart)
+                    let persisted = {
+                        let mut st = state.store.lock().unwrap();
+                        match st.get_seat(target) {
+                            Ok(seat) => {
+                                let sid = seat["seat_id"].as_str().unwrap_or(target).to_string();
+                                let pty_alive = state.pty.is_alive(&sid);
+                                let active = state.engine.is_seat_active(&sid);
+                                let stored_status = seat["status"]
+                                    .as_str()
+                                    .unwrap_or("unknown")
+                                    .to_string();
+                                let effective_status = if !active
+                                    && !pty_alive
+                                    && matches!(
+                                        stored_status.to_ascii_lowercase().as_str(),
+                                        "running" | "active" | "starting"
+                                    ) {
+                                    let _ = st.update_seat_state(&sid, "interrupted", None, None);
+                                    "interrupted".to_string()
+                                } else {
+                                    stored_status
+                                };
+                                let transcripts =
+                                    st.list_seat_transcripts(&sid).unwrap_or_default();
+                                let last_result = transcripts
+                                    .iter()
+                                    .rev()
+                                    .find_map(|t| t["body"].as_str().map(String::from));
+                                Some(json!({
+                                    "ok": true,
+                                    "kind": "seat",
+                                    "seat_id": sid,
+                                    "role": seat["role"],
+                                    "status": effective_status,
+                                    "active": active,
+                                    "pty_alive": pty_alive,
+                                    "result": last_result,
+                                    "error": if effective_status == "interrupted" {
+                                        json!("seat process is no longer alive (daemon restarted or process exited)")
+                                    } else {
+                                        Value::Null
+                                    },
+                                    "live_lines": [],
+                                    "transcript_count": transcripts.len(),
+                                    "transcripts": transcripts,
+                                }))
+                            }
+                            Err(_) => None,
+                        }
+                    };
+                    match persisted {
+                        Some(v) => jsonrpc_ok(id, v),
+                        None => jsonrpc_err(id, ERR_NOT_FOUND, e.to_string(), None),
+                    }
+                }
             }
         }
         (ClientRole::Control, "seat.stop") => {
