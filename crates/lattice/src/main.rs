@@ -6543,25 +6543,40 @@ fn run_rust_mcp_stdio(
                 "description": "Spawn a new labeled coding-agent panel (opencode|codex|claude|grok|agy), defaulting to caller's workspace & cwd.",
                 "inputSchema": { "type": "object", "properties": { "harness": { "type": "string" }, "workspace": { "type": "string" }, "name": { "type": "string" }, "cwd": { "type": "string" }, "wait_ready": { "type": "boolean" } }, "required": ["harness"] }
             })),
-            ("lattice_dag_new", "dag.create", false, false, json!({
+            ("lattice_dag_new", "dag.create", false, true, json!({
                 "name": "lattice_dag_new",
                 "description": "Create a 0ms live task DAG using compact shorthand (`id:Title>dep1+dep2@Owner,...`).",
                 "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "nodes": { "type": "string" }, "workspace": { "type": "string" } }, "required": ["name", "nodes"] }
             })),
-            ("lattice_dag_set", "dag.set", false, false, json!({
+            ("lattice_dag_set", "dag.set", false, true, json!({
                 "name": "lattice_dag_set",
                 "description": "Transition a DAG node (start|done|fail|skip|note) and return unlocked ready nodes.",
                 "inputSchema": { "type": "object", "properties": { "node": { "type": "string" }, "action": { "type": "string" }, "owner": { "type": "string" }, "note": { "type": "string" }, "dag_id": { "type": "string" } }, "required": ["node", "action"] }
             })),
-            ("lattice_dag_batch", "dag.batch", false, false, json!({
+            ("lattice_dag_batch", "dag.batch", false, true, json!({
                 "name": "lattice_dag_batch",
                 "description": "Apply multiple DAG node transitions atomically (`done:a,start:b@Core`).",
                 "inputSchema": { "type": "object", "properties": { "ops": { "type": "string" }, "dag_id": { "type": "string" } }, "required": ["ops"] }
             })),
-            ("lattice_dag_status", "dag.status", true, false, json!({
+            ("lattice_dag_status", "dag.status", true, true, json!({
                 "name": "lattice_dag_status",
                 "description": "Show compact live DAG progress & ready nodes.",
                 "inputSchema": { "type": "object", "properties": { "dag_id": { "type": "string" } } }
+            })),
+            ("lattice_dag_list", "dag.list", true, true, json!({
+                "name": "lattice_dag_list",
+                "description": "List all live task DAGs on this machine.",
+                "inputSchema": { "type": "object", "properties": {} }
+            })),
+            ("lattice_dag_delete", "dag.delete", false, true, json!({
+                "name": "lattice_dag_delete",
+                "description": "Delete a live task DAG by dag_id or name.",
+                "inputSchema": { "type": "object", "properties": { "dag_id": { "type": "string" }, "name": { "type": "string" } } }
+            })),
+            ("lattice_dag_artifact_attach", "dag.artifact_attach", false, true, json!({
+                "name": "lattice_dag_artifact_attach",
+                "description": "Attach a build/test/benchmark artifact to a DAG node.",
+                "inputSchema": { "type": "object", "properties": { "dag_id": { "type": "string" }, "node_id": { "type": "string" }, "name": { "type": "string" }, "path": { "type": "string" }, "summary": { "type": "string" }, "metrics": { "type": "object" } }, "required": ["node_id"] }
             })),
             ("lattice_whoami", "agent.whoami", true, false, json!({
                 "name": "lattice_whoami",
@@ -6791,7 +6806,16 @@ fn run_rust_mcp_stdio(
                                 obj.insert("delivery_mode".to_string(), json!("mailbox"));
                                 obj.insert("wake_agent".to_string(), json!(true));
                             }
-                            _ => {}
+                            _ => {
+                                if let Some(src) = tool_args.as_object() {
+                                    for (k, v) in src {
+                                        obj.insert(k.clone(), v.clone());
+                                    }
+                                }
+                                if let Some(ref sid) = caller_seat {
+                                    obj.entry("seat_id".to_string()).or_insert_with(|| json!(sid));
+                                }
+                            }
                         }
                     }
                     match ctrl.call(rpc_method, params) {

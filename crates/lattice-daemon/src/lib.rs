@@ -68,6 +68,7 @@ use lattice_storage::{
 };
 use serde_json::{Value, json};
 
+pub mod agent_tools;
 pub mod cli;
 pub mod dag_engine;
 pub mod mcp_http;
@@ -1321,6 +1322,8 @@ impl RunningDaemon {
             None
         };
 
+        dag_engine::warm_cache(&state.data_dir);
+
         let mcp_http_task = match mcp_http::spawn_always_on_mcp_http(
             state.clone(),
             runtime_dir,
@@ -2389,6 +2392,7 @@ async fn dispatch(
         "session.pane.list",
         "session.pane.get",
         "session.pane.read",
+        "agent.read",
         "session.pane.send_text",
         "session.pane.send_keys",
         "session.pane.run",
@@ -2405,8 +2409,19 @@ async fn dispatch(
         "dag.batch",
         "dag.status",
         "dag.get",
+        "dag.ready",
+        "dag.path",
         "dag.list",
         "dag.reset",
+        "dag.delete",
+        "dag.artifact_attach",
+        "dag.inspect",
+        "dag.export",
+        "fs.write_file",
+        "service.probe",
+        "code.exec",
+        "code.diff",
+        "benchmark.run",
     ];
     if !matches!(*role, ClientRole::Unauthenticated)
         && REMOTE_FORWARDABLE_METHODS.contains(&method)
@@ -2739,7 +2754,7 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
         }
-        (ClientRole::Control, "session.pane.read") => {
+        (ClientRole::Control, "session.pane.read" | "agent.read") => {
             let target = params
                 .get("target")
                 .or_else(|| params.get("seat_id"))
@@ -9410,6 +9425,38 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
         }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.ready") => {
+            match dag_engine::get_dag_status(&state.data_dir, &params) {
+                Ok(v) => jsonrpc_ok(
+                    id,
+                    json!({
+                        "ok": true,
+                        "dag_id": v.get("dag_id").cloned().unwrap_or(Value::Null),
+                        "name": v.get("name").cloned().unwrap_or(Value::Null),
+                        "ready_nodes": v.get("ready_nodes").cloned().unwrap_or_else(|| json!([])),
+                    }),
+                ),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.path") => {
+            match dag_engine::get_dag_status(&state.data_dir, &params) {
+                Ok(v) => {
+                    let dag_id = v["dag_id"].as_str().unwrap_or("");
+                    let p = state.data_dir.join("dags").join(format!("{dag_id}.json"));
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "ok": true,
+                            "dag_id": dag_id,
+                            "path": p.display().to_string(),
+                            "schema": "lattice.dag/v1",
+                        }),
+                    )
+                }
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
         (ClientRole::Control | ClientRole::Adapter { .. }, "dag.list") => {
             jsonrpc_ok(id, dag_engine::list_dags(&state.data_dir))
         }
@@ -9418,6 +9465,250 @@ async fn dispatch(
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.delete") => {
+            match dag_engine::delete_dag(&state.data_dir, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.artifact_attach") => {
+            match dag_engine::attach_dag_artifact(&state.data_dir, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.inspect") => {
+            match dag_engine::inspect_dag_node(&state.data_dir, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.export") => {
+            match dag_engine::export_dag(&state.data_dir, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
+            }
+        }
+        (ClientRole::Control, "code.diff") => {
+            match agent_tools::diff_review(&params).await {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+
+        // ── Native Pure-Rust Agent Productivity Tools (fs.write_file, service.probe, code.exec, benchmark.run, msg.broadcast) ──
+        (ClientRole::Control, "fs.write_file") => {
+            if is_remote_mesh {
+                let allowed = {
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_mesh_policy()
+                        .unwrap_or_default()
+                        .files_write
+                };
+                if !allowed {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote file write disabled by local policy 'files_write'",
+                        Some(json!({ "policy_key": "files_write" })),
+                    );
+                }
+            }
+            match agent_tools::fs_write_file(&params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control, "service.probe") => {
+            match agent_tools::service_probe(&params).await {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control, "code.exec") => {
+            if is_remote_mesh {
+                let allowed = {
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_mesh_policy()
+                        .unwrap_or_default()
+                        .panes_input
+                };
+                if !allowed {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote code execution disabled by local policy 'panes_input'",
+                        Some(json!({ "policy_key": "panes_input" })),
+                    );
+                }
+            }
+            match agent_tools::code_exec(&params).await {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control, "benchmark.run") => {
+            if is_remote_mesh {
+                let allowed = {
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_mesh_policy()
+                        .unwrap_or_default()
+                        .panes_input
+                };
+                if !allowed {
+                    return jsonrpc_err(
+                        id,
+                        ERR_FORBIDDEN_SCOPE,
+                        "FORBIDDEN_SCOPE: remote benchmark execution disabled by local policy 'panes_input'",
+                        Some(json!({ "policy_key": "panes_input" })),
+                    );
+                }
+            }
+            match agent_tools::benchmark_run(&state.data_dir, &params).await {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "msg.broadcast") => {
+            let from_seat = match role {
+                ClientRole::Adapter { seat_id, .. } => seat_id.clone(),
+                _ => param_nonempty_str(&params, &["from_seat", "from", "_caller_seat_id"])
+                    .unwrap_or_else(|| "control".to_string()),
+            };
+            let Some(text) = param_nonempty_str(&params, &["text", "message", "body"]) else {
+                return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.message or params.text", None);
+            };
+            let lane = param_nonempty_str(&params, &["lane"]).unwrap_or_else(|| "default".to_string());
+            let subject = param_nonempty_str(&params, &["subject"]);
+            let doc = session::load_arc(&state.data_dir);
+            let mut target_seats: Vec<(String, String)> = Vec::new();
+            let mut seen = HashSet::new();
+
+            if let Some(arr) = params.get("targets").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(raw_t) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        && let Some(rt) = session::resolve_target_for_caller(&doc, Some(&from_seat), raw_t)
+                            .or_else(|| session::resolve_target(&doc, raw_t))
+                        && seen.insert(rt.seat_id.clone())
+                    {
+                        let disp = if !rt.pane_name.trim().is_empty() {
+                            rt.pane_name
+                        } else {
+                            rt.seat_id.clone()
+                        };
+                        target_seats.push((rt.seat_id, disp));
+                    }
+                }
+            } else {
+                let scope = params
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("workspace");
+                let ws_filter = params.get("workspace").and_then(|v| v.as_str()).map(str::trim);
+                let caller_ws_id = if scope.eq_ignore_ascii_case("all") {
+                    None
+                } else if let Some(wf) = ws_filter.filter(|s| !s.is_empty()) {
+                    doc.workspaces
+                        .iter()
+                        .find(|w| w.id.eq_ignore_ascii_case(wf) || w.name.eq_ignore_ascii_case(wf))
+                        .map(|w| w.id.clone())
+                } else {
+                    doc.workspaces.iter().find_map(|w| {
+                        w.tabs
+                            .iter()
+                            .any(|t| t.panes.iter().any(|p| p.seat_id.eq_ignore_ascii_case(&from_seat)))
+                            .then(|| w.id.clone())
+                    })
+                };
+                for w in &doc.workspaces {
+                    if let Some(ref cws) = caller_ws_id
+                        && &w.id != cws
+                    {
+                        continue;
+                    }
+                    for t in &w.tabs {
+                        for p in &t.panes {
+                            if p.seat_id.eq_ignore_ascii_case(&from_seat) {
+                                continue;
+                            }
+                            if seen.insert(p.seat_id.clone()) {
+                                let disp = if !p.name.trim().is_empty() {
+                                    p.name.clone()
+                                } else {
+                                    p.seat_id.clone()
+                                };
+                                target_seats.push((p.seat_id.clone(), disp));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut delivered = Vec::new();
+            let mut failed = Vec::new();
+            for (to_sid, disp) in target_seats {
+                let mut payload = json!({
+                    "_lane": lane,
+                    "_delivery_mode": "mailbox",
+                    "_broadcast": true,
+                    "_reply_to_seat": from_seat,
+                });
+                if let Some(ref subj) = subject
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("subject".to_string(), json!(subj));
+                }
+                let input = AgentMessageEnqueueInput {
+                    from_seat: from_seat.clone(),
+                    to_machine: None,
+                    to_target: to_sid.clone(),
+                    correlation_id: None,
+                    reply_to: Some(from_seat.clone()),
+                    subject: subject.clone(),
+                    priority: Some(0),
+                    max_attempts: Some(3),
+                    deliver_when_idle: false,
+                    wake_agent: true,
+                    delay_ms: None,
+                    ttl_ms: Some(3_600_000),
+                    idempotency_key: None,
+                    text: text.clone(),
+                    payload,
+                };
+                let enq = state
+                    .concurrent_store
+                    .enqueue_agent_message_concurrent(&input, is_remote_mesh);
+                match enq {
+                    Ok((msg, _)) => {
+                        let seq = state.mailbox_hub.notify_seat(&msg.to_target);
+                        delivered.push(json!({ "seat_id": to_sid, "name": disp, "msg_id": msg.msg_id, "inbox_seq": seq }));
+                    }
+                    Err(e) => {
+                        failed.push(json!({ "seat_id": to_sid, "name": disp, "error": e.to_string() }));
+                    }
+                }
+            }
+            jsonrpc_ok(
+                id,
+                json!({
+                    "ok": failed.is_empty(),
+                    "sent": delivered.len(),
+                    "failed_count": failed.len(),
+                    "lane": lane,
+                    "delivered_to": delivered,
+                    "failed": failed,
+                }),
+            )
         }
 
         // ── Unified Durable Queued Agent Messaging (`msg.*` + native `agent.*` parity on control.sock) ──
@@ -9521,6 +9812,7 @@ async fn dispatch(
                 };
                 if let Some(res_target) =
                     session::resolve_target_for_caller(&doc, caller_hint, &to_target)
+                        .or_else(|| session::resolve_target(&doc, &to_target))
                 {
                     resolved_display_name = Some(if !res_target.pane_name.trim().is_empty() {
                         res_target.pane_name.clone()

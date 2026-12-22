@@ -779,7 +779,11 @@ pub fn check_for_update(
             if source.is_none() {
                 source = Some("git_origin_main".to_string());
             }
-            if CURRENT_FULL_REVISION != "unknown"
+            // Only flag a git-SHA mismatch as an available update when no newer-version-aware
+            // GitHub Release is authoritative (prevents upgrade loops when a published release
+            // matches CURRENT_VERSION while dev commits sit on origin/main).
+            if source.as_deref() != Some("github_release")
+                && CURRENT_FULL_REVISION != "unknown"
                 && CURRENT_REVISION != "unknown"
                 && !full_sha.starts_with(CURRENT_REVISION)
                 && short_sha != CURRENT_REVISION

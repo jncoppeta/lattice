@@ -2610,6 +2610,9 @@ fn build_sandboxed_tokio_command(
 
     let mut cmd = Command::new(&cmd_prog);
     cmd.args(&cmd_args);
+    // Ensure cancelled/dropped seat futures immediately terminate bwrap / headless harness children
+    // instead of leaving hanging seat agent processes alive after bundle.cancel or bundle.delete.
+    cmd.kill_on_drop(true);
 
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     if apply_seccomp || fallback_landlock_policy.is_some() {
@@ -2827,6 +2830,7 @@ async fn run_opencode(
         && let Some(sid) = session_id.as_deref().filter(|s| is_safe_cli_value(s))
     {
         let mut exp_cmd = Command::new(&opencode_bin);
+        exp_cmd.kill_on_drop(true);
         for s in SENSITIVE_DAEMON_ENV_VARS {
             exp_cmd.env_remove(s);
         }

@@ -58,12 +58,24 @@ async function main() {
 					method,
 					params
 				})
-			const [sess, bl] = await Promise.all([rpc('session.get'), rpc('bundle.list', { limit: 200 })])
+			const [sess, bl, pl] = await Promise.all([
+				rpc('session.get'),
+				rpc('bundle.list', { limit: 200 }),
+				rpc('session.pane.list', {})
+			])
 			const wss = (sess.result?.doc?.workspaces || sess.result?.workspaces || []).filter((w) =>
-				/^L\d+-/.test(w.name || '')
+				/^(L|E)\d+-/.test(w.name || '') || /-(L|E)\d+-/.test(w.name || '')
 			)
 			await Promise.all(
 				wss.map((w) => rpc('session.workspace.close', { workspace_id: w.id, force: true }))
+			)
+			const stalePanes = (pl.result?.panes || []).filter(
+				(p) =>
+					/^(rev|bld|review-panel|build-offload|probe|stage|oc)-/.test(p.name || '') ||
+					/-(L|E)\d+-/.test(p.name || '')
+			)
+			await Promise.all(
+				stalePanes.map((p) => rpc('session.pane.close', { target: p.seat_id, force: true }))
 			)
 			const runs = bl.result?.runs || []
 			await Promise.all(

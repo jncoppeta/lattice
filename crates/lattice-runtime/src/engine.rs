@@ -1039,7 +1039,31 @@ impl ExecutionEngine {
                     sandbox: Some(sandbox_policy),
                 };
 
-                match run_adapter_turn(&inv, &eng.pty).await {
+                let mut dlg_cancel_rx = eng
+                    .active_cancels
+                    .lock()
+                    .unwrap()
+                    .get(&run_id)
+                    .map(|tx| tx.subscribe());
+                let turn_res = if let Some(ref mut crx) = dlg_cancel_rx {
+                    if *crx.borrow() {
+                        Err(lattice_adapters::AdapterError::ExecutionFailed {
+                            code: None,
+                            message: "run cancelled".to_string(),
+                        })
+                    } else {
+                        tokio::select! {
+                            r = run_adapter_turn(&inv, &eng.pty) => r,
+                            _ = crx.changed() => Err(lattice_adapters::AdapterError::ExecutionFailed {
+                                code: None,
+                                message: "run cancelled".to_string(),
+                            }),
+                        }
+                    }
+                } else {
+                    run_adapter_turn(&inv, &eng.pty).await
+                };
+                match turn_res {
                     Ok(turn) => {
                         {
                             let mut st = eng.store.lock().unwrap();
@@ -1947,7 +1971,48 @@ impl ExecutionEngine {
             };
 
             let turn_started_at = std::time::SystemTime::now();
-            let turn = match run_adapter_turn(&inv, &self.pty).await {
+            if *cancel_rx.borrow() {
+                return Ok("on_failure".to_string());
+            }
+            let mut turn_res = tokio::select! {
+                res = run_adapter_turn(&inv, &self.pty) => res,
+                _ = cancel_rx.changed() => {
+                    // Dropping run_adapter_turn triggers kill_on_drop(true) on bwrap / harness child
+                    // immediately so zero hanging seat agents survive bundle.cancel / bundle.delete.
+                    let mut st = self.store.lock().unwrap();
+                    let _ = st.update_instance_session(&instance_id, None, "cancelled");
+                    let _ = st.update_seat_state(&seat_id, "cancelled", None, None);
+                    return Ok("on_failure".to_string());
+                }
+            };
+            // Transient startup resilience: if the harness exited/errored within 20s (e.g., cold-start
+            // contention on shared `opencode serve --service` or brief 429 burst under 80+ concurrent
+            // agents), retry once after a short cancel-aware backoff before marking the seat crashed.
+            if turn_res.is_err()
+                && !*cancel_rx.borrow()
+                && turn_started_at.elapsed().unwrap_or_default().as_secs() < 20
+            {
+                let retry_cancelled = tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => false,
+                    _ = cancel_rx.changed() => true,
+                };
+                if retry_cancelled || *cancel_rx.borrow() {
+                    let mut st = self.store.lock().unwrap();
+                    let _ = st.update_instance_session(&instance_id, None, "cancelled");
+                    let _ = st.update_seat_state(&seat_id, "cancelled", None, None);
+                    return Ok("on_failure".to_string());
+                }
+                turn_res = tokio::select! {
+                    res = run_adapter_turn(&inv, &self.pty) => res,
+                    _ = cancel_rx.changed() => {
+                        let mut st = self.store.lock().unwrap();
+                        let _ = st.update_instance_session(&instance_id, None, "cancelled");
+                        let _ = st.update_seat_state(&seat_id, "cancelled", None, None);
+                        return Ok("on_failure".to_string());
+                    }
+                };
+            }
+            let turn = match turn_res {
                 Ok(t) => t,
                 Err(e) => {
                     let msg = e.to_string();
@@ -2504,6 +2569,16 @@ impl ExecutionEngine {
         self.emit_graph_update(run_id);
 
         let (branch_cancel_tx, branch_cancel_rx) = watch::channel(false);
+        // Propagate parent run cancellation / deletion into every parallel branch immediately
+        // so dropping `run_adapter_turn` triggers `kill_on_drop(true)` on every bwrap seat child.
+        let mut parent_cancel_fwd = cancel_rx.clone();
+        let fwd_tx = branch_cancel_tx.clone();
+        let cancel_fwd_handle = tokio::spawn(async move {
+            if !*parent_cancel_fwd.borrow() {
+                let _ = parent_cancel_fwd.changed().await;
+            }
+            let _ = fwd_tx.send(true);
+        });
         let mut handles = Vec::new();
 
         for (branch_id, branch_def) in branches {
@@ -2601,6 +2676,12 @@ impl ExecutionEngine {
                     failure_reasons.push(format!("branch join error: {e}"));
                 }
             }
+        }
+
+        cancel_fwd_handle.abort();
+
+        if *cancel_rx.borrow() {
+            return Ok("on_failure".to_string());
         }
 
         if all_passed {

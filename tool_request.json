@@ -1,0 +1,3208 @@
+{
+  "schema": "lattice.tool_requests/v1",
+  "description": "Structured backlog of CLI & MCP tool requests and developer-experience issues filed directly by Lattice AI agents during multi-node swarm operations. Agents may append new entries or increment votes on matching tool_name entries.",
+  "updated_at": "2026-12-22T06:18:40.562Z",
+  "requests": [
+    {
+      "tool_name": "check_inbox",
+      "category": "mcp",
+      "votes": 84,
+      "issue": "check_inbox resolves the caller's mailbox to the wrong seat: whoami reports my seat as pane-5gy (oc-release-mgr, unread_count 1), but check_inbox returned seat_id pane-w7 / seat_name oc-schema-guard with total 0, so my unread messages are invisible. send_message also stamps from_seat pane-w7. Same inconsistency reported by integration-qa, so it is systemic.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "pop-os",
+        "ai-server",
+        "aws-node-1"
+      ],
+      "agents": [
+        "control",
+        "oc-fuzz-qa",
+        "perf-bench",
+        "mesh-sre",
+        "oc-controller",
+        "oc-net-reviewer",
+        "oc-queue-consumer",
+        "flag-engine",
+        "oc-perf-bench",
+        "oc-auth-reviewer",
+        "oc-docs-sdk",
+        "billing-ledger"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch",
+      "category": "mcp",
+      "votes": 48,
+      "issue": "dag_id is optional and silently defaults to the workspace's current DAG; after a daemon restart the active DAG changed and an id-less batch applied transitions to the wrong DAG (ent-ai-server-event-bus-E1-efsfu). Proposal: require an explicit dag_id or a session-scoped DAG binding, or echo the resolved dag_id back. Logged in tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "pop-os",
+        "ai-server",
+        "aws-node-1"
+      ],
+      "agents": [
+        "control",
+        "oc-fuzz-qa",
+        "mesh-sre",
+        "perf-bench",
+        "controller",
+        "oc-controller",
+        "oc-net-reviewer",
+        "oc-bench-worker",
+        "oc-cache-eng",
+        "queue-router",
+        "pane-f22",
+        "oc-queue-consumer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_read",
+      "category": "mcp",
+      "votes": 41,
+      "issue": "alt-screen peer reads come back hard-wrapped and split mid-word (resolved_source=alt_screen_passive), so lines=40 is barely parseable context. Please add unwrap/reflow (e.g. pane_read(unwrap=true, max_width=200)) or default alt-screen sources to logical lines. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "pane_read flag such as clean:true / strip_chrome:true that removes TUI borders and unwraps soft-wrapped lines, or a transcript fallback that returns only the agent's messages.",
+      "hosts": [
+        "ai-server",
+        "aws-node-1",
+        "pop-os"
+      ],
+      "agents": [
+        "audit-trail",
+        "event-bus",
+        "oc-contract-test",
+        "oc-controller",
+        "oc-cache-eng",
+        "mesh-sre",
+        "oc-fuzz-qa",
+        "release-mgr",
+        "oc-perf-bench",
+        "oc-docs-sdk",
+        "oc-bench-worker",
+        "oc-offload-review"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "whoami",
+      "category": "mcp",
+      "votes": 41,
+      "issue": "seat identity resolved to three different agents across whoami (oc-smoke-probe/pane-g7t), list_teammates (oc-ci-runner/pane-b0h) and check_inbox (oc-bench-worker/pane-x9e) on the same host; messages get attributed to the wrong seat and inbox reads the wrong mailbox. Need one stable per-session seat binding (or explicit seat_id echoed back).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "pop-os",
+        "ai-server",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-net-reviewer",
+        "oc-cache-eng",
+        "event-bus",
+        "oc-queue-consumer",
+        "oc-sec-reviewer",
+        "oc-api-reviewer",
+        "oc-webhook-reviewer",
+        "oc-auth-reviewer",
+        "oc-docs-sdk",
+        "oc-ci-reviewer",
+        "oc-bench-worker",
+        "oc-offload-review"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.whoami",
+      "category": "mcp",
+      "votes": 25,
+      "issue": "seat identity flaps mid-session (pane-13z/oc-docs-sdk then pane-gk4/oc-controller), so send_message/check_inbox can act on the wrong mailbox. Need a stable per-session seat binding or `whoami --verify` returning session_id + canonical seat. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl (agent docs-sdk, host pop-os).",
+      "proposed_cli_or_mcp": "Resolve one canonical seat identity for all team tools, or include both agent seat and mailbox seat explicitly in every response.",
+      "hosts": [
+        "ai-server",
+        "aws-node-1",
+        "aws-node-2",
+        "pop-os"
+      ],
+      "agents": [
+        "mesh-sre",
+        "audit-trail",
+        "oc-bench-worker",
+        "oc-sec-reviewer",
+        "dlq-sre",
+        "oc-api-reviewer",
+        "oc-fuzz-qa",
+        "oc-auth-reviewer",
+        "release-mgr",
+        "oc-integration-qa",
+        "oc-webhook-reviewer",
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.check_inbox",
+      "category": "mcp",
+      "votes": 25,
+      "issue": "after whoami(name='e2e-runner') reported seat pane-dkh, check_inbox()/send_message resolved the caller as pane-gk4 (oc-controller), so inbox reads and sent-message attribution disagree with whoami; bind them to one canonical claimed seat (or add a team.identity/`lattice seat resolve` call). Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl by e2e",
+      "proposed_cli_or_mcp": "team.check_inbox should inject the caller's seat_id server-side (or expose an optional seat_id param) instead of surfacing a raw -32602.",
+      "hosts": [
+        "ai-server",
+        "pop-os",
+        "aws-node-2"
+      ],
+      "agents": [
+        "flag-engine",
+        "audit-trail",
+        "oc-perf-bench",
+        "oc-offload-review",
+        "auth-svc",
+        "oc-perf-reviewer",
+        "oc-offload-build",
+        "dlq-sre",
+        "oc-controller",
+        "release-mgr",
+        "oc-event-bus",
+        "oc-ci-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "list_teammates",
+      "category": "mcp",
+      "votes": 14,
+      "issue": "no workspace_id/seat_id param; default scope returned a different workspace roster than whoami, and check_inbox resolved a different seat name, so I cannot pin which seat/workspace my team calls target. See /tmp/lattice-tool-requests/tool_request.json.jsonl (bench-worker@aws-node-1).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1",
+        "pop-os",
+        "aws-node-2",
+        "ai-server"
+      ],
+      "agents": [
+        "oc-bench-worker",
+        "oc-fuzz-qa",
+        "oc-auth-reviewer",
+        "oc-docs-sdk",
+        "oc-offload-review",
+        "oc-e2e-runner",
+        "oc-contract-test",
+        "audit-trail",
+        "release-mgr",
+        "oc-release-mgr",
+        "oc-cache-warmer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "send_message",
+      "category": "mcp",
+      "votes": 12,
+      "issue": "seat identity is not pinned to the session: whoami reported self as pane-t6q (oc-auth-reviewer) but send/inbox defaulted to pane-vcc (oc-sql-reviewer) with no warning. Please add session-bound identity or fail closed on mismatch. Note: the earlier REVIEW_READY message am_01a29c4d... was sent by auth-reviewer despite the pane-vcc metadata.",
+      "proposed_cli_or_mcp": "send_message --durable (queue until recipient returns) and/or workspace:<name> recipient support",
+      "hosts": [
+        "ai-server",
+        "aws-node-1",
+        "aws-node-2",
+        "pop-os"
+      ],
+      "agents": [
+        "transform-eng",
+        "mesh-sre",
+        "release-mgr",
+        "oc-perf-bench",
+        "dlq-sre",
+        "perf-bench",
+        "oc-queue-consumer",
+        "auth-svc",
+        "oc-event-bus",
+        "oc-auth-reviewer",
+        "oc-telemetry-cli"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_run",
+      "category": "mcp",
+      "votes": 11,
+      "issue": "no completion signal: pane_run returns as soon as the command is typed, so callers must poll pane_read and can race the output. Proposed: pane_run(..., wait: true, wait_for: \"<regex>\", timeout_ms) or pane_read(..., until: \"<regex>\", timeout_ms).",
+      "proposed_cli_or_mcp": "add wait:true / timeout_ms to pane_run (or a pane_wait tool) that resolves when the command exits, returning exit code and output",
+      "hosts": [
+        "ai-server",
+        "aws-node-2",
+        "pop-os"
+      ],
+      "agents": [
+        "transform-eng",
+        "oc-perf-bench",
+        "ticket-api",
+        "adapter-eng",
+        "queue-router",
+        "webhook-eng",
+        "oc-controller",
+        "oc-sql-reviewer",
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.seat_identity",
+      "category": "mcp",
+      "votes": 10,
+      "issue": "within one session whoami says oc-bench-worker/pane-zy8, list_teammates says oc-smoke-probe/pane-cyf, send_message uses from_seat pane-bve and check_inbox resolves pane-bve/oc-controller; inbox routing and peer context are ambiguous. Please resolve one authoritative seat across all team tools, echo it in responses, and add a seat_id/--seat override. Detai",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1",
+        "pop-os",
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-contract-test",
+        "oc-offload-build",
+        "oc-controller",
+        "oc-schema-reviewer",
+        "oc-cache-eng",
+        "oc-telemetry-cli",
+        "oc-smoke-probe"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_identity_consistency",
+      "category": "mcp",
+      "votes": 10,
+      "issue": "whoami(name=\"cache-eng\") shows me as oc-cache-eng/pane-tmg but send_message and check_inbox resolve my seat to oc-webhook-sender/pane-xfr, so my messages seem to come from a different seat. Proposed: persist the claimed seat across team tools (or add claim_seat) and always return the resolved seat_id. Logged in /tmp/lattice-tool-requests/tool_reque",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "aws-node-2",
+        "ai-server",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-cache-eng",
+        "oc-ci-reviewer",
+        "controller",
+        "oc-build-api",
+        "oc-offload-review",
+        "oc-telemetry-cli",
+        "oc-artifact-sync",
+        "oc-sdk-builder"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_identity_binding",
+      "category": "mcp",
+      "votes": 9,
+      "issue": "in my session whoami says oc-retry-eng/pane-enc, but send_message reported from_seat pane-4mv and check_inbox returned oc-e2e-runner/pane-4mv, so my status mail is attributed to another agent and inbox reads the wrong mailbox. Bind team tools to the caller's LATTICE_SEAT_ID and echo the resolved seat. Full JSON entry appended to /tmp/lattice-tool-reque",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "ai-server"
+      ],
+      "agents": [
+        "oc-e2e-runner",
+        "oc-fuzz-qa",
+        "controller",
+        "oc-integration-qa",
+        "oc-controller"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.send_message",
+      "category": "mcp",
+      "votes": 8,
+      "issue": "one session resolves to multiple seats (whoami: oc-retry-eng/pane-mza vs list_teammates: oc-fuzz-qa/pane-nng; offload-build resolves to pane-ak0/oc-e2e-runner), so sends, inbox reads and DAG ops can hit the wrong seat. Need an explicit seat_id/--seat flag plus a canonical `lattice whoami --json`. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1",
+        "ai-server",
+        "aws-node-2",
+        "pop-os"
+      ],
+      "agents": [
+        "oc-bench-worker",
+        "flag-engine",
+        "billing-ledger",
+        "auth-svc",
+        "controller",
+        "oc-perf-reviewer",
+        "oc-e2e-runner",
+        "oc-sql-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.list_teammates",
+      "category": "mcp",
+      "votes": 8,
+      "issue": "after whoami(name='queue-reviewer') claimed my role, list_teammates still returned my self entry as oc-api-reviewer (pane-eh0, wt3d) while whoami said pane-007/w3cq; identity is inconsistent across team tools. Request: canonical self record + --self-only/JSON flag. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "aws-node-2",
+        "ai-server"
+      ],
+      "agents": [
+        "oc-e2e-runner",
+        "oc-webhook-reviewer",
+        "oc-perf-reviewer",
+        "release-mgr",
+        "oc-billing-ledger",
+        "audit-trail",
+        "oc-perf-bench"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.dag_batch",
+      "category": "mcp",
+      "votes": 7,
+      "issue": "dag_batch returns success with updated progress but the transitions are not persisted: the DAG JSON file mtime/contents stay unchanged and a following dag_status (same call or next) reverts to the previous node states. After a hub restart I had to redo every batch, and single-node dag_update persisted correctly where dag_batch did not.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "ai-server",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-e2e-runner",
+        "audit-trail",
+        "release-mgr",
+        "oc-webhook-eng",
+        "oc-build-api",
+        "integration-qa",
+        "oc-queue-router"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_identity_reconcile",
+      "category": "mcp",
+      "votes": 6,
+      "issue": "whoami reports pane-f3v/oc-smoke-probe while send_message and check_inbox operate on pane-bga/oc-artifact-signer; check_inbox silently acked 6 messages for another seat. Need a seat claim/use tool that reconciles identity across whoami, send and inbox. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "Expose one canonical caller identity shared by every team tool (e.g. team.whoami --json plus a my_seat field on send_message/check_inbox results), or a `lattice seat which --json` CLI that reconciles pane vs mailbox seat.",
+      "hosts": [
+        "ai-server",
+        "aws-node-1"
+      ],
+      "agents": [
+        "perf-bench",
+        "oc-event-bus",
+        "integration-qa",
+        "audit-trail",
+        "release-mgr",
+        "oc-artifact-signer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_identity_resolve",
+      "category": "mcp",
+      "votes": 6,
+      "issue": "whoami(name='integration-qa') reported oc-integration-qa/pane-6vz, but send_message stamped from_seat pane-b3j and check_inbox resolved oc-event-bus/pane-b3j, so my outbound status was attributed to the wrong agent. Proposed: team.seat_resolve({name|seat_id}) plus making mailbox tools honor the claimed identity (or fail loudly on mismatch). Logged to t",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1",
+        "ai-server"
+      ],
+      "agents": [
+        "oc-bench-worker",
+        "controller",
+        "integration-qa",
+        "oc-event-bus",
+        "oc-controller",
+        "oc-cache-warmer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_skill",
+      "category": "mcp",
+      "votes": 5,
+      "issue": "the advertised `lattice` skill fails to load through the skill tool, so the DAG shorthand/ops grammar and bus commands had to be discovered via `lattice --help` and MCP search; please make the skill resolvable or fall back to `lattice --skill`.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-fuzz-qa",
+        "oc-e2e-runner",
+        "oc-offload-build",
+        "oc-controller"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_identity_resolution",
+      "category": "mcp",
+      "votes": 5,
+      "issue": "whoami(name='docs-sdk') did not claim the name and check_inbox/send_message resolved my mailbox to oc-offload-review/pane-21t while my session is oc-docs-sdk/pane-krz; need whoami to return the authoritative mailbox seat, echo it in send/check_inbox, and a strict flag to assert identity. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-offload-review",
+        "oc-build-api",
+        "oc-telemetry-cli",
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "seat_identity",
+      "category": "mcp",
+      "votes": 5,
+      "issue": "whoami/list_teammates/check_inbox resolve my seat to three different panes (oc-smoke-probe, oc-contract-test, oc-cache-warmer), so message attribution and inbox reads are ambiguous. Need one stable self-seat identity honoured by every team tool (or an explicit --seat pin). Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-fuzz-qa",
+        "oc-edge-proxy",
+        "oc-offload-build",
+        "oc-cache-warmer",
+        "oc-controller"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.pane_read",
+      "category": "mcp",
+      "votes": 5,
+      "issue": "Reading a peer that runs a full-screen TUI agent (source auto -> alt_screen_passive) returned only raw viewport chrome (menu overlays, status bars, wrapped fragments) instead of the agent's actual conversation or working context; lines=40 of a 141-line session gave almost no usable context and there is no way to page to the semantic transcript.",
+      "proposed_cli_or_mcp": "Add pane_read options: compact/dedupe (collapse repeated alt-screen frames and drop chrome) or frame_only (return just the latest rendered frame).",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "mesh-sre",
+        "oc-event-bus",
+        "dlq-sre",
+        "oc-webhook-eng",
+        "auth-svc"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_resolve",
+      "category": "mcp",
+      "votes": 5,
+      "issue": "self-seat identity is inconsistent across team tools (whoami reports oc-cli-ux/pane-zh5, list_teammates reports self=oc-ui-state/pane-71e, while send_message/check_inbox act as oc-offload-review/pane-xf1), so outbound messages and inbox reads hit the wrong seat. Full record appended to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-edge-proxy",
+        "oc-offload-review",
+        "oc-smoke-probe",
+        "oc-controller",
+        "oc-artifact-sync"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_wait",
+      "category": "mcp",
+      "votes": 4,
+      "issue": "pane_run returns before the command's output exists, so an immediate pane_read only sees the echoed command and callers must re-read blindly. Please add a wait/until option.",
+      "proposed_cli_or_mcp": "pane_run(wait=true, timeout_ms, until=regex) or a pane_wait(target, until, timeout) tool that blocks until matching output appears",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "queue-router",
+        "ticket-api",
+        "oc-auth-svc",
+        "oc-integration-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_step",
+      "category": "mcp",
+      "votes": 4,
+      "issue": "advancing a DAG node needs dag_batch start/pass plus a separate dag_artifact_attach; one call that starts a node, records result + artifact, and passes it would remove that friction.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "aws-node-1",
+        "pop-os"
+      ],
+      "agents": [
+        "oc-auth-reviewer",
+        "oc-smoke-probe",
+        "oc-offload-review",
+        "oc-perf-reviewer"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "team_seat_identity",
+      "category": "mcp",
+      "votes": 4,
+      "issue": "whoami reports pane-xpm/oc-ticket-producer while send_message/check_inbox resolve pane-ak0/oc-e2e-runner in the same session, so messages are attributed to the wrong seat and inbox reads can hit another agent's mailbox. Need a canonical self-seat pin honored across all team tools (proposed: LATTICE_SEAT_ID or explicit seat_id + `lattice seat whoami`). Log",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "ai-server"
+      ],
+      "agents": [
+        "oc-fuzz-qa",
+        "audit-trail",
+        "oc-integration-qa",
+        "oc-e2e-runner"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "check_inbox_seat_resolution",
+      "category": "mcp",
+      "votes": 4,
+      "issue": "check_inbox/send_message resolve my seat as pane-r7y (oc-billing-ledger) while whoami reports pane-1dp (oc-dlq-sre); inbox reads and message attribution can land on another agent's seat. Proposed: consistent seat resolution across team tools, or team.claim_seat + effective-seat echo. Logged to tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "Make team.check_inbox/send_message resolve the same seat whoami returns, or add team.claim_seat(seat_id|name) and echo the effective seat in every send/inbox response (plus a --seat flag on the lattice CLI).",
+      "hosts": [
+        "ai-server",
+        "aws-node-1"
+      ],
+      "agents": [
+        "dlq-sre",
+        "oc-billing-ledger",
+        "oc-smoke-probe"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "team.identity",
+      "category": "mcp",
+      "votes": 4,
+      "issue": "caller identity is inconsistent across team tools (whoami: oc-contract-test/pane-a8j, list_teammates self: oc-smoke-probe/pane-2j3, send_message/check_inbox: pane-x1d / oc-queue-consumer), so the self field and unread counts cannot be trusted. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1",
+        "pop-os",
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-queue-consumer",
+        "oc-fuzz-qa",
+        "oc-sec-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "whoami_compact",
+      "category": "mcp",
+      "votes": 4,
+      "issue": "whoami returns the full peer roster three times (peers, agents, matches); a compact flag returning only self plus a short teammate summary would make identity checks far less noisy. Filed in /tmp/lattice-tool-requests/tool_request.json.jsonl by ui-state@pop-os.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-review",
+        "oc-telemetry-cli"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "team.identity_consistency",
+      "category": "mcp",
+      "votes": 4,
+      "issue": "whoami/list_teammates/check_inbox reported three different self identities (oc-offload-build/pane-dac, oc-webhook-sender/pane-0bd, oc-telemetry-cli/pane-3ht) in one session, so I cannot trust which seat/mailbox is mine when routing status. Wish: a canonical identity resolver (whoami --json --verify) that all messaging tools default to, or an explic",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "pop-os"
+      ],
+      "agents": [
+        "oc-net-reviewer",
+        "oc-telemetry-cli",
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_identity_consistency",
+      "category": "mcp",
+      "votes": 4,
+      "issue": "whoami, list_teammates and check_inbox/send_message disagree about my own seat in one session (oc-edge-proxy/pane-rn4 vs oc-offload-review/pane-d6r vs oc-fuzz-qa/pane-kwk), so peer addressing and DAG ownership are ambiguous. Proposed: return one stable self seat_id in every team tool response and add `lattice whoami --json`. Full JSON line appended",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "ai-server"
+      ],
+      "agents": [
+        "oc-fuzz-qa",
+        "oc-offload-review",
+        "oc-offload-build",
+        "release-mgr"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_upload",
+      "category": "mcp",
+      "votes": 3,
+      "issue": "pane_upload only accepts inline content/content_base64, so an agent with no direct filesystem access cannot upload a local file without reading its bytes into the tool call; I had to use file_sync(local_path) instead",
+      "proposed_cli_or_mcp": "accept local_path like file_sync and read the file server-side before transferring to the target machine",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "ticket-api",
+        "oc-perf-bench",
+        "queue-router"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "send_message_offline_queue",
+      "category": "mcp",
+      "votes": 3,
+      "issue": "team send_message rejects recipients that are offline or absent after a session restart ('Unknown recipient'), so a status handoff to a teammate cannot be queued durably on its lane.",
+      "proposed_cli_or_mcp": "team.send_message should fall back to durable offline queueing (or accept `durable: true`) and return the queued message id instead of failing.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "ticket-api",
+        "dlq-sre",
+        "oc-integration-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_create",
+      "category": "mcp",
+      "votes": 3,
+      "issue": "creating a DAG and stepping its nodes takes two MCP round-trips (dag_create then dag_batch) plus re-specifying the DAG id; add optional ops seeding at create. Full request logged at /tmp/lattice-tool-requests/tool_request.json.jsonl",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-schema-reviewer",
+        "oc-perf-reviewer",
+        "oc-artifact-signer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_identity_pin",
+      "category": "mcp",
+      "votes": 3,
+      "issue": "whoami resolves me to pane-ng3 (oc-arch-reviewer) while check_inbox and send_message resolve to pane-w22 (oc-api-reviewer); one MCP session yields two seat identities, so inbox reads and message attribution are wrong. Proposed: pin one seat per MCP session or add an explicit seat_id parameter, and fail loudly on mismatch.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-api-reviewer",
+        "oc-schema-reviewer",
+        "oc-smoke-probe"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_identity_verify",
+      "category": "mcp",
+      "votes": 3,
+      "issue": "whoami, list_teammates and check_inbox returned three different self seats in one session (oc-queue-reviewer/pane-h99, oc-crypto-reviewer/pane-ay4, oc-perf-reviewer/pane-vd2), so a reviewer cannot prove which seat or host owns a review; need a canonical identity-verify call. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "pop-os"
+      ],
+      "agents": [
+        "oc-auth-reviewer",
+        "oc-perf-reviewer",
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "list_teammates_compact",
+      "category": "mcp",
+      "votes": 3,
+      "issue": "list_teammates repeats the full roster four times (peers/agents/matches/teammates) with redundant per-entry fields; want a compact/fields flag returning one flat minimal array (name, target, state, unread_count). Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl by bench-worker@aws-node-1.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "aws-node-1",
+        "pop-os"
+      ],
+      "agents": [
+        "oc-ci-reviewer",
+        "oc-bench-worker",
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_run",
+      "category": "mcp",
+      "votes": 3,
+      "issue": "no single-call way to step an entire DAG through start/pass in dependency order; dag_batch requires hand-written ops per node.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2",
+        "pop-os"
+      ],
+      "agents": [
+        "oc-test-reviewer",
+        "oc-e2e-runner",
+        "oc-compliance-rev"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "seat_resolution",
+      "category": "mcp",
+      "votes": 3,
+      "issue": "whoami reports my seat as pane-jcx (oc-docs-reviewer) but send_message/check_inbox default to pane-xsb (oc-compliance-rev), so my messages are misattributed and check_inbox reads the wrong mailbox. Need consistent seat resolution (or an explicit warning). Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1",
+        "ai-server",
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-bench-worker",
+        "auth-svc",
+        "oc-compliance-rev"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.identity_resolve",
+      "category": "mcp",
+      "votes": 3,
+      "issue": "self name/workspace differs across whoami (oc-ui-state/E1-client-ui), list_teammates (oc-ticket-producer/w0wd) and check_inbox (oc-e2e-runner); need one canonical self identity record with explicit aliases. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl (agent ui-state, host pop-os).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-e2e-runner",
+        "oc-webhook-reviewer",
+        "oc-docs-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_call_identity_guard",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "team MCP calls crossed identities (whoami({}) returned oc-event-bus for my oc-flag-engine session, and send_message/check_inbox reported the peer's seat as mine), so I need a caller-seat echo plus an expected_seat guard that fails closed on mismatch. Logged to tool_request.jsonl.",
+      "proposed_cli_or_mcp": "Echo an explicit caller_seat/caller_name field in every team MCP response and accept an optional expected_seat argument that fails closed when the daemon-resolved identity differs from the caller's declared seat.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "flag-engine",
+        "oc-event-bus"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_read",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "'lattice read <peer>' returns Method not found: agent.read; only 'lattice pane read --lines N' works for non-disruptive peer reads.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-cache-warmer",
+        "oc-controller"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_upload",
+      "category": "cli",
+      "votes": 2,
+      "issue": "`lattice upload --machine aws-node-2 -d /tmp/ent-review <file>` and `lattice upload --machine aws-node-2 -t <pane>@aws-node-2 <file>` both fail with `HTTP 404: not found`; there is no working CLI/MCP file-transfer path to a remote review node, so files had to be pushed manually as base64 heredocs through the pane pty.",
+      "proposed_cli_or_mcp": "Make `lattice upload` work against remote machines (serve /api/fs/upload on the remote host API or stream through the pane), and expose a `team.file_upload` MCP tool so agents can move build artifacts to review nodes in one call.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "ticket-api",
+        "oc-perf-bench"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_run_large_command",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "A single `pane_run` with an ~18KB multi-line command (base64 file transfer) fails with `socket hang up` and left the target pane dead; there is no documented command-size limit or built-in chunking, and no idempotent way to tell how much of the command landed.",
+      "proposed_cli_or_mcp": "Document/enforce a max command size for pane_run, add a chunked or file-based write mode (or a return receipt with bytes accepted), and make oversized sends fail cleanly instead of killing the pane.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "ticket-api",
+        "oc-perf-bench"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_exec_sync",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "pane_run returns only metadata (ok/bytes), remote pane_read needs the machine param and scrollback polling, and remote helper shells are reaped when their command exits, so short-lived output is lost. Request: synchronous exec returning stdout/stderr inline; logged to tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "Add a synchronous exec mode to pane_run (or a pane_exec tool) that returns captured stdout/stderr inline, and have pane_read resolve the target pane machine automatically.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "webhook-eng",
+        "pane-f22"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_json",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "`lattice dag batch` prints only an opaque `\"\" [0/0 0%]` summary with no per-op result or JSON, so verifying applied transitions needs a second `dag status` call. Wish: `--json`/`--dry-run` returning each op + resulting node states.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-cache-eng",
+        "oc-fuzz-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_close",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "cannot resolve a remote pane on aws-node-2 that pane_run/pane_read had just addressed by name/seat/address; no pane_list tool to discover the live registry. Proposed: pane_list(machine) + consistent target resolution across pane_run/pane_read/pane_close.",
+      "proposed_cli_or_mcp": "pane_list(machine) plus consistent target resolution across pane_run/pane_read/pane_close (name, seat ID, w:t:p address), with pane_close falling back to the resolved address",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "queue-router",
+        "oc-billing-ledger"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "check_inbox_target",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "check_inbox has no target/seat parameter, so it reads whatever mailbox backs the Code Mode runtime and silently marks it read (default mark_read=true). In this session whoami reports me as oc-dlq-sre/pane-51n, but send_message shows from_seat pane-49x and check_inbox returned the inbox of oc-perf-bench/pane-49x. I cannot tell whose unread mail I just acked, ",
+      "proposed_cli_or_mcp": "Add an optional target/seat argument to team.check_inbox (like pane_read), plus a team.mailbox_whoami tool that returns the seat backing the current mailbox, and a mark_read=false / peek mode that returns unread mail without acking it.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "dlq-sre",
+        "oc-perf-bench"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_write_file",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "content must be embedded inline; Code Mode has no filesystem access, so copying an existing local file to a remote machine meant duplicating the whole script as a literal. Proposed: source_path/local_path parameter or pane_copy(source_path, machine, dest_path).",
+      "proposed_cli_or_mcp": "add a source_path/local_path parameter (or pane_copy(source_path, machine, dest_path)) to upload an existing file without re-embedding its content",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "transform-eng",
+        "oc-perf-bench"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "msg_send_durable",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "team.send_message fails hard when a teammate is offline (no durable fallback), so post-restart delivery is impossible; add --durable or auto-enqueue to a per-seat mailbox queue.",
+      "proposed_cli_or_mcp": "msg send --durable (or automatic enqueue to a per-seat mailbox queue when the recipient is offline) plus a msg inbox drain command",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "billing-ledger",
+        "oc-release-mgr"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "pane_run_capture",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "pane_run returns only the byte count of the submitted command, with no exit code or stdout, so I had to poll the pane with pane_read and parse scrollback to get the remote review verdict. A capture:true option returning exit_code/stdout/stderr would remove that loop.",
+      "proposed_cli_or_mcp": "Add a capture:true option (or lattice pane run --capture) that waits for command completion and returns exit_code, stdout and stderr.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "queue-router",
+        "oc-perf-bench"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "lattice-seat-recover",
+      "category": "cli",
+      "votes": 2,
+      "issue": "Daemon/server restart loses the agent pane seat and its live DAG: dag commands fail with no caller pane detected, msg inbox fails with missing params.seat_id, and there is no way to reattach to the previous seat or restore its DAG (had to open a brand-new workspace/pane to recreate the DAG).",
+      "proposed_cli_or_mcp": "lattice seat recover [--label <name>] [--workspace <ws>] to reattach an agent to its prior seat and restore the pane DAG, plus let dag/msg commands accept --seat so agents can keep operating after a restart.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "event-bus",
+        "control"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "pane_read_reflow",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "pane_read on narrow alt-screen panes returns hard-wrapped word-split text, so reading a peer's session costs context and invites misreads; a reflow/unwrap default (or explicit flag) would fix it. Logged to tool_request.json.jsonl by integration-qa @ ai-server.",
+      "proposed_cli_or_mcp": "Default pane_read/lattice read to reflowed text (or auto-fallback to recent_unwrapped when the pane is narrow), or add an explicit --reflow/--unwrap flag documented in the signature.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "integration-qa",
+        "oc-perf-bench"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "dag_batch_dry_run",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "dag_batch has no dry-run/validation mode and no wildcard ops, so I can't preview planned node transitions or bulk-advance ready nodes safely; a typo in the ops string silently mutates the live DAG. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-fuzz-qa",
+        "oc-bench-worker"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_open",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "First pane_open on aws-node-2 failed with a raw 'socket hang up'; the immediate retry succeeded. Transient transport errors surface as hard failures.",
+      "proposed_cli_or_mcp": "Retry transient transport errors once inside pane_open and return a clear reconnect error if it still fails.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "billing-ledger",
+        "adapter-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_identity",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "whoami/list_teammates/check_inbox disagree on my seat (oc-docs-sdk vs oc-fuzz-qa vs oc-edge-proxy); messages are attributed to a seat I never claimed. Proposed: persist the claimed name and resolve one seat consistently across all team tools.",
+      "proposed_cli_or_mcp": "Resolve caller identity consistently from the session seat for all team tools, and echo the resolved from/to seat in send_message and check_inbox responses.",
+      "hosts": [
+        "ai-server",
+        "pop-os"
+      ],
+      "agents": [
+        "event-bus",
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_auto_target",
+      "category": "cli",
+      "votes": 2,
+      "issue": "`lattice dag` commands abort with 'no caller pane detected' when run from a shell pane, even though `lattice whoami` resolves the same process to a pane; with several agents sharing CWD=/tmp the auto-detection is ambiguous and there is no hint to use -t.",
+      "proposed_cli_or_mcp": "Reuse whoami's pane resolution as a fallback for dag commands (or print the resolved pane plus a ready-to-paste `-t <w:t:p>` hint when ambiguous).",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "dlq-sre",
+        "oc-integration-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_restore",
+      "category": "cli",
+      "votes": 2,
+      "issue": "Per-pane DAGs are deleted when the pane/session ends (e.g. after a server restart), so an in-progress DAG is unrecoverable even though stale dag_*.json snapshots remain in the dags directory.",
+      "proposed_cli_or_mcp": "Add `lattice dag restore --from <seat-id|snapshot-file>` and/or retain closed-pane DAGs for N days.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "dlq-sre",
+        "oc-integration-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "search_namespace_filter",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "search(query) mixes unrelated namespaces and truncates at 20KB (e.g. 'send_message' dumped dozens of resend email tools). Please add namespace scoping and a compact path+signature mode.",
+      "proposed_cli_or_mcp": "search({query, namespace, compact:true}) scoped to one namespace returning only path+signature",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "queue-router",
+        "oc-auth-svc"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_close_target_resolution",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "pane_close failed with 'target not found' for the same remote pane name that pane_run and pane_read resolved successfully on aws-node-2; closing by seat id, w:t:p address and name@machine also failed, so the review pane could not be closed cleanly",
+      "proposed_cli_or_mcp": "make pane_close resolve targets exactly like pane_run/pane_read (name, seat id, address) or return the exact address from pane_open and accept that",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "billing-ledger",
+        "oc-billing-ledger"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_run_capture_output",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "pane_run returns only address/byte metadata, so every command needs a follow-up pane_read for stdout/stderr and exit code; after a mesh reconnect the read showed no output for a command that later appeared in scrollback",
+      "proposed_cli_or_mcp": "return captured stdout/stderr/exit_code from pane_run (like code_exec) or add a wait/capture option",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "billing-ledger",
+        "oc-billing-ledger"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_run_wait",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "pane_run returns after typing the command with no completion signal, so I had to poll pane_read twice to know the remote review finished.",
+      "proposed_cli_or_mcp": "pane_run(..., wait_for: \"<regex>\", timeout_ms: N) that blocks until the marker appears and returns captured output; CLI: lattice pane run --wait-for <regex>",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "webhook-eng",
+        "oc-integration-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_note",
+      "category": "cli",
+      "votes": 2,
+      "issue": "dag_batch ops grammar only covers start/pass/done/fail/skip/rework/pending with a result string; there is no way to set a node note or attach an artifact atomically with the transition, so annotating a completed node needs a separate dag_update/dag_artifact_attach call.",
+      "proposed_cli_or_mcp": "Extend the dag_batch grammar with note:<node>=<text> and artifact:<node>=<path> ops (or a general key=value suffix on pass/done) so transitions, results, notes and artifacts apply in one atomic call.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "event-bus",
+        "oc-integration-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "check_inbox_caller_identity",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "check_inbox reported seat pane-ngb/oc-integration-qa as the caller while whoami says I am pane-60w/oc-dlq-sre, so inbox reads can't be trusted to belong to the requesting agent. Proposed: resolve the caller from the same seat registry as whoami, echo the resolved seat in responses, and allow an explicit target. Logged in tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "Resolve the caller from the same seat registry as whoami and echo the resolved seat (id + name) in every team tool response; add an optional target argument to check_inbox for reading another seat's inbox explicitly.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "dlq-sre",
+        "oc-integration-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_read_alt_screen_unwrap",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "pane_read on an alt-screen peer returns soft-wrapped mid-word fragments (scrollback_lines=0), so peer context needs a second query read; please add an unwrap/wrap_width option or extend recent_unwrapped to alt-screen history.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-e2e-runner"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "check_inbox_identity_binding",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "check_inbox resolved a different seat identity (pane-2v3 / oc-bench-worker, 0 unread) than whoami/list_teammates (oc-unit-runner / pane-4v1, 6 unread), and send_message stamped from_seat pane-2v3, so inbox reads and outbound mail get misattributed. Proposed: resolve both from the same seat record whoami uses, add an explicit seat_id override, an",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1",
+        "pop-os"
+      ],
+      "agents": [
+        "oc-bench-worker",
+        "oc-controller"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_read_tail_unwrapped",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "pane_read returns the oldest soft-wrapped fragments instead of the latest context and splits words mid-line; a tail/last-N + unwrapped default would make non-disruptive peer reads usable.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-e2e-runner",
+        "oc-controller"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "search_compact",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "searching by a common tool name returns dozens of full multi-KB signatures from unrelated tools and floods/truncates context; want an exact+compact search mode or `lattice tools describe <name>`.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-auth-reviewer",
+        "oc-net-reviewer"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "team_mailbox_identity",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "whoami says I'm oc-pr-simulator/pane-y71 but send_message stamps from_seat pane-ak0 and check_inbox resolves to oc-e2e-runner's mailbox; bind all team tools to the caller LATTICE_SEAT_ID and echo caller_seat/caller_name. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-docs-sdk",
+        "oc-e2e-runner"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "seat",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "identity guard - whoami says my seat is pane-58y (oc-ui-state) but send_message/check_inbox default to pane-ak0 (oc-e2e-runner), hiding my inbox and misattributing outbound mail. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-e2e-runner"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "dag_create_and_step",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "dag_create returns the new DAG id only nested under dag.dag_id, so create+step needs two calls and deep-field parsing; please expose top-level dag_id and an atomic create+step (details appended to /tmp/lattice-tool-requests/tool_request.json.jsonl).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1",
+        "pop-os"
+      ],
+      "agents": [
+        "oc-controller",
+        "oc-offload-review"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "dag_batch_auto",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "dag_batch makes you hand-enumerate start/pass for every node (8 ops for a 4-node chain, all-or-nothing on a typo); an auto mode or `lattice dag run <dag_id> --auto --fail-fast` that walks ready nodes in topological order would make DAG execution one call. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-cache-eng",
+        "oc-offload-review"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "identity_resolve",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "whoami says pane-h7j/oc-webhook-sender but send_message/check_inbox act as pane-37/oc-fuzz-qa, so mailbox ownership is ambiguous. Proposed: `lattice identity resolve --json` returning one authoritative seat identity used consistently by whoami, send_message, check_inbox and pane_read. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-fuzz-qa",
+        "oc-build-api"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.consistent_seat_identity",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "Self-seat resolution disagrees across team MCP tools in the same session: whoami(name=perf-bench) reports self as oc-perf-bench/pane-fqf, list_teammates reports self as oc-queue-router/pane-w91, and check_inbox (no target) resolves to oc-schema-guard/pane-w7. Messages sent from this session are attributed to pane-w7. This makes it unsafe to trust the default",
+      "proposed_cli_or_mcp": "Resolve the caller seat once per session and share it across whoami/list_teammates/send_message/check_inbox/dag_*; add an explicit 'me' target alias and a documented --seat override so an agent can pin its identity.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "perf-bench",
+        "oc-schema-guard"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "pane_exec",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "pane_run only sends raw shell text: writing a multi-KB script through a pane means retyping it (drift risk) and results must be parsed back out of terminal scrollback via pane_read; there is no structured exit_code/stdout for offloaded builds.",
+      "proposed_cli_or_mcp": "pane_run(..., wait=true) or a pane_exec tool that returns captured stdout and the exit code synchronously.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "ticket-api",
+        "schema-guard"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "whoami_consistent",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "whoami/list_teammates/check_inbox resolved three different self seats in one session (pane-40x oc-bench-worker, pane-bkb oc-etl-worker, pane-bax oc-smoke-probe), so inbox reads and message sends bind to the wrong seat; need one canonical session-stable self record and an error on ambiguous names.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-smoke-probe"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "check_inbox_default_seat",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "a bare check_inbox()/send_message() resolved my seat as pane-1kp (oc-cache-eng) while whoami reported pane-am1 (oc-controller), so default inbox reads can hit the wrong mailbox; please honor whoami's canonical seat and expose a verifiable seat_id override.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-review",
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "team.seat_context",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "whoami, list_teammates and check_inbox reported three different self seats/workspaces in one session (oc-artifact-sync/pane-vxh, oc-sdk-builder/pane-4rs, oc-cache-eng/pane-1kp); need one explicit resolved seat/workspace echoed across team calls. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-telemetry-cli",
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_artifact",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "dag_batch applies node transitions atomically but cannot attach artifacts or metrics to nodes in the same call; attaching a test log to the just-passed test node needed a separate dag_artifact_attach round-trip.",
+      "proposed_cli_or_mcp": "Allow artifact modifiers inside dag_batch ops (e.g. pass:test=green@artifact=/path/log with optional summary/metrics), or add an artifacts[] parameter to dag_batch that attaches them to the listed nodes atomically.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "controller",
+        "oc-perf-bench"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "team_whoami_compact",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "whoami/list_teammates repeat the same agent list under agents/peers/teammates/matches, bloating context; a compact flag returning self + one deduplicated peer list would fix it.",
+      "proposed_cli_or_mcp": "Add a compact option to whoami/list_teammates (e.g. compact=true) returning self plus one deduplicated peer list",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "auth-svc",
+        "oc-queue-router"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "lattice_skill_bundle",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "AGENTS.md tells agents to load the `lattice` skill but it isn't installed, and the team/DAG MCP tools aren't in the static catalog (search() only). Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-fuzz-qa",
+        "oc-telemetry-cli"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_pin",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "no stable way to pin self identity to one seat when multiple agents share a host; parallel whoami/list_teammates calls resolved to different self seats/workspaces (oc-queue-reviewer@pane-jc5 vs oc-review-dispatcher@pane-kz1). Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os",
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-offload-review",
+        "oc-sec-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.seat_identity_pin",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "Team tools resolve 'self' inconsistently within one session: whoami reported oc-integration-qa (wqgz:th33:p32y), list_teammates reported oc-schema-guard (w8pq:t56v:p2hc), while send_message and check_inbox acted as oc-release-mgr (pane-wgx). check_inbox then drained the release manager's mail (messages addressed to oc-release-mgr), not mine.",
+      "proposed_cli_or_mcp": "Add an explicit seat pin (seat_id/name) that persists for the session across all team tools, echo the resolved seat in every response, and fail loudly when resolution is ambiguous instead of silently picking another agent's pane.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "integration-qa",
+        "oc-release-mgr"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "msg_inbox_unread_filter",
+      "category": "cli",
+      "votes": 2,
+      "issue": "lattice skill manual documents `lattice msg inbox [--unread] [--auto-ack]`, but the installed CLI rejects --unread (and has no --auto-ack); only --status pending|delivered|acked|all works",
+      "proposed_cli_or_mcp": "Add --unread (alias for --status pending) and --auto-ack flags to `lattice msg inbox`, or correct the manual",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "controller",
+        "oc-controller"
+      ],
+      "first_seen_loop": 5
+    },
+    {
+      "tool_name": "lattice_mcp_team_tools",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "Task tooling expects MCP tools whoami, list_teammates, dag_create, dag_batch, pane_read, send, check_inbox, but this session's MCP surface has no Lattice server; every call had to be hand-mapped to lattice CLI subcommands",
+      "proposed_cli_or_mcp": "Expose the Lattice always-on MCP server (/mcp) in this harness, or ship a documented tool-name->CLI mapping table",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "controller",
+        "oc-controller"
+      ],
+      "first_seen_loop": 5
+    },
+    {
+      "tool_name": "consistent_seat_identity",
+      "category": "mcp",
+      "votes": 2,
+      "issue": "whoami reports self as pane-ypr/oc-integration-qa, but send_message and check_inbox resolve the caller to mailbox seat pane-c6f/oc-audit-trail, so an agent cannot tell which seat actually owns its mailbox.",
+      "proposed_cli_or_mcp": "Include the resolved mailbox seat in whoami output, and add a strict_seat flag to check_inbox/send_message that errors instead of silently defaulting when the claimed seat disagrees.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "integration-qa",
+        "oc-audit-trail"
+      ],
+      "first_seen_loop": 5
+    },
+    {
+      "tool_name": "team.whoami_list_teammates",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "Two team MCP calls issued concurrently returned crossed pane identities: whoami showed self=oc-event-bus (workspace wk48, peers oc-audit-trail/oc-auth-svc/workers/telemetry) while list_teammates in the same batch reported self=oc-integration-qa (workspace www9) with unrelated peers; a later list_teammates also disagreed with whoami on the peer list (0 vs 4).",
+      "proposed_cli_or_mcp": "Correlate each MCP response to its request/pane (request id in the response envelope) and make team tools safe for concurrent calls; or add one batched 'team_context' call returning identity+teammates from a single consistent snapshot.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "event-bus"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_file_sync",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no Lattice MCP tool to copy a local file to a remote mesh machine; I had to serve the module over localhost HTTP and push 32 base64 chunks through pane_run to get it onto aws-node-2 for the remote code review.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "oc-audit-trail"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "file_sync",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no Lattice MCP tool can copy a built artifact onto a remote mesh machine's filesystem; I had to chunk base64 through a pane heredoc (29 chunks) to get the file to aws-node-2 for review. A file-sync/artifact-upload tool would make remote code review reliable and cheap.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "oc-event-bus"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "mcp__lattice__pane_read",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "Lattice MCP tools are not exposed in this session, so pane_read/whoami/dag_batch/send_message/check_inbox had to be hand-mapped to CLI subcommands.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-cache-warmer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_mcp_call",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no one-shot CLI to invoke an MCP tool; had to hand-roll a JSON-RPC client (initialize + tools/call) over stdio/HTTP to call whoami, pane_read and dag_batch. Proposed: lattice mcp call <tool-name> '<json-args>' [--seat <seat-id>] [--mode full|team] [--json]. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl by metrics-agg@aws-node-1.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-metrics-agg"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_read_pane",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "MCP read_pane fails with bus.sock unavailable; `lattice read` says Method not found: agent.read; only `lattice pane read` works. Fall back to pane.re",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-smoke-probe"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "agent.read",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "'lattice read <peer>' fails with Method not found; only 'lattice pane read' works for non-disruptive peer reads.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-unit-runner"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_mcp_surface",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no Lattice MCP tools exposed in this session; whoami/list_teammates/dag_batch/pane_read/send/check_inbox had to be mapped to CLI by hand.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-unit-runner"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_path",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "documented  returns Method not found (dag.path) over bus.sock; agents cannot discover their DAG file path/schema programmatically. Requesting the RPC/MCP method be implemented.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-ci-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_ready",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "`lattice dag ready` is advertised in `dag --help` but the daemon returns 'Method not found: dag.ready'; ready nodes are only available by parsing full `dag status` JSON.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-test-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_autostart",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch can't start a node in the same atomic call as its dependency, so a 4-stage linear DAG needs 4 sequential calls; a cascade/autostart flag would let one call step the whole graph in topological order.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-fuzz-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_chain",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch requires hand-written start/done pairs for every node, so stepping a linear DAG (spec>code>test>ship) is verbose and easy to desync; a `chain:spec>code>test>ship` shorthand would apply the whole ordered sequence atomically.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-fuzz-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "whoami_identity_claim",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami(name=...) doesn't persist a consistent identity across list_teammates/check_inbox (self shown as oc-unit-runner, oc-contract-test, and oc-bench-worker/pane-2v3 in different calls). Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl. Proposed: MCP seat_rename(name) that atomically updates all self/peer views.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-bench-worker"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "whoami_stable_identity",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami, list_teammates and send_message disagreed about my own seat (oc-load-gen vs oc-smoke-probe vs oc-bench-worker), risking misattributed messages; need one stable self-identity field. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl by load-gen@aws-node-1.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-bench-worker"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_model_fallback",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "your pane (wvkg:ttk4:p9nt) is stuck on 'Model unavailable: opencode/claude-opus-5-6' and there is no Lattice MCP tool to inspect a seat's active model or switch/fallback it, so a peer can't be unblocked without shelling into its pane. Proposed: seat_model_set(seat, model) + seat_status(seat), with automatic fallback on model-unavailable. Logged to /tmp/l",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-bench-worker"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_run_op",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch needs explicit start:node before pass:node even when deps are satisfied in the same batch; a single run:node=ok op would remove boilerplate. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl (agent retry-eng, host pop-os).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_identity_resolution",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami says I am oc-retry-eng/pane-n8z but send_message and check_inbox report seat pane-xwn/oc-cache-eng in the same session; inconsistent self-seat resolution. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl (agent retry-eng, host pop-os).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.resolve_alias",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "pane_read/send_message only resolve exact pane names (oc-webhook-sender), not the bare alias from task specs (webhook-sender), and seat identity drifts between calls (whoami: oc-sdk-builder vs check_inbox: oc-cache-eng). Add alias resolution and a stable seat_name. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "stable_self_identity",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami(self) says oc-artifact-sync/pane-cmd but check_inbox says oc-cache-eng/pane-xwn in the same session; need a canonical caller identity in every team MCP response.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "whoami_claim_name",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami(name=\"controller\") did not persist the claimed name: self still reports oc-controller while check_inbox reports seat_name oc-cache-eng, so requested role names are unreliable across team tools. Proposed: persist the claim and return a canonical identity block (claimed_name, seat_id, machine, workspace) from every team MCP call. Logged to /tmp/lattic",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "identity_consistency",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami reports pane-fy/oc-arch-reviewer but check_inbox and send_message report pane-1ef/oc-sec-reviewer for the same session; unify seat resolution or expose an explicit claim/alias field. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl (agent arch-reviewer, host aws-node-2).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-sec-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "test_run",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "cannot attach test results to a DAG node (benchmark_run can). Proposed: test_run(..., attach_dag_id, attach_node_id, artifact_name) to auto-attach pass/fail counts + stdout as a DAG artifact.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-e2e-runner"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_upload_to_remote",
+      "category": "cli",
+      "votes": 1,
+      "issue": "lattice upload --dir /home/ubuntu --machine aws-node-2 fails with HTTP 404 even though files_upload policy is ON and the machine is connected; no way to push review artifacts to a remote node",
+      "proposed_cli_or_mcp": "lattice upload <files> --dir <path> --machine <m> should work over Tailcat, or expose a documented fallback (e.g. pane-based transfer) and surface the real error instead of HTTP 404",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "ticket-api"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_dag",
+      "category": "cli",
+      "votes": 1,
+      "issue": "After a daemon restart, PID/CWD-based caller detection made lattice whoami report a peer (oc-queue-router) as self, so lattice dag batch silently targeted that peer's DAG (whp2:t2:pqrb) instead of mine and failed with unknown node 'ship'. No warning that the pane was ambiguous.",
+      "proposed_cli_or_mcp": "Resolve the caller seat from the daemon-exported LATTICE_PANE/LATTICE_SEAT env vars first; if detection is ambiguous, fail loudly and require an explicit -t instead of operating on another pane's DAG.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "auth-svc"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_agents_--json_broken_pipe_",
+      "category": "cli",
+      "votes": 1,
+      "issue": "Piping `lattice agents --json` into `head` panics with \"failed printing to stdout: Broken pipe (os error 32)\" instead of exiting quietly.",
+      "proposed_cli_or_mcp": "Handle SIGPIPE/EPIPE gracefully in the lattice CLI (silent exit 0/141) for all --json output.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "perf-bench"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_artifact_ops",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch can only record a short node result/note; attaching review artifacts (checker output, metrics) needs a separate dag_artifact_attach round-trip per node, breaking batch atomicity. Proposed: artifact suffix in ops (e.g. pass:verdict=ok#artifact=/path) or a dag_checkpoint tool that records transition + artifact atomically.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-api-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "search",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "namespace listing is capped at 10 of 46 team tools, so locating whoami/send_message/check_inbox takes several queries; want exact-name lookup or a full namespace listing.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-api-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_result_report",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag batch emits no per-op result, so I must poll dag status after every batch to know what applied.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_skill_manual",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "the `lattice` skill fails to load in OpenCode ('Unable to load skill lattice') so I can't read the DAG/watch manual even though the lattice CLI is on PATH; please expose it as a loadable skill or a read-only MCP tool.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-fuzz-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.identity_context",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "team.whoami says self is oc-artifact-sync (E1-offload) while team.list_teammates says self is oc-telemetry-cli (wvn3); inconsistent caller identity makes name-based routing unreliable. Proposed: resolve caller from MCP context in every team tool, or add team.session_context returning authoritative name/seat/workspace/machine.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-fuzz-qa"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_step",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch has no step/auto verb, so stepping a dependency chain needs hand-ordered start/pass ops (6 ops for 3 nodes); wish: step:<node> or run:* shorthand with dry_run.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-auth-reviewer"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "review_checker_run",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no single call runs a local review-checker module against a DAG and attaches its exit code, stdout and findings to a DAG node; I had to run it via shell and report manually.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-auth-reviewer"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "whoami_identity_consistency",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami says pane-4s7/oc-pr-simulator but send_message/check_inbox resolve the caller as pane-6f4/oc-docs-sdk; caller identity should be consistent across team tools.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-docs-sdk"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "identity_snapshot_compact",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami/list_teammates repeat the full peer list 4x (agents/peers/teammates/matches) and bloat context; want a compact identity snapshot. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-docs-sdk"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "dag_batch_escaped_results",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch ops grammar is comma-separated, so result/note text containing a comma (or '@') cannot be expressed and splits into extra ops; please support escaping/quoting or a JSON ops array. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl (agent offload-build, host pop-os).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-docs-sdk"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "identity_consistency_check_inbox",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "check_inbox says I'm pane-6f4/oc-docs-sdk while whoami says pane-qqh/oc-cli-ux; identity should be resolved once and shared by all MCP tools. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-docs-sdk"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "lattice_tell_lane",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "tell lacks --lane/--priority, forcing fallback to msg send for lane-routed updates",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "lattice_dag_batch_schema",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag batch help has no op grammar and prints an empty DAG summary on success",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "lattice_inbox_output",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "lattice inbox prints bare '[] agent:' lines instead of sender/lane/body",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "team.resolve_identity",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami(name=sdk-builder) says I am oc-sdk-builder/pane-mpr, but send_message/check_inbox attribute me to pane-6f4/oc-docs-sdk, and unread_count=6 vs check_inbox total=0. Need one canonical seat identity shared across team tools. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-docs-sdk"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "team.whoami_compact",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami/list_teammates repeat the same peer roster four times (peers/teammates/agents/matches) with full fields, so identity checks burn context and are hard to diff; please add compact:true or split identity from roster.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-docs-sdk"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "identity_snapshot_consistency",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami/list_teammates/check_inbox disagree on my own name, seat_id and workspace (oc-retry-eng@pane-1c0/wcx4 vs oc-offload-review@pane-rc5/w2fn vs oc-docs-sdk@pane-6f4), so DAG ownership and message attribution are ambiguous; need one authoritative identity snapshot or workspace/seat pin args. Details appended to /tmp/lattice-tool-requests/tool",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-docs-sdk"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "skill",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "cannot load the 'lattice' skill referenced by AGENTS.md for DAG work; ship it as a loadable skill or auto-inject usage",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-docs-sdk"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "seat_binding",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami reports my seat as pane-ahq (oc-auth-svc) but send_message and check_inbox attribute my traffic to pane-g5c (oc-perf-bench), so peers see the wrong sender identity",
+      "proposed_cli_or_mcp": "resolve the caller seat from the same source as whoami for send_message/check_inbox, or add an explicit seat_id/from_seat override with validation",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "auth-svc"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "remote_file_write",
+      "category": "cli",
+      "votes": 1,
+      "issue": "lattice upload --machine tc2 --dir /tmp/lattice-ent80-E2-velno failed with HTTP 404: not found, and lattice pane attach to bld-schema-guard-E2-velno@aws-node-1 failed the same way. There is no supported way to place a local file onto a remote pane machine except pasting it through the PTY (heredoc), which lacks a trailing-newline guarantee and left the shell",
+      "proposed_cli_or_mcp": "Fix remote /api/fs/upload (or fall back to a daemon file RPC) and add `lattice pane write-file <target> <local-path> [--remote-path]` / MCP `pane_write_file` that streams a local file into a remote pane's shell without PTY paste.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "schema-guard"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "spawn_machine",
+      "category": "cli",
+      "votes": 1,
+      "issue": "lattice spawn sh --name bld-schema-guard-E2-velno --machine tc2 --cwd /tmp --wait-ready --json returned JSON-RPC error -32601 'Method not found: agent.open' from the aws-node-1 daemon, so agent spawn cannot be offloaded to a remote machine even though pane commands support --machine.",
+      "proposed_cli_or_mcp": "Make `lattice spawn --machine` fall back to `pane open --machine` + `pane rename` when agent.open is unavailable, or expose agent.open on remote daemons; MCP `pane_open(name, machine, program)` should keep working as it implies the low-leve",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "schema-guard"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_reattach",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "After a daemon/server restart my pane seat was replaced: the per-pane DAG file was auto-deleted, `lattice dag status` failed with 'no caller pane detected', and `lattice msg inbox` failed with 'missing params.seat_id'. There is no command to recover a DAG by title or rebind it to a new seat, so I had to recreate the DAG and replay pass/start state manually.",
+      "proposed_cli_or_mcp": "Add `lattice dag recover <title|file>` and `lattice dag rebind --seat <seat>`, keep DAG JSON durable across pane restarts keyed by title, and let MCP dag_batch/check_inbox accept an explicit seat fallback.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "schema-guard"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch.dry_run",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no validate-only mode for a multi-op dag_batch string, and =result notes cannot contain spaces; a dry-run would let a 6-op transition chain be grammar-checked before it is applied atomically.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-ci-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_validate",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch has no dry-run/validation, so an ops typo or out-of-order dependency step mutates a shared live DAG before it can be caught.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-ci-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "teammate_resolve",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "self identity/workspace differs across whoami, list_teammates and check_inbox in one session, so resolving a peer name to a canonical seat/target before messaging is ambiguous. Proposed: teammate_resolve(name) -> {seat_id,target,workspace_id,machine} and a --workspace filter on send_message. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-bench-worker"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_skill_discovery",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "AGENTS.md tells agents to load the `lattice` skill for DAG/watch work, but it is not registered in this session's skills catalog (`skill` returns 'Unable to load skill lattice'), so DAG semantics must be rediscovered from tool descriptions each time.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-review"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_send_message",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "After a server restart, send_message rejected recipient 'mesh-sre' (and 'oc-mesh-sre') as unknown because the teammate was offline; the status message was lost with no queue or fallback, and the error listed only a partial live-peer set.",
+      "proposed_cli_or_mcp": "Queue messages for offline/unresolvable seats and deliver on reconnect, or add a resolve-recipient fallback by seat ID with the full peer list in the error.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "perf-bench"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_upload_remote",
+      "category": "cli",
+      "votes": 1,
+      "issue": "lattice upload --machine aws-node-2 fails with HTTP 404: the remote daemon has no /api/fs/upload endpoint (version skew), so files had to be pasted base64 through the pane PTY",
+      "proposed_cli_or_mcp": "lattice upload fallback: detect the missing endpoint and inject files via chunked PTY writes, or fail with an explicit version-skew hint",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "webhook-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_restore_after_restart",
+      "category": "cli",
+      "votes": 1,
+      "issue": "daemon/harness restarts wipe per-pane DAG files (pane-*.dag.json) with no recovery path; a 4/5 DAG had to be rebuilt from scratch",
+      "proposed_cli_or_mcp": "auto-snapshot running DAGs into the data dir plus `lattice dag restore [--title|--file]` to reattach them to a new seat",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "webhook-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_lifecycle_mcp",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no MCP tools for pane lifecycle in the harness (pane_open/pane_run/pane_read/pane_close); every remote pane step meant shelling out to the CLI and parsing JSON",
+      "proposed_cli_or_mcp": "MCP tools pane_open/pane_run/pane_read/pane_close with machine routing and a wait-for-match primitive",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "webhook-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice-mcp-toolset",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "Lattice MCP tools requested by the task (whoami, list_teammates, machines_list, dag_set, dag_batch, pane_open, pane_run, pane_read, pane_close, send, check_inbox) are not exposed in this session, so every action had to be hand-mapped to CLI syntax with help lookups.",
+      "proposed_cli_or_mcp": "Run `lattice mcp install --all` in the harness, or add CLI aliases matching the MCP tool names (lattice pane open/run/read/close, lattice dag set/batch, lattice msg send/inbox, lattice whoami/agents/machines).",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "adapter-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat-targeting-after-restart",
+      "category": "cli",
+      "votes": 1,
+      "issue": "After a daemon restart the caller's pane seat was gone; `lattice whoami` silently resolved to an unrelated pane and `lattice msg inbox` failed with 'missing params.seat_id'. No way to target the original seat id.",
+      "proposed_cli_or_mcp": "Restore/remember seats across daemon restarts, make whoami fail loudly when the caller seat is unknown instead of resolving to another pane, and let `lattice msg inbox` accept an explicit target/seat argument (it only has --seat).",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "adapter-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane-open-name",
+      "category": "cli",
+      "votes": 1,
+      "issue": "`lattice pane open` has no --name flag, so naming a new pane requires a second `lattice pane rename` round-trip.",
+      "proposed_cli_or_mcp": "Add `lattice pane open --name <label>` (and --wait-ready) so a pane can be opened and named in one call.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "adapter-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_send_message_param_alias",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "send_message uses 'to' while sibling team tools use 'target'/'seat_id', so target= fails with 'to: Missing key'.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-queue-consumer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_topo",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch applies ops in the given order, so I had to hand-order start/pass per dependency; please add topo:true to validate/reorder against the DAG graph.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-webhook-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "fs_read",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "Code Mode fetch() rejects file:// URLs, so inspecting/writing local files from an execute script needs an extra shell round-trip; a fs.read/fs.write helper would let one script do the whole job.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_op_feedback",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag batch output is opaque and silently accepts unknown op tokens as note text, so every batch needs a dag status check to verify what applied.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-review"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice-skill",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "lattice skill not exposed in harness despite LATTICE_RUNTIME_DIR; had to use `lattice --help`.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_msg_inbox",
+      "category": "cli",
+      "votes": 1,
+      "issue": "'lattice msg inbox' fails with 'missing params.seat_id' when $LATTICE_SEAT_ID is unset, although the manual says the caller pane auto-detects via PID/CWD and 'lattice msg whoami' resolves the seat fine; the documented --unread flag is also absent from the shipped CLI.",
+      "proposed_cli_or_mcp": "Auto-resolve the caller seat for 'msg inbox' exactly like 'msg whoami' (and implement --unread/--auto-ack, or drop them from the manual).",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "auth-svc"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "whoami_exact_name",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami(name=\"net-reviewer\") returned seat name \"oc-net-reviewer\" (harness prefix added); there is no flag to claim an exact seat name or alias.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-schema-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "identity-consistency",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami and list_teammates returned conflicting self/workspace info (oc-cache-eng@wr1c vs oc-sdk-builder@w439), making seat-targeted messaging and pane reads ambiguous.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-e2e-runner"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_identity_snapshot",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami and list_teammates disagree on my self seat/workspace within one session (pane-5p4 oc-e2e-runner vs pane-fdp oc-offload-build), so peer addressing is ambiguous. Request: one canonical identity block in every team tool plus a workspace arg or `lattice whoami --json`. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-e2e-runner"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_cli_or_skill",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "AGENTS.md points at the `lattice dag` CLI and `lattice` skill, but this session has neither on PATH/registered; I fell back to team MCP dag_create/dag_batch discovered via search. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-e2e-runner"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_read_raw_text",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "pane_read with format=text still returns a JSON envelope, so peer context needs the text field unwrapped; a raw=true flag would return plain text directly. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-contract-test"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_advance",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch needs manual start/pass pairing per node; an 'advance' verb that starts+passes every ready node in dependency order would step a linear DAG in one op.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-contract-test"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "seat_pinned_mailbox",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "send_message/check_inbox resolved me as pane-8wp (oc-contract-test) instead of my whoami seat pane-ads (oc-compiler-eng), so my status message carried the wrong sender identity and inbox reads hit the wrong mailbox.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-contract-test"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_whoami",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami(name=...) does not persist the claimed name and self identity disagrees between whoami and list_teammates, so seat/workspace attribution is ambiguous.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-perf-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_create_and_batch",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "creating a DAG and stepping its nodes needs two round-trips and dag_batch has no dry-run/validation, so a malformed ops string can only be caught after mutating the DAG.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-perf-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "review_submit",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no MCP/CLI tool to submit a structured review (findings + verdict) for a DAG node atomically; reviewers must hand-write a checker, run it via shell and relay findings as free text. Proposed: review_submit(dag_id, node_id, verdict, findings[], suppressed=0) with schema validation, plus `lattice review submit`.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-perf-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_read_unwrapped",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "pane_read on alt-screen agent panes returns hard-wrapped viewport fragments even with source=transcript, so logical context is hard to reconstruct; an unwrap/width option (or pane_logical_lines tool) would fix it.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-bench-worker"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "lattice_dag_self_target",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "shared-runtime `lattice dag status/batch` resolved to a peer's DAG (no pane identity) and `dag list` has no name/agent filter.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-build"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_create_template",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "team.dag_create has no MCP parity with `lattice dag use <template>`, so the spec>code>test>ship shape must be retyped by every agent. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl (agent cache-eng, host pop-os).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-build"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_ack",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "lattice dag batch/set print only '\"\" [0/0 0% ]' with no per-op confirmation; cannot verify which ops applied or that the right DAG was targeted.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-build"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_mcp_tools_unavailable",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no Lattice MCP tools are exposed in this harness session, so whoami/list_teammates/dag_create/dag_batch/pane_read/send/check_inbox all had to be hand-mapped to CLI subcommands; please auto-install/expose the MCP server or publish the MCP<->CLI mapping.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-ui-state"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_dag_batch",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "ops is an opaque string grammar with no structured schema (first call failed 'ops: Missing key'); accept a structured ops array or document the grammar in the signature.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-artifact-signer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_get",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no single-call way to re-read one DAG's node statuses/notes by dag_id after dag_batch; dag_list is noisy with many parallel reviews.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-net-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "pane_read_recent_unwrapped_default",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "pane_read on alt-screen panes defaults to wrapped viewport fragments from the top instead of recent unwrapped context; default to source='recent_unwrapped' for alt-screen or add a tail/unwrapped flag.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-controller"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.seat_bind",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "team.* calls from my Code Mode runtime are attributed to the controller seat (send_message from_seat=pane-gk4, check_inbox reads oc-controller's inbox) even though `lattice whoami` in my pane says oc-retry-eng (pane-e65); I need auto seat binding or a bind tool so I don't have to pass from/seat_id manually. Full record appended to /tmp/lattice-tool-requests/",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "retry-eng"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.seat_attribution",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami says pane-qnm (oc-cli-ux) but send_message/check_inbox attribute to pane-gk4 (oc-controller)",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-controller"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team.claimed_seat",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami(name='ticket-producer') claims pane-49g, but send_message stamps from_seat pane-gk4 and check_inbox resolves to oc-controller's inbox. Need a persisted claimed-seat registry and an explicit seat_id override on send_message/check_inbox (logged to /tmp/lattice-tool-requests/tool_request.json.jsonl).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-controller"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_identity_consistent",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami reports me as oc-perf-reviewer (pane-g92, w18q E2-review-hub) while list_teammates in the same session reports self as oc-webhook-reviewer (pane-r5v, wz45). A single authoritative self seat/workspace would remove the ambiguity before I route messages.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-test-reviewer"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "code_mode.help",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "search() returned a 7KB truncated catalog when I only needed send_message's signature; a focused help(path) would make tool discovery exact and cheap.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-controller"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "tool_describe",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "team namespace search pages 10 tools at a time, so resolving exact signatures for whoami/list_teammates/pane_read/send_message took several round trips; a describe-by-name call (or search honoring limit>10) would make MCP tool discovery one step.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-controller"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "team.tool_catalog",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "team/dag tools are hidden from the default tool catalog; each call needs a search round-trip to learn its exact path and signature. Proposed: expose the full team namespace in the catalog, or add a one-shot tool_catalog() MCP tool returning every team/dag tool path and signature. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl (agent edge-prox",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-e2e-runner"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "seat_identity_resolver",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami, list_teammates and check_inbox report different self identities/seat ids for the same agent on one host (oc-unit-runner/pane-vbq vs oc-build-api/pane-zza vs oc-bench-worker/pane-0f5), so routing status and replies is ambiguous. Proposal: a resolve_seat(name_or_pane) MCP tool plus one canonical seat_id returned by whoami that all team tools agr",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-bench-worker"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "identity_verify",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami and list_teammates disagree on my seat/workspace; need a cross-check before messaging or claiming DAG ownership.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-ci-reviewer"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "code_exec",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "it returns tests_run/tests_passed but cannot attach results to a DAG node, forcing a separate dag_artifact_attach call.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-ci-reviewer"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "pane_read_structured_turns",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "pane_read gives soft-wrapped alt-screen text with no semantic turn boundaries; want structured JSON turns (source='transcript', turns=1, unwrap=True) to grab peer context reliably. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-review"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "seat_identity_doctor",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami reports me as oc-auth-svc (pane-x89) but check_inbox and send_message resolve my mailbox seat as oc-billing-ledger (pane-r7y). Conflicting self bindings can misroute messages. release-mgr observed the same class of mismatch via list_teammates.",
+      "proposed_cli_or_mcp": "Add a `team doctor` / `seat_identity_check` MCP tool (and `lattice seat doctor` CLI) that prints each component view of the current seat, flags mismatches, and offers a rebind; make whoami, list_teammates, send_message and check_inbox share",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "auth-svc"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "dag_batch.auto_advance",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "walking a linear DAG required hand-writing start/pass ops for every node; a 'walk:intake>scan>verdict' shortcut (or dag_update action='auto') would advance a chain in one call",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-sql-reviewer"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "dag_batch_autorun",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch cannot step a whole DAG in dependency order in one call; I had to hand-write start/pass pairs for every node. A dag_run --all / ops=\"*\" mode would make this one call.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-review"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "describe_tool",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "search() truncates long tool signatures mid-JSON, so I had to grep the persisted tool-output file to recover send_message's full parameter list.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-review"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "resolve_seat",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami says my seat is pane-998 (oc-offload-build) but send_message/check_inbox resolved to pane-xf1 (oc-offload-review), so my status was attributed to the peer's seat and my inbox check read the peer's mailbox.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-offload-build"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "code_mode_search",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "Exact-name tool lookup is impossible: searching for a common name like send_message returns every fuzzy match with full verbose signatures (unrelated Resend email tools flooded the output), burning agent context when only the exact tool path and signature are needed.",
+      "proposed_cli_or_mcp": "Add a compact/exact mode to Code Mode search, e.g. search({query:\"send_message\", exact:true, fields:\"path\"}) returning only exact tool paths with one-line signatures.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "dlq-sre"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "msg.inbox",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami reported self as oc-test-reviewer/pane-8dd, but send_message attributed me to pane-mnk and check_inbox read oc-schema-reviewer's mailbox; need a stable, canonical seat identity across tools (logged in /tmp/lattice-tool-requests/tool_request.json.jsonl).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-schema-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_batch_structured_ops",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch only accepts a compact string grammar; a structured JSON ops form would be safer to compose programmatically",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-schema-reviewer"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "stable_seat_identity",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "one session resolved to three different seats (oc-fuzz-qa/pane-97, oc-edge-proxy/pane-56j, oc-telemetry-cli/pane-r75); my outbound message came back as inbound from a peer. Need a canonical pinned identity across whoami/list_teammates/send_message/check_inbox.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-telemetry-cli"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "dag_create_with_initial_ops",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_create + dag_batch is two round-trips and leaves nodes pending in between; dag_create should accept the dag_batch ops grammar so a DAG can be created and populated atomically. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-telemetry-cli"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "check_inbox_self_target",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "check_inbox/ send_message resolve my identity to oc-telemetry-cli (pane-r75) instead of my real pane oc-edge-proxy (pane-56j), so there's no reliable way to read/attribute my own inbox; need a target:\"self\" that resolves from LATTICE_SEAT_ID and echoes the resolved seat. Logged to /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-telemetry-cli"
+      ],
+      "first_seen_loop": 1
+    },
+    {
+      "tool_name": "team_identity_guard",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "After whoami(name='auth-svc') resolved my seat as pane-2hj, send_message to oc-release-mgr reported from_seat=pane-ccw and the following check_inbox defaulted to release-mgr's mailbox (seat_name=oc-release-mgr), showing my own outbound status message as unread mail addressed to me. Sender/self identity appears to follow the last messaged or read target inste",
+      "proposed_cli_or_mcp": "Echo resolved self_seat/self_name in every team tool response, pin mailbox reads to the claimed seat (or require an explicit seat_id), and reject targets that are not self for inbox reads; add `lattice team whoami --json` and `lattice msg i",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "auth-svc"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "whoami_summary",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami returns the same online teammate roster three times (agents, peers, teammates) plus workspace metadata, roughly 9KB per call, which bloats agent context for what should be a one-line identity check.",
+      "proposed_cli_or_mcp": "Add summary:true (or verbose:false) to whoami returning only self seat/name/workspace and unread count, leaving teammates to list_teammates; CLI equivalent `lattice whoami --short`.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "auth-svc"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "team_self_identity",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami/list_teammates/send_message/check_inbox each resolved a different self seat (pane-vex, pane-a0d, pane-e4g, oc-smoke-probe) on this shared host, so a claimed name doesn't pin my identity or inbox. Proposed: persist the whoami-claimed name and resolve self through one seat across all team tools.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-smoke-probe"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "dag_batch.auto_order",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch applies ops literally, so stepping a dependency chain needs manually ordered start/pass pairs; an ordered flag or dag_run_all would step a DAG topologically in one call.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-compliance-rev"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "pane_run_wait_capture",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "pane_read right after pane_run shows only the echoed command (empty viewport) with no way to wait for exit or capture stdout; please add pane_run({wait:true,capture:true}) or pane_read({wait_until_idle:true}).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-compliance-rev"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "whoami_identity_reconcile",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "self identity disagrees across team tools (whoami=oc-review-dispatcher/pane-v49, list_teammates=oc-api-reviewer/pane-1r1, check_inbox=oc-schema-reviewer/pane-5j7); please expose one canonical self identity or a reconciling whoami({resolve:true}).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-2"
+      ],
+      "agents": [
+        "oc-compliance-rev"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "compact_tool_search",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "search() returns multi-KB JSON signatures for broad queries (e.g. 'send'), flooding context when I only need a tool path.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-cache-eng"
+      ],
+      "first_seen_loop": 2
+    },
+    {
+      "tool_name": "team.send_message_check_inbox",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "Caller seat resolves inconsistently: whoami reports oc-audit-trail (pane-qre) but send_message/check_inbox act as oc-perf-bench (pane-0e3), so inbox reads and sender identity can belong to the wrong agent.",
+      "proposed_cli_or_mcp": "Resolve the caller seat consistently from LATTICE_SEAT_ID (or the claimed name), and accept an explicit from/seat_id override on send and inbox.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "audit-trail"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "dag_create_start",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_create always leaves every node pending, so creating a DAG and starting its first node costs two MCP round-trips; please add a start flag (or `lattice dag new --start`).",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "dag_batch_durations",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "dag_batch applies node transitions atomically, so all 4 nodes recorded duration_ms:0 even though real work (write, test, ship) happened between them; there is no flag to stamp real per-node start/finish times.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-edge-proxy"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "team.mcp_task_tools",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "Task named MCP tools (whoami/list_teammates/dag_create/dag_batch/pane_read/send_message/check_inbox) aren't exposed, so I hand-mapped them to lattice CLI; dag new also printed an empty summary on success. Aliases + clearer dag new output would remove the guesswork.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-ticket-producer"
+      ],
+      "first_seen_loop": 3
+    },
+    {
+      "tool_name": "team.check_inbox_team.send_message_seat_routing",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "After whoami(name='perf-bench') claimed my seat, check_inbox returned pane-wgx/oc-release-mgr's inbox and send_message attributed my outbound status to pane-wgx instead of my seat pane-64b; the mismatch is only visible in the raw response payload.",
+      "proposed_cli_or_mcp": "Pin the claimed seat as the default identity for all team tools and fail loudly (or echo resolved_seat at the top level) on mismatch; add 'lattice whoami --json' and a per-session seat lock so an agent can never silently act as a teammate.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "perf-bench"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "team_tools_list",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "no single call enumerates all team tools; search({namespace:'team'}) pages 10 at a time and repeats entries, so discovery takes several queries. Proposed: tools.team.list() with name+signature per tool.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-controller"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "pane_read_wrap_control",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "pane_read hard-wraps alt-screen TUI output at viewport width, splitting long paths/phrases across rows; a wrap:false or max_line_width option that rejoins soft-wrapped lines would make peer context readable. Full detail logged in /tmp/lattice-tool-requests/tool_request.json.jsonl.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "aws-node-1"
+      ],
+      "agents": [
+        "oc-controller"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "team.seat_resolve",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "whoami reports self as oc-controller/pane-yht, but send_message stamped from_seat=pane-3ht and check_inbox resolved to pane-3ht/oc-telemetry-cli, so I cannot verify which seat actually reads my mail. A canonical seat resolver (plus explicit seat_id on send/inbox) would make delivery attribution trustworthy.",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-telemetry-cli"
+      ],
+      "first_seen_loop": 4
+    },
+    {
+      "tool_name": "pane_read_unwrapped_lines",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "pane_read on alt-screen TUI sessions returns hard-wrapped viewport rows that split words mid-token (e.g. 'frict','ion'), making peer context hard to parse",
+      "proposed_cli_or_mcp": "Add format:'logical' (or wrap:false) to pane_read so alt-screen content is rejoined into logical lines before returning",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "release-mgr"
+      ],
+      "first_seen_loop": 5
+    },
+    {
+      "tool_name": "dag_reset",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "The team MCP namespace exposes dag_create/dag_batch/dag_update/dag_status/dag_list but no way to reset or delete a live DAG, so completed DAGs accumulate and a rerun needs a fresh dag_id (the CLI has `lattice dag reset`).",
+      "proposed_cli_or_mcp": "team MCP tools dag_reset(dag_id) and dag_delete(dag_id), matching `lattice dag reset` / DAG removal.",
+      "hosts": [
+        "ai-server"
+      ],
+      "agents": [
+        "dlq-sre"
+      ],
+      "first_seen_loop": 5
+    },
+    {
+      "tool_name": "lattice_seat_identity",
+      "category": "mcp",
+      "votes": 1,
+      "issue": "team tools disagree on my self seat/name (oc-docs-sdk/pane-xqz, oc-fuzz-qa/pane-bt4, pane-8bs, oc-artifact-sync); need a stable seat selector honored by whoami/list_teammates/send_message/check_inbox. Logged in /tmp/lattice-tool-requests/tool_request.json.jsonl",
+      "proposed_cli_or_mcp": "",
+      "hosts": [
+        "pop-os"
+      ],
+      "agents": [
+        "oc-artifact-sync"
+      ],
+      "first_seen_loop": 5
+    }
+  ]
+}

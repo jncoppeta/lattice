@@ -116,14 +116,17 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "to": { "type": "string", "description": "Recipient teammate name, role, seat ID, pane address, or `name@machine`." },
-                    "message": { "type": "string", "description": "Full message text (multiline Markdown, code, or JSON supported losslessly)." },
+                    "target": { "type": "string", "description": "Alias for `to` (recipient name, role, seat ID, or `name@machine`)." },
+                    "recipient": { "type": "string", "description": "Alias for `to`." },
+                    "from": { "type": "string", "description": "Optional explicit sender seat ID or name." },
+                    "message": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Full message text (string or array of lines; multiline Markdown, code, or JSON supported losslessly)." },
+                    "text": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Alias for `message`." },
                     "subject": { "type": "string", "description": "Optional concise topic/subject line." },
                     "lane": { "type": "string", "description": "Optional isolated conversation lane (e.g. 'design', 'security', 'urgent'). Defaults to thread or sender so concurrent senders never collide." },
                     "thread_id": { "type": "string", "description": "Optional thread/correlation ID to group a multi-turn discussion." },
                     "priority": { "type": "integer", "description": "Optional priority (-100..100, default 0). Higher-priority lanes sort ahead of lower ones." },
                     "no_reply_needed": { "type": "boolean", "description": "Set true on final closing acknowledgements so the recipient knows no further reply is needed." }
-                },
-                "required": ["to", "message"]
+                }
             }
         }),
         json!({
@@ -132,6 +135,8 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "seat_id": { "type": "string", "description": "Optional explicit seat ID or pane name (defaults to your claimed seat)." },
+                    "target": { "type": "string", "description": "Optional alias for seat_id (pane name, role, or seat ID)." },
                     "lane": { "type": "string", "description": "Optional filter to read only one conversation lane." },
                     "from": { "type": "string", "description": "Optional filter by sender name/seat." },
                     "thread_id": { "type": "string", "description": "Optional filter by thread ID." },
@@ -147,6 +152,8 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "seat_id": { "type": "string", "description": "Optional explicit seat ID or pane name (defaults to your claimed seat)." },
+                    "target": { "type": "string", "description": "Optional alias for seat_id." },
                     "timeout_ms": { "type": "integer", "description": "Max wait time in milliseconds (default 10000, max 120000)." },
                     "min_messages": { "type": "integer", "description": "Optional minimum number of messages to collect before returning early (default 1)." },
                     "lane": { "type": "string", "description": "Optional lane filter." },
@@ -162,7 +169,7 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message": { "type": "string", "description": "Reply body text." },
+                    "message": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Reply body text (string or array of lines)." },
                     "msg_id": { "type": "string", "description": "Message ID (`am_...`) to reply to (omit to reply to your latest sender)." },
                     "lane": { "type": "string", "description": "Optional lane override." },
                     "no_reply_needed": { "type": "boolean", "description": "Set true on final closing acknowledgements so the teammate knows the thread is closed." }
@@ -233,12 +240,13 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "dag_batch",
-            "description": "Apply multiple DAG node transitions atomically in one sub-ms call (`done:a=ok,start:b@backend`).",
+            "description": "Apply multiple DAG node transitions atomically in one sub-ms call. Grammar: comma-separated `<verb>:<node_id>[=<result>][@<owner>]` where verbs are `start`, `pass`, `done`, `fail`, `skip`, `rework`, `pending` (example: `start:spec,pass:spec=ok,start:code,done:code=green`). Always pass `dag_id` or `seat_id` when multiple agents share a host.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "ops": { "type": "string" },
-                    "dag_id": { "type": "string" }
+                    "ops": { "type": "string", "description": "Comma-separated ops (`start:a,pass:a=ok,start:b,done:b=ready`)." },
+                    "dag_id": { "type": "string", "description": "Target DAG ID (from dag_create/dag_list) or name." },
+                    "seat_id": { "type": "string", "description": "Optional owning seat ID." }
                 },
                 "required": ["ops"]
             }
@@ -291,6 +299,401 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
             "name": "orchestrator_status",
             "description": "Inspect live orchestrator status, active bundle runs, and active worker seats.",
             "inputSchema": { "type": "object", "properties": {} }
+        }),
+        // ── Top 8 Agent-Requested Tools (from 8,000+ live swarm traces & tool_request.json) ──
+        json!({
+            "name": "dag_inspect",
+            "description": "Inspect full details of a DAG or single node (`node_id`), including attempts, notes, durations, and attached `artifacts`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dag_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "target": { "type": "string" },
+                    "machine": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "dag_export",
+            "description": "Export a live task DAG as both Mermaid flowchart (`mermaid`) and structured `json`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dag_id": { "type": "string" },
+                    "target": { "type": "string" },
+                    "machine": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "file_sync",
+            "description": "Direct machine-to-machine file transfer: read `local_path` (or inline `content`/`content_base64`) and write atomically to `path` on local or remote `machine` with SHA-256 verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "local_path": { "type": "string", "description": "Optional local source file path to read and transfer directly to `machine`." },
+                    "path": { "type": "string", "description": "Absolute destination file path on target machine." },
+                    "content": { "type": "string" },
+                    "content_base64": { "type": "string" },
+                    "machine": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "diff_review",
+            "description": "Compute unified diff and SHA-256 comparison between two file paths (`path_a`, `path_b`) or git diff in `repo` (`base`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path_a": { "type": "string" },
+                    "path_b": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "base": { "type": "string" },
+                    "machine": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "http_request",
+            "description": "Send an HTTP request (`url`, `method`, `headers`, `body`, `timeout_ms`) locally or from `machine` and return `{ ok, status_code, latency_ms, body_preview }`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "method": { "type": "string" },
+                    "headers": { "type": "object" },
+                    "body": {},
+                    "timeout_ms": { "type": "integer" },
+                    "machine": { "type": "string" }
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "bubble",
+            "description": "Lightweight lane-scoped notice: bubble a status/tool/blocker update to teammates or workspace on a lane.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+                    "lane": { "type": "string" },
+                    "targets": { "type": "array", "items": { "type": "string" } },
+                    "workspace": { "type": "string" }
+                },
+                "required": ["message"]
+            }
+        }),
+        json!({
+            "name": "webhook_inbox",
+            "description": "Inspect live inbound webhook status and recent webhook configurations.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "dag_list",
+            "description": "List all live task DAGs on this machine (or remote `machine`) with progress counts and ready counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "machine": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "dag_delete",
+            "description": "Delete a live task DAG by `dag_id` or `name` (locally or on `machine`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dag_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "machine": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "dag_artifact_attach",
+            "description": "Attach a structured build/test/benchmark artifact (`name`, `path`, optional `sha256`, `summary`, `metrics`) to a DAG node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dag_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "path": { "type": "string" },
+                    "sha256": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "metrics": { "type": "object" },
+                    "machine": { "type": "string" }
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
+            "name": "pane_write_file",
+            "description": "Write or upload a UTF-8 (`content`) or base64 (`content_base64`) file directly to an absolute `path` locally or on a remote `machine` (no shell heredocs needed; honors files_write policy; returns sha256).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "content_base64": { "type": "string" },
+                    "append": { "type": "boolean" },
+                    "create_dirs": { "type": "boolean" },
+                    "machine": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "pane_upload",
+            "description": "Alias for pane_write_file: upload UTF-8 or base64 file content directly to a local or remote `machine` path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "content_base64": { "type": "string" },
+                    "machine": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "broadcast_message",
+            "description": "Fan out one message to multiple teammates (`targets`), an entire `workspace`, or `scope: 'all'` on a `lane` in a single sub-ms call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+                    "lane": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "targets": { "type": "array", "items": { "type": "string" } },
+                    "workspace": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["workspace", "all"] }
+                },
+                "required": ["message"]
+            }
+        }),
+        json!({
+            "name": "service_probe",
+            "description": "Probe a local or remote HTTP (`url`) or TCP (`host`, `port`) service endpoint and return `{ ok, status_code, latency_ms, body_preview, error }`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "host": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "method": { "type": "string" },
+                    "headers": { "type": "object" },
+                    "body": {},
+                    "timeout_ms": { "type": "integer" },
+                    "machine": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "code_exec",
+            "description": "Execute a Python/Node/shell script (`script_path`, `code`+`language`, or `command`) headlessly locally or on `machine`, returning structured `{ ok, exit_code, duration_ms, stdout, stderr, tests_run, tests_passed, tests_failed }`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script_path": { "type": "string" },
+                    "command": { "type": "string" },
+                    "code": { "type": "string" },
+                    "language": { "type": "string", "enum": ["python3", "python", "node", "sh", "bash"] },
+                    "cwd": { "type": "string" },
+                    "timeout_ms": { "type": "integer" },
+                    "machine": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "test_run",
+            "description": "Alias for code_exec: run a test script or command and return structured pass/fail counts and exit code.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script_path": { "type": "string" },
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "timeout_ms": { "type": "integer" },
+                    "machine": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "benchmark_run",
+            "description": "Run a timed N-iteration command benchmark returning min/p50/p95/p99/max latency and optionally attaching the metrics directly to a DAG node (`attach_dag_id`, `attach_node_id`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "script_path": { "type": "string" },
+                    "iterations": { "type": "integer" },
+                    "warmup": { "type": "integer" },
+                    "cwd": { "type": "string" },
+                    "timeout_ms": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "attach_dag_id": { "type": "string" },
+                    "attach_node_id": { "type": "string" },
+                    "machine": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "webhook_list",
+            "description": "List all configured Lattice inbound webhooks.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "webhook_status",
+            "description": "Inspect live inbound webhook listener status (port, received/accepted/rejected counts).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "webhook_create",
+            "description": "Create or update an inbound webhook endpoint (`slug`, `target_queue`, optional `auth_mode`, `secret_name`, `transform`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "target_queue": { "type": "string" },
+                    "auth_mode": { "type": "string" },
+                    "auth_format": { "type": "string" },
+                    "secret_name": { "type": "string" },
+                    "job_type": { "type": "string" },
+                    "transform": { "type": "object" }
+                },
+                "required": ["slug"]
+            }
+        }),
+        json!({
+            "name": "webhook_test",
+            "description": "Synthetically test/deliver a payload against a configured webhook `slug` (`dry_run`: true|false).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "payload": { "type": "object" },
+                    "headers": { "type": "object" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["slug"]
+            }
+        }),
+        json!({
+            "name": "webhook_replay",
+            "description": "Replay/re-drive a webhook payload into its configured queue (`slug`, `payload`, optional `headers`, `dry_run`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "payload": { "type": "object" },
+                    "headers": { "type": "object" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["slug"]
+            }
+        }),
+        json!({
+            "name": "queue_list",
+            "description": "List all Lattice durable work queues and their live depths.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "queue_push",
+            "description": "Enqueue a durable job onto a Lattice work queue (`queue`, `payload`, optional `lane`, `job_type`, `priority`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "queue": { "type": "string" },
+                    "payload": {},
+                    "lane": { "type": "string" },
+                    "job_type": { "type": "string" },
+                    "priority": { "type": "integer" }
+                },
+                "required": ["queue", "payload"]
+            }
+        }),
+        json!({
+            "name": "queue_pull",
+            "description": "Lease/pull pending job(s) from a Lattice work queue (`queue`, optional `worker_id`, `lane`, `lease_ms`, `limit`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "queue": { "type": "string" },
+                    "worker_id": { "type": "string" },
+                    "lane": { "type": "string" },
+                    "lease_ms": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["queue"]
+            }
+        }),
+        json!({
+            "name": "queue_ack",
+            "description": "Acknowledge completion of a leased queue job (`job_id`, `worker_id`, `lease_token`, optional `result`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string" },
+                    "worker_id": { "type": "string" },
+                    "lease_token": { "type": "string" },
+                    "result": {}
+                },
+                "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "queue_nack",
+            "description": "Release/fail a leased queue job (`job_id`, optional `error`, `dead`: true to send to DLQ).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string" },
+                    "worker_id": { "type": "string" },
+                    "lease_token": { "type": "string" },
+                    "error": { "type": "string" },
+                    "dead": { "type": "boolean" }
+                },
+                "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "queue_peek",
+            "description": "Inspect queued jobs without leasing them (`queue`, optional `limit`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "queue": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["queue"]
+            }
+        }),
+        json!({
+            "name": "queue_dlq_list",
+            "description": "List dead-lettered jobs for a queue (`queue`, optional `limit`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "queue": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["queue"]
+            }
+        }),
+        json!({
+            "name": "queue_dlq_replay",
+            "description": "Replay dead-lettered jobs back into their work queue (`queue`, optional `limit`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "queue": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["queue"]
+            }
         }),
     ]);
     tools
@@ -1018,12 +1421,21 @@ async fn handle_mcp_jsonrpc(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
+                    let msg_text = coerce_message_text(
+                        args.get("message")
+                            .or_else(|| args.get("text"))
+                            .or_else(|| args.get("body")),
+                    );
                     (
                         "msg.send",
                         json!({
                             "from_seat": from_arg.or(caller_seat),
-                            "to_target": args.get("to").or_else(|| args.get("to_target")),
-                            "text": args.get("message").or_else(|| args.get("text")),
+                            "to_target": args
+                                .get("to")
+                                .or_else(|| args.get("target"))
+                                .or_else(|| args.get("to_target"))
+                                .or_else(|| args.get("recipient")),
+                            "text": msg_text,
                             "subject": args.get("subject"),
                             "lane": args.get("lane"),
                             "thread_id": args.get("thread_id").or_else(|| args.get("correlation_id")),
@@ -1044,10 +1456,14 @@ async fn handle_mcp_jsonrpc(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
+                    let resolved_seat = explicit_seat
+                        .or(caller_seat)
+                        .map(String::from)
+                        .unwrap_or_else(|| fallback_caller_seat(&state.data_dir));
                     (
                         "msg.inbox",
                         json!({
-                            "seat_id": explicit_seat.or(caller_seat),
+                            "seat_id": resolved_seat,
                             "status": if unread_only { Some("pending") } else { None },
                             "auto_ack": mark_read,
                             "lane": args.get("lane"),
@@ -1064,10 +1480,14 @@ async fn handle_mcp_jsonrpc(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
+                    let resolved_seat = explicit_seat
+                        .or(caller_seat)
+                        .map(String::from)
+                        .unwrap_or_else(|| fallback_caller_seat(&state.data_dir));
                     (
                         "msg.wait",
                         json!({
-                            "seat_id": explicit_seat.or(caller_seat),
+                            "seat_id": resolved_seat,
                             "timeout_ms": args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000),
                             "min_messages": args.get("min_messages"),
                             "auto_ack": args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -1084,12 +1504,13 @@ async fn handle_mcp_jsonrpc(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
+                    let msg_text = coerce_message_text(args.get("message").or_else(|| args.get("text")));
                     (
                         "msg.reply",
                         json!({
                             "from_seat": from_arg.or(caller_seat),
                             "in_reply_to": args.get("msg_id").or_else(|| args.get("in_reply_to")),
-                            "text": args.get("message").or_else(|| args.get("text")),
+                            "text": msg_text,
                             "lane": args.get("lane"),
                             "no_reply_needed": args.get("no_reply_needed"),
                             "delivery_mode": "mailbox",
@@ -1107,9 +1528,97 @@ async fn handle_mcp_jsonrpc(
                     }
                     ("dag.create", p)
                 }
-                "dag_status" => ("dag.status", args.clone()),
-                "dag_update" => ("dag.set", args.clone()),
-                "dag_batch" => ("dag.batch", args.clone()),
+                "dag_status" | "dag_update" | "dag_batch" | "dag_inspect" | "dag_export" | "dag_artifact_attach" => {
+                    let mut p = if args.is_object() { args.clone() } else { json!({}) };
+                    if let Some(obj) = p.as_object_mut() {
+                        if let Some(sid) = caller_seat {
+                            obj.entry("_caller_seat_id".to_string()).or_insert_with(|| json!(sid));
+                        }
+                        if obj.get("dag_id").is_none()
+                            && let Some(n) = obj.get("name").cloned()
+                            && tool_name != "dag_artifact_attach"
+                        {
+                            obj.insert("dag".to_string(), n);
+                        }
+                    }
+                    let rpc = match tool_name {
+                        "dag_status" => "dag.status",
+                        "dag_update" => "dag.set",
+                        "dag_batch" => "dag.batch",
+                        "dag_inspect" => "dag.inspect",
+                        "dag_export" => "dag.export",
+                        _ => "dag.artifact_attach",
+                    };
+                    (rpc, p)
+                }
+                "dag_list" => ("dag.list", args.clone()),
+                "dag_delete" => ("dag.delete", args.clone()),
+                "pane_write_file" | "pane_upload" | "file_sync" => {
+                    let mut p = if args.is_object() { args.clone() } else { json!({}) };
+                    // Support 1-call machine-to-machine transfer when `local_path` / `source_path` is provided!
+                    if let Some(src_path) = p
+                        .get("local_path")
+                        .or_else(|| p.get("source_path"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                    {
+                        match crate::agent_tools::read_local_file_for_sync(&src_path) {
+                            Ok((b64, _sha, _bytes)) => {
+                                if let Some(obj) = p.as_object_mut() {
+                                    obj.insert("content_base64".to_string(), json!(b64));
+                                }
+                            }
+                            Err(e) => {
+                                return json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "isError": true, "content": [{ "type": "text", "text": e }] }
+                                });
+                            }
+                        }
+                    }
+                    ("fs.write_file", p)
+                }
+                "broadcast_message" | "bubble" => {
+                    let mut p = if args.is_object() { args.clone() } else { json!({}) };
+                    if let Some(coerced) = coerce_message_text(args.get("message").or_else(|| args.get("text")))
+                        && let Some(obj) = p.as_object_mut()
+                    {
+                        obj.insert("message".to_string(), json!(coerced));
+                    }
+                    if p.get("from_seat").is_none()
+                        && let Some(sid) = caller_seat
+                        && let Some(obj) = p.as_object_mut()
+                    {
+                        obj.insert("from_seat".to_string(), json!(sid));
+                    }
+                    ("msg.broadcast", p)
+                }
+                "service_probe" | "http_request" => ("service.probe", args.clone()),
+                "code_exec" | "test_run" => ("code.exec", args.clone()),
+                "diff_review" => ("code.diff", args.clone()),
+                "benchmark_run" => ("benchmark.run", args.clone()),
+                "webhook_list" | "webhook_inbox" => ("webhook.list", args.clone()),
+                "webhook_status" => ("webhook.status", json!({})),
+                "webhook_create" => ("webhook.create", args.clone()),
+                "webhook_test" | "webhook_replay" => ("webhook.test", args.clone()),
+                "queue_list" => ("queue.list", args.clone()),
+                "queue_push" => ("queue.push", args.clone()),
+                "queue_pull" => {
+                    let mut p = if args.is_object() { args.clone() } else { json!({}) };
+                    if p.get("worker_id").is_none()
+                        && let Some(sid) = caller_seat
+                        && let Some(obj) = p.as_object_mut()
+                    {
+                        obj.insert("worker_id".to_string(), json!(sid));
+                    }
+                    ("queue.pull", p)
+                }
+                "queue_ack" => ("queue.ack", args.clone()),
+                "queue_nack" => ("queue.nack", args.clone()),
+                "queue_peek" => ("queue.peek", args.clone()),
+                "queue_dlq_list" => ("queue.dlq.list", args.clone()),
+                "queue_dlq_replay" => ("queue.dlq.replay", args.clone()),
                 "pane_open" => (
                     if args.get("machine").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()) {
                         "session.pane.open"
@@ -1497,4 +2006,39 @@ fn fast_list_teammates_json(
         machine: local_machine,
     };
     serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn coerce_message_text(v: Option<&Value>) -> Option<String> {
+    let val = v?;
+    match val {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Null => None,
+                    other => Some(other.to_string()),
+                })
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        Value::Null => None,
+        other => Some(other.to_string()),
+    }
+}
+
+fn fallback_caller_seat(data_dir: &std::path::Path) -> String {
+    let doc = session::load_arc(data_dir);
+    if let Some(ws) = doc.workspaces.last()
+        && let Some(tab) = ws.tabs.get(ws.active_tab).or_else(|| ws.tabs.first())
+        && let Some(pane) = tab.panes.get(tab.focused).or_else(|| tab.panes.first())
+    {
+        return pane.seat_id.clone();
+    }
+    "orchestrator:main".to_string()
 }

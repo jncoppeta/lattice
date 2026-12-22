@@ -1807,6 +1807,53 @@ fn default_mode() -> String {
     "screen_state".to_string()
 }
 
+#[cfg(target_os = "linux")]
+fn linux_proc_ppid_and_starttime(pid: i32) -> Option<(i32, u64)> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    let rest = raw.get(rparen + 2..)?;
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let ppid: i32 = fields.next()?.parse().ok()?;
+    // Field 22 in /proc/pid/stat is starttime (19 fields after ppid: 0-indexed skip 17)
+    let starttime: u64 = fields.nth(17)?.parse().ok()?;
+    Some((ppid, starttime))
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_descendants(root_pid: i32) -> Vec<(i32, u64)> {
+    let mut children_by_ppid: HashMap<i32, Vec<(i32, u64)>> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for ent in entries.flatten() {
+        let Some(name) = ent.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        if let Some((ppid, st)) = linux_proc_ppid_and_starttime(pid) {
+            children_by_ppid.entry(ppid).or_default().push((pid, st));
+        }
+    }
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root_pid);
+    while let Some(cur) = queue.pop_front() {
+        if let Some(kids) = children_by_ppid.get(&cur) {
+            for &(kid, st) in kids {
+                out.push((kid, st));
+                queue.push_back(kid);
+            }
+        }
+    }
+    out
+}
+
 fn terminate_pty_process(pid: u32) {
     if pid <= 1 {
         return;
@@ -1816,6 +1863,11 @@ fn terminate_pty_process(pid: u32) {
         let Ok(raw_pid) = i32::try_from(pid) else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        let descendants = collect_linux_descendants(raw_pid);
+        #[cfg(target_os = "linux")]
+        let my_pgid = unsafe { libc::getpgrp() };
+
         unsafe {
             // Send SIGHUP + SIGTERM to the PTY process group first so child processes holding
             // the slave PTY fd (especially on macOS/BSD) terminate and release the master fd for EOF.
@@ -1825,10 +1877,19 @@ fn terminate_pty_process(pid: u32) {
                 {
                     libc::kill(raw_pid, sig);
                 }
+                #[cfg(target_os = "linux")]
+                for &(dpid, _) in &descendants {
+                    let dpgid = libc::getpgid(dpid);
+                    if dpgid > 1 && dpgid != my_pgid && dpgid != raw_pid {
+                        libc::kill(-dpgid, sig);
+                    }
+                    libc::kill(dpid, sig);
+                }
             }
         }
         // Non-blocking SIGKILL escalation after 300ms so TUI harnesses that trap/ignore
-        // SIGHUP+SIGTERM (e.g. Bun/Node CLIs) never survive as 250MB+ orphans after pane close.
+        // SIGHUP+SIGTERM or call setsid()/setpgid() (e.g. Bun/Node/OpenCode CLIs) never survive
+        // as orphaned hanging pane agents after pane/workspace close.
         let _ = std::thread::Builder::new()
             .name("lattice-pty-reap".to_string())
             .spawn(move || {
@@ -1839,6 +1900,19 @@ fn terminate_pty_process(pid: u32) {
                     }
                     if libc::kill(raw_pid, 0) == 0 {
                         libc::kill(raw_pid, libc::SIGKILL);
+                    }
+                    #[cfg(target_os = "linux")]
+                    for &(dpid, orig_st) in &descendants {
+                        // Guard against PID reuse by verifying /proc/<dpid>/stat starttime matches
+                        if let Some((_, cur_st)) = linux_proc_ppid_and_starttime(dpid)
+                            && cur_st == orig_st
+                        {
+                            let dpgid = libc::getpgid(dpid);
+                            if dpgid > 1 && dpgid != my_pgid && dpgid != raw_pid {
+                                libc::kill(-dpgid, libc::SIGKILL);
+                            }
+                            libc::kill(dpid, libc::SIGKILL);
+                        }
                     }
                 }
             });

@@ -1289,6 +1289,7 @@ dependencies = [
  "lattice-sandbox",
  "lattice-storage",
  "lattice-tailcat",
+ "libc",
  "ring",
  "rustls",
  "rustls-pki-types",

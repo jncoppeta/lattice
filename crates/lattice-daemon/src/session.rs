@@ -1983,12 +1983,13 @@ pub fn read_pane_with_opts(
                     } else {
                         resolved_source = "visible";
                     }
-                    // On alt-screen panes, consult native agent transcripts when explicitly asked
-                    // (`source == "all"`) or when passive alt-screen capture has no lines yet —
-                    // keeping `source == "auto"` polling strictly sub-millisecond in-memory!
-                    if !format_is_ansi && (source == "all" || lines.is_empty()) {
+                    // On alt-screen panes, serve the passive stitched ring buffer strictly
+                    // in-memory (<1ms SLA) for `auto`/`recent`/`all`; only perform the heavier
+                    // Fjall/disk transcript scan when the live buffer is empty (or when the
+                    // caller explicitly requests `source == "transcript"` above).
+                    if !format_is_ansi && lines.is_empty() {
                         let tlines = read_seat_transcript_lines(store, &resolved.seat_id);
-                        if tlines.len() > lines.len() {
+                        if !tlines.is_empty() {
                             lines = tlines;
                             resolved_source = "transcript";
                         }

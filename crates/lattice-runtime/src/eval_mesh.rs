@@ -1132,11 +1132,22 @@ pub async fn discover_hub_peer_machines() -> Vec<PeerEndpoint> {
     ) else {
         return Vec::new();
     };
+    let prev_known_good: Option<Vec<PeerEndpoint>> = cache.lock().ok().and_then(|guard| {
+        guard.as_ref().and_then(|(ts, cached)| {
+            if !cached.is_empty() && ts.elapsed() < std::time::Duration::from_secs(120) {
+                Some(cached.clone())
+            } else {
+                None
+            }
+        })
+    });
     let Ok((200, val, _)) =
-        http_json_request_local_hub(&addr, "GET", "/api/machines", None, 400).await
+        http_json_request_local_hub(&addr, "GET", "/api/machines", None, 2000).await
     else {
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some((std::time::Instant::now(), Vec::new()));
+        // Never poison PEER_CACHE with an empty list on a transient hub timeout/hiccup;
+        // preserve the last known-good peer list so cross-machine mesh RPCs stay online.
+        if let Some(prev) = prev_known_good {
+            return prev;
         }
         return Vec::new();
     };
@@ -1682,6 +1693,13 @@ impl FederationClient {
         let discovered = discover_hub_peer_machines().await;
         {
             let mut guard = self.peer_cache.lock().unwrap();
+            if discovered.is_empty()
+                && let Some((prev_ts, ref prev_peers)) = *guard
+                && !prev_peers.is_empty()
+                && prev_ts.elapsed() < Duration::from_secs(120)
+            {
+                return prev_peers.clone();
+            }
             *guard = Some((Instant::now(), discovered.clone()));
         }
         discovered
@@ -2416,11 +2434,18 @@ impl FederationClient {
         params: Value,
     ) -> Result<Value, RemoteRpcError> {
         let target = target_machine.trim();
-        let peer = self.resolve_peer(target).await.ok_or_else(|| RemoteRpcError {
-            code: -32004,
-            message: format!("remote peer '{target}' is offline or unknown"),
-            data: Some(json!({ "machine": target })),
-        })?;
+        let peer = match self.resolve_peer(target).await {
+            Some(p) => p,
+            None => {
+                // Brief retry in case peer discovery was mid-refresh
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.resolve_peer(target).await.ok_or_else(|| RemoteRpcError {
+                    code: -32004,
+                    message: format!("remote peer '{target}' is offline or unknown"),
+                    data: Some(json!({ "machine": target })),
+                })?
+            }
+        };
         let (res, _) = rpc_peer_passthrough(&peer, method, params, FEDERATION_RPC_TIMEOUT_MS).await?;
         Ok(res)
     }

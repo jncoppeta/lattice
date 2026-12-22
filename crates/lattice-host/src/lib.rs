@@ -20,7 +20,190 @@ pub mod ws;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(target_os = "linux")]
+fn read_linux_cpu_percent() -> Option<u32> {
+    static PREV_CPU: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
+    let parse_cpu = || -> Option<(u64, u64)> {
+        let raw = std::fs::read_to_string("/proc/stat").ok()?;
+        let line = raw.lines().find(|l| l.starts_with("cpu "))?;
+        let vals: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        if vals.len() < 4 {
+            return None;
+        }
+        let idle = vals[3].saturating_add(*vals.get(4).unwrap_or(&0));
+        let total: u64 = vals.iter().copied().sum();
+        Some((idle, total))
+    };
+    let cur = parse_cpu()?;
+    let lock = PREV_CPU.get_or_init(|| Mutex::new(None));
+    let mut prev_guard = lock.lock().ok()?;
+    let prev = match *prev_guard {
+        Some(p) if cur.1 > p.1 => p,
+        _ => {
+            // Prime first sample with a tiny 25ms delta so the very first UI fetch has a real reading
+            drop(prev_guard);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let cur2 = parse_cpu()?;
+            let mut g2 = lock.lock().ok()?;
+            *g2 = Some(cur2);
+            let dt = cur2.1.saturating_sub(cur.1);
+            let di = cur2.0.saturating_sub(cur.0);
+            if dt == 0 {
+                return Some(0);
+            }
+            let pct = ((dt.saturating_sub(di) as f64 / dt as f64) * 100.0).round() as i64;
+            return Some(pct.clamp(0, 100) as u32);
+        }
+    };
+    *prev_guard = Some(cur);
+    let dt = cur.1.saturating_sub(prev.1);
+    let di = cur.0.saturating_sub(prev.0);
+    if dt == 0 {
+        return Some(0);
+    }
+    let pct = ((dt.saturating_sub(di) as f64 / dt as f64) * 100.0).round() as i64;
+    Some(pct.clamp(0, 100) as u32)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_memory_percent() -> Option<u32> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kb: Option<u64> = None;
+    let mut avail_kb: Option<u64> = None;
+    let mut free_kb: Option<u64> = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemFree:") {
+            free_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        }
+    }
+    let total = total_kb?;
+    if total == 0 {
+        return None;
+    }
+    let avail = avail_kb.or(free_kb)?;
+    let used = total.saturating_sub(avail);
+    let pct = ((used as f64 / total as f64) * 100.0).round() as i64;
+    Some(pct.clamp(0, 100) as u32)
+}
+
+#[cfg(unix)]
+fn read_unix_disk_percent() -> Option<u32> {
+    use std::ffi::CString;
+    let root = CString::new("/").ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(root.as_ptr(), &mut st) };
+    if rc != 0 || st.f_blocks == 0 {
+        return None;
+    }
+    let total = st.f_blocks as u128;
+    let avail = st.f_bavail as u128;
+    let used = total.saturating_sub(avail);
+    let pct = ((used as f64 / total as f64) * 100.0).round() as i64;
+    Some(pct.clamp(0, 100) as u32)
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_memory_percent() -> Option<u32> {
+    let mem_out = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    let total_bytes: u64 = String::from_utf8_lossy(&mem_out.stdout).trim().parse().ok()?;
+    if total_bytes == 0 {
+        return None;
+    }
+    let vm_out = std::process::Command::new("vm_stat").output().ok()?;
+    let text = String::from_utf8_lossy(&vm_out.stdout);
+    let page_size: u64 = text
+        .lines()
+        .next()
+        .and_then(|l| l.split("page size of ").nth(1))
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(4096);
+    let mut active = 0u64;
+    let mut wired = 0u64;
+    let mut compressed = 0u64;
+    for line in text.lines() {
+        let val = line
+            .split(':')
+            .nth(1)
+            .and_then(|v| v.trim().trim_end_matches('.').parse::<u64>().ok())
+            .unwrap_or(0);
+        if line.starts_with("Pages active:") {
+            active = val;
+        } else if line.starts_with("Pages wired down:") {
+            wired = val;
+        } else if line.starts_with("Pages occupied by compressor:") {
+            compressed = val;
+        }
+    }
+    let used_bytes = active.saturating_add(wired).saturating_add(compressed).saturating_mul(page_size);
+    let pct = ((used_bytes as f64 / total_bytes as f64) * 100.0).round() as i64;
+    Some(pct.clamp(0, 100) as u32)
+}
+
+fn collect_host_resource_metrics() -> Value {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| "localhost".to_string());
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    #[cfg(target_os = "linux")]
+    let (cpu_percent, memory_percent, disk_percent) = (
+        read_linux_cpu_percent(),
+        read_linux_memory_percent(),
+        read_unix_disk_percent(),
+    );
+
+    #[cfg(target_os = "macos")]
+    let (cpu_percent, memory_percent, disk_percent) = {
+        let cpu = std::process::Command::new("ps")
+            .args(["-A", "-o", "%cpu"])
+            .output()
+            .ok()
+            .map(|o| {
+                let sum: f64 = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.trim().parse::<f64>().ok())
+                    .sum();
+                let cpus = std::thread::available_parallelism()
+                    .map(|n| n.get() as f64)
+                    .unwrap_or(1.0)
+                    .max(1.0);
+                ((sum / cpus).round() as i64).clamp(0, 100) as u32
+            });
+        (cpu, read_macos_memory_percent(), read_unix_disk_percent())
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (cpu_percent, memory_percent, disk_percent): (Option<u32>, Option<u32>, Option<u32>) =
+        (None, None, None);
+
+    json!({
+        "host": host,
+        "cpu_percent": cpu_percent,
+        "memory_percent": memory_percent,
+        "disk_percent": disk_percent,
+        "ts": ts,
+    })
+}
 
 use lattice_ipc::ControlClient;
 use lattice_ipc::tls::{
@@ -520,9 +703,22 @@ async fn route_http(state: &HostState, req: &HttpRequest) -> HttpResponse {
             if !policy.traces_evals_expose {
                 return policy_denied_http("traces_evals_expose");
             }
+            let live = collect_host_resource_metrics();
             match state.daemon_rpc("system.info", json!({})).await {
-                Ok(v) => HttpResponse::json(200, v.get("result").unwrap_or(&json!({}))),
-                Err(e) => HttpResponse::json(502, &json!({ "error": e })),
+                Ok(v) => {
+                    let mut out = v.get("result").cloned().unwrap_or_else(|| json!({}));
+                    if let Some(obj) = out.as_object_mut() {
+                        if let Some(live_obj) = live.as_object() {
+                            for (k, val) in live_obj {
+                                obj.insert(k.clone(), val.clone());
+                            }
+                        }
+                    } else {
+                        out = live;
+                    }
+                    HttpResponse::json(200, &out)
+                }
+                Err(_) => HttpResponse::json(200, &live),
             }
         }
         ("POST", "/api/controller/claim") => {

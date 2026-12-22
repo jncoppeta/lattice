@@ -15,6 +15,24 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DagArtifact {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Value>,
+    pub attached_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DagNode {
     pub id: String,
     pub title: String,
@@ -33,6 +51,8 @@ pub struct DagNode {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<DagArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +142,7 @@ fn mirror_per_pane_dag_v1(data_dir: &Path, dag: &LiveDag) {
                 "result": n.note,
                 "attempt": n.attempts.max(1),
                 "duration_ms": n.duration_ms,
+                "artifacts": n.artifacts,
             })
         })
         .collect();
@@ -143,7 +164,33 @@ fn mirror_per_pane_dag_v1(data_dir: &Path, dag: &LiveDag) {
     }
 }
 
-fn persist_dag(data_dir: &Path, dag: &LiveDag) -> Result<(), String> {
+/// Pre-loads persisted DAGs into the in-memory cache at daemon startup so the first
+/// `dag.create` / `dag.batch` RPC after restart never pays a cold directory-scan penalty.
+pub fn warm_cache(data_dir: &Path) {
+    let dir = data_dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("lattice-dag-warm".to_string())
+        .spawn(move || {
+            with_dags_mut(&dir, |_| {});
+        });
+}
+
+fn dag_persist_tx() -> &'static std::sync::mpsc::Sender<(PathBuf, LiveDag)> {
+    static TX: OnceLock<std::sync::mpsc::Sender<(PathBuf, LiveDag)>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, LiveDag)>();
+        let _ = std::thread::Builder::new()
+            .name("lattice-dag-persist".to_string())
+            .spawn(move || {
+                while let Ok((data_dir, dag)) = rx.recv() {
+                    let _ = persist_dag_sync(&data_dir, &dag);
+                }
+            });
+        tx
+    })
+}
+
+fn persist_dag_sync(data_dir: &Path, dag: &LiveDag) -> Result<(), String> {
     let dir = dags_dir(data_dir);
     lattice_core::platform::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
     let safe_id: String = dag
@@ -156,6 +203,18 @@ fn persist_dag(data_dir: &Path, dag: &LiveDag) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(dag).map_err(|e| e.to_string())?;
     lattice_core::platform::write_private_atomic(&path, &bytes).map_err(|e| e.to_string())?;
     mirror_per_pane_dag_v1(data_dir, dag);
+    Ok(())
+}
+
+fn persist_dag(data_dir: &Path, dag: &LiveDag) -> Result<(), String> {
+    // Enqueue onto ordered FIFO background writer so RPC latency stays sub-millisecond (<1ms)
+    // under high concurrency without holding `dag_cache()` across atomic disk renames.
+    if dag_persist_tx()
+        .send((data_dir.to_path_buf(), dag.clone()))
+        .is_err()
+    {
+        return persist_dag_sync(data_dir, dag);
+    }
     Ok(())
 }
 
@@ -208,6 +267,7 @@ pub fn parse_nodes_shorthand(raw: &str) -> Result<Vec<DagNode>, String> {
             finished_at_ms: None,
             duration_ms: None,
             attempts: 0,
+            artifacts: Vec::new(),
         });
     }
     if nodes.is_empty() {
@@ -367,6 +427,7 @@ pub fn create_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
                 finished_at_ms: None,
                 duration_ms: None,
                 attempts: 0,
+                artifacts: Vec::new(),
             });
         }
         if parsed.is_empty() {
@@ -404,7 +465,21 @@ pub fn create_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
-fn select_dag_id(map: &HashMap<String, LiveDag>, requested: Option<&str>) -> Result<String, String> {
+fn seat_hint_from_params(params: &Value) -> Option<&str> {
+    params
+        .get("_caller_seat_id")
+        .or_else(|| params.get("seat_id"))
+        .or_else(|| params.get("target"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn select_dag_id(
+    map: &HashMap<String, LiveDag>,
+    requested: Option<&str>,
+    seat_hint: Option<&str>,
+) -> Result<String, String> {
     if let Some(id) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         if map.contains_key(id) {
             return Ok(id.to_string());
@@ -414,6 +489,16 @@ fn select_dag_id(map: &HashMap<String, LiveDag>, requested: Option<&str>) -> Res
             return Ok(found.dag_id.clone());
         }
         return Err(format!("DAG '{id}' not found"));
+    }
+    // Prefer the most recently updated DAG owned by this caller's seat_id when multiple
+    // agents operate concurrently on the same host and omit `dag_id`.
+    if let Some(sh) = seat_hint.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(owned) = map
+            .values()
+            .filter(|d| d.seat_id.eq_ignore_ascii_case(sh))
+            .max_by_key(|d| d.updated_at_ms)
+    {
+        return Ok(owned.dag_id.clone());
     }
     map.values()
         .max_by_key(|d| d.updated_at_ms)
@@ -557,8 +642,9 @@ pub fn set_dag_node(data_dir: &Path, params: &Value) -> Result<Value, String> {
         .or_else(|| params.get("reason"))
         .and_then(|v| v.as_str());
 
+    let seat_hint = seat_hint_from_params(params);
     let (summary, unlocked) = with_dags_mut(data_dir, |map| -> Result<(Value, Vec<Value>), String> {
-        let dag_id = select_dag_id(map, dag_req)?;
+        let dag_id = select_dag_id(map, dag_req, seat_hint)?;
         let dag = map.get_mut(&dag_id).unwrap();
         let before_ready: HashSet<String> = ready_nodes(dag).iter().map(|n| n.id.clone()).collect();
         apply_node_transition(dag, node_id, action, owner, note)?;
@@ -584,6 +670,64 @@ pub fn rework_dag_node(data_dir: &Path, params: &Value) -> Result<Value, String>
         obj.insert("action".to_string(), json!("rework"));
     }
     set_dag_node(data_dir, &reworked)
+}
+
+fn starts_with_batch_op(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    let Some((verb, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    if rest.trim_start().is_empty() {
+        return false;
+    }
+    matches!(
+        verb.trim().to_ascii_lowercase().as_str(),
+        "start"
+            | "run"
+            | "running"
+            | "in_progress"
+            | "pass"
+            | "done"
+            | "complete"
+            | "completed"
+            | "ok"
+            | "fail"
+            | "failed"
+            | "error"
+            | "skip"
+            | "skipped"
+            | "reset"
+            | "pending"
+            | "rework"
+            | "blocked"
+            | "block"
+    )
+}
+
+/// Splits a shorthand `dag.batch` ops string (e.g. `"pass:spec=HMAC verifier, topic router; start:code"`)
+/// on `,` or `;` ONLY at boundaries followed by a recognized `action:node` prefix so commas and
+/// semicolons inside human-readable `=result` notes never corrupt the batch op list.
+fn split_batch_ops(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let bytes = raw.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b',' || b == b';' {
+            let after = &raw[idx + 1..];
+            if starts_with_batch_op(after) {
+                let seg = raw[start..idx].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                start = idx + 1;
+            }
+        }
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
 }
 
 pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
@@ -615,8 +759,9 @@ pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
         None
     };
 
+    let seat_hint = seat_hint_from_params(params);
     let (summary, unlocked) = with_dags_mut(data_dir, |map| -> Result<(Value, Vec<Value>), String> {
-        let dag_id = select_dag_id(map, dag_req)?;
+        let dag_id = select_dag_id(map, dag_req, seat_hint)?;
         let mut working = map.get(&dag_id).unwrap().clone();
         let before_ready: HashSet<String> =
             ready_nodes(&working).iter().map(|n| n.id.clone()).collect();
@@ -648,7 +793,7 @@ pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
                 apply_node_transition(&mut working, node_id, act, owner, note)?;
             }
         } else if let Some(s) = ops_str {
-            for part in s.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for part in split_batch_ops(s) {
                 let (op_and_node, note) = if let Some((lhs, rhs)) = part.split_once('=') {
                     (lhs.trim(), Some(rhs.trim()))
                 } else {
@@ -688,8 +833,9 @@ pub fn get_dag_status(data_dir: &Path, params: &Value) -> Result<Value, String> 
         .get("dag_id")
         .or_else(|| params.get("dag"))
         .and_then(|v| v.as_str());
+    let seat_hint = seat_hint_from_params(params);
     with_dags_mut(data_dir, |map| {
-        let dag_id = select_dag_id(map, dag_req)?;
+        let dag_id = select_dag_id(map, dag_req, seat_hint)?;
         Ok(dag_summary_json(map.get(&dag_id).unwrap()))
     })
 }
@@ -720,8 +866,9 @@ pub fn reset_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
         .get("dag_id")
         .or_else(|| params.get("dag"))
         .and_then(|v| v.as_str());
+    let seat_hint = seat_hint_from_params(params);
     with_dags_mut(data_dir, |map| {
-        let dag_id = select_dag_id(map, dag_req)?;
+        let dag_id = select_dag_id(map, dag_req, seat_hint)?;
         let dag = map.get_mut(&dag_id).unwrap();
         for n in &mut dag.nodes {
             n.status = "pending".to_string();
@@ -733,6 +880,195 @@ pub fn reset_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
         dag.updated_at_ms = now_ms();
         persist_dag(data_dir, dag)?;
         Ok(dag_summary_json(dag))
+    })
+}
+
+pub fn delete_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let dag_req = params
+        .get("dag_id")
+        .or_else(|| params.get("dag"))
+        .or_else(|| params.get("name"))
+        .and_then(|v| v.as_str());
+    let seat_hint = seat_hint_from_params(params);
+    with_dags_mut(data_dir, |map| {
+        let dag_id = select_dag_id(map, dag_req, seat_hint)?;
+        let removed = map.remove(&dag_id);
+        let safe_id: String = dag_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(64)
+            .collect();
+        let _ = fs::remove_file(dags_dir(data_dir).join(format!("{safe_id}.json")));
+        Ok(json!({
+            "ok": true,
+            "deleted": removed.is_some(),
+            "dag_id": dag_id,
+            "name": removed.map(|d| d.name).unwrap_or_default(),
+        }))
+    })
+}
+
+pub fn attach_dag_artifact(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let dag_req = params
+        .get("dag_id")
+        .or_else(|| params.get("dag"))
+        .and_then(|v| v.as_str());
+    let node_id = params
+        .get("node_id")
+        .or_else(|| params.get("node"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing params.node_id".to_string())?;
+    let name = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("artifact")
+        .to_string();
+    let path_str = params
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut sha = params
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if sha.is_empty() && !path_str.is_empty()
+        && let Ok(bytes) = fs::read(&path_str)
+    {
+        sha = crate::agent_tools::sha256_hex(&bytes);
+    }
+    let kind = params
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let summary = params
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let output = params
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(4096)
+        .collect::<String>();
+    let metrics = params.get("metrics").cloned().filter(|v| !v.is_null());
+    let seat_hint = seat_hint_from_params(params);
+
+    with_dags_mut(data_dir, |map| {
+        let dag_id = select_dag_id(map, dag_req, seat_hint)?;
+        let dag = map.get_mut(&dag_id).unwrap();
+        let node = dag
+            .nodes
+            .iter_mut()
+            .find(|n| n.id.eq_ignore_ascii_case(node_id))
+            .ok_or_else(|| format!("DAG node '{node_id}' not found in '{dag_id}'"))?;
+        let resolved_node_id = node.id.clone();
+        let artifact = DagArtifact {
+            name,
+            path: path_str,
+            sha256: sha,
+            kind,
+            summary,
+            output,
+            metrics,
+            attached_at_ms: now_ms(),
+        };
+        node.artifacts.push(artifact.clone());
+        let total_artifacts = node.artifacts.len();
+        dag.updated_at_ms = now_ms();
+        let dag_id_out = dag.dag_id.clone();
+        persist_dag(data_dir, dag)?;
+        Ok(json!({
+            "ok": true,
+            "dag_id": dag_id_out,
+            "node_id": resolved_node_id,
+            "artifact": artifact,
+            "total_artifacts": total_artifacts,
+        }))
+    })
+}
+
+pub fn inspect_dag_node(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let dag_req = params
+        .get("dag_id")
+        .or_else(|| params.get("dag"))
+        .or_else(|| params.get("name"))
+        .and_then(|v| v.as_str());
+    let node_req = params
+        .get("node_id")
+        .or_else(|| params.get("node"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let seat_hint = seat_hint_from_params(params);
+    with_dags_mut(data_dir, |map| {
+        let dag_id = select_dag_id(map, dag_req, seat_hint)?;
+        let dag = map.get(&dag_id).unwrap();
+        if let Some(nid) = node_req {
+            let node = dag
+                .nodes
+                .iter()
+                .find(|n| n.id.eq_ignore_ascii_case(nid))
+                .ok_or_else(|| format!("DAG node '{nid}' not found in '{dag_id}'"))?;
+            Ok(json!({
+                "ok": true,
+                "dag_id": dag.dag_id,
+                "dag_name": dag.name,
+                "seat_id": dag.seat_id,
+                "node": node,
+            }))
+        } else {
+            Ok(json!({
+                "ok": true,
+                "dag": dag,
+            }))
+        }
+    })
+}
+
+pub fn export_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let dag_req = params
+        .get("dag_id")
+        .or_else(|| params.get("dag"))
+        .or_else(|| params.get("name"))
+        .and_then(|v| v.as_str());
+    let seat_hint = seat_hint_from_params(params);
+    with_dags_mut(data_dir, |map| {
+        let dag_id = select_dag_id(map, dag_req, seat_hint)?;
+        let dag = map.get(&dag_id).unwrap();
+        let mut lines = vec!["flowchart LR".to_string()];
+        for n in &dag.nodes {
+            let safe_title = n.title.replace('"', "'");
+            let badge = match n.status.as_str() {
+                "done" | "passed" | "pass" => "✓",
+                "running" | "in_progress" => "▶",
+                "failed" | "fail" => "✗",
+                _ => "○",
+            };
+            lines.push(format!("    {}[\"{} {} ({})\"]", n.id, badge, safe_title, n.status));
+            for dep in &n.depends_on {
+                lines.push(format!("    {} --> {}", dep, n.id));
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "dag_id": dag.dag_id,
+            "name": dag.name,
+            "mermaid": lines.join("\n"),
+            "json": dag,
+        }))
     })
 }
 
@@ -785,6 +1121,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rw["progress"]["done"].as_u64(), Some(1));
+
+        // 4) Shorthand ops with commas & semicolons inside `=result` notes never corrupt parsing
+        let b3 = batch_dag_ops(
+            &tmp,
+            &json!({
+                "dag_id": dag_id,
+                "ops": "start:code, pass:code=HMAC verifier, topic router, retry/DLQ worker; start:ship, pass:ship=status delivered, inbox checked"
+            }),
+        )
+        .unwrap();
+        assert_eq!(b3["progress"]["done"].as_u64(), Some(3));
 
         let _ = fs::remove_dir_all(&tmp);
     }
