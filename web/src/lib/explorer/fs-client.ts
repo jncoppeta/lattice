@@ -288,9 +288,12 @@ export async function listFsDir(
 
 	if (!opts.signal) {
 		inflightList.set(dedupKey, run);
-		run.finally(() => {
+		const clearInflight = () => {
 			if (inflightList.get(dedupKey) === run) inflightList.delete(dedupKey);
-		});
+		};
+		// Use .then(cb, cb) instead of dangling .finally() so rejected directory listings
+		// (e.g. HTTP 403 Permission denied) never emit an unhandled promise rejection.
+		void run.then(clearInflight, clearInflight);
 	}
 	return run;
 }

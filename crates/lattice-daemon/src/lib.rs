@@ -2738,12 +2738,27 @@ async fn dispatch(
         (ClientRole::Control, "session.tab.open") => {
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let program = params.get("program").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let extra_args = params.get("args").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            });
             let data_dir = state.data_dir.clone();
             let runtime_dir = state.runtime_dir.clone();
             let pty = state.pty.clone();
             let res = tokio::task::spawn_blocking(move || {
-                session::open_tab(&data_dir, &runtime_dir, &pty, &workspace_id, &name, &program)
+                session::open_tab_with_options(
+                    &data_dir,
+                    &runtime_dir,
+                    &pty,
+                    &workspace_id,
+                    &name,
+                    &cwd,
+                    &program,
+                    extra_args,
+                )
             })
             .await
             .unwrap_or_else(|e| Err(format!("open_tab task failed: {e}")));

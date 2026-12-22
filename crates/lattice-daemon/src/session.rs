@@ -727,6 +727,7 @@ pub fn open_workspace(
     })
 }
 
+#[allow(dead_code)]
 pub fn open_tab(
     data_dir: &Path,
     runtime_dir: &Path,
@@ -734,6 +735,20 @@ pub fn open_tab(
     workspace_id: &str,
     name: &str,
     program: &str,
+) -> Result<Value, String> {
+    open_tab_with_options(data_dir, runtime_dir, pty, workspace_id, name, "", program, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_tab_with_options(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    pty: &PtyManager,
+    workspace_id: &str,
+    name: &str,
+    cwd_override: &str,
+    program: &str,
+    extra_args: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let (tab_id, panes, pane_id, seat_id) = {
         let _write_guard = session_write_lock();
@@ -747,11 +762,24 @@ pub fn open_tab(
             .iter_mut()
             .find(|w| workspace_id.is_empty() || w.id.eq_ignore_ascii_case(workspace_id))
             .ok_or_else(|| "no workspace".to_string())?;
-        let cwd = workspace.cwd.clone();
+        let cwd = if cwd_override.trim().is_empty() {
+            workspace.cwd.clone()
+        } else {
+            cwd_override.trim().to_string()
+        };
         let default_tab_name = (workspace.tabs.len() + 1).to_string();
         let mut pane = pane_from(&pane_ids, &seat_ids, &retired, &cwd, program);
         if !name.trim().is_empty() {
             pane.name = name.trim().to_string();
+        }
+        let fell_back_to_shell = !program.trim().is_empty()
+            && program.trim() != "default"
+            && pane.program == default_shell_program()
+            && !program.trim().ends_with(&pane.program);
+        if let Some(args) = extra_args
+            && !fell_back_to_shell
+        {
+            pane.args = args;
         }
         let mut tab = Tab {
             id: next_unique_id("t", &tab_ids, &retired),

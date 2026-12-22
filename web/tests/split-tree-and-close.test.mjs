@@ -125,6 +125,21 @@ test('normalizeSplitTree self-heals missing or newly added seats without losing 
 	const extended = normalizeSplitTree(pruned, ['s1', 's2', 's4'])
 	assert.deepEqual(listTreeLeaves(extended), ['s1', 's2', 's4'])
 	assertExactTiling(extended)
+	// Custom ratio 0.7 must still be preserved when tree was manually resized
+	assert.equal(extended.ratio, 0.7)
+
+	// Uniform default linear chain (0.5) rebalances evenly when 3rd & 4th panes arrive via daemon RPC
+	const evenBase = splitLeafInTree(null, ['a1'], 'a1', 'a2', 'right', 0.5)
+	const even3 = normalizeSplitTree(evenBase, ['a1', 'a2', 'a3'])
+	const g3 = rectByPane(even3).map
+	assert.ok(Math.abs(g3.get('a1').width - 1 / 3) < 0.01)
+	assert.ok(Math.abs(g3.get('a2').width - 1 / 3) < 0.01)
+	assert.ok(Math.abs(g3.get('a3').width - 1 / 3) < 0.01)
+	const even4 = normalizeSplitTree(even3, ['a1', 'a2', 'a3', 'a4'])
+	const g4 = rectByPane(even4).map
+	for (const k of ['a1', 'a2', 'a3', 'a4']) {
+		assert.ok(Math.abs(g4.get(k).width - 0.25) < 0.01, `${k} width ${g4.get(k).width} should be ~0.25`)
+	}
 })
 
 test('control-bus: infinite targeted splits, resize, swap, and last-workspace auto-respawn + multi-user guard', async () => {

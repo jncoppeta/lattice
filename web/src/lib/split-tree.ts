@@ -155,11 +155,27 @@ export function normalizeSplitTree(
 		};
 	}
 
+function countTreeLeaves(node: SplitNode): number {
+	if (node.type === 'leaf') return 1;
+	return countTreeLeaves(node.first) + countTreeLeaves(node.second);
+}
+
+function isUniformLinearChain(node: SplitNode, axis: SplitAxis): boolean {
+	if (node.type === 'leaf') return true;
+	if (node.axis !== axis || node.first.type !== 'leaf') return false;
+	const expected = clampSplitRatio(1 / countTreeLeaves(node));
+	if (Math.abs(node.ratio - expected) > 0.015) return false;
+	return isUniformLinearChain(node.second, axis);
+}
+
 	let tree = prune(rawTree);
 	if (!tree) return buildLinearTree(unique, fallbackAxis);
 
-	for (const id of unique) {
-		if (seen.has(id)) continue;
+	const missing = unique.filter((id) => !seen.has(id));
+	if (missing.length > 0 && isUniformLinearChain(tree, fallbackAxis)) {
+		return buildLinearTree(unique, fallbackAxis);
+	}
+	for (const id of missing) {
 		seen.add(id);
 		const anchor = lastLeafOf(tree);
 		tree = replaceLeaf(tree, anchor, {

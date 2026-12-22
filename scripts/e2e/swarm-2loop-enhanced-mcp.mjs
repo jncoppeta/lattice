@@ -730,12 +730,35 @@ async function main() {
 			remotePaneRunOk = rRun.result?.exit_code === 0 && String(rRun.result?.output || '').includes(`REMOTE_SYNC_${runTag}`)
 			await hostRpc(remoteHost.id, 'session.pane.close', { target: rSh.result.seat_id })
 		}
-		await hostRpc('local', 'session.pane.close', { target: shPane.result.seat_id })
+		await hostRpc('local', 'session.pane.close', { target: shPane.result.seat_id, force: true })
+		// Regression guard for web/control-bus.mjs `exec --` on dash: open opencode --auto directly via HTTP /api/rpc!
+		const webOpenRes = await httpReq('POST', '/api/rpc', JSON.stringify({
+			method: 'session.pane.open',
+			params: {
+				workspace_id: hostTopology.local.workspaces[0].wsId,
+				tab_id: hostTopology.local.workspaces[0].tabIds[2] || hostTopology.local.workspaces[0].tabIds[0],
+				name: 'web-args-check',
+				program: 'opencode',
+				args: ['--auto'],
+				cwd: '/tmp'
+			}
+		}), { 'Content-Type': 'application/json' })
+		const webOpenSeat = webOpenRes.json?.result?.seat_id || null
+		let webPaneArgsOk = false
+		if (webOpenSeat) {
+			await sleep(1500)
+			const webSt = await local.call('session.pane.get', { target: webOpenSeat })
+			const webRd = await local.call('session.pane.read', { target: webOpenSeat, lines: 20 })
+			const webTxt = String(webRd.result?.text || (webRd.result?.lines || []).join('\n'))
+			webPaneArgsOk = Boolean(webSt.result?.alive) && !/exec:\s*--:\s*not found/i.test(webTxt)
+			await httpReq('POST', '/api/rpc', JSON.stringify({ method: 'session.pane.close', params: { target: webOpenSeat, force: true } }), { 'Content-Type': 'application/json' }).catch(() => {})
+		}
 		const paneRunSyncWorked =
 			runOkJson?.exit_code === 0 &&
 			String(runOkJson?.output || '').includes(`SYNC_OK_${runTag}`) &&
 			runErr7Json?.exit_code === 7 &&
-			remotePaneRunOk
+			remotePaneRunOk &&
+			webPaneArgsOk
 
 		// #5 Compact `list_teammates` payload reduction + active seat visibility
 		const fullList = await mcpCall(local.mcpInfo, 'tools/call', {
@@ -1494,6 +1517,9 @@ async function main() {
 		}
 		if (srv) srv.close()
 		if (local) local.close()
+		// Keep /tmp clean on both hosts after every loop
+		try { execFileSync('sh', ['-c', `rm -rf /tmp/lattice-enh-${runTag}-*`], { timeout: 5000 }) } catch {}
+		try { execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'pop-os-agent', `rm -rf /tmp/lattice-enh-${runTag}-*`], { timeout: 8000 }) } catch {}
 	}
 
 	const gateList = Object.entries(report.gates)

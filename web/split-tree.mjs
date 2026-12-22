@@ -271,9 +271,21 @@ export function normalizeSplitTree(
 		return buildLegacyTree(uniqueSeats, { fallbackAxis, legacyRatios, legacyGridRatios })
 	}
 
+	const countLeaves = (n) => (n.type === 'leaf' ? 1 : countLeaves(n.first) + countLeaves(n.second))
+	const isUniformLinearChain = (n, ax) => {
+		if (n.type === 'leaf') return true
+		if (n.axis !== ax || n.first.type !== 'leaf') return false
+		const expected = clampRatio(1 / countLeaves(n))
+		if (Math.abs(n.ratio - expected) > 0.015) return false
+		return isUniformLinearChain(n.second, ax)
+	}
+
 	const axis = fallbackAxis === 'v' ? 'v' : 'h'
-	for (const sid of uniqueSeats) {
-		if (seen.has(sid)) continue
+	const missing = uniqueSeats.filter((sid) => !seen.has(sid))
+	if (missing.length > 0 && isUniformLinearChain(tree, axis)) {
+		return buildLegacyTree(uniqueSeats, { fallbackAxis: axis })
+	}
+	for (const sid of missing) {
 		seen.add(sid)
 		const anchor = lastLeafOf(tree)
 		tree = replaceLeaf(tree, anchor, {

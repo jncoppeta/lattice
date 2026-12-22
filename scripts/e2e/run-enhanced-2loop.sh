@@ -50,6 +50,8 @@ SWARM_RC=$?
 touch "$STOP_BOMB" "$STOP_SRV"
 wait "$BOMB_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
+rm -f "$STOP_BOMB" "$STOP_SRV"
+rm -rf /tmp/bombadil-downloads-* 2>/dev/null || true
 
 # Flush /tmp* & worktrees/* wake-on-restart ghost sessions in opencode.db & pre-warm opencode service
 FLUSH_OC_PY='import sqlite3, os
@@ -76,4 +78,28 @@ cat "$SCRATCH/enh2_bombadil_loop${LOOP_NUM}.json" 2>/dev/null | head -n 35
 echo "--- SERVER-ERROR MONITOR ---"
 cat "$SCRATCH/enh2_srvmon_loop${LOOP_NUM}.json" 2>/dev/null | head -n 35
 
-exit "$SWARM_RC"
+AUDIT_RC=0
+node -e '
+const fs = require("fs");
+const b = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const s = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const errs = [];
+if ((b.total_violations || 0) > 0) errs.push(`Bombadil violations=${b.total_violations}`);
+if ((b.http_server_errors || 0) > 0) errs.push(`Bombadil http_5xx=${b.http_server_errors}`);
+if ((b.console_errors || 0) > 0) errs.push(`Bombadil console_errors=${b.console_errors}`);
+if ((b.uncaught_exceptions || 0) > 0) errs.push(`Bombadil uncaught_exceptions=${b.uncaught_exceptions}`);
+if ((s.http_5xx_count || 0) > 0) errs.push(`SrvMon http_5xx=${s.http_5xx_count}`);
+if ((s.rpc_internal_error_count || 0) > 0) errs.push(`SrvMon rpc_internal_errors=${s.rpc_internal_error_count}`);
+if ((s.machine_flap_count || 0) > 0) errs.push(`SrvMon machine_flaps=${s.machine_flap_count}`);
+if ((s.remote_panic_count || 0) > 0) errs.push(`SrvMon remote_panics=${s.remote_panic_count}`);
+if (errs.length > 0) {
+  console.error("COMBINED AUDIT FAILED:", errs.join("; "));
+  process.exit(1);
+}
+console.log("COMBINED AUDIT CLEAN: 0 Bombadil violations, 0 Server-Error Monitor errors.");
+' "$SCRATCH/enh2_bombadil_loop${LOOP_NUM}.json" "$SCRATCH/enh2_srvmon_loop${LOOP_NUM}.json" || AUDIT_RC=1
+
+if [ "$SWARM_RC" -ne 0 ] || [ "$AUDIT_RC" -ne 0 ]; then
+  exit 1
+fi
+exit 0
