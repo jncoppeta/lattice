@@ -1179,6 +1179,75 @@ fn make_resolved(ws: &Workspace, tab: &Tab, pane: &Pane) -> ResolvedTarget {
 
 /// Resolve a target preferring panes inside the caller's own workspace when semantic names
 /// (e.g. `architect`, `backend`, `security`) exist in multiple workspaces.
+/// Matches a semantic pane name against a short role target (e.g. `oc-architect` matches `architect`,
+/// `claude-backend` matches `backend`) without false-matching unrelated substrings like `architecture`.
+fn pane_name_matches_role(pane_name: &str, target: &str) -> bool {
+    let pn = pane_name.trim();
+    let t = target.trim();
+    if pn.is_empty() || t.is_empty() {
+        return false;
+    }
+    if pn.eq_ignore_ascii_case(t) {
+        return true;
+    }
+    let pn_l = pn.to_ascii_lowercase();
+    let t_l = t.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "oc-",
+        "opencode-",
+        "claude-",
+        "codex-",
+        "grok-",
+        "agy-",
+        "cursor-",
+        "gemini-",
+        "agent-",
+        "worker-",
+        "sub-",
+    ];
+    for pfx in PREFIXES {
+        if let Some(rest) = pn_l.strip_prefix(pfx)
+            && rest == t_l
+        {
+            return true;
+        }
+        if let Some(rest) = t_l.strip_prefix(pfx)
+            && rest == pn_l
+        {
+            return true;
+        }
+    }
+    // Also match exact suffix after `-` or `_` (e.g. `team-architect` -> `architect`) when query has >= 3 chars
+    if t_l.len() >= 3
+        && (pn_l.ends_with(&format!("-{t_l}")) || pn_l.ends_with(&format!("_{t_l}")))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns true if a pane name is empty or a generic shell/harness default that `whoami` may safely rename.
+pub fn is_generic_pane_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n.is_empty()
+        || n.chars().all(|c| c.is_ascii_digit())
+        || matches!(
+            n.as_str(),
+            "sh" | "bash"
+                | "zsh"
+                | "fish"
+                | "shell"
+                | "terminal"
+                | "pane"
+                | "opencode"
+                | "claude"
+                | "codex"
+                | "grok"
+                | "agy"
+                | "cursor-agent"
+        )
+}
+
 pub fn resolve_target_for_caller(
     doc: &SessionDoc,
     caller_seat_id: Option<&str>,
@@ -1188,7 +1257,8 @@ pub fn resolve_target_for_caller(
     if target.is_empty() {
         return None;
     }
-    if let Some(caller_sid) = caller_seat_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let caller_clean = caller_seat_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(caller_sid) = caller_clean {
         // Locate caller's workspace
         let caller_ws = doc.workspaces.iter().find(|w| {
             w.tabs
@@ -1196,26 +1266,42 @@ pub fn resolve_target_for_caller(
                 .any(|t| t.panes.iter().any(|p| p.seat_id.eq_ignore_ascii_case(caller_sid)))
         });
         if let Some(ws) = caller_ws {
-            // 1. Exact pane.name match inside caller's workspace
+            // 1. Exact pane.name match inside caller's workspace (prefer non-self, most recent if duplicate)
             let mut ws_pane_matches = Vec::new();
             for tab in &ws.tabs {
                 for pane in &tab.panes {
                     if !pane.name.trim().is_empty()
                         && pane.name.trim().eq_ignore_ascii_case(target)
+                        && !pane.seat_id.eq_ignore_ascii_case(caller_sid)
                     {
                         ws_pane_matches.push(make_resolved(ws, tab, pane));
                     }
                 }
             }
-            if ws_pane_matches.len() == 1 {
-                return ws_pane_matches.into_iter().next();
+            if !ws_pane_matches.is_empty() {
+                return ws_pane_matches.pop();
             }
-            // 2. Exact tab.name or program match inside caller's workspace
+            // 2. Unambiguous role/harness-prefix match inside caller's workspace (e.g. `architect` -> `oc-architect`)
+            let mut ws_role_matches = Vec::new();
+            for tab in &ws.tabs {
+                for pane in &tab.panes {
+                    if !pane.seat_id.eq_ignore_ascii_case(caller_sid)
+                        && pane_name_matches_role(&pane.name, target)
+                    {
+                        ws_role_matches.push(make_resolved(ws, tab, pane));
+                    }
+                }
+            }
+            if ws_role_matches.len() == 1 {
+                return ws_role_matches.into_iter().next();
+            }
+            // 3. Exact tab.name or program match inside caller's workspace
             let mut ws_tab_matches = Vec::new();
             for tab in &ws.tabs {
                 for pane in &tab.panes {
-                    if tab.name.eq_ignore_ascii_case(target)
-                        || pane.program.eq_ignore_ascii_case(target)
+                    if !pane.seat_id.eq_ignore_ascii_case(caller_sid)
+                        && (tab.name.eq_ignore_ascii_case(target)
+                            || pane.program.eq_ignore_ascii_case(target))
                     {
                         ws_tab_matches.push(make_resolved(ws, tab, pane));
                     }
@@ -1226,7 +1312,7 @@ pub fn resolve_target_for_caller(
             }
         }
     }
-    resolve_target(doc, raw_target)
+    resolve_target_excluding(doc, raw_target, caller_clean)
 }
 
 /// Build a `seat_id -> semantic display name` lookup map from `SessionDoc`.
@@ -1256,6 +1342,14 @@ pub fn seat_display_names(doc: &SessionDoc) -> HashMap<String, String> {
 ///  4. Herdr-style 2-part handle (`w1:p6` or `w1:t5` / `machine:Codex`)
 ///  5. Unique tab/agent name (`Codex`, `Claude`, `OpenCode`)
 pub fn resolve_target(doc: &SessionDoc, raw_target: &str) -> Option<ResolvedTarget> {
+    resolve_target_excluding(doc, raw_target, None)
+}
+
+fn resolve_target_excluding(
+    doc: &SessionDoc,
+    raw_target: &str,
+    exclude_seat_id: Option<&str>,
+) -> Option<ResolvedTarget> {
     let raw = raw_target.trim();
     if raw.is_empty() {
         return None;
@@ -1408,25 +1502,49 @@ pub fn resolve_target(doc: &SessionDoc, raw_target: &str) -> Option<ResolvedTarg
         return Some(make_resolved(ws, tab, pane));
     }
 
-    // 4. Unique semantic pane name match first, then unique tab or program name match
+    // 4. Semantic pane name match (exact first, preferring most recent if duplicates exist across retries;
+    //    then unambiguous harness-prefix/role match like `architect` -> `oc-architect`; then unique tab/program)
     let mut exact_pane_matches = Vec::new();
     for ws in &doc.workspaces {
         for tab in &ws.tabs {
             for pane in &tab.panes {
+                if exclude_seat_id.is_some_and(|ex| pane.seat_id.eq_ignore_ascii_case(ex)) {
+                    continue;
+                }
                 if !pane.name.trim().is_empty() && pane.name.trim().eq_ignore_ascii_case(target) {
                     exact_pane_matches.push(make_resolved(ws, tab, pane));
                 }
             }
         }
     }
-    if exact_pane_matches.len() == 1 {
-        return exact_pane_matches.into_iter().next();
+    if !exact_pane_matches.is_empty() {
+        return exact_pane_matches.pop();
+    }
+
+    let mut role_pane_matches = Vec::new();
+    for ws in &doc.workspaces {
+        for tab in &ws.tabs {
+            for pane in &tab.panes {
+                if exclude_seat_id.is_some_and(|ex| pane.seat_id.eq_ignore_ascii_case(ex)) {
+                    continue;
+                }
+                if pane_name_matches_role(&pane.name, target) {
+                    role_pane_matches.push(make_resolved(ws, tab, pane));
+                }
+            }
+        }
+    }
+    if role_pane_matches.len() == 1 {
+        return role_pane_matches.into_iter().next();
     }
 
     let mut matches = Vec::new();
     for ws in &doc.workspaces {
         for tab in &ws.tabs {
             for pane in &tab.panes {
+                if exclude_seat_id.is_some_and(|ex| pane.seat_id.eq_ignore_ascii_case(ex)) {
+                    continue;
+                }
                 if tab.name.eq_ignore_ascii_case(target)
                     || pane.program.eq_ignore_ascii_case(target)
                 {
@@ -2914,5 +3032,78 @@ mod tests {
 
         pty.kill_all();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_target_matches_harness_prefixed_roles_and_latest_duplicate_pane() {
+        let doc = SessionDoc {
+            version: 1,
+            retired_ids: vec![],
+            workspaces: vec![Workspace {
+                id: "w100".into(),
+                name: "L5-platform-core".into(),
+                cwd: "/tmp".into(),
+                active_tab: 0,
+                tabs: vec![Tab {
+                    id: "t100".into(),
+                    name: "shell".into(),
+                    focused: 0,
+                    panes: vec![
+                        Pane {
+                            id: "p111".into(),
+                            seat_id: "pane-111".into(),
+                            name: "oc-architect".into(),
+                            cwd: "/tmp".into(),
+                            program: "sh".into(),
+                            args: vec![],
+                            screen: vec![],
+                        },
+                        Pane {
+                            id: "p222".into(),
+                            seat_id: "pane-222".into(),
+                            name: "oc-backend".into(),
+                            cwd: "/tmp".into(),
+                            program: "sh".into(),
+                            args: vec![],
+                            screen: vec![],
+                        },
+                        Pane {
+                            id: "p333".into(),
+                            seat_id: "pane-333".into(),
+                            name: "sub-backend-1".into(),
+                            cwd: "/tmp".into(),
+                            program: "sh".into(),
+                            args: vec![],
+                            screen: vec![],
+                        },
+                        Pane {
+                            id: "p444".into(),
+                            seat_id: "pane-444".into(),
+                            name: "sub-backend-1".into(),
+                            cwd: "/tmp".into(),
+                            program: "sh".into(),
+                            args: vec![],
+                            screen: vec![],
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        // 1) Short role name `architect` resolves cleanly to `oc-architect` for caller `pane-222`
+        let arch = resolve_target_for_caller(&doc, Some("pane-222"), "architect").unwrap();
+        assert_eq!(arch.seat_id, "pane-111");
+
+        // 2) Short role name `backend` resolves cleanly to `oc-backend` for caller `pane-111`
+        let back = resolve_target_for_caller(&doc, Some("pane-111"), "backend").unwrap();
+        assert_eq!(back.seat_id, "pane-222");
+
+        // 3) Partial non-token substrings MUST NOT false-match
+        assert!(resolve_target_for_caller(&doc, Some("pane-222"), "arch").is_none());
+        assert!(resolve_target_for_caller(&doc, Some("pane-222"), "architectur").is_none());
+
+        // 4) Duplicate pane name (`sub-backend-1`) resolves to most recently opened pane (`pane-444`)
+        let sub = resolve_target(&doc, "sub-backend-1").unwrap();
+        assert_eq!(sub.seat_id, "pane-444");
     }
 }

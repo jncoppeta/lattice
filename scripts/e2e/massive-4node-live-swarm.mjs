@@ -1276,6 +1276,36 @@ async function main() {
 			}
 		)
 
+		// ── M10: Live MCP Tool-Trace Zero-Targeting-Error Audit (catches real OpenCode MCP failures!) ──
+		{
+			const runStartIso = new Date(Date.now() - Math.round(performance.now() - tOcLaunch) - 5000).toISOString()
+			const trRes = await localRpc.call('trace.list', { kind: 'tool', limit: 500 })
+			const recentTeamTools = (trRes.result?.traces || []).filter(
+				(t) =>
+					String(t.name || '').startsWith('tool.team_') &&
+					String(t.started_at || '') >= runStartIso
+			)
+			const targetingErrors = recentTeamTools.filter(
+				(t) =>
+					t.status === 'error' &&
+					['tool.team_send_message', 'tool.team_check_inbox', 'tool.team_dag_batch'].includes(t.name)
+			)
+			record(
+				'M10',
+				`Live OpenCode MCP Tool-Trace Audit (Zero send_message / check_inbox / dag_batch Targeting Errors)`,
+				targetingErrors.length === 0,
+				{
+					recent_team_tool_calls: recentTeamTools.length,
+					targeting_errors: targetingErrors.length,
+					error_samples: targetingErrors.slice(0, 5).map((e) => ({
+						tool: e.name,
+						to: e.attributes?.tool_input?.to,
+						err: String(e.attributes?.tool_output || '').slice(0, 140)
+					}))
+				}
+			)
+		}
+
 		if (HOLD_SECS > 0) {
 			await sleep(HOLD_SECS * 1000)
 		}

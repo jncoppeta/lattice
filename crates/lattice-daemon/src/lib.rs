@@ -9531,11 +9531,27 @@ async fn dispatch(
                     });
                     to_target = res_target.seat_id;
                 } else if let Some((vsid, vname)) = state.virtual_agents.read().ok().and_then(|va| {
+                    let t_l = to_target.to_ascii_lowercase();
                     va.get(&to_target)
                         .or_else(|| {
                             va.values().find(|r| {
                                 r.name.eq_ignore_ascii_case(&to_target)
                                     || r.seat_id.eq_ignore_ascii_case(&to_target)
+                            })
+                        })
+                        .or_else(|| {
+                            let stripped = t_l
+                                .strip_prefix("oc-")
+                                .or_else(|| t_l.strip_prefix("agent-"))
+                                .or_else(|| t_l.strip_prefix("claude-"))
+                                .or_else(|| t_l.strip_prefix("codex-"))
+                                .unwrap_or(&t_l);
+                            va.values().find(|r| {
+                                !r.seat_id.eq_ignore_ascii_case(&from_seat)
+                                    && (r.name.eq_ignore_ascii_case(stripped)
+                                        || r.name
+                                            .to_ascii_lowercase()
+                                            .ends_with(&format!("-{t_l}")))
                             })
                         })
                         .map(|r| (r.seat_id.clone(), r.name.clone()))
@@ -10521,6 +10537,8 @@ async fn dispatch(
                 state.mailbox_hub.mark_consumer_active(sid);
             }
             // Optional semantic role/name claim via `msg.whoami { seat_id, name }`
+            // Guard: NEVER clobber an already-named pane or virtual agent with a different agent's
+            // name (prevents shared multiplexed servers like `opencode serve` from overwriting `oc-architect`).
             if is_whoami
                 && matches!(role, ClientRole::Control)
                 && let (Some(sid), Some(new_name)) = (
@@ -10533,15 +10551,30 @@ async fn dispatch(
                         .filter(|s| !s.is_empty()),
                 )
             {
-                let mut updated_virtual = false;
+                let mut handled_virtual = false;
                 if let Ok(mut va) = state.virtual_agents.write()
                     && let Some(rec) = va.get_mut(sid)
                 {
-                    rec.name = new_name.to_string();
-                    updated_virtual = true;
+                    if rec.name.is_empty()
+                        || rec.name.starts_with("vseat-")
+                        || rec.name.eq_ignore_ascii_case(new_name)
+                    {
+                        rec.name = new_name.to_string();
+                    }
+                    rec.last_seen_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    handled_virtual = true;
                 }
-                if !updated_virtual {
-                    let _ = session::set_pane_name(&state.data_dir, sid, new_name);
+                if !handled_virtual {
+                    let cur_name = session::seat_display_names_cached(&state.data_dir)
+                        .get(sid)
+                        .cloned()
+                        .unwrap_or_default();
+                    if session::is_generic_pane_name(&cur_name) || cur_name.eq_ignore_ascii_case(sid) {
+                        let _ = session::set_pane_name(&state.data_dir, sid, new_name);
+                    }
                 }
             }
 
@@ -18111,5 +18144,174 @@ loops:
         );
         assert!(cli_fb.enabled);
         assert!(!cli_fb.required);
+    }
+
+    #[tokio::test]
+    async fn mcp_http_multiplexed_targeting_check_inbox_explicit_seat_and_delete_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let run_dir = tmp.path().join("run");
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // Open workspace with `oc-architect` and `oc-backend` panes
+        let ws = cli
+            .call(
+                "session.workspace.open",
+                json!({ "name": "test-ws", "cwd": "/tmp" }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["result"]["workspace_id"].as_str().unwrap().to_string();
+        let tab_id = ws["result"]["tab_id"].as_str().unwrap().to_string();
+        let arch = cli
+            .call(
+                "session.pane.open",
+                json!({ "workspace_id": ws_id, "tab_id": tab_id, "name": "oc-architect", "program": "/bin/sh", "cwd": "/tmp" }),
+            )
+            .await
+            .unwrap();
+        let arch_seat = arch["result"]["seat_id"].as_str().unwrap().to_string();
+        let back = cli
+            .call(
+                "session.pane.open",
+                json!({ "workspace_id": ws_id, "tab_id": tab_id, "name": "oc-backend", "program": "/bin/sh", "cwd": "/tmp" }),
+            )
+            .await
+            .unwrap();
+        let back_seat = back["result"]["seat_id"].as_str().unwrap().to_string();
+
+        let mcp_info: Value = serde_json::from_str(
+            &std::fs::read_to_string(run_dir.join("mcp.json")).unwrap(),
+        )
+        .unwrap();
+        let port = mcp_info["port"].as_u64().unwrap() as u16;
+        let token = mcp_info["token"].as_str().unwrap().to_string();
+
+        async fn mcp_req(
+            port: u16,
+            token: &str,
+            method: &str,
+            session_id: Option<&str>,
+            body: Option<Value>,
+        ) -> (u16, Option<String>, Value) {
+            use tokio::io::AsyncReadExt;
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let payload = body.map(|b| b.to_string()).unwrap_or_default();
+            let sid_hdr = session_id
+                .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "{method} /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let s = String::from_utf8_lossy(&raw);
+            let (hdrs, body_str) = s.split_once("\r\n\r\n").unwrap_or((&s, "{}"));
+            let status: u16 = hdrs
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            let out_sid = hdrs.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_string())
+            });
+            let json_body: Value = serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
+            (status, out_sid, json_body)
+        }
+
+        // 1) Initialize ONE shared MCP session (like `opencode serve --service`)
+        let (st, sid, _) = mcp_req(
+            port,
+            &token,
+            "POST",
+            None,
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let sid = sid.expect("expected Mcp-Session-Id header");
+
+        // 2) First agent claims `architect` -> binds to `oc-architect`
+        let (st, _, r1) = mcp_req(
+            port,
+            &token,
+            "POST",
+            Some(&sid),
+            Some(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "whoami", "arguments": { "name": "architect" } }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(r1["result"]["content"][0]["text"].as_str().unwrap().contains(&arch_seat));
+
+        // 3) Second agent on the SAME Mcp-Session-Id claims `backend` -> binds to `oc-backend`, MUST NOT rename `oc-architect`!
+        let (st, _, r2) = mcp_req(
+            port,
+            &token,
+            "POST",
+            Some(&sid),
+            Some(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "whoami", "arguments": { "name": "backend" } }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(r2["result"]["content"][0]["text"].as_str().unwrap().contains(&back_seat));
+
+        // 4) `backend` sends to short role name `"architect"` -> resolves to `oc-architect` (`arch_seat`)!
+        let (st, _, r3) = mcp_req(
+            port,
+            &token,
+            "POST",
+            Some(&sid),
+            Some(json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "send_message",
+                    "arguments": { "to": "architect", "message": "hello architect from backend", "lane": "backend" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_ne!(r3["result"]["isError"].as_bool(), Some(true), "send_message failed: {r3}");
+        assert!(r3["result"]["content"][0]["text"].as_str().unwrap().contains(&arch_seat));
+
+        // 5) Fresh stateless MCP request calls `check_inbox({ seat_id: arch_seat })` -> honors explicit seat_id!
+        let (st, _, r4) = mcp_req(
+            port,
+            &token,
+            "POST",
+            None,
+            Some(json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "check_inbox", "arguments": { "seat_id": arch_seat, "unread_only": true } }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_ne!(r4["result"]["isError"].as_bool(), Some(true), "check_inbox failed: {r4}");
+        assert!(r4["result"]["content"][0]["text"].as_str().unwrap().contains("hello architect from backend"));
+
+        // 6) HTTP DELETE /mcp terminates session cleanly with 200 OK (no 404 warnings)
+        let (st, _, r5) = mcp_req(port, &token, "DELETE", Some(&sid), None).await;
+        assert_eq!(st, 200);
+        assert_eq!(r5["terminated"], true);
+
+        drop(cli);
+        daemon.shutdown().await;
     }
 }

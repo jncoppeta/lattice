@@ -591,12 +591,29 @@ pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
         .get("dag_id")
         .or_else(|| params.get("dag"))
         .and_then(|v| v.as_str());
-    let ops_str = params
-        .get("ops")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing params.ops (e.g. 'done:a=ok,start:b@backend')".to_string())?;
+    // Support BOTH shorthand string `"start:a,done:a=ok"` AND structured JSON array
+    // `[{"action":"start","node":"a"}, ...]` (either as a native JSON array or a JSON-stringified array).
+    let parsed_array: Option<Vec<Value>> = match params.get("ops") {
+        Some(Value::Array(arr)) if !arr.is_empty() => Some(arr.clone()),
+        Some(Value::String(s)) if s.trim_start().starts_with('[') => {
+            serde_json::from_str::<Vec<Value>>(s.trim()).ok()
+        }
+        _ => None,
+    };
+    let ops_str = if parsed_array.is_none() {
+        Some(
+            params
+                .get("ops")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "missing params.ops (e.g. 'done:a=ok,start:b@backend')".to_string()
+                })?,
+        )
+    } else {
+        None
+    };
 
     let (summary, unlocked) = with_dags_mut(data_dir, |map| -> Result<(Value, Vec<Value>), String> {
         let dag_id = select_dag_id(map, dag_req)?;
@@ -604,21 +621,49 @@ pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
         let before_ready: HashSet<String> =
             ready_nodes(&working).iter().map(|n| n.id.clone()).collect();
 
-        for part in ops_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let (op_and_node, note) = if let Some((lhs, rhs)) = part.split_once('=') {
-                (lhs.trim(), Some(rhs.trim()))
-            } else {
-                (part, None)
-            };
-            let (op_and_id, owner) = if let Some((lhs, rhs)) = op_and_node.rsplit_once('@') {
-                (lhs.trim(), Some(rhs.trim()))
-            } else {
-                (op_and_node, None)
-            };
-            let (act, node_id) = op_and_id
-                .split_once(':')
-                .ok_or_else(|| format!("invalid batch op '{part}'; expected action:node"))?;
-            apply_node_transition(&mut working, node_id.trim(), act.trim(), owner, note)?;
+        if let Some(arr) = &parsed_array {
+            for item in arr {
+                let act = item
+                    .get("action")
+                    .or_else(|| item.get("op"))
+                    .or_else(|| item.get("status"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("invalid batch op object '{item}'; missing action"))?;
+                let node_id = item
+                    .get("node")
+                    .or_else(|| item.get("node_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("invalid batch op object '{item}'; missing node"))?;
+                let owner = item.get("owner").and_then(|v| v.as_str());
+                let note = item
+                    .get("result")
+                    .or_else(|| item.get("note"))
+                    .or_else(|| item.get("reason"))
+                    .and_then(|v| v.as_str());
+                apply_node_transition(&mut working, node_id, act, owner, note)?;
+            }
+        } else if let Some(s) = ops_str {
+            for part in s.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (op_and_node, note) = if let Some((lhs, rhs)) = part.split_once('=') {
+                    (lhs.trim(), Some(rhs.trim()))
+                } else {
+                    (part, None)
+                };
+                let (op_and_id, owner) = if let Some((lhs, rhs)) = op_and_node.rsplit_once('@') {
+                    (lhs.trim(), Some(rhs.trim()))
+                } else {
+                    (op_and_node, None)
+                };
+                let (act, node_id) = op_and_id
+                    .split_once(':')
+                    .ok_or_else(|| format!("invalid batch op '{part}'; expected action:node"))?;
+                apply_node_transition(&mut working, node_id.trim(), act.trim(), owner, note)?;
+            }
         }
         persist_dag(data_dir, &working)?;
         let unlocked: Vec<Value> = ready_nodes(&working)
@@ -689,4 +734,58 @@ pub fn reset_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
         persist_dag(data_dir, dag)?;
         Ok(dag_summary_json(dag))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_dag_ops_accepts_shorthand_and_json_arrays_and_rework_cascades() {
+        let tmp = std::env::temp_dir().join(format!("lattice_dag_test_{}", uuid::Uuid::new_v4().simple()));
+        let created = create_dag(
+            &tmp,
+            &json!({
+                "name": "test-dag",
+                "nodes": "spec:Spec,code:Code>spec,ship:Ship>code"
+            }),
+        )
+        .unwrap();
+        let dag_id = created["dag_id"].as_str().unwrap().to_string();
+
+        // 1) JSON-stringified array ops (exact format OpenCode agents occasionally pass)
+        let json_ops = json!([
+            { "action": "start", "node": "spec" },
+            { "action": "pass", "node": "spec", "result": "spec ok" },
+            { "action": "start", "node": "code" },
+            { "action": "pass", "node": "code", "result": "code ok" }
+        ])
+        .to_string();
+        let b1 = batch_dag_ops(&tmp, &json!({ "dag": dag_id, "ops": json_ops })).unwrap();
+        assert_eq!(b1["progress"]["done"].as_u64(), Some(2));
+
+        // 2) Native JSON array ops
+        let b2 = batch_dag_ops(
+            &tmp,
+            &json!({
+                "dag_id": dag_id,
+                "ops": [
+                    { "action": "start", "node": "ship" },
+                    { "action": "pass", "node": "ship", "result": "shipped" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(b2["progress"]["done"].as_u64(), Some(3));
+
+        // 3) Native dag.rework resets `code` AND downstream `ship` back to pending
+        let rw = rework_dag_node(
+            &tmp,
+            &json!({ "dag": dag_id, "node_id": "code", "reason": "fix edge case" }),
+        )
+        .unwrap();
+        assert_eq!(rw["progress"]["done"].as_u64(), Some(1));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

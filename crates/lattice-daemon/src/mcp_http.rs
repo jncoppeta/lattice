@@ -662,6 +662,27 @@ async fn handle_http_connection(
             return Ok(());
         }
 
+        // Streamable-HTTP MCP session termination endpoint (`DELETE /mcp`)
+        if http_method == "DELETE" && (path_only == "/mcp" || path_only == "/") {
+            if !session_header.trim().is_empty()
+                && let Ok(mut map) = state.mcp_session_seats.write()
+            {
+                map.remove(session_header.trim());
+            }
+            write_http_json(
+                &mut stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "terminated": true }),
+                !close_conn,
+            )
+            .await?;
+            if close_conn {
+                return Ok(());
+            }
+            continue;
+        }
+
         // Streamable-HTTP SSE server-push endpoint (`GET /mcp?seat=<id>` or `Mcp-Session-Id`)
         if http_method == "GET" && (path_only == "/mcp" || path_only == "/") {
             let sse_seat = parse_query_param(&raw_path, "seat")
@@ -748,100 +769,125 @@ async fn handle_http_connection(
             active_mcp_session = Some(new_sid);
         }
 
-        // Collision-free global-install identity binding: when `whoami` (or any tool) is called
-        // without `?seat=`, bind to an UNCLAIMED matching pane or mint a unique virtual agent seat
-        // so 16+ simultaneous global-install agents NEVER collide onto the focused pane!
-        if method == "tools/call"
-            && req["params"]["name"].as_str() == Some("whoami")
-            && caller_seat.is_none()
-        {
+        // Collision-free global-install identity binding: when `whoami` is called without `?seat=`,
+        // bind to an UNCLAIMED matching pane or mint a unique virtual agent seat so 16+ simultaneous
+        // global-install agents (or multiplexed servers like `opencode serve --service` sharing one
+        // `Mcp-Session-Id`) NEVER collide or overwrite another agent's name!
+        if method == "tools/call" && req["params"]["name"].as_str() == Some("whoami") {
             let claimed = req["params"]["arguments"]
                 .get("name")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let doc = session::load_arc(&state.data_dir);
-            let default_ws_id = doc
-                .workspaces
-                .first()
-                .map(|w| w.id.clone())
-                .unwrap_or_else(|| "default".to_string());
-            let is_seat_bound = |candidate: &str| -> bool {
-                state
-                    .mcp_session_seats
-                    .read()
-                    .ok()
-                    .is_some_and(|m| m.values().any(|v| v == candidate))
-            };
+            let need_rebind = caller_seat.is_none()
+                || (explicit_seat.is_none()
+                    && claimed.is_some_and(|c| {
+                        let cur = caller_seat.as_deref().unwrap_or("");
+                        let cur_vname = state
+                            .virtual_agents
+                            .read()
+                            .ok()
+                            .and_then(|va| va.get(cur).map(|r| r.name.clone()));
+                        if let Some(vn) = cur_vname {
+                            !vn.eq_ignore_ascii_case(c)
+                        } else {
+                            let doc_chk = session::load_arc(&state.data_dir);
+                            let cur_pname = session::seat_display_names(&doc_chk)
+                                .get(cur)
+                                .cloned()
+                                .unwrap_or_default();
+                            !cur_pname.is_empty()
+                                && !session::is_generic_pane_name(&cur_pname)
+                                && !cur_pname.eq_ignore_ascii_case(c)
+                                && !cur_pname
+                                    .to_ascii_lowercase()
+                                    .ends_with(&format!("-{}", c.to_ascii_lowercase()))
+                        }
+                    }));
+            if need_rebind {
+                let doc = session::load_arc(&state.data_dir);
+                let default_ws_id = doc
+                    .workspaces
+                    .first()
+                    .map(|w| w.id.clone())
+                    .unwrap_or_else(|| "default".to_string());
+                let is_seat_bound = |candidate: &str| -> bool {
+                    state
+                        .mcp_session_seats
+                        .read()
+                        .ok()
+                        .is_some_and(|m| m.values().any(|v| v == candidate))
+                };
 
-            let mut resolved_virtual_name: Option<String> = None;
-            let resolved = if let Some(c) = claimed {
-                // 1) Check if a real pane matches this claimed name AND is not bound to another session
-                if let Some(pane_hit) = session::resolve_target(&doc, c)
-                    && !is_seat_bound(&pane_hit.seat_id)
-                {
-                    Some(pane_hit.seat_id)
-                } else {
-                    // 2) Check if an existing virtual agent with this exact name exists (reconnect!)
-                    let existing_virt = state.virtual_agents.read().ok().and_then(|va| {
-                        va.values()
-                            .find(|r| r.name.eq_ignore_ascii_case(c))
-                            .map(|r| r.seat_id.clone())
-                    });
-                    if let Some(ev) = existing_virt {
-                        resolved_virtual_name = Some(c.to_string());
-                        Some(ev)
+                let mut resolved_virtual_name: Option<String> = None;
+                let resolved = if let Some(c) = claimed {
+                    // 1) Check if a real pane matches this claimed name (including `oc-<name>`) AND is not bound to another session
+                    if let Some(pane_hit) = session::resolve_target(&doc, c)
+                        && !is_seat_bound(&pane_hit.seat_id)
+                    {
+                        Some(pane_hit.seat_id)
                     } else {
-                        // 3) Mint a unique virtual agent seat ID so concurrent global agents never collide!
-                        let suffix = active_mcp_session
-                            .as_deref()
-                            .and_then(|s| s.strip_prefix("mcp-"))
-                            .map(|s| &s[..s.len().min(6)])
-                            .unwrap_or("s0");
-                        let vsid = format!("vseat-{}-{suffix}", clean_virtual_slug(c));
-                        resolved_virtual_name = Some(c.to_string());
-                        Some(vsid)
+                        // 2) Check if an existing virtual agent with this exact name exists (reconnect!)
+                        let existing_virt = state.virtual_agents.read().ok().and_then(|va| {
+                            va.values()
+                                .find(|r| r.name.eq_ignore_ascii_case(c))
+                                .map(|r| r.seat_id.clone())
+                        });
+                        if let Some(ev) = existing_virt {
+                            resolved_virtual_name = Some(c.to_string());
+                            Some(ev)
+                        } else {
+                            // 3) Mint a unique virtual agent seat ID so concurrent global agents never collide!
+                            let suffix = active_mcp_session
+                                .as_deref()
+                                .and_then(|s| s.strip_prefix("mcp-"))
+                                .map(|s| &s[..s.len().min(6)])
+                                .unwrap_or("s0");
+                            let vsid = format!("vseat-{}-{suffix}", clean_virtual_slug(c));
+                            resolved_virtual_name = Some(c.to_string());
+                            Some(vsid)
+                        }
                     }
-                }
-            } else {
-                // Bare `whoami()` with no `name`: only bind focused pane if nobody else holds it
-                let focused_pane = doc.workspaces.first().and_then(|w| {
-                    w.tabs
-                        .get(w.active_tab)
-                        .or_else(|| w.tabs.first())
-                        .and_then(|t| t.panes.get(t.focused).or_else(|| t.panes.first()))
-                        .map(|p| p.seat_id.clone())
-                });
-                match focused_pane {
-                    Some(fp) if !is_seat_bound(&fp) => Some(fp),
-                    _ => {
-                        let vsid = active_mcp_session
-                            .clone()
-                            .unwrap_or_else(|| format!("vseat-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
-                        resolved_virtual_name = Some(vsid.clone());
-                        Some(vsid)
+                } else {
+                    // Bare `whoami()` with no `name`: only bind focused pane if nobody else holds it
+                    let focused_pane = doc.workspaces.first().and_then(|w| {
+                        w.tabs
+                            .get(w.active_tab)
+                            .or_else(|| w.tabs.first())
+                            .and_then(|t| t.panes.get(t.focused).or_else(|| t.panes.first()))
+                            .map(|p| p.seat_id.clone())
+                    });
+                    match focused_pane {
+                        Some(fp) if !is_seat_bound(&fp) => Some(fp),
+                        _ => {
+                            let vsid = active_mcp_session.clone().unwrap_or_else(|| {
+                                format!("vseat-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+                            });
+                            resolved_virtual_name = Some(vsid.clone());
+                            Some(vsid)
+                        }
                     }
-                }
-            };
+                };
 
-            if let Some(ref seat) = resolved {
-                caller_seat = Some(seat.clone());
-                if let Some(ref msid) = active_mcp_session {
-                    bind_mcp_session_seat(&state, msid, seat);
-                }
-                if let Some(vname) = resolved_virtual_name
-                    && let Ok(mut va) = state.virtual_agents.write()
-                {
-                    va.insert(
-                        seat.clone(),
-                        VirtualAgentRecord {
-                            seat_id: seat.clone(),
-                            name: vname,
-                            mcp_session_id: active_mcp_session.clone().unwrap_or_default(),
-                            workspace_id: default_ws_id,
-                            last_seen_ms: now_epoch_ms(),
-                        },
-                    );
+                if let Some(ref seat) = resolved {
+                    caller_seat = Some(seat.clone());
+                    if let Some(ref msid) = active_mcp_session {
+                        bind_mcp_session_seat(&state, msid, seat);
+                    }
+                    if let Some(vname) = resolved_virtual_name
+                        && let Ok(mut va) = state.virtual_agents.write()
+                    {
+                        va.insert(
+                            seat.clone(),
+                            VirtualAgentRecord {
+                                seat_id: seat.clone(),
+                                name: vname,
+                                mcp_session_id: active_mcp_session.clone().unwrap_or_default(),
+                                workspace_id: default_ws_id,
+                                last_seen_ms: now_epoch_ms(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -965,29 +1011,43 @@ async fn handle_mcp_jsonrpc(
                         "scope": args.get("scope"),
                     }),
                 ),
-                "send_message" => (
-                    "msg.send",
-                    json!({
-                        "from_seat": caller_seat,
-                        "to_target": args.get("to").or_else(|| args.get("to_target")),
-                        "text": args.get("message").or_else(|| args.get("text")),
-                        "subject": args.get("subject"),
-                        "lane": args.get("lane"),
-                        "thread_id": args.get("thread_id").or_else(|| args.get("correlation_id")),
-                        "priority": args.get("priority"),
-                        "no_reply_needed": args.get("no_reply_needed"),
-                        "strict_target": true,
-                        "delivery_mode": "mailbox",
-                        "wake_agent": true,
-                    }),
-                ),
+                "send_message" => {
+                    let from_arg = args
+                        .get("from_seat")
+                        .or_else(|| args.get("from"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    (
+                        "msg.send",
+                        json!({
+                            "from_seat": from_arg.or(caller_seat),
+                            "to_target": args.get("to").or_else(|| args.get("to_target")),
+                            "text": args.get("message").or_else(|| args.get("text")),
+                            "subject": args.get("subject"),
+                            "lane": args.get("lane"),
+                            "thread_id": args.get("thread_id").or_else(|| args.get("correlation_id")),
+                            "priority": args.get("priority"),
+                            "no_reply_needed": args.get("no_reply_needed"),
+                            "strict_target": true,
+                            "delivery_mode": "mailbox",
+                            "wake_agent": true,
+                        }),
+                    )
+                }
                 "check_inbox" => {
                     let unread_only = args.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(true);
                     let mark_read = args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let explicit_seat = args
+                        .get("seat_id")
+                        .or_else(|| args.get("target"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     (
                         "msg.inbox",
                         json!({
-                            "seat_id": caller_seat,
+                            "seat_id": explicit_seat.or(caller_seat),
                             "status": if unread_only { Some("pending") } else { None },
                             "auto_ack": mark_read,
                             "lane": args.get("lane"),
@@ -997,30 +1057,46 @@ async fn handle_mcp_jsonrpc(
                         }),
                     )
                 }
-                "wait_for_message" => (
-                    "msg.wait",
-                    json!({
-                        "seat_id": caller_seat,
-                        "timeout_ms": args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000),
-                        "min_messages": args.get("min_messages"),
-                        "auto_ack": args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true),
-                        "lane": args.get("lane"),
-                        "from_seat": args.get("from"),
-                        "thread_id": args.get("thread_id"),
-                    }),
-                ),
-                "reply_message" => (
-                    "msg.reply",
-                    json!({
-                        "from_seat": caller_seat,
-                        "in_reply_to": args.get("msg_id").or_else(|| args.get("in_reply_to")),
-                        "text": args.get("message").or_else(|| args.get("text")),
-                        "lane": args.get("lane"),
-                        "no_reply_needed": args.get("no_reply_needed"),
-                        "delivery_mode": "mailbox",
-                        "wake_agent": true,
-                    }),
-                ),
+                "wait_for_message" => {
+                    let explicit_seat = args
+                        .get("seat_id")
+                        .or_else(|| args.get("target"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    (
+                        "msg.wait",
+                        json!({
+                            "seat_id": explicit_seat.or(caller_seat),
+                            "timeout_ms": args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000),
+                            "min_messages": args.get("min_messages"),
+                            "auto_ack": args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true),
+                            "lane": args.get("lane"),
+                            "from_seat": args.get("from"),
+                            "thread_id": args.get("thread_id"),
+                        }),
+                    )
+                }
+                "reply_message" => {
+                    let from_arg = args
+                        .get("from_seat")
+                        .or_else(|| args.get("from"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    (
+                        "msg.reply",
+                        json!({
+                            "from_seat": from_arg.or(caller_seat),
+                            "in_reply_to": args.get("msg_id").or_else(|| args.get("in_reply_to")),
+                            "text": args.get("message").or_else(|| args.get("text")),
+                            "lane": args.get("lane"),
+                            "no_reply_needed": args.get("no_reply_needed"),
+                            "delivery_mode": "mailbox",
+                            "wake_agent": true,
+                        }),
+                    )
+                }
                 "dag_create" => {
                     let mut p = if args.is_object() { args.clone() } else { json!({}) };
                     if p.get("seat_id").is_none()

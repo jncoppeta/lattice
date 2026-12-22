@@ -2678,22 +2678,36 @@ fn ingest_otlp_traces_json(
                 } else {
                     "agent"
                 };
-                // Filter out noisy internal loopback HTTP polling spans (e.g. OpenCode Effect SDK
-                // `GET /api/session/:id/message`, `/api/event`, `PersistentPty.daemon.wait`) that
-                // carry zero LLM/tool telemetry and otherwise flood local_traces with hundreds of MB.
-                if status == "ok" && kind == "agent" {
-                    let is_loopback_poll = name == "PersistentPty.daemon.wait"
-                        || (matches!(name, "GET" | "POST" | "OPTIONS" | "HEAD")
-                            && attrs
-                                .get("url.full")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|u| {
-                                    (u.contains("127.0.0.1") || u.contains("localhost"))
-                                        && (u.contains("/api/session/")
-                                            || u.contains("/api/event")
-                                            || u.contains("/api/health"))
-                                }));
-                    if is_loopback_poll {
+                // Filter out noisy internal loopback HTTP polling & local provider discovery probe spans
+                // (e.g. OpenCode Effect SDK `GET /api/session/:id/message`, `/api/event`,
+                // `PersistentPty.daemon.wait`, `LocalProviderPlugin.discover|refresh`) that carry zero
+                // LLM/tool telemetry and otherwise flood local_traces.
+                if kind == "agent" {
+                    let is_local_provider_probe = matches!(
+                        name,
+                        "LocalProviderPlugin.discover" | "LocalProviderPlugin.refresh"
+                    ) || (name == "GET"
+                        && attrs
+                            .get("server.address")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|a| a == "127.0.0.1" || a == "localhost")
+                        && attrs
+                            .get("server.port")
+                            .and_then(|v| v.as_i64())
+                            .is_some_and(|p| matches!(p, 1234 | 11434 | 8000 | 8080)));
+                    let is_loopback_poll = status == "ok"
+                        && (name == "PersistentPty.daemon.wait"
+                            || (matches!(name, "GET" | "POST" | "OPTIONS" | "HEAD")
+                                && attrs
+                                    .get("url.full")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|u| {
+                                        (u.contains("127.0.0.1") || u.contains("localhost"))
+                                            && (u.contains("/api/session/")
+                                                || u.contains("/api/event")
+                                                || u.contains("/api/health"))
+                                    })));
+                    if is_local_provider_probe || is_loopback_poll {
                         continue;
                     }
                 }
