@@ -11553,7 +11553,9 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
             let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
             let resp = match action {
                 SeatAction::List { run_id } => {
-                    client.call("seat.list", json!({ "run_id": run_id })).await?
+                    client
+                        .call("seat.list", json!({ "run_id": run_id, "include_inactive": true }))
+                        .await?
                 }
                 SeatAction::Get { seat_id } => {
                     client.call("seat.get", json!({ "seat_id": seat_id })).await?

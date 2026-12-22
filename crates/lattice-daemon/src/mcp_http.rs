@@ -79,6 +79,11 @@ fn sanitize_transport_seat(raw: &str) -> Option<String> {
 
 fn resolve_explicit_caller_seat(state: &DaemonState, raw: &str) -> String {
     let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("orchestrator")
+        || trimmed.eq_ignore_ascii_case("orchestrator:main")
+    {
+        return "orchestrator:main".to_string();
+    }
     let doc = session::load_arc(&state.data_dir);
     if let Some(hit) = session::resolve_target(&doc, trimmed) {
         return hit.seat_id;
@@ -89,6 +94,9 @@ fn resolve_explicit_caller_seat(state: &DaemonState, raw: &str) -> String {
             .find(|r| r.seat_id.eq_ignore_ascii_case(trimmed) || r.name.eq_ignore_ascii_case(trimmed))
     {
         return rec.seat_id.clone();
+    }
+    if let Some(active_seat) = state.engine.resolve_active_seat(trimmed, None) {
+        return active_seat.seat_id;
     }
     trimmed.to_string()
 }
@@ -1966,6 +1974,10 @@ struct FastPeerEntry<'a> {
     seat_id: &'a str,
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<std::borrow::Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_id: Option<&'a str>,
@@ -2029,6 +2041,8 @@ fn fast_list_teammates_json(
         .virtual_agents
         .read()
         .unwrap_or_else(|e| e.into_inner());
+    let active_seats_snap = state.engine.active_seats_snapshot();
+    let orch_harness_owned = state.orchestrator.harness();
     let compact_mode = compact_override.unwrap_or_else(|| va_guard.len() > 64);
 
     let caller_ws_id: Option<&str> = workspace_filter
@@ -2146,6 +2160,8 @@ fn fast_list_teammates_json(
                 let mk = || FastPeerEntry {
                     seat_id: pane.seat_id.as_str(),
                     name: display_name,
+                    kind: None,
+                    run_id: None,
                     target: Some(std::borrow::Cow::Owned(format!("{}:{}:{}", ws.id, tab.id, pane.id))),
                     workspace_id: Some(ws.id.as_str()),
                     same_workspace: Some(same_ws),
@@ -2193,6 +2209,8 @@ fn fast_list_teammates_json(
                 FastPeerEntry {
                     seat_id: rec.seat_id.as_str(),
                     name: rec.name.as_str(),
+                    kind: None,
+                    run_id: None,
                     target: None,
                     workspace_id: None,
                     same_workspace: None,
@@ -2211,6 +2229,8 @@ fn fast_list_teammates_json(
                 FastPeerEntry {
                     seat_id: rec.seat_id.as_str(),
                     name: rec.name.as_str(),
+                    kind: None,
+                    run_id: None,
                     target: Some(std::borrow::Cow::Borrowed(rec.seat_id.as_str())),
                     workspace_id: Some(rec.workspace_id.as_str()),
                     same_workspace: Some(same_ws),
@@ -2232,6 +2252,102 @@ fn fast_list_teammates_json(
         }
         if include_self || !is_self {
             all_entries.push((same_ws, mk()));
+        }
+    }
+
+    // Include live active Bundle Seats (lock-free snapshot) for bidirectional Pane <-> Seat discovery
+    for seat in &active_seats_snap {
+        if !seen_sids.is_empty() && seen_sids.contains(seat.seat_id.as_str()) {
+            continue;
+        }
+        let is_self = caller_seat.is_some_and(|c| c.eq_ignore_ascii_case(&seat.seat_id));
+        let pkey = seat.seat_id.trim().to_ascii_lowercase();
+        let (_, is_waiting, _) = presence_map
+            .get(&pkey)
+            .copied()
+            .unwrap_or((None, false, true));
+        let slug = lattice_storage::canonical_seat_slug(&seat.seat_id);
+        let unread = counts_guard.get(&slug).copied().unwrap_or(0);
+        let status = if is_waiting {
+            "waiting_for_message"
+        } else {
+            seat.status.as_str()
+        };
+        let mk = || FastPeerEntry {
+            seat_id: seat.seat_id.as_str(),
+            name: seat.seat_key(),
+            kind: Some("seat"),
+            run_id: Some(seat.run_id.as_str()),
+            target: if compact_mode {
+                None
+            } else {
+                Some(std::borrow::Cow::Borrowed(seat.seat_id.as_str()))
+            },
+            workspace_id: None,
+            same_workspace: if compact_mode { None } else { Some(true) },
+            program: if compact_mode { None } else { Some(seat.harness.as_str()) },
+            alive: if compact_mode { None } else { Some(true) },
+            online: true,
+            state: status,
+            unread_count: unread,
+            native_mailbox: if compact_mode { None } else { Some(true) },
+            waiting: if compact_mode { None } else { Some(is_waiting) },
+            machine: if compact_mode { None } else { Some(local_machine) },
+            is_self,
+            virtual_mcp: false,
+        };
+        if is_self {
+            self_entry = Some(mk());
+        }
+        if include_self || !is_self {
+            all_entries.push((true, mk()));
+        }
+    }
+    let orch_sid = "orchestrator:main";
+    if !seen_sids.contains(orch_sid) {
+        let orch_alive = state.pty.is_alive(orch_sid);
+        let (orch_mcp, orch_waiting, orch_native) = presence_map
+            .get(orch_sid)
+            .copied()
+            .unwrap_or((None, false, false));
+        let is_self = caller_seat.is_some_and(|c| c.eq_ignore_ascii_case(orch_sid));
+        if is_self || orch_alive || orch_native || orch_mcp == Some(true) {
+            let slug = lattice_storage::canonical_seat_slug(orch_sid);
+            let unread = counts_guard.get(&slug).copied().unwrap_or(0);
+            let status = if orch_waiting { "waiting_for_message" } else { "online" };
+            let mk = || FastPeerEntry {
+                seat_id: orch_sid,
+                name: "Orchestrator",
+                kind: Some("orchestrator"),
+                run_id: None,
+                target: if compact_mode {
+                    None
+                } else {
+                    Some(std::borrow::Cow::Borrowed(orch_sid))
+                },
+                workspace_id: None,
+                same_workspace: if compact_mode { None } else { Some(true) },
+                program: if compact_mode {
+                    None
+                } else {
+                    Some(orch_harness_owned.as_str())
+                },
+                alive: if compact_mode { None } else { Some(orch_alive) },
+                online: true,
+                state: status,
+                unread_count: unread,
+                native_mailbox: if compact_mode { None } else { Some(true) },
+                waiting: if compact_mode { None } else { Some(orch_waiting) },
+                machine: if compact_mode { None } else { Some(local_machine) },
+                is_self,
+                virtual_mcp: false,
+            };
+            if is_self {
+                self_entry = Some(mk());
+            }
+            if include_self || !is_self {
+                all_entries.push((true, mk()));
+            }
         }
     }
 

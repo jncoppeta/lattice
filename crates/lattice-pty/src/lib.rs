@@ -1766,6 +1766,29 @@ impl PtyManager {
         self.seats.lock().unwrap().len()
     }
 
+    /// Returns the `seat_id`s of all entries currently alive in this `PtyManager`
+    /// (real PTYs and active virtual screens).
+    pub fn live_seat_ids(&self) -> Vec<String> {
+        self.seats
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, inner)| *inner.alive.lock().unwrap())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Returns the `seat_id`s of all entries with a real live OS PTY process.
+    pub fn real_pty_seat_ids(&self) -> Vec<String> {
+        self.seats
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, inner)| inner.pid.lock().unwrap().is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn kill_all(&self) {
         let seats: Vec<Arc<SeatPtyInner>> = {
             let mut map = self.seats.lock().unwrap();

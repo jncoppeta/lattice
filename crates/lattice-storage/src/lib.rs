@@ -1037,20 +1037,27 @@ impl Storage {
             .cloned()
             .unwrap_or_default();
 
-        let coord_harness = harness_override
+        let coord_harness: Option<String> = harness_override
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
             .map(String::from)
             .or_else(|| {
                 doc["escalation_policy"]["coordinator"]["harness"]
                     .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
                     .map(String::from)
             })
-            .unwrap_or_else(|| {
+            .or_else(|| {
                 self.load_settings()
                     .ok()
-                    .and_then(|s| s["orchestrator_harness"].as_str().map(String::from))
-                    .unwrap_or_else(|| "codex".to_string())
+                    .and_then(|s| {
+                        s["orchestrator_harness"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("auto"))
+                            .map(String::from)
+                    })
             });
         let coord_seat_id = format!("{run_id}:coordinator");
         let repo_cwd = inputs.get("repo").and_then(|v| v.as_str()).map(String::from);
@@ -1080,7 +1087,7 @@ impl Storage {
             run_id: run_id.clone(),
             role: "coordinator".to_string(),
             current_instance_id: None,
-            current_harness: Some(coord_harness),
+            current_harness: coord_harness,
             worktree_path: repo_cwd,
             status: "running".to_string(),
             display_status: None,
@@ -1479,11 +1486,73 @@ impl Storage {
                 batch.insert(&self.records, &rec.record_id, serde_json::to_vec(&rec)?);
             }
 
+            // Transition every seat belonging to the cancelled run to terminal `"cancelled"`
+            // so cancelled/orphaned seats never linger as `"running"` in `bundle.list` or `seat.list`.
+            for mut seat in decode_ks_all::<StoredSeat>(&self.seats)?
+                .into_iter()
+                .filter(|s| s.run_id == cur)
+            {
+                if !matches!(seat.status.as_str(), "completed" | "failed" | "cancelled") {
+                    seat.status = "cancelled".to_string();
+                    seat.updated_at = ts.clone();
+                    batch.insert(&self.seats, &seat.seat_id, serde_json::to_vec(&seat)?);
+                }
+            }
+
             cancelled.push(cur);
         }
 
         batch.commit()?;
         Ok(cancelled)
+    }
+
+    /// Atomically transitions any leftover non-terminal steps and seats of a finished Bundle Run
+    /// to a terminal status (`completed`, `failed`, or `cancelled`) so expired/finished seats
+    /// never remain active in `bundle.list` or `seat.list`. Returns all seat_ids of the run.
+    pub fn finalize_terminal_run_seats(
+        &mut self,
+        run_id: &str,
+        terminal_status: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let ts = now_rfc3339();
+        let mut batch = self.db.batch();
+        let prefix = format!("{run_id}\0");
+        for mut st in decode_ks_prefix::<StoredStepExecution>(&self.steps, &prefix)? {
+            if matches!(
+                st.status.as_str(),
+                "pending" | "queued" | "running" | "waiting" | "working"
+            ) {
+                st.status = match terminal_status {
+                    "completed" => "skipped".to_string(),
+                    "cancelled" => "cancelled".to_string(),
+                    _ => "failed".to_string(),
+                };
+                st.ended_at = Some(ts.clone());
+                st.updated_at = ts.clone();
+                batch.insert(
+                    &self.steps,
+                    step_key(&st.run_id, &st.step_id, &st.branch_id),
+                    serde_json::to_vec(&st)?,
+                );
+            }
+        }
+        let mut seat_ids = Vec::new();
+        for mut seat in decode_ks_all::<StoredSeat>(&self.seats)?
+            .into_iter()
+            .filter(|s| s.run_id == run_id)
+        {
+            seat_ids.push(seat.seat_id.clone());
+            if !matches!(
+                seat.status.as_str(),
+                "completed" | "failed" | "cancelled" | "crashed"
+            ) {
+                seat.status = terminal_status.to_string();
+                seat.updated_at = ts.clone();
+                batch.insert(&self.seats, &seat.seat_id, serde_json::to_vec(&seat)?);
+            }
+        }
+        batch.commit()?;
+        Ok(seat_ids)
     }
 
     /// Permanently deletes a Bundle Run and all nested child runs + dependent records.

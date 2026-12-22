@@ -2574,6 +2574,72 @@ fn enrich_sandbox_policy_for_harness(
 /// Note: when `bwrap` wraps the command (`wrapped.enforced == true`), `pre_exec` MUST NOT block
 /// `SYS_mount` because `bwrap` itself requires `mount("/", MS_SLAVE|MS_REC)` during namespace setup
 /// before dropping all capabilities (`--cap-drop ALL`) and exec'ing the sandboxed child.
+/// RAII guard that guarantees the entire process group of a spawned headless seat subprocess
+/// (`bwrap` / `opencode run` / CLI harness) is cleanly terminated when the seat turn completes,
+/// errors, times out, or is cancelled — zero lingering background child processes can survive.
+struct ChildProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+    #[cfg(not(unix))]
+    _phantom: (),
+}
+
+impl ChildProcessGroupGuard {
+    fn from_child(child: &tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        {
+            let pgid = child
+                .id()
+                .and_then(|p| i32::try_from(p).ok())
+                .filter(|&p| p > 1);
+            Self { pgid }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child;
+            Self { _phantom: () }
+        }
+    }
+
+    /// Reaps any lingering descendants in the child's process group after normal exit or failure.
+    fn reap_process_group(&mut self, immediate_kill: bool) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            unsafe {
+                // Only signal if any process in this dedicated process group is still alive.
+                if libc::kill(-pgid, 0) == 0 {
+                    let sig = if immediate_kill {
+                        libc::SIGKILL
+                    } else {
+                        libc::SIGTERM
+                    };
+                    let _ = libc::kill(-pgid, sig);
+                    if !immediate_kill {
+                        let _ = std::thread::Builder::new()
+                            .name("lattice-seat-pgid-reap".to_string())
+                            .spawn(move || {
+                                std::thread::sleep(Duration::from_millis(250));
+                                if libc::kill(-pgid, 0) == 0 {
+                                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                                }
+                            });
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = immediate_kill;
+        }
+    }
+}
+
+impl Drop for ChildProcessGroupGuard {
+    fn drop(&mut self) {
+        self.reap_process_group(true);
+    }
+}
+
 fn build_sandboxed_tokio_command(
     inv: &AdapterInvocation,
     program: &Path,
@@ -2610,6 +2676,10 @@ fn build_sandboxed_tokio_command(
 
     let mut cmd = Command::new(&cmd_prog);
     cmd.args(&cmd_args);
+    // Isolate every seat subprocess into its own process group so `ChildProcessGroupGuard`
+    // reaps the entire descendant tree on completion, timeout, or cancellation.
+    #[cfg(unix)]
+    cmd.process_group(0);
     // Ensure cancelled/dropped seat futures immediately terminate bwrap / headless harness children
     // instead of leaving hanging seat agent processes alive after bundle.cancel or bundle.delete.
     cmd.kill_on_drop(true);
@@ -2718,6 +2788,7 @@ async fn run_opencode(
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
+    let mut pg_guard = ChildProcessGroupGuard::from_child(&child);
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let stderr_task = tokio::spawn(async move {
@@ -2816,6 +2887,7 @@ async fn run_opencode(
     }
 
     let status = child.wait().await?;
+    pg_guard.reap_process_group(false);
     let stderr_out = stderr_task.await.unwrap_or_default();
     let latency_ms = t0.elapsed().as_millis() as u64;
     if !status.success() {
@@ -2981,6 +3053,7 @@ async fn run_generic_cli_harness(
         .kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
+    let mut pg_guard = ChildProcessGroupGuard::from_child(&child);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     const MAX_HARNESS_IO_BYTES: usize = 8 * 1024 * 1024;
@@ -3014,6 +3087,7 @@ async fn run_generic_cli_harness(
         code: None,
         message: format!("{bin} timed out after 900s"),
     })??;
+    pg_guard.reap_process_group(false);
     let latency_ms = t0.elapsed().as_millis() as u64;
     let stdout_txt = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr_txt = String::from_utf8_lossy(&stderr_bytes).to_string();

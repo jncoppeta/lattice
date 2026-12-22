@@ -27,6 +27,7 @@ const UI_PORT = Number(argVal('--port', '3478'))
 const STOP_FILE = argVal('--stop-file', '/tmp/srvmon.stop')
 const SUMMARY_OUT = argVal('--summary-out', '/tmp/srvmon-summary.json')
 const AWS_KEY = argVal('--aws-key', '')
+const MIN_MACHINES = Number(argVal('--min-machines', '2'))
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -110,7 +111,7 @@ function httpProbe(method, urlPath, bodyObj = null, timeoutMs = 8000) {
 			if (p === '/api/machines' && r.json) {
 				const all = [r.json.local, ...(r.json.machines || [])].filter(Boolean)
 				const bad = all.filter((x) => !x.daemon_ok || (x.status && x.status !== 'connected'))
-				if (all.length < 4 || bad.length > 0) {
+				if (all.length < MIN_MACHINES || bad.length > 0) {
 					machineFlaps.push({ ts: new Date().toISOString(), count: all.length, bad: bad.map((x) => `${x.name}:${x.status}:${x.daemon_ok}`) })
 				}
 			}

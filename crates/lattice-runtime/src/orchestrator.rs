@@ -391,6 +391,16 @@ impl OrchestratorSeat {
             "LATTICE_RUNTIME_DIR".into(),
             self.runtime_dir.display().to_string(),
         );
+        if let Ok(raw_mcp) = std::fs::read_to_string(self.runtime_dir.join("mcp.json"))
+            && let Ok(v) = serde_json::from_str::<Value>(&raw_mcp)
+            && let Some(url) = v["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            env_map.insert(
+                "LATTICE_MCP_URL".into(),
+                format!("{url}{sep}mode=orchestrator&seat={ORCHESTRATOR_SEAT_ID}"),
+            );
+        }
         env_map.insert("SHELL".into(), lattice_core::default_bash_path().into());
 
         let mut path_parts = Vec::new();

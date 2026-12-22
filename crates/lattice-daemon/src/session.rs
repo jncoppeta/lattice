@@ -881,19 +881,50 @@ pub fn respawn_pane(
     } else {
         pane.cwd.clone()
     };
-    let program = plain_program(&pane.program);
+    let mut program = plain_program(&pane.program);
+    let mut env = pane_spawn_env(runtime_dir, &pane);
+    let args = auto_wire_harness_spawn(runtime_dir, &pane, &program, &pane.args, &mut env);
     let spec = PtySpawnSpec {
         seat_id: pane.seat_id.clone(),
         program: program.clone(),
-        args: pane.args.clone(),
+        args,
         cwd: PathBuf::from(&cwd),
         cols: 100,
         rows: 30,
-        env: pane_spawn_env(runtime_dir, &pane),
+        env: env.clone(),
         env_remove: Vec::new(),
         sandbox: None,
     };
-    let pid = pty.spawn(spec).map_err(|e| e.to_string())?;
+    let mut fallback_shell = false;
+    let pid = match pty.spawn(spec) {
+        Ok(pid) => pid,
+        Err(orig_err) => {
+            let sh = default_shell_program();
+            if program != sh {
+                let fb_spec = PtySpawnSpec {
+                    seat_id: pane.seat_id.clone(),
+                    program: sh.clone(),
+                    args: Vec::new(),
+                    cwd: PathBuf::from(&cwd),
+                    cols: 100,
+                    rows: 30,
+                    env,
+                    env_remove: Vec::new(),
+                    sandbox: None,
+                };
+                match pty.spawn(fb_spec) {
+                    Ok(pid) => {
+                        program = sh;
+                        fallback_shell = true;
+                        pid
+                    }
+                    Err(_) => return Err(orig_err.to_string()),
+                }
+            } else {
+                return Err(orig_err.to_string());
+            }
+        }
+    };
     Ok(json!({
         "ok": true,
         "target": resolved.target,
@@ -902,6 +933,7 @@ pub fn respawn_pane(
         "program": program,
         "cwd": cwd,
         "pid": pid,
+        "fallback_shell": fallback_shell,
     }))
 }
 

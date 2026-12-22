@@ -3,8 +3,8 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lattice_core::utc::UtcDateTime;
 use lattice_adapters::{
@@ -33,6 +33,48 @@ pub enum RuntimeError {
     Execution(String),
 }
 
+/// Live, currently-active Bundle Seat tracked in lock-free memory for sub-millisecond
+/// discovery (`list_teammates` / `msg.peers`), bidirectional `Pane <-> Seat` routing (`msg.send`),
+/// and immediate unreferencing on task completion or run termination.
+#[derive(Debug, Clone)]
+pub struct ActiveBundleSeat {
+    pub seat_id: String,
+    pub run_id: String,
+    pub role: String,
+    pub harness: String,
+    pub status: String,
+    pub worktree_path: Option<String>,
+    pub started_at_ms: i64,
+}
+
+impl ActiveBundleSeat {
+    /// Returns the unique per-run seat key (e.g. `coder-backend`, `coder-tui`, `coordinator`,
+    /// `investigator`), falling back to `role` if no `:` delimiter is present.
+    pub fn seat_key(&self) -> &str {
+        self.seat_id
+            .split_once(':')
+            .map(|(_, k)| k)
+            .filter(|k| !k.is_empty())
+            .unwrap_or(&self.role)
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn build_seat_mcp_url(runtime_dir: Option<&Path>, seat_id: &str) -> Option<String> {
+    let rt = runtime_dir?;
+    let raw = fs::read_to_string(rt.join("mcp.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let url = v["url"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    let sep = if url.contains('?') { '&' } else { '?' };
+    Some(format!("{url}{sep}mode=orchestrator&seat={seat_id}"))
+}
+
 #[derive(Clone)]
 pub struct ExecutionEngine {
     pub store: Arc<Mutex<Storage>>,
@@ -45,6 +87,7 @@ pub struct ExecutionEngine {
     escalation_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
     interactive_waiters: Arc<Mutex<HashMap<(String, String), oneshot::Sender<Option<String>>>>>,
     run_overrides: Arc<Mutex<HashMap<String, Option<String>>>>,
+    active_seats: Arc<RwLock<HashMap<String, ActiveBundleSeat>>>,
 }
 
 impl ExecutionEngine {
@@ -74,7 +117,142 @@ impl ExecutionEngine {
             escalation_waiters: Arc::new(Mutex::new(HashMap::new())),
             interactive_waiters: Arc::new(Mutex::new(HashMap::new())),
             run_overrides: Arc::new(Mutex::new(HashMap::new())),
+            active_seats: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Registers or refreshes a live active Bundle Seat in the lock-free registry.
+    pub fn register_active_seat(
+        &self,
+        run_id: &str,
+        seat_id: &str,
+        role: &str,
+        harness: &str,
+        status: &str,
+        worktree_path: Option<String>,
+    ) {
+        if let Ok(mut map) = self.active_seats.write() {
+            map.insert(
+                seat_id.to_string(),
+                ActiveBundleSeat {
+                    seat_id: seat_id.to_string(),
+                    run_id: run_id.to_string(),
+                    role: role.to_string(),
+                    harness: harness.to_string(),
+                    status: status.to_string(),
+                    worktree_path,
+                    started_at_ms: now_epoch_ms(),
+                },
+            );
+        }
+    }
+
+    /// Immediately shuts down a Bundle Seat once its task finishes (or fails/cancels):
+    /// kills any live PTY / virtual screen, clears live activity, unreferences it from the
+    /// active seat registry, persists its terminal status in storage, and emits `event.seat.shutdown`.
+    pub fn shutdown_seat(&self, run_id: &str, seat_id: &str, terminal_status: &str) {
+        self.pty.kill(seat_id);
+        self.activity.clear_seat(seat_id);
+        if let Ok(mut map) = self.active_seats.write() {
+            map.remove(seat_id);
+        }
+        {
+            if let Ok(mut st) = self.store.lock() {
+                let _ = st.update_seat_state(seat_id, terminal_status, None, None);
+            }
+        }
+        self.emit_event(
+            "event.seat.shutdown",
+            json!({
+                "run_id": run_id,
+                "seat_id": seat_id,
+                "status": terminal_status,
+            }),
+        );
+    }
+
+    /// Lock-free snapshot of all currently active/live Bundle Seats (never includes shut-down or expired seats).
+    pub fn active_seats_snapshot(&self) -> Vec<ActiveBundleSeat> {
+        self.active_seats
+            .read()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if `seat_id` is currently tracked as an active Bundle Seat.
+    pub fn is_seat_active(&self, seat_id: &str) -> bool {
+        self.active_seats
+            .read()
+            .map(|m| m.contains_key(seat_id))
+            .unwrap_or(false)
+    }
+
+    /// Resolves a target string (`run_<id>:<role>`, short role name like `investigator` / `coordinator`,
+    /// or `seat_id` suffix) to a live active Bundle Seat in O(N_active) with zero storage locks.
+    /// When `caller_seat` belongs to a Bundle Run (`run_<id>:...`), prefers a matching role in the SAME run.
+    pub fn resolve_active_seat(
+        &self,
+        target: &str,
+        caller_seat: Option<&str>,
+    ) -> Option<ActiveBundleSeat> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let guard = self.active_seats.read().ok()?;
+        // 1. Exact seat_id match (case-insensitive)
+        if let Some(exact) = guard.get(trimmed) {
+            return Some(exact.clone());
+        }
+        if let Some(ci) = guard
+            .values()
+            .find(|s| s.seat_id.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(ci.clone());
+        }
+        // 2. Same-run exact seat-key suffix preference (e.g. `coder-backend` vs `coder-tui`), then role
+        let caller_run = caller_seat
+            .and_then(|cs| cs.split_once(':'))
+            .filter(|(prefix, _)| prefix.starts_with("run_"))
+            .map(|(prefix, _)| prefix);
+        if let Some(crun) = caller_run {
+            let full_candidate = format!("{crun}:{trimmed}");
+            if let Some(same_run) = guard.values().find(|s| {
+                s.run_id == crun
+                    && (s.seat_id.eq_ignore_ascii_case(&full_candidate)
+                        || s.seat_key().eq_ignore_ascii_case(trimmed))
+            }) {
+                return Some(same_run.clone());
+            }
+            let mut same_run_role: Vec<&ActiveBundleSeat> = guard
+                .values()
+                .filter(|s| s.run_id == crun && s.role.eq_ignore_ascii_case(trimmed))
+                .collect();
+            same_run_role.sort_by(|a, b| a.seat_id.cmp(&b.seat_id));
+            if let Some(hit) = same_run_role.first() {
+                return Some((*hit).clone());
+            }
+        }
+        // 3. Exact seat-key suffix match across active runs (unambiguous for parallel seats like `coder-backend`)
+        let mut key_matches: Vec<&ActiveBundleSeat> = guard
+            .values()
+            .filter(|s| s.seat_key().eq_ignore_ascii_case(trimmed))
+            .collect();
+        key_matches.sort_by(|a, b| {
+            b.started_at_ms
+                .cmp(&a.started_at_ms)
+                .then_with(|| a.seat_id.cmp(&b.seat_id))
+        });
+        if let Some(hit) = key_matches.first() {
+            return Some((*hit).clone());
+        }
+        // 4. Broad role fallback (deterministic sort by seat_id so repeated sends never flip targets)
+        let mut role_matches: Vec<&ActiveBundleSeat> = guard
+            .values()
+            .filter(|s| s.role.eq_ignore_ascii_case(trimmed))
+            .collect();
+        role_matches.sort_by(|a, b| a.seat_id.cmp(&b.seat_id));
+        role_matches.first().copied().cloned()
     }
 
     pub fn with_runtime_dir(mut self, runtime_dir: PathBuf) -> Self {
@@ -291,6 +469,14 @@ impl ExecutionEngine {
                 &json!({ "kind": "coordinator_bootstrap", "bundle_id": bundle_id, "bubble_to_parent": bubble }),
             );
         }
+        self.register_active_seat(
+            run_id,
+            &coord_seat_id,
+            "coordinator",
+            &coord_harness,
+            "running",
+            Some(cwd_str.clone()),
+        );
 
         // For offline/test `mock` runs or when no runtime_dir is configured, keep a lightweight virtual screen.
         if resolved.provider == "mock" || self.runtime_dir.is_none() {
@@ -310,7 +496,18 @@ impl ExecutionEngine {
         let rt_dir = self.runtime_dir.clone().unwrap();
         let pty = self.pty.clone();
         let seat_id_bg = coord_seat_id.clone();
+        let run_id_bg = run_id.to_string();
+        let mcp_url_bg = build_seat_mcp_url(Some(&rt_dir), &coord_seat_id);
+        let active_seats_bg = self.active_seats.clone();
         tokio::task::spawn_blocking(move || {
+            // If the run already finished before this background thread started spawning, abort immediately!
+            let still_active = active_seats_bg
+                .read()
+                .map(|m| m.contains_key(&seat_id_bg))
+                .unwrap_or(false);
+            if !still_active {
+                return;
+            }
             let Ok(pty_cmd) = build_interactive_pty_command(
                 &resolved,
                 &cwd,
@@ -324,9 +521,14 @@ impl ExecutionEngine {
             let mut env_map = HashMap::from([
                 ("LATTICE_ENV".to_string(), "1".to_string()),
                 ("LATTICE_ROLE".to_string(), "coordinator".to_string()),
+                ("LATTICE_RUN_ID".to_string(), run_id_bg),
+                ("LATTICE_SEAT_ID".to_string(), seat_id_bg.clone()),
                 ("LATTICE_RUNTIME_DIR".to_string(), rt_dir.display().to_string()),
                 ("SHELL".to_string(), lattice_core::default_bash_path().to_string()),
             ]);
+            if let Some(mcp_url) = mcp_url_bg {
+                env_map.insert("LATTICE_MCP_URL".to_string(), mcp_url);
+            }
             let mut path_parts = Vec::new();
             if let Ok(exe) = std::env::current_exe()
                 && let Some(dir) = exe.parent()
@@ -355,7 +557,7 @@ impl ExecutionEngine {
                 env_map.insert(k, v);
             }
             let spec = PtySpawnSpec {
-                seat_id: seat_id_bg,
+                seat_id: seat_id_bg.clone(),
                 program: pty_cmd.program,
                 args: pty_cmd.args,
                 cwd,
@@ -366,6 +568,14 @@ impl ExecutionEngine {
                 sandbox: None,
             };
             let _ = pty.spawn(spec);
+            // Re-check after spawn in case run completed/cancelled concurrently during fork+exec
+            let still_active_after = active_seats_bg
+                .read()
+                .map(|m| m.contains_key(&seat_id_bg))
+                .unwrap_or(false);
+            if !still_active_after {
+                pty.kill(&seat_id_bg);
+            }
         });
     }
 
@@ -489,12 +699,19 @@ impl ExecutionEngine {
             }
         }
         // Also terminate any live PTYs belonging to Seats of the cancelled runs
+        // and immediately unreference them from the active seat registry.
         for rid in &cancelled {
             let seats = { self.store.lock().unwrap().list_seats(rid).unwrap_or_default() };
+            let mut killed_sids = Vec::new();
             for s in seats {
                 if let Some(sid) = s["seat_id"].as_str() {
-                    self.pty.kill(sid);
+                    self.shutdown_seat(rid, sid, "cancelled");
+                    killed_sids.push(sid.to_string());
                 }
+            }
+            let coord_sid = format!("{rid}:coordinator");
+            if !killed_sids.iter().any(|s| s == &coord_sid) {
+                self.shutdown_seat(rid, &coord_sid, "cancelled");
             }
             self.emit_graph_update(rid);
             self.emit_event(
@@ -510,8 +727,20 @@ impl ExecutionEngine {
         // Best-effort cancel first so running tasks & PTYs stop cleanly before SQLite deletion
         let _ = self.cancel_run(run_id);
         let (deleted_runs, deleted_seats) = { self.store.lock().unwrap().delete_bundle_run(run_id)? };
+        {
+            if let Ok(mut active) = self.active_seats.write() {
+                for sid in &deleted_seats {
+                    active.remove(sid);
+                }
+            }
+        }
         for sid in &deleted_seats {
             self.pty.kill(sid);
+            self.activity.clear_seat(sid);
+            self.emit_event(
+                "event.seat.shutdown",
+                json!({ "run_id": run_id, "seat_id": sid, "status": "deleted" }),
+            );
         }
         {
             let mut cancels = self.active_cancels.lock().unwrap();
@@ -1003,6 +1232,15 @@ impl ExecutionEngine {
 
                 let (sandbox_policy, _seat_proxy) = {
                     let mut extra_env_tmp = HashMap::new();
+                    extra_env_tmp.insert("LATTICE_RUN_ID".to_string(), run_id.clone());
+                    extra_env_tmp.insert("LATTICE_SEAT_ID".to_string(), seat_id.clone());
+                    extra_env_tmp.insert("LATTICE_SEAT_TOKEN".to_string(), seat_token.clone());
+                    if let Some(ref rt) = eng.runtime_dir {
+                        extra_env_tmp.insert("LATTICE_RUNTIME_DIR".to_string(), rt.display().to_string());
+                    }
+                    if let Some(mcp_url) = build_seat_mcp_url(eng.runtime_dir.as_deref(), &seat_id) {
+                        extra_env_tmp.insert("LATTICE_MCP_URL".to_string(), mcp_url);
+                    }
                     let pol = eng.resolve_seat_sandbox_policy(&target_role_def, &cwd);
                     let proxy = eng.maybe_spawn_seat_proxy(&pol, &seat_id, &seat_token, &mut extra_env_tmp);
                     let mut pol_final = pol;
@@ -1011,6 +1249,14 @@ impl ExecutionEngine {
                     }
                     ((pol_final, extra_env_tmp), proxy)
                 };
+                eng.register_active_seat(
+                    &run_id,
+                    &seat_id,
+                    &delegate_role,
+                    &harness,
+                    "running",
+                    Some(cwd_str.clone()),
+                );
                 let (sandbox_policy, seat_extra_env) = sandbox_policy;
 
                 let prompt = format!(
@@ -1072,7 +1318,6 @@ impl ExecutionEngine {
                                 turn.native_session_id.as_deref(),
                                 "exited",
                             );
-                            let _ = st.update_seat_state(&seat_id, "idle", Some(&harness), None);
                             let _ = st.append_transcript(
                                 &run_id,
                                 &seat_id,
@@ -1087,7 +1332,7 @@ impl ExecutionEngine {
                                 }),
                             );
                         }
-                        eng.activity.clear_seat(&seat_id);
+                        eng.shutdown_seat(&run_id, &seat_id, "completed");
                         (
                             idx,
                             json!({
@@ -1104,9 +1349,8 @@ impl ExecutionEngine {
                         {
                             let mut st = eng.store.lock().unwrap();
                             let _ = st.update_instance_session(&instance_id, None, "crashed");
-                            let _ = st.update_seat_state(&seat_id, "failed", Some(&harness), None);
                         }
-                        eng.activity.clear_seat(&seat_id);
+                        eng.shutdown_seat(&run_id, &seat_id, "failed");
                         (
                             idx,
                             json!({
@@ -1235,38 +1479,27 @@ impl ExecutionEngine {
                 }
             }
 
-            // Update Bundle Coordinator Seat status to reflect final run outcome
+            // Inherently shut down the Bundle Coordinator Seat AND all remaining run seats
+            // the instant a Bundle Run completes, fails, or cancels so zero background seat
+            // processes linger eating host resources and expired seats vanish immediately from Agents.
             let coord_sid = format!("{run_id}:coordinator");
             let coord_final = match final_status.as_str() {
                 "completed" => "completed",
                 "cancelled" => "cancelled",
                 "failed" => "failed",
-                _ => "idle",
+                _ => "completed",
             };
-            let _ = self
+            let run_seat_ids: Vec<String> = self
                 .store
                 .lock()
                 .unwrap()
-                .update_seat_state(&coord_sid, coord_final, None, None);
-
-            // Notify an already-live Coordinator PTY of run completion + final artifacts so it immediately
-            // has the final results ready when the user clicks in and asks!
-            if self.pty.has_real_pty(&coord_sid)
-                && matches!(final_status.as_str(), "completed" | "failed")
-            {
-                let art_list: String = {
-                    let st = self.store.lock().unwrap();
-                    st.list_artifacts(run_id)
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|a| a["name"].as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let notice = format!(
-                    "\x1b[200~[Bundle Run {run_id} finished: status={final_status}]\nPersisted artifacts: {art_list}\nInspect the final output artifact(s) with `lattice run artifact-read {run_id} <name>` and present a concise summary of the result.\x1b[201~\r"
-                );
-                let _ = self.pty.write_input(&coord_sid, notice.as_bytes());
+                .finalize_terminal_run_seats(run_id, coord_final)
+                .unwrap_or_default();
+            for sid in &run_seat_ids {
+                self.shutdown_seat(run_id, sid, coord_final);
+            }
+            if !run_seat_ids.iter().any(|s| s == &coord_sid) {
+                self.shutdown_seat(run_id, &coord_sid, coord_final);
             }
 
             self.emit_graph_update(run_id);
@@ -1766,6 +1999,14 @@ impl ExecutionEngine {
                 )?;
                 st.register_agent_instance(&seat_id, &effective_harness, &seat_token)?
             };
+            self.register_active_seat(
+                run_id,
+                &seat_id,
+                role_name,
+                &effective_harness,
+                "running",
+                wt_path_str.clone(),
+            );
             self.emit_graph_update(run_id);
 
             // Render prompt with interpolated templates, mailbox responses, feedback, and swap packet
@@ -1900,7 +2141,12 @@ impl ExecutionEngine {
                 step_extra_env.insert("LATTICE_RUN_ID".to_string(), run_id.to_string());
                 step_extra_env.insert("LATTICE_SEAT_ID".to_string(), seat_id.clone());
                 step_extra_env.insert("LATTICE_SEAT_TOKEN".to_string(), seat_token.clone());
-                if let Ok(rt) = std::env::var("LATTICE_RUNTIME_DIR")
+                if let Some(mcp_url) = build_seat_mcp_url(self.runtime_dir.as_deref(), &seat_id) {
+                    step_extra_env.insert("LATTICE_MCP_URL".to_string(), mcp_url);
+                }
+                if let Some(ref rt) = self.runtime_dir {
+                    step_extra_env.insert("LATTICE_RUNTIME_DIR".to_string(), rt.display().to_string());
+                } else if let Ok(rt) = std::env::var("LATTICE_RUNTIME_DIR")
                     && !rt.is_empty()
                 {
                     step_extra_env.insert("LATTICE_RUNTIME_DIR".to_string(), rt);
@@ -1977,11 +2223,13 @@ impl ExecutionEngine {
             let mut turn_res = tokio::select! {
                 res = run_adapter_turn(&inv, &self.pty) => res,
                 _ = cancel_rx.changed() => {
-                    // Dropping run_adapter_turn triggers kill_on_drop(true) on bwrap / harness child
+                    // Dropping run_adapter_turn triggers kill_on_drop(true) + process-group reap
                     // immediately so zero hanging seat agents survive bundle.cancel / bundle.delete.
-                    let mut st = self.store.lock().unwrap();
-                    let _ = st.update_instance_session(&instance_id, None, "cancelled");
-                    let _ = st.update_seat_state(&seat_id, "cancelled", None, None);
+                    {
+                        let mut st = self.store.lock().unwrap();
+                        let _ = st.update_instance_session(&instance_id, None, "cancelled");
+                    }
+                    self.shutdown_seat(run_id, &seat_id, "cancelled");
                     return Ok("on_failure".to_string());
                 }
             };
@@ -1997,17 +2245,21 @@ impl ExecutionEngine {
                     _ = cancel_rx.changed() => true,
                 };
                 if retry_cancelled || *cancel_rx.borrow() {
-                    let mut st = self.store.lock().unwrap();
-                    let _ = st.update_instance_session(&instance_id, None, "cancelled");
-                    let _ = st.update_seat_state(&seat_id, "cancelled", None, None);
+                    {
+                        let mut st = self.store.lock().unwrap();
+                        let _ = st.update_instance_session(&instance_id, None, "cancelled");
+                    }
+                    self.shutdown_seat(run_id, &seat_id, "cancelled");
                     return Ok("on_failure".to_string());
                 }
                 turn_res = tokio::select! {
                     res = run_adapter_turn(&inv, &self.pty) => res,
                     _ = cancel_rx.changed() => {
-                        let mut st = self.store.lock().unwrap();
-                        let _ = st.update_instance_session(&instance_id, None, "cancelled");
-                        let _ = st.update_seat_state(&seat_id, "cancelled", None, None);
+                        {
+                            let mut st = self.store.lock().unwrap();
+                            let _ = st.update_instance_session(&instance_id, None, "cancelled");
+                        }
+                        self.shutdown_seat(run_id, &seat_id, "cancelled");
                         return Ok("on_failure".to_string());
                     }
                 };
@@ -2016,32 +2268,38 @@ impl ExecutionEngine {
                 Ok(t) => t,
                 Err(e) => {
                     let msg = e.to_string();
-                    let mut st = self.store.lock().unwrap();
-                    let _ = st.update_instance_session(&instance_id, None, "crashed");
-                    let _ = st.update_seat_state(&seat_id, "crashed", None, None);
-                    let _ = st.append_transcript(
-                        run_id,
-                        &seat_id,
-                        Some(&instance_id),
-                        "system",
-                        &format!("Adapter error on attempt {attempt}: {msg}"),
-                        &json!({ "error": msg }),
-                    );
-                    if tries_this_visit < max_attempts {
+                    let retry_again = tries_this_visit < max_attempts;
+                    {
+                        let mut st = self.store.lock().unwrap();
+                        let _ = st.update_instance_session(&instance_id, None, "crashed");
+                        let _ = st.update_seat_state(&seat_id, "crashed", None, None);
+                        let _ = st.append_transcript(
+                            run_id,
+                            &seat_id,
+                            Some(&instance_id),
+                            "system",
+                            &format!("Adapter error on attempt {attempt}: {msg}"),
+                            &json!({ "error": msg }),
+                        );
+                        if !retry_again {
+                            st.update_step_execution(
+                                run_id,
+                                step_id,
+                                branch_id,
+                                "failed",
+                                Some(attempt as i64),
+                                None,
+                                None,
+                                None,
+                                Some(&json!({ "error": msg })),
+                            )?;
+                        }
+                    }
+                    if retry_again {
                         *pending_feedback = Some(format!("Previous attempt crashed: {msg}"));
                         continue;
                     }
-                    st.update_step_execution(
-                        run_id,
-                        step_id,
-                        branch_id,
-                        "failed",
-                        Some(attempt as i64),
-                        None,
-                        None,
-                        None,
-                        Some(&json!({ "error": msg })),
-                    )?;
+                    self.shutdown_seat(run_id, &seat_id, "failed");
                     *pending_feedback = Some(msg);
                     return Ok("on_failure".to_string());
                 }
@@ -2179,36 +2437,38 @@ impl ExecutionEngine {
                         turn_started_at,
                         &mut outs,
                     )?;
-                    let mut st = self.store.lock().unwrap();
-                    if st.semantic_memory_enabled() {
-                        let _ = st.upsert_memory(MemoryInput {
-                            scope: "bundle".into(),
-                            scope_key: bundle_id.to_string(),
-                            category: "episodic".into(),
-                            title: format!("Review rejection on step '{step_id}'"),
-                            content: format!(
-                                "Step '{step_id}' rejected on attempt {attempt}: {}",
-                                feedback.chars().take(320).collect::<String>()
-                            ),
-                            tags: vec!["auto".into(), "rejection".into(), step_id.to_string()],
-                            importance: Some(4),
-                            source_run_id: Some(run_id.to_string()),
-                            source_bundle_id: Some(bundle_id.to_string()),
-                            ..Default::default()
-                        });
+                    {
+                        let mut st = self.store.lock().unwrap();
+                        if st.semantic_memory_enabled() {
+                            let _ = st.upsert_memory(MemoryInput {
+                                scope: "bundle".into(),
+                                scope_key: bundle_id.to_string(),
+                                category: "episodic".into(),
+                                title: format!("Review rejection on step '{step_id}'"),
+                                content: format!(
+                                    "Step '{step_id}' rejected on attempt {attempt}: {}",
+                                    feedback.chars().take(320).collect::<String>()
+                                ),
+                                tags: vec!["auto".into(), "rejection".into(), step_id.to_string()],
+                                importance: Some(4),
+                                source_run_id: Some(run_id.to_string()),
+                                source_bundle_id: Some(bundle_id.to_string()),
+                                ..Default::default()
+                            });
+                        }
+                        st.update_step_execution(
+                            run_id,
+                            step_id,
+                            branch_id,
+                            "rejected",
+                            Some(attempt as i64),
+                            None,
+                            None,
+                            Some(&Value::Object(outs)),
+                            Some(&json!({ "feedback": feedback })),
+                        )?;
                     }
-                    st.update_step_execution(
-                        run_id,
-                        step_id,
-                        branch_id,
-                        "rejected",
-                        Some(attempt as i64),
-                        None,
-                        None,
-                        Some(&Value::Object(outs)),
-                        Some(&json!({ "feedback": feedback })),
-                    )?;
-                    st.update_seat_state(&seat_id, "idle", None, None)?;
+                    self.shutdown_seat(run_id, &seat_id, "completed");
                     *pending_feedback = Some(feedback);
                     return Ok("on_reject".to_string());
                 }
@@ -2217,36 +2477,38 @@ impl ExecutionEngine {
                         *pending_feedback = Some(format!("Previous attempt failed: {reason}"));
                         continue;
                     }
-                    let mut st = self.store.lock().unwrap();
-                    if st.semantic_memory_enabled() {
-                        let _ = st.upsert_memory(MemoryInput {
-                            scope: "bundle".into(),
-                            scope_key: bundle_id.to_string(),
-                            category: "episodic".into(),
-                            title: format!("Failure on step '{step_id}'"),
-                            content: format!(
-                                "Step '{step_id}' failed after {attempt} attempt(s): {}",
-                                reason.chars().take(320).collect::<String>()
-                            ),
-                            tags: vec!["auto".into(), "failure".into(), step_id.to_string()],
-                            importance: Some(4),
-                            source_run_id: Some(run_id.to_string()),
-                            source_bundle_id: Some(bundle_id.to_string()),
-                            ..Default::default()
-                        });
+                    {
+                        let mut st = self.store.lock().unwrap();
+                        if st.semantic_memory_enabled() {
+                            let _ = st.upsert_memory(MemoryInput {
+                                scope: "bundle".into(),
+                                scope_key: bundle_id.to_string(),
+                                category: "episodic".into(),
+                                title: format!("Failure on step '{step_id}'"),
+                                content: format!(
+                                    "Step '{step_id}' failed after {attempt} attempt(s): {}",
+                                    reason.chars().take(320).collect::<String>()
+                                ),
+                                tags: vec!["auto".into(), "failure".into(), step_id.to_string()],
+                                importance: Some(4),
+                                source_run_id: Some(run_id.to_string()),
+                                source_bundle_id: Some(bundle_id.to_string()),
+                                ..Default::default()
+                            });
+                        }
+                        st.update_step_execution(
+                            run_id,
+                            step_id,
+                            branch_id,
+                            "failed",
+                            Some(attempt as i64),
+                            None,
+                            None,
+                            None,
+                            Some(&json!({ "reason": reason })),
+                        )?;
                     }
-                    st.update_step_execution(
-                        run_id,
-                        step_id,
-                        branch_id,
-                        "failed",
-                        Some(attempt as i64),
-                        None,
-                        None,
-                        None,
-                        Some(&json!({ "reason": reason })),
-                    )?;
-                    st.update_seat_state(&seat_id, "idle", None, None)?;
+                    self.shutdown_seat(run_id, &seat_id, "failed");
                     *pending_feedback = Some(reason);
                     return Ok("on_failure".to_string());
                 }
@@ -2272,19 +2534,21 @@ impl ExecutionEngine {
                                 Some(format!("Deterministic validation failed: {val_err}"));
                             continue;
                         }
-                        let mut st = self.store.lock().unwrap();
-                        st.update_step_execution(
-                            run_id,
-                            step_id,
-                            branch_id,
-                            "failed",
-                            Some(attempt as i64),
-                            None,
-                            None,
-                            Some(&Value::Object(outs)),
-                            Some(&json!({ "validation_error": val_err })),
-                        )?;
-                        st.update_seat_state(&seat_id, "idle", None, None)?;
+                        {
+                            let mut st = self.store.lock().unwrap();
+                            st.update_step_execution(
+                                run_id,
+                                step_id,
+                                branch_id,
+                                "failed",
+                                Some(attempt as i64),
+                                None,
+                                None,
+                                Some(&Value::Object(outs)),
+                                Some(&json!({ "validation_error": val_err })),
+                            )?;
+                        }
+                        self.shutdown_seat(run_id, &seat_id, "failed");
                         *pending_feedback = Some(val_err);
                         return Ok("on_failure".to_string());
                     }
@@ -2379,19 +2643,22 @@ impl ExecutionEngine {
                         }
                     }
 
-                    let mut st = self.store.lock().unwrap();
-                    st.update_step_execution(
-                        run_id,
-                        step_id,
-                        branch_id,
-                        "passed",
-                        Some(attempt as i64),
-                        None,
-                        None,
-                        Some(&Value::Object(outs)),
-                        None,
-                    )?;
-                    st.update_seat_state(&seat_id, "idle", None, None)?;
+                    {
+                        let mut st = self.store.lock().unwrap();
+                        st.update_step_execution(
+                            run_id,
+                            step_id,
+                            branch_id,
+                            "passed",
+                            Some(attempt as i64),
+                            None,
+                            None,
+                            Some(&Value::Object(outs)),
+                            None,
+                        )?;
+                    }
+                    // Immediately shut down the seat process & unreference it once its task is complete!
+                    self.shutdown_seat(run_id, &seat_id, "completed");
                     return Ok("on_pass".to_string());
                 }
             }

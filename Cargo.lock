@@ -1235,6 +1235,7 @@ dependencies = [
  "lattice-core",
  "lattice-pty",
  "lattice-sandbox",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

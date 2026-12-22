@@ -1193,6 +1193,98 @@ impl RunningDaemon {
             }
         });
 
+        // Event-driven + periodic Seat Reaper: immediately marks shut-down/expired seats closed
+        // on `event.seat.shutdown`, reaps exited PTYs, and kills any lingering `run_*` seat PTY
+        // whose run or seat has reached a terminal state (zero leftover background seat processes!).
+        let reaper_state = state.clone();
+        let mut reaper_shutdown_rx = shutdown_rx.clone();
+        let _reaper_task = tokio::spawn(async move {
+            let mut engine_events = reaper_state.engine.subscribe_events();
+            let mut reap_interval = tokio::time::interval(std::time::Duration::from_secs(3));
+            reap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = reaper_shutdown_rx.changed() => {
+                        if *reaper_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ev = engine_events.recv() => {
+                        if let Ok(v) = ev {
+                            match v.get("method").and_then(|m| m.as_str()) {
+                                Some("event.seat.shutdown") => {
+                                    if let Some(sid) = v.pointer("/params/seat_id").and_then(|s| s.as_str()) {
+                                        reaper_state.mailbox_hub.mark_seat_closed(sid);
+                                    }
+                                }
+                                Some("event.run.status_changed") => {
+                                    let status = v.pointer("/params/status").and_then(|s| s.as_str()).unwrap_or("");
+                                    if matches!(status, "completed" | "failed" | "cancelled")
+                                        && let Some(rid) = v.pointer("/params/run_id").and_then(|s| s.as_str())
+                                    {
+                                        let prefix = format!("{rid}:");
+                                        for sid in reaper_state.pty.live_seat_ids() {
+                                            if sid.starts_with(&prefix) {
+                                                reaper_state.pty.kill(&sid);
+                                                reaper_state.mailbox_hub.mark_seat_closed(&sid);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ = reap_interval.tick() => {
+                        let _ = reaper_state.pty.reap_dead_seats();
+                        // Verify no live `run_*` seat PTY lingers after its seat or run finished
+                        let live_run_ptys: Vec<String> = reaper_state
+                            .pty
+                            .real_pty_seat_ids()
+                            .into_iter()
+                            .filter(|sid| sid.starts_with("run_") && !reaper_state.engine.is_seat_active(sid))
+                            .collect();
+                        if !live_run_ptys.is_empty() {
+                            let stale_sids: Vec<String> = {
+                                let st = reaper_state.store.lock().unwrap();
+                                live_run_ptys
+                                    .into_iter()
+                                    .filter(|sid| {
+                                        let rid = sid.split_once(':').map(|(r, _)| r).unwrap_or("");
+                                        let run_terminal = st
+                                            .get_run_summary(rid)
+                                            .map(|r| {
+                                                matches!(
+                                                    r["status"].as_str().unwrap_or(""),
+                                                    "completed" | "failed" | "cancelled"
+                                                )
+                                            })
+                                            .unwrap_or(true);
+                                        if run_terminal {
+                                            return true;
+                                        }
+                                        st.get_seat(sid)
+                                            .map(|s| {
+                                                matches!(
+                                                    s["status"].as_str().unwrap_or(""),
+                                                    "completed" | "failed" | "cancelled" | "crashed" | "exited" | "shutdown"
+                                                )
+                                            })
+                                            .unwrap_or(true)
+                                    })
+                                    .collect()
+                            };
+                            for sid in stale_sids {
+                                reaper_state.pty.kill(&sid);
+                                reaper_state.activity.clear_seat(&sid);
+                                reaper_state.mailbox_hub.mark_seat_closed(&sid);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         let mut cap_shutdown = shutdown_rx.clone();
         #[cfg(unix)]
         let control_task = if let Some(listener) = unix_listener {
@@ -2400,6 +2492,7 @@ async fn dispatch(
         "session.pane.rename",
         "session.pane.close",
         "session.pane.respawn",
+        "pane.respawn",
         "session.pane.move",
         "session.focus",
         "dag.create",
@@ -2679,8 +2772,31 @@ async fn dispatch(
             }
         }
         (ClientRole::Control, "session.tab.close") => {
-            let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
-            let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
+            let mut workspace_id = params
+                .get("workspace_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut tab_id = params
+                .get("tab_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if (workspace_id.is_empty() || tab_id.is_empty())
+                && let Some(target) = params.get("target").and_then(|v| v.as_str())
+            {
+                let parts: Vec<&str> = target.split(':').collect();
+                if parts.len() >= 2 {
+                    if workspace_id.is_empty() {
+                        workspace_id = parts[0].to_string();
+                    }
+                    if tab_id.is_empty() {
+                        tab_id = parts[1].to_string();
+                    }
+                }
+            }
+            let workspace_id = workspace_id.as_str();
+            let tab_id = tab_id.as_str();
             let data = state.data_dir.clone();
             let doomed_seats: Vec<String> = {
                 let doc = session::load_arc(&data);
@@ -2943,10 +3059,11 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
             }
         }
-        (ClientRole::Control, "session.pane.respawn") => {
+        (ClientRole::Control, "session.pane.respawn" | "pane.respawn") => {
             let target = params
                 .get("target")
                 .or_else(|| params.get("seat_id"))
+                .or_else(|| params.get("pane_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             match session::respawn_pane(&state.data_dir, &state.runtime_dir, &state.pty, target) {
@@ -4194,9 +4311,60 @@ async fn dispatch(
             let Some(run_id) = params.get("run_id").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(id, ERR_INVALID_PARAMS, "missing params.run_id", None);
             };
+            let include_inactive = params
+                .get("include_inactive")
+                .or_else(|| params.get("all"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let res = { state.store.lock().unwrap().list_seats(run_id) };
             match res {
-                Ok(seats) => jsonrpc_ok(id, json!({ "seats": seats })),
+                Ok(mut seats) => {
+                    let default_h = lattice_adapters::default_installed_orchestrator_harness();
+                    let installed_hs: Vec<String> = lattice_adapters::discover_installed_harnesses()
+                        .into_iter()
+                        .filter(|h| h.installed)
+                        .map(|h| h.provider)
+                        .collect();
+                    if !include_inactive {
+                        seats.retain(|seat| {
+                            let sid = seat["seat_id"].as_str().unwrap_or("");
+                            let status = seat["status"].as_str().unwrap_or("").to_ascii_lowercase();
+                            if matches!(
+                                status.as_str(),
+                                "completed" | "failed" | "crashed" | "cancelled" | "exited" | "shutdown"
+                            ) {
+                                return false;
+                            }
+                            if status == "idle"
+                                && !state.engine.is_seat_active(sid)
+                                && !state.pty.is_alive(sid)
+                            {
+                                return false;
+                            }
+                            true
+                        });
+                    }
+                    for seat in &mut seats {
+                        let sid = seat["seat_id"].as_str().unwrap_or("").to_string();
+                        if let Some(obj) = seat.as_object_mut() {
+                            obj.insert("pty_alive".to_string(), json!(state.pty.is_alive(&sid)));
+                            obj.insert("active".to_string(), json!(state.engine.is_seat_active(&sid)));
+                            let cur_h = obj
+                                .get("current_harness")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .unwrap_or("");
+                            if cur_h.is_empty()
+                                || (cur_h.eq_ignore_ascii_case("codex")
+                                    && !installed_hs.is_empty()
+                                    && !installed_hs.iter().any(|h| h.eq_ignore_ascii_case("codex")))
+                            {
+                                obj.insert("current_harness".to_string(), json!(default_h));
+                            }
+                        }
+                    }
+                    jsonrpc_ok(id, json!({ "seats": seats }))
+                }
                 Err(e) => jsonrpc_err(id, -32603, e.to_string(), None),
             }
         }
@@ -9794,6 +9962,17 @@ async fn dispatch(
                             None,
                         );
                     }
+                    // Resolve short same-run sibling role aliases (e.g. `reviewer` -> `run_<id>:reviewer`)
+                    // while preserving strict C1 confinement (`validate_adapter_msg_target` still rejects
+                    // orchestrator:main, raw host panes, and seats from other runs!).
+                    if !to_target.contains(':')
+                        && let Some(active_hit) =
+                            state.engine.resolve_active_seat(&to_target, Some(auth_sid))
+                        && let Some((auth_run, _)) = auth_sid.split_once(':')
+                        && active_hit.run_id == auth_run
+                    {
+                        to_target = active_hit.seat_id;
+                    }
                     // C1: Strictly confine ClientRole::Adapter msg.send targets: reject raw host
                     // panes, orchestrator:main, and seats from a different bundle run.
                     let target_check = {
@@ -9878,6 +10057,16 @@ async fn dispatch(
                 }) {
                     resolved_display_name = Some(vname);
                     to_target = vsid;
+                } else if to_target.eq_ignore_ascii_case("orchestrator")
+                    || to_target.eq_ignore_ascii_case("orchestrator:main")
+                {
+                    resolved_display_name = Some("Orchestrator".to_string());
+                    to_target = "orchestrator:main".to_string();
+                } else if let Some(active_seat) =
+                    state.engine.resolve_active_seat(&to_target, caller_hint)
+                {
+                    resolved_display_name = Some(active_seat.seat_key().to_string());
+                    to_target = active_seat.seat_id;
                 } else if (is_agent_alias
                     || params
                         .get("strict_target")
@@ -9921,6 +10110,14 @@ async fn dispatch(
                             format!("{label} ({}, ws={})", p.seat_id, w.name)
                         })
                         .collect();
+                    for seat in state.engine.active_seats_snapshot() {
+                        if !seat.seat_id.eq_ignore_ascii_case(&from_seat) {
+                            live_peers.push(format!(
+                                "{} ({}, seat run={})",
+                                seat.role, seat.seat_id, seat.run_id
+                            ));
+                        }
+                    }
                     if live_peers.is_empty() {
                         live_peers = doc
                             .workspaces
@@ -10485,6 +10682,10 @@ async fn dispatch(
                         nm.entry(sid.clone()).or_insert_with(|| rec.name.clone());
                     }
                 }
+                for seat in state.engine.active_seats_snapshot() {
+                    let key = seat.seat_key().to_string();
+                    nm.entry(seat.seat_id).or_insert(key);
+                }
                 nm
             };
             match res {
@@ -10940,19 +11141,38 @@ async fn dispatch(
                     };
                     for seat in run_seats {
                         let sid = seat["seat_id"].as_str().unwrap_or("").to_string();
+                        let seat_status = seat["status"].as_str().unwrap_or("").to_ascii_lowercase();
+                        let is_self = sid == *auth_sid;
+                        // Never expose completed/expired/failed/cancelled seats to peer lists
+                        if !is_self
+                            && matches!(
+                                seat_status.as_str(),
+                                "completed" | "failed" | "crashed" | "cancelled" | "exited" | "shutdown"
+                            )
+                        {
+                            continue;
+                        }
+                        if !is_self
+                            && seat_status == "idle"
+                            && !state.engine.is_seat_active(&sid)
+                            && !state.pty.is_alive(&sid)
+                        {
+                            continue;
+                        }
                         let role_str = seat["role"].as_str().unwrap_or(&sid);
                         let harness_str = seat["current_harness"].as_str().unwrap_or("");
                         let unread = st
                             .list_agent_inbox_messages(&sid, Some("pending"), 50)
                             .map(|v| v.len())
                             .unwrap_or(0);
-                        let is_self = sid == *auth_sid;
                         let entry = json!({
                             "seat_id": sid,
                             "name": role_str,
                             "role": role_str,
+                            "kind": "seat",
+                            "run_id": auth_run,
                             "harness": harness_str,
-                            "state": "active",
+                            "state": if seat_status.is_empty() { "active" } else { seat_status.as_str() },
                             "unread_count": unread,
                             "native_mailbox": state.mailbox_hub.is_native_consumer(&sid),
                             "waiting": state.mailbox_hub.has_active_waiter(&sid),
@@ -11182,6 +11402,105 @@ async fn dispatch(
                     {
                         for sid in stale_va_ids {
                             va.remove(&sid);
+                        }
+                    }
+                    // Include live active Bundle Seats (lock-free RwLock snapshot — zero Storage lock!)
+                    // so panes and orchestrator seats seamlessly discover & message each other in <1ms.
+                    for seat in state.engine.active_seats_snapshot() {
+                        if seen_sids.contains(&seat.seat_id) {
+                            continue;
+                        }
+                        let is_self = caller_seat
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&seat.seat_id));
+                        let pkey = seat.seat_id.trim().to_ascii_lowercase();
+                        let (_, is_waiting, native_mb) = presence_map
+                            .get(&pkey)
+                            .copied()
+                            .unwrap_or((None, false, false));
+                        let slug = lattice_storage::canonical_seat_slug(&seat.seat_id);
+                        let unread = counts_snapshot.get(&slug).copied().unwrap_or(0);
+                        let status = if is_waiting {
+                            "waiting_for_message"
+                        } else {
+                            seat.status.as_str()
+                        };
+                        seen_sids.insert(seat.seat_id.clone());
+                        let entry = json!({
+                            "seat_id": seat.seat_id,
+                            "name": seat.seat_key(),
+                            "role": seat.role,
+                            "kind": "seat",
+                            "run_id": seat.run_id,
+                            "target": seat.seat_id,
+                            "workspace_id": "",
+                            "workspace_name": "orchestrator-seats",
+                            "same_workspace": true,
+                            "tab_id": "",
+                            "tab_name": seat.seat_key(),
+                            "program": seat.harness,
+                            "harness": seat.harness,
+                            "cwd": seat.worktree_path.unwrap_or_default(),
+                            "alive": true,
+                            "online": true,
+                            "state": status,
+                            "unread_count": unread,
+                            "native_mailbox": native_mb || true,
+                            "waiting": is_waiting,
+                            "machine": local_machine,
+                            "is_self": is_self,
+                        });
+                        if is_self {
+                            self_entry = Some(entry.clone());
+                        }
+                        if include_self || !is_self {
+                            all_entries.push((true, entry));
+                        }
+                    }
+                    // Include active Orchestrator main seat when alive or consuming mailbox
+                    let orch_sid = "orchestrator:main";
+                    if !seen_sids.contains(orch_sid) {
+                        let orch_alive = state.pty.is_alive(orch_sid);
+                        let (orch_mcp, orch_waiting, orch_native) = presence_map
+                            .get(orch_sid)
+                            .copied()
+                            .unwrap_or((None, false, false));
+                        let is_self = caller_seat
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(orch_sid));
+                        if is_self || orch_alive || orch_native || orch_mcp == Some(true) {
+                            let slug = lattice_storage::canonical_seat_slug(orch_sid);
+                            let unread = counts_snapshot.get(&slug).copied().unwrap_or(0);
+                            let orch_harness = state.orchestrator.harness();
+                            let entry = json!({
+                                "seat_id": orch_sid,
+                                "name": "Orchestrator",
+                                "role": "orchestrator",
+                                "kind": "orchestrator",
+                                "target": orch_sid,
+                                "workspace_id": "",
+                                "workspace_name": "orchestrator",
+                                "same_workspace": true,
+                                "tab_id": "",
+                                "tab_name": "Orchestrator",
+                                "program": orch_harness,
+                                "harness": orch_harness,
+                                "cwd": "",
+                                "alive": orch_alive,
+                                "online": true,
+                                "state": if orch_waiting { "waiting_for_message" } else { "online" },
+                                "unread_count": unread,
+                                "native_mailbox": true,
+                                "waiting": orch_waiting,
+                                "machine": local_machine,
+                                "is_self": is_self,
+                            });
+                            if is_self {
+                                self_entry = Some(entry.clone());
+                            }
+                            if include_self || !is_self {
+                                all_entries.push((true, entry));
+                            }
                         }
                     }
                     // Sort same-workspace peers FIRST so agents never confuse unrelated workspaces!
@@ -18719,6 +19038,273 @@ loops:
         let (st, _, r5) = mcp_req(port, &token, "DELETE", Some(&sid), None).await;
         assert_eq!(st, 200);
         assert_eq!(r5["terminated"], true);
+
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn seat_auto_shutdown_and_4way_pane_seat_communication() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let run_dir = dir.path().join("run");
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // 1) Start built-in `lattice.single-agent-investigate` with `mock` harness and execute to completion:
+        //    proves every worker seat AND the coordinator PTY are automatically shut down
+        //    and immediately unreferenced from `seat.list` once finished!
+        cli.call("registry.register_examples", json!({}))
+            .await
+            .unwrap();
+        let started = cli
+            .call(
+                "bundle.start",
+                json!({
+                    "bundle_id": "lattice.single-agent-investigate",
+                    "inputs": { "question": "Quick auto-shutdown check", "repo": dir.path().display().to_string() },
+                    "harness_override": "mock"
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = started["result"]["run_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected run_id, got {started}"))
+            .to_string();
+
+        // Wait for mock bundle run to complete (typically < 250ms)
+        let mut final_status = String::new();
+        for _ in 0..80 {
+            let g = cli
+                .call("bundle.get", json!({ "run_id": run_id }))
+                .await
+                .unwrap();
+            final_status = g["result"]["status"].as_str().unwrap_or("").to_string();
+            if matches!(final_status.as_str(), "completed" | "failed" | "cancelled") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(final_status, "completed", "mock run should complete cleanly");
+
+        // Immediately after completion:
+        // (a) ZERO active seats remain in the lock-free engine registry
+        assert!(
+            daemon.state.engine.active_seats_snapshot().is_empty(),
+            "active_seats must be empty after run completes"
+        );
+        // (b) ZERO run_* PTYs (neither coordinator nor worker) remain alive in PtyManager
+        let live_run_ptys: Vec<String> = daemon
+            .state
+            .pty
+            .live_seat_ids()
+            .into_iter()
+            .filter(|s| s.starts_with(&format!("{run_id}:")))
+            .collect();
+        assert!(
+            live_run_ptys.is_empty(),
+            "all run PTYs (including coordinator) must be shut down on completion: {live_run_ptys:?}"
+        );
+        // (c) Default `seat.list` (used by Web UI Agents dropdown) returns 0 expired seats
+        let active_seats_rpc = cli
+            .call("seat.list", json!({ "run_id": run_id }))
+            .await
+            .unwrap();
+        assert_eq!(
+            active_seats_rpc["result"]["seats"].as_array().unwrap().len(),
+            0,
+            "default seat.list must immediately unreference completed seats: {active_seats_rpc}"
+        );
+        // (d) Historical `seat.list { include_inactive: true }` still preserves audit records with terminal status
+        let all_seats_rpc = cli
+            .call(
+                "seat.list",
+                json!({ "run_id": run_id, "include_inactive": true }),
+            )
+            .await
+            .unwrap();
+        let all_seats = all_seats_rpc["result"]["seats"].as_array().unwrap();
+        assert!(all_seats.len() >= 2, "expected coordinator + worker historical seats: {all_seats_rpc}");
+        for s in all_seats {
+            assert_eq!(s["status"].as_str(), Some("completed"), "seat must be terminal completed: {s}");
+            assert_eq!(s["pty_alive"].as_bool(), Some(false), "seat pty_alive must be false: {s}");
+        }
+
+        // 2) Full 4-way communication matrix: Pane -> Seat, Seat -> Pane, Seat -> Seat, and Pane -> Pane
+        let ws = cli
+            .call(
+                "session.workspace.open",
+                json!({ "name": "ws-4way", "cwd": dir.path() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["result"]["workspace_id"].as_str().unwrap().to_string();
+        let tab_id = ws["result"]["tab_id"].as_str().unwrap().to_string();
+        let pane_a_resp = cli
+            .call(
+                "session.pane.open",
+                json!({ "workspace_id": ws_id, "tab_id": tab_id, "name": "oc-lead", "program": "/bin/sh", "cwd": dir.path() }),
+            )
+            .await
+            .unwrap();
+        let pane_a_seat = pane_a_resp["result"]["seat_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Register two live active Bundle Seats in the engine registry
+        let seat_inv = "run_4way:investigator";
+        let seat_rev = "run_4way:reviewer";
+        daemon.state.engine.register_active_seat(
+            "run_4way",
+            seat_inv,
+            "investigator",
+            "opencode",
+            "running",
+            None,
+        );
+        daemon.state.engine.register_active_seat(
+            "run_4way",
+            seat_rev,
+            "reviewer",
+            "opencode",
+            "running",
+            None,
+        );
+
+        // Discovery from pane MUST see both live orchestrator seats
+        let peers = cli
+            .call("msg.peers", json!({ "seat_id": pane_a_seat }))
+            .await
+            .unwrap();
+        let peer_arr = peers["result"]["peers"].as_array().unwrap();
+        assert!(
+            peer_arr.iter().any(|p| p["seat_id"] == seat_inv && p["kind"] == "seat"),
+            "Pane msg.peers must discover active seat investigator: {peers}"
+        );
+        assert!(
+            peer_arr.iter().any(|p| p["seat_id"] == seat_rev && p["kind"] == "seat"),
+            "Pane msg.peers must discover active seat reviewer: {peers}"
+        );
+
+        // (a) Pane -> Seat (short role name with strict_target: true)
+        let p2s = cli
+            .call(
+                "msg.send",
+                json!({
+                    "from_seat": pane_a_seat,
+                    "to_target": "investigator",
+                    "text": "pane-to-seat-ping",
+                    "strict_target": true,
+                    "delivery_mode": "mailbox"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(p2s["result"]["msg_id"].is_string(), "Pane->Seat send failed: {p2s}");
+        assert_eq!(p2s["result"]["message"]["to_target"].as_str(), Some(seat_inv));
+
+        let inv_inbox = cli
+            .call("msg.inbox", json!({ "seat_id": seat_inv, "status": "pending" }))
+            .await
+            .unwrap();
+        assert!(
+            inv_inbox["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "pane-to-seat-ping"),
+            "Seat investigator did not receive Pane->Seat message: {inv_inbox}"
+        );
+
+        // (b) Seat -> Pane (by pane name with strict_target: true)
+        let s2p = cli
+            .call(
+                "msg.send",
+                json!({
+                    "from_seat": seat_inv,
+                    "to_target": "oc-lead",
+                    "text": "seat-to-pane-pong",
+                    "strict_target": true,
+                    "delivery_mode": "mailbox"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(s2p["result"]["msg_id"].is_string(), "Seat->Pane send failed: {s2p}");
+
+        let pane_inbox = cli
+            .call("msg.inbox", json!({ "seat_id": pane_a_seat, "status": "pending" }))
+            .await
+            .unwrap();
+        assert!(
+            pane_inbox["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "seat-to-pane-pong"),
+            "Pane oc-lead did not receive Seat->Pane message: {pane_inbox}"
+        );
+
+        // (c) Seat -> Seat (same-run short role alias with strict_target: true)
+        let s2s = cli
+            .call(
+                "msg.send",
+                json!({
+                    "from_seat": seat_inv,
+                    "to_target": "reviewer",
+                    "text": "seat-to-seat-handoff",
+                    "strict_target": true,
+                    "delivery_mode": "mailbox"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(s2s["result"]["msg_id"].is_string(), "Seat->Seat send failed: {s2s}");
+        assert_eq!(s2s["result"]["message"]["to_target"].as_str(), Some(seat_rev));
+
+        let rev_inbox = cli
+            .call("msg.inbox", json!({ "seat_id": seat_rev, "status": "pending" }))
+            .await
+            .unwrap();
+        assert!(
+            rev_inbox["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "seat-to-seat-handoff"),
+            "Seat reviewer did not receive Seat->Seat message: {rev_inbox}"
+        );
+
+        // (d) Shutting down `investigator` immediately removes it from peer discovery AND rejects strict sends
+        daemon.state.engine.shutdown_seat("run_4way", seat_inv, "completed");
+        let peers_after = cli
+            .call("msg.peers", json!({ "seat_id": pane_a_seat }))
+            .await
+            .unwrap();
+        assert!(
+            !peers_after["result"]["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["seat_id"] == seat_inv),
+            "shut-down seat must immediately vanish from msg.peers: {peers_after}"
+        );
+
+        // (e) `pane.respawn` short alias (used by Web UI "Restart shell" button) works identically to `session.pane.respawn`
+        let respawn_res = cli
+            .call("pane.respawn", json!({ "target": pane_a_seat }))
+            .await
+            .unwrap();
+        assert_eq!(
+            respawn_res["result"]["ok"],
+            json!(true),
+            "pane.respawn alias MUST succeed: {respawn_res}"
+        );
 
         drop(cli);
         daemon.shutdown().await;
