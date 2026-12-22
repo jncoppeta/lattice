@@ -10673,7 +10673,7 @@ async fn dispatch(
                 wake_agent: params
                     .get("wake_agent")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                    .unwrap_or(!no_reply_needed),
                 delay_ms: params.get("delay_ms").and_then(|v| v.as_u64()),
                 ttl_ms: params.get("ttl_ms").and_then(|v| v.as_u64()),
                 idempotency_key: params
@@ -10781,10 +10781,10 @@ async fn dispatch(
                     };
                     let wakeup_method = if recipient_waiting {
                         "instant_notify"
+                    } else if msg.wake_agent && recipient_alive {
+                        "mailbox_with_idle_nudge"
                     } else if recipient_native {
                         "mailbox_hook"
-                    } else if msg.wake_agent {
-                        "mailbox_with_idle_nudge"
                     } else {
                         "queued"
                     };
@@ -12352,7 +12352,7 @@ async fn dispatch(
                 wake_agent: params
                     .get("wake_agent")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                    .unwrap_or(!no_reply_needed),
                 delay_ms: params.get("delay_ms").and_then(|v| v.as_u64()),
                 ttl_ms: params.get("ttl_ms").and_then(|v| v.as_u64()),
                 idempotency_key: params
@@ -19989,6 +19989,114 @@ loops:
         assert_eq!(sync_val["ok"], json!(true), "sync seat_spawn failed: {sync_val}");
         assert_eq!(sync_val["waited"], json!(true));
         assert_eq!(sync_val["status"], "completed");
+
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn agent_tell_defaults_wake_agent_true_and_wakes_idle_mcp_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let run_dir = dir.path().join("run");
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+        let ws = cli
+            .call(
+                "session.workspace.open",
+                json!({ "name": "wake-ws", "cwd": dir.path() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["result"]["workspace_id"].as_str().unwrap().to_string();
+        let tab_id = ws["result"]["tab_id"].as_str().unwrap().to_string();
+        let opened = cli
+            .call(
+                "session.pane.open",
+                json!({
+                    "workspace_id": ws_id,
+                    "tab_id": tab_id,
+                    "name": "idle-opencode",
+                    "program": "/bin/sh",
+                    "args": ["-c", "cat"],
+                    "cwd": dir.path(),
+                }),
+            )
+            .await
+            .unwrap();
+        let seat_id = opened["result"]["seat_id"]
+            .as_str()
+            .expect("seat_id")
+            .to_string();
+
+        // Simulate OpenCode / Claude connected to MCP `team` server
+        let _mcp_guard = daemon.state.mailbox_hub.register_mcp_session(&seat_id);
+
+        // 1. Default `agent.tell` (NO `wake_agent` field passed!) MUST default wake_agent=true
+        //    and report `wakeup_method: "mailbox_with_idle_nudge"`.
+        let tell_resp = cli
+            .call(
+                "agent.tell",
+                json!({
+                    "target": seat_id,
+                    "from": "controller-pane",
+                    "message": "Spawn two seat agents and build the todo app",
+                    "payload": { "idle_grace_ms": 80 },
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tell_resp["result"]["wakeup_method"],
+            json!("mailbox_with_idle_nudge"),
+            "agent.tell must wake idle MCP panes by default! resp={tell_resp}"
+        );
+        let msg_id = tell_resp["result"]["msg_id"].as_str().unwrap().to_string();
+
+        // Wait for the background message pump to wake the idle agent PTY automatically!
+        let mut woke = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok((snap, _)) = daemon.state.pty.snapshot(&seat_id) {
+                let txt: String = snap
+                    .grid
+                    .iter()
+                    .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+                    .collect();
+                if txt.contains("Call check_inbox() to read and reply.") && txt.contains(&msg_id) {
+                    woke = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            woke,
+            "idle MCP agent PTY was NOT automatically woken by default agent.tell!"
+        );
+
+        // 2. Explicit `no_reply_needed: true` MUST stay silent (`mailbox_hook`, wake_agent=false)
+        let fyi_resp = cli
+            .call(
+                "msg.send",
+                json!({
+                    "to_seat": seat_id,
+                    "from_seat": "controller-pane",
+                    "text": "Closing FYI only",
+                    "no_reply_needed": true,
+                    "no_pty_inject": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fyi_resp["result"]["wakeup_method"],
+            json!("mailbox_hook"),
+            "no_reply_needed=true must NOT trigger wake nudge: {fyi_resp}"
+        );
 
         drop(cli);
         daemon.shutdown().await;

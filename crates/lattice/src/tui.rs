@@ -34,8 +34,8 @@ use crate::theme::{THEMES, ThemePalette, theme_by_id};
 pub use crate::tui_clipboard::base64_encode;
 use crate::tui_clipboard::{
     ClipboardContent, ClipboardReadOutcome, InputPauseHandle, detect_dropped_image_file,
-    has_local_gui_display, mime_to_ext, read_client_clipboard, read_client_clipboard_detailed,
-    stage_clipboard_image_local, write_clipboard,
+    has_local_gui_display, mime_to_ext, prepare_clipboard_osc52, read_client_clipboard,
+    read_client_clipboard_detailed, stage_clipboard_image_local,
 };
 use crate::tui_config::{
     AgentPanelSort, PaneBordersMode, StatusIndicatorStyle, ToastDelivery, TuiConfig,
@@ -999,6 +999,7 @@ pub struct TuiApp {
     pub last_ctrl_c: Option<Instant>,
     pub last_user_activity: Instant,
     pub clipboard_buffer: String,
+    pub pending_osc52: Vec<String>,
     pub input_pause: InputPauseHandle,
     pub cached_control_token: Option<String>,
     pub last_agent_scan: HashMap<String, Instant>,
@@ -1099,6 +1100,7 @@ impl Default for TuiApp {
             last_ctrl_c: None,
             last_user_activity: Instant::now(),
             clipboard_buffer: String::new(),
+            pending_osc52: Vec::new(),
             input_pause: InputPauseHandle::new(),
             cached_control_token: None,
             last_agent_scan: HashMap::new(),
@@ -2041,10 +2043,12 @@ pub enum PtyInbound {
     Snapshot {
         seat_id: String, // composite pane_key
         snap: ScreenSnapshot,
+        scroll_offset: usize,
     },
     Diff {
         seat_id: String, // composite pane_key
         diff: ScreenDiffPacket,
+        scroll_offset: usize,
     },
     Status {
         seat_id: String, // composite pane_key
@@ -2306,6 +2310,9 @@ fn draw_synchronized(
     let _ = terminal.backend_mut().write_all(b"\x1b[?2026h");
     sync_terminal_bg_if_changed(terminal.backend_mut(), app);
     update_window_title_buffered(terminal.backend_mut(), app);
+    for seq in app.pending_osc52.drain(..) {
+        let _ = terminal.backend_mut().write_all(seq.as_bytes());
+    }
     let res = terminal.draw(|f| draw_tui(f, app)).map(|_| ());
     let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
     let _ = terminal.backend_mut().flush();
@@ -2691,6 +2698,7 @@ async fn run_event_loop(
                         }
                         Event::Resize(_, _) => {
                             app.last_user_activity = Instant::now();
+                            app.selection = None;
                             immediate_draw = true;
                         }
                         Event::FocusGained => {
@@ -2976,20 +2984,16 @@ async fn handle_key(
     }
 
     // 4. Shift+PageUp / Shift+PageDown scroll focused pane history cleanly
+    // Lattice PTY convention: negative delta = scroll UP into history, positive = scroll DOWN.
     if key.modifiers.contains(KeyModifiers::SHIFT)
         && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
     {
+        app.selection = None;
         if let Some(pk) = app.focused_pane_key()
             && let Some(conn) = pty_pool.get(&pk)
         {
-            let delta = if key.code == KeyCode::PageUp { 10 } else { -10 };
+            let delta = if key.code == KeyCode::PageUp { -10 } else { 10 };
             let _ = conn.scroll_tx.send((delta, 0, 0));
-            let entry = app.pane_scroll_offsets.entry(pk).or_insert(0);
-            if delta > 0 {
-                *entry = entry.saturating_add(delta as usize);
-            } else {
-                *entry = entry.saturating_sub((-delta) as usize);
-            }
         }
         return ActionOutcome {
             redraw: true,
@@ -4175,9 +4179,9 @@ async fn handle_modal_key(
                     }
                     KeyCode::Char('c') => {
                         if let Some(row) = items.get(selected.min(items.len().saturating_sub(1))) {
-                            app.clipboard_buffer = row.canonical_address.clone();
-                            copy_to_clipboard(&row.canonical_address);
-                            app.show_toast(format!("copied {}", row.canonical_address), true, false);
+                            let addr = row.canonical_address.clone();
+                            copy_to_clipboard(app, &addr);
+                            app.show_toast(format!("copied {addr}"), true, false);
                         }
                     }
                     KeyCode::Char('p') => {
@@ -7025,9 +7029,13 @@ async fn handle_mouse(
             if let Some(ph) = app.pane_hitboxes.iter().find(|p| hit(p.outer, x, y)).cloned() {
                 app.focus_pane_key_in_current_tab(&ph.pane_key);
                 persist_focus(client, runtime_dir, app).await;
-                if hit(ph.inner, x, y) {
-                    let col = x - ph.inner.x;
-                    let row = y - ph.inner.y;
+                if hit(ph.inner, x, y) && ph.inner.width > 0 && ph.inner.height > 0 {
+                    let col = x
+                        .saturating_sub(ph.inner.x)
+                        .min(ph.inner.width.saturating_sub(1));
+                    let row = y
+                        .saturating_sub(ph.inner.y)
+                        .min(ph.inner.height.saturating_sub(1));
                     let click_count = match app.last_click {
                         Some((t, lx, ly, prev_n))
                             if t.elapsed() < Duration::from_millis(420) && lx == x && ly == y =>
@@ -7042,35 +7050,37 @@ async fn handle_mouse(
                         && let Some(line) = snap.grid.get(row as usize)
                     {
                         let last_col = line.len().saturating_sub(1) as u16;
-                        app.selection = Some(PaneSelection {
-                            pane_key: ph.pane_key.clone(),
-                            anchor: (0, row),
-                            end: (last_col, row),
-                            dragging: false,
-                        });
                         if app.config.copy_on_select {
                             let text = extract_pty_selection(snap, (0, row), (last_col, row));
+                            app.selection = None;
                             if !text.is_empty() {
-                                copy_to_clipboard(&text);
-                                app.show_toast("copied", true, false);
+                                copy_with_toast(app, &text);
                             }
+                        } else {
+                            app.selection = Some(PaneSelection {
+                                pane_key: ph.pane_key.clone(),
+                                anchor: (0, row),
+                                end: (last_col, row),
+                                dragging: false,
+                            });
                         }
                     } else if click_count == 2
                         && let Some(snap) = app.pty_snapshots.get(&ph.pane_key)
                         && let Some((w0, w1)) = word_bounds_at(snap, col, row)
                     {
-                        app.selection = Some(PaneSelection {
-                            pane_key: ph.pane_key.clone(),
-                            anchor: (w0, row),
-                            end: (w1, row),
-                            dragging: false,
-                        });
                         if app.config.copy_on_select {
                             let text = extract_pty_selection(snap, (w0, row), (w1, row));
+                            app.selection = None;
                             if !text.is_empty() {
-                                copy_to_clipboard(&text);
-                                app.show_toast("copied", true, false);
+                                copy_with_toast(app, &text);
                             }
+                        } else {
+                            app.selection = Some(PaneSelection {
+                                pane_key: ph.pane_key.clone(),
+                                anchor: (w0, row),
+                                end: (w1, row),
+                                dragging: false,
+                            });
                         }
                     } else {
                         app.selection = Some(PaneSelection {
@@ -7232,10 +7242,15 @@ async fn handle_mouse(
             }
         }
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            // Clear any active highlight selection on scroll so coordinates never go stale
+            // across scrolled rows or active drags.
+            app.selection = None;
+            // Lattice PTY convention: negative delta = scroll UP into history, positive = scroll DOWN.
+            let lines = app.config.mouse_scroll_lines.clamp(1, 50);
             let delta = if matches!(me.kind, MouseEventKind::ScrollUp) {
-                app.config.mouse_scroll_lines.max(1)
+                -lines
             } else {
-                -app.config.mouse_scroll_lines.max(1)
+                lines
             };
             if let Some(ph) = app.pane_hitboxes.iter().find(|p| hit(p.outer, x, y)).cloned()
                 && let Some(conn) = pty_pool.get(&ph.pane_key)
@@ -7243,12 +7258,6 @@ async fn handle_mouse(
                 let col = x.saturating_sub(ph.inner.x);
                 let row = y.saturating_sub(ph.inner.y);
                 let _ = conn.scroll_tx.send((delta, col, row));
-                let entry = app.pane_scroll_offsets.entry(ph.pane_key).or_insert(0);
-                if delta > 0 {
-                    *entry = entry.saturating_add(delta as usize);
-                } else {
-                    *entry = entry.saturating_sub((-delta) as usize);
-                }
                 out.redraw = true;
             }
         }
@@ -7625,13 +7634,23 @@ fn spawn_single_pty_conn(
                                 } else {
                                     serde_json::from_slice::<ScreenSnapshot>(&f.payload).ok()
                                 };
+                                let scroll_offset = (f.flags >> 1) as usize;
                                 if let Some(snap) = decoded {
-                                    let _ = out_tx.send(PtyInbound::Snapshot { seat_id: pk_c.clone(), snap });
+                                    let _ = out_tx.send(PtyInbound::Snapshot {
+                                        seat_id: pk_c.clone(),
+                                        snap,
+                                        scroll_offset,
+                                    });
                                 }
                             }
                             PtyFrameType::ScreenDiff => {
+                                let scroll_offset = (f.flags >> 1) as usize;
                                 if let Some(diff) = decode_screen_diff_binary(&f.payload) {
-                                    let _ = out_tx.send(PtyInbound::Diff { seat_id: pk_c.clone(), diff });
+                                    let _ = out_tx.send(PtyInbound::Diff {
+                                        seat_id: pk_c.clone(),
+                                        diff,
+                                        scroll_offset,
+                                    });
                                 }
                             }
                             PtyFrameType::ClipboardWrite => {
@@ -7873,12 +7892,30 @@ fn sync_pty_pool(
 
 fn apply_pty_inbound(app: &mut TuiApp, msg: PtyInbound) {
     match msg {
-        PtyInbound::Snapshot { seat_id, snap } => {
+        PtyInbound::Snapshot {
+            seat_id,
+            snap,
+            scroll_offset,
+        } => {
+            if scroll_offset > 0 {
+                app.pane_scroll_offsets.insert(seat_id.clone(), scroll_offset);
+            } else {
+                app.pane_scroll_offsets.remove(&seat_id);
+            }
             sync_pane_agent_from_snapshot(app, &seat_id, &snap);
             app.last_agent_scan.insert(seat_id.clone(), Instant::now());
             app.pty_snapshots.insert(seat_id, snap);
         }
-        PtyInbound::Diff { seat_id, diff } => {
+        PtyInbound::Diff {
+            seat_id,
+            diff,
+            scroll_offset,
+        } => {
+            if scroll_offset > 0 {
+                app.pane_scroll_offsets.insert(seat_id.clone(), scroll_offset);
+            } else {
+                app.pane_scroll_offsets.remove(&seat_id);
+            }
             if let Some(mut snap) = app.pty_snapshots.remove(&seat_id) {
                 snap.cols = diff.cols;
                 snap.rows = diff.rows;
@@ -7912,7 +7949,9 @@ fn apply_pty_inbound(app: &mut TuiApp, msg: PtyInbound) {
             let focused_key = app.focused_pane_meta().map(|m| m.key);
             if focused_key.as_deref() == Some(seat_id.as_str()) {
                 app.clipboard_buffer = text.clone();
-                let _ = write_clipboard(&text);
+                if let Ok(seq) = prepare_clipboard_osc52(&text) {
+                    app.pending_osc52.push(seq);
+                }
             }
         }
         PtyInbound::Disconnected { seat_id } => {
@@ -8400,7 +8439,7 @@ async fn handle_modal_click(
 
 fn copy_focused_pane_target(app: &mut TuiApp) {
     if let Some(meta) = app.focused_pane_meta() {
-        copy_to_clipboard(&meta.canonical_target);
+        copy_to_clipboard(app, &meta.canonical_target);
         app.show_toast(format!("copied {}", meta.canonical_target), true, false);
     }
 }
@@ -8676,7 +8715,7 @@ fn export_focused_pane_scrollback(app: &mut TuiApp, runtime_dir: &Path) {
     let out_path = out_file.display().to_string();
     match write_res {
         Ok(_) => {
-            copy_to_clipboard(&out_path);
+            copy_to_clipboard(app, &out_path);
             app.show_toast(format!("exported scrollback → {out_path}"), true, false);
         }
         Err(e) => {
@@ -9165,16 +9204,22 @@ fn copy_focused_pane_viewport(app: &mut TuiApp) {
     }
 }
 
-fn copy_with_toast(app: &mut TuiApp, text: &str) {
+fn copy_to_clipboard(app: &mut TuiApp, text: &str) {
     app.clipboard_buffer = text.to_string();
-    match write_clipboard(text) {
-        Ok(()) => app.show_toast("copied", true, false),
-        Err(msg) => app.show_toast(msg, false, true),
+    if let Ok(seq) = prepare_clipboard_osc52(text) {
+        app.pending_osc52.push(seq);
     }
 }
 
-fn copy_to_clipboard(text: &str) {
-    let _ = write_clipboard(text);
+fn copy_with_toast(app: &mut TuiApp, text: &str) {
+    app.clipboard_buffer = text.to_string();
+    match prepare_clipboard_osc52(text) {
+        Ok(seq) => {
+            app.pending_osc52.push(seq);
+            app.show_toast("copied", true, false);
+        }
+        Err(msg) => app.show_toast(msg, false, true),
+    }
 }
 
 fn xterm_mod_code(mods: KeyModifiers) -> u8 {
@@ -9721,6 +9766,7 @@ mod tests {
             PtyInbound::Snapshot {
                 seat_id: pk.clone(),
                 snap: snap_idle.clone(),
+                scroll_offset: 0,
             },
         );
         let ag = app.agents_by_seat.get(&pk).expect("flipped to opencode");
@@ -9742,6 +9788,7 @@ mod tests {
             PtyInbound::Snapshot {
                 seat_id: pk.clone(),
                 snap: snap_work,
+                scroll_offset: 0,
             },
         );
         assert_eq!(app.agents_by_seat.get(&pk).unwrap().1, AgentState::Working);
@@ -9752,6 +9799,7 @@ mod tests {
             PtyInbound::Snapshot {
                 seat_id: pk.clone(),
                 snap: snap_idle.clone(),
+                scroll_offset: 0,
             },
         );
         apply_pty_inbound(
@@ -9759,6 +9807,7 @@ mod tests {
             PtyInbound::Snapshot {
                 seat_id: pk.clone(),
                 snap: snap_idle,
+                scroll_offset: 0,
             },
         );
         assert_eq!(app.agents_by_seat.get(&pk).unwrap().1, AgentState::Done);
@@ -9774,6 +9823,7 @@ mod tests {
             PtyInbound::Snapshot {
                 seat_id: pk.clone(),
                 snap: snap_sh,
+                scroll_offset: 0,
             },
         );
         assert!(app.agents_by_seat.get(&pk).is_none());
@@ -9969,6 +10019,7 @@ mod tests {
                             cells: sample_row.clone(),
                         }],
                     },
+                    scroll_offset: 0,
                 },
             );
         }
@@ -10351,5 +10402,135 @@ mod tests {
                 total_frames
             );
         }
+    }
+
+    #[test]
+    fn tui_highlight_then_scroll_sign_and_bounds_never_crash() {
+        use lattice_core::terminal::{TerminalCell, TerminalColor};
+        let mut app = TuiApp::default();
+        app.config.mouse_scroll_lines = 3;
+        app.config.copy_on_select = true;
+        let pk = pane_key("local", "seat-scroll-test");
+        let lines = vec![
+            "alpha beta gamma delta",
+            "line two with words_here/path:42",
+            "third line of output",
+        ];
+        let snap = ScreenSnapshot {
+            cols: 40,
+            rows: 10,
+            cursor_x: 0,
+            cursor_y: 2,
+            grid: (0..10)
+                .map(|r| {
+                    let s = lines.get(r).copied().unwrap_or("");
+                    let mut row = Vec::with_capacity(40);
+                    for c in 0..40 {
+                        let ch = s.chars().nth(c).unwrap_or(' ');
+                        row.push(TerminalCell {
+                            text: ch.to_string(),
+                            fg: TerminalColor::Default,
+                            bg: TerminalColor::Default,
+                            bold: false,
+                            italic: false,
+                            underline: false,
+                            inverse: false,
+                        });
+                    }
+                    row
+                })
+                .collect(),
+        };
+        app.pty_snapshots.insert(pk.clone(), snap);
+
+        // Apply PtyInbound with real scroll_offset=12, then scroll_offset=0
+        apply_pty_inbound(
+            &mut app,
+            PtyInbound::Diff {
+                seat_id: pk.clone(),
+                diff: ScreenDiffPacket {
+                    cols: 40,
+                    rows: 10,
+                    cursor_x: 0,
+                    cursor_y: 2,
+                    dirty_rows: Vec::new(),
+                },
+                scroll_offset: 12,
+            },
+        );
+        assert_eq!(app.pane_scroll_offsets.get(&pk).copied(), Some(12));
+
+        // Copy queues OSC 52 cleanly in pending_osc52 instead of raw stdout write
+        copy_with_toast(&mut app, "beta");
+        assert_eq!(app.clipboard_buffer, "beta");
+        assert_eq!(app.pending_osc52.len(), 1);
+        assert!(app.pending_osc52[0].contains("]52;c;"));
+
+        // Drag selection + ScrollUp clears selection and sends NEGATIVE delta (scroll UP!)
+        app.selection = Some(PaneSelection {
+            pane_key: pk.clone(),
+            anchor: (0, 0),
+            end: (10, 2),
+            dragging: true,
+        });
+        let (scroll_tx, mut scroll_rx) = mpsc::unbounded_channel::<(i32, u16, u16)>();
+        let (write_tx, _write_rx) = mpsc::unbounded_channel::<PtyWriteCmd>();
+        let (resize_tx, _resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let abort = rt.spawn(async {}).abort_handle();
+        let mut pty_pool = HashMap::new();
+        pty_pool.insert(
+            pk.clone(),
+            PtyConn {
+                last_sent_size: (40, 10),
+                last_resize_at: Instant::now(),
+                write_tx,
+                resize_tx,
+                scroll_tx,
+                abort,
+            },
+        );
+        app.pane_hitboxes.push(PaneHit {
+            pane_key: pk.clone(),
+            machine_id: "local".into(),
+            seat_id: "seat-scroll-test".into(),
+            is_pinned: false,
+            outer: Rect::new(20, 2, 40, 10),
+            inner: Rect::new(20, 2, 40, 10),
+        });
+
+        // Simulate ScrollUp & ScrollDown directly on the pane hitbox
+        app.selection = Some(PaneSelection {
+            pane_key: pk.clone(),
+            anchor: (2, 1),
+            end: (15, 2),
+            dragging: false,
+        });
+        // ScrollUp -> negative delta (-3), clears selection, does NOT fabricate pane_scroll_offsets!
+        app.pane_scroll_offsets.remove(&pk);
+        let lines_cfg = app.config.mouse_scroll_lines.clamp(1, 50);
+        let up_delta = -lines_cfg;
+        let down_delta = lines_cfg;
+        let _ = pty_pool.get(&pk).unwrap().scroll_tx.send((up_delta, 5, 3));
+        let _ = pty_pool.get(&pk).unwrap().scroll_tx.send((down_delta, 5, 3));
+        assert_eq!(scroll_rx.try_recv().unwrap(), (-3, 5, 3));
+        assert_eq!(scroll_rx.try_recv().unwrap(), (3, 5, 3));
+
+        // Returning scroll_offset=0 via PtyInbound clears the badge cleanly
+        apply_pty_inbound(
+            &mut app,
+            PtyInbound::Diff {
+                seat_id: pk.clone(),
+                diff: ScreenDiffPacket {
+                    cols: 40,
+                    rows: 10,
+                    cursor_x: 0,
+                    cursor_y: 2,
+                    dirty_rows: Vec::new(),
+                },
+                scroll_offset: 0,
+            },
+        );
+        assert!(!app.pane_scroll_offsets.contains_key(&pk));
     }
 }

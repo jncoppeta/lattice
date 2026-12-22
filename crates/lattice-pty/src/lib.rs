@@ -430,9 +430,15 @@ impl AlacrittyEmulator {
             self.term.scroll_display(AlacScroll::Top);
         } else {
             // alacritty Scroll::Delta: positive = scroll up into history
-            self.term.scroll_display(AlacScroll::Delta(-delta));
+            // Lattice convention: delta < 0 = scroll up into history, delta > 0 = scroll down
+            self.term.scroll_display(AlacScroll::Delta(delta.saturating_neg()));
         }
         ScrollOutcome::ScrolledViewport
+    }
+
+    pub fn display_offset(&self) -> usize {
+        let grid = self.term.grid();
+        grid.display_offset().min(grid.history_size())
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -445,12 +451,16 @@ impl AlacrittyEmulator {
 
     fn read_grid_line(&self, line_idx: i32) -> (Vec<TerminalCell>, bool) {
         let grid = self.term.grid();
+        let min_line = -(grid.history_size() as i32);
+        let max_line = (grid.screen_lines() as i32).saturating_sub(1).max(0);
+        let safe_line = line_idx.clamp(min_line, max_line);
+        let max_cols = (self.cols as usize).min(grid.columns());
         let mut cells = Vec::with_capacity(self.cols as usize);
         let mut wrapped = false;
-        for col in 0..self.cols as usize {
-            let cell = &grid[Point::new(Line(line_idx), Column(col))];
+        for col in 0..max_cols {
+            let cell = &grid[Point::new(Line(safe_line), Column(col))];
             let flags = cell.flags;
-            if col + 1 == self.cols as usize && flags.contains(AlacFlags::WRAPLINE) {
+            if col + 1 == max_cols && flags.contains(AlacFlags::WRAPLINE) {
                 wrapped = true;
             }
             let mut text = String::new();
@@ -526,7 +536,8 @@ impl AlacrittyEmulator {
     }
 
     fn read_row(&self, row: usize) -> Vec<TerminalCell> {
-        self.read_grid_line(row as i32).0
+        let off = self.display_offset() as i32;
+        self.read_grid_line((row as i32).saturating_sub(off)).0
     }
 }
 
@@ -983,6 +994,7 @@ struct SeatPtyInner {
     scrolled_up: AtomicBool,
     last_output_epoch_ms: AtomicI64,
     osc7501_state: Mutex<Option<String>>,
+    program: String,
     events: broadcast::Sender<PtyEvent>,
     pid: Mutex<Option<u32>>,
 }
@@ -1087,6 +1099,7 @@ impl PtyManager {
                     scrolled_up: AtomicBool::new(false),
                     last_output_epoch_ms: AtomicI64::new(now_epoch_ms()),
                     osc7501_state: Mutex::new(None),
+                    program: String::new(),
                     events: tx,
                     pid: Mutex::new(None),
                 })
@@ -1275,6 +1288,7 @@ impl PtyManager {
             scrolled_up: AtomicBool::new(false),
             last_output_epoch_ms: AtomicI64::new(now_epoch_ms()),
             osc7501_state: Mutex::new(None),
+            program: spec.program.clone(),
             events: tx,
             pid: Mutex::new(pid),
         });
@@ -1503,11 +1517,14 @@ impl PtyManager {
         };
         match outcome {
             ScrollOutcome::ScrolledViewport => {
-                if delta == i32::MAX {
-                    inner.scrolled_up.store(false, Ordering::Release);
-                } else if delta < 0 {
-                    inner.scrolled_up.store(true, Ordering::Release);
-                }
+                let off = inner
+                    .emulator
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|emu| emu.display_offset())
+                    .unwrap_or(0);
+                inner.scrolled_up.store(off > 0, Ordering::Release);
                 Ok(true)
             }
             ScrollOutcome::ForwardMouseWheel => {
@@ -1538,6 +1555,46 @@ impl PtyManager {
             }
             ScrollOutcome::NoOp => Ok(false),
         }
+    }
+
+    pub fn display_offset(&self, seat_id: &str) -> usize {
+        let inner = self.seats.lock().unwrap().get(seat_id).cloned();
+        let Some(inner) = inner else {
+            return 0;
+        };
+        inner
+            .emulator
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|emu| emu.display_offset())
+            .unwrap_or(0)
+    }
+
+    pub fn is_coding_agent_program(&self, seat_id: &str) -> bool {
+        let inner = self.seats.lock().unwrap().get(seat_id).cloned();
+        let Some(inner) = inner else {
+            return false;
+        };
+        let bin = std::path::Path::new(&inner.program)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&inner.program)
+            .trim()
+            .to_ascii_lowercase();
+        matches!(
+            bin.as_str(),
+            "opencode"
+                | "claude"
+                | "codex"
+                | "agy"
+                | "gemini"
+                | "aider"
+                | "amp"
+                | "grok"
+                | "cursor-agent"
+                | "pi"
+        )
     }
 
     pub fn resize(&self, seat_id: &str, cols: u16, rows: u16) -> Result<(), PtyError> {
@@ -2253,10 +2310,11 @@ where
         .collect();
     let mut last_cursor = (snap.cursor_x, snap.cursor_y);
     let mut last_dims = (snap.cols, snap.rows);
+    let mut last_scroll_off = pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16;
 
     let init_snap = PtyFrame {
         frame_type: PtyFrameType::ScreenSnapshot,
-        flags: 1, // bit 0 = compact binary encoding
+        flags: 1 | (last_scroll_off << 1), // bit 0 = compact binary encoding; bits 1..15 = display_offset
         stream_id: 1,
         payload: encode_screen_snapshot_binary(&snap),
     };
@@ -2315,15 +2373,19 @@ where
     };
 
     let emit_diff_or_snap = |snap: &ScreenSnapshot,
+                             scroll_off: u16,
                              last_rows: &mut Vec<Vec<u8>>,
                              last_cur: &mut (u16, u16),
-                             last_d: &mut (u16, u16)|
+                             last_d: &mut (u16, u16),
+                             last_scroll: &mut u16|
      -> Option<PtyFrame> {
         let dims = (snap.cols, snap.rows);
         let cur = (snap.cursor_x, snap.cursor_y);
+        let frame_flags = 1 | ((scroll_off.min(0x7fff)) << 1);
         if dims != *last_d || snap.grid.len() != last_rows.len() {
             *last_d = dims;
             *last_cur = cur;
+            *last_scroll = scroll_off;
             *last_rows = snap
                 .grid
                 .iter()
@@ -2335,7 +2397,7 @@ where
                 .collect();
             return Some(PtyFrame {
                 frame_type: PtyFrameType::ScreenSnapshot,
-                flags: 1,
+                flags: frame_flags,
                 stream_id: 1,
                 payload: encode_screen_snapshot_binary(snap),
             });
@@ -2352,13 +2414,14 @@ where
                 changed.push((idx as u16, row_scratch.clone()));
             }
         }
-        if changed.is_empty() && cur == *last_cur {
+        if changed.is_empty() && cur == *last_cur && scroll_off == *last_scroll {
             return None;
         }
         *last_cur = cur;
+        *last_scroll = scroll_off;
         Some(PtyFrame {
             frame_type: PtyFrameType::ScreenDiff,
-            flags: 1,
+            flags: frame_flags,
             stream_id: 1,
             payload: encode_screen_diff_binary(snap.cols, snap.rows, snap.cursor_x, snap.cursor_y, &changed),
         })
@@ -2371,6 +2434,7 @@ where
                 match inbound {
                     Ok(frame) => match frame.frame_type {
                         PtyFrameType::PtyInput => {
+                            let was_scrolled = last_scroll_off > 0;
                             if pty_manager.write_input(&attach.seat_id, &frame.payload).is_err()
                                 && !matches!(pty_manager.snapshot(&attach.seat_id), Ok((_, true)))
                             {
@@ -2384,10 +2448,45 @@ where
                                 let _ = writer.flush().await;
                                 break;
                             }
+                            if was_scrolled
+                                && !raw_mode
+                                && let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
+                                && let Some(f) = emit_diff_or_snap(
+                                    &s,
+                                    pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16,
+                                    &mut last_rows_bin,
+                                    &mut last_cursor,
+                                    &mut last_dims,
+                                    &mut last_scroll_off,
+                                )
+                            {
+                                writer.write_all(&f.encode()?).await?;
+                                writer.flush().await?;
+                                last_flush = std::time::Instant::now();
+                                dirty = false;
+                            }
                         }
                         PtyFrameType::PtyPaste => {
+                            let was_scrolled = last_scroll_off > 0;
                             if let Ok(text) = std::str::from_utf8(&frame.payload) {
                                 let _ = pty_manager.write_paste(&attach.seat_id, text);
+                            }
+                            if was_scrolled
+                                && !raw_mode
+                                && let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
+                                && let Some(f) = emit_diff_or_snap(
+                                    &s,
+                                    pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16,
+                                    &mut last_rows_bin,
+                                    &mut last_cursor,
+                                    &mut last_dims,
+                                    &mut last_scroll_off,
+                                )
+                            {
+                                writer.write_all(&f.encode()?).await?;
+                                writer.flush().await?;
+                                last_flush = std::time::Instant::now();
+                                dirty = false;
                             }
                         }
                         PtyFrameType::PtyResize if frame.payload.len() == 4 => {
@@ -2395,7 +2494,14 @@ where
                             let rows = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
                             let _ = pty_manager.resize(&attach.seat_id, cols, rows);
                             if !raw_mode && let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
-                                && let Some(f) = emit_diff_or_snap(&s, &mut last_rows_bin, &mut last_cursor, &mut last_dims)
+                                && let Some(f) = emit_diff_or_snap(
+                                    &s,
+                                    pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16,
+                                    &mut last_rows_bin,
+                                    &mut last_cursor,
+                                    &mut last_dims,
+                                    &mut last_scroll_off,
+                                )
                             {
                                 writer.write_all(&f.encode()?).await?;
                                 writer.flush().await?;
@@ -2419,9 +2525,11 @@ where
                                 && let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
                                 && let Some(f) = emit_diff_or_snap(
                                     &s,
+                                    pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16,
                                     &mut last_rows_bin,
                                     &mut last_cursor,
                                     &mut last_dims,
+                                    &mut last_scroll_off,
                                 )
                             {
                                 writer.write_all(&f.encode()?).await?;
@@ -2520,7 +2628,14 @@ where
                                     && last_flush.elapsed() >= std::time::Duration::from_millis(8))
                             {
                                 if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
-                                    && let Some(f) = emit_diff_or_snap(&s, &mut last_rows_bin, &mut last_cursor, &mut last_dims)
+                                    && let Some(f) = emit_diff_or_snap(
+                                        &s,
+                                        pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16,
+                                        &mut last_rows_bin,
+                                        &mut last_cursor,
+                                        &mut last_dims,
+                                        &mut last_scroll_off,
+                                    )
                                 {
                                     writer.write_all(&f.encode()?).await?;
                                     writer.flush().await?;
@@ -2557,7 +2672,14 @@ where
                     }
                     Ok(PtyEvent::Exited(code)) => {
                         if !raw_mode && dirty && let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
-                            && let Some(f) = emit_diff_or_snap(&s, &mut last_rows_bin, &mut last_cursor, &mut last_dims)
+                            && let Some(f) = emit_diff_or_snap(
+                                &s,
+                                pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16,
+                                &mut last_rows_bin,
+                                &mut last_cursor,
+                                &mut last_dims,
+                                &mut last_scroll_off,
+                            )
                         {
                             let _ = writer.write_all(&f.encode()?).await;
                         }
@@ -2584,7 +2706,14 @@ where
                 sync_active = false;
                 dirty = false;
                 if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
-                    && let Some(f) = emit_diff_or_snap(&s, &mut last_rows_bin, &mut last_cursor, &mut last_dims)
+                    && let Some(f) = emit_diff_or_snap(
+                        &s,
+                        pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16,
+                        &mut last_rows_bin,
+                        &mut last_cursor,
+                        &mut last_dims,
+                        &mut last_scroll_off,
+                    )
                 {
                     writer.write_all(&f.encode()?).await?;
                     writer.flush().await?;
@@ -3280,5 +3409,63 @@ mod tests {
             "SECURITY FAILURE: sandboxed PTY read host secret: {text}"
         );
         assert!(text.contains("READ_DENIED"));
+    }
+
+    #[test]
+    fn alacritty_scrollback_displays_history_and_snaps_to_bottom() {
+        let mut emu = AlacrittyEmulator::new(80, 12);
+        let mut big = String::new();
+        for i in 1..=60 {
+            big.push_str(&format!("HIST_LINE_{i:02}\r\n"));
+        }
+        emu.feed(big.as_bytes());
+        assert_eq!(emu.display_offset(), 0);
+        let bottom_txt: String = emu
+            .snapshot()
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(bottom_txt.contains("HIST_LINE_60"), "bottom={bottom_txt}");
+        assert!(!bottom_txt.contains("HIST_LINE_05"), "bottom={bottom_txt}");
+
+        // Negative delta = scroll UP into history (Lattice convention)
+        assert_eq!(emu.scroll_or_route(-35), ScrollOutcome::ScrolledViewport);
+        assert!(emu.display_offset() >= 30, "display_offset={}", emu.display_offset());
+        let up_txt: String = emu
+            .snapshot()
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(
+            up_txt.contains("HIST_LINE_20") || up_txt.contains("HIST_LINE_25"),
+            "expected history lines after scroll_or_route(-35), got: {up_txt}"
+        );
+        assert!(
+            !up_txt.contains("HIST_LINE_60"),
+            "still stuck at bottom after scrolling up: {up_txt}"
+        );
+
+        // Extreme i32::MIN (top) must never panic or overflow
+        assert_eq!(emu.scroll_or_route(i32::MIN), ScrollOutcome::ScrolledViewport);
+        let top_txt: String = emu
+            .snapshot()
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(top_txt.contains("HIST_LINE_01"), "top={top_txt}");
+
+        // Positive delta = scroll DOWN toward live bottom
+        assert_eq!(emu.scroll_or_route(i32::MAX), ScrollOutcome::ScrolledViewport);
+        assert_eq!(emu.display_offset(), 0);
+        let back_txt: String = emu
+            .snapshot()
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(back_txt.contains("HIST_LINE_60"), "back={back_txt}");
     }
 }

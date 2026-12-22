@@ -4515,9 +4515,12 @@ enum MsgAction {
         /// Store strictly in the structured mailbox without raw PTY text injection
         #[arg(long)]
         mailbox_only: bool,
-        /// Wake an idle interactive recipient if it is not currently waiting on its mailbox
+        /// Wake an idle interactive recipient if it is not currently waiting on its mailbox (default: true unless --no-wake or --no-reply-needed)
         #[arg(long)]
         wake: bool,
+        /// Do not send an idle wake nudge to the recipient PTY (queue silently in mailbox only)
+        #[arg(long)]
+        no_wake: bool,
         /// Mark as closing FYI/acknowledgement so recipient hooks do not force a courtesy reply
         #[arg(long)]
         no_reply_needed: bool,
@@ -15129,6 +15132,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     no_wait_idle,
                     mailbox_only,
                     wake,
+                    no_wake,
                     no_reply_needed,
                 } => {
                     let eff_from = from.or_else(|| {
@@ -15174,7 +15178,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                             "ttl_ms": ttl_ms,
                             "require_idle": !no_wait_idle,
                             "no_pty_inject": mailbox_only,
-                            "wake_agent": wake,
+                            "wake_agent": if no_wake { false } else if wake { true } else { !no_reply_needed },
                             "no_reply_needed": no_reply_needed,
                         }),
                     )

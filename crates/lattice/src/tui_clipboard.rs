@@ -179,18 +179,31 @@ pub fn format_osc52_write(text: &str, in_tmux: bool) -> Result<String, &'static 
 ///    mosh, Ghostty, Kitty, WezTerm, iTerm2, Windows Terminal, and Electron/Ovis.
 /// 2. Mirrors asynchronously in a detached thread to native OS clipboard when a local
 ///    GUI display is reachable (never blocks the TUI event loop on xclip!).
+#[allow(dead_code)]
 pub fn write_clipboard(text: &str) -> Result<(), &'static str> {
     let seq = format_osc52_write(text, is_in_tmux())?;
     let _ = io::stdout().write_all(seq.as_bytes());
     let _ = io::stdout().flush();
 
+    mirror_clipboard_native_async(text);
+    Ok(())
+}
+
+/// Format an OSC 52 sequence (without touching stdout directly) AND mirror asynchronously
+/// to the local native OS clipboard when a GUI display is reachable.
+pub fn prepare_clipboard_osc52(text: &str) -> Result<String, &'static str> {
+    let seq = format_osc52_write(text, is_in_tmux())?;
+    mirror_clipboard_native_async(text);
+    Ok(seq)
+}
+
+pub fn mirror_clipboard_native_async(text: &str) {
     if has_local_gui_display() {
         let owned = text.to_string();
         std::thread::spawn(move || {
             mirror_to_native_os_clipboard(&owned);
         });
     }
-    Ok(())
 }
 
 fn mirror_to_native_os_clipboard(text: &str) {

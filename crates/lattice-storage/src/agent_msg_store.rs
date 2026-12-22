@@ -72,7 +72,9 @@ fn inbox_val_for_msg(msg: &QueuedAgentMessage, default_machine_id: &str) -> Vec<
             .get("_delivery_mode")
             .and_then(|v| v.as_str())
             .is_some_and(|m| m.eq_ignore_ascii_case("mailbox"));
-        if is_local_machine && is_mailbox_only {
+        // Keep `wake_agent == true` mailbox messages in `P:` so the delivery pump wakes idle
+        // agents promptly; once nudged, `mark_message_wake_nudged` demotes ONLY the index to `L:`.
+        if is_local_machine && is_mailbox_only && !msg.wake_agent {
             b'L'
         } else {
             b'P'
@@ -866,6 +868,30 @@ pub fn get_agent_message(
         )));
     };
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Demotes a `"pending"` message's inbox index tag from pumpable (`P:`) to local-mailbox (`L:`)
+/// after an idle-agent wake nudge has been emitted. Leaves `msg.status == "pending"` intact so
+/// `check_inbox()` / `msg.inbox` still reads and acks the full lossless message, while preventing
+/// the background delivery pump from re-nudging the same message on subsequent ticks.
+pub fn mark_message_wake_nudged(
+    db: &Database,
+    ks_msgs: &Keyspace,
+    ks_inbox: &Keyspace,
+    msg_id: &str,
+) -> Result<(), StorageError> {
+    let msg = get_agent_message(ks_msgs, msg_id)?;
+    if msg.status != "pending" {
+        return Ok(());
+    }
+    let mut val = Vec::with_capacity(msg.msg_id.len() + 2);
+    val.push(b'L');
+    val.push(b':');
+    val.extend_from_slice(msg.msg_id.as_bytes());
+    let mut batch = db.batch();
+    batch.insert(ks_inbox, inbox_key(&msg.to_target_slug, &msg.msg_id), val);
+    batch.commit()?;
+    Ok(())
 }
 
 /// Marks a `"pending"` message as `"delivered"` with a delivery visibility lease (`lease_ms`).

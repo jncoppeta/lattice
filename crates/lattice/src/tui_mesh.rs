@@ -1084,6 +1084,7 @@ pub fn spawn_remote_pane_worker(
                                            tx: &mpsc::UnboundedSender<PtyInbound>,
                                            k: &str|
                      -> bool {
+                        let scroll_offset = emu.display_offset();
                         if !*sent_snap {
                             let snap = emu.snapshot();
                             *prev_cursor = (snap.cursor_x, snap.cursor_y);
@@ -1092,6 +1093,7 @@ pub fn spawn_remote_pane_worker(
                                 .send(PtyInbound::Snapshot {
                                     seat_id: k.to_string(),
                                     snap,
+                                    scroll_offset,
                                 })
                                 .is_ok();
                         }
@@ -1110,6 +1112,7 @@ pub fn spawn_remote_pane_worker(
                                 cursor_y: cur.1,
                                 dirty_rows,
                             },
+                            scroll_offset,
                         })
                         .is_ok()
                     };
@@ -1131,7 +1134,14 @@ pub fn spawn_remote_pane_worker(
                                 while let Ok(more) = input_rx.try_recv() {
                                     buf.extend_from_slice(&more);
                                 }
+                                let was_scrolled = emu.display_offset() > 0;
                                 emu.scroll_to_bottom();
+                                if was_scrolled {
+                                    sent_initial_snap = false;
+                                    if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                        return;
+                                    }
+                                }
                                 let send_res = match String::from_utf8(buf) {
                                     Ok(txt) => {
                                         let payload = json!({ "type": "input", "data": txt }).to_string();
@@ -1184,7 +1194,8 @@ pub fn spawn_remote_pane_worker(
                                     }
                                     ScrollOutcome::ForwardMouseWheel => {
                                         let steps = total_delta.unsigned_abs().clamp(1, 5);
-                                        let btn = if total_delta > 0 { 64 } else { 65 };
+                                        // Lattice PTY convention: delta < 0 = ScrollUp (button 64), delta > 0 = ScrollDown (button 65).
+                                        let btn = if total_delta < 0 { 64 } else { 65 };
                                         let cx = last_pos.0.saturating_add(1);
                                         let cy = last_pos.1.saturating_add(1);
                                         let seq = format!("\x1b[<{btn};{cx};{cy}M").repeat(steps as usize);
@@ -1195,7 +1206,7 @@ pub fn spawn_remote_pane_worker(
                                     }
                                     ScrollOutcome::ForwardAltArrows => {
                                         let steps = total_delta.unsigned_abs().clamp(1, 5);
-                                        let seq = if total_delta > 0 { "\x1b[A" } else { "\x1b[B" }.repeat(steps as usize);
+                                        let seq = if total_delta < 0 { "\x1b[A" } else { "\x1b[B" }.repeat(steps as usize);
                                         let payload = json!({ "type": "input", "data": seq }).to_string();
                                         if ws_write_client_frame(&mut ws_w, 0x1, payload.as_bytes()).await.is_err() {
                                             break;
@@ -1434,6 +1445,7 @@ pub fn spawn_remote_pane_worker(
                             .send(PtyInbound::Snapshot {
                                 seat_id: key.clone(),
                                 snap,
+                                scroll_offset: 0,
                             })
                             .is_err()
                         {

@@ -48,7 +48,7 @@ const DEFAULT_ADAPTER_POLL_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_FILE_WATCH_INTERVAL_MS: u64 = 2_000;
 const DEFAULT_AGENT_WATCH_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_IDLE_GRACE_MS: u64 = 3_000;
-const DEFAULT_MSG_IDLE_GRACE_MS: u64 = 1_000;
+const DEFAULT_MSG_IDLE_GRACE_MS: u64 = 600;
 const DEFAULT_HEADLESS_AGENT_TIMEOUT_MS: u64 = 300_000;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const MSG_PUMP_INTERVAL: Duration = Duration::from_secs(1);
@@ -3958,22 +3958,6 @@ async fn run_agent_watch_worker(
 
 // ── 9. Background Services: Durable Message Delivery, Outbox Drain, Maintenance ─
 
-fn is_control_seat_prefix(prefix: &str) -> bool {
-    matches!(
-        prefix.trim().to_ascii_lowercase().as_str(),
-        "orchestrator"
-            | "loop"
-            | "watch"
-            | "control"
-            | "cli"
-            | "web"
-            | "daemon"
-            | "system"
-            | "admin"
-            | "mesh"
-    )
-}
-
 fn resolve_adapter_seat_run_id(st: &Storage, seat_id: &str) -> Option<String> {
     let trimmed = seat_id.trim();
     if trimmed.is_empty() {
@@ -3996,8 +3980,7 @@ fn resolve_adapter_seat_run_id(st: &Storage, seat_id: &str) -> Option<String> {
         return resolve_adapter_seat_run_id(st, owner);
     }
     if let Some((prefix, _rest)) = trimmed.split_once(':')
-        && !prefix.is_empty()
-        && !is_control_seat_prefix(prefix)
+        && prefix.starts_with("run_")
     {
         return Some(prefix.to_string());
     }
@@ -4090,10 +4073,31 @@ async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize 
         if !ctx.pty.is_alive(&msg.to_target) {
             continue;
         }
+
+        let mailbox_only = msg
+            .payload
+            .get("_delivery_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.eq_ignore_ascii_case("mailbox"))
+            || ctx.mailbox_hub.is_native_consumer(&msg.to_target);
+        let target_is_agent = ctx.mailbox_hub.is_native_consumer(&msg.to_target)
+            || ctx.mailbox_hub.is_mcp_online(&msg.to_target).is_some()
+            || ctx.pty.osc7501_state(&msg.to_target).is_some()
+            || ctx.pty.is_coding_agent_program(&msg.to_target)
+            || ctx
+                .store
+                .lock()
+                .ok()
+                .and_then(|st| st.get_seat(&msg.to_target).ok())
+                .is_some();
+
         // Mesh RBAC & cross-run adapter isolation:
         // 1. Remotely-originated messages MUST NOT inject into live local PTYs when
-        //    `panes_input=off`, AND MUST NOT blindly execute raw shell commands when the
-        //    target PTY has not enabled DECSET 2004 bracketed paste.
+        //    `panes_input=off`. For raw PTY injection (non-mailbox), ALSO require
+        //    DECSET 2004 bracketed paste so raw shells cannot execute injected commands.
+        //    For structured mailbox wake nudges (`mailbox_only && wake_agent`), allow
+        //    waking verified agent seats (MCP/OSC7501/seat or bracketed paste) with the
+        //    fixed single-line ASCII check_inbox() prompt.
         // 2. Adapter-originated messages targeting a different run (or non-run seat like
         //    orchestrator/user shell) MUST NEVER inject keystrokes into the target PTY
         //    (leave safely in the recipient's durable inbox instead).
@@ -4105,7 +4109,12 @@ async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize 
                 .and_then(|st| st.get_mesh_policy().ok())
                 .map(|p| p.panes_input)
                 .unwrap_or(false);
-            if !allow_remote_pty_input || !ctx.pty.bracketed_paste_enabled(&msg.to_target) {
+            let safe_remote_pty = if mailbox_only && msg.wake_agent {
+                target_is_agent || ctx.pty.bracketed_paste_enabled(&msg.to_target)
+            } else {
+                ctx.pty.bracketed_paste_enabled(&msg.to_target)
+            };
+            if !allow_remote_pty_input || !safe_remote_pty {
                 continue;
             }
         }
@@ -4123,20 +4132,18 @@ async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize 
         // OR the recipient seat is an active MCP/hook consumer (`is_native_consumer`), NEVER dump the
         // raw payload into the PTY!
         // - If a `msg.wait` waiter is parked: already woken in <100 µs via `SeatMailboxHub::notify_seat`.
-        // - Otherwise, if `wake_agent == true` and the TUI is sitting idle (NOT blocked on approval),
-        //   emit ONLY a short 1-line ASCII wake nudge and leave the message UN-ACKED in Fjall so
-        //   `check_inbox()` retrieves the full lossless multiline/JSON payload.
-        let mailbox_only = msg
-            .payload
-            .get("_delivery_mode")
-            .and_then(|v| v.as_str())
-            .is_some_and(|m| m.eq_ignore_ascii_case("mailbox"))
-            || ctx.mailbox_hub.is_native_consumer(&msg.to_target);
+        // - Otherwise, if `wake_agent == true`, target is a coding agent (not a plain shell), and
+        //   the TUI is sitting idle (NOT blocked on approval), emit ONLY a short 1-line ASCII wake
+        //   nudge, demote the inbox index to `L:` so it isn't re-nudged repeatedly, and leave the
+        //   message `pending` (UN-ACKED) in Fjall so `check_inbox()` retrieves the full lossless payload.
         if mailbox_only {
             if ctx.mailbox_hub.has_active_waiter(&msg.to_target) {
+                if let Ok(mut st) = ctx.store.lock() {
+                    let _ = st.mark_agent_message_wake_nudged(&msg.msg_id);
+                }
                 continue;
             }
-            if msg.wake_agent {
+            if msg.wake_agent && target_is_agent {
                 let grace_ms = msg
                     .payload
                     .get("idle_grace_ms")
@@ -4151,7 +4158,15 @@ async fn deliver_pending_agent_messages_once(ctx: &LoopRuntimeContext) -> usize 
                         "[Team message from {from_clean} ({})] Call check_inbox() to read and reply.",
                         msg.msg_id
                     );
-                    let _ = deliver_sanitized_to_pty(&ctx.pty, &msg.to_target, &nudge).await;
+                    if deliver_sanitized_to_pty(&ctx.pty, &msg.to_target, &nudge)
+                        .await
+                        .is_ok()
+                    {
+                        if let Ok(mut st) = ctx.store.lock() {
+                            let _ = st.mark_agent_message_wake_nudged(&msg.msg_id);
+                        }
+                        delivered_count += 1;
+                    }
                 }
             }
             continue;
@@ -5997,5 +6012,162 @@ mod tests {
             "expected fan-out limit block, got: {}",
             fan_err.message()
         );
+    }
+
+    #[tokio::test]
+    async fn mailbox_wake_agent_nudges_idle_mcp_agent_once_and_preserves_pending_inbox() {
+        let (_tmp, ctx) = make_test_ctx();
+        let agent_seat = "pane-opencode-idle";
+        let shell_seat = "pane-plain-bash";
+
+        // Spawn real lightweight PTYs (`cat` echoes input back to the emulator!)
+        let tmp_cwd = tempfile::tempdir().unwrap();
+        ctx.pty
+            .spawn(lattice_pty::PtySpawnSpec {
+                seat_id: agent_seat.to_string(),
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "cat".to_string()],
+                cwd: tmp_cwd.path().to_path_buf(),
+                cols: 120,
+                rows: 24,
+                env: std::collections::HashMap::new(),
+                env_remove: Vec::new(),
+                sandbox: None,
+            })
+            .unwrap();
+        ctx.pty
+            .spawn(lattice_pty::PtySpawnSpec {
+                seat_id: shell_seat.to_string(),
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "cat".to_string()],
+                cwd: tmp_cwd.path().to_path_buf(),
+                cols: 120,
+                rows: 24,
+                env: std::collections::HashMap::new(),
+                env_remove: Vec::new(),
+                sandbox: None,
+            })
+            .unwrap();
+
+        // Register agent_seat as an active MCP consumer (like OpenCode connected to `team` MCP)
+        let _mcp_guard = ctx.mailbox_hub.register_mcp_session(agent_seat);
+
+        // Allow remote mesh panes_input=true for testing remote-origin wakeup too
+        {
+            let st = ctx.store.lock().unwrap();
+            let mut pol = st.get_mesh_policy().unwrap();
+            pol.panes_input = true;
+            st.set_mesh_policy(&pol).unwrap();
+        }
+
+        // Wait past idle_grace_ms (80ms)
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 1. Enqueue a remote-origin mailbox_only message with wake_agent=true to idle MCP agent
+        let (msg_agent, _) = ctx
+            .store
+            .lock()
+            .unwrap()
+            .enqueue_agent_message_with_origin(
+                &AgentMessageEnqueueInput {
+                    from_seat: "ai-server:controller".into(),
+                    to_target: agent_seat.into(),
+                    wake_agent: true,
+                    text: "Build the todo app with 2 seat agents".into(),
+                    payload: json!({
+                        "_delivery_mode": "mailbox",
+                        "idle_grace_ms": 80,
+                    }),
+                    ..Default::default()
+                },
+                false,
+                true,
+            )
+            .unwrap();
+
+        // 2. Enqueue a mailbox_only message with wake_agent=true to a plain non-agent shell
+        let (msg_shell, _) = ctx
+            .store
+            .lock()
+            .unwrap()
+            .enqueue_agent_message(
+                &AgentMessageEnqueueInput {
+                    from_seat: "ai-server:controller".into(),
+                    to_target: shell_seat.into(),
+                    wake_agent: true,
+                    text: "Should NOT type into plain bash".into(),
+                    payload: json!({
+                        "_delivery_mode": "mailbox",
+                        "idle_grace_ms": 80,
+                    }),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+
+        // Pump tick 1: wakes idle MCP agent, leaves plain shell untouched!
+        let nudged = deliver_pending_agent_messages_once(&ctx).await;
+        assert_eq!(nudged, 1, "expected exactly 1 idle MCP agent wake nudge");
+
+        // Wait briefly for `cat` PTY echo
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (snap_agent, _) = ctx.pty.snapshot(agent_seat).unwrap();
+        let agent_screen: String = snap_agent
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(
+            agent_screen.contains("Call check_inbox() to read and reply."),
+            "idle MCP agent PTY did not receive wake nudge! screen={agent_screen:?}"
+        );
+        assert!(
+            agent_screen.contains(&msg_agent.msg_id),
+            "wake nudge missing msg_id! screen={agent_screen:?}"
+        );
+
+        // Plain non-agent shell must NOT have received any injected wake text!
+        let (snap_shell, _) = ctx.pty.snapshot(shell_seat).unwrap();
+        let shell_screen: String = snap_shell
+            .grid
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(
+            !shell_screen.contains("check_inbox"),
+            "plain shell MUST NOT receive wake nudge! screen={shell_screen:?}"
+        );
+
+        // Full structured message MUST remain pending in inbox for check_inbox()!
+        let inbox = ctx
+            .store
+            .lock()
+            .unwrap()
+            .list_agent_inbox_messages(agent_seat, Some("pending"), 20)
+            .unwrap();
+        assert!(
+            inbox.iter().any(|m| m.msg_id == msg_agent.msg_id
+                && m.text == "Build the todo app with 2 seat agents"),
+            "original lossless message must stay pending in inbox for check_inbox()"
+        );
+
+        // Pump tick 2: MUST NOT re-nudge the already-nudged message (demoted to L:)
+        let nudged_again = deliver_pending_agent_messages_once(&ctx).await;
+        assert_eq!(nudged_again, 0, "already-nudged message must not re-nudge on next tick");
+
+        // Ensure shell message is still safely pending in inbox
+        assert_eq!(
+            ctx.store
+                .lock()
+                .unwrap()
+                .get_agent_message(&msg_shell.msg_id)
+                .unwrap()
+                .status,
+            "pending"
+        );
+
+        let _ = ctx.pty.kill(agent_seat);
+        let _ = ctx.pty.kill(shell_seat);
     }
 }

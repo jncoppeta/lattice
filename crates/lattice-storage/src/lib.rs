@@ -5239,6 +5239,15 @@ impl Storage {
         agent_msg_store::get_agent_message(&self.agent_messages, msg_id)
     }
 
+    pub fn mark_agent_message_wake_nudged(&mut self, msg_id: &str) -> Result<(), StorageError> {
+        agent_msg_store::mark_message_wake_nudged(
+            &self.db,
+            &self.agent_messages,
+            &self.agent_messages_inbox,
+            msg_id,
+        )
+    }
+
     pub fn mark_agent_message_delivered(
         &mut self,
         msg_id: &str,

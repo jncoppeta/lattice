@@ -126,6 +126,10 @@ impl GhosttyEmulator {
     pub fn scroll_to_bottom(&mut self) {
         let _ = self.tx.send(GhosttyCmd::ScrollToBottom);
     }
+
+    pub fn display_offset(&self) -> usize {
+        0
+    }
 }
 
 impl Drop for GhosttyEmulator {
