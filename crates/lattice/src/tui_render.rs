@@ -564,7 +564,11 @@ fn draw_expanded_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
                         glyph,
                         Style::default().fg(gcol).bg(row_bg),
                     );
-                    let right_str = format!("{}:{}", ag.machine_code, ag.pane_id);
+                    let right_str = if ag.tab_id == "__seat__" {
+                        format!("{}:seat", ag.machine_code)
+                    } else {
+                        format!("{}:{}", ag.machine_code, ag.pane_id)
+                    };
                     let right_w = right_str.chars().count() as u16;
                     let max_left = right_edge.saturating_sub(content_x + 2 + right_w + 1) as usize;
                     let state_hint = match ag.state {
@@ -1128,6 +1132,99 @@ fn draw_compact_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
 ///   highlighting ONLY the seam segments touching the focused pane (no boxes-in-boxes!).
 fn draw_pane_area(f: &mut Frame, area: Rect, app: &mut TuiApp, canvas_bg: Color) {
     let theme = app.theme;
+
+    // Full-pane live PTY view when attached directly to a Seat Agent from the `agents` menu!
+    if let Some(seat) = app.attached_seat.clone() {
+        app.split_dividers.clear();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let pkey = pane_key(&seat.machine_id, &seat.seat_id);
+        app.pane_hitboxes.push(PaneHit {
+            pane_key: pkey.clone(),
+            machine_id: seat.machine_id.clone(),
+            seat_id: seat.seat_id.clone(),
+            is_pinned: false,
+            outer: area,
+            inner: area,
+        });
+        let show_cursor = app.modal == ModalState::None && app.mode == TuiMode::Normal;
+        let mut cursor_pos: Option<(u16, u16)> = None;
+        let snap = app.pty_snapshots.get(&pkey);
+        let sel = app.selection.as_ref().filter(|s| s.pane_key == pkey);
+        let scrolled = app.pane_scroll_offsets.get(&pkey).copied().unwrap_or(0) > 0;
+
+        if snap.is_some() {
+            render_pty_grid(
+                f.buffer_mut(),
+                area,
+                snap,
+                sel,
+                show_cursor && !scrolled,
+                theme,
+                canvas_bg,
+                &mut cursor_pos,
+            );
+            if scrolled && app.config.pane_scrollbars && area.width >= 4 && area.height >= 2 {
+                let sx = area.x + area.width - 1;
+                let off = app.pane_scroll_offsets.get(&pkey).copied().unwrap_or(0);
+                let h = area.height as usize;
+                let thumb_h = (h / 4).max(1);
+                let max_off = 200usize;
+                let ratio_from_bottom = (off.min(max_off) * h.saturating_sub(thumb_h)) / max_off;
+                let thumb_start = h.saturating_sub(thumb_h).saturating_sub(ratio_from_bottom);
+                for i in 0..h {
+                    let sy = area.y + i as u16;
+                    let is_thumb = i >= thumb_start && i < thumb_start + thumb_h;
+                    put_str(
+                        f.buffer_mut(),
+                        sx,
+                        sy,
+                        "▐",
+                        Style::default()
+                            .fg(if is_thumb { theme.accent } else { theme.border_dim })
+                            .bg(canvas_bg),
+                    );
+                }
+                let badge = format!(" scroll +{off} ");
+                let bx = area.x + area.width.saturating_sub(badge.chars().count() as u16 + 1);
+                put_str(
+                    f.buffer_mut(),
+                    bx,
+                    area.y,
+                    &badge,
+                    Style::default()
+                        .fg(theme.text)
+                        .bg(theme.selection_bg)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+        } else {
+            fill_rect(f.buffer_mut(), area, ' ', Style::default().bg(canvas_bg));
+            let msg = format!(
+                "Attaching to seat {} ({}) on {}...",
+                seat.role,
+                seat.seat_id,
+                app.machine_tag(&seat.machine_id)
+            );
+            let msg_t = truncate_str(&msg, area.width.saturating_sub(2) as usize);
+            let x = area.x + area.width.saturating_sub(msg_t.chars().count() as u16) / 2;
+            let y = area.y + area.height / 2;
+            put_str(
+                f.buffer_mut(),
+                x,
+                y,
+                &msg_t,
+                Style::default().fg(theme.muted).bg(canvas_bg),
+            );
+        }
+
+        if let Some((cx, cy)) = cursor_pos {
+            f.set_cursor_position((cx, cy));
+        }
+        return;
+    }
+
     let (layout_rects, split_divs) = app.current_tab_pane_layout(area);
     app.split_dividers = split_divs;
     if layout_rects.is_empty() {

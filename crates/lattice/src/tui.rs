@@ -993,6 +993,7 @@ pub struct TuiApp {
     // Live agent metadata (keyed by `pane_key`), lifecycle hysteresis, screen-promoted harnesses, git & DAGs
     pub agents_by_seat: HashMap<String, (String, AgentState, String)>,
     pub active_seats: Vec<LiveSeatInfo>,
+    pub attached_seat: Option<LiveSeatInfo>,
     pub agent_lifecycle: HashMap<String, AgentLifecycle>,
     pub screen_promoted_harness: HashMap<String, String>,
     pub git_by_cwd: HashMap<String, GitInfo>,
@@ -1097,6 +1098,7 @@ impl Default for TuiApp {
             pane_scroll_offsets: HashMap::new(),
             agents_by_seat: HashMap::new(),
             active_seats: Vec::new(),
+            attached_seat: None,
             agent_lifecycle: HashMap::new(),
             screen_promoted_harness: HashMap::new(),
             git_by_cwd: HashMap::new(),
@@ -1282,7 +1284,24 @@ impl TuiApp {
         keys
     }
 
+    pub fn attach_seat(&mut self, seat: LiveSeatInfo) {
+        let pkey = pane_key(&seat.machine_id, &seat.seat_id);
+        self.active_machine_id = seat.machine_id.clone();
+        self.create_target_machine_id = seat.machine_id.clone();
+        self.attached_seat = Some(seat);
+        self.selection = None;
+        self.pane_scroll_offsets.remove(&pkey);
+    }
+
+    pub fn detach_seat(&mut self) {
+        self.attached_seat = None;
+        self.selection = None;
+    }
+
     pub fn focused_pane_key(&self) -> Option<String> {
+        if let Some(ref s) = self.attached_seat {
+            return Some(pane_key(&s.machine_id, &s.seat_id));
+        }
         let keys = self.current_tab_pane_keys();
         if keys.is_empty() {
             return None;
@@ -1356,6 +1375,49 @@ impl TuiApp {
     }
 
     pub fn focused_pane_meta(&self) -> Option<RenderedPaneMeta> {
+        if let Some(ref s) = self.attached_seat {
+            let key = pane_key(&s.machine_id, &s.seat_id);
+            let still_active = self
+                .active_seats
+                .iter()
+                .any(|a| a.machine_id == s.machine_id && a.seat_id == s.seat_id);
+            let m_slug = self.machine_slug(&s.machine_id);
+            let m_code = if s.machine_code.is_empty() {
+                self.machine_code(&s.machine_id)
+            } else {
+                s.machine_code.clone()
+            };
+            let label = if s.role.is_empty() || s.role.eq_ignore_ascii_case(&s.harness) {
+                format!("{} [seat]", s.harness)
+            } else {
+                format!("{}·{}", s.harness, s.role)
+            };
+            let state = if still_active {
+                AgentState::Working
+            } else {
+                AgentState::Done
+            };
+            return Some(RenderedPaneMeta {
+                key,
+                machine_id: s.machine_id.clone(),
+                machine_slug: m_slug.clone(),
+                is_remote: s.machine_id != "local",
+                is_pinned: false,
+                workspace_id: "seat".into(),
+                workspace_name: "seat".into(),
+                tab_id: "__seat__".into(),
+                tab_name: s.status.clone(),
+                pane_id: s.seat_id.clone(),
+                seat_id: s.seat_id.clone(),
+                label: label.clone(),
+                cwd: String::new(),
+                program: s.harness.clone(),
+                agent_kind: Some(label),
+                state,
+                short_target: format!("{m_code}:{}", s.seat_id),
+                canonical_target: format!("{m_slug}:{}", s.seat_id),
+            });
+        }
         let key = self.focused_pane_key()?;
         let is_pinned = self
             .current_tab_key()
@@ -1558,8 +1620,8 @@ impl TuiApp {
                     machine_code: m.code.clone(),
                     machine_index: m.index,
                     workspace_id: String::new(),
-                    tab_id: String::new(),
-                    pane_id: "seat".to_string(),
+                    tab_id: "__seat__".to_string(),
+                    pane_id: s.seat_id.clone(),
                     pane_key: pk,
                     agent_kind: label,
                     state: AgentState::Working,
@@ -1724,6 +1786,7 @@ impl TuiApp {
 
     pub fn select_machine(&mut self, machine_id: &str) {
         if self.machines.iter().any(|m| m.id == machine_id) {
+            self.attached_seat = None;
             self.active_machine_id = machine_id.to_string();
             self.create_target_machine_id = machine_id.to_string();
             self.expanded_machines.insert(machine_id.to_string());
@@ -1744,6 +1807,7 @@ impl TuiApp {
         if let Some(sess) = self.sessions_by_machine.get(machine_id)
             && wi < sess.workspaces.len()
         {
+            self.attached_seat = None;
             self.active_machine_id = machine_id.to_string();
             self.create_target_machine_id = machine_id.to_string();
             self.active_ws_by_machine.insert(machine_id.to_string(), wi);
@@ -1768,6 +1832,7 @@ impl TuiApp {
     }
 
     pub fn select_tab(&mut self, ti: usize) {
+        self.attached_seat = None;
         let mid = self.active_machine_id.clone();
         if let Some(ws) = self.active_workspace()
             && ti < ws.tabs.len()
@@ -1781,6 +1846,7 @@ impl TuiApp {
     }
 
     pub fn focus_location(&mut self, machine_id: &str, ws_id: &str, tab_id: &str, pane_id: &str) {
+        self.attached_seat = None;
         let Some(sess) = self.sessions_by_machine.get(machine_id) else {
             return;
         };
@@ -1816,6 +1882,14 @@ impl TuiApp {
     }
 
     pub fn focus_pane_key_in_current_tab(&mut self, pkey: &str) {
+        if self
+            .attached_seat
+            .as_ref()
+            .is_some_and(|s| pane_key(&s.machine_id, &s.seat_id) == pkey)
+        {
+            return;
+        }
+        self.attached_seat = None;
         if let Some(tkey) = self.current_tab_key() {
             self.focused_pane_by_tab.insert(tkey, pkey.to_string());
             self.mark_pane_seen(pkey);
@@ -3274,8 +3348,21 @@ async fn handle_prefix_key(
         let idx = (d as u8 - b'1') as usize;
         let agents = app.ordered_agents();
         if let Some(ag) = agents.get(idx) {
-            app.focus_location(&ag.machine_id, &ag.workspace_id, &ag.tab_id, &ag.pane_id);
-            persist_focus(client, runtime_dir, app).await;
+            if ag.tab_id == "__seat__" {
+                if let Some(seat) = app
+                    .active_seats
+                    .iter()
+                    .find(|s| s.machine_id == ag.machine_id && s.seat_id == ag.pane_id)
+                    .cloned()
+                {
+                    let pk = pane_key(&seat.machine_id, &seat.seat_id);
+                    app.attach_seat(seat);
+                    ensure_pty_conn(runtime_dir, app, pty_tx, pty_pool, &pk);
+                }
+            } else {
+                app.focus_location(&ag.machine_id, &ag.workspace_id, &ag.tab_id, &ag.pane_id);
+                persist_focus(client, runtime_dir, app).await;
+            }
         }
         return out;
     }
@@ -3345,8 +3432,21 @@ async fn handle_prefix_key(
                 .into_iter()
                 .find(|a| matches!(a.state, AgentState::Blocked | AgentState::Working | AgentState::Done))
             {
-                app.focus_location(&ag.machine_id, &ag.workspace_id, &ag.tab_id, &ag.pane_id);
-                persist_focus(client, runtime_dir, app).await;
+                if ag.tab_id == "__seat__" {
+                    if let Some(seat) = app
+                        .active_seats
+                        .iter()
+                        .find(|s| s.machine_id == ag.machine_id && s.seat_id == ag.pane_id)
+                        .cloned()
+                    {
+                        let pk = pane_key(&seat.machine_id, &seat.seat_id);
+                        app.attach_seat(seat);
+                        ensure_pty_conn(runtime_dir, app, pty_tx, pty_pool, &pk);
+                    }
+                } else {
+                    app.focus_location(&ag.machine_id, &ag.workspace_id, &ag.tab_id, &ag.pane_id);
+                    persist_focus(client, runtime_dir, app).await;
+                }
             }
         }
         KeyCode::Char('b') => {
@@ -5979,6 +6079,12 @@ async fn close_focused_pane_flow(
     app: &mut TuiApp,
     out: &mut ActionOutcome,
 ) {
+    if app.attached_seat.is_some() {
+        app.detach_seat();
+        app.show_toast("detached from seat", false, false);
+        out.redraw = true;
+        return;
+    }
     let Some(meta) = app.focused_pane_meta() else {
         return;
     };
@@ -7069,15 +7175,26 @@ async fn handle_mouse(
                 .find(|(_, _, _, _, r)| hit(*r, x, y))
                 .cloned()
             {
-                if wid.is_empty() && pid == "seat" {
-                    app.select_machine(&mid);
-                    let seat_desc = app
+                if tid == "__seat__" {
+                    if let Some(seat) = app
                         .active_seats
                         .iter()
-                        .find(|s| s.machine_id == mid)
-                        .map(|s| format!("seat {} ({}) running on {}", s.role, s.seat_id, app.machine_tag(&mid)))
-                        .unwrap_or_else(|| format!("seat running on {}", app.machine_tag(&mid)));
-                    app.show_toast(seat_desc, false, false);
+                        .find(|s| s.machine_id == mid && s.seat_id == pid)
+                        .cloned()
+                    {
+                        let pk = pane_key(&seat.machine_id, &seat.seat_id);
+                        let desc = format!(
+                            "attached seat {} ({}) on {}",
+                            seat.role,
+                            seat.seat_id,
+                            app.machine_tag(&mid)
+                        );
+                        app.attach_seat(seat);
+                        ensure_pty_conn(runtime_dir, app, pty_tx, pty_pool, &pk);
+                        app.show_toast(desc, false, false);
+                    } else {
+                        app.show_toast(format!("seat {} is no longer active", pid), false, true);
+                    }
                 } else {
                     app.focus_location(&mid, &wid, &tid, &pid);
                     persist_focus(client, runtime_dir, app).await;
@@ -8138,6 +8255,9 @@ fn spawn_single_pty_conn(
 }
 
 async fn persist_focus(client: &mut ControlClient, runtime_dir: &Path, app: &TuiApp) {
+    if app.attached_seat.is_some() {
+        return;
+    }
     let mid = app.active_machine_id.clone();
     let Some(ws) = app.active_workspace() else {
         return;
@@ -10913,5 +11033,67 @@ mod tests {
             },
         );
         assert!(!app.pane_scroll_offsets.contains_key(&pk));
+    }
+
+    #[test]
+    fn seat_agent_attach_takes_full_terminal_pane_and_detaches_cleanly() {
+        let mut app = TuiApp::default();
+        app.machines.push(MachineInfo {
+            id: "tc1".into(),
+            code: "myey6".into(),
+            index: 2,
+            slug: "pop-os".into(),
+            label: "pop-os".into(),
+            mode: "tailcat".into(),
+            status: "connected".into(),
+            latency_ms: Some(49),
+            is_local: false,
+        });
+        let seat = LiveSeatInfo {
+            machine_id: "tc1".into(),
+            machine_code: "myey6".into(),
+            seat_id: "ctrl_a1b2c3d4e5f6:backend".into(),
+            role: "backend".into(),
+            harness: "opencode".into(),
+            status: "running".into(),
+        };
+        app.active_seats.push(seat.clone());
+
+        let agents = app.ordered_agents();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].tab_id, "__seat__");
+        assert_eq!(agents[0].pane_id, "ctrl_a1b2c3d4e5f6:backend");
+
+        // Attach to seat -> focused_pane_key & meta switch to the Seat Agent
+        app.attach_seat(seat);
+        let expected_pk = pane_key("tc1", "ctrl_a1b2c3d4e5f6:backend");
+        assert_eq!(app.focused_pane_key().as_deref(), Some(expected_pk.as_str()));
+        let meta = app.focused_pane_meta().expect("attached seat meta");
+        assert_eq!(meta.machine_id, "tc1");
+        assert_eq!(meta.seat_id, "ctrl_a1b2c3d4e5f6:backend");
+        assert_eq!(meta.short_target, "myey6:ctrl_a1b2c3d4e5f6:backend");
+        assert_eq!(meta.state, AgentState::Working);
+
+        // Render into a 120x40 frame and verify the attached seat gets the full pane viewport!
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| crate::tui_render::draw_tui(f, &mut app))
+            .unwrap();
+        assert_eq!(app.pane_hitboxes.len(), 1);
+        let ph = &app.pane_hitboxes[0];
+        assert_eq!(ph.pane_key, expected_pk);
+        assert_eq!(ph.seat_id, "ctrl_a1b2c3d4e5f6:backend");
+        assert_eq!(ph.outer, app.pane_viewport);
+        assert_eq!(ph.inner, app.pane_viewport);
+        assert!(app.split_dividers.is_empty());
+
+        // Clicking inside the attached seat keeps it attached
+        app.focus_pane_key_in_current_tab(&expected_pk);
+        assert!(app.attached_seat.is_some());
+
+        // Selecting a machine / detaching clears attached_seat cleanly
+        app.select_machine("local");
+        assert!(app.attached_seat.is_none());
     }
 }

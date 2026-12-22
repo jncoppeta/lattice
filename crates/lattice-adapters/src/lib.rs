@@ -15,7 +15,7 @@ use lattice_pty::{PtyManager, PtySpawnSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 /// Authoritative Lattice Orchestrator Skill injected into the Orchestrator coding harness
@@ -2759,8 +2759,9 @@ async fn run_opencode(
             oc_args.push(a.into());
         }
     }
-    oc_args.push("--".into());
-    oc_args.push(inv.prompt.clone().into());
+    // Deliver the prompt via stdin instead of argv so `/proc/<pid>/cmdline` stays tiny and
+    // agents running `pkill -f <server.py|dir>` can NEVER accidentally SIGTERM (exit=143)
+    // themselves, sibling Seat Agents, or their controller!
 
     let mut cmd = build_sandboxed_tokio_command(inv, &opencode_bin, &oc_args)?;
     for s in SENSITIVE_DAEMON_ENV_VARS {
@@ -2783,11 +2784,18 @@ async fn run_opencode(
         cmd.env(k, v);
     }
     cmd.current_dir(&inv.cwd);
-    cmd.stdin(Stdio::null())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
+    if let Some(mut child_stdin) = child.stdin.take() {
+        let prompt_bytes = inv.prompt.as_bytes().to_vec();
+        tokio::spawn(async move {
+            let _ = child_stdin.write_all(&prompt_bytes).await;
+            let _ = child_stdin.shutdown().await;
+        });
+    }
     let mut pg_guard = ChildProcessGroupGuard::from_child(&child);
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
