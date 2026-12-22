@@ -2476,6 +2476,7 @@ async fn dispatch(
     const REMOTE_FORWARDABLE_METHODS: &[&str] = &[
         "session.get",
         "session.workspace.open",
+        "session.workspace.list",
         "session.workspace.rename",
         "session.workspace.move",
         "session.workspace.close",
@@ -2484,6 +2485,8 @@ async fn dispatch(
         "session.tab.move",
         "session.tab.close",
         "session.pane.open",
+        "agent.open",
+        "agent.spawn",
         "session.pane.list",
         "session.pane.get",
         "session.pane.read",
@@ -2840,6 +2843,163 @@ async fn dispatch(
                     for sid in &doomed_seats {
                         pause_loops_for_seat(state, sid);
                         state.mailbox_hub.mark_seat_closed(sid);
+                    }
+                    jsonrpc_ok(id, v)
+                }
+                Err(e) => jsonrpc_err(id, ERR_CONFLICT, e, None),
+            }
+        }
+        (ClientRole::Control, "session.workspace.list") => {
+            let doc = session::load_arc(&state.data_dir);
+            let workspaces: Vec<Value> = doc
+                .workspaces
+                .iter()
+                .map(|w| {
+                    let pane_count: usize = w.tabs.iter().map(|t| t.panes.len()).sum();
+                    json!({
+                        "id": w.id,
+                        "name": w.name,
+                        "cwd": w.cwd,
+                        "tab_count": w.tabs.len(),
+                        "pane_count": pane_count,
+                        "active_tab": w.active_tab,
+                    })
+                })
+                .collect();
+            jsonrpc_ok(
+                id,
+                json!({
+                    "ok": true,
+                    "workspaces": workspaces,
+                    "version": doc.version,
+                }),
+            )
+        }
+        (ClientRole::Control, "agent.open" | "agent.spawn") => {
+            let harness = params
+                .get("harness")
+                .or_else(|| params.get("program"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("opencode")
+                .to_string();
+            let workspace_req = params
+                .get("workspace")
+                .or_else(|| params.get("workspace_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let name = params
+                .get("name")
+                .or_else(|| params.get("label"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| harness.clone());
+            let cwd = params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_default();
+            let prompt = params
+                .get("prompt")
+                .or_else(|| params.get("command"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let doc = session::load_arc(&state.data_dir);
+            let target_ws = workspace_req
+                .as_deref()
+                .and_then(|wq| {
+                    doc.workspaces
+                        .iter()
+                        .find(|w| w.id == wq || w.name.eq_ignore_ascii_case(wq))
+                })
+                .or_else(|| doc.workspaces.first());
+
+            let data_dir = state.data_dir.clone();
+            let runtime_dir = state.runtime_dir.clone();
+            let pty = state.pty.clone();
+            let harness_c = harness.clone();
+            let name_c = name.clone();
+            let cwd_c = cwd.clone();
+            let opened_res = if let Some(ws) = target_ws {
+                let ws_id = ws.id.clone();
+                let tab_id = ws
+                    .tabs
+                    .get(ws.active_tab)
+                    .or_else(|| ws.tabs.first())
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default();
+                tokio::task::spawn_blocking(move || {
+                    session::open_pane_with_options(
+                        &data_dir,
+                        &runtime_dir,
+                        &pty,
+                        &ws_id,
+                        &tab_id,
+                        &cwd_c,
+                        &harness_c,
+                        Some(&name_c),
+                        None,
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("agent.open task failed: {e}")))
+            } else {
+                let ws_name = workspace_req.unwrap_or_else(|| name.clone());
+                tokio::task::spawn_blocking(move || {
+                    let ws_val =
+                        session::open_workspace(&data_dir, &runtime_dir, &pty, &ws_name, &cwd_c);
+                    let ws_id = ws_val["workspace_id"].as_str().unwrap_or("").to_string();
+                    let tab_id = ws_val["tab_id"].as_str().unwrap_or("").to_string();
+                    session::open_pane_with_options(
+                        &data_dir,
+                        &runtime_dir,
+                        &pty,
+                        &ws_id,
+                        &tab_id,
+                        &cwd_c,
+                        &harness_c,
+                        Some(&name_c),
+                        None,
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("agent.open task failed: {e}")))
+            };
+
+            match opened_res {
+                Ok(mut v) => {
+                    let seat_id = v["seat_id"].as_str().unwrap_or("").to_string();
+                    if let Some(ref p_txt) = prompt
+                        && !seat_id.is_empty()
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                        let _ = state.pty.write_paste(&seat_id, p_txt);
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        let _ = state.pty.write_input(&seat_id, b"\r");
+                    }
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("ok".to_string(), json!(true));
+                        obj.insert("harness".to_string(), json!(harness));
+                        obj.insert("name".to_string(), json!(name));
+                        if let (Some(w), Some(t), Some(p)) = (
+                            obj.get("workspace_id").and_then(|x| x.as_str()).map(String::from),
+                            obj.get("tab_id").and_then(|x| x.as_str()).map(String::from),
+                            obj.get("pane_id").and_then(|x| x.as_str()).map(String::from),
+                        ) {
+                            let target = format!("{w}:{t}:{p}");
+                            obj.entry("target".to_string()).or_insert_with(|| json!(target));
+                            obj.entry("address".to_string()).or_insert_with(|| json!(target));
+                        }
                     }
                     jsonrpc_ok(id, v)
                 }
@@ -20097,6 +20257,85 @@ loops:
             json!("mailbox_hook"),
             "no_reply_needed=true must NOT trigger wake nudge: {fyi_resp}"
         );
+
+        drop(cli);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn parallel_controller_seat_spawns_never_collide_or_cancel_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let run_dir = dir.path().join("run");
+        let daemon = RunningDaemon::start(&data_dir, &run_dir).unwrap();
+
+        let mut cli = ControlClient::connect_and_auth_cli(&run_dir, "cli")
+            .await
+            .unwrap();
+
+        // Verify native Rust `session.workspace.list` & `agent.open` work directly on daemon
+        let ws_list = cli.call("session.workspace.list", json!({})).await.unwrap();
+        assert_eq!(ws_list["result"]["ok"], json!(true), "ws_list={ws_list}");
+        let opened = cli
+            .call(
+                "agent.open",
+                json!({
+                    "harness": "/bin/sh",
+                    "name": "ctrl-agent",
+                    "cwd": dir.path(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened["result"]["ok"], json!(true), "agent.open={opened}");
+
+        // Spawn 5 controller seats back-to-back in <10ms (same 65s UUIDv7 bucket!)
+        let roles = ["backend", "frontend", "reviewer", "tester", "docs"];
+        let mut seat_ids = Vec::new();
+        let mut run_ids = std::collections::HashSet::new();
+        for role in roles {
+            let sp = cli
+                .call(
+                    "seat.spawn",
+                    json!({
+                        "role": role,
+                        "prompt": format!("Complete {role} task"),
+                        "harness": "mock",
+                        "cwd": dir.path().display().to_string(),
+                        "notify_parent": false,
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sp["result"]["ok"], json!(true), "spawn {role}: {sp}");
+            let sid = sp["result"]["seat_id"].as_str().unwrap().to_string();
+            let rid = sp["result"]["run_id"].as_str().unwrap().to_string();
+            assert!(
+                run_ids.insert(rid.clone()),
+                "COLLISION! Duplicate run_id {rid} for concurrent seat {sid}"
+            );
+            seat_ids.push(sid);
+        }
+
+        // Wait for all 5 in one event-driven `seat.wait` call (NO schedulers!)
+        let waited = cli
+            .call(
+                "seat.wait",
+                json!({ "seat_ids": seat_ids, "wait_all": true, "timeout_ms": 15000 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waited["result"]["timed_out"], json!(false), "waited={waited}");
+        assert_eq!(waited["result"]["completed_count"], json!(5), "waited={waited}");
+        let seats = waited["result"]["seats"].as_array().unwrap();
+        assert_eq!(seats.len(), 5);
+        for s in seats {
+            assert_eq!(
+                s["status"],
+                json!("completed"),
+                "seat must complete without mutual cancellation: {s}"
+            );
+        }
 
         drop(cli);
         daemon.shutdown().await;

@@ -416,10 +416,13 @@ impl ExecutionEngine {
             .map(String::from)
             .unwrap_or_else(lattice_adapters::default_installed_orchestrator_harness);
 
-        let short_id = &Uuid::now_v7().simple().to_string()[..8];
+        // Use random UUIDv4 hex (12 chars = 48 bits) — NEVER UUIDv7 prefix `[..8]`, which only
+        // increments once every 65.5s and caused concurrent seat spawns to collide on `run_id`
+        // and mutually cancel each other via `active_cancels`!
+        let short_id = &Uuid::new_v4().simple().to_string()[..12];
         let run_id = format!("ctrl_{short_id}");
         let seat_id = format!("{run_id}:{role}");
-        let seat_token = format!("st_{}", Uuid::now_v7().simple());
+        let seat_token = format!("st_{}", Uuid::new_v4().simple());
 
         let base_cwd = req
             .cwd
@@ -509,7 +512,7 @@ impl ExecutionEngine {
         self.active_cancels
             .lock()
             .unwrap()
-            .insert(run_id.clone(), cancel_tx);
+            .insert(seat_id.clone(), cancel_tx);
 
         let mut extra_env = HashMap::new();
         extra_env.insert("LATTICE_RUN_ID".to_string(), run_id.clone());
@@ -569,9 +572,23 @@ impl ExecutionEngine {
         let wait_sync = req.wait;
 
         tokio::spawn(async move {
+            let wait_explicit_cancel = async {
+                loop {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    if cancel_rx.changed().await.is_err() {
+                        // Sender dropped without explicit `true` (e.g. cleanup); only cancel if true.
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
             let turn_outcome = tokio::select! {
                 res = run_adapter_turn(&inv, &eng.pty) => Ok(res),
-                _ = cancel_rx.changed() => Err("cancelled"),
+                _ = wait_explicit_cancel => Err("cancelled"),
                 _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => Err("timed_out"),
             };
 
@@ -640,7 +657,7 @@ impl ExecutionEngine {
 
             // Immediately shut down background process & unreference from active_seats!
             eng.shutdown_seat(&run_id_bg, &seat_id_bg, &terminal_status);
-            eng.active_cancels.lock().unwrap().remove(&run_id_bg);
+            eng.active_cancels.lock().unwrap().remove(&seat_id_bg);
 
             let finished_at_ms = now_epoch_ms();
             let final_rec = {
@@ -751,7 +768,11 @@ impl ExecutionEngine {
             .map(|(r, _)| r.to_string())
             .unwrap_or_else(|| sid.clone());
 
-        if let Some(tx) = self.active_cancels.lock().unwrap().remove(&run_id) {
+        let cancel_tx = {
+            let mut map = self.active_cancels.lock().unwrap();
+            map.remove(&sid).or_else(|| map.remove(&run_id))
+        };
+        if let Some(tx) = cancel_tx {
             let _ = tx.send(true);
         }
         self.shutdown_seat(&run_id, &sid, "cancelled");

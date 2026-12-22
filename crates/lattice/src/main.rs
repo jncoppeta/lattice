@@ -6023,7 +6023,7 @@ description: Manage live Lattice Task DAGs, Controller-spawned background Seat A
 
 ## 1. Clear Mental Model: Pane Agents vs Seat Agents vs Messaging
 - **Pane Agents (`kind: "pane"`, tools: `pane_open`, `pane_run`, `pane_read`, `pane_close`, `pane_write_file`)**: Persistent, visible terminal tabs/splits for interactive shells, dev servers, or long-lived human-facing sessions.
-- **Seat Agents (`kind: "seat"`, tools: `seat_spawn`, `seat_list`, `seat_status`, `seat_wait`, `seat_read`, `seat_stop`)**: Headless, task-scoped background AI workers that ANY Pane Agent acting as a Controller can spin up in parallel (just like the Orchestrator, locally or remotely via `machine`, optionally with `workspace_mode: "isolated_worktree"`). Seat Agents wire Lattice MCP automatically, deliver their final result directly to your inbox on lane `seat:<role>`, and **auto-shutdown immediately on completion** (zero tab clutter, zero idle RAM leak).
+- **Seat Agents (`kind: "seat"`, tools: `seat_spawn`, `seat_list`, `seat_status`, `seat_wait`, `seat_read`, `seat_stop`)**: Headless, task-scoped background AI workers that ANY Pane Agent acting as a Controller can spin up in parallel (just like the Orchestrator, locally or remotely via `machine`, optionally with `workspace_mode: "isolated_worktree"`). Seat Agents wire Lattice MCP automatically, deliver their final result directly to your inbox on lane `seat:<role>`, and **auto-shutdown immediately on completion** (zero tab clutter, zero idle RAM leak). **NEVER use `schedule` timers or `sleep` polling loops** to check Seat Agents — always use `seat_wait` / `lattice seat wait <ids...> --all` (or `seat_spawn(wait=true)` / `wait_for_message`) for instant `<1ms` event-driven wakeup!
 - **Unified 4-Way Messaging (`whoami`, `list_teammates`, `send_message`, `reply_message`, `broadcast_message`, `bubble`, `check_inbox`, `inbox_peek`, `wait_for_message`)**: Sub-ms structured bus across ALL Pane Agents and live Seat Agents (`Pane↔Pane`, `Pane↔Seat`, `Seat↔Seat`, local or `name@machine`). Never use `pane_run` or shell commands to message agents.
 
 ## 2. Acting as a Controller (Spawning & Supervising Seat Agents)
@@ -11720,7 +11720,8 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
             print_rpc_response(&resp)?;
         }
         Commands::Seat { action } => {
-            let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+            let global_machine = cli.machine.clone();
+            let web_port = cli.web_port;
             let resp = match action {
                 SeatAction::Spawn {
                     role,
@@ -11734,36 +11735,47 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     no_notify,
                     machine,
                 } => {
+                    let target_machine = machine.or(global_machine);
                     let parent_seat = std::env::var("LATTICE_SEAT_ID")
                         .ok()
                         .filter(|s| !s.trim().is_empty());
-                    let eff_cwd = cwd
-                        .map(|p| p.display().to_string())
-                        .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()));
-                    let rpc_timeout = if wait {
-                        std::time::Duration::from_secs(timeout_secs.saturating_add(15))
-                    } else {
-                        std::time::Duration::from_secs(30)
-                    };
-                    client
-                        .call_with_timeout(
+                    let eff_cwd = cwd.map(|p| p.display().to_string()).or_else(|| {
+                        if target_machine.is_none() {
+                            std::env::current_dir().ok().map(|p| p.display().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    let params = json!({
+                        "role": role,
+                        "prompt": prompt,
+                        "parent_seat": parent_seat,
+                        "harness": harness,
+                        "model": model,
+                        "cwd": eff_cwd,
+                        "workspace_mode": workspace_mode,
+                        "timeout_secs": timeout_secs,
+                        "wait": wait,
+                        "notify_parent": !no_notify,
+                    });
+                    if target_machine.is_some() {
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            target_machine.as_deref(),
+                            web_port,
                             "seat.spawn",
-                            json!({
-                                "role": role,
-                                "prompt": prompt,
-                                "parent_seat": parent_seat,
-                                "harness": harness,
-                                "model": model,
-                                "cwd": eff_cwd,
-                                "workspace_mode": workspace_mode,
-                                "timeout_secs": timeout_secs,
-                                "wait": wait,
-                                "notify_parent": !no_notify,
-                                "machine": machine,
-                            }),
-                            rpc_timeout,
+                            params,
                         )
                         .await?
+                    } else {
+                        let rpc_timeout = if wait {
+                            std::time::Duration::from_secs(timeout_secs.saturating_add(15))
+                        } else {
+                            std::time::Duration::from_secs(30)
+                        };
+                        let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+                        client.call_with_timeout("seat.spawn", params, rpc_timeout).await?
+                    }
                 }
                 SeatAction::List {
                     run_id,
@@ -11771,25 +11783,30 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     all,
                     machine,
                 } => {
-                    client
-                        .call(
-                            "seat.list",
-                            json!({
-                                "run_id": run_id,
-                                "parent_seat": parent,
-                                "include_inactive": all || run_id.is_some(),
-                                "machine": machine,
-                            }),
-                        )
-                        .await?
+                    let target_machine = machine.or(global_machine);
+                    call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        target_machine.as_deref(),
+                        web_port,
+                        "seat.list",
+                        json!({
+                            "run_id": run_id,
+                            "parent_seat": parent,
+                            "include_inactive": all || run_id.is_some(),
+                        }),
+                    )
+                    .await?
                 }
                 SeatAction::Status { seat_id, machine } => {
-                    client
-                        .call(
-                            "seat.status",
-                            json!({ "seat_id": seat_id, "machine": machine }),
-                        )
-                        .await?
+                    let target_machine = machine.or(global_machine);
+                    call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        target_machine.as_deref(),
+                        web_port,
+                        "seat.status",
+                        json!({ "seat_id": seat_id }),
+                    )
+                    .await?
                 }
                 SeatAction::Wait {
                     seat_ids,
@@ -11797,57 +11814,80 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     timeout_ms,
                     machine,
                 } => {
-                    client
-                        .call_with_timeout(
+                    let target_machine = machine.or(global_machine);
+                    let params = json!({
+                        "seat_ids": seat_ids,
+                        "wait_all": !any,
+                        "timeout_ms": timeout_ms,
+                    });
+                    if target_machine.is_some() {
+                        call_daemon_or_remote_rpc(
+                            &runtime_dir,
+                            target_machine.as_deref(),
+                            web_port,
                             "seat.wait",
-                            json!({
-                                "seat_ids": seat_ids,
-                                "wait_all": !any,
-                                "timeout_ms": timeout_ms,
-                                "machine": machine,
-                            }),
-                            std::time::Duration::from_millis(timeout_ms.saturating_add(5000)),
+                            params,
                         )
                         .await?
+                    } else {
+                        let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
+                        client
+                            .call_with_timeout(
+                                "seat.wait",
+                                params,
+                                std::time::Duration::from_millis(timeout_ms.saturating_add(5000)),
+                            )
+                            .await?
+                    }
                 }
                 SeatAction::Read {
                     seat_id,
                     lines,
                     machine,
                 } => {
-                    client
-                        .call(
-                            "seat.read",
-                            json!({ "seat_id": seat_id, "lines": lines, "machine": machine }),
-                        )
-                        .await?
+                    let target_machine = machine.or(global_machine);
+                    call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        target_machine.as_deref(),
+                        web_port,
+                        "seat.read",
+                        json!({ "seat_id": seat_id, "lines": lines }),
+                    )
+                    .await?
                 }
                 SeatAction::Stop {
                     seat_id,
                     reason,
                     machine,
                 } => {
-                    client
-                        .call(
-                            "seat.stop",
-                            json!({ "seat_id": seat_id, "reason": reason, "machine": machine }),
-                        )
-                        .await?
+                    let target_machine = machine.or(global_machine);
+                    call_daemon_or_remote_rpc(
+                        &runtime_dir,
+                        target_machine.as_deref(),
+                        web_port,
+                        "seat.stop",
+                        json!({ "seat_id": seat_id, "reason": reason }),
+                    )
+                    .await?
                 }
                 SeatAction::Get { seat_id } => {
+                    let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
                     client.call("seat.get", json!({ "seat_id": seat_id })).await?
                 }
                 SeatAction::Activity { seat_id } => {
+                    let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
                     client
                         .call("seat.activity", json!({ "seat_id": seat_id }))
                         .await?
                 }
                 SeatAction::Transcript { seat_id } => {
+                    let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
                     client
                         .call("seat.transcript.list", json!({ "seat_id": seat_id }))
                         .await?
                 }
                 SeatAction::Search { query, run } => {
+                    let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
                     client
                         .call(
                             "seat.transcript.query",
@@ -11856,6 +11896,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
                 SeatAction::Swap { seat_id, to } => {
+                    let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
                     client
                         .call(
                             "seat.swap_harness",
@@ -11868,6 +11909,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     cols,
                     rows,
                 } => {
+                    let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
                     client
                         .call(
                             "seat.open_live_tui",
@@ -11876,6 +11918,7 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         .await?
                 }
                 SeatAction::Shell { seat_id, cwd } => {
+                    let mut client = ControlClient::connect_and_auth_cli(&runtime_dir, "cli").await?;
                     client
                         .call(
                             "seat.spawn_shell",
