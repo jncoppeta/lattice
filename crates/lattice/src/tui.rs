@@ -1291,6 +1291,7 @@ impl TuiApp {
         self.attached_seat = Some(seat);
         self.selection = None;
         self.pane_scroll_offsets.remove(&pkey);
+        self.pty_alive.remove(&pkey);
     }
 
     pub fn detach_seat(&mut self) {
@@ -2881,10 +2882,10 @@ async fn run_event_loop(
                     .map(count_non_empty_rows)
                     .unwrap_or(0);
                 // Anti-flash guard: if a dense TUI (AGY/OpenCode/Claude/Codex) momentarily drops to
-                // <=1 visible row mid-`\x1b[2J` clear, defer paint by 28ms so the incoming redraw
-                // replaces it atomically without a blank flash!
+                // <=1 visible row mid-`\x1b[2J` clear, defer paint by 120ms (covers ~55ms Tailcat RTT)
+                // so the incoming redraw replaces it atomically without a blank flash!
                 if prev_dense >= 3 && next_dense <= 1 {
-                    blank_hold_until = Some(Instant::now() + Duration::from_millis(28));
+                    blank_hold_until = Some(Instant::now() + Duration::from_millis(120));
                 } else if next_dense >= 2 {
                     blank_hold_until = None;
                 }
@@ -3082,6 +3083,26 @@ async fn handle_key(
         }
         if key.code == KeyCode::Esc {
             app.selection = None;
+            return ActionOutcome {
+                redraw: true,
+                ..Default::default()
+            };
+        }
+    }
+
+    // 3b2. Esc cleanly detaches from a completed Seat Agent view back to the workspace pane
+    if key.code == KeyCode::Esc
+        && let Some(ref seat) = app.attached_seat
+    {
+        let pk = pane_key(&seat.machine_id, &seat.seat_id);
+        let seat_exited = app.pty_alive.get(&pk) == Some(&false)
+            || !app
+                .active_seats
+                .iter()
+                .any(|s| s.machine_id == seat.machine_id && s.seat_id == seat.seat_id);
+        if seat_exited {
+            app.detach_seat();
+            app.show_toast("detached from completed seat", false, false);
             return ActionOutcome {
                 redraw: true,
                 ..Default::default()
@@ -7723,7 +7744,17 @@ fn ensure_pty_conn(
         )
     } else {
         let (m, s) = split_pane_key(pkey);
-        (m.to_string(), s.to_string(), 100, 30)
+        let fallback_cols = if app.pane_viewport.width >= 10 {
+            app.pane_viewport.width
+        } else {
+            100
+        };
+        let fallback_rows = if app.pane_viewport.height >= 4 {
+            app.pane_viewport.height
+        } else {
+            30
+        };
+        (m.to_string(), s.to_string(), fallback_cols, fallback_rows)
     };
     let token_raw = fs::read_to_string(runtime_dir.join("control.token")).ok();
     spawn_single_pty_conn(
@@ -8361,6 +8392,15 @@ fn sync_pty_pool(
     let token_cached = app.cached_control_token.clone();
 
     for (pkey, (mid, seat_id, cols, rows)) in desired {
+        // Never spin-reconnect to an already-exited attached Seat Agent (causes rapid EOF/init flicker!).
+        let is_exited_attached_seat = app
+            .attached_seat
+            .as_ref()
+            .is_some_and(|s| pane_key(&s.machine_id, &s.seat_id) == pkey)
+            && app.pty_alive.get(&pkey) == Some(&false);
+        if is_exited_attached_seat {
+            continue;
+        }
         if let Some(conn) = pty_pool.get_mut(&pkey) {
             let size_changed = conn.last_sent_size != (cols, rows);
             let snap_mismatched = active_recently

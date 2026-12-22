@@ -2735,6 +2735,7 @@ async fn run_opencode(
     let mut oc_args: Vec<std::ffi::OsString> = vec![
         "run".into(),
         "--auto".into(),
+        "--archived".into(),
         "--format".into(),
         "json".into(),
     ];

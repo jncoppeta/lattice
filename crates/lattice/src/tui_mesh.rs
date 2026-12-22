@@ -1352,7 +1352,7 @@ pub fn spawn_remote_pane_worker(
                                             let _ = emu.take_pty_replies();
                                             dirty = true;
                                             let hold = sync_active
-                                                && sync_started_at.elapsed() < Duration::from_millis(45);
+                                                && sync_started_at.elapsed() < Duration::from_millis(180);
                                             if !hold && last_emit.elapsed() >= Duration::from_millis(12) {
                                                 dirty = false;
                                                 last_emit = Instant::now();
@@ -1399,7 +1399,7 @@ pub fn spawn_remote_pane_worker(
                                                         emu.feed(d.as_bytes());
                                                         let _ = emu.take_pty_replies();
                                                         let hold = sync_active
-                                                            && sync_started_at.elapsed() < Duration::from_millis(45);
+                                                            && sync_started_at.elapsed() < Duration::from_millis(180);
                                                         if hold {
                                                             dirty = true;
                                                         } else {
@@ -1438,7 +1438,7 @@ pub fn spawn_remote_pane_worker(
                             }
                             _ = tokio::time::sleep(flush_sleep) => {
                                 if dirty {
-                                    if sync_active && sync_started_at.elapsed() < Duration::from_millis(45) {
+                                    if sync_active && sync_started_at.elapsed() < Duration::from_millis(180) {
                                         continue;
                                     }
                                     sync_active = false;
