@@ -11759,14 +11759,31 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         "notify_parent": !no_notify,
                     });
                     if target_machine.is_some() {
-                        call_daemon_or_remote_rpc(
+                        let http_timeout = if wait {
+                            std::time::Duration::from_secs(timeout_secs.saturating_add(25))
+                        } else {
+                            std::time::Duration::from_secs(35)
+                        };
+                        let mut res = call_daemon_or_remote_rpc_with_timeout(
                             &runtime_dir,
                             target_machine.as_deref(),
                             web_port,
                             "seat.spawn",
                             params,
+                            http_timeout,
                         )
-                        .await?
+                        .await?;
+                        if !wait
+                            && let Some(ref m) = target_machine
+                            && let Some(r_obj) = res.get_mut("result").and_then(|v| v.as_object_mut())
+                            && let Some(sid) = r_obj.get("seat_id").and_then(|v| v.as_str()).map(String::from)
+                        {
+                            r_obj.insert(
+                                "wait_cmd".to_string(),
+                                json!(format!("lattice seat wait {sid} --machine {m} --timeout-ms 600000 --json")),
+                            );
+                        }
+                        res
                     } else {
                         let rpc_timeout = if wait {
                             std::time::Duration::from_secs(timeout_secs.saturating_add(15))
@@ -11821,12 +11838,13 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                         "timeout_ms": timeout_ms,
                     });
                     if target_machine.is_some() {
-                        call_daemon_or_remote_rpc(
+                        call_daemon_or_remote_rpc_with_timeout(
                             &runtime_dir,
                             target_machine.as_deref(),
                             web_port,
                             "seat.wait",
                             params,
+                            std::time::Duration::from_millis(timeout_ms.saturating_add(25_000)),
                         )
                         .await?
                     } else {
@@ -17271,6 +17289,7 @@ async fn hub_http_send_plain(
     path: &str,
     payload: &[u8],
     max_bytes: usize,
+    read_timeout: std::time::Duration,
 ) -> Result<(String, Vec<u8>), Box<dyn std::error::Error>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -17293,7 +17312,7 @@ async fn hub_http_send_plain(
     stream.flush().await?;
     let mut raw = Vec::new();
     tokio::time::timeout(
-        std::time::Duration::from_secs(35),
+        read_timeout,
         stream
             .take((max_bytes + 1) as u64)
             .read_to_end(&mut raw),
@@ -17310,6 +17329,7 @@ async fn hub_http_send_mtls(
     payload: &[u8],
     max_bytes: usize,
     tls_dir_override: Option<&Path>,
+    read_timeout: std::time::Duration,
 ) -> Result<(String, Vec<u8>), HubMtlsAttemptError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -17376,7 +17396,7 @@ async fn hub_http_send_mtls(
 
     let mut raw = Vec::new();
     match tokio::time::timeout(
-        std::time::Duration::from_secs(35),
+        read_timeout,
         tls_stream
             .take((max_bytes + 1) as u64)
             .read_to_end(&mut raw),
@@ -17409,6 +17429,27 @@ async fn hub_http_request_json_with_tls(
     path: &str,
     body: Option<&[u8]>,
     tls_dir_override: Option<&Path>,
+) -> Result<(u16, Value), Box<dyn std::error::Error>> {
+    hub_http_request_json_with_tls_and_timeout(
+        runtime_dir,
+        web_port,
+        method,
+        path,
+        body,
+        tls_dir_override,
+        std::time::Duration::from_secs(35),
+    )
+    .await
+}
+
+async fn hub_http_request_json_with_tls_and_timeout(
+    runtime_dir: &Path,
+    web_port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    tls_dir_override: Option<&Path>,
+    read_timeout: std::time::Duration,
 ) -> Result<(u16, Value), Box<dyn std::error::Error>> {
     const MAX_RPC_HTTP_BYTES: usize = 32 * 1024 * 1024;
 
@@ -17458,6 +17499,7 @@ async fn hub_http_request_json_with_tls(
                     payload,
                     MAX_RPC_HTTP_BYTES,
                     tls_dir_override,
+                    read_timeout,
                 )
                 .await
                 {
@@ -17472,8 +17514,15 @@ async fn hub_http_request_json_with_tls(
                         eprintln!(
                             "warning: mTLS handshake failed ({reason}); falling back to primary transport (127.0.0.1:{web_port})"
                         );
-                        hub_http_send_plain(web_port, method, path, payload, MAX_RPC_HTTP_BYTES)
-                            .await?
+                        hub_http_send_plain(
+                            web_port,
+                            method,
+                            path,
+                            payload,
+                            MAX_RPC_HTTP_BYTES,
+                            read_timeout,
+                        )
+                        .await?
                     }
                     Err(HubMtlsAttemptError::Other(err)) => return Err(err.into()),
                 }
@@ -17488,11 +17537,27 @@ async fn hub_http_request_json_with_tls(
                 eprintln!(
                     "warning: mTLS handshake failed (Hub web_mtls_port is not advertised in mtls.json); falling back to primary transport (127.0.0.1:{web_port})"
                 );
-                hub_http_send_plain(web_port, method, path, payload, MAX_RPC_HTTP_BYTES).await?
+                hub_http_send_plain(
+                    web_port,
+                    method,
+                    path,
+                    payload,
+                    MAX_RPC_HTTP_BYTES,
+                    read_timeout,
+                )
+                .await?
             }
         }
     } else {
-        hub_http_send_plain(web_port, method, path, payload, MAX_RPC_HTTP_BYTES).await?
+        hub_http_send_plain(
+            web_port,
+            method,
+            path,
+            payload,
+            MAX_RPC_HTTP_BYTES,
+            read_timeout,
+        )
+        .await?
     };
 
     if raw.len() > MAX_RPC_HTTP_BYTES {
@@ -18644,9 +18709,28 @@ async fn call_daemon_or_remote_rpc(
     method: &str,
     params: Value,
 ) -> Result<Value, Box<dyn std::error::Error>> {
+    call_daemon_or_remote_rpc_with_timeout(
+        runtime_dir,
+        remote_machine,
+        web_port,
+        method,
+        params,
+        std::time::Duration::from_secs(35),
+    )
+    .await
+}
+
+async fn call_daemon_or_remote_rpc_with_timeout(
+    runtime_dir: &Path,
+    remote_machine: Option<&str>,
+    web_port: u16,
+    method: &str,
+    params: Value,
+    read_timeout: std::time::Duration,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let Some(machine) = normalize_remote_machine(remote_machine) else {
         let mut client = connect_cli_or_seat(runtime_dir).await?;
-        return Ok(client.call(method, params).await?);
+        return Ok(client.call_with_timeout(method, params, read_timeout).await?);
     };
 
     if machine.len() > 128
@@ -18667,7 +18751,16 @@ async fn call_daemon_or_remote_rpc(
         "params": params,
     }))?;
     let path = format!("/api/rpc?machine={machine}");
-    let (status, parsed) = hub_http_request_json(runtime_dir, web_port, "POST", &path, Some(&body)).await?;
+    let (status, parsed) = hub_http_request_json_with_tls_and_timeout(
+        runtime_dir,
+        web_port,
+        "POST",
+        &path,
+        Some(&body),
+        None,
+        read_timeout,
+    )
+    .await?;
     if status >= 400 {
         let msg = parsed
             .get("error")

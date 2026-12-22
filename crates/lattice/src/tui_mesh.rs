@@ -629,6 +629,74 @@ pub async fn fetch_multi_machine_state(
     (sessions, agents)
 }
 
+/// Concurrently fetches live active Seat Agents (`seat.list`, `include_inactive: false`)
+/// across local + all connected remote peer machines so background Seat Agents appear
+/// in the TUI `agents` tray while running and disappear immediately upon auto-shutdown.
+pub async fn fetch_active_seats_all_machines(
+    runtime_dir: &Path,
+    machines: &[MachineInfo],
+) -> Vec<crate::tui::LiveSeatInfo> {
+    let mut join_set = tokio::task::JoinSet::new();
+    for m in machines {
+        if m.status != "connected" && !m.is_local {
+            continue;
+        }
+        let dir = runtime_dir.to_path_buf();
+        let mid = m.id.clone();
+        let mcode = m.code.clone();
+        let is_local = m.is_local;
+        join_set.spawn(async move {
+            let params = if is_local {
+                json!({ "include_inactive": false })
+            } else {
+                json!({ "_machine": mid, "include_inactive": false })
+            };
+            let timeout = if is_local {
+                Duration::from_millis(600)
+            } else {
+                Duration::from_millis(1800)
+            };
+            let res = bus_rpc_call(&dir, "seat.list", params, timeout).await;
+            (mid, mcode, res)
+        });
+    }
+
+    let mut out = Vec::new();
+    while let Some(item) = join_set.join_next().await {
+        let Ok((mid, mcode, Ok(val))) = item else {
+            continue;
+        };
+        let Some(arr) = val["seats"].as_array() else {
+            continue;
+        };
+        for s in arr {
+            let active = s["active"].as_bool().unwrap_or(false);
+            let status = s["status"].as_str().unwrap_or("").to_ascii_lowercase();
+            if !active || !matches!(status.as_str(), "running" | "active" | "starting") {
+                continue;
+            }
+            let Some(seat_id) = s["seat_id"].as_str().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let role = s["role"].as_str().unwrap_or("seat").to_string();
+            let harness = s["harness"]
+                .as_str()
+                .or_else(|| s["current_harness"].as_str())
+                .unwrap_or("seat")
+                .to_string();
+            out.push(crate::tui::LiveSeatInfo {
+                machine_id: mid.clone(),
+                machine_code: mcode.clone(),
+                seat_id: seat_id.to_string(),
+                role,
+                harness,
+                status,
+            });
+        }
+    }
+    out
+}
+
 /// Convert plain screen lines returned by remote `session.pane.read` into a `ScreenSnapshot`.
 pub fn lines_to_snapshot(lines: &[String], cols: u16, rows: u16) -> ScreenSnapshot {
     let cols = cols.max(20);

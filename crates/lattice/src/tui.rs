@@ -46,8 +46,8 @@ use crate::tui_layout::{
     FocusDir, SplitAxis, SplitDirection, SplitNode, find_neighbor, reconcile_tree,
 };
 use crate::tui_mesh::{
-    bus_rpc_call, fetch_all_machines, fetch_multi_machine_state, machine_code_for, pane_key,
-    slugify_machine, spawn_remote_pane_worker, split_pane_key,
+    bus_rpc_call, fetch_active_seats_all_machines, fetch_all_machines, fetch_multi_machine_state,
+    machine_code_for, pane_key, slugify_machine, spawn_remote_pane_worker, split_pane_key,
 };
 use crate::tui_render::{draw_tui, normalize_selection};
 
@@ -192,6 +192,16 @@ impl Default for AgentLifecycle {
             last_working_at: None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSeatInfo {
+    pub machine_id: String,
+    pub machine_code: String,
+    pub seat_id: String,
+    pub role: String,
+    pub harness: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone)]
@@ -982,6 +992,7 @@ pub struct TuiApp {
 
     // Live agent metadata (keyed by `pane_key`), lifecycle hysteresis, screen-promoted harnesses, git & DAGs
     pub agents_by_seat: HashMap<String, (String, AgentState, String)>,
+    pub active_seats: Vec<LiveSeatInfo>,
     pub agent_lifecycle: HashMap<String, AgentLifecycle>,
     pub screen_promoted_harness: HashMap<String, String>,
     pub git_by_cwd: HashMap<String, GitInfo>,
@@ -1085,6 +1096,7 @@ impl Default for TuiApp {
             pty_alive: HashMap::new(),
             pane_scroll_offsets: HashMap::new(),
             agents_by_seat: HashMap::new(),
+            active_seats: Vec::new(),
             agent_lifecycle: HashMap::new(),
             screen_promoted_harness: HashMap::new(),
             git_by_cwd: HashMap::new(),
@@ -1507,29 +1519,52 @@ impl TuiApp {
     pub fn ordered_agents(&self) -> Vec<AgentInfo> {
         let mut out = Vec::new();
         for m in &self.machines {
-            let Some(sess) = self.sessions_by_machine.get(&m.id) else {
-                continue;
-            };
-            for ws in &sess.workspaces {
-                for tab in &ws.tabs {
-                    for pane in &tab.panes {
-                        if let Some((kind, st, _)) = self.pane_agent(&m.id, pane) {
-                            let pk = pane_key(&m.id, &pane.seat_id);
-                            out.push(AgentInfo {
-                                machine_id: m.id.clone(),
-                                machine_code: m.code.clone(),
-                                machine_index: m.index,
-                                workspace_id: ws.id.clone(),
-                                tab_id: tab.id.clone(),
-                                pane_id: pane.id.clone(),
-                                pane_key: pk,
-                                agent_kind: kind,
-                                state: st,
-                                short_target: format!("{}:{}:{}:{}", m.code, ws.id, tab.id, pane.id),
-                            });
+            if let Some(sess) = self.sessions_by_machine.get(&m.id) {
+                for ws in &sess.workspaces {
+                    for tab in &ws.tabs {
+                        for pane in &tab.panes {
+                            if let Some((kind, st, _)) = self.pane_agent(&m.id, pane) {
+                                let pk = pane_key(&m.id, &pane.seat_id);
+                                out.push(AgentInfo {
+                                    machine_id: m.id.clone(),
+                                    machine_code: m.code.clone(),
+                                    machine_index: m.index,
+                                    workspace_id: ws.id.clone(),
+                                    tab_id: tab.id.clone(),
+                                    pane_id: pane.id.clone(),
+                                    pane_key: pk,
+                                    agent_kind: kind,
+                                    state: st,
+                                    short_target: format!(
+                                        "{}:{}:{}:{}",
+                                        m.code, ws.id, tab.id, pane.id
+                                    ),
+                                });
+                            }
                         }
                     }
                 }
+            }
+            // Also list live background Seat Agents running on this host!
+            for s in self.active_seats.iter().filter(|s| s.machine_id == m.id) {
+                let pk = pane_key(&m.id, &s.seat_id);
+                let label = if s.role.is_empty() || s.role.eq_ignore_ascii_case(&s.harness) {
+                    format!("{} [seat]", s.harness)
+                } else {
+                    format!("{}·{}", s.harness, s.role)
+                };
+                out.push(AgentInfo {
+                    machine_id: m.id.clone(),
+                    machine_code: m.code.clone(),
+                    machine_index: m.index,
+                    workspace_id: String::new(),
+                    tab_id: String::new(),
+                    pane_id: "seat".to_string(),
+                    pane_key: pk,
+                    agent_kind: label,
+                    state: AgentState::Working,
+                    short_target: format!("{}:{}", m.code, s.seat_id),
+                });
             }
         }
         if self.config.agent_panel_sort == AgentPanelSort::Priority {
@@ -2069,6 +2104,7 @@ struct BgPollUpdate {
     machines: Option<Vec<MachineInfo>>,
     sessions: HashMap<String, SessionView>,
     agents: HashMap<String, (String, AgentState, String)>,
+    active_seats: Vec<LiveSeatInfo>,
     has_authoritative_agents: bool,
     git: HashMap<String, GitInfo>,
     dags: Vec<(String, String)>,
@@ -2527,14 +2563,18 @@ async fn run_event_loop(
             let mut has_authoritative_agents = false;
             let mut connected = false;
 
+            let mut active_seats: Vec<LiveSeatInfo> = Vec::new();
             if let Some(ref machines) = machines_opt {
-                let (m_sessions, m_agents) =
-                    fetch_multi_machine_state(&bg_run_dir, machines).await;
+                let ((m_sessions, m_agents), m_seats) = tokio::join!(
+                    fetch_multi_machine_state(&bg_run_dir, machines),
+                    fetch_active_seats_all_machines(&bg_run_dir, machines),
+                );
                 if m_sessions.contains_key("local") {
                     connected = true;
                 }
                 sessions = m_sessions;
                 agents = m_agents;
+                active_seats = m_seats;
                 has_authoritative_agents = true;
             }
 
@@ -2566,6 +2606,44 @@ async fn run_event_loop(
                         .await
                         .ok()
                         .and_then(|v| v["result"]["runs"].as_array().cloned());
+
+                    // Fallback local `seat.list` directly via control.sock when bus.sock didn't return local seats
+                    if !active_seats.iter().any(|s| s.machine_id == "local")
+                        && let Ok(sl) = cli2
+                            .call_with_timeout(
+                                "seat.list",
+                                json!({ "include_inactive": false }),
+                                Duration::from_millis(600),
+                            )
+                            .await
+                        && let Some(arr) = sl["result"]["seats"].as_array()
+                    {
+                        for s in arr {
+                            let active = s["active"].as_bool().unwrap_or(false);
+                            let status = s["status"].as_str().unwrap_or("").to_ascii_lowercase();
+                            if !active
+                                || !matches!(status.as_str(), "running" | "active" | "starting")
+                            {
+                                continue;
+                            }
+                            if let Some(sid) = s["seat_id"].as_str().filter(|v| !v.is_empty()) {
+                                active_seats.push(LiveSeatInfo {
+                                    machine_id: "local".to_string(),
+                                    machine_code: machine_code_for(&slugify_machine(
+                                        &detect_hostname(),
+                                    )),
+                                    seat_id: sid.to_string(),
+                                    role: s["role"].as_str().unwrap_or("seat").to_string(),
+                                    harness: s["harness"]
+                                        .as_str()
+                                        .or_else(|| s["current_harness"].as_str())
+                                        .unwrap_or("seat")
+                                        .to_string(),
+                                    status,
+                                });
+                            }
+                        }
+                    }
 
                     // Fallback local `/proc` detection when `bus.sock` isn't running
                     if !has_authoritative_agents
@@ -2614,6 +2692,7 @@ async fn run_event_loop(
                     machines: machines_opt,
                     sessions,
                     agents,
+                    active_seats,
                     has_authoritative_agents,
                     git: cached_git.clone(),
                     dags,
@@ -6983,15 +7062,26 @@ async fn handle_mouse(
                 return out;
             }
 
-            // Sidebar agents (across ALL connected machines!)
+            // Sidebar agents (across ALL connected machines — both Pane Agents and live Seat Agents!)
             if let Some((mid, wid, tid, pid, _)) = app
                 .agent_hitboxes
                 .iter()
                 .find(|(_, _, _, _, r)| hit(*r, x, y))
                 .cloned()
             {
-                app.focus_location(&mid, &wid, &tid, &pid);
-                persist_focus(client, runtime_dir, app).await;
+                if wid.is_empty() && pid == "seat" {
+                    app.select_machine(&mid);
+                    let seat_desc = app
+                        .active_seats
+                        .iter()
+                        .find(|s| s.machine_id == mid)
+                        .map(|s| format!("seat {} ({}) running on {}", s.role, s.seat_id, app.machine_tag(&mid)))
+                        .unwrap_or_else(|| format!("seat running on {}", app.machine_tag(&mid)));
+                    app.show_toast(seat_desc, false, false);
+                } else {
+                    app.focus_location(&mid, &wid, &tid, &pid);
+                    persist_focus(client, runtime_dir, app).await;
+                }
                 out.redraw = true;
                 return out;
             }
@@ -8375,6 +8465,7 @@ fn apply_bg_update(app: &mut TuiApp, upd: BgPollUpdate) {
     for (mid, sv) in upd.sessions {
         app.apply_machine_session(&mid, sv);
     }
+    app.active_seats = upd.active_seats;
 
     if upd.has_authoritative_agents {
         let mut merged = upd.agents;

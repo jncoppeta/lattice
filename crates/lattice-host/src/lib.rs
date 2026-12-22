@@ -308,11 +308,21 @@ impl HostState {
     }
 
     pub async fn daemon_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.daemon_rpc_with_timeout(method, params, std::time::Duration::from_secs(8))
+            .await
+    }
+
+    pub async fn daemon_rpc_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
         let mut client = ControlClient::connect_and_auth_cli(&self.runtime_dir, "web")
             .await
             .map_err(|e| format!("daemon connect/auth failed: {e}"))?;
         client
-            .call(method, params)
+            .call_with_timeout(method, params, timeout)
             .await
             .map_err(|e| format!("daemon RPC '{method}' failed: {e}"))
     }
@@ -526,7 +536,42 @@ async fn dispatch_single_rpc(state: &HostState, req: Value) -> (u16, Value) {
         }
     }
 
-    match state.daemon_rpc(method, params).await {
+    let rpc_timeout = {
+        let m = method.trim().to_ascii_lowercase();
+        let req_ms = params
+            .get("timeout_ms")
+            .or_else(|| params.get("wait_ms"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                params
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .map(|s| s.saturating_mul(1000))
+            })
+            .unwrap_or(0);
+        let is_long = matches!(
+            m.as_str(),
+            "seat.wait"
+                | "msg.wait"
+                | "agent.ask"
+                | "session.pane.ask"
+                | "session.pane.wait"
+                | "queue.pull"
+                | "msg.inbox"
+        ) || (m == "seat.spawn" && params.get("wait").and_then(|v| v.as_bool()).unwrap_or(false));
+        if is_long {
+            let eff_ms = if req_ms > 0 {
+                req_ms.saturating_add(15_000)
+            } else {
+                135_000
+            };
+            std::time::Duration::from_millis(eff_ms.clamp(8_000, 3_660_000))
+        } else {
+            std::time::Duration::from_secs(8)
+        }
+    };
+
+    match state.daemon_rpc_with_timeout(method, params, rpc_timeout).await {
         Ok(mut resp) => {
             if let Some(obj) = resp.as_object_mut() {
                 obj.insert("id".to_string(), id);

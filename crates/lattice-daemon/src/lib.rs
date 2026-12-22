@@ -4694,7 +4694,22 @@ async fn dispatch(
                 notify_parent,
             };
             match state.engine.spawn_controller_seat(req, cb).await {
-                Ok(v) => jsonrpc_ok(id, v),
+                Ok(mut v) => {
+                    if !wait
+                        && let Some(obj) = v.as_object_mut()
+                        && let Some(sid) = obj.get("seat_id").and_then(|x| x.as_str()).map(String::from)
+                    {
+                        obj.insert(
+                            "wait_cmd".to_string(),
+                            json!(format!("lattice seat wait {sid} --timeout-ms 600000 --json")),
+                        );
+                        obj.insert(
+                            "next_step".to_string(),
+                            json!("DO NOT use schedule/timers or sleep polling. Wait with instant <10ms event-driven wakeup by running wait_cmd (or passing multiple seat IDs to `lattice seat wait`)."),
+                        );
+                    }
+                    jsonrpc_ok(id, v)
+                }
                 Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e.to_string(), None),
             }
         }
