@@ -1612,6 +1612,26 @@ fn collect_endpoint_env_for_provider(
 
 /// Builds the exact program, CLI arguments, and env overrides for launching an interactive
 /// coding harness TUI inside a daemon-owned POSIX PTY (Orchestrator or Seat takeover).
+/// Reads the user's configured default `"model"` from `~/.config/opencode/opencode.json`
+/// (or `opencode.jsonc`) so interactive OpenCode TUIs and headless runs ALWAYS pass `--model`
+/// explicitly instead of letting OpenCode's TUI state cache pick an unrelated or quota-capped model.
+fn configured_opencode_default_model() -> Option<String> {
+    let home = std::env::var_os("HOME")?;
+    for fname in ["opencode.json", "opencode.jsonc"] {
+        let p = PathBuf::from(&home).join(".config/opencode").join(fname);
+        if let Ok(raw) = fs::read_to_string(&p)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+            && let Some(m) = parsed["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && is_safe_cli_value(s))
+        {
+            return Some(m.to_string());
+        }
+    }
+    None
+}
+
 pub fn build_interactive_pty_command(
     resolved: &ResolvedHarnessConfig,
     cwd: &Path,
@@ -1708,7 +1728,6 @@ pub fn build_interactive_pty_command(
         }
         "opencode" => {
             collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
-            args.push("--standalone".to_string());
             if is_orchestrator {
                 args.push("--auto".to_string());
             }
@@ -1718,15 +1737,14 @@ pub fn build_interactive_pty_command(
                 args.push("--session".to_string());
                 args.push(sid.to_string());
             }
-            if let Some(mut m) = model {
-                if let Some(effort) = safe_effort
-                    && !m.contains('#')
-                {
-                    m.push('#');
-                    m.push_str(effort);
-                }
-                args.push("--model".to_string());
-                args.push(m);
+            // Note: OpenCode v2.6+ root interactive TUI (`opencode [flags]`) does NOT accept
+            // `--model` (only `opencode run` does). Pass the resolved/configured model via
+            // `OPENCODE_CONFIG_CONTENT` so the TUI honors it without failing flag parsing!
+            if let Some(m) = model.or_else(configured_opencode_default_model) {
+                env_set.insert(
+                    "OPENCODE_CONFIG_CONTENT".to_string(),
+                    json!({ "model": m }).to_string(),
+                );
             }
             if let Some(prompt) = initial_prompt {
                 args.push("--prompt".to_string());
@@ -2495,9 +2513,67 @@ async fn run_codex(
     })
 }
 
+/// Enriches a seat's `SandboxPolicy` with read-only access to the harness executable's directory
+/// (including symlink target) and read-write access to known harness auth/state/cache directories,
+/// while strictly preserving all `hard_denied_paths()` (Lattice secrets, SSH, AWS, etc.).
+fn enrich_sandbox_policy_for_harness(
+    base: &lattice_sandbox::SandboxPolicy,
+    program: &Path,
+) -> lattice_sandbox::SandboxPolicy {
+    let mut pol = base.clone();
+    let denied = pol.hard_denied_paths();
+    let is_denied = |p: &Path| {
+        denied
+            .iter()
+            .any(|d| p == d || p.starts_with(d) || d.starts_with(p))
+    };
+    let push_ro = |pol: &mut lattice_sandbox::SandboxPolicy, p: PathBuf| {
+        if p.exists() && !is_denied(&p) && !pol.extra_ro_paths.contains(&p) {
+            pol.extra_ro_paths.push(p);
+        }
+    };
+    let push_rw = |pol: &mut lattice_sandbox::SandboxPolicy, p: PathBuf| {
+        if p.exists() && !is_denied(&p) && !pol.extra_rw_paths.contains(&p) {
+            pol.extra_rw_paths.push(p);
+        }
+    };
+
+    if let Some(parent) = program.parent() {
+        push_ro(&mut pol, parent.to_path_buf());
+    }
+    if let Ok(canon) = program.canonicalize()
+        && let Some(parent) = canon.parent()
+    {
+        push_ro(&mut pol, parent.to_path_buf());
+    }
+    if let Some(home) = lattice_core::platform::home_dir() {
+        for rel in [".local/bin", ".opencode/bin", ".cargo/bin", ".nvm"] {
+            push_ro(&mut pol, home.join(rel));
+        }
+        for rel in [
+            ".config/opencode",
+            ".local/share/opencode",
+            ".local/state/opencode",
+            ".cache/opencode",
+            ".opencode",
+            ".codex",
+            ".claude",
+            ".cursor",
+            ".gemini",
+            ".grok",
+        ] {
+            push_rw(&mut pol, home.join(rel));
+        }
+    }
+    pol
+}
+
 /// Builds a `tokio::process::Command` wrapped in `lattice-sandbox` when `inv.sandbox` is active
-/// (and `!inv.is_orchestrator`). On Linux, attaches a `pre_exec` hook applying the audited
-/// `seccomp-bpf` anti-escape filter (and direct Landlock LSM if `bwrap` was unavailable).
+/// (and `!inv.is_orchestrator`). On Linux, attaches a `pre_exec` hook applying Landlock LSM +
+/// `seccomp-bpf` anti-escape filter when `bwrap` is unavailable (`!wrapped.enforced`).
+/// Note: when `bwrap` wraps the command (`wrapped.enforced == true`), `pre_exec` MUST NOT block
+/// `SYS_mount` because `bwrap` itself requires `mount("/", MS_SLAVE|MS_REC)` during namespace setup
+/// before dropping all capabilities (`--cap-drop ALL`) and exec'ing the sandboxed child.
 fn build_sandboxed_tokio_command(
     inv: &AdapterInvocation,
     program: &Path,
@@ -2506,25 +2582,31 @@ fn build_sandboxed_tokio_command(
     let pol_opt = if inv.is_orchestrator {
         None
     } else {
-        inv.sandbox.as_ref().filter(|p| p.mode != lattice_sandbox::SandboxMode::Off)
+        inv.sandbox
+            .as_ref()
+            .filter(|p| p.mode != lattice_sandbox::SandboxMode::Off)
+            .map(|p| enrich_sandbox_policy_for_harness(p, program))
     };
 
-    let (cmd_prog, cmd_args, apply_seccomp, fallback_landlock_policy) = if let Some(pol) = pol_opt {
-        let wrapped = lattice_sandbox::wrap_command(pol, program, args).map_err(|e| {
-            AdapterError::ExecutionFailed {
-                code: None,
-                message: format!("OS sandbox failed closed: {e}"),
-            }
-        })?;
-        let fallback_ll = if !wrapped.enforced {
-            Some(pol.clone())
+    let (cmd_prog, cmd_args, apply_seccomp, fallback_landlock_policy) =
+        if let Some(ref pol) = pol_opt {
+            let wrapped = lattice_sandbox::wrap_command(pol, program, args).map_err(|e| {
+                AdapterError::ExecutionFailed {
+                    code: None,
+                    message: format!("OS sandbox failed closed: {e}"),
+                }
+            })?;
+            let fallback_ll = if !wrapped.enforced {
+                Some(pol.clone())
+            } else {
+                None
+            };
+            // Only attach pre_exec seccomp when NOT launching bwrap itself (bwrap calls mount()).
+            let use_pre_exec_seccomp = !wrapped.enforced;
+            (wrapped.program, wrapped.args, use_pre_exec_seccomp, fallback_ll)
         } else {
-            None
+            (program.to_path_buf(), args.to_vec(), false, None)
         };
-        (wrapped.program, wrapped.args, true, fallback_ll)
-    } else {
-        (program.to_path_buf(), args.to_vec(), false, None)
-    };
 
     let mut cmd = Command::new(&cmd_prog);
     cmd.args(&cmd_args);
@@ -2532,7 +2614,9 @@ fn build_sandboxed_tokio_command(
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     if apply_seccomp || fallback_landlock_policy.is_some() {
         let ll_pol = fallback_landlock_policy;
-        let strict = pol_opt.is_some_and(|p| p.mode == lattice_sandbox::SandboxMode::Strict);
+        let strict = pol_opt
+            .as_ref()
+            .is_some_and(|p| p.mode == lattice_sandbox::SandboxMode::Strict);
         unsafe {
             cmd.pre_exec(move || {
                 if let Some(ref pol) = ll_pol
@@ -2559,7 +2643,7 @@ fn build_sandboxed_tokio_command(
     Ok(cmd)
 }
 
-/// Built-in OpenCode adapter (`opencode v2.0.21` — Spike C verified, with live tool-call activity
+/// Built-in OpenCode adapter (`opencode v2.0.21+` — Spike C verified, with live tool-call activity
 /// and endpoint/provider routing).
 async fn run_opencode(
     inv: &AdapterInvocation,
@@ -2570,7 +2654,7 @@ async fn run_opencode(
     let opencode_bin = resolve_harness_program_path("opencode");
     let mut oc_args: Vec<std::ffi::OsString> = vec![
         "run".into(),
-        "--standalone".into(),
+        "--auto".into(),
         "--format".into(),
         "json".into(),
     ];
@@ -2583,7 +2667,7 @@ async fn run_opencode(
         oc_args.push("--session".into());
         oc_args.push(sid.into());
     }
-    if let Some(mut m) = effective_model(inv.model.as_deref(), resolved) {
+    if let Some(mut m) = effective_model(inv.model.as_deref(), resolved).or_else(configured_opencode_default_model) {
         if let Some(effort) = inv
             .reasoning_effort
             .as_deref()
@@ -3303,7 +3387,7 @@ mod tests {
         let cwd = Path::new("/tmp");
         for (provider, expected_flag) in [
             ("codex", "danger-full-access"),
-            ("opencode", "--standalone"),
+            ("opencode", "--auto"),
             ("claude", "--dangerously-skip-permissions"),
             ("agy", "--prompt-interactive"),
             ("grok", "--always-approve"),

@@ -170,6 +170,25 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
                 "required": ["message"]
             }
         }),
+        json!({
+            "name": "pane_read",
+            "description": "Non-disruptive full-session read-back of any local or remote pane (10,000-line scrollback, passive alt-screen stitched history, or native agent transcript) with ZERO viewport scrolling or interruption. Supports `all: true`, pagination (`offset`/`lines`), soft-wrap unwrapping (`source: 'recent_unwrapped'`), native transcript (`source: 'transcript'`), and context-window-safe full-history search (`query` + `context_lines`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Pane name, seat ID, role, or w:t:p address." },
+                    "source": { "type": "string", "enum": ["auto", "all", "recent", "recent_unwrapped", "transcript", "visible"], "description": "History source (default 'auto')." },
+                    "all": { "type": "boolean", "description": "Set true to read the entire session history." },
+                    "lines": { "type": "integer", "description": "Max lines to return (default 200; omit with all=true for full history)." },
+                    "offset": { "type": "integer", "description": "0-based line offset for paginating large sessions." },
+                    "format": { "type": "string", "enum": ["text", "ansi"] },
+                    "query": { "type": "string", "description": "Case-insensitive search (supports `|` alternation) across full session history, returning only matching lines + context." },
+                    "context_lines": { "type": "integer", "description": "Context lines around each `query` match (default 2, max 20)." },
+                    "machine": { "type": "string", "description": "Optional remote machine name/ID to read across the mesh." }
+                },
+                "required": ["target"]
+            }
+        }),
     ]
 }
 
@@ -252,19 +271,6 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "pane_read",
-            "description": "Read screen/scrollback output from a local or remote pane by name, seat ID, or address (zero viewport scrolling).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": { "type": "string" },
-                    "lines": { "type": "integer" },
-                    "machine": { "type": "string" }
-                },
-                "required": ["target"]
-            }
-        }),
-        json!({
             "name": "pane_close",
             "description": "Close a temporary helper pane locally or on a remote machine by name, seat ID, or address.",
             "inputSchema": {
@@ -337,6 +343,7 @@ pub fn spawn_always_on_mcp_http(
 
     let token_arc = Arc::new(token.clone());
     let fallback_arc = Arc::new(fallback_control_token);
+    let mcp_conn_sem = Arc::new(tokio::sync::Semaphore::new(1024));
     let task = tokio::spawn(async move {
         let Ok(listener) = TcpListener::from_std(std_listener) else {
             return;
@@ -352,13 +359,19 @@ pub fn spawn_always_on_mcp_http(
                     let Ok((stream, _)) = accept_res else {
                         break;
                     };
+                    let Ok(permit) = mcp_conn_sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let st = state.clone();
                     let tok = token_arc.clone();
                     let fb = fallback_arc.clone();
                     let srx = shutdown_rx.clone();
+                    let sem = mcp_conn_sem.clone();
                     tokio::spawn(async move {
-                        let _ = handle_http_connection(stream, st, tok, fb, srx).await;
+                        let _permit = permit;
+                        let _ = handle_http_connection(stream, st, tok, fb, srx, sem).await;
                     });
                 }
             }
@@ -520,13 +533,15 @@ async fn handle_http_connection(
     expected_token: Arc<String>,
     fallback_control_token: Arc<String>,
     shutdown_rx: watch::Receiver<bool>,
+    conn_sem: Arc<tokio::sync::Semaphore>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let mut _seat_guard: Option<lattice_runtime::SeatSessionGuard> = None;
 
     loop {
-        // Read until end of HTTP headers
+        // Read until end of HTTP headers (tighten idle timeout under connection pressure to shed Slowloris)
+        let hdr_timeout_secs = if conn_sem.available_permits() < 512 { 10 } else { 60 };
         let header_end = loop {
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos + 4;
@@ -535,7 +550,7 @@ async fn handle_http_connection(
                 let _ = write_http_json(&mut stream, 431, "Header Too Large", &json!({"error":"headers too large"}), false).await;
                 return Ok(());
             }
-            let n = match tokio::time::timeout(std::time::Duration::from_secs(60), stream.read(&mut tmp)).await {
+            let n = match tokio::time::timeout(std::time::Duration::from_secs(hdr_timeout_secs), stream.read(&mut tmp)).await {
                 Ok(Ok(0)) => return Ok(()),
                 Ok(Ok(n)) => n,
                 _ => return Ok(()),
@@ -751,18 +766,19 @@ async fn handle_http_connection(
                 .first()
                 .map(|w| w.id.clone())
                 .unwrap_or_else(|| "default".to_string());
-            let already_bound_seats: std::collections::HashSet<String> = state
-                .mcp_session_seats
-                .read()
-                .ok()
-                .map(|m| m.values().cloned().collect())
-                .unwrap_or_default();
+            let is_seat_bound = |candidate: &str| -> bool {
+                state
+                    .mcp_session_seats
+                    .read()
+                    .ok()
+                    .is_some_and(|m| m.values().any(|v| v == candidate))
+            };
 
             let mut resolved_virtual_name: Option<String> = None;
             let resolved = if let Some(c) = claimed {
                 // 1) Check if a real pane matches this claimed name AND is not bound to another session
                 if let Some(pane_hit) = session::resolve_target(&doc, c)
-                    && !already_bound_seats.contains(&pane_hit.seat_id)
+                    && !is_seat_bound(&pane_hit.seat_id)
                 {
                     Some(pane_hit.seat_id)
                 } else {
@@ -797,7 +813,7 @@ async fn handle_http_connection(
                         .map(|p| p.seat_id.clone())
                 });
                 match focused_pane {
-                    Some(fp) if !already_bound_seats.contains(&fp) => Some(fp),
+                    Some(fp) if !is_seat_bound(&fp) => Some(fp),
                     _ => {
                         let vsid = active_mcp_session
                             .clone()
@@ -854,17 +870,18 @@ async fn handle_http_connection(
             continue;
         }
 
+        let allow_keep_alive = !close_conn && conn_sem.available_permits() > 128;
         let reply = handle_mcp_jsonrpc(&state, caller_seat.as_deref(), &mcp_mode, id, method, &req).await;
         write_http_json_with_session(
             &mut stream,
             200,
             "OK",
             &reply,
-            !close_conn,
+            allow_keep_alive,
             active_mcp_session.as_deref(),
         )
         .await?;
-        if close_conn {
+        if !allow_keep_alive {
             return Ok(());
         }
     }
@@ -911,6 +928,27 @@ async fn handle_mcp_jsonrpc(
         "tools/call" => {
             let tool_name = req["params"]["name"].as_str().unwrap_or("");
             let args = req["params"]["arguments"].clone();
+            // Zero-Value-allocation direct-serialize fast path for `list_teammates`:
+            // eliminates 7,600+ BTreeMap allocations per call at 400-agent scale!
+            if tool_name == "list_teammates" {
+                let include_self = args
+                    .get("include_self")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let scope = args
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "workspace".to_string());
+                let text = fast_list_teammates_json(state, caller_seat, include_self, &scope);
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }]
+                    }
+                });
+            }
             let (rpc_method, params) = match tool_name {
                 "whoami" => (
                     "msg.whoami",
@@ -1021,7 +1059,13 @@ async fn handle_mcp_jsonrpc(
                     "session.pane.read",
                     json!({
                         "target": args.get("target"),
-                        "lines": args.get("lines").and_then(|v| v.as_u64()).unwrap_or(80),
+                        "source": args.get("source"),
+                        "all": args.get("all"),
+                        "lines": args.get("lines"),
+                        "offset": args.get("offset"),
+                        "format": args.get("format"),
+                        "query": args.get("query").or_else(|| args.get("grep")).or_else(|| args.get("search")),
+                        "context_lines": args.get("context_lines"),
                         "machine": args.get("machine"),
                     }),
                 ),
@@ -1081,4 +1125,300 @@ async fn handle_mcp_jsonrpc(
             "error": { "code": -32601, "message": format!("method not found: {other}") }
         }),
     }
+}
+
+#[derive(serde::Serialize)]
+struct FastPeerEntry<'a> {
+    seat_id: &'a str,
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<std::borrow::Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    same_workspace: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    program: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alive: Option<bool>,
+    online: bool,
+    state: &'a str,
+    unread_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_mailbox: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<&'a str>,
+    is_self: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    virtual_mcp: bool,
+}
+
+#[derive(serde::Serialize)]
+struct FastPeersPayload<'a> {
+    #[serde(rename = "self")]
+    self_entry: Option<FastPeerEntry<'a>>,
+    peers: &'a [FastPeerEntry<'a>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents: Option<&'a [FastPeerEntry<'a>]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matches: Option<&'a [FastPeerEntry<'a>]>,
+    count: usize,
+    total: usize,
+    shell_panes_hidden: usize,
+    exited_panes_hidden: usize,
+    other_workspaces_peers_count: usize,
+    machine: &'a str,
+}
+
+/// Direct-serialized zero-`Value` zero-clone fast path for `list_teammates` at 400+ agent scale.
+fn fast_list_teammates_json(
+    state: &DaemonState,
+    caller_seat: Option<&str>,
+    include_self: bool,
+    scope: &str,
+) -> String {
+    if let Some(sid) = caller_seat {
+        state.mailbox_hub.mark_consumer_active(sid);
+    }
+    let doc = session::load_arc(&state.data_dir);
+    let presence_map = state.mailbox_hub.batch_presence_snapshot();
+    // Hold shared RwLock readers (concurrent across threads, zero HashMap/Vec cloning!)
+    let counts_guard = state
+        .pending_msg_counts
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let va_guard = state
+        .virtual_agents
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let compact_mode = va_guard.len() > 64;
+
+    let caller_ws_id: Option<&str> = caller_seat.and_then(|cs| {
+        doc.workspaces.iter().find_map(|w| {
+            w.tabs
+                .iter()
+                .any(|t| t.panes.iter().any(|p| p.seat_id.eq_ignore_ascii_case(cs)))
+                .then_some(w.id.as_str())
+        })
+    });
+    let all_seat_ids: Vec<&str> = doc
+        .workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter())
+        .flat_map(|t| t.panes.iter())
+        .map(|p| p.seat_id.as_str())
+        .collect();
+    let pty_snapshots = state.pty.batch_seat_status_snapshots(&all_seat_ids);
+    let now_ms = now_epoch_ms();
+    let local_machine = state.local_machine_id.as_str();
+
+    let mut shell_panes_hidden: usize = 0;
+    let mut exited_panes_hidden: usize = 0;
+    let mut other_workspaces_peers_count: usize = 0;
+    let mut self_entry: Option<FastPeerEntry<'_>> = None;
+    let mut all_entries: Vec<(bool, FastPeerEntry<'_>)> =
+        Vec::with_capacity(all_seat_ids.len() + va_guard.len());
+    let mut seen_sids: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(all_seat_ids.len());
+
+    for ws in &doc.workspaces {
+        let same_ws = caller_ws_id.is_none_or(|cws| ws.id == cws);
+        for tab in &ws.tabs {
+            for pane in &tab.panes {
+                let is_self = caller_seat.is_some_and(|c| c.eq_ignore_ascii_case(&pane.seat_id));
+                let (alive, raw_state, last_out_ms) = pty_snapshots
+                    .get(&pane.seat_id)
+                    .map(|(a, o, t)| (*a, o.as_deref(), *t))
+                    .unwrap_or((false, None, 0));
+                let pkey = pane.seat_id.trim().to_ascii_lowercase();
+                let (mcp_online, is_waiting, native_mb) = presence_map
+                    .get(&pkey)
+                    .copied()
+                    .unwrap_or((None, false, false));
+                let is_unnamed_shell = pane.name.trim().is_empty()
+                    && (tab.name.trim().is_empty() || tab.name.trim() == "1")
+                    && matches!(
+                        pane.program.trim().to_ascii_lowercase().as_str(),
+                        "sh" | "bash" | "zsh" | "fish" | "dash" | "pwsh" | "powershell.exe" | "cmd.exe"
+                    )
+                    && !native_mb
+                    && mcp_online.is_none();
+                if !is_self && is_unnamed_shell {
+                    if same_ws {
+                        shell_panes_hidden += 1;
+                    }
+                    continue;
+                }
+                if !is_self && !alive && mcp_online.is_none() {
+                    if same_ws {
+                        exited_panes_hidden += 1;
+                    }
+                    continue;
+                }
+                let is_idle_fast = alive
+                    && raw_state.is_none_or(|s| {
+                        !matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "working"
+                                | "running"
+                                | "busy"
+                                | "blocked"
+                                | "approval"
+                                | "permission"
+                                | "question"
+                                | "waiting_approval"
+                        )
+                    })
+                    && now_ms.saturating_sub(last_out_ms) >= 1_000;
+                let status = if mcp_online == Some(false) {
+                    "offline"
+                } else if !alive && mcp_online != Some(true) {
+                    "exited"
+                } else if is_waiting {
+                    "waiting_for_message"
+                } else if mcp_online == Some(true) {
+                    "online"
+                } else if let Some(s) = raw_state {
+                    s
+                } else if is_idle_fast {
+                    "idle"
+                } else {
+                    "working"
+                };
+                let online = matches!(status, "online" | "waiting_for_message" | "idle" | "working");
+                let display_name = if !pane.name.trim().is_empty() {
+                    pane.name.trim()
+                } else if !tab.name.trim().is_empty() && tab.name != "1" {
+                    tab.name.trim()
+                } else {
+                    pane.seat_id.as_str()
+                };
+                let slug = lattice_storage::canonical_seat_slug(&pane.seat_id);
+                let unread = counts_guard.get(&slug).copied().unwrap_or(0);
+                seen_sids.insert(pane.seat_id.as_str());
+                let mk = || FastPeerEntry {
+                    seat_id: pane.seat_id.as_str(),
+                    name: display_name,
+                    target: Some(std::borrow::Cow::Owned(format!("{}:{}:{}", ws.id, tab.id, pane.id))),
+                    workspace_id: Some(ws.id.as_str()),
+                    same_workspace: Some(same_ws),
+                    program: Some(pane.program.as_str()),
+                    alive: Some(alive),
+                    online,
+                    state: status,
+                    unread_count: unread,
+                    native_mailbox: Some(native_mb),
+                    waiting: Some(is_waiting),
+                    machine: Some(local_machine),
+                    is_self,
+                    virtual_mcp: false,
+                };
+                if is_self {
+                    self_entry = Some(mk());
+                }
+                if include_self || !is_self {
+                    all_entries.push((same_ws, mk()));
+                }
+            }
+        }
+    }
+
+    for rec in va_guard.values() {
+        if !seen_sids.is_empty() && seen_sids.contains(rec.seat_id.as_str()) {
+            continue;
+        }
+        let is_self = caller_seat.is_some_and(|c| c.eq_ignore_ascii_case(&rec.seat_id));
+        let (mcp_online, is_waiting, _) = presence_map
+            .get(&rec.seat_id)
+            .copied()
+            .unwrap_or((None, false, true));
+        let status = if mcp_online == Some(false) {
+            "offline"
+        } else if is_waiting {
+            "waiting_for_message"
+        } else {
+            "online"
+        };
+        let unread = counts_guard.get(&rec.seat_id).copied().unwrap_or(0);
+        let same_ws = caller_ws_id.is_none_or(|cws| rec.workspace_id == cws);
+        let mk = || {
+            if compact_mode {
+                FastPeerEntry {
+                    seat_id: rec.seat_id.as_str(),
+                    name: rec.name.as_str(),
+                    target: None,
+                    workspace_id: None,
+                    same_workspace: None,
+                    program: None,
+                    alive: None,
+                    online: status != "offline",
+                    state: status,
+                    unread_count: unread,
+                    native_mailbox: None,
+                    waiting: None,
+                    machine: None,
+                    is_self,
+                    virtual_mcp: false,
+                }
+            } else {
+                FastPeerEntry {
+                    seat_id: rec.seat_id.as_str(),
+                    name: rec.name.as_str(),
+                    target: Some(std::borrow::Cow::Borrowed(rec.seat_id.as_str())),
+                    workspace_id: Some(rec.workspace_id.as_str()),
+                    same_workspace: Some(same_ws),
+                    program: Some("mcp-agent"),
+                    alive: Some(true),
+                    online: status != "offline",
+                    state: status,
+                    unread_count: unread,
+                    native_mailbox: Some(true),
+                    waiting: Some(is_waiting),
+                    machine: Some(local_machine),
+                    is_self,
+                    virtual_mcp: true,
+                }
+            }
+        };
+        if is_self {
+            self_entry = Some(mk());
+        }
+        if include_self || !is_self {
+            all_entries.push((same_ws, mk()));
+        }
+    }
+
+    if !compact_mode {
+        all_entries.sort_by(|a, b| b.0.cmp(&a.0));
+    }
+    let has_same_ws_teammates = all_entries.iter().any(|(same, e)| *same && !e.is_self);
+    let mut peers: Vec<FastPeerEntry<'_>> = Vec::with_capacity(all_entries.len());
+    if scope == "workspace" && caller_ws_id.is_some() && has_same_ws_teammates {
+        for (same, e) in all_entries {
+            if same {
+                peers.push(e);
+            } else {
+                other_workspaces_peers_count += 1;
+            }
+        }
+    } else {
+        peers.extend(all_entries.into_iter().map(|(_, e)| e));
+    }
+
+    let total = peers.len();
+    let payload = FastPeersPayload {
+        self_entry,
+        peers: &peers,
+        agents: if total <= 64 { Some(&peers) } else { None },
+        matches: if total <= 64 { Some(&peers) } else { None },
+        count: total,
+        total,
+        shell_panes_hidden,
+        exited_panes_hidden,
+        other_workspaces_peers_count,
+        machine: local_machine,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
 }

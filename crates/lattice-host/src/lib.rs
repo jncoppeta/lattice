@@ -691,7 +691,11 @@ async fn route_http(state: &HostState, req: &HttpRequest) -> HttpResponse {
     }
 }
 
-async fn handle_connection<S>(mut stream: S, state: HostState)
+async fn handle_connection<S>(
+    mut stream: S,
+    state: HostState,
+    conn_limiter: Arc<tokio::sync::Semaphore>,
+)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -710,7 +714,8 @@ where
                 let wants_close = req
                     .header("connection")
                     .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-                let keep_alive = !wants_close;
+                // Adaptive keep-alive load shedding: prevent Slowloris idle sockets from saturating slots
+                let keep_alive = !wants_close && conn_limiter.available_permits() > 128;
                 let resp = route_http(&state, &req).await;
                 if resp.write_to_with_keep_alive(&mut stream, keep_alive).await.is_err()
                     || !keep_alive
@@ -804,7 +809,7 @@ pub async fn serve_headless_host(
         disc.web_mtls_port = Some(bound_port);
         let _ = write_mtls_discovery(&cfg.runtime_dir, &disc);
     }
-    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(256));
+    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(1024));
 
     // Apply anti-dump + RLIMIT_CORE=0 + Linux deny-by-default seccomp allowlist after bind & TLS load!
     if cfg.apply_process_sandbox {
@@ -840,6 +845,7 @@ pub async fn serve_headless_host(
         let _ = tcp.set_nodelay(true);
         let st = state.clone();
         let acceptor = tls_acceptor.clone();
+        let limiter = conn_limiter.clone();
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -850,10 +856,10 @@ pub async fn serve_headless_host(
                 )
                 .await
                 {
-                    handle_connection(tls_stream, st).await;
+                    handle_connection(tls_stream, st, limiter).await;
                 }
             } else {
-                handle_connection(tcp, st).await;
+                handle_connection(tcp, st, limiter).await;
             }
         });
     }

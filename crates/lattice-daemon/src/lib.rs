@@ -618,6 +618,10 @@ pub struct RunningDaemon {
     mcp_http_task: Option<tokio::task::JoinHandle<()>>,
     cron_task: tokio::task::JoinHandle<()>,
     otlp_task: tokio::task::JoinHandle<()>,
+    /// Exclusive OS-level `flock` on `runtime_dir/daemon.lock` held for the daemon's lifetime.
+    /// Prevents a second daemon from silently hijacking `control.sock` / `control.token` while
+    /// releasing automatically even on `SIGKILL`.
+    _runtime_lock: Option<fs::File>,
 }
 
 struct PendingWebhookBind {
@@ -625,6 +629,46 @@ struct PendingWebhookBind {
     bind_host: Option<String>,
     shutdown_rx: watch::Receiver<bool>,
     strict_port_error: bool,
+}
+
+/// Acquires an exclusive non-blocking OS lock (`flock`) on `runtime_dir/daemon.lock`.
+/// Prevents duplicate daemons from silently unlinking `control.sock` or overwriting `control.token`
+/// while releasing automatically on process exit (even `SIGKILL`).
+fn acquire_runtime_dir_lock(
+    runtime_dir: &Path,
+) -> Result<Option<fs::File>, Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let lock_path = runtime_dir.join("daemon.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            let existing_pid = fs::read_to_string(runtime_dir.join("daemon.pid"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            return Err(format!(
+                "another lattice daemon (pid {existing_pid}) is already running in {} ({err}) — stop it first with 'lattice stop'",
+                runtime_dir.display()
+            )
+            .into());
+        }
+        Ok(Some(file))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = runtime_dir;
+        Ok(None)
+    }
 }
 
 impl RunningDaemon {
@@ -714,6 +758,11 @@ impl RunningDaemon {
         tui_only: bool,
     ) -> Result<(Self, Option<PendingWebhookBind>), Box<dyn std::error::Error>> {
         lattice_core::platform::ensure_private_dir(runtime_dir)?;
+
+        // Acquire an exclusive non-blocking OS lock on `runtime_dir/daemon.lock` BEFORE touching
+        // storage, `control.token`, `daemon.pid`, or `control.sock` so a second daemon instance
+        // can never silently hijack or corrupt a live daemon's runtime directory.
+        let runtime_lock = acquire_runtime_dir_lock(runtime_dir)?;
 
         let store = Storage::open(data_dir)?;
         let _unacked = store.recover_unacked_outbox_count()?;
@@ -946,7 +995,7 @@ impl RunningDaemon {
 
             let tls_loop_state = state.clone();
             let mut tls_shutdown_rx = shutdown_rx.clone();
-            let tls_conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
+            let tls_conn_sem = Arc::new(tokio::sync::Semaphore::new(1024));
             let tls_rt_cleanup = runtime_dir.to_path_buf();
             let tls_pid_cleanup = pid_path.clone();
             let remove_pid_here = effective_mtls.required;
@@ -1026,6 +1075,7 @@ impl RunningDaemon {
                 let _ = st.maintain_memory_tiers(None, None, 500);
                 let _ = st.prune_old_traces(None, None);
                 let _ = st.mark_interrupted_eval_runs();
+                let _ = st.reconcile_orphaned_runs_on_startup();
                 let _ = st.reclaim_all_work_queue_leases();
             }
         }
@@ -1146,7 +1196,7 @@ impl RunningDaemon {
         #[cfg(unix)]
         let control_task = if let Some(listener) = unix_listener {
             let mut unix_shutdown_rx = shutdown_rx.clone();
-            let control_conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
+            let control_conn_sem = Arc::new(tokio::sync::Semaphore::new(1024));
             Some(tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -1179,7 +1229,7 @@ impl RunningDaemon {
         #[cfg(not(unix))]
         let control_task = if let Some((listener, _)) = local_tcp_listener {
             let mut tcp_shutdown_rx = shutdown_rx.clone();
-            let control_conn_sem = Arc::new(tokio::sync::Semaphore::new(128));
+            let control_conn_sem = Arc::new(tokio::sync::Semaphore::new(1024));
             let ep_cleanup = runtime_dir.join("endpoints.json");
             let _ = sock_cleanup;
             Some(tokio::spawn(async move {
@@ -1296,6 +1346,7 @@ impl RunningDaemon {
                 mcp_http_task,
                 cron_task,
                 otlp_task,
+                _runtime_lock: runtime_lock,
             },
             pending_wh,
         ))
@@ -1956,7 +2007,7 @@ where
             }
         }
     });
-    let in_flight_sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let in_flight_sem = Arc::new(tokio::sync::Semaphore::new(256));
     let mut in_flight_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     loop {
@@ -2249,7 +2300,7 @@ async fn dispatch(
                     None,
                 );
             }
-            let policy = { state.store.lock().unwrap().get_mesh_policy().ok() };
+            let policy = state.concurrent_store.get_mesh_policy().ok();
             let Some(policy) = policy else {
                 return jsonrpc_err(
                     id,
@@ -2297,7 +2348,7 @@ async fn dispatch(
             .filter(|p| matches!(*p, "files_download" | "files_upload"))
             .collect();
         if !transfer_policies.is_empty() {
-            let policy = { state.store.lock().unwrap().get_mesh_policy().ok() };
+            let policy = state.concurrent_store.get_mesh_policy().ok();
             let Some(policy) = policy else {
                 return jsonrpc_err(
                     id,
@@ -2350,6 +2401,7 @@ async fn dispatch(
         "dag.create",
         "dag.set",
         "dag.update",
+        "dag.rework",
         "dag.batch",
         "dag.status",
         "dag.get",
@@ -2491,23 +2543,20 @@ async fn dispatch(
             }),
         ),
         (ClientRole::Control, "session.get") => {
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            jsonrpc_ok(id, session::to_json(&session::load(&data)))
+            jsonrpc_ok(id, session::to_json(&session::load(&state.data_dir)))
         }
         (ClientRole::Control, "session.workspace.open") => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
             jsonrpc_ok(
                 id,
-                session::open_workspace(&data, &state.runtime_dir, &state.pty, name, cwd),
+                session::open_workspace(&state.data_dir, &state.runtime_dir, &state.pty, name, cwd),
             )
         }
         (ClientRole::Control, "session.workspace.rename") => {
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::rename_workspace(&data, workspace_id, name) {
+            match session::rename_workspace(&state.data_dir, workspace_id, name) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
             }
@@ -2515,8 +2564,7 @@ async fn dispatch(
         (ClientRole::Control, "session.workspace.move") => {
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
             let direction = params.get("direction").and_then(|v| v.as_str()).unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::move_workspace(&data, workspace_id, direction) {
+            match session::move_workspace(&state.data_dir, workspace_id, direction) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2600,8 +2648,7 @@ async fn dispatch(
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
             let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::rename_tab(&data, workspace_id, tab_id, name) {
+            match session::rename_tab(&state.data_dir, workspace_id, tab_id, name) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
             }
@@ -2611,8 +2658,7 @@ async fn dispatch(
             let tab_id = params.get("tab_id").and_then(|v| v.as_str()).unwrap_or("");
             let target_ws = params.get("target_workspace_id").and_then(|v| v.as_str());
             let direction = params.get("direction").and_then(|v| v.as_str());
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::move_tab(&data, workspace_id, tab_id, target_ws, direction) {
+            match session::move_tab(&state.data_dir, workspace_id, tab_id, target_ws, direction) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2688,8 +2734,7 @@ async fn dispatch(
                 .or_else(|| params.get("seat_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::get_pane(&data, &state.pty, target) {
+            match session::get_pane(&state.data_dir, &state.pty, target) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2727,11 +2772,27 @@ async fn dispatch(
                     .get("harvest_alt_screen")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                query: params
+                    .get("query")
+                    .or_else(|| params.get("grep"))
+                    .or_else(|| params.get("search"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                context_lines: params
+                    .get("context_lines")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).min(20))
+                    .unwrap_or(2),
             };
-            let store_guard = state.store.lock().unwrap();
-            let data = store_guard.data_dir().to_path_buf();
-            match session::read_pane_with_opts(&data, &state.pty, Some(&*store_guard), target, opts)
-            {
+            match session::read_pane_with_opts(
+                &state.data_dir,
+                &state.pty,
+                Some(&state.concurrent_store),
+                target,
+                opts,
+            ) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2747,8 +2808,7 @@ async fn dispatch(
                 .get("bracketed")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::send_text(&data, &state.pty, target, text, bracketed) {
+            match session::send_text(&state.data_dir, &state.pty, target, text, bracketed) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2768,8 +2828,7 @@ async fn dispatch(
                         .collect()
                 })
                 .unwrap_or_default();
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::send_keys(&data, &state.pty, target, &keys) {
+            match session::send_keys(&state.data_dir, &state.pty, target, &keys) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2847,8 +2906,7 @@ async fn dispatch(
                 .or_else(|| params.get("seat_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::respawn_pane(&data, &state.runtime_dir, &state.pty, target) {
+            match session::respawn_pane(&state.data_dir, &state.runtime_dir, &state.pty, target) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2861,8 +2919,7 @@ async fn dispatch(
                 .unwrap_or("");
             let target_ws = params.get("target_workspace_id").and_then(|v| v.as_str());
             let direction = params.get("direction").and_then(|v| v.as_str());
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::move_pane(&data, target, target_ws, direction) {
+            match session::move_pane(&state.data_dir, target, target_ws, direction) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -2871,8 +2928,7 @@ async fn dispatch(
             let workspace_id = params.get("workspace_id").and_then(|v| v.as_str()).unwrap_or("");
             let tab_id = params.get("tab_id").and_then(|v| v.as_str());
             let pane_id = params.get("pane_id").and_then(|v| v.as_str());
-            let data = { state.store.lock().unwrap().data_dir().to_path_buf() };
-            match session::focus_pane(&data, workspace_id, tab_id, pane_id) {
+            match session::focus_pane(&state.data_dir, workspace_id, tab_id, pane_id) {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -3944,13 +4000,14 @@ async fn dispatch(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            let start_res = {
-                state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .start_bundle_run(&bid, ver, &inputs, parent_run, parent_step)
-            };
+            let start_res = state.concurrent_store.start_bundle_run_concurrent(
+                &bid,
+                ver,
+                &inputs,
+                parent_run,
+                parent_step,
+                harness_override.as_deref(),
+            );
             match start_res {
                 Ok((run_id, pinned_version)) => {
                     if auto_execute {
@@ -4247,11 +4304,24 @@ async fn dispatch(
                         }
                     }
                 }
-                let h = seat["current_harness"]
+                let mut h = seat["current_harness"]
                     .as_str()
+                    .filter(|s| !s.trim().is_empty())
                     .map(String::from)
                     .or(role_harness)
-                    .unwrap_or_else(|| "codex".to_string());
+                    .unwrap_or_else(lattice_adapters::default_installed_orchestrator_harness);
+                if h != "mock" && !lattice_adapters::discover_installed_harnesses().iter().any(|d| d.provider == h && d.installed) {
+                    h = lattice_adapters::default_installed_orchestrator_harness();
+                    role_model = None;
+                }
+                if is_coord {
+                    let settings = st.load_settings().unwrap_or_else(|_| json!({}));
+                    if settings["orchestrator_harness"].as_str() != Some(h.as_str()) {
+                        // Never leak a different harness's saved orchestrator_model (e.g. Codex model)
+                        // into an opencode/claude coordinator seat!
+                        role_model = None;
+                    }
+                }
                 let cwd = seat["worktree_path"]
                     .as_str()
                     .map(PathBuf::from)
@@ -5110,12 +5180,12 @@ async fn dispatch(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(200)
                 .clamp(1, 2000) as usize;
-            let (res, retention_days, export_snap) = {
+            let res = state.concurrent_store.list_traces_filtered(
+                run_id, bundle_id, harness, seat_id, trace_id, kind, status, query, limit,
+            );
+            let (retention_days, export_snap) = {
                 let st = state.store.lock().unwrap();
                 (
-                    st.list_traces_filtered(
-                        run_id, bundle_id, harness, seat_id, trace_id, kind, status, query, limit,
-                    ),
                     st.trace_retention_days(),
                     state.trace_bridge.export_snapshot(&st),
                 )
@@ -5469,9 +5539,9 @@ async fn dispatch(
             let run_id = params.get("run_id").and_then(|v| v.as_str());
             let bundle_id = params.get("bundle_id").and_then(|v| v.as_str());
             let harness_filter = params.get("harness").and_then(|v| v.as_str());
-            let res = {
-                let st = state.store.lock().unwrap();
-                st.list_traces_filtered(
+            let res = state
+                .concurrent_store
+                .list_traces_filtered(
                     run_id,
                     bundle_id,
                     harness_filter,
@@ -5482,8 +5552,7 @@ async fn dispatch(
                     None,
                     2000,
                 )
-                .map(|(rows, _)| rows)
-            };
+                .map(|(rows, _)| rows);
             match res {
                 Ok(traces) => {
                     let mut total_in: u64 = 0;
@@ -7373,9 +7442,12 @@ async fn dispatch(
                     );
                 }
             };
-            let is_remote = {
-                let st = state.store.lock().unwrap();
-                !is_local_machine_target(&st, target_machine.as_deref())
+            let is_remote = match target_machine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => false,
+                Some(t) => {
+                    !t.eq_ignore_ascii_case("local")
+                        && !t.eq_ignore_ascii_case(&state.local_machine_id)
+                }
             };
             if is_remote {
                 if is_remote_mesh {
@@ -7423,7 +7495,11 @@ async fn dispatch(
                     Err(msg) => return jsonrpc_err(id, ERR_CONFLICT, msg, None),
                 }
             }
-            let res = {
+            let res = if matches!(role, ClientRole::Control) {
+                state
+                    .concurrent_store
+                    .push_work_queue_job_concurrent(&input)
+            } else {
                 let mut st = state.store.lock().unwrap();
                 if let ClientRole::Adapter {
                     seat_id: auth_sid, ..
@@ -9316,6 +9392,12 @@ async fn dispatch(
                 Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
             }
         }
+        (ClientRole::Control | ClientRole::Adapter { .. }, "dag.rework") => {
+            match dag_engine::rework_dag_node(&state.data_dir, &params) {
+                Ok(v) => jsonrpc_ok(id, v),
+                Err(e) => jsonrpc_err(id, ERR_INVALID_PARAMS, e, None),
+            }
+        }
         (ClientRole::Control | ClientRole::Adapter { .. }, "dag.batch") => {
             match dag_engine::batch_dag_ops(&state.data_dir, &params) {
                 Ok(v) => jsonrpc_ok(id, v),
@@ -9700,7 +9782,15 @@ async fn dispatch(
                     );
                 }
                 let remote_target = to_machine.as_deref().unwrap_or("");
-                let mut fwd = serde_json::to_value(&input).unwrap_or_else(|_| json!({}));
+                // Stamp `_origin_machine` so the remote recipient's `msg.reply` automatically routes back!
+                let mut stamped_input = input;
+                if stamped_input.payload.is_null() {
+                    stamped_input.payload = json!({ "_origin_machine": state.local_machine_id });
+                } else if let Some(obj) = stamped_input.payload.as_object_mut() {
+                    obj.entry("_origin_machine".to_string())
+                        .or_insert_with(|| json!(state.local_machine_id));
+                }
+                let mut fwd = serde_json::to_value(&stamped_input).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = fwd.as_object_mut() {
                     obj.remove("to_machine");
                 }
@@ -9780,26 +9870,14 @@ async fn dispatch(
                     };
                     let (sender_unread, sender_unread_lanes) = if from_seat != "control" {
                         let from_slug = lattice_storage::canonical_seat_slug(&from_seat);
+                        // O(1) lock-free unread counter (avoids synchronous Fjall inbox scan on every send!)
                         let fast_cnt = state
                             .pending_msg_counts
                             .read()
                             .ok()
                             .and_then(|m| m.get(&from_slug).copied())
                             .unwrap_or(0);
-                        if fast_cnt == 0 {
-                            (0, Vec::new())
-                        } else {
-                            state
-                                .concurrent_store
-                                .list_agent_inbox_messages(&from_seat, Some("pending"), 50)
-                                .ok()
-                                .map(|v| {
-                                    let cnt = v.len();
-                                    let (_, lanes) = interleave_messages_by_lane(v);
-                                    (cnt, lanes)
-                                })
-                                .unwrap_or((fast_cnt, Vec::new()))
-                        }
+                        (fast_cnt, Vec::<String>::new())
                     } else {
                         (0, Vec::new())
                     };
@@ -10537,25 +10615,15 @@ async fn dispatch(
                     }
                 }
                 _ => {
-                    // Lock-free O(1) fast path: zero Mutex<Storage> lock, zero Fjall scan, zero SessionDoc clone!
+                    // Lock-free O(1) fast path: zero Mutex<Storage> lock, zero Fjall scan, zero SessionDoc clone,
+                    // AND single-lock batch presence snapshot (eliminates 800+ mutex locks at 400 agents!).
                     let doc = session::load_arc(&state.data_dir);
-                    let st_unread: HashMap<String, usize> = {
-                        let counts_guard = state
-                            .pending_msg_counts
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let mut counts = HashMap::new();
-                        for ws in &doc.workspaces {
-                            for tab in &ws.tabs {
-                                for pane in &tab.panes {
-                                    let slug = lattice_storage::canonical_seat_slug(&pane.seat_id);
-                                    let c = counts_guard.get(&slug).copied().unwrap_or(0);
-                                    counts.insert(pane.seat_id.clone(), c);
-                                }
-                            }
-                        }
-                        counts
-                    };
+                    let presence_map = state.mailbox_hub.batch_presence_snapshot();
+                    let counts_snapshot: HashMap<String, usize> = state
+                        .pending_msg_counts
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     let caller_ws_id: Option<String> = caller_seat.as_deref().and_then(|cs| {
                         doc.workspaces.iter().find_map(|w| {
                             w.tabs
@@ -10579,6 +10647,7 @@ async fn dispatch(
                         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
                         .unwrap_or(0);
                     let mut all_entries: Vec<(bool, Value)> = Vec::new();
+                    let mut seen_sids: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(all_seat_ids.len());
                     for ws in &doc.workspaces {
                         let same_ws = caller_ws_id.as_deref().is_none_or(|cws| ws.id == cws);
                         for tab in &ws.tabs {
@@ -10590,8 +10659,11 @@ async fn dispatch(
                                     .get(&pane.seat_id)
                                     .map(|(a, o, t)| (*a, o.as_deref(), *t))
                                     .unwrap_or((false, None, 0));
-                                let mcp_online = state.mailbox_hub.is_mcp_online(&pane.seat_id);
-                                let native_mb = state.mailbox_hub.is_native_consumer(&pane.seat_id);
+                                let pkey = pane.seat_id.trim().to_ascii_lowercase();
+                                let (mcp_online, is_waiting, native_mb) = presence_map
+                                    .get(&pkey)
+                                    .copied()
+                                    .unwrap_or((None, false, false));
                                 let is_unnamed_shell = pane.name.trim().is_empty()
                                     && (tab.name.trim().is_empty() || tab.name.trim() == "1")
                                     && matches!(
@@ -10631,7 +10703,7 @@ async fn dispatch(
                                     "offline"
                                 } else if !alive && mcp_online != Some(true) {
                                     "exited"
-                                } else if state.mailbox_hub.has_active_waiter(&pane.seat_id) {
+                                } else if is_waiting {
                                     "waiting_for_message"
                                 } else if mcp_online == Some(true) {
                                     "online"
@@ -10650,6 +10722,9 @@ async fn dispatch(
                                 } else {
                                     pane.seat_id.clone()
                                 };
+                                let slug = lattice_storage::canonical_seat_slug(&pane.seat_id);
+                                let unread = counts_snapshot.get(&slug).copied().unwrap_or(0);
+                                seen_sids.insert(pane.seat_id.clone());
                                 let entry = json!({
                                     "seat_id": pane.seat_id,
                                     "name": display_name,
@@ -10664,9 +10739,9 @@ async fn dispatch(
                                     "alive": alive,
                                     "online": online,
                                     "state": status,
-                                    "unread_count": st_unread.get(&pane.seat_id).copied().unwrap_or(0),
+                                    "unread_count": unread,
                                     "native_mailbox": native_mb,
-                                    "waiting": state.mailbox_hub.has_active_waiter(&pane.seat_id),
+                                    "waiting": is_waiting,
                                     "machine": local_machine,
                                     "is_self": is_self,
                                 });
@@ -10679,64 +10754,81 @@ async fn dispatch(
                             }
                         }
                     }
-                    // Merge active virtual global-MCP agents so 16+ concurrent global-install
-                    // agents discover each other with zero collisions!
-                    if let Ok(va) = state.virtual_agents.read() {
-                        let counts_guard = state
-                            .pending_msg_counts
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let seen_sids: std::collections::HashSet<String> = all_entries
-                            .iter()
-                            .filter_map(|(_, e)| e["seat_id"].as_str().map(String::from))
-                            .collect();
-                        for rec in va.values() {
-                            if seen_sids.contains(&rec.seat_id) {
-                                continue;
-                            }
-                            let is_self = caller_seat
-                                .as_deref()
-                                .is_some_and(|c| c.eq_ignore_ascii_case(&rec.seat_id));
-                            let mcp_online = state.mailbox_hub.is_mcp_online(&rec.seat_id);
-                            let status = if mcp_online == Some(false) {
-                                "offline"
-                            } else if state.mailbox_hub.has_active_waiter(&rec.seat_id) {
-                                "waiting_for_message"
-                            } else {
-                                "online"
-                            };
-                            let slug = lattice_storage::canonical_seat_slug(&rec.seat_id);
-                            let unread = counts_guard.get(&slug).copied().unwrap_or(0);
-                            let same_ws = caller_ws_id
-                                .as_deref()
-                                .is_none_or(|cws| rec.workspace_id == cws);
-                            let entry = json!({
-                                "seat_id": rec.seat_id,
-                                "name": rec.name,
-                                "target": rec.seat_id,
-                                "workspace_id": rec.workspace_id,
-                                "workspace_name": "mcp-session",
-                                "same_workspace": same_ws,
-                                "tab_id": "",
-                                "tab_name": rec.name,
-                                "program": "mcp-agent",
-                                "cwd": "",
-                                "alive": true,
-                                "online": status != "offline",
-                                "state": status,
-                                "unread_count": unread,
-                                "native_mailbox": true,
-                                "waiting": state.mailbox_hub.has_active_waiter(&rec.seat_id),
-                                "machine": local_machine,
-                                "is_self": is_self,
-                                "virtual_mcp": true,
-                            });
-                            if is_self {
-                                self_entry = Some(entry.clone());
-                            }
-                            if include_self || !is_self {
-                                all_entries.push((same_ws, entry));
-                            }
+                    // Snapshot virtual global-MCP agents & release RwLock immediately (zero writer starvation at 400+ agents!)
+                    let now_ms_peers = now_epoch_ms;
+                    let mut stale_va_ids: Vec<String> = Vec::new();
+                    let va_snapshot: Vec<VirtualAgentRecord> = state
+                        .virtual_agents
+                        .read()
+                        .map(|va| va.values().cloned().collect())
+                        .unwrap_or_default();
+                    all_entries.reserve(va_snapshot.len());
+                    for rec in va_snapshot {
+                        if seen_sids.contains(&rec.seat_id) {
+                            continue;
+                        }
+                        let is_self = caller_seat
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&rec.seat_id));
+                        let pkey = rec.seat_id.trim().to_ascii_lowercase();
+                        let (mcp_online, is_waiting, _) = presence_map
+                            .get(&pkey)
+                            .copied()
+                            .unwrap_or((None, false, true));
+                        let status = if mcp_online == Some(false) {
+                            "offline"
+                        } else if is_waiting {
+                            "waiting_for_message"
+                        } else {
+                            "online"
+                        };
+                        let slug = lattice_storage::canonical_seat_slug(&rec.seat_id);
+                        let unread = counts_snapshot.get(&slug).copied().unwrap_or(0);
+                        // Evict stale offline virtual MCP seats older than 120s so closed sessions never bloat peer lists or traces
+                        if !is_self
+                            && status == "offline"
+                            && unread == 0
+                            && now_ms_peers.saturating_sub(rec.last_seen_ms) > 120_000
+                        {
+                            stale_va_ids.push(rec.seat_id);
+                            continue;
+                        }
+                        let same_ws = caller_ws_id
+                            .as_deref()
+                            .is_none_or(|cws| rec.workspace_id == cws);
+                        let entry = json!({
+                            "seat_id": rec.seat_id,
+                            "name": rec.name,
+                            "target": rec.seat_id,
+                            "workspace_id": rec.workspace_id,
+                            "workspace_name": "mcp-session",
+                            "same_workspace": same_ws,
+                            "tab_id": "",
+                            "tab_name": rec.name,
+                            "program": "mcp-agent",
+                            "cwd": "",
+                            "alive": true,
+                            "online": status != "offline",
+                            "state": status,
+                            "unread_count": unread,
+                            "native_mailbox": true,
+                            "waiting": is_waiting,
+                            "machine": local_machine,
+                            "is_self": is_self,
+                            "virtual_mcp": true,
+                        });
+                        if is_self {
+                            self_entry = Some(entry.clone());
+                        }
+                        if include_self || !is_self {
+                            all_entries.push((same_ws, entry));
+                        }
+                    }
+                    if !stale_va_ids.is_empty()
+                        && let Ok(mut va) = state.virtual_agents.try_write()
+                    {
+                        for sid in stale_va_ids {
+                            va.remove(&sid);
                         }
                     }
                     // Sort same-workspace peers FIRST so agents never confuse unrelated workspaces!
@@ -10778,44 +10870,83 @@ async fn dispatch(
                     .into_iter()
                     .filter(|p| !p["is_self"].as_bool().unwrap_or(false))
                     .collect();
+                let teammate_count = teammates.len();
                 let online_count = teammates
                     .iter()
                     .filter(|p| p["online"].as_bool().unwrap_or(true))
                     .count();
-                jsonrpc_ok(
-                    id,
-                    json!({
-                        "self": self_entry.unwrap_or_else(|| json!({
-                            "seat_id": caller_seat,
+                let self_val = self_entry.unwrap_or_else(|| json!({
+                    "seat_id": caller_seat,
+                    "machine": local_machine,
+                }));
+                if teammate_count > 64 {
+                    // At large fleet scale (>64 agents), return identity + counts + compact 32-peer
+                    // sample on `whoami` (full 400+ roster is served via `list_teammates` fast path).
+                    let sample: Vec<Value> = teammates.into_iter().take(32).collect();
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "self": self_val,
+                            "teammates": sample,
+                            "teammates_truncated": true,
+                            "teammate_count": teammate_count,
+                            "online_teammates_count": online_count,
+                            "shell_panes_hidden": shell_panes_hidden,
+                            "exited_panes_hidden": exited_panes_hidden,
+                            "other_workspaces_peers_count": other_workspaces_peers_count,
                             "machine": local_machine,
-                        })),
-                        "teammates": teammates,
-                        "peers": teammates,
-                        "agents": teammates,
-                        "teammate_count": teammates.len(),
-                        "online_teammates_count": online_count,
-                        "shell_panes_hidden": shell_panes_hidden,
-                        "exited_panes_hidden": exited_panes_hidden,
-                        "other_workspaces_peers_count": other_workspaces_peers_count,
-                        "machine": local_machine,
-                    }),
-                )
+                        }),
+                    )
+                } else {
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "self": self_val,
+                            "teammates": teammates,
+                            "peers": teammates,
+                            "agents": teammates,
+                            "teammate_count": teammate_count,
+                            "online_teammates_count": online_count,
+                            "shell_panes_hidden": shell_panes_hidden,
+                            "exited_panes_hidden": exited_panes_hidden,
+                            "other_workspaces_peers_count": other_workspaces_peers_count,
+                            "machine": local_machine,
+                        }),
+                    )
+                }
             } else {
-                jsonrpc_ok(
-                    id,
-                    json!({
-                        "self": self_entry,
-                        "peers": peers,
-                        "agents": peers,
-                        "matches": peers,
-                        "count": peers.len(),
-                        "total": peers.len(),
-                        "shell_panes_hidden": shell_panes_hidden,
-                        "exited_panes_hidden": exited_panes_hidden,
-                        "other_workspaces_peers_count": other_workspaces_peers_count,
-                        "machine": local_machine,
-                    }),
-                )
+                let total_count = peers.len();
+                if total_count > 64 {
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "self": self_entry,
+                            "peers": peers,
+                            "count": total_count,
+                            "total": total_count,
+                            "shell_panes_hidden": shell_panes_hidden,
+                            "exited_panes_hidden": exited_panes_hidden,
+                            "other_workspaces_peers_count": other_workspaces_peers_count,
+                            "machine": local_machine,
+                        }),
+                    )
+                } else {
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "self": self_entry,
+                            "peers": peers,
+                            "agents": peers,
+                            "matches": peers,
+                            "count": total_count,
+                            "total": total_count,
+                            "shell_panes_hidden": shell_panes_hidden,
+                            "exited_panes_hidden": exited_panes_hidden,
+                            "other_workspaces_peers_count": other_workspaces_peers_count,
+                            "machine": local_machine,
+                        }),
+                    )
+                }
             }
         }
         (ClientRole::Control | ClientRole::Adapter { .. }, "msg.ack") => {
@@ -11040,11 +11171,18 @@ async fn dispatch(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(String::from);
-            let reply_is_remote = {
-                let st = state.store.lock().unwrap();
-                !is_local_machine_target(&st, reply_to_machine.as_deref())
-            };
+                .map(String::from)
+                .or_else(|| {
+                    orig.payload
+                        .get("_origin_machine")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
+            let reply_is_remote = reply_to_machine
+                .as_deref()
+                .is_some_and(|m| !m.eq_ignore_ascii_case(&state.local_machine_id) && !m.eq_ignore_ascii_case("local"));
             if reply_is_remote {
                 if is_remote_mesh {
                     return jsonrpc_err(
@@ -11146,8 +11284,52 @@ async fn dispatch(
                 text,
                 payload,
             };
+            if reply_is_remote {
+                let remote_target = reply_input.to_machine.as_deref().unwrap_or("").to_string();
+                let mut stamped = reply_input;
+                if stamped.payload.is_null() {
+                    stamped.payload = json!({ "_origin_machine": state.local_machine_id });
+                } else if let Some(obj) = stamped.payload.as_object_mut() {
+                    obj.insert("_origin_machine".to_string(), json!(state.local_machine_id));
+                }
+                let mut fwd = serde_json::to_value(&stamped).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = fwd.as_object_mut() {
+                    obj.remove("to_machine");
+                }
+                match state
+                    .federation
+                    .send_remote_agent_message(&remote_target, fwd)
+                    .await
+                {
+                    Ok(resp) => {
+                        return jsonrpc_ok(
+                            id,
+                            json!({
+                                "forwarded": true,
+                                "to_machine": remote_target,
+                                "in_reply_to": orig.msg_id,
+                                "correlation_id": correlation_id,
+                                "lane": reply_lane,
+                                "remote_response": resp,
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        return jsonrpc_err(
+                            id,
+                            ERR_CONFLICT,
+                            format!("failed to deliver remote reply to '{remote_target}': {e}"),
+                            None,
+                        );
+                    }
+                }
+            }
             let enforce_limit = matches!(role, ClientRole::Adapter { .. });
-            let res = {
+            let res = if !enforce_limit && reply_input.idempotency_key.is_none() {
+                state
+                    .concurrent_store
+                    .enqueue_agent_message_concurrent(&reply_input, is_remote_mesh)
+            } else {
                 state
                     .store
                     .lock()
@@ -11164,24 +11346,18 @@ async fn dispatch(
                         state.mailbox_hub.inbox_seq(&msg.to_target)
                     };
                     let (sender_unread, sender_unread_lanes) = if msg.from_seat != "control" {
-                        state
-                            .store
-                            .lock()
+                        let slug = canonical_seat_slug(&msg.from_seat);
+                        let cnt = state
+                            .pending_msg_counts
+                            .read()
                             .ok()
-                            .and_then(|st| st.list_agent_inbox_messages(&msg.from_seat, Some("pending"), 50).ok())
-                            .map(|v| {
-                                let cnt = v.len();
-                                let (_, lanes) = interleave_messages_by_lane(v);
-                                (cnt, lanes)
-                            })
-                            .unwrap_or((0, Vec::new()))
+                            .and_then(|g| g.get(&slug).copied())
+                            .unwrap_or(0);
+                        (cnt, Vec::<String>::new())
                     } else {
                         (0, Vec::new())
                     };
-                    let name_map = {
-                        let d = state.store.lock().unwrap().data_dir().to_path_buf();
-                        session::seat_display_names(&session::load(&d))
-                    };
+                    let name_map = session::seat_display_names_cached(&state.data_dir);
                     let to_name = name_map
                         .get(&msg.to_target)
                         .cloned()
@@ -12061,6 +12237,7 @@ fn seat_scope_for_adapter(store: &Storage, seat_id: &str) -> SeatScope {
     }
 }
 
+#[allow(dead_code)]
 fn is_local_machine_target(store: &Storage, target: Option<&str>) -> bool {
     let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;

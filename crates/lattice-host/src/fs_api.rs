@@ -390,8 +390,21 @@ pub async fn handle_fs_route(state: &HostState, req: &HttpRequest) -> Option<Htt
             if req.body.len() > MAX_UPLOAD_BODY_BYTES {
                 return Some(HttpResponse::json(413, &json!({ "error": "upload exceeds 100 MiB limit" })));
             }
-            let Some(raw) = req.query_param("path") else {
-                return Some(HttpResponse::json(400, &json!({ "error": "missing path parameter" })));
+            let raw = if let Some(p) = req.query_param("path") {
+                p
+            } else if let (Some(dir), Some(name)) = (req.query_param("dir"), req.query_param("name")) {
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains('/')
+                    || name.contains('\\')
+                    || name.contains('\0')
+                {
+                    return Some(HttpResponse::json(400, &json!({ "error": "invalid upload filename" })));
+                }
+                PathBuf::from(dir).join(name).to_string_lossy().into_owned()
+            } else {
+                return Some(HttpResponse::json(400, &json!({ "error": "missing path (or dir+name) parameter" })));
             };
             let p = match validate_fs_path(&raw) {
                 Ok(p) => p,

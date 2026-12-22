@@ -531,9 +531,13 @@ fn apply_node_transition(
 }
 
 pub fn set_dag_node(data_dir: &Path, params: &Value) -> Result<Value, String> {
-    let dag_req = params.get("dag_id").and_then(|v| v.as_str());
+    let dag_req = params
+        .get("dag_id")
+        .or_else(|| params.get("dag"))
+        .and_then(|v| v.as_str());
     let node_id = params
         .get("node")
+        .or_else(|| params.get("node_id"))
         .or_else(|| params.get("id"))
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -574,8 +578,19 @@ pub fn set_dag_node(data_dir: &Path, params: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+pub fn rework_dag_node(data_dir: &Path, params: &Value) -> Result<Value, String> {
+    let mut reworked = params.clone();
+    if let Some(obj) = reworked.as_object_mut() {
+        obj.insert("action".to_string(), json!("rework"));
+    }
+    set_dag_node(data_dir, &reworked)
+}
+
 pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
-    let dag_req = params.get("dag_id").and_then(|v| v.as_str());
+    let dag_req = params
+        .get("dag_id")
+        .or_else(|| params.get("dag"))
+        .and_then(|v| v.as_str());
     let ops_str = params
         .get("ops")
         .and_then(|v| v.as_str())
@@ -624,7 +639,10 @@ pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
 }
 
 pub fn get_dag_status(data_dir: &Path, params: &Value) -> Result<Value, String> {
-    let dag_req = params.get("dag_id").and_then(|v| v.as_str());
+    let dag_req = params
+        .get("dag_id")
+        .or_else(|| params.get("dag"))
+        .and_then(|v| v.as_str());
     with_dags_mut(data_dir, |map| {
         let dag_id = select_dag_id(map, dag_req)?;
         Ok(dag_summary_json(map.get(&dag_id).unwrap()))
@@ -653,7 +671,10 @@ pub fn list_dags(data_dir: &Path) -> Value {
 }
 
 pub fn reset_dag(data_dir: &Path, params: &Value) -> Result<Value, String> {
-    let dag_req = params.get("dag_id").and_then(|v| v.as_str());
+    let dag_req = params
+        .get("dag_id")
+        .or_else(|| params.get("dag"))
+        .and_then(|v| v.as_str());
     with_dags_mut(data_dir, |map| {
         let dag_id = select_dag_id(map, dag_req)?;
         let dag = map.get_mut(&dag_id).unwrap();

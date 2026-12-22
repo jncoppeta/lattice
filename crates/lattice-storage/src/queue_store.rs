@@ -1109,7 +1109,6 @@ pub fn reclaim_expired_leases(
 ) -> Result<usize, StorageError> {
     let cfg = get_queue(ks_queues, queue_name)?;
     let prefix = format!("{}\0", cfg.name);
-    let jobs = decode_ks_prefix::<WorkQueueJob>(ks_jobs, &prefix)?;
     let mut reclaimed = 0usize;
     let now = now_rfc3339();
 
@@ -1117,7 +1116,18 @@ pub fn reclaim_expired_leases(
     let mut batch = db.batch();
     let mut has_writes = false;
 
-    for mut job in jobs {
+    // Stream prefix and skip completed/dead/expired jobs BEFORE JSON deserialization!
+    for guard in ks_jobs.prefix(&prefix) {
+        let (_, v) = guard.into_inner()?;
+        if let Ok(raw) = std::str::from_utf8(&v)
+            && !raw.contains("\"leased\"")
+            && !raw.contains("\"pending\"")
+        {
+            continue;
+        }
+        let Ok(mut job) = serde_json::from_slice::<WorkQueueJob>(&v) else {
+            continue;
+        };
         if job.status == "pending"
             && job.expires_at_ms.is_some_and(|exp| exp <= now_ms)
         {
@@ -1546,7 +1556,6 @@ pub fn pull_jobs_with_options(
     let now_ms = now_epoch_ms();
     let now = now_rfc3339();
     let prefix = format!("{name}\0");
-    let jobs = decode_ks_prefix::<WorkQueueJob>(ks_jobs, &prefix)?;
 
     let mut dlq_cfg_cache: Option<WorkQueueConfig> = None;
     let mut batch = db.batch();
@@ -1555,8 +1564,18 @@ pub fn pull_jobs_with_options(
     let mut reclaimed_ready: HashMap<String, WorkQueueJob> = HashMap::new();
     let mut indexed_dlq: Vec<(String, String)> = Vec::new();
 
-    // Single-pass scan: reclaim expired leases, expire overdue pending jobs, and collect ready jobs.
-    for mut job in jobs {
+    // Single-pass streaming scan: skip completed/dead/expired jobs BEFORE JSON deserialization!
+    for guard in ks_jobs.prefix(&prefix) {
+        let (_, v) = guard.into_inner()?;
+        if let Ok(raw) = std::str::from_utf8(&v)
+            && !raw.contains("\"pending\"")
+            && !raw.contains("\"leased\"")
+        {
+            continue;
+        }
+        let Ok(mut job) = serde_json::from_slice::<WorkQueueJob>(&v) else {
+            continue;
+        };
         if job.status == "pending" && job.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
             job.status = "expired".to_string();
             job.updated_at = now.clone();

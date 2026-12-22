@@ -116,9 +116,66 @@ pub const STORAGE_ENGINE_ID: &str = "fjall-lsm-pure-rust";
 pub const DEFAULT_TRACE_RETENTION_DAYS: u32 = 7;
 pub const MAX_TRACE_RETENTION_DAYS: u32 = 7;
 /// Hard ceiling on stored trace spans so high-volume coding harnesses cannot bloat disk.
-pub const DEFAULT_TRACE_MAX_SPANS: usize = 50_000;
+pub const DEFAULT_TRACE_MAX_SPANS: usize = 10_000;
 /// Default loopback port for the built-in OTLP/HTTP-JSON trace ingest receiver.
 pub const DEFAULT_OTLP_INGEST_PORT: u16 = 4318;
+
+const MAX_TRACE_ATTR_STRING_BYTES: usize = 2_048;
+const MAX_TRACE_ATTR_TOTAL_BYTES: usize = 16_384;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated {}B]", &s[..end], s.len() - end)
+}
+
+fn cap_trace_value_strings(val: &Value, depth: u8) -> Value {
+    if depth >= 6 {
+        return Value::String("[truncated depth]".to_string());
+    }
+    match val {
+        Value::String(s) if s.len() > MAX_TRACE_ATTR_STRING_BYTES => {
+            Value::String(truncate_utf8_bytes(s, MAX_TRACE_ATTR_STRING_BYTES))
+        }
+        Value::Array(arr) => {
+            let cap = arr.len().min(64);
+            Value::Array(
+                arr.iter()
+                    .take(cap)
+                    .map(|v| cap_trace_value_strings(v, depth + 1))
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len().min(64));
+            for (k, v) in map.iter().take(64) {
+                out.insert(k.clone(), cap_trace_value_strings(v, depth + 1));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn cap_trace_attributes(val: &Value) -> Value {
+    let capped = cap_trace_value_strings(val, 0);
+    if let Ok(raw) = serde_json::to_vec(&capped)
+        && raw.len() > MAX_TRACE_ATTR_TOTAL_BYTES
+    {
+        let preview = String::from_utf8_lossy(&raw[..raw.len().min(1024)]).into_owned();
+        return json!({
+            "_truncated": true,
+            "_orig_bytes": raw.len(),
+            "preview": preview,
+        });
+    }
+    capped
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -611,7 +668,10 @@ impl Storage {
             let mut last_err = None;
             let mut opened = None;
             for attempt in 0..40 {
-                match Database::builder(&db_dir).open() {
+                match Database::builder(&db_dir)
+                    .cache_size(16 * 1024 * 1024)
+                    .open()
+                {
                     Ok(db) => {
                         opened = Some(db);
                         break;
@@ -948,6 +1008,26 @@ impl Storage {
         parent_run_id: Option<&str>,
         parent_step_id: Option<&str>,
     ) -> Result<(String, String), StorageError> {
+        self.start_bundle_run_concurrent(
+            bundle_id,
+            version,
+            inputs,
+            parent_run_id,
+            parent_step_id,
+            None,
+        )
+    }
+
+    /// Lock-free concurrent Fjall batch commit for `bundle.start` (zero `Mutex<Storage>` contention!).
+    pub fn start_bundle_run_concurrent(
+        &self,
+        bundle_id: &str,
+        version: Option<&str>,
+        inputs: &Value,
+        parent_run_id: Option<&str>,
+        parent_step_id: Option<&str>,
+        harness_override: Option<&str>,
+    ) -> Result<(String, String), StorageError> {
         let (pinned_ver, doc) = self.get_bundle(bundle_id, version)?;
         let run_id = format!("run_{}", Uuid::now_v7().simple());
         let ts = now_rfc3339();
@@ -957,9 +1037,15 @@ impl Storage {
             .cloned()
             .unwrap_or_default();
 
-        let coord_harness = doc["escalation_policy"]["coordinator"]["harness"]
-            .as_str()
+        let coord_harness = harness_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(String::from)
+            .or_else(|| {
+                doc["escalation_policy"]["coordinator"]["harness"]
+                    .as_str()
+                    .map(String::from)
+            })
             .unwrap_or_else(|| {
                 self.load_settings()
                     .ok()
@@ -1310,6 +1396,33 @@ impl Storage {
         })
     }
 
+    /// Self-cleans any orphaned `queued`/`running`/`waiting` bundle runs and their seats on
+    /// daemon startup (since prior-process seat processes cannot survive a daemon restart),
+    /// preventing stale zombie seats from lingering in the UI's Agents menu.
+    pub fn reconcile_orphaned_runs_on_startup(&mut self) -> Result<usize, StorageError> {
+        let all_runs = decode_ks_all::<StoredRun>(&self.runs)?;
+        let pending_esc_runs: HashSet<String> = decode_ks_all::<StoredRecord>(&self.records)?
+            .into_iter()
+            .filter(|rec| rec.status == "pending")
+            .map(|rec| rec.run_id)
+            .collect();
+        let orphaned: Vec<String> = all_runs
+            .into_iter()
+            .filter(|r| {
+                matches!(r.status.as_str(), "queued" | "running")
+                    && !pending_esc_runs.contains(&r.run_id)
+            })
+            .map(|r| r.run_id)
+            .collect();
+        let mut count = 0usize;
+        for rid in orphaned {
+            if let Ok(cancelled) = self.cancel_bundle_run(&rid) {
+                count += cancelled.len();
+            }
+        }
+        Ok(count)
+    }
+
     /// Cancels a Bundle Run and cascades cancellation to all active child Bundle Runs (`ADR-0012`).
     pub fn cancel_bundle_run(&mut self, run_id: &str) -> Result<Vec<String>, StorageError> {
         let _ = self.get_stored_run(run_id)?;
@@ -1414,8 +1527,21 @@ impl Storage {
                 batch.remove(&self.instances, &inst.instance_id);
             }
         }
-        for tr in decode_ks_all::<StoredTrace>(&self.traces)? {
-            if tr.run_id.as_deref().is_some_and(|r| target_set.contains(r)) {
+        #[derive(Deserialize)]
+        struct TraceRunKey {
+            span_id: String,
+            run_id: Option<String>,
+        }
+        for guard in self.traces.iter() {
+            let bytes = guard.value()?;
+            if let Ok(raw) = std::str::from_utf8(&bytes)
+                && !target_set.iter().any(|rid| raw.contains(*rid))
+            {
+                continue;
+            }
+            if let Ok(tr) = serde_json::from_slice::<TraceRunKey>(&bytes)
+                && tr.run_id.as_deref().is_some_and(|r| target_set.contains(r))
+            {
                 batch.remove(&self.traces, &tr.span_id);
             }
         }
@@ -2409,6 +2535,7 @@ impl Storage {
             .map(String::from)
             .unwrap_or_else(|| format!("sp_{}", Uuid::now_v7().simple()));
         let ts = now_rfc3339();
+        let bounded_attrs = cap_trace_attributes(attributes);
         let tr = StoredTrace {
             span_id: span_id.clone(),
             trace_id: trace_id.to_string(),
@@ -2426,7 +2553,7 @@ impl Storage {
             input_tokens,
             output_tokens,
             cost_usd,
-            attributes: attributes.clone(),
+            attributes: bounded_attrs,
             started_at: ts.clone(),
             ended_at: ts,
         };
@@ -2495,68 +2622,110 @@ impl Storage {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
 
-        let mut traces: Vec<StoredTrace> = decode_ks_all::<StoredTrace>(&self.traces)?
-            .into_iter()
-            .filter(|t| {
+        let cap = limit.clamp(1, 2000);
+        let seat_bare = seat_filter.and_then(|s| {
+            let tail = s.rsplit_once(':').map(|(_, rhs)| rhs).unwrap_or(s);
+            let stripped = tail
+                .strip_prefix("pane-")
+                .or_else(|| tail.strip_prefix('p'))
+                .filter(|rest| !rest.is_empty());
+            Some(stripped.unwrap_or(tail))
+        });
+        // Stream keyspace one record at a time with raw-byte pre-filtering + bounded top-K
+        // eviction so querying/polling never loads all 50,000+ StoredTrace JSON ASTs into RAM.
+        let mut traces: Vec<StoredTrace> = Vec::with_capacity(cap.min(256));
+        let mut total: usize = 0;
+        let compact_threshold = cap.saturating_mul(2).max(64);
+        for guard in self.traces.iter() {
+            let bytes = guard.value()?;
+            if let Ok(raw) = std::str::from_utf8(&bytes) {
                 if let Some(r) = run_id
-                    && t.run_id.as_deref() != Some(r)
+                    && !raw.contains(r)
                 {
-                    return false;
+                    continue;
                 }
                 if let Some(b) = bundle_id
-                    && t.bundle_id.as_deref() != Some(b)
+                    && !raw.contains(b)
                 {
-                    return false;
-                }
-                if let Some(sid) = seat_filter
-                    && !seat_id_matches(t.seat_id.as_deref(), sid)
-                {
-                    return false;
+                    continue;
                 }
                 if let Some(tid) = trace_id
-                    && t.trace_id != tid
+                    && !raw.contains(tid)
                 {
-                    return false;
+                    continue;
                 }
-                if let Some(k) = kind
-                    && !k.eq_ignore_ascii_case("all")
-                    && !t.kind.eq_ignore_ascii_case(k)
+                if let Some(sid) = seat_filter
+                    && !raw.contains(sid)
+                    && !seat_bare.is_some_and(|b| !b.is_empty() && raw.contains(b))
                 {
-                    return false;
+                    continue;
                 }
-                if let Some(st) = status
-                    && !st.eq_ignore_ascii_case("all")
-                    && !t.status.eq_ignore_ascii_case(st)
-                {
-                    return false;
+            }
+            let Ok(t) = serde_json::from_slice::<StoredTrace>(&bytes) else {
+                continue;
+            };
+            if let Some(r) = run_id
+                && t.run_id.as_deref() != Some(r)
+            {
+                continue;
+            }
+            if let Some(b) = bundle_id
+                && t.bundle_id.as_deref() != Some(b)
+            {
+                continue;
+            }
+            if let Some(sid) = seat_filter
+                && !seat_id_matches(t.seat_id.as_deref(), sid)
+            {
+                continue;
+            }
+            if let Some(tid) = trace_id
+                && t.trace_id != tid
+            {
+                continue;
+            }
+            if let Some(k) = kind
+                && !k.eq_ignore_ascii_case("all")
+                && !t.kind.eq_ignore_ascii_case(k)
+            {
+                continue;
+            }
+            if let Some(st) = status
+                && !st.eq_ignore_ascii_case("all")
+                && !t.status.eq_ignore_ascii_case(st)
+            {
+                continue;
+            }
+            if let Some(ref hl) = harness_l {
+                let derived = trace_harness_name(&t).to_ascii_lowercase();
+                if derived != *hl {
+                    continue;
                 }
-                if let Some(ref hl) = harness_l {
-                    let derived = trace_harness_name(t).to_ascii_lowercase();
-                    if derived != *hl {
-                        return false;
-                    }
+            }
+            if let Some(ref q) = query_l {
+                let hay = format!(
+                    "{} {} {} {} {} {}",
+                    t.name,
+                    t.kind,
+                    t.agent.as_deref().unwrap_or(""),
+                    t.seat_id.as_deref().unwrap_or(""),
+                    t.trace_id,
+                    t.attributes
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(q) {
+                    continue;
                 }
-                if let Some(ref q) = query_l {
-                    let hay = format!(
-                        "{} {} {} {} {} {}",
-                        t.name,
-                        t.kind,
-                        t.agent.as_deref().unwrap_or(""),
-                        t.seat_id.as_deref().unwrap_or(""),
-                        t.trace_id,
-                        t.attributes
-                    )
-                    .to_ascii_lowercase();
-                    if !hay.contains(q) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-        let total = traces.len();
+            }
+            total += 1;
+            traces.push(t);
+            if traces.len() >= compact_threshold {
+                traces.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+                traces.truncate(cap);
+            }
+        }
         traces.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-        traces.truncate(limit.clamp(1, 2000));
+        traces.truncate(cap);
         let rows = traces
             .into_iter()
             .map(|t| {
@@ -2627,14 +2796,22 @@ impl Storage {
             .unwrap_or(now_dt)
             .to_rfc3339();
 
-        let all = decode_ks_all::<StoredTrace>(&self.traces)?;
-        let mut kept: Vec<(String, String)> = Vec::with_capacity(all.len());
+        #[derive(Deserialize)]
+        struct TracePruneMeta {
+            span_id: String,
+            started_at: String,
+        }
+        let mut kept: Vec<(String, String)> = Vec::new();
         let mut to_remove: Vec<String> = Vec::new();
-        for t in all {
-            if t.started_at <= cutoff {
-                to_remove.push(t.span_id);
+        for guard in self.traces.iter() {
+            let bytes = guard.value()?;
+            let Ok(meta) = serde_json::from_slice::<TracePruneMeta>(&bytes) else {
+                continue;
+            };
+            if meta.started_at <= cutoff {
+                to_remove.push(meta.span_id);
             } else {
-                kept.push((t.started_at, t.span_id));
+                kept.push((meta.started_at, meta.span_id));
             }
         }
         if kept.len() > cap {
@@ -4299,6 +4476,14 @@ impl Storage {
 
     pub fn push_work_queue_job(
         &mut self,
+        input: &WorkQueuePushInput,
+    ) -> Result<(WorkQueueJob, bool), StorageError> {
+        self.push_work_queue_job_concurrent(input)
+    }
+
+    /// Lock-free concurrent Fjall WAL commit for `queue.push` (zero `Mutex<Storage>` contention!).
+    pub fn push_work_queue_job_concurrent(
+        &self,
         input: &WorkQueuePushInput,
     ) -> Result<(WorkQueueJob, bool), StorageError> {
         let mid = self.local_machine_id();

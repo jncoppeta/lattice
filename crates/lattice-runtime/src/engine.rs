@@ -225,22 +225,26 @@ impl ExecutionEngine {
             let explicit_h = doc["escalation_policy"]["coordinator"]["harness"]
                 .as_str()
                 .map(String::from);
-            let h = if harness_override == Some("mock") && explicit_h.is_none() {
-                "mock".to_string()
+            let settings_h = settings["orchestrator_harness"].as_str().map(String::from);
+            let h = if let Some(ov) = harness_override.map(str::trim).filter(|s| !s.is_empty()) {
+                ov.to_string()
             } else {
                 explicit_h
-                    .or_else(|| settings["orchestrator_harness"].as_str().map(String::from))
-                    .unwrap_or_else(|| "codex".to_string())
+                    .or_else(|| settings_h.clone())
+                    .unwrap_or_else(lattice_adapters::default_installed_orchestrator_harness)
+            };
+            let inherited_model = if settings_h.as_deref() == Some(h.as_str()) {
+                settings["orchestrator_model"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && *s != "default")
+                    .map(String::from)
+            } else {
+                None
             };
             let m = doc["escalation_policy"]["coordinator"]["model"]
                 .as_str()
                 .map(String::from)
-                .or_else(|| {
-                    settings["orchestrator_model"]
-                        .as_str()
-                        .filter(|s| !s.is_empty() && *s != "default")
-                        .map(String::from)
-                });
+                .or(inherited_model);
             let e = settings["orchestrator_reasoning_effort"]
                 .as_str()
                 .filter(|s| !s.is_empty() && *s != "default")
@@ -466,6 +470,9 @@ impl ExecutionEngine {
             .insert(run_id.clone(), harness_override.clone());
         let engine = self.clone();
         tokio::spawn(async move {
+            // Brief grace pause so concurrent `bundle.start` burst RPCs commit and reply (<2ms)
+            // before background coordinator & worktree provisioning touches Fjall/fork-exec.
+            tokio::time::sleep(std::time::Duration::from_millis(12)).await;
             let _ = engine.execute_run(&run_id, harness_override).await;
         });
     }
@@ -1305,14 +1312,20 @@ impl ExecutionEngine {
             .lock()
             .unwrap()
             .update_run_status(run_id, "running", None, None)?;
-        // Spin up the dedicated Bundle Coordinator Seat (`{run_id}:coordinator`) to monitor & mediate this run!
-        self.spin_up_bundle_coordinator(
-            run_id,
-            &bundle_id,
-            &doc,
-            &inputs,
-            harness_override.as_deref(),
-        );
+        // Spin up the dedicated Bundle Coordinator Seat (`{run_id}:coordinator`) off the async worker pool
+        // so fork/exec/PTY creation never stalls concurrent control RPCs.
+        {
+            let eng = self.clone();
+            let rid = run_id.to_string();
+            let bid = bundle_id.clone();
+            let doc_bg = doc.clone();
+            let inputs_bg = inputs.clone();
+            let hov_bg = harness_override.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                eng.spin_up_bundle_coordinator(&rid, &bid, &doc_bg, &inputs_bg, hov_bg.as_deref());
+            })
+            .await;
+        }
         self.emit_graph_update(run_id);
 
         let artifacts_dir = data_dir.join("runs").join(run_id).join("artifacts");
@@ -1553,8 +1566,16 @@ impl ExecutionEngine {
 
         let (cwd, base_sha, wt_path_str) = match ws_mode {
             "isolated_worktree" => {
-                let wt = provision_worktree(data_dir, &repo_path, run_id, &seat_id)
-                    .map_err(|e| RuntimeError::Execution(e.to_string()))?;
+                let dd_bg = data_dir.to_path_buf();
+                let rp_bg = repo_path.clone();
+                let rid_bg = run_id.to_string();
+                let sid_bg = seat_id.clone();
+                let wt = tokio::task::spawn_blocking(move || {
+                    provision_worktree(&dd_bg, &rp_bg, &rid_bg, &sid_bg)
+                })
+                .await
+                .map_err(|e| RuntimeError::Execution(format!("worktree join error: {e}")))?
+                .map_err(|e| RuntimeError::Execution(e.to_string()))?;
                 let p_str = wt.path.display().to_string();
                 (wt.path, wt.base_sha, Some(p_str))
             }

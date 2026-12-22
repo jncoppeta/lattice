@@ -2678,6 +2678,25 @@ fn ingest_otlp_traces_json(
                 } else {
                     "agent"
                 };
+                // Filter out noisy internal loopback HTTP polling spans (e.g. OpenCode Effect SDK
+                // `GET /api/session/:id/message`, `/api/event`, `PersistentPty.daemon.wait`) that
+                // carry zero LLM/tool telemetry and otherwise flood local_traces with hundreds of MB.
+                if status == "ok" && kind == "agent" {
+                    let is_loopback_poll = name == "PersistentPty.daemon.wait"
+                        || (matches!(name, "GET" | "POST" | "OPTIONS" | "HEAD")
+                            && attrs
+                                .get("url.full")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|u| {
+                                    (u.contains("127.0.0.1") || u.contains("localhost"))
+                                        && (u.contains("/api/session/")
+                                            || u.contains("/api/event")
+                                            || u.contains("/api/health"))
+                                }));
+                    if is_loopback_poll {
+                        continue;
+                    }
+                }
                 let redacted_attrs = redact_secrets_value(&Value::Object(attrs));
                 let recorded = {
                     let mut st = store.lock().unwrap();

@@ -430,8 +430,17 @@ pub fn apply_landlock_self(policy: &SandboxPolicy) -> Result<i32, String> {
         }
     };
 
-    // Standard read-only OS trees
-    for ro_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc"] {
+    // Standard read-only OS trees (+ systemd-resolved DNS stub dir on Ubuntu/Debian)
+    for ro_dir in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/proc",
+        "/run/systemd/resolve",
+    ] {
         add_path_rule(Path::new(ro_dir), ro_access);
     }
     // Minimal device nodes for stdio/random/tty
@@ -440,6 +449,11 @@ pub fn apply_landlock_self(policy: &SandboxPolicy) -> Result<i32, String> {
     }
     for ro in &policy.extra_ro_paths {
         add_path_rule(ro, ro_access);
+        if let Ok(canon) = ro.canonicalize()
+            && canon != *ro
+        {
+            add_path_rule(&canon, ro_access);
+        }
     }
 
     // Read-write worktree + /tmp + explicit extras + seat proxy socket
@@ -451,6 +465,11 @@ pub fn apply_landlock_self(policy: &SandboxPolicy) -> Result<i32, String> {
     add_path_rule(Path::new("/tmp"), rw_access);
     for rw in &policy.extra_rw_paths {
         add_path_rule(rw, rw_access);
+        if let Ok(canon) = rw.canonicalize()
+            && canon != *rw
+        {
+            add_path_rule(&canon, rw_access);
+        }
     }
     if let Some(ref sock) = policy.seat_proxy_socket {
         if let Some(parent) = sock.parent() {
@@ -1340,8 +1359,16 @@ pub fn wrap_command(
             if !policy.allow_network {
                 bwrap_args.push("--unshare-net".into());
             }
-            // Minimal read-only OS directories
-            for ro_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
+            // Minimal read-only OS directories (+ systemd-resolved DNS stub dir on Ubuntu/Debian)
+            for ro_dir in [
+                "/usr",
+                "/bin",
+                "/sbin",
+                "/lib",
+                "/lib64",
+                "/etc",
+                "/run/systemd/resolve",
+            ] {
                 let p = Path::new(ro_dir);
                 if p.exists() {
                     bwrap_args.push("--ro-bind".into());
@@ -1356,18 +1383,32 @@ pub fn wrap_command(
             bwrap_args.push("--chdir".into());
             bwrap_args.push(canonical_wt.as_os_str().to_os_string());
 
+            let mut bound_ro: Vec<PathBuf> = Vec::new();
             for ro in &policy.extra_ro_paths {
-                if ro.exists() {
-                    bwrap_args.push("--ro-bind".into());
-                    bwrap_args.push(ro.as_os_str().to_os_string());
-                    bwrap_args.push(ro.as_os_str().to_os_string());
+                for cand in [Some(ro.clone()), ro.canonicalize().ok()] {
+                    if let Some(p) = cand
+                        && p.exists()
+                        && !bound_ro.contains(&p)
+                    {
+                        bwrap_args.push("--ro-bind".into());
+                        bwrap_args.push(p.as_os_str().to_os_string());
+                        bwrap_args.push(p.as_os_str().to_os_string());
+                        bound_ro.push(p);
+                    }
                 }
             }
+            let mut bound_rw: Vec<PathBuf> = Vec::new();
             for rw in &policy.extra_rw_paths {
-                if rw.exists() {
-                    bwrap_args.push("--bind".into());
-                    bwrap_args.push(rw.as_os_str().to_os_string());
-                    bwrap_args.push(rw.as_os_str().to_os_string());
+                for cand in [Some(rw.clone()), rw.canonicalize().ok()] {
+                    if let Some(p) = cand
+                        && p.exists()
+                        && !bound_rw.contains(&p)
+                    {
+                        bwrap_args.push("--bind".into());
+                        bwrap_args.push(p.as_os_str().to_os_string());
+                        bwrap_args.push(p.as_os_str().to_os_string());
+                        bound_rw.push(p);
+                    }
                 }
             }
             if let Some(ref sock) = policy.seat_proxy_socket

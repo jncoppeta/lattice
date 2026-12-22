@@ -1065,7 +1065,7 @@ impl SeatMailboxSlot {
 struct SeatMailboxHubInner {
     slots: Mutex<HashMap<String, Arc<SeatMailboxSlot>>>,
     presence_notify: Arc<Notify>,
-    seq_dir: Option<PathBuf>,
+    seq_writer_tx: Option<std::sync::mpsc::SyncSender<(String, u64)>>,
 }
 
 /// Pure-Rust per-seat event-driven mailbox wakeup hub:
@@ -1143,14 +1143,35 @@ fn sanitize_seq_filename(seat_id: &str) -> String {
 impl SeatMailboxHub {
     pub fn new(runtime_dir: Option<PathBuf>) -> Self {
         let seq_dir = runtime_dir.map(|d| d.join("inbox-seq"));
-        if let Some(ref dir) = seq_dir {
+        let seq_writer_tx = if let Some(ref dir) = seq_dir {
             let _ = lattice_core::platform::ensure_private_dir(dir);
-        }
+            let dir_bg = dir.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(String, u64)>(2048);
+            let _ = std::thread::Builder::new()
+                .name("lattice-inbox-seq-writer".to_string())
+                .spawn(move || {
+                    let mut pending: HashMap<String, u64> = HashMap::new();
+                    while let Ok((seat, seq)) = rx.recv() {
+                        pending.insert(seat, seq);
+                        while let Ok((more_seat, more_seq)) = rx.try_recv() {
+                            pending.insert(more_seat, more_seq);
+                        }
+                        for (s, v) in pending.drain() {
+                            let path = dir_bg.join(format!("{}.seq", sanitize_seq_filename(&s)));
+                            let payload = format!("{v}\n");
+                            let _ = std::fs::write(&path, payload.as_bytes());
+                        }
+                    }
+                });
+            Some(tx)
+        } else {
+            None
+        };
         Self {
             inner: Arc::new(SeatMailboxHubInner {
                 slots: Mutex::new(HashMap::new()),
                 presence_notify: Arc::new(Notify::new()),
-                seq_dir,
+                seq_writer_tx,
             }),
         }
     }
@@ -1163,19 +1184,16 @@ impl SeatMailboxHub {
             .clone()
     }
 
-    /// Bumps the seat's inbox sequence, wakes all parked `msg.wait` waiters FIRST (<1 µs!),
-    /// and writes the 8-byte `.seq` hook marker in-place with a single `std::fs::write` syscall
-    /// (avoiding temp-file + chmod + rename latency on the messaging hot path).
+    /// Bumps the seat's inbox sequence, wakes all parked `msg.wait` waiters FIRST (<5 µs!),
+    /// and enqueues a coalesced background `.seq` hook-file update so `msg.send` NEVER blocks
+    /// a Tokio async worker thread on filesystem syscalls under heavy swarm load.
     pub fn notify_seat(&self, seat_id: &str) -> u64 {
         let slot = self.slot_for(seat_id);
         let next_seq = slot.inbox_seq.fetch_add(1, Ordering::AcqRel) + 1;
         // Wake in-memory waiters BEFORE touching disk so wakeup latency stays sub-millisecond!
         slot.notify.notify_waiters();
-        if let Some(ref dir) = self.inner.seq_dir {
-            let path = dir.join(format!("{}.seq", sanitize_seq_filename(seat_id)));
-            let payload = format!("{next_seq}\n");
-            // Single write inside our already-0700 private `inbox-seq/` directory.
-            let _ = std::fs::write(&path, payload.as_bytes());
+        if let Some(ref tx) = self.inner.seq_writer_tx {
+            let _ = tx.try_send((seat_id.to_string(), next_seq));
         }
         next_seq
     }
@@ -1251,6 +1269,30 @@ impl SeatMailboxHub {
             .unwrap()
             .get(&key)
             .is_some_and(|s| s.active_waiters.load(Ordering::Acquire) > 0)
+    }
+
+    /// Single-lock snapshot of `(mcp_online, has_active_waiter, is_native_consumer)` for every
+    /// tracked seat. Eliminates O(N) mutex contention during 400-agent discovery (`msg.peers`/`msg.whoami`).
+    pub fn batch_presence_snapshot(&self) -> HashMap<String, (Option<bool>, bool, bool)> {
+        let now = now_epoch_ms();
+        let map = self.inner.slots.lock().unwrap();
+        let mut out = HashMap::with_capacity(map.len());
+        for (key, slot) in map.iter() {
+            let mcp_online = if slot.active_mcp_sessions.load(Ordering::Acquire) > 0 {
+                Some(true)
+            } else if slot.ever_mcp_connected.load(Ordering::Acquire) {
+                Some(false)
+            } else {
+                None
+            };
+            let waiting = slot.active_waiters.load(Ordering::Acquire) > 0;
+            let native = waiting || {
+                let last = slot.mcp_connected_epoch_ms.load(Ordering::Acquire);
+                last > 0 && now.saturating_sub(last) <= NATIVE_CONSUMER_TTL_MS
+            };
+            out.insert(key.clone(), (mcp_online, waiting, native));
+        }
+        out
     }
 
     pub fn is_native_consumer(&self, seat_id: &str) -> bool {

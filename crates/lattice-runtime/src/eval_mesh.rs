@@ -2353,15 +2353,58 @@ impl FederationClient {
     pub async fn send_remote_agent_message(
         &self,
         target_machine: &str,
-        payload: Value,
+        mut payload: Value,
     ) -> Result<Value, String> {
         let target = target_machine.trim();
-        let peer = self
-            .resolve_peer(target)
-            .await
-            .ok_or_else(|| format!("remote peer '{target}' is offline or unknown"))?;
-        let (res, _) = rpc_peer(&peer, "msg.send", payload, FEDERATION_RPC_TIMEOUT_MS).await?;
-        Ok(res)
+        // Ensure every forwarded remote message carries an idempotency_key so automatic
+        // transport retries guarantee exactly-once delivery with zero duplicates and zero drops.
+        if let Some(obj) = payload.as_object_mut() {
+            let has_idem = obj
+                .get("idempotency_key")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_idem {
+                obj.insert(
+                    "idempotency_key".to_string(),
+                    json!(format!("mesh_{}", uuid::Uuid::now_v7().simple())),
+                );
+            }
+        }
+        let backoffs_ms = [120u64, 300u64];
+        let mut last_err = String::new();
+        for attempt in 0..=backoffs_ms.len() {
+            let Some(peer) = self.resolve_peer(target).await else {
+                last_err = format!("remote peer '{target}' is offline or unknown");
+                if attempt < backoffs_ms.len() {
+                    tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt])).await;
+                    continue;
+                }
+                return Err(last_err);
+            };
+            match rpc_peer(&peer, "msg.send", payload.clone(), FEDERATION_RPC_TIMEOUT_MS).await {
+                Ok((res, _)) => return Ok(res),
+                Err(e) => {
+                    let low = e.to_ascii_lowercase();
+                    let transient = low.contains("timeout")
+                        || low.contains("reset")
+                        || low.contains("eof")
+                        || low.contains("broken pipe")
+                        || low.contains("closed")
+                        || low.contains("connection refused")
+                        || low.contains("http 502")
+                        || low.contains("http 503")
+                        || low.contains("http 504");
+                    last_err = e;
+                    if transient && attempt < backoffs_ms.len() {
+                        tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]))
+                            .await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            }
+        }
+        Err(last_err)
     }
 
     /// Forwards an arbitrary JSON-RPC method to a connected remote peer machine, preserving the

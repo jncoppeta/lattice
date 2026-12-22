@@ -1827,6 +1827,21 @@ fn terminate_pty_process(pid: u32) {
                 }
             }
         }
+        // Non-blocking SIGKILL escalation after 300ms so TUI harnesses that trap/ignore
+        // SIGHUP+SIGTERM (e.g. Bun/Node CLIs) never survive as 250MB+ orphans after pane close.
+        let _ = std::thread::Builder::new()
+            .name("lattice-pty-reap".to_string())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                unsafe {
+                    if libc::kill(-raw_pid, 0) == 0 {
+                        libc::kill(-raw_pid, libc::SIGKILL);
+                    }
+                    if libc::kill(raw_pid, 0) == 0 {
+                        libc::kill(raw_pid, libc::SIGKILL);
+                    }
+                }
+            });
     }
     #[cfg(not(unix))]
     {

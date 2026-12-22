@@ -43,9 +43,9 @@ const TUNNEL_MTU: usize = 1280;
 const TCP_BUF_SIZE: usize = 256 * 1024;
 const MAX_CONCURRENT_PEERS: usize = 64;
 const MAX_LISTEN_BACKLOG_PER_PORT: usize = 32;
-const MAX_ACTIVE_CONNS: usize = 256;
+const MAX_ACTIVE_CONNS: usize = 512;
 const MAX_PENDING_WRITE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PKT_QUEUE: usize = 2048;
+const MAX_PKT_QUEUE: usize = 4096;
 const DERP_RX_CHANNEL_CAP: usize = 512;
 const UDP_RX_CHANNEL_CAP: usize = 512;
 const MAX_PENDING_MEOW_PEERS: usize = 64;
@@ -303,6 +303,7 @@ struct PeerGate {
     paired_peers: HashSet<[u8; 32]>,
     cached_reg: Option<PeerRegistry>,
     cached_mtime: Option<SystemTime>,
+    last_reject_log: Option<StdInstant>,
 }
 
 impl PeerGate {
@@ -314,7 +315,23 @@ impl PeerGate {
             paired_peers: HashSet::new(),
             cached_reg: None,
             cached_mtime: None,
+            last_reject_log: None,
         }
+    }
+
+    fn log_reject_rate_limited(&mut self, key_str: &str, reason: &str) {
+        let now = StdInstant::now();
+        if self
+            .last_reject_log
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(10))
+        {
+            return;
+        }
+        self.last_reject_log = Some(now);
+        let short = if key_str.len() > 20 { &key_str[..20] } else { key_str };
+        eprintln!(
+            "tailcat: rejected peer {short}... ({reason}; run 'lattice tailcat pair-open' or use the originally paired --key)"
+        );
     }
 
     fn reload_registry_cached(&mut self) -> Option<PeerRegistry> {
@@ -377,6 +394,7 @@ impl PeerGate {
             && let Some(active) = self.active_peer
             && active != peer_pub
         {
+            self.log_reject_rate_limited(&key_str, "single-controller lock active");
             return false;
         }
 
@@ -389,9 +407,14 @@ impl PeerGate {
                 return true;
             }
             if Self::registry_has_revoked_peer(&reg, &key_str) {
+                self.log_reject_rate_limited(&key_str, "peer revoked in peers.json");
                 return false;
             }
-            return reg.is_pair_window_open_at(Self::now_unix_secs());
+            let open = reg.is_pair_window_open_at(Self::now_unix_secs());
+            if !open {
+                self.log_reject_rate_limited(&key_str, "pair_window closed in peers.json");
+            }
+            return open;
         }
         if self.cfg.strict_peer_auth {
             return false;
@@ -781,6 +804,7 @@ async fn run_server_loop(
     let mut peer_by_idx: HashMap<u32, [u8; 32]> = HashMap::new();
     let mut peer_gate = PeerGate::new(cfg.peer_gate);
     let mut active_conns: Vec<BridgedConn> = Vec::new();
+    let mut rr_cursor: usize = 0;
     let mut rate_limiter = HandshakeRateLimiter::new();
     let mut last_derp_rx = StdInstant::now();
     let relay_only = cfg.relay_only;
@@ -1391,9 +1415,9 @@ async fn run_server_loop(
             }
         }
 
-        // Burst-pump smoltcp up to 4 rounds so large TCP windows flush without waiting for 5ms ticks
-        for _ in 0..4 {
-            pump_bridged_conns(&mut sockets, &mut active_conns);
+        // Burst-pump smoltcp up to 8 rounds with round-robin fair QoS scheduling
+        for _ in 0..8 {
+            pump_bridged_conns(&mut sockets, &mut active_conns, &mut rr_cursor);
             iface.poll(smol_now(epoch), &mut device, &mut sockets);
             if device.tx_queue.is_empty() {
                 break;
@@ -1623,9 +1647,22 @@ async fn handle_server_wg_packet(
     }
 }
 
-fn pump_bridged_conns(sockets: &mut SocketSet<'static>, conns: &mut Vec<BridgedConn>) {
-    let mut i = 0;
-    while i < conns.len() {
+/// Round-robin fair-QoS connection pump: rotates start cursor each tick and caps per-tick send
+/// bursts to `8 KiB` so multi-MB file transfers never head-of-line starve interactive RPCs or probes.
+fn pump_bridged_conns(
+    sockets: &mut SocketSet<'static>,
+    conns: &mut Vec<BridgedConn>,
+    rr_cursor: &mut usize,
+) {
+    let n = conns.len();
+    if n == 0 {
+        *rr_cursor = 0;
+        return;
+    }
+    let start = *rr_cursor % n;
+    let mut to_remove: Vec<usize> = Vec::new();
+    for step in 0..n {
+        let i = (start + step) % n;
         let remove = {
             let conn = &mut conns[i];
             let sock = sockets.get_mut::<TcpSocket>(conn.handle);
@@ -1648,7 +1685,7 @@ fn pump_bridged_conns(sockets: &mut SocketSet<'static>, conns: &mut Vec<BridgedC
                 conn.remote_eof_sent = true;
             }
 
-            // 2. Pull from local TCP -> smoltcp (with bounded write buffer cap)
+            // 2. Pull from local TCP -> smoltcp (with bounded write buffer cap & 8 KiB fair quantum)
             if !conn.local_eof {
                 while conn.pending_write.len() < MAX_PENDING_WRITE_BYTES {
                     match conn.from_local.try_recv() {
@@ -1662,7 +1699,7 @@ fn pump_bridged_conns(sockets: &mut SocketSet<'static>, conns: &mut Vec<BridgedC
                 }
             }
             if !conn.pending_write.is_empty() && sock.can_send() {
-                let slice: Vec<u8> = conn.pending_write.iter().copied().take(32 * 1024).collect();
+                let slice: Vec<u8> = conn.pending_write.iter().copied().take(16 * 1024).collect();
                 if let Ok(sent) = sock.send_slice(&slice) {
                     conn.pending_write.drain(..sent);
                 }
@@ -1676,11 +1713,20 @@ fn pump_bridged_conns(sockets: &mut SocketSet<'static>, conns: &mut Vec<BridgedC
                 && (conn.local_eof || conn.remote_eof_sent)
         };
         if remove {
-            let c = conns.swap_remove(i);
-            sockets.remove(c.handle);
-        } else {
-            i += 1;
+            to_remove.push(i);
         }
+    }
+    if !to_remove.is_empty() {
+        to_remove.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in to_remove {
+            let c = conns.swap_remove(idx);
+            sockets.remove(c.handle);
+        }
+    }
+    if !conns.is_empty() {
+        *rr_cursor = (start + 1) % conns.len();
+    } else {
+        *rr_cursor = 0;
     }
 }
 
@@ -1996,6 +2042,7 @@ async fn run_client_loop(
 
     let mut sockets = SocketSet::new(vec![]);
     let mut active_conns: Vec<BridgedConn> = Vec::new();
+    let mut rr_cursor: usize = 0;
     let mut next_ephemeral_port: u16 = 40000;
     let mut direct_addr: Option<SocketAddr> = None;
     let mut last_direct_rx: Option<StdInstant> = None;
@@ -2519,10 +2566,10 @@ async fn run_client_loop(
             }
         }
 
-        // Burst-pump smoltcp up to 4 rounds for high-throughput bulk streaming
-        for _ in 0..4 {
+        // Burst-pump smoltcp up to 8 rounds with round-robin fair QoS scheduling
+        for _ in 0..8 {
             iface.poll(smol_now(epoch), &mut device, &mut sockets);
-            pump_bridged_conns(&mut sockets, &mut active_conns);
+            pump_bridged_conns(&mut sockets, &mut active_conns, &mut rr_cursor);
             iface.poll(smol_now(epoch), &mut device, &mut sockets);
             if !tunnel.is_established() || device.tx_queue.is_empty() {
                 break;
