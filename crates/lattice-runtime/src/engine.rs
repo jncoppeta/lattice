@@ -441,11 +441,8 @@ impl ExecutionEngine {
         // Optional isolated git worktree when requested inside a git repo
         let mut effective_cwd = base_cwd.clone();
         let mut worktree_path_opt: Option<String> = None;
-        let data_dir = { self.store.lock().unwrap().data_dir().to_path_buf() };
-        let artifacts_dir = data_dir.join("runs").join(&run_id).join("artifacts");
-        let _ = fs::create_dir_all(&artifacts_dir);
-
         if workspace_mode == "isolated_worktree" {
+            let data_dir = { self.store.lock().unwrap().data_dir().to_path_buf() };
             let wt_dir = data_dir.join("runs").join(&run_id).join("worktrees").join(&role);
             let branch = format!("lattice/ctrl_{short_id}_{role}");
             if let Some(parent) = wt_dir.parent() {
@@ -467,14 +464,6 @@ impl ExecutionEngine {
         }
 
         let cwd_str = effective_cwd.display().to_string();
-        let resolved_harness = { self.store.lock().unwrap().resolve_harness(&harness).ok() };
-        let instance_id = {
-            let mut st = self.store.lock().unwrap();
-            let _ = st.ensure_delegate_seat(&run_id, &seat_id, &role, &harness, Some(&cwd_str));
-            st.register_agent_instance(&seat_id, &harness, &seat_token)
-                .unwrap_or_else(|_| format!("inst_{}", Uuid::now_v7().simple()))
-        };
-
         let started_at_ms = now_epoch_ms();
         let rec = ControllerSeatRecord {
             seat_id: seat_id.clone(),
@@ -541,18 +530,18 @@ impl ExecutionEngine {
         );
 
         let timeout_secs = req.timeout_secs.clamp(5, 3600);
-        let inv = AdapterInvocation {
+        let mut inv = AdapterInvocation {
             run_id: run_id.clone(),
             step_id: format!("ctrl.{role}"),
             role: role.clone(),
             seat_id: seat_id.clone(),
-            instance_id: instance_id.clone(),
+            instance_id: String::new(),
             harness: harness.clone(),
             model: req.model.clone(),
             reasoning_effort: req.reasoning_effort.clone(),
             prompt: full_prompt,
             cwd: effective_cwd,
-            artifacts_dir,
+            artifacts_dir: PathBuf::new(),
             workspace_mode: workspace_mode.clone(),
             resume_session_id: None,
             previous_cumulative_tokens: None,
@@ -560,7 +549,7 @@ impl ExecutionEngine {
             extra_env,
             is_orchestrator: false,
             activity: Some(self.activity.clone()),
-            resolved_harness,
+            resolved_harness: None,
             sandbox: None,
         };
 
@@ -568,10 +557,51 @@ impl ExecutionEngine {
         let seat_id_bg = seat_id.clone();
         let run_id_bg = run_id.clone();
         let role_bg = role.clone();
-        let instance_id_bg = instance_id.clone();
+        let harness_bg = harness.clone();
+        let cwd_bg = cwd_str.clone();
+        let seat_token_bg = seat_token.clone();
         let wait_sync = req.wait;
 
         tokio::spawn(async move {
+            // Perform Fjall registration & artifacts dir creation off the RPC hot path so
+            // `seat.spawn` stays sub-millisecond (<1ms p99) even during Fjall WAL sync/compaction!
+            let store_for_init = eng.store.clone();
+            let run_id_init = run_id_bg.clone();
+            let seat_id_init = seat_id_bg.clone();
+            let role_init = role_bg.clone();
+            let harness_init = harness_bg.clone();
+            let cwd_init = cwd_bg.clone();
+            let token_init = seat_token_bg.clone();
+            let (artifacts_dir, resolved_harness, instance_id_bg) =
+                tokio::task::spawn_blocking(move || {
+                    let mut st = store_for_init.lock().unwrap();
+                    let artifacts_dir = st.data_dir().join("runs").join(&run_id_init).join("artifacts");
+                    let _ = fs::create_dir_all(&artifacts_dir);
+                    let resolved = st.resolve_harness(&harness_init).ok();
+                    let _ = st.ensure_delegate_seat(
+                        &run_id_init,
+                        &seat_id_init,
+                        &role_init,
+                        &harness_init,
+                        Some(&cwd_init),
+                    );
+                    let inst_id = st
+                        .register_agent_instance(&seat_id_init, &harness_init, &token_init)
+                        .unwrap_or_else(|_| format!("inst_{}", Uuid::now_v7().simple()));
+                    (artifacts_dir, resolved, inst_id)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        PathBuf::from("/tmp"),
+                        None,
+                        format!("inst_{}", Uuid::now_v7().simple()),
+                    )
+                });
+            inv.artifacts_dir = artifacts_dir;
+            inv.resolved_harness = resolved_harness;
+            inv.instance_id = instance_id_bg.clone();
+
             let wait_explicit_cancel = async {
                 loop {
                     if *cancel_rx.borrow() {

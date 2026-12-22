@@ -2143,22 +2143,29 @@ pub async fn run_adapter_turn(
         act.clear_seat(&inv.seat_id);
     }
 
-    if !pty.has_real_pty(&inv.seat_id) {
-        match &res {
-            Ok(r) => {
-                pty.feed_virtual(
-                    &inv.seat_id,
-                    format!("\r\n\x1b[32m[lattice] turn finished: {:?}\x1b[0m\r\n", r.outcome)
-                        .as_bytes(),
-                );
-                pty.mark_virtual_exited(&inv.seat_id, 0);
-            }
-            Err(e) => {
-                pty.feed_virtual(
-                    &inv.seat_id,
-                    format!("\r\n\x1b[31m[lattice] adapter error: {e}\x1b[0m\r\n").as_bytes(),
-                );
-                pty.mark_virtual_exited(&inv.seat_id, 1);
+    if !uses_live_codex_pty {
+        pty.clear_seat_attach_spec(&inv.seat_id);
+        if pty.has_real_pty(&inv.seat_id) {
+            // Viewer had upgraded this seat to a live interactive harness PTY (e.g. `opencode --session`);
+            // preserve its final rendered screen snapshot and cleanly terminate the viewer process!
+            pty.stop_viewer_pty(&inv.seat_id, if res.is_ok() { 0 } else { 1 });
+        } else {
+            match &res {
+                Ok(r) => {
+                    pty.feed_virtual(
+                        &inv.seat_id,
+                        format!("\r\n\x1b[32m[lattice] turn finished: {:?}\x1b[0m\r\n", r.outcome)
+                            .as_bytes(),
+                    );
+                    pty.mark_virtual_exited(&inv.seat_id, 0);
+                }
+                Err(e) => {
+                    pty.feed_virtual(
+                        &inv.seat_id,
+                        format!("\r\n\x1b[31m[lattice] adapter error: {e}\x1b[0m\r\n").as_bytes(),
+                    );
+                    pty.mark_virtual_exited(&inv.seat_id, 1);
+                }
             }
         }
     }
@@ -2813,6 +2820,23 @@ async fn run_opencode(
     let mut lines = BufReader::new(stdout).lines();
 
     let mut session_id = inv.resume_session_id.clone();
+    let mut registered_live_attach = false;
+    if let Some(ref sid) = session_id {
+        registered_live_attach = true;
+        let mut attach_env = inv.extra_env.clone();
+        for (k, v) in &env_set {
+            attach_env.insert(k.clone(), v.clone());
+        }
+        pty.set_seat_attach_spec(
+            &inv.seat_id,
+            lattice_pty::LiveSeatAttachSpec {
+                program: opencode_bin.to_string_lossy().to_string(),
+                args: vec!["--session".to_string(), sid.clone()],
+                cwd: inv.cwd.clone(),
+                env: attach_env,
+            },
+        );
+    }
     let mut assistant_text = String::new();
     let mut saw_step_finish = false;
     let mut in_tok: Option<u64> = None;
@@ -2832,6 +2856,24 @@ async fn run_opencode(
                 .map(str::trim)
                 .filter(|s| is_safe_cli_value(s))
                 .map(String::from);
+        }
+        if !registered_live_attach
+            && let Some(ref sid) = session_id
+        {
+            registered_live_attach = true;
+            let mut attach_env = inv.extra_env.clone();
+            for (k, v) in &env_set {
+                attach_env.insert(k.clone(), v.clone());
+            }
+            pty.set_seat_attach_spec(
+                &inv.seat_id,
+                lattice_pty::LiveSeatAttachSpec {
+                    program: opencode_bin.to_string_lossy().to_string(),
+                    args: vec!["--session".to_string(), sid.clone()],
+                    cwd: inv.cwd.clone(),
+                    env: attach_env,
+                },
+            );
         }
         match ev.get("type").and_then(|v| v.as_str()) {
             Some("step_start") => {

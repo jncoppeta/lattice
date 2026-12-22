@@ -1074,10 +1074,21 @@ impl SeatPtyInner {
     }
 }
 
+/// Specification for lazily attaching a real interactive harness TUI (e.g. `opencode --session <id>`)
+/// to a headless background Seat Agent whenever a human TUI/Web UI viewer clicks into that seat.
+#[derive(Debug, Clone)]
+pub struct LiveSeatAttachSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: HashMap<String, String>,
+}
+
 #[derive(Clone, Default)]
 pub struct PtyManager {
     seats: Arc<Mutex<HashMap<String, Arc<SeatPtyInner>>>>,
     default_env: Arc<Mutex<HashMap<String, String>>>,
+    attach_specs: Arc<Mutex<HashMap<String, LiveSeatAttachSpec>>>,
 }
 
 impl PtyManager {
@@ -1153,18 +1164,299 @@ impl PtyManager {
     }
 
     /// Feeds structured-stream output into a Seat's virtual terminal screen and live subscribers.
+    /// No-op once an interactive harness viewer PTY is actively driving this seat's screen.
     pub fn feed_virtual(&self, seat_id: &str, bytes: &[u8]) {
         let seat = {
             let map = self.seats.lock().unwrap();
             map.get(seat_id).cloned()
         };
         if let Some(s) = seat {
+            if s.pid.lock().unwrap().is_some() {
+                return;
+            }
             s.last_output_epoch_ms
                 .store(now_epoch_ms(), Ordering::Relaxed);
             if let Some(emu) = s.emulator.lock().unwrap().as_mut() {
                 emu.feed(bytes);
             }
             let _ = s.events.send(PtyEvent::Output(bytes.to_vec()));
+        }
+    }
+
+    /// Registers an on-demand interactive harness viewer command (e.g. `opencode --session <id>`)
+    /// for a running headless Seat Agent. If a TUI/Web UI viewer is already attached, immediately
+    /// upgrades the seat's virtual screen in-place to the live interactive harness TUI!
+    pub fn set_seat_attach_spec(&self, seat_id: &str, spec: LiveSeatAttachSpec) {
+        self.attach_specs
+            .lock()
+            .unwrap()
+            .insert(seat_id.to_string(), spec.clone());
+        let upgrade_dims = {
+            let map = self.seats.lock().unwrap();
+            map.get(seat_id).and_then(|s| {
+                let alive = *s.alive.lock().unwrap();
+                let has_pid = s.pid.lock().unwrap().is_some();
+                if alive && !has_pid && s.events.receiver_count() > 0 {
+                    let dims = s
+                        .emulator
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .map(|e| {
+                            let snap = e.snapshot();
+                            (snap.cols, snap.rows)
+                        })
+                        .unwrap_or((100, 30));
+                    Some(dims)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((cols, rows)) = upgrade_dims {
+            let _ = self.upgrade_virtual_to_real_pty(seat_id, &spec, cols, rows);
+        }
+    }
+
+    pub fn clear_seat_attach_spec(&self, seat_id: &str) {
+        self.attach_specs.lock().unwrap().remove(seat_id);
+    }
+
+    /// On-demand viewer upgrade: if `seat_id` is a live headless Seat Agent with a registered
+    /// interactive harness attach spec (such as `opencode --session <ses_id>`) and no real PTY
+    /// running yet, spawns the interactive harness TUI in-place on the seat's `SeatPtyInner`.
+    pub fn ensure_live_harness_pty_for_viewer(&self, seat_id: &str, cols: u16, rows: u16) -> bool {
+        if self.has_real_pty(seat_id) {
+            return true;
+        }
+        let spec = { self.attach_specs.lock().unwrap().get(seat_id).cloned() };
+        let Some(spec) = spec else {
+            return false;
+        };
+        self.upgrade_virtual_to_real_pty(seat_id, &spec, cols, rows)
+            .is_ok()
+    }
+
+    fn upgrade_virtual_to_real_pty(
+        &self,
+        seat_id: &str,
+        spec: &LiveSeatAttachSpec,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Option<u32>, PtyError> {
+        let safe_cols = cols.clamp(10, 512);
+        let safe_rows = rows.clamp(4, 256);
+        let inner = {
+            let map = self.seats.lock().unwrap();
+            map.get(seat_id)
+                .cloned()
+                .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?
+        };
+        if !*inner.alive.lock().unwrap() {
+            return Err(PtyError::SeatNotFound(seat_id.to_string()));
+        }
+        if inner.pid.lock().unwrap().is_some() {
+            return Ok(*inner.pid.lock().unwrap());
+        }
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: safe_rows,
+                cols: safe_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Pty(e.to_string()))?;
+
+        let mut cmd = CommandBuilder::new(&spec.program);
+        for a in &spec.args {
+            cmd.arg(a);
+        }
+        if spec.cwd.exists() {
+            cmd.cwd(&spec.cwd);
+        }
+        for s in SCRUBBED_SECRET_ENVS {
+            cmd.env_remove(s);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("LATTICE_ENV", "1");
+        cmd.env("LATTICE_SEAT_ID", seat_id);
+        cmd.env("SHELL", lattice_core::default_bash_path());
+        if let Ok(defaults) = self.default_env.lock() {
+            for (k, v) in defaults.iter() {
+                if std::env::var_os(k).is_none() && !spec.env.contains_key(k) {
+                    cmd.env(k, v);
+                }
+            }
+        }
+        for (k, v) in &spec.env {
+            if !SCRUBBED_SECRET_ENVS.contains(&k.as_str()) {
+                cmd.env(k, v);
+            }
+        }
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| PtyError::Pty(e.to_string()))?;
+        let pid = child.process_id();
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| PtyError::Pty(e.to_string()))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| PtyError::Pty(e.to_string()))?;
+
+        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
+        let _ = thread::Builder::new()
+            .name("lattice-seat-viewer-writer".to_string())
+            .spawn(move || {
+                while let Ok(chunk) = writer_rx.recv() {
+                    if writer.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    while let Ok(more) = writer_rx.try_recv() {
+                        if writer.write_all(&more).is_err() {
+                            return;
+                        }
+                    }
+                    if writer.flush().is_err() {
+                        break;
+                    }
+                }
+            });
+
+        // Atomically install master/writer/pid into the EXISTING SeatPtyInner; if another
+        // viewer raced and won, cleanly kill our duplicate child and return theirs.
+        {
+            let mut pid_guard = inner.pid.lock().unwrap();
+            if pid_guard.is_some() || !*inner.alive.lock().unwrap() {
+                drop(pid_guard);
+                drop(writer_tx);
+                drop(pair.master);
+                if let Some(p) = pid {
+                    terminate_pty_process(p);
+                }
+                return Ok(*inner.pid.lock().unwrap());
+            }
+            *pid_guard = pid;
+            *inner.master.lock().unwrap() = Some(pair.master);
+            *inner.writer_tx.lock().unwrap() = Some(writer_tx);
+            *inner.emulator.lock().unwrap() = Some(ActiveEmulator::new(safe_cols, safe_rows));
+        }
+
+        // Clear any prior virtual log screen in connected raw_pty clients before TUI draws.
+        let _ = inner.events.send(PtyEvent::Output(b"\x1b[2J\x1b[H".to_vec()));
+
+        let reader_inner = inner.clone();
+        let attach_specs_ref = self.attach_specs.clone();
+        let seat_id_owned = seat_id.to_string();
+        thread::spawn(move || {
+            let mut buf = [0u8; 32768];
+            let mut scanner = OutputProtocolScanner::default();
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let chunk = buf[..n].to_vec();
+                let now_ms = now_epoch_ms();
+                reader_inner
+                    .last_output_epoch_ms
+                    .store(now_ms, Ordering::Relaxed);
+                let scan = scanner.feed(&chunk, &reader_inner.bracketed_paste);
+                if let Some(new_osc7501) = scan.osc7501_update {
+                    *reader_inner.osc7501_state.lock().unwrap() = new_osc7501;
+                }
+                let replies = {
+                    let mut emu_guard = reader_inner.emulator.lock().unwrap();
+                    if let Some(emu) = emu_guard.as_mut() {
+                        emu.feed(&chunk);
+                        emu.take_pty_replies()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if !replies.is_empty()
+                    && let Some(wtx) = reader_inner.writer_tx.lock().unwrap().as_ref()
+                {
+                    for rep in replies {
+                        let _ = wtx.try_send(rep);
+                    }
+                }
+                for clip in scan.osc52_writes {
+                    let _ = reader_inner.events.send(PtyEvent::ClipboardWrite(clip));
+                }
+                let _ = reader_inner.events.send(PtyEvent::Output(chunk));
+            }
+            let _ = child.wait();
+            // Only clear viewer PTY handles if they still belong to this viewer child;
+            // do NOT mark the background Seat Agent dead while its attach_spec is still live!
+            let mut pid_guard = reader_inner.pid.lock().unwrap();
+            if *pid_guard == pid {
+                *pid_guard = None;
+                let _ = reader_inner.writer_tx.lock().unwrap().take();
+                let _ = reader_inner.master.lock().unwrap().take();
+            }
+            drop(pid_guard);
+            let still_live_seat = attach_specs_ref
+                .lock()
+                .unwrap()
+                .contains_key(&seat_id_owned);
+            if !still_live_seat && *reader_inner.alive.lock().unwrap() {
+                reader_inner.finalize_exited(Some(0));
+            }
+        });
+
+        Ok(pid)
+    }
+
+    /// Terminates an on-demand interactive viewer PTY once the last viewer disconnects so
+    /// zero idle viewer TUIs linger in the background while the Seat Agent continues running.
+    pub fn maybe_release_idle_viewer_pty(&self, seat_id: &str) {
+        if !self.attach_specs.lock().unwrap().contains_key(seat_id) {
+            return;
+        }
+        let inner = { self.seats.lock().unwrap().get(seat_id).cloned() };
+        let Some(s) = inner else {
+            return;
+        };
+        if s.events.receiver_count() > 0 {
+            return;
+        }
+        let pid_to_kill = {
+            let mut pid_guard = s.pid.lock().unwrap();
+            let p = pid_guard.take();
+            if p.is_some() {
+                let _ = s.writer_tx.lock().unwrap().take();
+                let _ = s.master.lock().unwrap().take();
+            }
+            p
+        };
+        if let Some(p) = pid_to_kill {
+            terminate_pty_process(p);
+        }
+    }
+
+    /// Snapshots the final interactive viewer screen and cleanly terminates the viewer child
+    /// process when the underlying Seat Agent finishes (zero leaked processes!).
+    pub fn stop_viewer_pty(&self, seat_id: &str, code: i32) {
+        self.attach_specs.lock().unwrap().remove(seat_id);
+        let inner = { self.seats.lock().unwrap().get(seat_id).cloned() };
+        if let Some(s) = inner {
+            let pid_to_kill = s.pid.lock().unwrap().take();
+            s.finalize_exited(Some(code));
+            if let Some(p) = pid_to_kill {
+                terminate_pty_process(p);
+            }
         }
     }
 
@@ -2329,6 +2621,12 @@ where
         return Ok(());
     }
 
+    // Lazily upgrade headless Seat Agents (e.g. `opencode`) to their real interactive harness TUI
+    // (`opencode --session <id>`) the instant a human TUI or Web UI viewer attaches!
+    let req_cols = attach.cols.unwrap_or(100).clamp(10, 512);
+    let req_rows = attach.rows.unwrap_or(30).clamp(4, 256);
+    let _ = pty_manager.ensure_live_harness_pty_for_viewer(&attach.seat_id, req_cols, req_rows);
+
     let mut rx = match pty_manager.subscribe(&attach.seat_id) {
         Ok(rx) => rx,
         Err(_) => {
@@ -2799,6 +3097,8 @@ where
             }
         }
     }
+    drop(rx);
+    pty_manager.maybe_release_idle_viewer_pty(&attach.seat_id);
     Ok(())
 }
 
