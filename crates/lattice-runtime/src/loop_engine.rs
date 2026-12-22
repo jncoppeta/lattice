@@ -407,7 +407,7 @@ async fn deliver_sanitized_to_pty(
     };
     let len = payload.len().saturating_add(1);
     pty.write_paste(target, &payload)?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     pty.write_input(target, b"\r")?;
     Ok(len)
 }

@@ -2941,14 +2941,48 @@ async fn dispatch(
                 .get("target")
                 .or_else(|| params.get("seat_id"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let bracketed = params
-                .get("bracketed")
+                .unwrap_or("")
+                .to_string();
+            let text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let submit = params
+                .get("submit")
+                .or_else(|| params.get("enter"))
+                .or_else(|| params.get("press_enter"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            match session::send_text(&state.data_dir, &state.pty, target, text, bracketed) {
-                Ok(v) => jsonrpc_ok(id, v),
+            let explicit_bracketed = params.get("bracketed").and_then(|v| v.as_bool());
+            let use_bracketed = explicit_bracketed.unwrap_or_else(|| {
+                if !submit {
+                    return false;
+                }
+                let doc = session::load_arc(&state.data_dir);
+                session::resolve_target(&doc, &target)
+                    .map(|r| state.pty.bracketed_paste_enabled(&r.seat_id))
+                    .unwrap_or(false)
+            });
+            match session::send_text(&state.data_dir, &state.pty, &target, &text, use_bracketed) {
+                Ok(mut v) => {
+                    if submit
+                        && let Some(sid) = v.get("seat_id").and_then(|s| s.as_str())
+                    {
+                        // Always pause 100ms between paste/text and Enter (`\r`) so OpenCode/Ink/
+                        // Claude/Codex TUIs never coalesce `\x1b[201~` and `\r` in a single read()
+                        // and leave prompts stuck unsubmitted in the chat input box.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        if let Err(e) = state.pty.write_input(sid, b"\r") {
+                            return jsonrpc_err(id, ERR_CONFLICT, e.to_string(), None);
+                        }
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("submitted".to_string(), json!(true));
+                            obj.insert("bracketed".to_string(), json!(use_bracketed));
+                        }
+                    }
+                    jsonrpc_ok(id, v)
+                }
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
         }
@@ -19304,6 +19338,20 @@ loops:
             respawn_res["result"]["ok"],
             json!(true),
             "pane.respawn alias MUST succeed: {respawn_res}"
+        );
+
+        // (f) `session.pane.send_text` with `submit: true` sends text + 100ms settle + Enter (`\r`)
+        let send_sub = cli
+            .call(
+                "session.pane.send_text",
+                json!({ "target": pane_a_seat, "text": "echo SEND_TEXT_SUBMIT_OK", "submit": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            send_sub["result"]["submitted"],
+            json!(true),
+            "session.pane.send_text submit:true MUST report submitted=true: {send_sub}"
         );
 
         drop(cli);

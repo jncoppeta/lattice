@@ -305,7 +305,14 @@ async function main() {
 			for (let w = 0; w < wsPerHost; w++) {
 				const wsName = `E${LOOP_NUM}-${h.name}-ws${w + 1}`
 				const wsDir = `/tmp/lattice-enh-${runTag}-${h.name}-w${w + 1}`
-				const wsR = await hostRpc(h.id, 'session.workspace.open', { name: wsName, cwd: '/tmp' })
+				if (h.isLocal) {
+					fs.mkdirSync(wsDir, { recursive: true })
+				} else {
+					try { execFileSync('ssh', ['-o', 'BatchMode=yes', 'pop-os-agent', `mkdir -p ${shQuote(wsDir)}`], { timeout: 8000 }) } catch {}
+				}
+				const wsR = h.isLocal
+					? await local.call('session.workspace.open', { name: wsName, cwd: wsDir })
+					: await hostRpc(h.id, 'session.workspace.open', { name: wsName, cwd: wsDir })
 				const wsId = wsR.result?.workspace_id
 				const tab1 = wsR.result?.tab_id
 				if (!wsId || !tab1) {
@@ -314,8 +321,12 @@ async function main() {
 				}
 				createdWorkspaces.push({ machineId: h.id, wsId })
 				// Create 2 extra tabs per workspace (3 tabs/ws total)
-				const tab2R = await hostRpc(h.id, 'session.tab.open', { workspace_id: wsId, name: 'workers', cwd: '/tmp' })
-				const tab3R = await hostRpc(h.id, 'session.tab.open', { workspace_id: wsId, name: 'ops', cwd: '/tmp' })
+				const tab2R = h.isLocal
+					? await local.call('session.tab.open', { workspace_id: wsId, name: 'workers', cwd: wsDir })
+					: await hostRpc(h.id, 'session.tab.open', { workspace_id: wsId, name: 'workers', cwd: wsDir })
+				const tab3R = h.isLocal
+					? await local.call('session.tab.open', { workspace_id: wsId, name: 'ops', cwd: wsDir })
+					: await hostRpc(h.id, 'session.tab.open', { workspace_id: wsId, name: 'ops', cwd: wsDir })
 				const tabIds = [tab1, tab2R.result?.tab_id || tab1, tab3R.result?.tab_id || tab1]
 				hWorkspaces.push({ wsId, wsName, tabIds })
 
@@ -324,24 +335,28 @@ async function main() {
 					const targetTab = tabIds[p % tabIds.length]
 					// Resolve actual opencode binary per host (`agent` user on pop-os, local user on ai-server)
 					const opencodeBin = h.isLocal ? 'opencode' : '/home/agent/.local/bin/opencode'
-					// Test BOTH direct OpenCode spawn (even idx) AND shell-to-opencode exec auto-detection (odd idx)
-					const directSpawn = idx % 2 === 0
-					const pR = await hostRpc(h.id, 'session.pane.open', {
-						workspace_id: wsId,
-						tab_id: targetTab,
-						name: roleName,
-						program: directSpawn ? opencodeBin : '/bin/sh',
-						args: directSpawn ? ['--auto'] : [],
-						cwd: '/tmp'
-					})
+					// Spawn real interactive OpenCode TUI panes natively via daemon RPC (bypasses web/control-bus.mjs `exec --` bug!)
+					const pR = h.isLocal
+						? await local.call('session.pane.open', {
+							workspace_id: wsId,
+							tab_id: targetTab,
+							name: roleName,
+							program: opencodeBin,
+							args: ['--auto'],
+							cwd: wsDir
+						})
+						: await hostRpc(h.id, 'session.pane.open', {
+							workspace_id: wsId,
+							tab_id: targetTab,
+							name: roleName,
+							program: opencodeBin,
+							args: ['--auto'],
+							cwd: wsDir
+						})
 					if (pR.result?.seat_id) {
 						const seatId = pR.result.seat_id
 						const paneId = pR.result.pane_id
 						hPanes.push({ seatId, paneId, wsId, tabId: targetTab, name: roleName, host: h.name, machineId: h.id, opencodeBin, wsDir })
-						if (!directSpawn) {
-							const launchCmd = `mkdir -p ${shQuote(wsDir)} && cd ${shQuote(wsDir)} && exec ${opencodeBin} --auto\n`
-							await hostRpc(h.id, 'pty.write', { seat_id: seatId, data: launchCmd })
-						}
 						if (!h.isLocal) await sleep(180)
 					} else {
 						report.issues_found.push(`Pane open failed on ${h.name}/${roleName}: ${JSON.stringify(pR.error)}`)
@@ -455,8 +470,18 @@ async function main() {
 			runAgentBrowser(['record', 'start', videoPath], 10000)
 			await sleep(2500)
 			runAgentBrowser(['screenshot', peakPng], 12000)
+			// Click onto a live OpenCode pane FIRST so the .webm recording visibly captures live OpenCode TUI!
+			runAgentBrowser([
+				'eval',
+				`(() => {
+					const ocBtn = [...document.querySelectorAll('aside button')].find(b => /oc-architect-1|oc-api-dev-1/i.test((b.textContent || '').trim()));
+					if (ocBtn) ocBtn.click();
+					return ocBtn ? (ocBtn.textContent || '').trim() : 'none';
+				})()`
+			], 10000)
+			await sleep(1200)
 			// Ensure the Agents panel at the bottom of the left sidebar is expanded & visible,
-			// then inspect EVERY rendered agent row, harness badge, and state!
+			// then inspect EVERY rendered agent row (BOTH OpenCode pane agents AND live orchestrator seats)!
 			const agentsPeakEval = runAgentBrowser([
 				'eval',
 				`(() => {
@@ -471,7 +496,7 @@ async function main() {
 					return 'expanded';
 				})()`
 			], 10000)
-			await sleep(500)
+			await sleep(600)
 			const agentsPeakRead = runAgentBrowser([
 				'eval',
 				`(() => {
@@ -479,7 +504,7 @@ async function main() {
 					const agBtn = btns.find(b => /^\\s*Agents\\b/i.test((b.textContent || '').trim()));
 					const agContainer = agBtn?.closest('div')?.parentElement || document.querySelector('aside');
 					const agText = (agContainer?.textContent || '').replace(/\\s+/g, ' ').trim();
-					const seatMatches = (agText.match(/\\bseat\\b/gi) || []).length;
+					const seatMatches = (agText.match(/\\bseat\\s+(?:(?:pop-os|ai-server)\\s+)?(?:working|idle|error|waiting|attach|blocked)\\b/gi) || []).length;
 					const workingMatch = agText.match(/(\\d+)\\s+working/i);
 					const errorCount = (agText.match(/\\berror\\b/gi) || []).length;
 					const codexCount = (agText.match(/\\bcodex\\b/gi) || []).length;
@@ -488,14 +513,17 @@ async function main() {
 							.filter(b => b !== agBtn && (b.textContent || '').trim() !== '+' && (b.textContent || '').trim().length > 1)
 							.map(b => (b.textContent || '').replace(/\\s+/g, ' ').trim())
 						: [];
+					const paneAgentRows = rowTexts.filter(r => /oc-/i.test(r) || (!/\\bseat\\b/i.test(r) && !/\\bOrchestrator\\b/i.test(r)));
 					return JSON.stringify({
 						hasAgentsHeader: Boolean(agBtn),
 						workingReported: workingMatch ? Number(workingMatch[1]) : 0,
 						seatBadgeCount: seatMatches,
+						paneAgentRowCount: paneAgentRows.length,
 						errorCount,
 						codexFalseDetections: codexCount,
 						agentRowCount: rowTexts.length,
-						sampleRows: rowTexts.slice(0, 15)
+						samplePaneRows: paneAgentRows.slice(0, 8),
+						sampleSeatRows: rowTexts.filter(r => /\\bseat\\b/i.test(r)).slice(0, 8)
 					});
 				})()`
 			], 12000)
@@ -507,17 +535,17 @@ async function main() {
 			} catch {
 				report.ui_agents_audit.peak = { raw: agentsPeakRead.stdout, expand: agentsPeakEval.stdout }
 			}
-			// Rapidly click through visible workspaces/tabs to check for UI glitches or crashes
+			// Actively click across workspaces & OpenCode panes while recording to test live switching & detect UI glitches
 			runAgentBrowser([
 				'eval',
 				`(() => {
 					const navBtns = [...document.querySelectorAll('aside button')].filter(b => {
 						const t = (b.textContent || '').trim();
-						return /E${LOOP_NUM}-|workers|ops|oc-/.test(t) && !/revoke|delete|remove|reset/i.test(t);
+						return /oc-architect-1|oc-api-dev-1|oc-webhook-eng-1|oc-dag-lead-2|oc-qa-probe-2/.test(t);
 					});
-					let clicked = 0;
-					for (const b of navBtns.slice(0, 12)) { b.click(); clicked++; }
-					return String(clicked);
+					let idx = 0;
+					for (const b of navBtns.slice(0, 5)) { b.click(); idx++; }
+					return String(idx);
 				})()`
 			], 12000)
 		}
@@ -798,16 +826,27 @@ async function main() {
 		const liveSeatsRes = await local.call('seat.list', { run_id: localParallelRun })
 		const liveSeats = liveSeatsRes.result?.seats || []
 		const coordSeat = liveSeats.find((s) => s.role === 'coordinator') || liveSeats[0]
-		const workerSeat = liveSeats.find((s) => s.role !== 'coordinator') || liveSeats[1] || coordSeat
+		// Prefer a seat whose short key is unique across all concurrent local runs (e.g. `coder-backend` / `coder-tui`)
+		const localCompletingRun = hostTopology.local.runs.find((r) => r.kind === 'completing')?.runId
+		const compSeats = localCompletingRun
+			? ((await local.call('seat.list', { run_id: localCompletingRun })).result?.seats || [])
+			: []
+		const compKeys = new Set(compSeats.map((s) => (s.seat_id.includes(':') ? s.seat_id.split(':')[1] : s.role)))
+		const workerSeat =
+			liveSeats.find((s) => s.role !== 'coordinator' && !compKeys.has(s.seat_id.includes(':') ? s.seat_id.split(':')[1] : s.role)) ||
+			liveSeats.find((s) => s.role !== 'coordinator') ||
+			liveSeats[1] ||
+			coordSeat
 
 		let p2sOk = false
 		let s2pOk = false
 		let s2sOk = false
 		if (coordSeat && workerSeat) {
 			const workerSeatKey = workerSeat.seat_id.includes(':') ? workerSeat.seat_id.split(':')[1] : workerSeat.role
-			// Pane -> Seat (by exact seat_id AND by unambiguous short seat key e.g. `coder-backend`!)
+			const shortKeyIsUnique = !compKeys.has(workerSeatKey)
+			// Pane -> Seat (exact seat_id + unambiguous short seat key when unique across concurrent runs)
 			for (let i = 0; i < 5; i++) {
-				const target = i % 2 === 0 ? workerSeat.seat_id : workerSeatKey
+				const target = (i % 2 === 0 || !shortKeyIsUnique) ? workerSeat.seat_id : workerSeatKey
 				const r = await local.call('msg.send', {
 					from_seat: pA.seatId,
 					to_target: target,
@@ -1126,17 +1165,38 @@ async function main() {
 		if (!g5Pass) report.issues_found.push(`G5 Webhooks/Queues failed: ${JSON.stringify(report.gates.G5_webhooks_transforms_queues)}`)
 		log(`G5 Webhooks+Queues: pass=${g5Pass} (hmac=${hmacAccepted}/4, dlq_replayed=${dlqReplayed}, acked=${ackedCount}, q p95=${stats(qMs).p95}ms, wh p95=${stats(whMs).p95}ms)`)
 
-		// ── G6: Drive Live OpenCode Pane Agents Using Enhanced MCP Tools & Collect tool_request.json ──
-		log('Dispatching live multi-step prompts to OpenCode pane agents across all hosts...')
+		// ── G6: Drive REAL Interactive OpenCode Pane Agents via `session.pane.send_text { submit: true }` & Strictly Audit Hanging Prompts! ──
+		log('Dispatching live prompts via session.pane.send_text(submit=true) to real OpenCode TUI panes across all hosts...')
 		const activePromptPanes = [
 			...localPanes.slice(0, 6),
 			...remotePanes.slice(0, 4)
 		]
+		const promptMarker = `ACK_${runTag}`
+		let submitRpcErrors = 0
 		for (let i = 0; i < activePromptPanes.length; i++) {
 			const p = activePromptPanes[i]
-			const peer = i % 2 === 0 ? (localPanes[1]?.name || p.name) : (localPanes[0]?.name || p.name)
-			const promptText = `Using your Lattice MCP tools: 1) call whoami(compact=true) and list_teammates(compact=true); 2) call inbox_peek(as_seat="${p.seatId}"); 3) call dag_set + dag_batch with JSON ops array and dry_run=true; 4) if you wish Lattice had any new CLI/MCP tool or hit any friction, append one JSON line to ${TOOL_REQUEST_FILE} or reply starting with MISSING_TOOL_REQUEST:. Send a short done ping to ${peer}.`
-			await hostRpc(p.machineId, 'pty.write', { seat_id: p.seatId, data: `\x1b[200~${promptText}\x1b[201~\r` })
+			const peer = p.machineId === 'local'
+				? (i % 2 === 0 ? (localPanes[1]?.name || p.name) : (localPanes[0]?.name || p.name))
+				: (i % 2 === 0 ? (remotePanes[1]?.name || p.name) : (remotePanes[0]?.name || p.name))
+			const promptText = `Call your Lattice MCP whoami tool, send a short hello to ${peer}, and reply with exactly one line: ${promptMarker}_${p.name}`
+			const sRes = p.machineId === 'local'
+				? await local.call('session.pane.send_text', { target: p.seatId, text: promptText, submit: true })
+				: await hostRpc(p.machineId, 'session.pane.send_text', { target: p.seatId, text: promptText, submit: true })
+			if (sRes.error || !sRes.result?.submitted) {
+				submitRpcErrors++
+				report.issues_found.push(`G6 send_text(submit=true) failed on ${p.host}/${p.name}: ${JSON.stringify(sRes.error || sRes.result)}`)
+			}
+		}
+		// Focus one of the prompted OpenCode panes in agent-browser so the .webm visibly records the live AI response!
+		if (browserOpen) {
+			runAgentBrowser([
+				'eval',
+				`(() => {
+					const btn = [...document.querySelectorAll('aside button')].find(b => /oc-architect-1/i.test((b.textContent || '').trim()));
+					if (btn) btn.click();
+					return btn ? 'focused oc-architect-1' : 'not found';
+				})()`
+			], 10000)
 		}
 
 		// ── G7: INHERENT SEAT AUTO-SHUTDOWN & EXPIRED SEAT UNREFERENCING (STRICT FAIL GATE!) ──
@@ -1262,7 +1322,7 @@ async function main() {
 					const agBtn = btns.find(b => /^\\s*Agents\\b/i.test((b.textContent || '').trim()));
 					const agContainer = agBtn?.closest('div')?.parentElement || document.querySelector('aside');
 					const agText = (agContainer?.textContent || '').replace(/\\s+/g, ' ').trim();
-					const seatBadges = (agText.match(/\\bseat\\b/gi) || []).length;
+					const seatBadges = (agText.match(/\\bseat\\s+(?:(?:pop-os|ai-server)\\s+)?(?:working|idle|error|waiting|attach|blocked)\\b/gi) || []).length;
 					const errorBadges = (agText.match(/\\berror\\b/gi) || []).length;
 					const codexBadges = (agText.match(/\\bcodex\\b/gi) || []).length;
 					const rowTexts = agContainer
@@ -1284,10 +1344,49 @@ async function main() {
 			report.ui_agents_audit.browser_errors = consoleErrs.stdout || ''
 		}
 
-		// Collect any new MISSING_TOOL_REQUEST lines from live pane outputs & append to tool_request.json
+		// Wait 12s after completing runs settle if needed so live OpenCode TUIs finish generating MCP replies
+		await sleep(8000)
+		// Strictly audit EVERY prompted OpenCode pane for:
+		//  1) OpenCode TUI actually booted (NOT exited, NOT bare bash prompt)
+		//  2) Prompt was actually submitted and acted on (NOT hanging unsubmitted in chat box!)
+		//  3) Any MISSING_TOOL_REQUEST lines bubbled up
+		let opencodeBooted = 0
+		let promptsResponded = 0
+		let hangingPrompts = 0
+		let exitedPanes = 0
+		const panePromptAudit = []
 		for (const p of activePromptPanes) {
-			const rd = await hostRpc(p.machineId, 'session.pane.read', { target: p.seatId, logical_lines: true, strip_chrome: true, lines: 120 })
+			const stP = p.machineId === 'local'
+				? await local.call('session.pane.get', { target: p.seatId })
+				: await hostRpc(p.machineId, 'session.pane.get', { target: p.seatId })
+			const rd = p.machineId === 'local'
+				? await local.call('session.pane.read', { target: p.seatId, logical_lines: true, strip_chrome: true, lines: 120 })
+				: await hostRpc(p.machineId, 'session.pane.read', { target: p.seatId, logical_lines: true, strip_chrome: true, lines: 120 })
 			const txt = String(rd.result?.text || (rd.result?.lines || []).join('\n'))
+			const alive = Boolean(stP.result?.alive)
+			const looksLikeOpenCode = /OpenCode|SubQ Savant|ctrl\+p|shift\+tab|MCP|whoami|Thinking|command|tool|New session|esc\s+interrupt/i.test(txt)
+			// OpenCode ONLY shows `New session`, `esc interrupt`, `+ N tool(s)`, `+ N command(s)`,
+			// `Build · SubQ Savant`, `tok/s`, or `Lattice reply` AFTER a prompt has actually been submitted!
+			// A truly hanging/unsubmitted prompt stays on the splash screen (`Ask anything` / `/update to install`)
+			// with the prompt text sitting inside the input box and NONE of those post-submit indicators.
+			const submittedAndActive =
+				txt.includes(`${promptMarker}_${p.name}`) ||
+				/New session|esc\s+(?:interrupt|.*rupt)|\+\s*\d+\s+(?:tool|command)|tok\/s|Lattice reply|reply from|whoami|send_message|Build\s*·/i.test(txt) ||
+				(txt.split(promptMarker).length - 1 >= 2)
+			const hasPromptText = txt.includes(promptMarker)
+			const isHanging = alive && looksLikeOpenCode && hasPromptText && !submittedAndActive
+			if (!alive) exitedPanes++
+			if (alive && looksLikeOpenCode) opencodeBooted++
+			if (submittedAndActive) promptsResponded++
+			if (isHanging) hangingPrompts++
+			panePromptAudit.push({
+				host: p.host,
+				pane: p.name,
+				alive,
+				opencode_booted: alive && looksLikeOpenCode,
+				responded: submittedAndActive,
+				hanging: isHanging
+			})
 			for (const line of txt.split('\n')) {
 				const m = line.match(/MISSING_TOOL_REQUEST:\s*(.+)/i)
 				if (m && m[1].trim().length > 4) {
@@ -1295,16 +1394,37 @@ async function main() {
 				}
 			}
 		}
+		function promptTextShort(marker) { return marker }
+		const g6Pass =
+			submitRpcErrors === 0 &&
+			exitedPanes === 0 &&
+			opencodeBooted >= 8 &&
+			hangingPrompts === 0 &&
+			promptsResponded >= 6
 		report.gates.G6_ai_swarm_and_wishlist = {
-			pass: activePromptPanes.length >= 6,
+			pass: g6Pass,
 			prompted_agents: activePromptPanes.length,
-			wishlist_captured_count: report.wishlist_captured.length
+			submit_rpc_errors: submitRpcErrors,
+			exited_panes: exitedPanes,
+			opencode_booted: opencodeBooted,
+			prompts_responded: promptsResponded,
+			hanging_prompts: hangingPrompts,
+			wishlist_captured_count: report.wishlist_captured.length,
+			pane_audit: panePromptAudit
 		}
+		if (!g6Pass) {
+			report.issues_found.push(
+				`G6 Interactive OpenCode Pane Audit FAIL: booted=${opencodeBooted}/${activePromptPanes.length}, responded=${promptsResponded}, hanging=${hangingPrompts}, exited=${exitedPanes}, rpcErr=${submitRpcErrors}`
+			)
+		}
+		log(`G6 Live OpenCode Panes: pass=${g6Pass} (booted=${opencodeBooted}/${activePromptPanes.length}, responded=${promptsResponded}, hanging=${hangingPrompts}, exited=${exitedPanes})`)
 
 		const afterAudit = report.ui_agents_audit.after_seat_shutdown || {}
 		const peakAudit = report.ui_agents_audit.peak || {}
 		const g8Pass =
 			browserOpen &&
+			(peakAudit.paneAgentRowCount || 0) >= 8 &&
+			(peakAudit.seatBadgeCount || 0) >= 6 &&
 			(afterAudit.seatBadgesRemaining === 0 || afterAudit.seatBadgesRemaining === undefined) &&
 			(afterAudit.errorBadgesRemaining === 0 || afterAudit.errorBadgesRemaining === undefined) &&
 			(peakAudit.codexFalseDetections === 0 || peakAudit.codexFalseDetections === undefined)

@@ -413,6 +413,27 @@ fn pane_spawn_env(runtime_dir: &Path, pane: &Pane) -> HashMap<String, String> {
         "LATTICE_INBOX_SEQ_FILE".to_string(),
         seq_file.display().to_string(),
     );
+    // Ensure `$HOME/.local/bin` and `/usr/local/bin` are on PATH so harnesses like `opencode`
+    // always resolve even when the daemon was started from a minimal systemd/non-login SSH env.
+    #[cfg(unix)]
+    {
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        let mut parts: Vec<String> = cur_path
+            .split(':')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if let Ok(home) = std::env::var("HOME") {
+            let local_bin = format!("{home}/.local/bin");
+            if !parts.iter().any(|p| p == &local_bin) {
+                parts.insert(0, local_bin);
+            }
+        }
+        if !parts.iter().any(|p| p == "/usr/local/bin") {
+            parts.push("/usr/local/bin".to_string());
+        }
+        env.insert("PATH".to_string(), parts.join(":"));
+    }
     if let Ok(raw_mcp) = fs::read_to_string(runtime_dir.join("mcp.json"))
         && let Ok(v) = serde_json::from_str::<Value>(&raw_mcp)
         && let Some(url) = v["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -801,7 +822,15 @@ pub fn open_pane_with_options(
         if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
             pane.name = n.to_string();
         }
-        if let Some(args) = extra_args {
+        // Only attach extra_args when the requested program was accepted (never pass harness flags
+        // like `--auto` to a fallback shell if `plain_program` rejected an invalid program string).
+        let fell_back_to_shell = !program.trim().is_empty()
+            && program.trim() != "default"
+            && pane.program == default_shell_program()
+            && !program.trim().ends_with(&pane.program);
+        if let Some(args) = extra_args
+            && !fell_back_to_shell
+        {
             pane.args = args;
         }
         let seat_id = pane.seat_id.clone();
@@ -1082,20 +1111,34 @@ fn new_tab(doc: &SessionDoc, cwd: &str) -> Tab {
 }
 
 fn plain_program(program: &str) -> String {
-    if program.is_empty() || program == "default" {
+    let trimmed = program.trim();
+    if trimmed.is_empty() || trimmed == "default" {
         return default_shell_program();
     }
-    let ok = !program.is_empty()
-        && program.len() <= 64
-        && !program.starts_with('-')
-        && program
+    let ok_bare = trimmed.len() <= 64
+        && !trimmed.starts_with('-')
+        && trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if ok {
-        program.to_string()
-    } else {
-        default_shell_program()
+    if ok_bare {
+        return trimmed.to_string();
     }
+    // Also accept safe absolute executable paths (e.g. `/home/agent/.local/bin/opencode`, `/bin/sh`)
+    // with no `..` traversal or shell metacharacters.
+    let ok_abs = trimmed.starts_with('/')
+        && trimmed.len() <= 256
+        && !trimmed.contains("..")
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+        && Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|base| !base.is_empty() && !base.starts_with('-'));
+    if ok_abs {
+        return trimmed.to_string();
+    }
+    default_shell_program()
 }
 
 fn pane_from(

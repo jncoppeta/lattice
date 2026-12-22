@@ -5898,7 +5898,15 @@ fn mcp_config_path_for(home: &Path, harness: &str) -> PathBuf {
     match harness {
         "claude" => home.join(".claude.json"),
         "codex" => home.join(".codex").join("config.toml"),
-        "opencode" => home.join(".config").join("opencode").join("opencode.json"),
+        "opencode" => {
+            let dir = home.join(".config").join("opencode");
+            let jsonc = dir.join("opencode.jsonc");
+            if jsonc.exists() {
+                jsonc
+            } else {
+                dir.join("opencode.json")
+            }
+        }
         "grok" => home.join(".grok").join("config.toml"),
         "cursor" => home.join(".cursor").join("mcp.json"),
         "agy" => home.join(".gemini").join("config").join("mcp_config.json"),
