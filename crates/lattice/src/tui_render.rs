@@ -5,7 +5,10 @@ use ratatui::style::{Color, Modifier, Style};
 
 use lattice_core::terminal::{ScreenSnapshot, TerminalColor};
 
-use crate::theme::{THEMES, ThemePalette};
+use crate::theme::{
+    THEMES, ThemePalette, adapt_pty_colors_for_theme, blend_rgb, color_to_rgb,
+    ensure_swatch_contrast,
+};
 use crate::tui::{
     AgentInfo, AgentState, CREATE_ENTITIES, ConfirmAction, GotoFilter, InputAction,
     KEYBIND_ENTRIES, KeybindEntry, LAUNCH_PLACEMENTS, LaunchPlacement, MenuAction,
@@ -52,7 +55,7 @@ pub fn draw_tui(f: &mut Frame, app: &mut TuiApp) {
             draw_pane_context_menu(f, area, app);
         }
         _ => {
-            dim_buffer(f.buffer_mut(), area);
+            dim_buffer(f.buffer_mut(), area, theme);
             draw_center_modal(f, area, app);
         }
     }
@@ -1433,11 +1436,7 @@ fn draw_shared_split_seams(
             }
         }
 
-        let focused_col = if theme.id == "monochrome" {
-            Color::Rgb(0xd4, 0xd4, 0xdc)
-        } else {
-            theme.accent
-        };
+        let focused_col = theme.accent;
 
         if let (Some(sdiv_x), Some(fr)) = (sidebar_div_x, focused_rect)
             && sdiv_x + 1 == area.x
@@ -3109,11 +3108,8 @@ fn draw_settings_modal(
                 let mode_tag = if t.is_light { "light" } else { "dark" };
                 let tag_x = rect.x + inner_w - mode_tag.len() as u16 - 3;
                 if tag_x > rect.x + 16 {
-                    let (swatch_ch, swatch_col) = if t.is_light && !theme.is_light && matches!(t.id, "monochrome-light" | "one-light") {
-                        ("○", theme.subtext)
-                    } else {
-                        ("●", t.accent)
-                    };
+                    let (swatch_ch, swatch_col) =
+                        ensure_swatch_contrast(t.accent, row_bg, theme.text, theme.is_light);
                     put_str(
                         buf,
                         tag_x,
@@ -4927,23 +4923,13 @@ fn render_pty_grid(
                         dst.bg = canvas_bg;
                         dst.modifier = Modifier::empty();
                     } else {
-                        let mut fg = map_term_color(cell.fg);
-                        let mut bg = map_term_color(cell.bg);
-                        if fg == Color::Reset {
-                            fg = default_fg;
-                        }
-                        if bg == Color::Reset {
-                            bg = canvas_bg;
-                        }
-                        if cell.inverse {
-                            std::mem::swap(&mut fg, &mut bg);
-                            if fg == Color::Reset {
-                                fg = theme.accent_fg;
-                            }
-                            if bg == Color::Reset {
-                                bg = default_fg;
-                            }
-                        }
+                        let (fg, bg) = adapt_pty_colors_for_theme(
+                            cell.fg,
+                            cell.bg,
+                            cell.inverse,
+                            theme,
+                            canvas_bg,
+                        );
                         let mut m = Modifier::empty();
                         if cell.bold {
                             m |= Modifier::BOLD;
@@ -4962,23 +4948,13 @@ fn render_pty_grid(
             } else if let Some((start, end)) = norm_sel {
                 for (i, (dst, cell)) in dst_slice.iter_mut().zip(src_slice.iter()).enumerate() {
                     let c = (x_col_start + i) as u16;
-                    let mut fg = map_term_color(cell.fg);
-                    let mut bg = map_term_color(cell.bg);
-                    if fg == Color::Reset {
-                        fg = default_fg;
-                    }
-                    if bg == Color::Reset {
-                        bg = canvas_bg;
-                    }
-                    if cell.inverse {
-                        std::mem::swap(&mut fg, &mut bg);
-                        if fg == Color::Reset {
-                            fg = theme.accent_fg;
-                        }
-                        if bg == Color::Reset {
-                            bg = default_fg;
-                        }
-                    }
+                    let (mut fg, mut bg) = adapt_pty_colors_for_theme(
+                        cell.fg,
+                        cell.bg,
+                        cell.inverse,
+                        theme,
+                        canvas_bg,
+                    );
                     if cell_in_selection(c, r as u16, start, end) {
                         fg = theme.accent_fg;
                         bg = theme.accent;
@@ -5112,25 +5088,32 @@ pub fn cell_in_selection(col: u16, row: u16, start: (u16, u16), end: (u16, u16))
     }
 }
 
-fn map_term_color(c: TerminalColor) -> Color {
-    match c {
-        TerminalColor::Default => Color::Reset,
-        TerminalColor::Indexed(i) => Color::Indexed(i),
-        TerminalColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
-    }
-}
-
 fn centered_in(area: Rect, w: u16, h: u16) -> Rect {
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     Rect::new(x, y, w.min(area.width), h.min(area.height))
 }
 
-fn dim_buffer(buf: &mut Buffer, area: Rect) {
+fn dim_buffer(buf: &mut Buffer, area: Rect, theme: ThemePalette) {
+    if matches!(theme.panel_bg, Color::Reset) {
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                let cell = &mut buf[(x, y)];
+                cell.modifier.insert(Modifier::DIM);
+            }
+        }
+        return;
+    }
+    // Softly blend foreground RGBs toward cell background instead of xterm SGR 2 DIM,
+    // which washes out light-theme backdrops to near-invisible in browser terminals.
+    let blend_factor = if theme.is_light { 0.30 } else { 0.36 };
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
             let cell = &mut buf[(x, y)];
-            cell.modifier.insert(Modifier::DIM);
+            let fg_rgb = color_to_rgb(cell.fg, !theme.is_light);
+            let bg_rgb = color_to_rgb(cell.bg, theme.is_light);
+            let dimmed = blend_rgb(fg_rgb, bg_rgb, blend_factor);
+            cell.fg = Color::Rgb(dimmed.0, dimmed.1, dimmed.2);
         }
     }
 }

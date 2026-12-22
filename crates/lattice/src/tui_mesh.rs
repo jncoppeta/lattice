@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use lattice_core::terminal::{ScreenSnapshot, TerminalCell, TerminalColor};
+use lattice_core::terminal::{
+    ScreenSnapshot, TerminalCell, TerminalColor, TerminalEmulator,
+};
+use lattice_ipc::ScreenDiffPacket;
+use lattice_pty::{AlacrittyEmulator, ScrollOutcome};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(not(unix))]
@@ -698,8 +702,289 @@ pub fn lines_to_snapshot(lines: &[String], cols: u16, rows: u16) -> ScreenSnapsh
     }
 }
 
-/// Spawn an adaptive non-blocking remote PTY worker over `bus.sock` for a peered machine pane.
-/// Handles input forwarding, resizing, and flicker-free screen updates.
+/// Minimal RFC-6455 masked client WebSocket frame writer (client -> server MUST be masked).
+async fn ws_write_client_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut hdr = Vec::with_capacity(14 + payload.len());
+    hdr.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len <= 125 {
+        hdr.push(0x80 | (len as u8));
+    } else if len <= 65535 {
+        hdr.push(0x80 | 126);
+        hdr.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        hdr.push(0x80 | 127);
+        hdr.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    // Simple non-zero 4-byte mask derived from monotonic nanos
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u32)
+        .unwrap_or(0x5a3c_91e7);
+    let mask = nanos.to_be_bytes();
+    hdr.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        hdr.push(b ^ mask[i & 3]);
+    }
+    writer.write_all(&hdr).await?;
+    writer.flush().await
+}
+
+enum WsInbound {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Close,
+}
+
+/// Read one complete (possibly fragmented) RFC-6455 WebSocket message from server.
+async fn ws_read_server_msg<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<WsInbound>> {
+    let mut frag_opcode: Option<u8> = None;
+    let mut frag_buf: Vec<u8> = Vec::new();
+    loop {
+        let mut h2 = [0u8; 2];
+        match reader.read_exact(&mut h2).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let fin = (h2[0] & 0x80) != 0;
+        let opcode = h2[0] & 0x0f;
+        let masked = (h2[1] & 0x80) != 0;
+        let mut len = (h2[1] & 0x7f) as u64;
+        if len == 126 {
+            let mut b2 = [0u8; 2];
+            reader.read_exact(&mut b2).await?;
+            len = u16::from_be_bytes(b2) as u64;
+        } else if len == 127 {
+            let mut b8 = [0u8; 8];
+            reader.read_exact(&mut b8).await?;
+            len = u64::from_be_bytes(b8);
+        }
+        if len > 16 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ws frame too large",
+            ));
+        }
+        let mut mask_key = [0u8; 4];
+        if masked {
+            reader.read_exact(&mut mask_key).await?;
+        }
+        let mut payload = vec![0u8; len as usize];
+        if len > 0 {
+            reader.read_exact(&mut payload).await?;
+        }
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask_key[i & 3];
+            }
+        }
+        match opcode {
+            0x8 => return Ok(Some(WsInbound::Close)),
+            0x9 => return Ok(Some(WsInbound::Ping(payload))),
+            0xA => continue, // Pong
+            0x1 | 0x2 => {
+                if fin {
+                    return Ok(Some(if opcode == 0x1 {
+                        WsInbound::Text(String::from_utf8_lossy(&payload).into_owned())
+                    } else {
+                        WsInbound::Binary(payload)
+                    }));
+                }
+                frag_opcode = Some(opcode);
+                frag_buf.clear();
+                frag_buf.extend_from_slice(&payload);
+            }
+            0x0 => {
+                if let Some(op) = frag_opcode {
+                    frag_buf.extend_from_slice(&payload);
+                    if fin {
+                        let out = std::mem::take(&mut frag_buf);
+                        return Ok(Some(if op == 0x1 {
+                            WsInbound::Text(String::from_utf8_lossy(&out).into_owned())
+                        } else {
+                            WsInbound::Binary(out)
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// Connect to local Lattice Web bridge (`web.sock` on Unix, or `127.0.0.1:<port>`) and perform
+/// an HTTP/1.1 WebSocket Upgrade to `/api/machines/{machine_id}/ws/raw` for real-time full-color
+/// remote PTY streaming (identical to the Web UI).
+async fn connect_remote_pty_ws(
+    runtime_dir: &Path,
+    machine_id: &str,
+    seat_id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<
+    (
+        Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+        Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        Vec<u8>,
+    ),
+    String,
+> {
+    let path = format!(
+        "/api/machines/{}/ws/raw?seat_id={}&cols={}&rows={}&binary=1",
+        percent_encode_query(machine_id),
+        percent_encode_query(seat_id),
+        cols.max(10),
+        rows.max(4)
+    );
+    let req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+
+    async fn do_handshake<S>(
+        mut stream: S,
+        req: &str,
+    ) -> Result<
+        (
+            Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+            Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+            Vec<u8>,
+        ),
+        String,
+    >
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::time::timeout(Duration::from_millis(3500), async {
+            stream
+                .write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("ws handshake write: {e}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("ws handshake flush: {e}"))?;
+
+            let mut hdr = Vec::with_capacity(512);
+            let mut tmp = [0u8; 512];
+            let end_idx = loop {
+                let n = stream
+                    .read(&mut tmp)
+                    .await
+                    .map_err(|e| format!("ws handshake read: {e}"))?;
+                if n == 0 {
+                    return Err("ws handshake EOF".to_string());
+                }
+                hdr.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if hdr.len() > 8192 {
+                    return Err("ws handshake header too large".to_string());
+                }
+            };
+            let head_str = String::from_utf8_lossy(&hdr[..end_idx]);
+            let first_line = head_str.lines().next().unwrap_or("");
+            if !first_line.contains(" 101 ") {
+                return Err(format!("ws upgrade rejected: {first_line}"));
+            }
+            let leftover = hdr[end_idx..].to_vec();
+            let (r, w) = tokio::io::split(stream);
+            Ok((
+                Box::new(r) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+                Box::new(w) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+                leftover,
+            ))
+        })
+        .await
+        .map_err(|_| "ws handshake timeout".to_string())?
+    }
+
+    #[cfg(unix)]
+    {
+        let web_sock = runtime_dir.join("web.sock");
+        if web_sock.exists() {
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_millis(800), UnixStream::connect(&web_sock))
+                    .await
+            {
+                if lattice_ipc::verify_same_user_peer(&stream).is_ok() {
+                    if let Ok(ok) = do_handshake(stream, &req).await {
+                        return Ok(ok);
+                    }
+                }
+            }
+        }
+    }
+
+    let port: u16 = std::env::var("LATTICE_WEB_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(3478);
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(800),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map_err(|_| "tcp web connect timeout".to_string())?
+    .map_err(|e| format!("tcp web connect failed: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    do_handshake(tcp, &req).await
+}
+
+/// Prefix an `AsyncRead` with any leftover bytes already read past the HTTP 101 header.
+struct PrefixedReader {
+    prefix: std::io::Cursor<Vec<u8>>,
+    inner: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+}
+
+impl tokio::io::AsyncRead for PrefixedReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let pos = self.prefix.position() as usize;
+        let data = self.prefix.get_ref();
+        if pos < data.len() {
+            let n = (data.len() - pos).min(buf.remaining());
+            buf.put_slice(&data[pos..pos + n]);
+            self.prefix.set_position((pos + n) as u64);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+/// Spawn a REAL full-duplex WebSocket PTY worker (with local `AlacrittyEmulator`) for a peered
+/// machine pane over `web.sock` `/api/machines/{id}/ws/raw` — giving full 24-bit TrueColor,
+/// real cursor positioning, zero-polling live streaming, instant keystrokes, resize, and scroll
+/// (identical to local panes and the Web UI!). Automatically falls back to `bus.sock` polling
+/// only if the Web bridge is unavailable.
 pub fn spawn_remote_pane_worker(
     runtime_dir: PathBuf,
     machine_id: String,
@@ -719,13 +1004,309 @@ pub fn spawn_remote_pane_worker(
     let key = pane_key(&machine_id, &seat_id);
 
     let handle = tokio::spawn(async move {
-        let mut bus = BusClient::new(&runtime_dir);
         let mut cur_size = (initial_size.0.max(20), initial_size.1.max(4));
+
+        // Primary path: real full-duplex WebSocket PTY stream (with automatic reconnect).
+        let mut ws_failures = 0u32;
+        while ws_failures < 3 {
+            match connect_remote_pty_ws(
+                &runtime_dir,
+                &machine_id,
+                &seat_id,
+                cur_size.0,
+                cur_size.1,
+            )
+            .await
+            {
+                Ok((raw_r, mut ws_w, leftover)) => {
+                    ws_failures = 0;
+                    let mut ws_r = PrefixedReader {
+                        prefix: std::io::Cursor::new(leftover),
+                        inner: raw_r,
+                    };
+                    let mut emu = AlacrittyEmulator::new(cur_size.0, cur_size.1);
+                    let _ = pty_tx.send(PtyInbound::Status {
+                        seat_id: key.clone(),
+                        alive: true,
+                    });
+
+                    // Notify remote host of exact pane geometry immediately
+                    let resize_msg = json!({
+                        "type": "resize",
+                        "cols": cur_size.0,
+                        "rows": cur_size.1,
+                    })
+                    .to_string();
+                    let _ = ws_write_client_frame(&mut ws_w, 0x1, resize_msg.as_bytes()).await;
+
+                    let mut dirty = false;
+                    let mut sent_initial_snap = false;
+                    let mut last_cursor: (u16, u16) = (u16::MAX, u16::MAX);
+                    let mut last_emit = Instant::now() - Duration::from_millis(50);
+                    let mut eof_received = false;
+                    let mut sync_active = false;
+                    let mut sync_started_at = Instant::now();
+                    let mut sync_tail: Vec<u8> = Vec::with_capacity(8);
+
+                    let scan_sync = |chunk: &[u8],
+                                     active: &mut bool,
+                                     started: &mut Instant,
+                                     tail: &mut Vec<u8>| {
+                        const BEGIN: &[u8] = b"\x1b[?2026h";
+                        const END: &[u8] = b"\x1b[?2026l";
+                        let mut combined = Vec::with_capacity(tail.len() + chunk.len());
+                        combined.extend_from_slice(tail);
+                        combined.extend_from_slice(chunk);
+                        let mut i = 0usize;
+                        while i + 8 <= combined.len() {
+                            if &combined[i..i + 8] == BEGIN {
+                                if !*active {
+                                    *started = Instant::now();
+                                }
+                                *active = true;
+                                i += 8;
+                            } else if &combined[i..i + 8] == END {
+                                *active = false;
+                                i += 8;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        tail.clear();
+                        let keep = combined.len().min(7);
+                        tail.extend_from_slice(&combined[combined.len() - keep..]);
+                    };
+
+                    let emit_emu_update = |emu: &mut AlacrittyEmulator,
+                                           sent_snap: &mut bool,
+                                           prev_cursor: &mut (u16, u16),
+                                           dims: (u16, u16),
+                                           tx: &mpsc::UnboundedSender<PtyInbound>,
+                                           k: &str|
+                     -> bool {
+                        if !*sent_snap {
+                            let snap = emu.snapshot();
+                            *prev_cursor = (snap.cursor_x, snap.cursor_y);
+                            *sent_snap = true;
+                            return tx
+                                .send(PtyInbound::Snapshot {
+                                    seat_id: k.to_string(),
+                                    snap,
+                                })
+                                .is_ok();
+                        }
+                        let dirty_rows = emu.take_dirty_rows();
+                        let cur = emu.cursor();
+                        if dirty_rows.is_empty() && cur == *prev_cursor {
+                            return true;
+                        }
+                        *prev_cursor = cur;
+                        tx.send(PtyInbound::Diff {
+                            seat_id: k.to_string(),
+                            diff: ScreenDiffPacket {
+                                cols: dims.0,
+                                rows: dims.1,
+                                cursor_x: cur.0,
+                                cursor_y: cur.1,
+                                dirty_rows,
+                            },
+                        })
+                        .is_ok()
+                    };
+
+                    loop {
+                        let flush_sleep = if dirty {
+                            if sync_active {
+                                Duration::from_millis(16)
+                            } else {
+                                Duration::from_millis(8)
+                            }
+                        } else {
+                            Duration::from_secs(30)
+                        };
+                        tokio::select! {
+                            biased;
+                            Some(bytes) = input_rx.recv() => {
+                                let mut buf = bytes;
+                                while let Ok(more) = input_rx.try_recv() {
+                                    buf.extend_from_slice(&more);
+                                }
+                                emu.scroll_to_bottom();
+                                let send_res = match String::from_utf8(buf) {
+                                    Ok(txt) => {
+                                        let payload = json!({ "type": "input", "data": txt }).to_string();
+                                        ws_write_client_frame(&mut ws_w, 0x1, payload.as_bytes()).await
+                                    }
+                                    Err(e) => {
+                                        ws_write_client_frame(&mut ws_w, 0x2, &e.into_bytes()).await
+                                    }
+                                };
+                                if send_res.is_err() {
+                                    break;
+                                }
+                            }
+                            Some((c, r)) = resize_rx.recv() => {
+                                let mut latest = (c.max(20), r.max(4));
+                                while let Ok((nc, nr)) = resize_rx.try_recv() {
+                                    latest = (nc.max(20), nr.max(4));
+                                }
+                                if latest != cur_size {
+                                    cur_size = latest;
+                                    emu.resize(cur_size.0, cur_size.1);
+                                    sent_initial_snap = false;
+                                    let msg = json!({
+                                        "type": "resize",
+                                        "cols": cur_size.0,
+                                        "rows": cur_size.1,
+                                    })
+                                    .to_string();
+                                    if ws_write_client_frame(&mut ws_w, 0x1, msg.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                        return;
+                                    }
+                                }
+                            }
+                            Some((delta, col, row)) = scroll_rx.recv() => {
+                                let mut total_delta = delta;
+                                let mut last_pos = (col, row);
+                                while let Ok((d, c, r)) = scroll_rx.try_recv() {
+                                    total_delta = total_delta.saturating_add(d);
+                                    last_pos = (c, r);
+                                }
+                                match emu.scroll_or_route(total_delta) {
+                                    ScrollOutcome::ScrolledViewport => {
+                                        sent_initial_snap = false;
+                                        if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                            return;
+                                        }
+                                    }
+                                    ScrollOutcome::ForwardMouseWheel => {
+                                        let steps = total_delta.unsigned_abs().clamp(1, 5);
+                                        let btn = if total_delta > 0 { 64 } else { 65 };
+                                        let cx = last_pos.0.saturating_add(1);
+                                        let cy = last_pos.1.saturating_add(1);
+                                        let seq = format!("\x1b[<{btn};{cx};{cy}M").repeat(steps as usize);
+                                        let payload = json!({ "type": "input", "data": seq }).to_string();
+                                        if ws_write_client_frame(&mut ws_w, 0x1, payload.as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    ScrollOutcome::ForwardAltArrows => {
+                                        let steps = total_delta.unsigned_abs().clamp(1, 5);
+                                        let seq = if total_delta > 0 { "\x1b[A" } else { "\x1b[B" }.repeat(steps as usize);
+                                        let payload = json!({ "type": "input", "data": seq }).to_string();
+                                        if ws_write_client_frame(&mut ws_w, 0x1, payload.as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    ScrollOutcome::NoOp => {}
+                                }
+                            }
+                            frame = ws_read_server_msg(&mut ws_r) => {
+                                match frame {
+                                    Ok(Some(WsInbound::Binary(data))) => {
+                                        if !data.is_empty() {
+                                            scan_sync(&data, &mut sync_active, &mut sync_started_at, &mut sync_tail);
+                                            emu.feed(&data);
+                                            let _ = emu.take_pty_replies();
+                                            dirty = true;
+                                            let hold = sync_active
+                                                && sync_started_at.elapsed() < Duration::from_millis(45);
+                                            if !hold && last_emit.elapsed() >= Duration::from_millis(12) {
+                                                dirty = false;
+                                                last_emit = Instant::now();
+                                                if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(Some(WsInbound::Text(txt))) => {
+                                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                            match v["type"].as_str().unwrap_or("") {
+                                                "init" | "output" => {
+                                                    if let Some(d) = v["data"].as_str()
+                                                        && !d.is_empty()
+                                                    {
+                                                        scan_sync(d.as_bytes(), &mut sync_active, &mut sync_started_at, &mut sync_tail);
+                                                        emu.feed(d.as_bytes());
+                                                        let _ = emu.take_pty_replies();
+                                                        let hold = sync_active
+                                                            && sync_started_at.elapsed() < Duration::from_millis(45);
+                                                        if hold {
+                                                            dirty = true;
+                                                        } else {
+                                                            dirty = false;
+                                                            last_emit = Instant::now();
+                                                            if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                                                return;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                "attached" => {
+                                                    let _ = pty_tx.send(PtyInbound::Status {
+                                                        seat_id: key.clone(),
+                                                        alive: true,
+                                                    });
+                                                }
+                                                "eof" => {
+                                                    eof_received = true;
+                                                    let _ = pty_tx.send(PtyInbound::Status {
+                                                        seat_id: key.clone(),
+                                                        alive: false,
+                                                    });
+                                                    break;
+                                                }
+                                                "error" => break,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    Ok(Some(WsInbound::Ping(pl))) => {
+                                        let _ = ws_write_client_frame(&mut ws_w, 0xA, &pl).await;
+                                    }
+                                    Ok(Some(WsInbound::Close)) | Ok(None) | Err(_) => break,
+                                }
+                            }
+                            _ = tokio::time::sleep(flush_sleep) => {
+                                if dirty {
+                                    if sync_active && sync_started_at.elapsed() < Duration::from_millis(45) {
+                                        continue;
+                                    }
+                                    sync_active = false;
+                                    dirty = false;
+                                    last_emit = Instant::now();
+                                    if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if eof_received {
+                        let _ = pty_tx.send(PtyInbound::Disconnected { seat_id: key });
+                        return;
+                    }
+                    // Transient WS disconnect: brief pause then reconnect transparently
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                Err(_) => {
+                    ws_failures += 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+
+        // Fallback when Web bridge (`web.sock` / HTTP port) is not running: bus.sock RPC mode.
+        let mut bus = BusClient::new(&runtime_dir);
         let mut last_lines: Vec<String> = Vec::new();
         let mut last_activity = Instant::now();
         let wake = std::sync::Arc::new(Notify::new());
 
-        // Best-effort initial resize on remote pane
         let _ = bus
             .call(
                 "session.pane.resize",
@@ -746,7 +1327,6 @@ pub fn spawn_remote_pane_worker(
 
         let mut first_poll = true;
         loop {
-            // Adaptive cadence: instant on first poll or after input, 160ms while active, 550ms when idle
             if !first_poll {
                 let cadence = if last_activity.elapsed() < Duration::from_secs(3) {
                     Duration::from_millis(160)
@@ -772,7 +1352,6 @@ pub fn spawn_remote_pane_worker(
                             Duration::from_millis(2000),
                         ).await;
                         last_activity = Instant::now();
-                        // Tiny settle before reading updated prompt/output
                         tokio::time::sleep(Duration::from_millis(35)).await;
                     }
                     Some((c, r)) = resize_rx.recv() => {
@@ -795,7 +1374,6 @@ pub fn spawn_remote_pane_worker(
                         }
                     }
                     Some(_scroll) = scroll_rx.recv() => {
-                        // Drain scroll events
                         while scroll_rx.try_recv().is_ok() {}
                     }
                     _ = wake.notified() => {}
@@ -804,7 +1382,6 @@ pub fn spawn_remote_pane_worker(
             }
             first_poll = false;
 
-            // Drain any pending input before polling screen
             let mut pending_input = Vec::new();
             while let Ok(b) = input_rx.try_recv() {
                 pending_input.extend_from_slice(&b);
@@ -826,7 +1403,6 @@ pub fn spawn_remote_pane_worker(
                 last_activity = Instant::now();
             }
 
-            // Poll remote screen lines over persistent bus.sock connection
             match bus
                 .call(
                     "session.pane.read",
@@ -866,7 +1442,6 @@ pub fn spawn_remote_pane_worker(
                     }
                 }
                 Err(_) => {
-                    // Never blank existing snapshot on transient network hiccup!
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 }
             }

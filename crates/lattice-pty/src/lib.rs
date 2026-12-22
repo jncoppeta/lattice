@@ -2282,6 +2282,37 @@ where
     let mut last_flush = std::time::Instant::now();
     let mut flush_interval = tokio::time::interval(std::time::Duration::from_millis(8));
     flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sync_active = false;
+    let mut sync_started_at = std::time::Instant::now();
+    let mut sync_tail: Vec<u8> = Vec::with_capacity(8);
+    let scan_sync_2026 = |chunk: &[u8],
+                          active: &mut bool,
+                          started: &mut std::time::Instant,
+                          tail: &mut Vec<u8>| {
+        const BEGIN: &[u8] = b"\x1b[?2026h";
+        const END: &[u8] = b"\x1b[?2026l";
+        let mut combined = Vec::with_capacity(tail.len() + chunk.len());
+        combined.extend_from_slice(tail);
+        combined.extend_from_slice(chunk);
+        let mut i = 0usize;
+        while i + 8 <= combined.len() {
+            if &combined[i..i + 8] == BEGIN {
+                if !*active {
+                    *started = std::time::Instant::now();
+                }
+                *active = true;
+                i += 8;
+            } else if &combined[i..i + 8] == END {
+                *active = false;
+                i += 8;
+            } else {
+                i += 1;
+            }
+        }
+        tail.clear();
+        let keep = combined.len().min(7);
+        tail.extend_from_slice(&combined[combined.len() - keep..]);
+    };
 
     let emit_diff_or_snap = |snap: &ScreenSnapshot,
                              last_rows: &mut Vec<Vec<u8>>,
@@ -2453,11 +2484,14 @@ where
                                 break;
                             }
                         } else {
+                            scan_sync_2026(&bytes, &mut sync_active, &mut sync_started_at, &mut sync_tail);
                             // Drain any already-queued burst chunks before snapshotting (eliminates redundant diffs!)
                             let mut exited_code: Option<Option<i32>> = None;
                             loop {
                                 match rx.try_recv() {
-                                    Ok(PtyEvent::Output(_)) => {}
+                                    Ok(PtyEvent::Output(more)) => {
+                                        scan_sync_2026(&more, &mut sync_active, &mut sync_started_at, &mut sync_tail);
+                                    }
                                     Ok(PtyEvent::ClipboardWrite(t)) => {
                                         let cf = PtyFrame {
                                             frame_type: PtyFrameType::ClipboardWrite,
@@ -2473,12 +2507,17 @@ where
                                         exited_code = Some(c);
                                         break;
                                     }
-                                    Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                        sync_active = false;
+                                    }
                                     Err(_) => break,
                                 }
                             }
+                            let hold_for_sync = sync_active
+                                && sync_started_at.elapsed() < std::time::Duration::from_millis(45);
                             if exited_code.is_some()
-                                || last_flush.elapsed() >= std::time::Duration::from_millis(8)
+                                || (!hold_for_sync
+                                    && last_flush.elapsed() >= std::time::Duration::from_millis(8))
                             {
                                 if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
                                     && let Some(f) = emit_diff_or_snap(&s, &mut last_rows_bin, &mut last_cursor, &mut last_dims)
@@ -2539,6 +2578,10 @@ where
                 }
             }
             _ = flush_interval.tick(), if !raw_mode && dirty => {
+                if sync_active && sync_started_at.elapsed() < std::time::Duration::from_millis(45) {
+                    continue;
+                }
+                sync_active = false;
                 dirty = false;
                 if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
                     && let Some(f) = emit_diff_or_snap(&s, &mut last_rows_bin, &mut last_cursor, &mut last_dims)

@@ -2305,6 +2305,7 @@ fn draw_synchronized(
 ) -> io::Result<()> {
     let _ = terminal.backend_mut().write_all(b"\x1b[?2026h");
     sync_terminal_bg_if_changed(terminal.backend_mut(), app);
+    update_window_title_buffered(terminal.backend_mut(), app);
     let res = terminal.draw(|f| draw_tui(f, app)).map(|_| ());
     let _ = terminal.backend_mut().write_all(b"\x1b[?2026l");
     let _ = terminal.backend_mut().flush();
@@ -2623,7 +2624,6 @@ async fn run_event_loop(
     // Initial synchronized draw + PTY pool attach
     draw_synchronized(terminal, app)?;
     sync_pty_pool(runtime_dir, app, pty_tx, pty_pool);
-    update_window_title(app);
 
     // 16ms frame coalescing timer (60fps ceiling during heavy PTY bursts -> zero flicker!)
     let mut frame_timer = tokio::time::interval(Duration::from_millis(16));
@@ -2633,6 +2633,7 @@ async fn run_event_loop(
 
     let mut dirty = false;
     let mut last_draw = Instant::now();
+    let mut blank_hold_until: Option<Instant> = None;
     let mut pty_watchdog_ticks: u8 = 0;
 
     loop {
@@ -2702,13 +2703,33 @@ async fn run_event_loop(
             }
             maybe_pty = pty_rx.recv() => {
                 let Some(first) = maybe_pty else { break };
+                let focused_pk = app.focused_pane_key();
+                let prev_dense = focused_pk
+                    .as_deref()
+                    .and_then(|pk| app.pty_snapshots.get(pk))
+                    .map(count_non_empty_rows)
+                    .unwrap_or(0);
                 apply_pty_inbound(app, first);
                 while let Ok(more) = pty_rx.try_recv() {
                     apply_pty_inbound(app, more);
                 }
+                let next_dense = focused_pk
+                    .as_deref()
+                    .and_then(|pk| app.pty_snapshots.get(pk))
+                    .map(count_non_empty_rows)
+                    .unwrap_or(0);
+                // Anti-flash guard: if a dense TUI (AGY/OpenCode/Claude/Codex) momentarily drops to
+                // <=1 visible row mid-`\x1b[2J` clear, defer paint by 28ms so the incoming redraw
+                // replaces it atomically without a blank flash!
+                if prev_dense >= 3 && next_dense <= 1 {
+                    blank_hold_until = Some(Instant::now() + Duration::from_millis(28));
+                } else if next_dense >= 2 {
+                    blank_hold_until = None;
+                }
                 dirty = true;
                 // Sub-frame interactive echo: paint immediately for PTY replies within 60ms of user input
-                if app.last_user_activity.elapsed() < Duration::from_millis(60)
+                if blank_hold_until.is_none()
+                    && app.last_user_activity.elapsed() < Duration::from_millis(60)
                     && last_draw.elapsed() >= Duration::from_millis(2)
                 {
                     immediate_draw = true;
@@ -2763,11 +2784,15 @@ async fn run_event_loop(
             immediate_draw = true;
         }
 
-        let due_for_draw = immediate_draw || (dirty && last_draw.elapsed() >= Duration::from_millis(16));
+        let holding_blank = blank_hold_until.is_some_and(|until| Instant::now() < until);
+        if !holding_blank {
+            blank_hold_until = None;
+        }
+        let due_for_draw = immediate_draw
+            || (dirty && !holding_blank && last_draw.elapsed() >= Duration::from_millis(16));
         if due_for_draw {
             draw_synchronized(terminal, app)?;
             sync_pty_pool(runtime_dir, app, pty_tx, pty_pool);
-            update_window_title(app);
             dirty = false;
             last_draw = Instant::now();
         }
@@ -7760,18 +7785,18 @@ fn sync_pty_pool(
                 break;
             }
             let size_changed = conn.last_sent_size != (cols, rows);
+            // Prevent 4Hz resize ping-pong when both Web UI & TUI view the same pane at different widths:
+            // only recover mismatched snapshot size on explicit recent activity with a >=1500ms cooldown.
             let snap_mismatched = active_recently
-                && conn.last_resize_at.elapsed() >= Duration::from_millis(250)
+                && conn.last_resize_at.elapsed() >= Duration::from_millis(1500)
                 && app
                     .pty_snapshots
                     .get(&ph.pane_key)
                     .is_some_and(|s| s.cols != cols || s.rows != rows);
-            if (size_changed && active_recently) || snap_mismatched {
+            if size_changed || snap_mismatched {
                 conn.last_sent_size = (cols, rows);
                 conn.last_resize_at = Instant::now();
                 let _ = conn.resize_tx.send((cols, rows));
-            } else if size_changed {
-                conn.last_sent_size = (cols, rows);
             }
         }
         if all_healthy {
@@ -7820,17 +7845,15 @@ fn sync_pty_pool(
         if let Some(conn) = pty_pool.get_mut(&pkey) {
             let size_changed = conn.last_sent_size != (cols, rows);
             let snap_mismatched = active_recently
-                && conn.last_resize_at.elapsed() >= Duration::from_millis(250)
+                && conn.last_resize_at.elapsed() >= Duration::from_millis(1500)
                 && app
                     .pty_snapshots
                     .get(&pkey)
                     .is_some_and(|s| s.cols != cols || s.rows != rows);
-            if (size_changed && active_recently) || snap_mismatched {
+            if size_changed || snap_mismatched {
                 conn.last_sent_size = (cols, rows);
                 conn.last_resize_at = Instant::now();
                 let _ = conn.resize_tx.send((cols, rows));
-            } else if size_changed {
-                conn.last_sent_size = (cols, rows);
             }
             continue;
         }
@@ -9020,7 +9043,14 @@ fn detect_hostname() -> String {
     lattice_core::system_hostname().unwrap_or_else(|| "lattice".into())
 }
 
-fn update_window_title(app: &mut TuiApp) {
+fn count_non_empty_rows(snap: &ScreenSnapshot) -> usize {
+    snap.grid
+        .iter()
+        .filter(|row| row.iter().any(|c| !c.text.trim().is_empty()))
+        .count()
+}
+
+fn update_window_title_buffered(w: &mut impl Write, app: &mut TuiApp) {
     let raw_title = if let Some(meta) = app.focused_pane_meta() {
         format!("lattice · {} · {}", meta.short_target, meta.workspace_name)
     } else {
@@ -9034,8 +9064,7 @@ fn update_window_title(app: &mut TuiApp) {
         .collect();
     if title != app.last_window_title {
         app.last_window_title = title.clone();
-        let _ = write!(io::stdout(), "\x1b]2;{title}\x07");
-        let _ = io::stdout().flush();
+        let _ = write!(w, "\x1b]2;{title}\x07");
     }
 }
 
@@ -9994,5 +10023,333 @@ mod tests {
             Some("claude".to_string())
         );
         assert_eq!(parse_ps_tree_for_agent(sample, 200), None);
+    }
+
+    #[test]
+    fn wcag_all_24_themes_all_screens_and_modals_pass() {
+        use crate::theme::{THEMES, color_to_rgb, contrast_ratio};
+        use lattice_core::terminal::{ScreenSnapshot, TerminalCell, TerminalColor};
+
+        let is_text_symbol = |s: &str| -> bool {
+            let mut chars = s.chars();
+            let Some(ch) = chars.next() else {
+                return false;
+            };
+            if ch.is_whitespace() {
+                return false;
+            }
+            // Box drawing, block elements, geometric shapes/swatches/dividers are non-text UI chrome (checked at >= 3.0 where applicable)
+            let code = ch as u32;
+            if (0x2500..=0x257F).contains(&code)
+                || (0x2580..=0x259F).contains(&code)
+                || matches!(ch, '●' | '○' | '◐' | '·' | '•' | '▏' | '▎' | '│' | '─')
+            {
+                return false;
+            }
+            ch.is_alphanumeric() || matches!(ch, '@' | '/' | ':' | '$' | '~' | '+' | '-' | '×' | '✓' | '✗' | '?' | '^')
+        };
+
+        let mut violations: Vec<String> = Vec::new();
+        let mut total_frames = 0usize;
+        let mut total_cells_checked = 0usize;
+
+        for &theme in THEMES {
+            let mut app = sample_multi_machine_app();
+            app.theme = theme;
+            app.config.theme = theme.id.to_string();
+            // Inject realistic PTY output including bright green bash prompt + dark TrueColor card
+            let pk = pane_key("local", "p1");
+            let mut row0: Vec<TerminalCell> = Vec::new();
+            for ch in "jacksonjray@ai-server".chars() {
+                row0.push(TerminalCell {
+                    text: ch.to_string(),
+                    fg: TerminalColor::Indexed(10),
+                    bg: TerminalColor::Default,
+                    bold: true,
+                    italic: false,
+                    underline: false,
+                    inverse: false,
+                });
+            }
+            for ch in ":~$ ".chars() {
+                row0.push(TerminalCell {
+                    text: ch.to_string(),
+                    fg: TerminalColor::Indexed(12),
+                    bg: TerminalColor::Default,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    inverse: false,
+                });
+            }
+            let mut row1: Vec<TerminalCell> = Vec::new();
+            for ch in "OpenCode Dark Card ".chars() {
+                row1.push(TerminalCell {
+                    text: ch.to_string(),
+                    fg: TerminalColor::Rgb(220, 220, 220),
+                    bg: TerminalColor::Rgb(20, 20, 20),
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    inverse: false,
+                });
+            }
+            app.pty_snapshots.insert(
+                pk,
+                ScreenSnapshot {
+                    cols: 100,
+                    rows: 30,
+                    cursor_x: 25,
+                    cursor_y: 0,
+                    grid: vec![row0, row1],
+                },
+            );
+
+            // Build all screen scenarios to audit: (name, width, height, mode, sidebar_collapsed, modal, has_dim_backdrop)
+            let mut scenarios: Vec<(String, u16, u16, TuiMode, bool, ModalState, bool)> = vec![
+                ("main-desktop".into(), 140, 42, TuiMode::Normal, false, ModalState::None, false),
+                ("compact-sidebar".into(), 140, 42, TuiMode::Normal, true, ModalState::None, false),
+                ("mode-prefix".into(), 140, 42, TuiMode::Prefix, false, ModalState::None, false),
+                ("mode-navigate".into(), 140, 42, TuiMode::Navigate, false, ModalState::None, false),
+                ("mode-resize".into(), 140, 42, TuiMode::Resize, false, ModalState::None, false),
+                ("mobile".into(), 56, 36, TuiMode::Normal, false, ModalState::None, false),
+                (
+                    "create-new".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::CreateNew {
+                        entity_idx: 0,
+                        machine_idx: 0,
+                        focus_col: 0,
+                    },
+                    false,
+                ),
+                (
+                    "sidebar-menu".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::SidebarMenu { selected: 0 },
+                    false,
+                ),
+                (
+                    "pane-context-menu".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::PaneContextMenu {
+                        pane_key: pane_key("local", "p1"),
+                        is_pinned: false,
+                        x: 40,
+                        y: 10,
+                        selected: 0,
+                    },
+                    false,
+                ),
+                (
+                    "quick-message".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::QuickMessage {
+                        target_idx: 0,
+                        message: "hello peer".into(),
+                    },
+                    true,
+                ),
+                (
+                    "keybinds".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::Keybinds {
+                        filter: String::new(),
+                        filtering: false,
+                        scroll: 0,
+                    },
+                    true,
+                ),
+                (
+                    "goto".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::Goto {
+                        query: String::new(),
+                        searching: false,
+                        filter: GotoFilter::All,
+                        selected: 0,
+                    },
+                    true,
+                ),
+                (
+                    "input-modal".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::Input {
+                        action: InputAction::NewWorkspace {
+                            machine_id: "local".into(),
+                            cwd: "/home/dev".into(),
+                        },
+                        value: "my-workspace".into(),
+                        replace_on_type: false,
+                    },
+                    true,
+                ),
+                (
+                    "confirm-modal".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::Confirm {
+                        action: ConfirmAction::CloseWorkspace {
+                            machine_id: "local".into(),
+                            workspace_id: "w1".into(),
+                        },
+                        detail: "Close workspace 'test'?".into(),
+                    },
+                    true,
+                ),
+                (
+                    "launch-agent".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::LaunchAgent {
+                        selected: 0,
+                        placement: LaunchPlacement::SplitVertical,
+                        machine_id: "local".into(),
+                        label: "worker".into(),
+                        editing_label: false,
+                    },
+                    true,
+                ),
+                (
+                    "machines".into(),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::Machines { selected: 0 },
+                    true,
+                ),
+            ];
+            for &tab in SETTINGS_TABS {
+                scenarios.push((
+                    format!("settings-{}", tab.label()),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::Settings { tab, selected: 0 },
+                    true,
+                ));
+            }
+            for &ptab in PLATFORM_TABS {
+                scenarios.push((
+                    format!("platform-{:?}", ptab),
+                    140,
+                    42,
+                    TuiMode::Normal,
+                    false,
+                    ModalState::PlatformHub {
+                        tab: ptab,
+                        selected: 0,
+                        filter: String::new(),
+                        filtering: false,
+                    },
+                    true,
+                ));
+            }
+
+            for (name, w, h, mode, collapsed, modal, has_dim_backdrop) in scenarios {
+                app.mode = mode;
+                app.config.sidebar_collapsed = collapsed;
+                app.modal = modal;
+                let backend = TestBackend::new(w, h);
+                let mut term = Terminal::new(backend).unwrap();
+                term.draw(|f| draw_tui(f, &mut app)).unwrap();
+                total_frames += 1;
+
+                let buf = term.backend().buffer();
+                // For centered modals with dimmed backdrop, compute the modal bounding box
+                // (cells whose bg == theme.surface / selection_bg / accent / danger inside center region).
+                let mut modal_bounds: Option<(u16, u16, u16, u16)> = None;
+                if has_dim_backdrop {
+                    // Find box corners '╭' and '╯' of the centered modal
+                    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u16, 0u16);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let sym = buf[(x, y)].symbol();
+                            if sym == "╭" && x < x0 {
+                                x0 = x;
+                                y0 = y0.min(y);
+                            }
+                            if sym == "╯" && x > x1 {
+                                x1 = x;
+                                y1 = y1.max(y);
+                            }
+                        }
+                    }
+                    if x0 < x1 && y0 < y1 {
+                        modal_bounds = Some((x0, y0, x1, y1));
+                    }
+                }
+
+                for y in 0..h {
+                    for x in 0..w {
+                        if let Some((mx0, my0, mx1, my1)) = modal_bounds {
+                            if x < mx0 || x > mx1 || y < my0 || y > my1 {
+                                continue; // dimmed backdrop outside modal
+                            }
+                        }
+                        let cell = &buf[(x, y)];
+                        let sym = cell.symbol();
+                        if !is_text_symbol(sym) {
+                            continue;
+                        }
+                        total_cells_checked += 1;
+                        let fg_rgb = color_to_rgb(cell.fg, !theme.is_light);
+                        let bg_rgb = color_to_rgb(cell.bg, theme.is_light);
+                        let cr = contrast_ratio(fg_rgb, bg_rgb);
+                        if cr < 4.5 {
+                            violations.push(format!(
+                                "theme={} view={} ({},{}) ch={:?} fg={:?}->{:?} bg={:?}->{:?} cr={:.2}",
+                                theme.id, name, x, y, sym, cell.fg, fg_rgb, cell.bg, bg_rgb, cr
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        println!(
+            "WCAG FULL-BUFFER AUDIT: themes={} frames={} text_cells_checked={} violations={}",
+            THEMES.len(),
+            total_frames,
+            total_cells_checked,
+            violations.len()
+        );
+        if !violations.is_empty() {
+            for v in violations.iter().take(30) {
+                eprintln!("  VIOLATION: {v}");
+            }
+            panic!(
+                "Found {} WCAG AA cell contrast violations across {} rendered frames",
+                violations.len(),
+                total_frames
+            );
+        }
     }
 }

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders};
 use serde_json::Value;
 
@@ -386,9 +386,9 @@ pub fn render_visual_graph(
         let (label, color) = match run_status {
             "completed" => ("(✓ $complete)", theme.success),
             "failed" => ("(✗ $fail)", theme.danger),
-            "cancelled" => ("(⊘ cancelled)", theme.border_dim),
+            "cancelled" => ("(⊘ cancelled)", theme.muted),
             "waiting" => ("(◔ $escalate / waiting)", theme.warning),
-            _ => ("(○ $complete)", theme.border_dim),
+            _ => ("(○ $complete)", theme.muted),
         };
         let lx = center_x.saturating_sub((label.chars().count() as u16) / 2);
         if edge_gap >= 2 && term_y > inner.y && term_y + 1 < legend_y {
@@ -558,8 +558,8 @@ fn draw_node_box(
             "waiting" => (theme.warning, "◔", "waiting"),
             "rejected" => (theme.cycle, "↺", "rejected"),
             "failed" => (theme.danger, "✗", "failed"),
-            "cancelled" => (theme.border_dim, "⊘", "cancelled"),
-            _ => (theme.border_dim, "○", "pending"),
+            "cancelled" => (theme.muted, "⊘", "cancelled"),
+            _ => (theme.muted, "○", "pending"),
         }
     };
 
@@ -578,7 +578,7 @@ fn draw_node_box(
     let border_color = if selected && !is_running {
         theme.text
     } else if is_waiting && tick % 4 >= 2 {
-        Color::LightYellow
+        theme.warning
     } else {
         accent
     };
@@ -627,7 +627,7 @@ fn draw_node_box(
                 &badge,
                 Style::default()
                     .bg(accent)
-                    .fg(Color::Black)
+                    .fg(theme.accent_fg)
                     .add_modifier(Modifier::BOLD),
             );
         }
@@ -716,7 +716,7 @@ fn draw_node_box(
                 x0 + 1,
                 y0 + 3,
                 &truncate_str(hint, inner_w),
-                Style::default().fg(theme.border_dim),
+                Style::default().fg(theme.subtext_dim),
             );
         }
     }
