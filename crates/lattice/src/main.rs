@@ -5924,6 +5924,70 @@ fn load_always_on_mcp_manifest(runtime_dir: &Path) -> Option<(String, String, u1
     alive.then_some((url, token, port))
 }
 
+const BUILTIN_LATTICE_SKILL_MD: &str = r#"---
+name: lattice
+description: Manage live Lattice Task DAGs, ultra-low-latency cross-agent messaging, non-disruptive pane read-back, file sync, queues, webhooks, and headless code execution via Lattice MCP tools or CLI.
+---
+<!-- lattice-builtin-skill:v1 -->
+# Lattice Agent Operating Guide
+
+## 1. Identity & Multi-Agent Messaging (`team` MCP)
+- Call `whoami(name="<role>")` first. On shared MCP sessions (`multiplexed_session: true`), pass `as_seat: "<seat_id>"` on `send_message`, `check_inbox`, `inbox_peek`, `wait_for_message`, and `list_teammates` to pin your identity deterministically.
+- Use `list_teammates(compact=true)` (or `workspace_id="..."`) for compact rosters without duplicated arrays.
+- Use `inbox_peek` to inspect unread messages without acknowledging them, or `check_inbox(as_seat="...", mark_read=true)` to read & ack your own inbox.
+- Use `send_message(to="<name|seat|name@machine>", lane="<lane>", message="...")`, `reply_message`, or `broadcast_message`/`bubble` for multi-lane communication.
+
+## 2. Live Task DAGs (`dag_*` MCP & `lattice dag`)
+- `dag_create(name="...", nodes="spec:Spec,code:Code>spec,test:Test>code,ship:Ship>test")`
+- `dag_batch` accepts EITHER:
+  - Structured JSON array (recommended when notes include `,`, `=`, `@`): `[{"action":"run","node":"spec","result":"ok, 0 errs"},{"action":"run","node":"code","result":"green"}]`
+  - Shorthand string: `run:spec="spec locked, 0 errs",run:code=green` (verbs: `start`, `pass`, `done`, `run`/`complete` atomic start+done, `fail`, `skip`, `rework`, `pending`, `note`).
+  - Pass `dry_run: true` to validate & preview unlocked nodes without mutating.
+- `dag_status`, `dag_list`, `dag_inspect`, `dag_export(format="mermaid"|"json")`, `dag_artifact_attach`, `dag_delete`.
+
+## 3. Non-Disruptive Pane Read-Back, Sync Execution & Mesh Tools
+- `pane_read(target="...", source="recent_unwrapped", logical_lines=true, strip_chrome=true)` reads 10,000-line scrollback or passive alt-screen history with ZERO scrolling and clean logical lines. Supports `query` + `context_lines` full-history search and `machine` cross-host targeting.
+- `pane_run(target="...", command="...", wait_ms=5000)` waits synchronously for command completion and returns `{ completed, exit_code, output, elapsed_ms }`.
+- `file_sync` / `pane_write_file` transfers UTF-8/base64 or `local_path` across machines with SHA-256 verification.
+- `code_exec` / `test_run`, `diff_review`, `service_probe` / `http_request`, `benchmark_run`, `webhook_*`, and `queue_*` are available natively on the orchestrator MCP endpoint (`?mode=orchestrator`).
+"#;
+
+fn install_builtin_lattice_skill(home_dir: &Path) -> Vec<String> {
+    let mut installed = Vec::new();
+    let mut skill_dirs = vec![home_dir.join(".agents").join("skills").join("lattice")];
+    if home_dir.join(".claude").exists() {
+        skill_dirs.push(home_dir.join(".claude").join("skills").join("lattice"));
+    }
+    if home_dir.join(".gemini").join("config").exists() {
+        skill_dirs.push(
+            home_dir
+                .join(".gemini")
+                .join("config")
+                .join("skills")
+                .join("lattice"),
+        );
+    }
+    for dir in skill_dirs {
+        let skill_path = dir.join("SKILL.md");
+        // Never overwrite a user-authored custom skill; only create if missing or Lattice-managed.
+        let can_write = match std::fs::read_to_string(&skill_path) {
+            Err(_) => true,
+            Ok(existing) => existing.contains("<!-- lattice-builtin-skill:"),
+        };
+        if can_write
+            && lattice_core::platform::ensure_private_dir(&dir).is_ok()
+            && lattice_core::platform::write_private_atomic(
+                &skill_path,
+                BUILTIN_LATTICE_SKILL_MD.as_bytes(),
+            )
+            .is_ok()
+        {
+            installed.push(skill_path.display().to_string());
+        }
+    }
+    installed
+}
+
 fn toml_upsert_mcp_section(content: &str, name: &str, section_lines: &[String]) -> String {
     let header = format!("[mcp_servers.{name}]");
     let sub_prefix = format!("[mcp_servers.{name}.");
@@ -6091,10 +6155,21 @@ fn run_mcp_manage(
                             let entry = if effective_transport == "http"
                                 && let Some((ref url, ref tok, _)) = always_on
                             {
+                                let sep = if url.contains('?') { '&' } else { '?' };
+                                let full_url = if mode.eq_ignore_ascii_case("orchestrator")
+                                    && !url.contains("mode=")
+                                {
+                                    format!("{url}{sep}mode=orchestrator")
+                                } else {
+                                    url.clone()
+                                };
                                 json!({
                                     "type": "remote",
-                                    "url": url,
-                                    "headers": { "Authorization": format!("Bearer {tok}") },
+                                    "url": full_url,
+                                    "headers": {
+                                        "Authorization": format!("Bearer {tok}"),
+                                        "X-Lattice-Seat": "{env:LATTICE_SEAT_ID}"
+                                    },
                                     "enabled": true
                                 })
                             } else {
@@ -6150,11 +6225,17 @@ fn run_mcp_manage(
                     "installed": true,
                 }));
             }
+            let skill_paths = if !*dry_run {
+                install_builtin_lattice_skill(&home_dir)
+            } else {
+                Vec::new()
+            };
             let out = json!({
                 "ok": true,
                 "name": name,
                 "always_on_http_url": always_on.as_ref().map(|(u, _, _)| u),
                 "harnesses": results,
+                "skills_installed": skill_paths,
             });
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -21034,5 +21115,35 @@ mod cli_completions_tests {
             .expect("spawn help-check thread")
             .join()
             .expect("help-check thread panicked");
+    }
+
+    #[test]
+    fn install_builtin_lattice_skill_writes_managed_skill_and_preserves_custom_skill() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "lattice_skill_install_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let installed = install_builtin_lattice_skill(&tmp);
+        assert_eq!(installed.len(), 1);
+        let skill_path = tmp.join(".agents/skills/lattice/SKILL.md");
+        let content = std::fs::read_to_string(&skill_path).unwrap();
+        assert!(content.contains("<!-- lattice-builtin-skill:"));
+        assert!(content.contains("inbox_peek"));
+        assert!(content.contains("wait_ms"));
+
+        // Replace with a user-customized skill -> must NOT be overwritten on subsequent install
+        std::fs::write(&skill_path, "# My Custom User Lattice Skill\n").unwrap();
+        let installed2 = install_builtin_lattice_skill(&tmp);
+        assert!(installed2.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&skill_path).unwrap(),
+            "# My Custom User Lattice Skill\n"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

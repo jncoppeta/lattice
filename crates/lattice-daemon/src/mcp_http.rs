@@ -44,6 +44,55 @@ fn clean_virtual_slug(raw: &str) -> String {
     }
 }
 
+fn mcp_session_claimed_seats(
+) -> &'static std::sync::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>
+{
+    static MAP: OnceLock<
+        std::sync::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+    > = OnceLock::new();
+    MAP.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn is_multiplexed_mcp_session(msid: Option<&str>) -> bool {
+    let Some(sid) = msid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    mcp_session_claimed_seats()
+        .read()
+        .ok()
+        .and_then(|m| m.get(sid).map(|set| set.len() >= 2))
+        .unwrap_or(false)
+}
+
+fn sanitize_transport_seat(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("{env:")
+        || trimmed.contains("${")
+        || trimmed.eq_ignore_ascii_case("undefined")
+        || trimmed.eq_ignore_ascii_case("null")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn resolve_explicit_caller_seat(state: &DaemonState, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let doc = session::load_arc(&state.data_dir);
+    if let Some(hit) = session::resolve_target(&doc, trimmed) {
+        return hit.seat_id;
+    }
+    if let Ok(va) = state.virtual_agents.read()
+        && let Some(rec) = va
+            .values()
+            .find(|r| r.seat_id.eq_ignore_ascii_case(trimmed) || r.name.eq_ignore_ascii_case(trimmed))
+    {
+        return rec.seat_id.clone();
+    }
+    trimmed.to_string()
+}
+
 fn bind_mcp_session_seat(state: &DaemonState, msid: &str, seat: &str) {
     if let Ok(mut map) = state.mcp_session_seats.write() {
         if map.len() >= MAX_MCP_SESSION_ENTRIES && !map.contains_key(msid) {
@@ -52,6 +101,17 @@ fn bind_mcp_session_seat(state: &DaemonState, msid: &str, seat: &str) {
             }
         }
         map.insert(msid.to_string(), seat.to_string());
+    }
+    if let Ok(mut claimed) = mcp_session_claimed_seats().write() {
+        if claimed.len() >= MAX_MCP_SESSION_ENTRIES && !claimed.contains_key(msid) {
+            if let Some(evict_key) = claimed.keys().next().cloned() {
+                claimed.remove(&evict_key);
+            }
+        }
+        claimed
+            .entry(msid.to_string())
+            .or_default()
+            .insert(seat.to_string());
     }
 }
 
@@ -90,11 +150,14 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
     vec![
         json!({
             "name": "whoami",
-            "description": "Identify your own seat name, role, workspace, unread inbox count, and all currently online teammates. Call this first when collaborating with teammates. Optionally pass `name` to claim a clear role name.",
+            "description": "Identify your own seat name, role, workspace, unread inbox count, and online teammates. Call this first when collaborating. Pass `name` to claim a clear role, or `as_seat`/`seat_id` to pin identity on shared MCP sessions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Optional semantic role/name to claim for yourself (e.g. 'architect', 'backend', 'security', 'ux')." }
+                    "name": { "type": "string", "description": "Optional semantic role/name to claim for yourself (e.g. 'architect', 'backend', 'security', 'ux')." },
+                    "as_seat": { "type": "string", "description": "Optional explicit seat ID or pane name to pin identity when multiple agents share one MCP session." },
+                    "seat_id": { "type": "string", "description": "Alias for `as_seat`." },
+                    "compact": { "type": "boolean", "description": "Return compact payload without duplicate peer arrays (default true)." }
                 }
             }
         }),
@@ -104,8 +167,12 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "as_seat": { "type": "string", "description": "Optional explicit seat ID or pane name to resolve `self` and workspace scope deterministically." },
+                    "seat_id": { "type": "string", "description": "Alias for `as_seat`." },
+                    "workspace_id": { "type": "string", "description": "Optional workspace ID or name to filter teammates." },
                     "include_self": { "type": "boolean", "description": "Include your own entry in the list (default: true)." },
-                    "scope": { "type": "string", "enum": ["workspace", "all"], "description": "Filter to current workspace teammates (default: 'workspace') or list all workspaces ('all')." }
+                    "scope": { "type": "string", "enum": ["workspace", "all"], "description": "Filter to current workspace teammates (default: 'workspace') or list all workspaces ('all')." },
+                    "compact": { "type": "boolean", "description": "Return compact roster without duplicate `agents`/`matches` arrays (reduces token usage 3x)." }
                 }
             }
         }),
@@ -118,7 +185,8 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
                     "to": { "type": "string", "description": "Recipient teammate name, role, seat ID, pane address, or `name@machine`." },
                     "target": { "type": "string", "description": "Alias for `to` (recipient name, role, seat ID, or `name@machine`)." },
                     "recipient": { "type": "string", "description": "Alias for `to`." },
-                    "from": { "type": "string", "description": "Optional explicit sender seat ID or name." },
+                    "from": { "type": "string", "description": "Optional explicit sender seat ID or role name." },
+                    "as_seat": { "type": "string", "description": "Alias for `from` (pin sender identity on shared MCP sessions)." },
                     "message": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Full message text (string or array of lines; multiline Markdown, code, or JSON supported losslessly)." },
                     "text": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Alias for `message`." },
                     "subject": { "type": "string", "description": "Optional concise topic/subject line." },
@@ -131,18 +199,37 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "check_inbox",
-            "description": "Read unread messages sent to you by teammates as clean structured JSON grouped fairly across conversation lanes (with `lanes` summary and `other_lanes_unread` so concurrent senders never collide or starve each other).",
+            "description": "Read unread messages sent to you by teammates as clean structured JSON grouped fairly across conversation lanes. Pass `as_seat`/`seat_id` when sharing an MCP session with other agents (unpinned shared sessions automatically disable auto-ack to prevent acknowledging another seat's messages).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "as_seat": { "type": "string", "description": "Explicit seat ID or role name to read your exact inbox deterministically." },
                     "seat_id": { "type": "string", "description": "Optional explicit seat ID or pane name (defaults to your claimed seat)." },
                     "target": { "type": "string", "description": "Optional alias for seat_id (pane name, role, or seat ID)." },
+                    "strict_identity": { "type": "boolean", "description": "If true, error instead of falling back when a shared MCP session has no explicit seat pin." },
                     "lane": { "type": "string", "description": "Optional filter to read only one conversation lane." },
                     "from": { "type": "string", "description": "Optional filter by sender name/seat." },
                     "thread_id": { "type": "string", "description": "Optional filter by thread ID." },
                     "unread_only": { "type": "boolean", "description": "If true (default), return only unread pending messages." },
-                    "mark_read": { "type": "boolean", "description": "If true (default), mark returned unread messages as read." },
+                    "mark_read": { "type": "boolean", "description": "If true (default), mark returned unread messages as read (forced false on unpinned shared MCP sessions)." },
                     "limit": { "type": "integer", "description": "Max messages to return (default 20)." }
+                }
+            }
+        }),
+        json!({
+            "name": "inbox_peek",
+            "description": "Non-destructively peek at unread teammate messages WITHOUT marking them read (`mark_read: false`). Safe to call anytime even on shared MCP sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "as_seat": { "type": "string", "description": "Optional explicit seat ID or role name." },
+                    "seat_id": { "type": "string", "description": "Optional alias for `as_seat`." },
+                    "target": { "type": "string", "description": "Optional alias for `as_seat`." },
+                    "lane": { "type": "string" },
+                    "from": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "unread_only": { "type": "boolean" },
+                    "limit": { "type": "integer" }
                 }
             }
         }),
@@ -152,14 +239,16 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "as_seat": { "type": "string", "description": "Explicit seat ID or role name to wait on your exact mailbox." },
                     "seat_id": { "type": "string", "description": "Optional explicit seat ID or pane name (defaults to your claimed seat)." },
                     "target": { "type": "string", "description": "Optional alias for seat_id." },
+                    "strict_identity": { "type": "boolean", "description": "If true, error when called on an unpinned shared MCP session without `as_seat`/`seat_id`." },
                     "timeout_ms": { "type": "integer", "description": "Max wait time in milliseconds (default 10000, max 120000)." },
                     "min_messages": { "type": "integer", "description": "Optional minimum number of messages to collect before returning early (default 1)." },
                     "lane": { "type": "string", "description": "Optional lane filter." },
                     "from": { "type": "string", "description": "Optional sender name or seat filter." },
                     "thread_id": { "type": "string", "description": "Optional thread/correlation ID filter." },
-                    "mark_read": { "type": "boolean", "description": "Mark received messages as read (default true)." }
+                    "mark_read": { "type": "boolean", "description": "Mark received messages as read (default true; forced false on unpinned shared sessions)." }
                 }
             }
         }),
@@ -169,6 +258,8 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "as_seat": { "type": "string", "description": "Optional explicit sender seat ID or role name." },
+                    "from": { "type": "string", "description": "Alias for `as_seat`." },
                     "message": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Reply body text (string or array of lines)." },
                     "msg_id": { "type": "string", "description": "Message ID (`am_...`) to reply to (omit to reply to your latest sender)." },
                     "lane": { "type": "string", "description": "Optional lane override." },
@@ -179,7 +270,7 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "pane_read",
-            "description": "Non-disruptive full-session read-back of any local or remote pane (10,000-line scrollback, passive alt-screen stitched history, or native agent transcript) with ZERO viewport scrolling or interruption. Supports `all: true`, pagination (`offset`/`lines`), soft-wrap unwrapping (`source: 'recent_unwrapped'`), native transcript (`source: 'transcript'`), and context-window-safe full-history search (`query` + `context_lines`).",
+            "description": "Non-disruptive full-session read-back of any local or remote pane (10,000-line scrollback, passive alt-screen stitched history, or native agent transcript) with ZERO viewport scrolling or interruption. Supports `all: true`, pagination (`offset`/`lines`), soft-wrap & alt-screen logical-line unwrapping (`source: 'recent_unwrapped'` or `logical_lines: true`), TUI chrome stripping (`strip_chrome: true`), native transcript (`source: 'transcript'`), and context-window-safe full-history search (`query` + `context_lines`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -189,6 +280,8 @@ pub fn team_mcp_tool_schemas() -> Vec<Value> {
                     "lines": { "type": "integer", "description": "Max lines to return (default 200; omit with all=true for full history)." },
                     "offset": { "type": "integer", "description": "0-based line offset for paginating large sessions." },
                     "format": { "type": "string", "enum": ["text", "ansi"] },
+                    "logical_lines": { "type": "boolean", "description": "Unwrap viewport-wrapped alt-screen lines into clean logical lines and deduplicate adjacent viewport fragments." },
+                    "strip_chrome": { "type": "boolean", "description": "Strip TUI box-drawing borders and repeated status/keybind chrome lines for cleaner peer context." },
                     "query": { "type": "string", "description": "Case-insensitive search (supports `|` alternation) across full session history, returning only matching lines + context." },
                     "context_lines": { "type": "integer", "description": "Context lines around each `query` match (default 2, max 20)." },
                     "machine": { "type": "string", "description": "Optional remote machine name/ID to read across the mesh." }
@@ -240,13 +333,35 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "dag_batch",
-            "description": "Apply multiple DAG node transitions atomically in one sub-ms call. Grammar: comma-separated `<verb>:<node_id>[=<result>][@<owner>]` where verbs are `start`, `pass`, `done`, `fail`, `skip`, `rework`, `pending` (example: `start:spec,pass:spec=ok,start:code,done:code=green`). Always pass `dag_id` or `seat_id` when multiple agents share a host.",
+            "description": "Apply multiple DAG node transitions atomically in one sub-ms call. Accepts EITHER a structured JSON array `[{action, node, result?, owner?}]` (recommended when notes contain `,`, `=`, `@`) OR a comma-separated string (`start:a,pass:a=ok,run:b=\"12/12 passed, 0 failed\"`). Supported verbs: `start`, `pass`, `done`, `run`/`complete` (atomic start+done for ready nodes), `fail`, `skip`, `rework`, `pending`, `note`. Pass `dry_run: true` to validate without mutating.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "ops": { "type": "string", "description": "Comma-separated ops (`start:a,pass:a=ok,start:b,done:b=ready`)." },
+                    "ops": {
+                        "anyOf": [
+                            { "type": "string" },
+                            {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "action": { "type": "string", "enum": ["start", "pass", "done", "run", "complete", "fail", "skip", "rework", "pending", "note"] },
+                                        "node": { "type": "string" },
+                                        "result": { "type": "string" },
+                                        "note": { "type": "string" },
+                                        "owner": { "type": "string" },
+                                        "reason": { "type": "string" }
+                                    },
+                                    "required": ["action", "node"]
+                                }
+                            }
+                        ],
+                        "description": "Structured array of op objects OR comma-separated shorthand (`run:spec=ok,run:code=green`)."
+                    },
                     "dag_id": { "type": "string", "description": "Target DAG ID (from dag_create/dag_list) or name." },
-                    "seat_id": { "type": "string", "description": "Optional owning seat ID." }
+                    "seat_id": { "type": "string", "description": "Optional owning seat ID." },
+                    "as_seat": { "type": "string", "description": "Alias for `seat_id`." },
+                    "dry_run": { "type": "boolean", "description": "If true, validate & simulate transitions returning unlocked nodes without mutating the DAG." }
                 },
                 "required": ["ops"]
             }
@@ -267,12 +382,13 @@ pub fn orchestrator_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "pane_run",
-            "description": "Execute a shell command inside a local or remote pane (`machine`).",
+            "description": "Execute a shell command inside a local or remote pane (`machine`). Pass optional `wait_ms` (e.g. 5000, max 30000) to wait synchronously for command completion and return `{ completed, exit_code, output, timed_out, elapsed_ms }`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string" },
                     "command": { "type": "string" },
+                    "wait_ms": { "type": "integer", "description": "Optional synchronous wait timeout in ms (1..30000). When > 0, captures stdout and exit code cleanly via sentinel." },
                     "machine": { "type": "string" }
                 },
                 "required": ["target", "command"]
@@ -1067,10 +1183,13 @@ async fn handle_http_connection(
 
         // Streamable-HTTP MCP session termination endpoint (`DELETE /mcp`)
         if http_method == "DELETE" && (path_only == "/mcp" || path_only == "/") {
-            if !session_header.trim().is_empty()
-                && let Ok(mut map) = state.mcp_session_seats.write()
-            {
-                map.remove(session_header.trim());
+            if !session_header.trim().is_empty() {
+                if let Ok(mut map) = state.mcp_session_seats.write() {
+                    map.remove(session_header.trim());
+                }
+                if let Ok(mut claimed) = mcp_session_claimed_seats().write() {
+                    claimed.remove(session_header.trim());
+                }
             }
             write_http_json(
                 &mut stream,
@@ -1131,8 +1250,8 @@ async fn handle_http_connection(
         }
 
         let explicit_seat = parse_query_param(&raw_path, "seat")
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| (!seat_header.trim().is_empty()).then(|| seat_header.trim().to_string()));
+            .and_then(|s| sanitize_transport_seat(&s))
+            .or_else(|| sanitize_transport_seat(&seat_header));
         let mut active_mcp_session = (!session_header.trim().is_empty())
             .then(|| session_header.trim().to_string());
         let mut caller_seat = explicit_seat.clone().or_else(|| {
@@ -1320,7 +1439,19 @@ async fn handle_http_connection(
         }
 
         let allow_keep_alive = !close_conn && conn_sem.available_permits() > 128;
-        let reply = handle_mcp_jsonrpc(&state, caller_seat.as_deref(), &mcp_mode, id, method, &req).await;
+        let pinned_via_transport = explicit_seat.is_some();
+        let shared_session = !pinned_via_transport && is_multiplexed_mcp_session(active_mcp_session.as_deref());
+        let reply = handle_mcp_jsonrpc(
+            &state,
+            caller_seat.as_deref(),
+            &mcp_mode,
+            pinned_via_transport,
+            shared_session,
+            id,
+            method,
+            &req,
+        )
+        .await;
         write_http_json_with_session(
             &mut stream,
             200,
@@ -1340,6 +1471,8 @@ async fn handle_mcp_jsonrpc(
     state: &DaemonState,
     caller_seat: Option<&str>,
     mcp_mode: &str,
+    pinned_via_transport: bool,
+    shared_session: bool,
     id: Option<Value>,
     method: &str,
     req: &Value,
@@ -1377,9 +1510,29 @@ async fn handle_mcp_jsonrpc(
         "tools/call" => {
             let tool_name = req["params"]["name"].as_str().unwrap_or("");
             let args = req["params"]["arguments"].clone();
+            let explicit_as_seat = args
+                .get("as_seat")
+                .or_else(|| args.get("caller_seat"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| resolve_explicit_caller_seat(state, raw));
+            let effective_caller: Option<String> = explicit_as_seat
+                .clone()
+                .or_else(|| caller_seat.map(String::from));
+
             // Zero-Value-allocation direct-serialize fast path for `list_teammates`:
             // eliminates 7,600+ BTreeMap allocations per call at 400-agent scale!
             if tool_name == "list_teammates" {
+                let list_seat = explicit_as_seat
+                    .or_else(|| {
+                        args.get("seat_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|raw| resolve_explicit_caller_seat(state, raw))
+                    })
+                    .or_else(|| caller_seat.map(String::from));
                 let include_self = args
                     .get("include_self")
                     .and_then(|v| v.as_bool())
@@ -1389,7 +1542,21 @@ async fn handle_mcp_jsonrpc(
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim().to_ascii_lowercase())
                     .unwrap_or_else(|| "workspace".to_string());
-                let text = fast_list_teammates_json(state, caller_seat, include_self, &scope);
+                let workspace_filter = args
+                    .get("workspace_id")
+                    .or_else(|| args.get("workspace"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let compact_req = args.get("compact").and_then(|v| v.as_bool());
+                let text = fast_list_teammates_json(
+                    state,
+                    list_seat.as_deref(),
+                    include_self,
+                    &scope,
+                    workspace_filter,
+                    compact_req,
+                );
                 return json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -1398,29 +1565,36 @@ async fn handle_mcp_jsonrpc(
                     }
                 });
             }
+            let mut auto_ack_disabled_shared = false;
             let (rpc_method, params) = match tool_name {
-                "whoami" => (
-                    "msg.whoami",
-                    json!({
-                        "seat_id": caller_seat,
-                        "name": args.get("name"),
-                    }),
-                ),
-                "list_teammates" => (
-                    "msg.peers",
-                    json!({
-                        "seat_id": caller_seat,
-                        "include_self": args.get("include_self"),
-                        "scope": args.get("scope"),
-                    }),
-                ),
+                "whoami" => {
+                    let seat_for_whoami = explicit_as_seat
+                        .or_else(|| {
+                            args.get("seat_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|raw| resolve_explicit_caller_seat(state, raw))
+                        })
+                        .or_else(|| caller_seat.map(String::from));
+                    (
+                        "msg.whoami",
+                        json!({
+                            "seat_id": seat_for_whoami,
+                            "name": args.get("name"),
+                            "compact": args.get("compact").and_then(|v| v.as_bool()).unwrap_or(true),
+                        }),
+                    )
+                }
                 "send_message" => {
                     let from_arg = args
-                        .get("from_seat")
+                        .get("as_seat")
+                        .or_else(|| args.get("from_seat"))
                         .or_else(|| args.get("from"))
                         .and_then(|v| v.as_str())
                         .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| resolve_explicit_caller_seat(state, raw));
                     let msg_text = coerce_message_text(
                         args.get("message")
                             .or_else(|| args.get("text"))
@@ -1429,7 +1603,7 @@ async fn handle_mcp_jsonrpc(
                     (
                         "msg.send",
                         json!({
-                            "from_seat": from_arg.or(caller_seat),
+                            "from_seat": from_arg.or_else(|| effective_caller.clone()),
                             "to_target": args
                                 .get("to")
                                 .or_else(|| args.get("target"))
@@ -1447,18 +1621,41 @@ async fn handle_mcp_jsonrpc(
                         }),
                     )
                 }
-                "check_inbox" => {
+                "check_inbox" | "inbox_peek" => {
+                    let is_peek = tool_name == "inbox_peek";
                     let unread_only = args.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let mark_read = args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let strict_identity = args.get("strict_identity").and_then(|v| v.as_bool()).unwrap_or(false);
                     let explicit_seat = args
-                        .get("seat_id")
+                        .get("as_seat")
+                        .or_else(|| args.get("seat_id"))
                         .or_else(|| args.get("target"))
                         .and_then(|v| v.as_str())
                         .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| resolve_explicit_caller_seat(state, raw));
+                    if !is_peek && shared_session && !pinned_via_transport && explicit_seat.is_none() {
+                        if strict_identity {
+                            return json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{
+                                        "type": "text",
+                                        "text": "Shared multiplexed MCP session detected with multiple active agents; pass explicit `as_seat` or `seat_id` (from your whoami result) when strict_identity=true."
+                                    }]
+                                }
+                            });
+                        }
+                        auto_ack_disabled_shared = true;
+                    }
+                    let mark_read = if is_peek || auto_ack_disabled_shared {
+                        false
+                    } else {
+                        args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true)
+                    };
                     let resolved_seat = explicit_seat
-                        .or(caller_seat)
-                        .map(String::from)
+                        .or_else(|| caller_seat.map(String::from))
                         .unwrap_or_else(|| fallback_caller_seat(&state.data_dir));
                     (
                         "msg.inbox",
@@ -1474,15 +1671,38 @@ async fn handle_mcp_jsonrpc(
                     )
                 }
                 "wait_for_message" => {
+                    let strict_identity = args.get("strict_identity").and_then(|v| v.as_bool()).unwrap_or(false);
                     let explicit_seat = args
-                        .get("seat_id")
+                        .get("as_seat")
+                        .or_else(|| args.get("seat_id"))
                         .or_else(|| args.get("target"))
                         .and_then(|v| v.as_str())
                         .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| resolve_explicit_caller_seat(state, raw));
+                    if shared_session && !pinned_via_transport && explicit_seat.is_none() {
+                        if strict_identity {
+                            return json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{
+                                        "type": "text",
+                                        "text": "Shared multiplexed MCP session detected; pass explicit `as_seat` or `seat_id` when strict_identity=true."
+                                    }]
+                                }
+                            });
+                        }
+                        auto_ack_disabled_shared = true;
+                    }
+                    let mark_read = if auto_ack_disabled_shared {
+                        false
+                    } else {
+                        args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true)
+                    };
                     let resolved_seat = explicit_seat
-                        .or(caller_seat)
-                        .map(String::from)
+                        .or_else(|| caller_seat.map(String::from))
                         .unwrap_or_else(|| fallback_caller_seat(&state.data_dir));
                     (
                         "msg.wait",
@@ -1490,7 +1710,7 @@ async fn handle_mcp_jsonrpc(
                             "seat_id": resolved_seat,
                             "timeout_ms": args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000),
                             "min_messages": args.get("min_messages"),
-                            "auto_ack": args.get("mark_read").and_then(|v| v.as_bool()).unwrap_or(true),
+                            "auto_ack": mark_read,
                             "lane": args.get("lane"),
                             "from_seat": args.get("from"),
                             "thread_id": args.get("thread_id"),
@@ -1499,16 +1719,18 @@ async fn handle_mcp_jsonrpc(
                 }
                 "reply_message" => {
                     let from_arg = args
-                        .get("from_seat")
+                        .get("as_seat")
+                        .or_else(|| args.get("from_seat"))
                         .or_else(|| args.get("from"))
                         .and_then(|v| v.as_str())
                         .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| resolve_explicit_caller_seat(state, raw));
                     let msg_text = coerce_message_text(args.get("message").or_else(|| args.get("text")));
                     (
                         "msg.reply",
                         json!({
-                            "from_seat": from_arg.or(caller_seat),
+                            "from_seat": from_arg.or_else(|| effective_caller.clone()),
                             "in_reply_to": args.get("msg_id").or_else(|| args.get("in_reply_to")),
                             "text": msg_text,
                             "lane": args.get("lane"),
@@ -1521,7 +1743,7 @@ async fn handle_mcp_jsonrpc(
                 "dag_create" => {
                     let mut p = if args.is_object() { args.clone() } else { json!({}) };
                     if p.get("seat_id").is_none()
-                        && let Some(sid) = caller_seat
+                        && let Some(ref sid) = effective_caller
                         && let Some(obj) = p.as_object_mut()
                     {
                         obj.insert("seat_id".to_string(), json!(sid));
@@ -1531,7 +1753,7 @@ async fn handle_mcp_jsonrpc(
                 "dag_status" | "dag_update" | "dag_batch" | "dag_inspect" | "dag_export" | "dag_artifact_attach" => {
                     let mut p = if args.is_object() { args.clone() } else { json!({}) };
                     if let Some(obj) = p.as_object_mut() {
-                        if let Some(sid) = caller_seat {
+                        if let Some(ref sid) = effective_caller {
                             obj.entry("_caller_seat_id".to_string()).or_insert_with(|| json!(sid));
                         }
                         if obj.get("dag_id").is_none()
@@ -1637,6 +1859,7 @@ async fn handle_mcp_jsonrpc(
                     json!({
                         "target": args.get("target"),
                         "command": args.get("command"),
+                        "wait_ms": args.get("wait_ms"),
                         "machine": args.get("machine"),
                     }),
                 ),
@@ -1649,6 +1872,8 @@ async fn handle_mcp_jsonrpc(
                         "lines": args.get("lines"),
                         "offset": args.get("offset"),
                         "format": args.get("format"),
+                        "logical_lines": args.get("logical_lines"),
+                        "strip_chrome": args.get("strip_chrome"),
                         "query": args.get("query").or_else(|| args.get("grep")).or_else(|| args.get("search")),
                         "context_lines": args.get("context_lines"),
                         "machine": args.get("machine"),
@@ -1696,7 +1921,31 @@ async fn handle_mcp_jsonrpc(
                     "result": { "isError": true, "content": [{ "type": "text", "text": err.to_string() }] }
                 })
             } else {
-                let res = resp.get("result").unwrap_or(&resp);
+                let mut res = resp.get("result").cloned().unwrap_or(resp);
+                if let Some(obj) = res.as_object_mut() {
+                    if tool_name == "whoami" && shared_session && !pinned_via_transport {
+                        let sid_str = obj
+                            .get("self")
+                            .and_then(|s| s.get("seat_id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        obj.insert("multiplexed_session".to_string(), json!(true));
+                        obj.insert(
+                            "identity_pin_hint".to_string(),
+                            json!(format!(
+                                "Shared MCP session detected; pass as_seat='{sid_str}' on send_message/check_inbox/list_teammates to pin your identity."
+                            )),
+                        );
+                    }
+                    if auto_ack_disabled_shared {
+                        obj.insert("auto_ack_disabled_for_shared_session".to_string(), json!(true));
+                        obj.insert(
+                            "identity_warning".to_string(),
+                            json!("Shared MCP session detected without explicit as_seat/seat_id; auto-ack was disabled to avoid acknowledging another teammate's messages. Pass as_seat='<your seat_id>' to read & ack your own inbox."),
+                        );
+                    }
+                }
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -1763,6 +2012,8 @@ fn fast_list_teammates_json(
     caller_seat: Option<&str>,
     include_self: bool,
     scope: &str,
+    workspace_filter: Option<&str>,
+    compact_override: Option<bool>,
 ) -> String {
     if let Some(sid) = caller_seat {
         state.mailbox_hub.mark_consumer_active(sid);
@@ -1778,16 +2029,25 @@ fn fast_list_teammates_json(
         .virtual_agents
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    let compact_mode = va_guard.len() > 64;
+    let compact_mode = compact_override.unwrap_or_else(|| va_guard.len() > 64);
 
-    let caller_ws_id: Option<&str> = caller_seat.and_then(|cs| {
-        doc.workspaces.iter().find_map(|w| {
-            w.tabs
+    let caller_ws_id: Option<&str> = workspace_filter
+        .and_then(|wf| {
+            doc.workspaces
                 .iter()
-                .any(|t| t.panes.iter().any(|p| p.seat_id.eq_ignore_ascii_case(cs)))
-                .then_some(w.id.as_str())
+                .find(|w| w.id.eq_ignore_ascii_case(wf) || w.name.eq_ignore_ascii_case(wf))
+                .map(|w| w.id.as_str())
         })
-    });
+        .or_else(|| {
+            caller_seat.and_then(|cs| {
+                doc.workspaces.iter().find_map(|w| {
+                    w.tabs
+                        .iter()
+                        .any(|t| t.panes.iter().any(|p| p.seat_id.eq_ignore_ascii_case(cs)))
+                        .then_some(w.id.as_str())
+                })
+            })
+        });
     let all_seat_ids: Vec<&str> = doc
         .workspaces
         .iter()
@@ -1993,11 +2253,12 @@ fn fast_list_teammates_json(
     }
 
     let total = peers.len();
+    let omit_duplicates = compact_override.unwrap_or_else(|| total > 8);
     let payload = FastPeersPayload {
         self_entry,
         peers: &peers,
-        agents: if total <= 64 { Some(&peers) } else { None },
-        matches: if total <= 64 { Some(&peers) } else { None },
+        agents: if omit_duplicates { None } else { Some(&peers) },
+        matches: if omit_duplicates { None } else { Some(&peers) },
         count: total,
         total,
         shell_panes_hidden,

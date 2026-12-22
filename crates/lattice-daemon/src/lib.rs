@@ -2800,6 +2800,14 @@ async fn dispatch(
                     .and_then(|v| v.as_u64())
                     .map(|n| (n as usize).min(20))
                     .unwrap_or(2),
+                logical_lines: params
+                    .get("logical_lines")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                strip_chrome: params
+                    .get("strip_chrome")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             };
             match session::read_pane_with_opts(
                 &state.data_dir,
@@ -2853,9 +2861,29 @@ async fn dispatch(
                 .get("target")
                 .or_else(|| params.get("seat_id"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let command = params.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            match session::run_command(&state.data_dir, &state.pty, target, command) {
+                .unwrap_or("")
+                .to_string();
+            let command = params
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let wait_ms = params
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let res = if wait_ms > 0 {
+                let data_dir = state.data_dir.clone();
+                let pty = state.pty.clone();
+                tokio::task::spawn_blocking(move || {
+                    session::run_command_with_wait(&data_dir, &pty, &target, &command, wait_ms)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("pane.run wait task failed: {e}")))
+            } else {
+                session::run_command(&state.data_dir, &state.pty, &target, &command)
+            };
+            match res {
                 Ok(v) => jsonrpc_ok(id, v),
                 Err(e) => jsonrpc_err(id, ERR_NOT_FOUND, e, None),
             }
@@ -11204,6 +11232,10 @@ async fn dispatch(
                     "seat_id": caller_seat,
                     "machine": local_machine,
                 }));
+                let compact_whoami = params
+                    .get("compact")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if teammate_count > 64 {
                     // At large fleet scale (>64 agents), return identity + counts + compact 32-peer
                     // sample on `whoami` (full 400+ roster is served via `list_teammates` fast path).
@@ -11214,6 +11246,21 @@ async fn dispatch(
                             "self": self_val,
                             "teammates": sample,
                             "teammates_truncated": true,
+                            "teammate_count": teammate_count,
+                            "online_teammates_count": online_count,
+                            "shell_panes_hidden": shell_panes_hidden,
+                            "exited_panes_hidden": exited_panes_hidden,
+                            "other_workspaces_peers_count": other_workspaces_peers_count,
+                            "machine": local_machine,
+                        }),
+                    )
+                } else if compact_whoami {
+                    // Compact MCP `whoami`: zero duplicate `peers`/`agents` copies (cuts token usage 3x!)
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "self": self_val,
+                            "teammates": teammates,
                             "teammate_count": teammate_count,
                             "online_teammates_count": online_count,
                             "shell_panes_hidden": shell_panes_hidden,
@@ -18582,7 +18629,77 @@ loops:
         assert_ne!(r3["result"]["isError"].as_bool(), Some(true), "send_message failed: {r3}");
         assert!(r3["result"]["content"][0]["text"].as_str().unwrap().contains(&arch_seat));
 
-        // 5) Fresh stateless MCP request calls `check_inbox({ seat_id: arch_seat })` -> honors explicit seat_id!
+        // 5) Shared multiplexed session safety guard:
+        //    - `whoami` on the shared session annotates `multiplexed_session: true` + `compact` omits duplicate arrays
+        //    - Unpinned `check_inbox({})` on a shared session forces `auto_ack = false` (does NOT swallow unread msgs!)
+        //    - `check_inbox({ strict_identity: true })` errors cleanly when unpinned on a shared session
+        //    - `inbox_peek({ as_seat: "architect" })` peeks without acking; `check_inbox({ as_seat: "architect" })` reads & acks!
+        let r2_body: Value = serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(r2_body["multiplexed_session"].as_bool(), Some(true), "expected multiplexed_session flag: {r2_body}");
+        assert!(r2_body.get("peers").is_none(), "compact whoami should omit duplicate peers array");
+
+        let (st, _, r_strict) = mcp_req(
+            port,
+            &token,
+            "POST",
+            Some(&sid),
+            Some(json!({
+                "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                "params": { "name": "check_inbox", "arguments": { "strict_identity": true } }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(r_strict["result"]["isError"].as_bool(), Some(true), "strict_identity should reject unpinned shared session");
+
+        let (st, _, r_unpinned) = mcp_req(
+            port,
+            &token,
+            "POST",
+            Some(&sid),
+            Some(json!({
+                "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                "params": { "name": "check_inbox", "arguments": { "unread_only": true } }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let unpinned_body: Value = serde_json::from_str(r_unpinned["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(unpinned_body["auto_ack_disabled_for_shared_session"].as_bool(), Some(true));
+
+        // `inbox_peek({ as_seat: "architect" })` resolves semantic name -> `arch_seat` and peeks WITHOUT acking!
+        let (st, _, r_peek) = mcp_req(
+            port,
+            &token,
+            "POST",
+            Some(&sid),
+            Some(json!({
+                "jsonrpc": "2.0", "id": 43, "method": "tools/call",
+                "params": { "name": "inbox_peek", "arguments": { "as_seat": "architect" } }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(r_peek["result"]["content"][0]["text"].as_str().unwrap().contains("hello architect from backend"));
+
+        // `list_teammates({ as_seat: "architect", compact: true })` omits duplicate `agents`/`matches` arrays!
+        let (st, _, r_list) = mcp_req(
+            port,
+            &token,
+            "POST",
+            Some(&sid),
+            Some(json!({
+                "jsonrpc": "2.0", "id": 44, "method": "tools/call",
+                "params": { "name": "list_teammates", "arguments": { "as_seat": "architect", "compact": true } }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let list_body: Value = serde_json::from_str(r_list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list_body["self"]["seat_id"].as_str(), Some(arch_seat.as_str()));
+        assert!(list_body.get("agents").is_none() && list_body.get("matches").is_none());
+
+        // 6) Fresh stateless MCP request calls `check_inbox({ as_seat: "architect" })` -> reads & acks!
         let (st, _, r4) = mcp_req(
             port,
             &token,
@@ -18590,7 +18707,7 @@ loops:
             None,
             Some(json!({
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                "params": { "name": "check_inbox", "arguments": { "seat_id": arch_seat, "unread_only": true } }
+                "params": { "name": "check_inbox", "arguments": { "as_seat": "architect", "unread_only": true } }
             })),
         )
         .await;
@@ -18598,7 +18715,7 @@ loops:
         assert_ne!(r4["result"]["isError"].as_bool(), Some(true), "check_inbox failed: {r4}");
         assert!(r4["result"]["content"][0]["text"].as_str().unwrap().contains("hello architect from backend"));
 
-        // 6) HTTP DELETE /mcp terminates session cleanly with 200 OK (no 404 warnings)
+        // 7) HTTP DELETE /mcp terminates session cleanly with 200 OK (no 404 warnings)
         let (st, _, r5) = mcp_req(port, &token, "DELETE", Some(&sid), None).await;
         assert_eq!(st, 200);
         assert_eq!(r5["terminated"], true);

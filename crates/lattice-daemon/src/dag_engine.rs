@@ -484,8 +484,12 @@ fn select_dag_id(
         if map.contains_key(id) {
             return Ok(id.to_string());
         }
-        // Match by name fallback
-        if let Some(found) = map.values().find(|d| d.name.eq_ignore_ascii_case(id)) {
+        // Match by name fallback (prefer most recently updated if multiple share a name)
+        if let Some(found) = map
+            .values()
+            .filter(|d| d.name.eq_ignore_ascii_case(id))
+            .max_by_key(|d| d.updated_at_ms)
+        {
             return Ok(found.dag_id.clone());
         }
         return Err(format!("DAG '{id}' not found"));
@@ -522,8 +526,8 @@ fn apply_node_transition(
     let act = action.trim().to_ascii_lowercase();
     let now = now_ms();
 
-    // Dependency guard on `start`
-    if act == "start" {
+    // Dependency guard on `start` and atomic `run`/`complete`
+    if matches!(act.as_str(), "start" | "running" | "run" | "complete") {
         let status_map: HashMap<String, String> = dag
             .nodes
             .iter()
@@ -560,7 +564,16 @@ fn apply_node_transition(
                 n.finished_at_ms = None;
                 n.attempts = n.attempts.saturating_add(1);
             }
-            "done" | "pass" => {
+            "run" | "complete" => {
+                // Atomic start + done transition for ready nodes (1 op instead of start:x,pass:x)
+                n.status = "done".to_string();
+                let st = n.started_at_ms.unwrap_or(now);
+                n.started_at_ms = Some(st);
+                n.finished_at_ms = Some(now);
+                n.attempts = n.attempts.saturating_add(1);
+                n.duration_ms = Some(now.saturating_sub(st).max(0) as u64);
+            }
+            "done" | "pass" | "completed" | "ok" => {
                 n.status = "done".to_string();
                 n.finished_at_ms = Some(now);
                 if let Some(st) = n.started_at_ms {
@@ -704,14 +717,35 @@ fn starts_with_batch_op(s: &str) -> bool {
     )
 }
 
-/// Splits a shorthand `dag.batch` ops string (e.g. `"pass:spec=HMAC verifier, topic router; start:code"`)
-/// on `,` or `;` ONLY at boundaries followed by a recognized `action:node` prefix so commas and
-/// semicolons inside human-readable `=result` notes never corrupt the batch op list.
+/// Splits a shorthand `dag.batch` ops string (e.g. `"pass:spec=\"HMAC, router\",start:code"`)
+/// on unescaped, unquoted `,` or `;` ONLY at boundaries followed by a recognized `action:node`
+/// prefix so commas, semicolons, quotes, and escaped separators inside `=result` notes never
+/// corrupt the batch op list.
 fn split_batch_ops(raw: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let bytes = raw.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
     for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            continue;
+        }
         if b == b',' || b == b';' {
             let after = &raw[idx + 1..];
             if starts_with_batch_op(after) {
@@ -730,11 +764,47 @@ fn split_batch_ops(raw: &str) -> Vec<&str> {
     parts
 }
 
+fn unescape_batch_note(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let inner = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    ',' | ';' | '=' | '@' | ':' | '"' | '\'' | '\\' => out.push(next),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
     let dag_req = params
         .get("dag_id")
         .or_else(|| params.get("dag"))
         .and_then(|v| v.as_str());
+    let dry_run = params
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // Support BOTH shorthand string `"start:a,done:a=ok"` AND structured JSON array
     // `[{"action":"start","node":"a"}, ...]` (either as a native JSON array or a JSON-stringified array).
     let parsed_array: Option<Vec<Value>> = match params.get("ops") {
@@ -760,70 +830,89 @@ pub fn batch_dag_ops(data_dir: &Path, params: &Value) -> Result<Value, String> {
     };
 
     let seat_hint = seat_hint_from_params(params);
-    let (summary, unlocked) = with_dags_mut(data_dir, |map| -> Result<(Value, Vec<Value>), String> {
-        let dag_id = select_dag_id(map, dag_req, seat_hint)?;
-        let mut working = map.get(&dag_id).unwrap().clone();
-        let before_ready: HashSet<String> =
-            ready_nodes(&working).iter().map(|n| n.id.clone()).collect();
+    let (summary, unlocked, applied_count) =
+        with_dags_mut(data_dir, |map| -> Result<(Value, Vec<Value>, usize), String> {
+            let dag_id = select_dag_id(map, dag_req, seat_hint)?;
+            let mut working = map.get(&dag_id).unwrap().clone();
+            let before_ready: HashSet<String> =
+                ready_nodes(&working).iter().map(|n| n.id.clone()).collect();
+            let mut applied_count = 0usize;
 
-        if let Some(arr) = &parsed_array {
-            for item in arr {
-                let act = item
-                    .get("action")
-                    .or_else(|| item.get("op"))
-                    .or_else(|| item.get("status"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("invalid batch op object '{item}'; missing action"))?;
-                let node_id = item
-                    .get("node")
-                    .or_else(|| item.get("node_id"))
-                    .or_else(|| item.get("id"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("invalid batch op object '{item}'; missing node"))?;
-                let owner = item.get("owner").and_then(|v| v.as_str());
-                let note = item
-                    .get("result")
-                    .or_else(|| item.get("note"))
-                    .or_else(|| item.get("reason"))
-                    .and_then(|v| v.as_str());
-                apply_node_transition(&mut working, node_id, act, owner, note)?;
+            if let Some(arr) = &parsed_array {
+                for item in arr {
+                    let act = item
+                        .get("action")
+                        .or_else(|| item.get("op"))
+                        .or_else(|| item.get("status"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("invalid batch op object '{item}'; missing action"))?;
+                    let node_id = item
+                        .get("node")
+                        .or_else(|| item.get("node_id"))
+                        .or_else(|| item.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("invalid batch op object '{item}'; missing node"))?;
+                    let owner = item.get("owner").and_then(|v| v.as_str());
+                    let note = item
+                        .get("result")
+                        .or_else(|| item.get("note"))
+                        .or_else(|| item.get("reason"))
+                        .and_then(|v| v.as_str());
+                    apply_node_transition(&mut working, node_id, act, owner, note)?;
+                    applied_count += 1;
+                }
+            } else if let Some(s) = ops_str {
+                for part in split_batch_ops(s) {
+                    let (op_and_node, note_owned) = if let Some((lhs, rhs)) = part.split_once('=') {
+                        (lhs.trim(), Some(unescape_batch_note(rhs)))
+                    } else {
+                        (part, None)
+                    };
+                    let (op_and_id, owner) = if let Some((lhs, rhs)) = op_and_node.rsplit_once('@')
+                    {
+                        (lhs.trim(), Some(rhs.trim()))
+                    } else {
+                        (op_and_node, None)
+                    };
+                    let (act, node_id) = op_and_id
+                        .split_once(':')
+                        .ok_or_else(|| format!("invalid batch op '{part}'; expected action:node"))?;
+                    apply_node_transition(
+                        &mut working,
+                        node_id.trim(),
+                        act.trim(),
+                        owner,
+                        note_owned.as_deref(),
+                    )?;
+                    applied_count += 1;
+                }
             }
-        } else if let Some(s) = ops_str {
-            for part in split_batch_ops(s) {
-                let (op_and_node, note) = if let Some((lhs, rhs)) = part.split_once('=') {
-                    (lhs.trim(), Some(rhs.trim()))
-                } else {
-                    (part, None)
-                };
-                let (op_and_id, owner) = if let Some((lhs, rhs)) = op_and_node.rsplit_once('@') {
-                    (lhs.trim(), Some(rhs.trim()))
-                } else {
-                    (op_and_node, None)
-                };
-                let (act, node_id) = op_and_id
-                    .split_once(':')
-                    .ok_or_else(|| format!("invalid batch op '{part}'; expected action:node"))?;
-                apply_node_transition(&mut working, node_id.trim(), act.trim(), owner, note)?;
+            if !dry_run {
+                persist_dag(data_dir, &working)?;
             }
-        }
-        persist_dag(data_dir, &working)?;
-        let unlocked: Vec<Value> = ready_nodes(&working)
-            .into_iter()
-            .filter(|n| !before_ready.contains(&n.id))
-            .map(|n| json!({ "id": n.id, "title": n.title, "owner": n.owner }))
-            .collect();
-        let sum = dag_summary_json(&working);
-        map.insert(dag_id, working);
-        Ok((sum, unlocked))
-    })?;
+            let unlocked: Vec<Value> = ready_nodes(&working)
+                .into_iter()
+                .filter(|n| !before_ready.contains(&n.id))
+                .map(|n| json!({ "id": n.id, "title": n.title, "owner": n.owner }))
+                .collect();
+            let sum = dag_summary_json(&working);
+            if !dry_run {
+                map.insert(dag_id, working);
+            }
+            Ok((sum, unlocked, applied_count))
+        })?;
 
     let mut out = summary;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("unlocked_ready_nodes".to_string(), json!(unlocked));
+        obj.insert("applied_ops".to_string(), json!(applied_count));
+        if dry_run {
+            obj.insert("dry_run".to_string(), json!(true));
+        }
     }
     Ok(out)
 }
@@ -1132,6 +1221,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b3["progress"]["done"].as_u64(), Some(3));
+
+        // 5) Atomic `run` verb + dependency guard + quoted/escaped notes + `dry_run: true`
+        let c2 = create_dag(
+            &tmp,
+            &json!({
+                "name": "dry-run-dag",
+                "nodes": "a:Alpha,b:Beta>a,c:Gamma>b"
+            }),
+        )
+        .unwrap();
+        let dag2 = c2["dag_id"].as_str().unwrap().to_string();
+
+        // Dependency guard still blocks atomic `run:b` before `a` completes
+        assert!(
+            batch_dag_ops(&tmp, &json!({ "dag_id": dag2, "ops": "run:b=too-early" })).is_err()
+        );
+
+        // `dry_run: true` validates quoted & escaped `,`/`=`/`@` notes and previews unlocked nodes WITHOUT mutating!
+        let dr = batch_dag_ops(
+            &tmp,
+            &json!({
+                "dag_id": dag2,
+                "dry_run": true,
+                "ops": r#"run:a="12/12 passed, 0 failed @10ms", run:b=a\,b\=c\@d"#
+            }),
+        )
+        .unwrap();
+        assert_eq!(dr["dry_run"].as_bool(), Some(true));
+        assert_eq!(dr["applied_ops"].as_u64(), Some(2));
+        assert_eq!(dr["progress"]["done"].as_u64(), Some(2));
+        assert_eq!(dr["unlocked_ready_nodes"].as_array().map(|v| v.len()), Some(1));
+        assert_eq!(dr["nodes"][0]["note"].as_str(), Some("12/12 passed, 0 failed @10ms"));
+        assert_eq!(dr["nodes"][1]["note"].as_str(), Some("a,b=c@d"));
+
+        // Confirm live DAG was NOT mutated by dry_run!
+        let st_after_dr = get_dag_status(&tmp, &json!({ "dag_id": dag2 })).unwrap();
+        assert_eq!(st_after_dr["progress"]["done"].as_u64(), Some(0));
+
+        // Now apply for real using atomic `run` + `complete`
+        let real_b = batch_dag_ops(
+            &tmp,
+            &json!({
+                "dag_id": dag2,
+                "ops": r#"run:a="12/12 passed, 0 failed @10ms", complete:b=a\,b\=c\@d, run:c=done"#
+            }),
+        )
+        .unwrap();
+        assert_eq!(real_b["progress"]["done"].as_u64(), Some(3));
+        assert_eq!(real_b["nodes"][0]["note"].as_str(), Some("12/12 passed, 0 failed @10ms"));
+        assert_eq!(real_b["nodes"][1]["note"].as_str(), Some("a,b=c@d"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

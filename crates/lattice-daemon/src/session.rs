@@ -413,6 +413,16 @@ fn pane_spawn_env(runtime_dir: &Path, pane: &Pane) -> HashMap<String, String> {
         "LATTICE_INBOX_SEQ_FILE".to_string(),
         seq_file.display().to_string(),
     );
+    if let Ok(raw_mcp) = fs::read_to_string(runtime_dir.join("mcp.json"))
+        && let Ok(v) = serde_json::from_str::<Value>(&raw_mcp)
+        && let Some(url) = v["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        env.insert(
+            "LATTICE_MCP_URL".to_string(),
+            format!("{url}{sep}mode=orchestrator&seat={}", pane.seat_id),
+        );
+    }
     env
 }
 
@@ -584,11 +594,12 @@ fn auto_wire_harness_spawn(
                 && std::env::var_os("OPENCODE_CONFIG_CONTENT").is_none()
             {
                 let oc_cfg = if let Some((ref url, ref tok)) = always_on_http {
+                    let sep = if url.contains('?') { '&' } else { '?' };
                     json!({
                         "mcp": {
                             "team": {
                                 "type": "remote",
-                                "url": format!("{url}?seat={}", pane.seat_id),
+                                "url": format!("{url}{sep}mode=orchestrator&seat={}", pane.seat_id),
                                 "headers": {
                                     "Authorization": format!("Bearer {tok}"),
                                     "X-Lattice-Seat": pane.seat_id
@@ -1621,6 +1632,10 @@ pub struct PaneReadOpts {
     pub query: Option<String>,
     /// Number of surrounding context lines around each `query` match (default 2, max 20).
     pub context_lines: usize,
+    /// Unwrap viewport-wrapped alt-screen prose into clean logical lines & deduplicate adjacent fragments.
+    pub logical_lines: bool,
+    /// Strip TUI box-drawing borders and repeated status/keybind chrome lines.
+    pub strip_chrome: bool,
 }
 
 impl Default for PaneReadOpts {
@@ -1634,6 +1649,8 @@ impl Default for PaneReadOpts {
             harvest_alt_screen: false,
             query: None,
             context_lines: 2,
+            logical_lines: false,
+            strip_chrome: false,
         }
     }
 }
@@ -2024,6 +2041,13 @@ pub fn read_pane_with_opts(
         all_lines.pop();
     }
 
+    if !format_is_ansi && opts.strip_chrome {
+        all_lines = strip_tui_chrome_lines(all_lines);
+    }
+    if !format_is_ansi && (opts.logical_lines || (alt_screen && unwrap)) {
+        all_lines = unwrap_alt_screen_lines(all_lines);
+    }
+
     let total_lines = all_lines.len();
     let query_clean = opts
         .query
@@ -2253,6 +2277,258 @@ pub fn run_command(
 ) -> Result<Value, String> {
     let text = format!("{command}\n");
     send_text(data_dir, pty, target, &text, false)
+}
+
+pub fn run_command_with_wait(
+    data_dir: &Path,
+    pty: &PtyManager,
+    target: &str,
+    command: &str,
+    wait_ms: u64,
+) -> Result<Value, String> {
+    let clamped_wait = wait_ms.min(30_000);
+    if clamped_wait == 0 {
+        return run_command(data_dir, pty, target, command);
+    }
+    let doc = load(data_dir);
+    let resolved = resolve_target(&doc, target)
+        .ok_or_else(|| format!("pane target '{target}' not found"))?;
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    let start_marker = format!("__LT_START_{nonce}__");
+    let done_prefix = format!("__LT_DONE_{nonce}__:");
+    let cmd_clean = command.trim_end_matches(['\r', '\n']);
+    let wrapped = format!(
+        "printf '\\n{start_marker}\\n'; {cmd_clean}\n__lt_rc=$?; printf '\\n{done_prefix}%d\\n' \"$__lt_rc\"\n"
+    );
+    let t0 = std::time::Instant::now();
+    pty.write_input(&resolved.seat_id, wrapped.as_bytes())
+        .map_err(|e| e.to_string())?;
+
+    let deadline = t0 + std::time::Duration::from_millis(clamped_wait);
+    loop {
+        if let Ok((hist, _)) = pty.read_history(
+            &resolved.seat_id,
+            ReadHistoryOpts {
+                format: HistoryFormat::Text,
+                unwrap: true,
+                visible_only: false,
+            },
+        ) {
+            // Find the actual printed done marker (digits after prefix, not the echoed `%d` command)
+            let done_pos = hist.lines.iter().rposition(|line| {
+                let t = line.trim();
+                t.strip_prefix(&done_prefix)
+                    .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '-'))
+            });
+            if let Some(d_idx) = done_pos {
+                let exit_code: Option<i32> = hist.lines[d_idx]
+                    .trim()
+                    .strip_prefix(&done_prefix)
+                    .and_then(|s| s.parse::<i32>().ok());
+                let start_pos = hist.lines[..d_idx]
+                    .iter()
+                    .rposition(|line| line.trim() == start_marker);
+                let out_slice = if let Some(s_idx) = start_pos {
+                    &hist.lines[s_idx + 1..d_idx]
+                } else {
+                    &hist.lines[d_idx.saturating_sub(200)..d_idx]
+                };
+                let mut captured: Vec<String> = out_slice.to_vec();
+                while captured.last().is_some_and(|l| l.trim().is_empty()) {
+                    captured.pop();
+                }
+                while captured.first().is_some_and(|l| l.trim().is_empty()) {
+                    captured.remove(0);
+                }
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                return Ok(json!({
+                    "ok": exit_code == Some(0),
+                    "target": resolved.target,
+                    "seat_id": resolved.seat_id,
+                    "bytes": wrapped.len(),
+                    "completed": true,
+                    "timed_out": false,
+                    "exit_code": exit_code,
+                    "elapsed_ms": elapsed_ms,
+                    "lines": captured,
+                    "output": captured.join("\n"),
+                }));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // Timed out before sentinel arrived — return partial captured output cleanly
+    let partial_lines: Vec<String> = pty
+        .read_history(
+            &resolved.seat_id,
+            ReadHistoryOpts {
+                format: HistoryFormat::Text,
+                unwrap: true,
+                visible_only: false,
+            },
+        )
+        .map(|(h, _)| {
+            if let Some(s_idx) = h.lines.iter().rposition(|l| l.trim() == start_marker) {
+                h.lines[s_idx + 1..].to_vec()
+            } else {
+                h.lines.into_iter().rev().take(80).collect::<Vec<_>>().into_iter().rev().collect()
+            }
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "ok": false,
+        "target": resolved.target,
+        "seat_id": resolved.seat_id,
+        "bytes": wrapped.len(),
+        "completed": false,
+        "timed_out": true,
+        "exit_code": Value::Null,
+        "elapsed_ms": t0.elapsed().as_millis() as u64,
+        "lines": partial_lines,
+        "output": partial_lines.join("\n"),
+    }))
+}
+
+fn is_box_divider_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '─' | '━' | '═' | '│' | '┃' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼'
+                    | '╭' | '╮' | '╰' | '╯' | '▀' | '▄' | '█' | '░' | '▒' | '▓' | '·' | '•'
+                    | '-' | '=' | '_' | '~'
+            )
+    })
+}
+
+fn is_tui_chrome_footer(trimmed: &str) -> bool {
+    let low = trimmed.to_ascii_lowercase();
+    low.contains("shift+tab") && low.contains("ctrl+p")
+        || low.contains("ctrl+p commands")
+        || low.contains("ctrl+x m")
+        || low == "? for shortcuts"
+        || low.starts_with("ask anything")
+        || (low.starts_with("build ") && low.contains("opencode"))
+}
+
+pub(crate) fn strip_tui_chrome_lines(lines: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut prev_blank = true;
+    for raw in lines {
+        let mut s = raw.trim().to_string();
+        if s.starts_with('│') || s.starts_with('┃') {
+            s = s.trim_start_matches(['│', '┃', ' ']).to_string();
+        }
+        if s.ends_with('│') || s.ends_with('┃') {
+            s = s.trim_end_matches(['│', '┃', ' ']).to_string();
+        }
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                out.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        if is_box_divider_line(trimmed) || is_tui_chrome_footer(trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+        prev_blank = false;
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out
+}
+
+fn starts_new_logical_block(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    let first = trimmed.chars().next().unwrap_or(' ');
+    if matches!(
+        first,
+        '-' | '*' | '•' | '#' | '>' | '$' | '%' | '[' | '`' | '|' | '✓' | '✔' | '✗' | '×' | '→' | '├' | '└'
+    ) {
+        return true;
+    }
+    // Numbered list (`1. `, `2) `)
+    let digits_end = trimmed.find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
+    if digits_end > 0
+        && trimmed[digits_end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '.' || c == ')')
+    {
+        return true;
+    }
+    // Key-value header like `Status: ...` or `Output: ...`
+    if let Some(colon) = trimmed.find(':')
+        && colon > 0
+        && colon <= 24
+        && trimmed[..colon]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn unwrap_alt_screen_lines(lines: Vec<String>) -> Vec<String> {
+    // 1) Deduplicate consecutive identical non-empty lines from overlapping alt-screen frames
+    let mut deduped: Vec<String> = Vec::with_capacity(lines.len());
+    for line in lines {
+        let trimmed = line.trim_end();
+        if !trimmed.is_empty() && deduped.last().is_some_and(|p| p == trimmed) {
+            continue;
+        }
+        deduped.push(trimmed.to_string());
+    }
+    // 2) Stitch hard-wrapped prose lines cleanly into logical lines
+    let mut stitched: Vec<String> = Vec::with_capacity(deduped.len());
+    for line in deduped {
+        let cur_trim = line.trim();
+        if cur_trim.is_empty() {
+            if !stitched.last().is_some_and(|l| l.is_empty()) {
+                stitched.push(String::new());
+            }
+            continue;
+        }
+        let should_join = stitched.last().is_some_and(|prev| {
+            let pt = prev.trim();
+            if pt.len() < 48 || starts_new_logical_block(cur_trim) {
+                return false;
+            }
+            let last_ch = pt.chars().last().unwrap_or(' ');
+            if matches!(last_ch, '.' | '!' | '?' | ':' | ';' | '}' | ']' | ')' | '`') {
+                return false;
+            }
+            cur_trim
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || matches!(c, ',' | ')' | ']' | '/'))
+        });
+        if should_join {
+            if let Some(prev) = stitched.last_mut() {
+                if !prev.ends_with('-') && !prev.ends_with('/') {
+                    prev.push(' ');
+                }
+                prev.push_str(cur_trim);
+            }
+        } else {
+            stitched.push(line);
+        }
+    }
+    stitched
 }
 
 pub fn resize_pane(
@@ -3106,5 +3382,73 @@ mod tests {
         // 4) Duplicate pane name (`sub-backend-1`) resolves to most recently opened pane (`pane-444`)
         let sub = resolve_target(&doc, "sub-backend-1").unwrap();
         assert_eq!(sub.seat_id, "pane-444");
+    }
+
+    #[test]
+    fn alt_screen_chrome_stripping_logical_unwrapping_and_sync_pane_run_wait_ms() {
+        // 1) TUI chrome stripping + logical line unwrapping
+        let raw_alt = vec![
+            "────────────────────────────────────────".to_string(),
+            "│ Building the distributed ticket engine and validating all HMAC webhook signatures".to_string(),
+            "│ across multiple lanes with zero dropped messages. │".to_string(),
+            "│ Building the distributed ticket engine and validating all HMAC webhook signatures".to_string(),
+            "│ - step 1: verified".to_string(),
+            "│ Status: green".to_string(),
+            "  shift+tab agents · ctrl+p commands  ".to_string(),
+            "╭──────────────────────────────────────╮".to_string(),
+        ];
+        let stripped = strip_tui_chrome_lines(raw_alt);
+        assert!(stripped.iter().all(|l| !l.contains("ctrl+p commands")));
+        assert!(stripped.iter().all(|l| !l.starts_with('─') && !l.starts_with('╭')));
+        let logical = unwrap_alt_screen_lines(stripped);
+        assert!(
+            logical.iter().any(|l| l.contains("HMAC webhook signatures across multiple lanes")),
+            "expected hard-wrapped prose to stitch cleanly: {logical:?}"
+        );
+        assert!(logical.iter().any(|l| l == "- step 1: verified"));
+        assert!(logical.iter().any(|l| l == "Status: green"));
+
+        // 2) Synchronous `run_command_with_wait` captures stdout and exact exit code on a live shell PTY
+        let tmp = std::env::temp_dir().join(format!(
+            "lattice_sync_run_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = tmp.join("data");
+        let run_dir = tmp.join("run");
+        let _ = fs::create_dir_all(&data_dir);
+        let _ = fs::create_dir_all(&run_dir);
+        let pty = PtyManager::new();
+        let opened = open_workspace(&data_dir, &run_dir, &pty, "sync-test", "/tmp");
+        let seat = opened["seat_id"].as_str().unwrap().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        let ok_res =
+            run_command_with_wait(&data_dir, &pty, &seat, "echo SYNC_RUN_OK_42", 5000).unwrap();
+        assert_eq!(ok_res["ok"].as_bool(), Some(true), "ok_res={ok_res}");
+        assert_eq!(ok_res["completed"].as_bool(), Some(true));
+        assert_eq!(ok_res["exit_code"].as_i64(), Some(0));
+        assert!(
+            ok_res["output"].as_str().unwrap_or("").contains("SYNC_RUN_OK_42"),
+            "output={ok_res}"
+        );
+
+        let err_res = run_command_with_wait(
+            &data_dir,
+            &pty,
+            &seat,
+            "echo FAIL_MARKER_7; (exit 7)",
+            5000,
+        )
+        .unwrap();
+        assert_eq!(err_res["ok"].as_bool(), Some(false), "err_res={err_res}");
+        assert_eq!(err_res["completed"].as_bool(), Some(true));
+        assert_eq!(err_res["exit_code"].as_i64(), Some(7));
+        assert!(
+            err_res["output"].as_str().unwrap_or("").contains("FAIL_MARKER_7"),
+            "output={err_res}"
+        );
+
+        pty.kill_all();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
