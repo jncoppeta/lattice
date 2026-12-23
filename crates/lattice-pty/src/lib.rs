@@ -2301,6 +2301,57 @@ fn collect_linux_descendants(root_pid: i32) -> Vec<(i32, u64)> {
     out
 }
 
+#[cfg(target_os = "macos")]
+fn parse_macos_ps_snapshot(output: &str) -> HashMap<i32, (i32, String)> {
+    let mut out = HashMap::new();
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(Ok(pid)) = parts.next().map(str::parse::<i32>) else {
+            continue;
+        };
+        let Some(Ok(ppid)) = parts.next().map(str::parse::<i32>) else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        let lstart = parts.collect::<Vec<_>>().join(" ");
+        out.insert(pid, (ppid, lstart));
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_descendants(root_pid: i32) -> Vec<(i32, String)> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,lstart="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let snap = parse_macos_ps_snapshot(&text);
+    let mut children_by_ppid: HashMap<i32, Vec<(i32, String)>> = HashMap::new();
+    for (pid, (ppid, lstart)) in snap {
+        children_by_ppid.entry(ppid).or_default().push((pid, lstart));
+    }
+    let mut result = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root_pid);
+    while let Some(cur) = queue.pop_front() {
+        if let Some(kids) = children_by_ppid.get(&cur) {
+            for (kid, st) in kids {
+                result.push((*kid, st.clone()));
+                queue.push_back(*kid);
+            }
+        }
+    }
+    result
+}
+
 fn terminate_pty_process(pid: u32) {
     if pid <= 1 {
         return;
@@ -2312,7 +2363,9 @@ fn terminate_pty_process(pid: u32) {
         };
         #[cfg(target_os = "linux")]
         let descendants = collect_linux_descendants(raw_pid);
-        #[cfg(target_os = "linux")]
+        #[cfg(target_os = "macos")]
+        let mac_descendants = collect_macos_descendants(raw_pid);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let my_pgid = unsafe { libc::getpgrp() };
 
         unsafe {
@@ -2331,6 +2384,14 @@ fn terminate_pty_process(pid: u32) {
                         libc::kill(-dpgid, sig);
                     }
                     libc::kill(dpid, sig);
+                }
+                #[cfg(target_os = "macos")]
+                for (dpid, _) in &mac_descendants {
+                    let dpgid = libc::getpgid(*dpid);
+                    if dpgid > 1 && dpgid != my_pgid && dpgid != raw_pid {
+                        libc::kill(-dpgid, sig);
+                    }
+                    libc::kill(*dpid, sig);
                 }
             }
         }
@@ -2359,6 +2420,27 @@ fn terminate_pty_process(pid: u32) {
                                 libc::kill(-dpgid, libc::SIGKILL);
                             }
                             libc::kill(dpid, libc::SIGKILL);
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if !mac_descendants.is_empty()
+                        && let Ok(out) = std::process::Command::new("ps")
+                            .args(["-axo", "pid=,ppid=,lstart="])
+                            .output()
+                        && out.status.success()
+                    {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        let snap = parse_macos_ps_snapshot(&text);
+                        for (dpid, orig_st) in &mac_descendants {
+                            if let Some((_, cur_st)) = snap.get(dpid)
+                                && cur_st == orig_st
+                            {
+                                let dpgid = libc::getpgid(*dpid);
+                                if dpgid > 1 && dpgid != my_pgid && dpgid != raw_pid {
+                                    libc::kill(-dpgid, libc::SIGKILL);
+                                }
+                                libc::kill(*dpid, libc::SIGKILL);
+                            }
                         }
                     }
                 }

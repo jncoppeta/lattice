@@ -840,7 +840,7 @@ pub const KEYBIND_ENTRIES: &[KeybindEntry] = &[
     KeybindEntry { section: "panes", keys: "prefix+tab / shift+tab", desc: "cycle pane" },
     KeybindEntry { section: "panes", keys: "prefix+alt+1..9", desc: "focus agent 1-9 (Herdr)" },
     KeybindEntry { section: "panes", keys: "prefix+shift+p", desc: "rename pane" },
-    KeybindEntry { section: "panes", keys: "prefix+x", desc: "close / unpin pane" },
+    KeybindEntry { section: "panes", keys: "prefix+x / alt+x / cmd+w", desc: "close / unpin pane" },
     KeybindEntry { section: "panes", keys: "prefix+z", desc: "zoom pane" },
     KeybindEntry { section: "panes", keys: "prefix+r", desc: "resize mode" },
     KeybindEntry { section: "panes", keys: "prefix+e", desc: "export scrollback (Herdr)" },
@@ -3192,6 +3192,20 @@ async fn handle_key(
             redraw: true,
             ..Default::default()
         };
+    }
+
+    // 5a. Direct macOS-friendly close/unpin pane shortcuts: Cmd+W / Option+X
+    if (key.modifiers == KeyModifiers::SUPER
+        && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W')))
+        || (key.modifiers == KeyModifiers::ALT
+            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X')))
+    {
+        let mut out = ActionOutcome {
+            redraw: true,
+            ..Default::default()
+        };
+        close_focused_pane_flow(client, runtime_dir, app, &mut out).await;
+        return out;
     }
 
     // 5b. Normal terminal mode: Ctrl+b enters Prefix mode (Herdr default!)
@@ -6152,9 +6166,6 @@ async fn close_pane_meta_flow(
         };
     } else {
         let tkey = format!("{}:{}:{}", meta.machine_id, meta.workspace_id, meta.tab_id);
-        if let Some(tree) = app.split_trees.get_mut(&tkey) {
-            tree.remove_leaf(&meta.key);
-        }
         match machine_rpc(
             client,
             runtime_dir,
@@ -6165,9 +6176,15 @@ async fn close_pane_meta_flow(
         .await
         {
             Ok(res) => {
+                let respawned = res["respawned"].as_bool().unwrap_or(false);
+                if !respawned
+                    && let Some(tree) = app.split_trees.get_mut(&tkey)
+                {
+                    tree.remove_leaf(&meta.key);
+                }
                 out.mutated_machine = Some(meta.machine_id.clone());
                 refresh_machine_session_now(client, runtime_dir, &meta.machine_id, app).await;
-                if res["respawned"].as_bool().unwrap_or(false) {
+                if respawned {
                     app.show_toast("closed pane · fresh shell", false, false);
                 } else {
                     app.show_toast(format!("closed {}", meta.pane_id), false, false);
@@ -6441,11 +6458,6 @@ async fn submit_confirm_action(
             target,
             pane_key: pk,
         } => {
-            if let Some(tkey) = app.current_tab_key()
-                && let Some(tree) = app.split_trees.get_mut(&tkey)
-            {
-                tree.remove_leaf(&pk);
-            }
             let seat_id = pk.split_once("::").map(|(_, s)| s).unwrap_or("");
             match machine_rpc(
                 client,
@@ -6457,9 +6469,16 @@ async fn submit_confirm_action(
             .await
             {
                 Ok(res) => {
+                    let respawned = res["respawned"].as_bool().unwrap_or(false);
+                    if !respawned
+                        && let Some(tkey) = app.current_tab_key()
+                        && let Some(tree) = app.split_trees.get_mut(&tkey)
+                    {
+                        tree.remove_leaf(&pk);
+                    }
                     out.mutated_machine = Some(machine_id.clone());
                     refresh_machine_session_now(client, runtime_dir, &machine_id, app).await;
-                    let msg = if res["respawned"].as_bool().unwrap_or(false) {
+                    let msg = if respawned {
                         "closed pane · fresh shell"
                     } else {
                         "closed pane"
@@ -6637,7 +6656,63 @@ async fn handle_mouse(
         return out;
     }
 
+    let is_context_click = matches!(me.kind, MouseEventKind::Down(MouseButton::Right))
+        || (cfg!(target_os = "macos")
+            && matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
+            && me.modifiers.contains(KeyModifiers::CONTROL));
+    if is_context_click {
+        // Right-click (or Ctrl+Click on macOS) a sidebar tree pane row -> focus pane & open context menu!
+        if let Some((
+            TreeHitAction::SelectPane {
+                machine_id,
+                workspace_id,
+                tab_id,
+                pane_id,
+                seat_id,
+            },
+            _,
+        )) = app.tree_hitboxes.iter().find(|(_, r)| hit(*r, x, y)).cloned()
+        {
+            app.focus_location(&machine_id, &workspace_id, &tab_id, &pane_id);
+            persist_focus(client, runtime_dir, app).await;
+            let pk = pane_key(&machine_id, &seat_id);
+            let is_pinned = app
+                .pane_hitboxes
+                .iter()
+                .find(|p| p.pane_key == pk)
+                .map(|p| p.is_pinned)
+                .unwrap_or(false);
+            app.modal = ModalState::PaneContextMenu {
+                pane_key: pk,
+                is_pinned,
+                x,
+                y,
+                selected: 0,
+            };
+            out.redraw = true;
+            return out;
+        }
+    }
+
     match me.kind {
+        MouseEventKind::Down(MouseButton::Left)
+            if cfg!(target_os = "macos") && me.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            // Ctrl+Click inside any pane viewport on macOS -> focus & open context menu!
+            if let Some(ph) = app.pane_hitboxes.iter().find(|p| hit(p.outer, x, y)).cloned() {
+                app.focus_pane_key_in_current_tab(&ph.pane_key);
+                persist_focus(client, runtime_dir, app).await;
+                app.modal = ModalState::PaneContextMenu {
+                    pane_key: ph.pane_key,
+                    is_pinned: ph.is_pinned,
+                    x,
+                    y,
+                    selected: 0,
+                };
+                out.redraw = true;
+                return out;
+            }
+        }
         MouseEventKind::Down(MouseButton::Left) => {
             app.mode = TuiMode::Normal;
 
@@ -7041,9 +7116,6 @@ async fn handle_mouse(
                         app.last_tree_click = None;
                         let tkey = format!("{machine_id}:{workspace_id}:{tab_id}");
                         let pk = pane_key(&machine_id, &seat_id);
-                        if let Some(tree) = app.split_trees.get_mut(&tkey) {
-                            tree.remove_leaf(&pk);
-                        }
                         let target = format!("{workspace_id}:{tab_id}:{pane_id}");
                         match machine_rpc(
                             client,
@@ -7055,6 +7127,12 @@ async fn handle_mouse(
                         .await
                         {
                             Ok(res) => {
+                                let respawned = res["respawned"].as_bool().unwrap_or(false);
+                                if !respawned
+                                    && let Some(tree) = app.split_trees.get_mut(&tkey)
+                                {
+                                    tree.remove_leaf(&pk);
+                                }
                                 out.mutated_machine = Some(machine_id.clone());
                                 refresh_machine_session_now(
                                     client,
@@ -7063,7 +7141,7 @@ async fn handle_mouse(
                                     app,
                                 )
                                 .await;
-                                let msg = if res["respawned"].as_bool().unwrap_or(false) {
+                                let msg = if respawned {
                                     format!("closed {pane_id} · fresh pane")
                                 } else {
                                     format!("closed {pane_id}")

@@ -1039,7 +1039,7 @@ fn draw_expanded_sidebar(f: &mut Frame, area: Rect, app: &mut TuiApp) {
             action_start_x = action_start_x.min(hx);
         }
         if let Some(ref act) = row.close_hit
-            && close_x > content_x + 8
+            && close_x > content_x + 4
         {
             put_str(
                 buf,

@@ -2,6 +2,7 @@
 Description=Lattice daemon (packaged in the lattice CLI)
 Documentation=file:///home/jacksonjray/services/projects/personal/github/lattice/documentation/guides/web-bridge.md
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -13,7 +14,7 @@ Environment=LATTICE_DATA_DIR=/home/jacksonjray/.local/share/lattice
 Environment=LATTICE_RUNTIME_DIR=/home/jacksonjray/.local/state/lattice/run
 Environment=LATTICE_ORCHESTRATOR_HARNESS=mock
 ExecStart=/home/jacksonjray/.local/bin/lattice daemon start --no-orchestrator-bootstrap
-Restart=on-failure
+Restart=always
 RestartSec=2
 
 [Install]

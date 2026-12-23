@@ -3002,7 +3002,6 @@ pub fn close_pane(
         // Closing the ONLY pane on the host: keep the same workspace & tab, spawn a fresh blank pane!
         if doc.workspaces[ws_idx].tabs.len() <= 1 && doc.workspaces.len() <= 1 {
             let removed = doc.workspaces[ws_idx].tabs[tab_idx].panes.remove(0);
-            pty.kill(&removed.seat_id);
             retire_id(&mut doc, &removed.id);
             retire_id(&mut doc, &removed.seat_id);
             let cwd = if !removed.cwd.is_empty() {
@@ -3020,7 +3019,15 @@ pub fn close_pane(
             spawn_panes(pty, runtime_dir, &[fresh.clone()]);
             doc.workspaces[ws_idx].tabs[tab_idx].panes.push(fresh);
             doc.workspaces[ws_idx].tabs[tab_idx].focused = 0;
-            save(data_dir, &doc);
+            save_fast(data_dir, &doc);
+            drop(_write_guard);
+            // Kill the old pane off the RPC critical path so /proc descendant scanning
+            // and signal delivery never stall opening the replacement shell.
+            let pty_kill = pty.clone();
+            let old_seat = removed.seat_id.clone();
+            let _ = std::thread::Builder::new()
+                .name("lattice-close-last".to_string())
+                .spawn(move || pty_kill.kill(&old_seat));
             return Ok(json!({
                 "ok": true,
                 "target": resolved.target,
