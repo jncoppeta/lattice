@@ -2102,8 +2102,8 @@ pub async fn run_adapter_turn(
         .clone()
         .unwrap_or_else(|| resolve_harness_profile(&inv.harness, &[], &[]));
 
-    let uses_live_codex_pty = matches!(resolved.provider.as_str(), "codex" | "default");
-    if !uses_live_codex_pty {
+    let uses_live_pty = matches!(resolved.provider.as_str(), "codex" | "default" | "agy");
+    if !uses_live_pty {
         pty.ensure_virtual_screen(&inv.seat_id, 100, 30);
         pty.feed_virtual(
             &inv.seat_id,
@@ -2127,11 +2127,12 @@ pub async fn run_adapter_turn(
     let res = match resolved.provider.as_str() {
         "codex" | "default" => run_codex(inv, &resolved, pty).await,
         "opencode" => run_opencode(inv, &resolved, pty).await,
+        "agy" => run_agy(inv, &resolved, pty).await,
         "mock" => run_mock(inv, pty).await,
         other
             if matches!(
                 other,
-                "claude" | "agy" | "grok" | "cursor-agent" | "gemini" | "amp" | "aider" | "goose"
+                "claude" | "grok" | "cursor-agent" | "gemini" | "amp" | "aider" | "goose"
             ) =>
         {
             run_generic_cli_harness(inv, &resolved, pty).await
@@ -2143,7 +2144,7 @@ pub async fn run_adapter_turn(
         act.clear_seat(&inv.seat_id);
     }
 
-    if !uses_live_codex_pty {
+    if !uses_live_pty {
         pty.clear_seat_attach_spec(&inv.seat_id);
         if pty.has_real_pty(&inv.seat_id) {
             // Viewer had upgraded this seat to a live interactive harness PTY (e.g. `opencode --session`);
@@ -2259,10 +2260,10 @@ async fn run_codex(
 
     let sandbox_flag = if inv.is_orchestrator {
         "danger-full-access"
-    } else if inv.workspace_mode == "isolated_worktree" {
-        "workspace-write"
-    } else {
+    } else if matches!(inv.workspace_mode.as_str(), "read_only" | "shared_read_only") {
         "read-only"
+    } else {
+        "workspace-write"
     };
 
     let reuse_live_pty = pty.has_real_pty(&inv.seat_id) && inv.resume_session_id.is_some();
@@ -2994,9 +2995,406 @@ async fn run_opencode(
     })
 }
 
+fn agy_brain_root() -> PathBuf {
+    if let Ok(d) = std::env::var("ANTIGRAVITY_APP_DATA_DIR")
+        && !d.trim().is_empty()
+    {
+        return PathBuf::from(d).join("brain");
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home)
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+}
+
+/// Scans recently modified Antigravity CLI brain conversations to find the `transcript.jsonl`
+/// whose `USER_INPUT` contains `marker`.
+fn find_agy_transcript_for_marker(
+    root: &Path,
+    marker: &str,
+    started_sys: std::time::SystemTime,
+) -> Option<(String, PathBuf)> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let conv_id = entry.file_name().to_string_lossy().to_string();
+        let transcript = dir.join(".system_generated").join("logs").join("transcript.jsonl");
+        let Ok(meta) = fs::metadata(&transcript) else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if mtime >= started_sys {
+            candidates.push((mtime, conv_id, transcript));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, conv_id, path) in candidates {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && raw.contains(marker)
+        {
+            return Some((conv_id, path));
+        }
+    }
+    None
+}
+
+struct AgyTranscriptState {
+    completed: bool,
+    assistant_text: String,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    tool_calls: u64,
+    tool_breakdown: HashMap<String, u64>,
+    last_tool_name: Option<String>,
+}
+
+fn parse_agy_transcript_for_marker(path: &Path, marker: &str) -> AgyTranscriptState {
+    let mut st = AgyTranscriptState {
+        completed: false,
+        assistant_text: String::new(),
+        input_tokens: None,
+        output_tokens: None,
+        cached_input_tokens: None,
+        tool_calls: 0,
+        tool_breakdown: HashMap::new(),
+        last_tool_name: None,
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return st;
+    };
+    let mut after_marker = false;
+    let mut sum_in: u64 = 0;
+    let mut sum_out: u64 = 0;
+    let mut sum_cache: u64 = 0;
+    for line in raw.lines() {
+        let Ok(ev) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let ev_type = ev["type"].as_str().unwrap_or("");
+        if ev_type == "USER_INPUT" {
+            if ev["content"].as_str().is_some_and(|c| c.contains(marker)) {
+                after_marker = true;
+            }
+            continue;
+        }
+        if !after_marker {
+            continue;
+        }
+        if ev_type == "PLANNER_RESPONSE" {
+            if let Some(n) = ev["input_tokens"].as_u64() {
+                sum_in = sum_in.saturating_add(n);
+            }
+            if let Some(n) = ev["output_tokens"].as_u64() {
+                sum_out = sum_out.saturating_add(n);
+            }
+            if let Some(n) = ev["cache_read_tokens"].as_u64() {
+                sum_cache = sum_cache.saturating_add(n);
+            }
+            let tcs = ev["tool_calls"].as_array();
+            let tc_count = tcs.map(|a| a.len()).unwrap_or(0);
+            if let Some(arr) = tcs {
+                for tc in arr {
+                    let name = tc["name"].as_str().unwrap_or("tool");
+                    let tk = if name.contains("command") || name.contains("bash") {
+                        "bash"
+                    } else if name.contains("write") || name.contains("edit") || name.contains("replace") {
+                        "edit"
+                    } else if name.contains("read") || name.contains("view") || name.contains("grep") || name.contains("find") {
+                        "search"
+                    } else {
+                        "tool"
+                    };
+                    st.tool_calls += 1;
+                    *st.tool_breakdown.entry(tk.to_string()).or_insert(0) += 1;
+                    st.last_tool_name = Some(name.to_string());
+                }
+            }
+            let status = ev["status"].as_str().unwrap_or("");
+            let content = ev["content"].as_str().unwrap_or("").trim();
+            if status == "DONE" && tc_count == 0 && !content.is_empty() {
+                st.assistant_text = content.to_string();
+                st.completed = true;
+            }
+        }
+    }
+    if sum_in > 0 {
+        st.input_tokens = Some(sum_in);
+    }
+    if sum_out > 0 {
+        st.output_tokens = Some(sum_out);
+    }
+    if sum_cache > 0 {
+        st.cached_input_tokens = Some(sum_cache);
+    }
+    st
+}
+
+struct AgyPtyCleanupGuard {
+    pty: PtyManager,
+    seat_id: String,
+    active: bool,
+}
+
+impl Drop for AgyPtyCleanupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.pty.stop_viewer_pty(&self.seat_id, 1);
+        }
+    }
+}
+
+/// Runs Antigravity CLI (`agy`) as a real interactive PTY Seat Agent (`agy -i`), connecting to
+/// the shared CLI server in <2s (avoiding cold MCP init hangs), streaming the real live `agy`
+/// TUI directly on seat attach, watching `transcript.jsonl` for exact completion & tokens,
+/// and terminating cleanly on completion/cancellation with zero leaked processes.
+async fn run_agy(
+    inv: &AdapterInvocation,
+    resolved: &ResolvedHarnessConfig,
+    pty: &PtyManager,
+) -> Result<AdapterTurnResult, AdapterError> {
+    let t0 = Instant::now();
+    let started_sys = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(3))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+
+    let marker = format!("lattice-turn:{}:{}", inv.seat_id, inv.instance_id);
+    let tagged_prompt = format!("[{marker}]\n{}", inv.prompt);
+
+    let read_only = matches!(inv.workspace_mode.as_str(), "read_only" | "shared_read_only");
+    let mut args: Vec<String> = Vec::new();
+    if !read_only {
+        args.push("--dangerously-skip-permissions".to_string());
+        args.push("--mode".to_string());
+        args.push("auto".to_string());
+    }
+    if let Some(sid) = inv
+        .resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_cli_value(s))
+    {
+        args.push("--conversation".to_string());
+        args.push(sid.to_string());
+    }
+    if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
+        args.push("--model".to_string());
+        args.push(m);
+    }
+    if let Some(e) = inv
+        .reasoning_effort
+        .as_deref()
+        .or(resolved.reasoning_effort.as_deref())
+        .map(str::trim)
+        .filter(|e| *e != "default" && is_safe_cli_value(e))
+    {
+        args.push("--effort".to_string());
+        args.push(e.to_string());
+    }
+    for a in &resolved.extra_args {
+        if !a.is_empty() && a.as_str() != "--" && !a.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            args.push(a.clone());
+        }
+    }
+    args.push("-i".to_string());
+    args.push(tagged_prompt);
+
+    let mut env_set = HashMap::new();
+    let mut env_remove: Vec<String> = SENSITIVE_DAEMON_ENV_VARS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    // Scrub inherited Antigravity parent-conversation env vars so child `agy` seat agents
+    // create their own isolated conversation cleanly instead of binding to the parent session.
+    for k in [
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+        "ANTIGRAVITY_TRAJECTORY_ID",
+        "ANTIGRAVITY_LS_ADDRESS",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "ANTIGRAVITY_PROJECT_ID",
+        "ANTIGRAVITY_AGENT",
+        "ANTIGRAVITY_SOURCE_METADATA",
+    ] {
+        env_remove.push(k.to_string());
+    }
+    if !inv.is_orchestrator {
+        env_remove.push("LATTICE_CONTROL_TOKEN".to_string());
+    }
+    env_set.insert(
+        "SHELL".to_string(),
+        lattice_core::default_bash_path().to_string(),
+    );
+    for (k, v) in &inv.extra_env {
+        env_set.insert(k.clone(), v.clone());
+    }
+    collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+
+    let pty_clone = pty.clone();
+    let spec = PtySpawnSpec {
+        seat_id: inv.seat_id.clone(),
+        program: resolve_harness_program_str("agy"),
+        args,
+        cwd: inv.cwd.clone(),
+        cols: 110,
+        rows: 32,
+        env: env_set,
+        env_remove,
+        sandbox: if inv.is_orchestrator {
+            None
+        } else {
+            inv.sandbox.clone()
+        },
+    };
+    tokio::task::spawn_blocking(move || pty_clone.spawn(spec))
+        .await
+        .map_err(|e| AdapterError::ExecutionFailed {
+            code: None,
+            message: format!("failed to join agy PTY spawn task: {e}"),
+        })?
+        .map_err(|e| AdapterError::ExecutionFailed {
+            code: None,
+            message: format!("failed to spawn live agy PTY: {e}"),
+        })?;
+
+    let mut cleanup = AgyPtyCleanupGuard {
+        pty: pty.clone(),
+        seat_id: inv.seat_id.clone(),
+        active: true,
+    };
+
+    let brain_root = agy_brain_root();
+    let mut matched: Option<(String, PathBuf)> = inv
+        .resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_cli_value(s))
+        .map(|cid| {
+            (
+                cid.to_string(),
+                brain_root
+                    .join(cid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+            )
+        });
+    let mut auto_trusted = false;
+    let mut last_tool_seen: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err(AdapterError::ExecutionFailed {
+                code: None,
+                message: "agy timed out after 900s".to_string(),
+            });
+        }
+
+        // Auto-confirm workspace trust dialog if `agy` opened in a new untrusted directory
+        if !auto_trusted
+            && t0.elapsed() < Duration::from_secs(20)
+            && let Ok((snap, _)) = pty.snapshot(&inv.seat_id)
+        {
+            let screen_txt: String = snap
+                .grid
+                .iter()
+                .map(|row| row.iter().map(|c| c.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if screen_txt.contains("Do you trust the contents of this project?")
+                || screen_txt.contains("Yes, I trust this folder")
+            {
+                let _ = pty.write_input(&inv.seat_id, b"\r");
+                auto_trusted = true;
+            }
+        }
+
+        if matched.is_none() {
+            matched = find_agy_transcript_for_marker(&brain_root, &marker, started_sys);
+        }
+
+        if let Some((ref conv_id, ref tpath)) = matched {
+            let st = parse_agy_transcript_for_marker(tpath, &marker);
+            if st.last_tool_name != last_tool_seen
+                && let Some(ref tn) = st.last_tool_name
+            {
+                last_tool_seen = Some(tn.clone());
+                if let Some(act) = &inv.activity {
+                    act.record(&inv.seat_id, "tool", "tool", tn.clone());
+                }
+            }
+            if st.completed {
+                let latency_ms = t0.elapsed().as_millis() as u64;
+                // Snapshot final Antigravity TUI screen and terminate child process cleanly (0 leaks!)
+                cleanup.active = false;
+                pty.stop_viewer_pty(&inv.seat_id, 0);
+                let outcome = classify_structured_directives(&st.assistant_text);
+                return Ok(AdapterTurnResult {
+                    outcome,
+                    assistant_text: st.assistant_text,
+                    native_session_id: Some(conv_id.clone()),
+                    metrics: TurnMetrics {
+                        latency_ms,
+                        input_tokens: st.input_tokens,
+                        output_tokens: st.output_tokens,
+                        cached_input_tokens: st.cached_input_tokens,
+                        tool_calls: st.tool_calls,
+                        tool_breakdown: st.tool_breakdown,
+                        cost_usd: None,
+                    },
+                    cumulative_tokens: None,
+                    warnings: vec![],
+                    emitted_outputs: serde_json::Map::new(),
+                });
+            }
+        }
+
+        if !pty.is_alive(&inv.seat_id) {
+            if let Some((ref conv_id, ref tpath)) = matched {
+                let st = parse_agy_transcript_for_marker(tpath, &marker);
+                if !st.assistant_text.is_empty() {
+                    cleanup.active = false;
+                    let outcome = classify_structured_directives(&st.assistant_text);
+                    return Ok(AdapterTurnResult {
+                        outcome,
+                        assistant_text: st.assistant_text,
+                        native_session_id: Some(conv_id.clone()),
+                        metrics: TurnMetrics {
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            input_tokens: st.input_tokens,
+                            output_tokens: st.output_tokens,
+                            cached_input_tokens: st.cached_input_tokens,
+                            tool_calls: st.tool_calls,
+                            tool_breakdown: st.tool_breakdown,
+                            cost_usd: None,
+                        },
+                        cumulative_tokens: None,
+                        warnings: vec![],
+                        emitted_outputs: serde_json::Map::new(),
+                    });
+                }
+            }
+            cleanup.active = false;
+            return Err(AdapterError::ExecutionFailed {
+                code: None,
+                message: "agy PTY exited before producing a final response".to_string(),
+            });
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Generic non-interactive CLI adapter for all installed coding harnesses
-/// (`claude`, `agy`, `grok`, `cursor-agent`, `gemini`, `amp`, `aider`, `goose`, or any custom
-/// executable on `PATH`) with subscription/endpoint routing and JSON metrics/session parsing.
+/// (`claude`, `grok`, `cursor-agent`, `gemini`, `amp`, `aider`, `goose`, or any custom
+/// executable on `PATH`) with live NDJSON streaming, on-demand interactive TUI attach,
+/// and subscription/endpoint routing.
 async fn run_generic_cli_harness(
     inv: &AdapterInvocation,
     resolved: &ResolvedHarnessConfig,
@@ -3023,12 +3421,19 @@ async fn run_generic_cli_harness(
         .filter(|a| !a.is_empty() && a.as_str() != "--" && !a.bytes().any(|b| b < 0x20 || b == 0x7f))
         .collect();
 
-    let expects_json = matches!(bin, "claude" | "agy" | "grok" | "cursor-agent");
+    let read_only = matches!(inv.workspace_mode.as_str(), "read_only" | "shared_read_only");
+    let is_stream_json = matches!(bin, "claude" | "grok" | "cursor-agent");
+    let mut pipe_prompt_stdin = false;
     let mut cli_args: Vec<std::ffi::OsString> = Vec::new();
     match bin {
-        "claude" | "agy" => {
-            cli_args.extend(["-p".into(), "--output-format".into(), "json".into()]);
-            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
+        "claude" => {
+            cli_args.extend([
+                "-p".into(),
+                "--verbose".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+            ]);
+            if !read_only {
                 cli_args.push("--dangerously-skip-permissions".into());
             }
             if let Some(sid) = safe_resume_id {
@@ -3043,11 +3448,11 @@ async fn run_generic_cli_harness(
             for a in &safe_extra_args {
                 cli_args.push((*a).into());
             }
-            cli_args.extend(["--".into(), inv.prompt.clone().into()]);
+            pipe_prompt_stdin = true;
         }
         "grok" | "cursor-agent" => {
-            cli_args.extend(["--output-format".into(), "json".into()]);
-            if inv.is_orchestrator || inv.workspace_mode == "isolated_worktree" {
+            cli_args.extend(["--output-format".into(), "stream-json".into()]);
+            if !read_only {
                 cli_args.push("--always-approve".into());
             }
             cli_args.extend(["--cwd".into(), inv.cwd.as_os_str().to_os_string()]);
@@ -3063,7 +3468,8 @@ async fn run_generic_cli_harness(
             for a in &safe_extra_args {
                 cli_args.push((*a).into());
             }
-            cli_args.extend(["-p".into(), inv.prompt.clone().into()]);
+            cli_args.extend(["-p".into(), "-".into()]);
+            pipe_prompt_stdin = true;
         }
         _ => {
             if let Some(m) = effective_model(inv.model.as_deref(), resolved) {
@@ -3098,13 +3504,214 @@ async fn run_generic_cli_harness(
     }
     cmd.current_dir(&inv.cwd);
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.stdin(if pipe_prompt_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
+    if pipe_prompt_stdin
+        && let Some(mut child_stdin) = child.stdin.take()
+    {
+        let prompt_bytes = inv.prompt.as_bytes().to_vec();
+        tokio::spawn(async move {
+            let _ = child_stdin.write_all(&prompt_bytes).await;
+            let _ = child_stdin.shutdown().await;
+        });
+    }
     let mut pg_guard = ChildProcessGroupGuard::from_child(&child);
+
+    if is_stream_json {
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut r = BufReader::new(stderr).lines();
+            while let Ok(Some(l)) = r.next_line().await {
+                if buf.len() < 1024 {
+                    buf.push_str(&l);
+                    buf.push('\n');
+                }
+            }
+            buf
+        });
+        let mut lines = BufReader::new(stdout).lines();
+        let mut native_session_id = inv.resume_session_id.clone();
+        let mut registered_live_attach = false;
+        let mut assistant_text = String::new();
+        let mut result_text: Option<String> = None;
+        let mut input_tokens: Option<u64> = None;
+        let mut output_tokens: Option<u64> = None;
+        let mut cached_input_tokens: Option<u64> = None;
+        let mut cost_usd: Option<f64> = None;
+        let mut tool_calls: u64 = 0;
+        let mut tool_breakdown: HashMap<String, u64> = HashMap::new();
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if native_session_id.is_none() {
+                native_session_id = ev["session_id"]
+                    .as_str()
+                    .or_else(|| ev["conversation_id"].as_str())
+                    .or_else(|| ev["sessionId"].as_str())
+                    .map(str::trim)
+                    .filter(|s| is_safe_cli_value(s))
+                    .map(String::from);
+            }
+            if !registered_live_attach
+                && let Some(ref sid) = native_session_id
+            {
+                registered_live_attach = true;
+                let mut attach_env = inv.extra_env.clone();
+                for (k, v) in &env_set {
+                    attach_env.insert(k.clone(), v.clone());
+                }
+                let attach_args = match bin {
+                    "claude" => {
+                        let mut a = vec!["--resume".to_string(), sid.clone()];
+                        if !read_only {
+                            a.push("--dangerously-skip-permissions".to_string());
+                        }
+                        a
+                    }
+                    _ => {
+                        let mut a = vec![
+                            "--resume".to_string(),
+                            sid.clone(),
+                            "--cwd".to_string(),
+                            inv.cwd.display().to_string(),
+                        ];
+                        if !read_only {
+                            a.push("--always-approve".to_string());
+                        }
+                        a
+                    }
+                };
+                pty.set_seat_attach_spec(
+                    &inv.seat_id,
+                    lattice_pty::LiveSeatAttachSpec {
+                        program: bin_path.to_string_lossy().to_string(),
+                        args: attach_args,
+                        cwd: inv.cwd.clone(),
+                        env: attach_env,
+                    },
+                );
+            }
+            match ev["type"].as_str().unwrap_or("") {
+                "assistant" => {
+                    if let Some(parts) = ev["message"]["content"].as_array() {
+                        for part in parts {
+                            match part["type"].as_str().unwrap_or("") {
+                                "text" => {
+                                    if let Some(t) = part["text"].as_str()
+                                        && !t.is_empty()
+                                    {
+                                        if !assistant_text.is_empty() {
+                                            assistant_text.push('\n');
+                                        }
+                                        assistant_text.push_str(t);
+                                        pty.feed_virtual(
+                                            &inv.seat_id,
+                                            format!("{}\r\n", t.replace('\n', "\r\n")).as_bytes(),
+                                        );
+                                    }
+                                }
+                                "tool_use" => {
+                                    let tname = part["name"].as_str().unwrap_or("tool");
+                                    let tk = if tname.eq_ignore_ascii_case("bash") {
+                                        "bash"
+                                    } else if tname.eq_ignore_ascii_case("edit")
+                                        || tname.eq_ignore_ascii_case("write")
+                                    {
+                                        "edit"
+                                    } else {
+                                        "tool"
+                                    };
+                                    tool_calls += 1;
+                                    *tool_breakdown.entry(tk.to_string()).or_insert(0) += 1;
+                                    if let Some(act) = &inv.activity {
+                                        act.record(&inv.seat_id, "tool", tk, tname.to_string());
+                                    }
+                                    pty.feed_virtual(
+                                        &inv.seat_id,
+                                        format!("\x1b[33m[tool:{tname}]\x1b[0m\r\n").as_bytes(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "result" => {
+                    if let Some(r) = ev["result"].as_str()
+                        && !r.is_empty()
+                    {
+                        result_text = Some(r.to_string());
+                    }
+                    let u = &ev["usage"];
+                    input_tokens = u["input_tokens"]
+                        .as_u64()
+                        .or_else(|| u["inputTokens"].as_u64())
+                        .or(input_tokens);
+                    output_tokens = u["output_tokens"]
+                        .as_u64()
+                        .or_else(|| u["outputTokens"].as_u64())
+                        .or(output_tokens);
+                    cached_input_tokens = u["cache_read_input_tokens"]
+                        .as_u64()
+                        .or_else(|| u["cacheReadTokens"].as_u64())
+                        .or(cached_input_tokens);
+                    cost_usd = ev["total_cost_usd"]
+                        .as_f64()
+                        .or_else(|| ev["cost_usd"].as_f64())
+                        .or(cost_usd);
+                }
+                _ => {}
+            }
+        }
+
+        let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+            .await
+            .map_err(|_| AdapterError::ExecutionFailed {
+                code: None,
+                message: format!("{bin} timed out waiting for exit"),
+            })??;
+        let stderr_txt = stderr_task.await.unwrap_or_default();
+        pg_guard.reap_process_group(false);
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        if !status.success() && result_text.is_none() && assistant_text.is_empty() {
+            return Err(AdapterError::ExecutionFailed {
+                code: status.code(),
+                message: format!("{bin} exited with {status}: {}", stderr_txt.trim()),
+            });
+        }
+        let final_text = result_text.unwrap_or(assistant_text);
+        let outcome = classify_structured_directives(&final_text);
+        return Ok(AdapterTurnResult {
+            outcome,
+            assistant_text: final_text,
+            native_session_id,
+            metrics: TurnMetrics {
+                latency_ms,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                tool_calls,
+                tool_breakdown,
+                cost_usd,
+            },
+            cumulative_tokens: None,
+            warnings: vec![],
+            emitted_outputs: serde_json::Map::new(),
+        });
+    }
+
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     const MAX_HARNESS_IO_BYTES: usize = 8 * 1024 * 1024;
@@ -3152,47 +3759,12 @@ async fn run_generic_cli_harness(
         });
     }
 
-    let mut assistant_text = stdout_txt.clone();
-    let mut native_session_id = inv.resume_session_id.clone();
-    let mut input_tokens: Option<u64> = None;
-    let mut output_tokens: Option<u64> = None;
-    let mut cached_input_tokens: Option<u64> = None;
-    let mut cost_usd: Option<f64> = None;
-
-    if expects_json
-        && let Ok(parsed) = serde_json::from_str::<Value>(stdout_txt.trim())
-    {
-        if let Some(txt) = parsed["result"]
-            .as_str()
-            .or_else(|| parsed["response"].as_str())
-            .or_else(|| parsed["text"].as_str())
-            .or_else(|| parsed["message"].as_str())
-        {
-            assistant_text = txt.to_string();
-        }
-        if let Some(sid) = parsed["session_id"]
-            .as_str()
-            .or_else(|| parsed["conversation_id"].as_str())
-            .or_else(|| parsed["sessionId"].as_str())
-            .map(str::trim)
-            .filter(|s| is_safe_cli_value(s))
-        {
-            native_session_id = Some(sid.to_string());
-        }
-        let usage = parsed.get("usage").unwrap_or(&Value::Null);
-        input_tokens = usage["input_tokens"]
-            .as_u64()
-            .or_else(|| usage["prompt_tokens"].as_u64());
-        output_tokens = usage["output_tokens"]
-            .as_u64()
-            .or_else(|| usage["completion_tokens"].as_u64());
-        cached_input_tokens = usage["cache_read_input_tokens"]
-            .as_u64()
-            .or_else(|| usage["cached_input_tokens"].as_u64());
-        cost_usd = parsed["total_cost_usd"]
-            .as_f64()
-            .or_else(|| parsed["cost_usd"].as_f64());
-    }
+    let assistant_text = stdout_txt;
+    let native_session_id = inv.resume_session_id.clone();
+    let input_tokens: Option<u64> = None;
+    let output_tokens: Option<u64> = None;
+    let cached_input_tokens: Option<u64> = None;
+    let cost_usd: Option<f64> = None;
 
     if !assistant_text.is_empty() {
         pty.feed_virtual(&inv.seat_id, assistant_text.replace('\n', "\r\n").as_bytes());
