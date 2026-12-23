@@ -1137,7 +1137,7 @@ impl PtyManager {
         let evicted = {
             let mut map = self.seats.lock().unwrap();
             map.entry(seat_id.to_string()).or_insert_with(|| {
-                let (tx, _) = broadcast::channel(256);
+                let (tx, _) = broadcast::channel(1024);
                 Arc::new(SeatPtyInner {
                     emulator: Mutex::new(Some(ActiveEmulator::new(safe_cols, safe_rows))),
                     final_snapshot: Mutex::new(None),
@@ -1607,7 +1607,7 @@ impl PtyManager {
                 }
             });
 
-        let (tx, _) = broadcast::channel(512);
+        let (tx, _) = broadcast::channel(1024);
         let inner = Arc::new(SeatPtyInner {
             emulator: Mutex::new(Some(ActiveEmulator::new(safe_cols, safe_rows))),
             final_snapshot: Mutex::new(None),
@@ -2925,6 +2925,7 @@ where
                             let mut coalesced = bytes;
                             let mut pending_clip: Vec<String> = Vec::new();
                             let mut exited_code: Option<Option<i32>> = None;
+                            let mut lagged = false;
                             while coalesced.len() < 65536 {
                                 match rx.try_recv() {
                                     Ok(PtyEvent::Output(more)) => coalesced.extend_from_slice(&more),
@@ -2933,16 +2934,33 @@ where
                                         exited_code = Some(c);
                                         break;
                                     }
+                                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                        lagged = true;
+                                        break;
+                                    }
                                     Err(_) => break,
                                 }
                             }
-                            let frame = PtyFrame {
-                                frame_type: PtyFrameType::PtyOutput,
-                                flags: 0,
-                                stream_id: 1,
-                                payload: coalesced,
-                            };
-                            writer.write_all(&frame.encode()?).await?;
+                            if lagged {
+                                if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id) {
+                                    let off = pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16;
+                                    let snap_frame = PtyFrame {
+                                        frame_type: PtyFrameType::ScreenSnapshot,
+                                        flags: 1 | (off << 1),
+                                        stream_id: 1,
+                                        payload: encode_screen_snapshot_binary(&s),
+                                    };
+                                    writer.write_all(&snap_frame.encode()?).await?;
+                                }
+                            } else {
+                                let frame = PtyFrame {
+                                    frame_type: PtyFrameType::PtyOutput,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: coalesced,
+                                };
+                                writer.write_all(&frame.encode()?).await?;
+                            }
                             for t in pending_clip {
                                 let cf = PtyFrame {
                                     frame_type: PtyFrameType::ClipboardWrite,
@@ -3069,7 +3087,21 @@ where
                         break;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        dirty = true;
+                        if raw_mode {
+                            if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id) {
+                                let off = pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16;
+                                let snap_frame = PtyFrame {
+                                    frame_type: PtyFrameType::ScreenSnapshot,
+                                    flags: 1 | (off << 1),
+                                    stream_id: 1,
+                                    payload: encode_screen_snapshot_binary(&s),
+                                };
+                                writer.write_all(&snap_frame.encode()?).await?;
+                                writer.flush().await?;
+                            }
+                        } else {
+                            dirty = true;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }

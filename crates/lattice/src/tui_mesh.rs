@@ -1170,9 +1170,9 @@ pub fn spawn_remote_pane_worker(
                         let mut i = 0usize;
                         while i + 8 <= combined.len() {
                             if &combined[i..i + 8] == BEGIN {
-                                if !*active {
-                                    *started = Instant::now();
-                                }
+                                // Always refresh sync start timestamp on every BEGIN so back-to-back
+                                // full-screen frames during rapid scrolling never expire mid-frame!
+                                *started = Instant::now();
                                 *active = true;
                                 i += 8;
                             } else if &combined[i..i + 8] == END {
@@ -1321,7 +1321,10 @@ pub fn spawn_remote_pane_worker(
                                         }
                                     }
                                     ScrollOutcome::ForwardMouseWheel => {
-                                        let steps = total_delta.unsigned_abs().clamp(1, 5);
+                                        // Send 1 wheel notch per tick (or 2 for coalesced bursts) matching
+                                        // Ghostty/Kitty/local PtyManager::scroll — never amplify 1 wheel notch
+                                        // into 3-5 full-screen redraws in alt-screen TUIs like OpenCode!
+                                        let steps = (total_delta.unsigned_abs() / 3).clamp(1, 2);
                                         // Lattice PTY convention: delta < 0 = ScrollUp (button 64), delta > 0 = ScrollDown (button 65).
                                         let btn = if total_delta < 0 { 64 } else { 65 };
                                         let cx = last_pos.0.saturating_add(1);
@@ -1352,8 +1355,8 @@ pub fn spawn_remote_pane_worker(
                                             let _ = emu.take_pty_replies();
                                             dirty = true;
                                             let hold = sync_active
-                                                && sync_started_at.elapsed() < Duration::from_millis(180);
-                                            if !hold && last_emit.elapsed() >= Duration::from_millis(12) {
+                                                && sync_started_at.elapsed() < Duration::from_millis(250);
+                                            if !hold && last_emit.elapsed() >= Duration::from_millis(16) {
                                                 dirty = false;
                                                 last_emit = Instant::now();
                                                 if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
@@ -1399,7 +1402,7 @@ pub fn spawn_remote_pane_worker(
                                                         emu.feed(d.as_bytes());
                                                         let _ = emu.take_pty_replies();
                                                         let hold = sync_active
-                                                            && sync_started_at.elapsed() < Duration::from_millis(180);
+                                                            && sync_started_at.elapsed() < Duration::from_millis(250);
                                                         if hold {
                                                             dirty = true;
                                                         } else {
@@ -1438,7 +1441,7 @@ pub fn spawn_remote_pane_worker(
                             }
                             _ = tokio::time::sleep(flush_sleep) => {
                                 if dirty {
-                                    if sync_active && sync_started_at.elapsed() < Duration::from_millis(180) {
+                                    if sync_active && sync_started_at.elapsed() < Duration::from_millis(250) {
                                         continue;
                                     }
                                     sync_active = false;

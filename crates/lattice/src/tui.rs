@@ -2836,7 +2836,14 @@ async fn run_event_loop(
                             immediate_draw = true;
                         }
                         Event::Mouse(me) => {
-                            if !matches!(me.kind, MouseEventKind::Moved) {
+                            // Keep rapid mouse-wheel scrolling coalesced at the smooth 60fps
+                            // frame timer instead of triggering 500fps interactive-echo bypasses.
+                            if !matches!(
+                                me.kind,
+                                MouseEventKind::Moved
+                                    | MouseEventKind::ScrollUp
+                                    | MouseEventKind::ScrollDown
+                            ) {
                                 app.last_user_activity = Instant::now();
                             }
                             let outcome = handle_mouse(me, client, runtime_dir, app, pty_tx, pty_pool).await;
@@ -7473,7 +7480,7 @@ async fn handle_mouse(
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             // Clear any active highlight selection on scroll so coordinates never go stale
             // across scrolled rows or active drags.
-            app.selection = None;
+            let cleared_sel = app.selection.take().is_some();
             // Lattice PTY convention: negative delta = scroll UP into history, positive = scroll DOWN.
             let lines = app.config.mouse_scroll_lines.clamp(1, 50);
             let delta = if matches!(me.kind, MouseEventKind::ScrollUp) {
@@ -7487,7 +7494,9 @@ async fn handle_mouse(
                 let col = x.saturating_sub(ph.inner.x);
                 let row = y.saturating_sub(ph.inner.y);
                 let _ = conn.scroll_tx.send((delta, col, row));
-                out.redraw = true;
+                if cleared_sel {
+                    out.redraw = true;
+                }
             }
         }
         _ => {}
@@ -7928,9 +7937,7 @@ fn spawn_single_pty_conn(
             let mut i = 0usize;
             while i + 8 <= combined.len() {
                 if &combined[i..i + 8] == BEGIN {
-                    if !*active {
-                        *started = Instant::now();
-                    }
+                    *started = Instant::now();
                     *active = true;
                     i += 8;
                 } else if &combined[i..i + 8] == END {
@@ -8059,8 +8066,8 @@ fn spawn_single_pty_conn(
                                     let _ = emu.take_pty_replies();
                                     dirty = true;
                                     let hold = sync_active
-                                        && sync_started_at.elapsed() < Duration::from_millis(45);
-                                    if !hold && last_emit.elapsed() >= Duration::from_millis(8) {
+                                        && sync_started_at.elapsed() < Duration::from_millis(180);
+                                    if !hold && last_emit.elapsed() >= Duration::from_millis(16) {
                                         dirty = false;
                                         last_emit = Instant::now();
                                         if !emit_emu_update(
