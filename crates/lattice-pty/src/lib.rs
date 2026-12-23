@@ -436,6 +436,10 @@ impl AlacrittyEmulator {
         ScrollOutcome::ScrolledViewport
     }
 
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
     pub fn display_offset(&self) -> usize {
         let grid = self.term.grid();
         grid.display_offset().min(grid.history_size())
@@ -1974,6 +1978,15 @@ impl PtyManager {
             .get(seat_id)
             .cloned()
             .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
+        {
+            let mut emu_guard = inner.emulator.lock().unwrap();
+            if let Some(emu) = emu_guard.as_mut() {
+                if emu.size() == (safe_cols, safe_rows) {
+                    return Ok(());
+                }
+                emu.resize(safe_cols, safe_rows);
+            }
+        }
         if let Some(master) = inner.master.lock().unwrap().as_mut() {
             let _ = master.resize(PtySize {
                 rows: safe_rows,
@@ -1981,9 +1994,6 @@ impl PtyManager {
                 pixel_width: 0,
                 pixel_height: 0,
             });
-        }
-        if let Some(emu) = inner.emulator.lock().unwrap().as_mut() {
-            emu.resize(safe_cols, safe_rows);
         }
         Ok(())
     }
