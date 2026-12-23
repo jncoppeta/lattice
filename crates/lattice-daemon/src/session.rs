@@ -2886,12 +2886,18 @@ pub fn close_tab(
         let fresh_panes = fresh.panes.clone();
         doc.workspaces[ws_idx].tabs.push(fresh);
         doc.workspaces[ws_idx].active_tab = 0;
+        spawn_panes(pty, runtime_dir, &fresh_panes);
         save_fast(data_dir, &doc);
         drop(_write_guard);
-        for seat in &seats {
-            pty.kill(seat);
-        }
-        spawn_panes(pty, runtime_dir, &fresh_panes);
+        let pty_kill = pty.clone();
+        let old_seats = seats.clone();
+        let _ = std::thread::Builder::new()
+            .name("lattice-close-last-tab".to_string())
+            .spawn(move || {
+                for seat in &old_seats {
+                    pty_kill.kill(seat);
+                }
+            });
         return Ok(json!({
             "ok": true,
             "workspace_id": ws_id,

@@ -1015,6 +1015,8 @@ pub struct TuiApp {
     pub pending_osc52: Vec<String>,
     pub input_pause: InputPauseHandle,
     pub cached_control_token: Option<String>,
+    pub session_mutation_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub recently_closed_panes: HashMap<String, Instant>,
     pub last_agent_scan: HashMap<String, Instant>,
     pub selection: Option<PaneSelection>,
     pub drag_resize: Option<DragResizeState>,
@@ -1118,6 +1120,8 @@ impl Default for TuiApp {
             pending_osc52: Vec::new(),
             input_pause: InputPauseHandle::new(),
             cached_control_token: None,
+            session_mutation_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            recently_closed_panes: HashMap::new(),
             last_agent_scan: HashMap::new(),
             selection: None,
             drag_resize: None,
@@ -2026,8 +2030,84 @@ impl TuiApp {
         }
     }
 
+    /// Bump the shared mutation generation so any in-flight `bg_task` poll started before
+    /// a local close/open/split mutation is discarded instead of bouncing the UI backwards.
+    pub fn mark_session_mutated(&mut self) {
+        self.session_mutation_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Record closed seat IDs as short-lived tombstones and evict their cached snapshots,
+    /// focus entries, and agent metadata immediately so a closed pane can never bounce back.
+    pub fn record_closed_pane_and_evict(&mut self, machine_id: &str, tkey: Option<&str>, seat_id: &str, respawned: bool) {
+        let pk = pane_key(machine_id, seat_id);
+        let now = Instant::now();
+        self.recently_closed_panes.retain(|_, exp| *exp > now);
+        self.recently_closed_panes
+            .insert(pk.clone(), now + Duration::from_secs(3));
+        self.pty_snapshots.remove(&pk);
+        self.pty_alive.remove(&pk);
+        self.pane_scroll_offsets.remove(&pk);
+        self.agents_by_seat.remove(&pk);
+        self.agent_lifecycle.remove(&pk);
+        self.screen_promoted_harness.remove(&pk);
+        self.last_agent_scan.remove(&pk);
+        if self.selection.as_ref().is_some_and(|s| s.pane_key == pk) {
+            self.selection = None;
+        }
+        self.focused_pane_by_tab.retain(|_, v| v != &pk);
+        if !respawned
+            && let Some(tk) = tkey
+            && let Some(tree) = self.split_trees.get_mut(tk)
+        {
+            tree.remove_leaf(&pk);
+        }
+    }
+
+    /// Apply a `session.pane.close` / `session.tab.close` / `session.workspace.close` RPC response
+    /// by bumping mutation generation and tombstoning every closed seat reported by the daemon.
+    pub fn apply_close_rpc_result(&mut self, machine_id: &str, tkey: Option<&str>, fallback_seat_id: Option<&str>, res: &Value) {
+        self.mark_session_mutated();
+        let respawned = res["respawned"].as_bool().unwrap_or(false);
+        let mut evicted_any = false;
+        if let Some(arr) = res["closed_seats"].as_array() {
+            for s in arr.iter().filter_map(|v| v.as_str()) {
+                if !s.is_empty() {
+                    self.record_closed_pane_and_evict(machine_id, tkey, s, respawned);
+                    evicted_any = true;
+                }
+            }
+        }
+        if !evicted_any
+            && let Some(sid) = fallback_seat_id
+            && !sid.is_empty()
+        {
+            self.record_closed_pane_and_evict(machine_id, tkey, sid, respawned);
+        }
+    }
+
     /// Merge a fresh `SessionView` for `machine_id`, preserving active workspace/tab selection & split trees.
-    pub fn apply_machine_session(&mut self, machine_id: &str, sess: SessionView) {
+    pub fn apply_machine_session(&mut self, machine_id: &str, mut sess: SessionView) {
+        let now = Instant::now();
+        self.recently_closed_panes.retain(|_, exp| *exp > now);
+        if !self.recently_closed_panes.is_empty() {
+            let mut scrubbed = sess.clone();
+            for ws in &mut scrubbed.workspaces {
+                for tab in &mut ws.tabs {
+                    tab.panes.retain(|p| {
+                        let pk = pane_key(machine_id, &p.seat_id);
+                        !self.recently_closed_panes.contains_key(&pk)
+                    });
+                }
+                ws.tabs.retain(|t| !t.panes.is_empty());
+            }
+            scrubbed.workspaces.retain(|w| !w.tabs.is_empty());
+            // Only apply the scrubbed view if the machine still has at least one live workspace/tab/pane;
+            // never blank out the whole UI when a stale snapshot contains only the just-closed last pane.
+            if !scrubbed.workspaces.is_empty() {
+                sess = scrubbed;
+            }
+        }
         if sess.workspaces.is_empty() {
             return;
         }
@@ -2175,6 +2255,7 @@ pub enum PtyInbound {
 }
 
 struct BgPollUpdate {
+    poll_gen: u64,
     connected: bool,
     machines: Option<Vec<MachineInfo>>,
     sessions: HashMap<String, SessionView>,
@@ -2601,6 +2682,7 @@ async fn run_event_loop(
     let bg_notify = sync_notify.clone();
     let bg_run_dir = runtime_dir.to_path_buf();
     let bg_hostname = app.hostname.clone();
+    let bg_mutation_gen = app.session_mutation_gen.clone();
     let bg_task = tokio::spawn(async move {
         let mut bg_client: Option<ControlClient> =
             ControlClient::connect_and_auth_cli(&bg_run_dir, "tui")
@@ -2619,6 +2701,7 @@ async fn run_event_loop(
                     .ok();
             }
 
+            let poll_gen = bg_mutation_gen.load(std::sync::atomic::Ordering::Acquire);
             let (machines_opt, dags) = tokio::join!(
                 async {
                     if tui_only || !bg_run_dir.join("bus.sock").exists() {
@@ -2763,6 +2846,7 @@ async fn run_event_loop(
 
             if poll_tx
                 .send(BgPollUpdate {
+                    poll_gen,
                     connected,
                     machines: machines_opt,
                     sessions,
@@ -2947,6 +3031,7 @@ async fn run_event_loop(
         if !mutated_machines.is_empty() {
             mutated_machines.sort();
             mutated_machines.dedup();
+            app.mark_session_mutated();
             for mid in mutated_machines {
                 refresh_machine_session_now(client, runtime_dir, &mid, app).await;
             }
@@ -6177,13 +6262,8 @@ async fn close_pane_meta_flow(
         {
             Ok(res) => {
                 let respawned = res["respawned"].as_bool().unwrap_or(false);
-                if !respawned
-                    && let Some(tree) = app.split_trees.get_mut(&tkey)
-                {
-                    tree.remove_leaf(&meta.key);
-                }
+                app.apply_close_rpc_result(&meta.machine_id, Some(&tkey), Some(&meta.seat_id), &res);
                 out.mutated_machine = Some(meta.machine_id.clone());
-                refresh_machine_session_now(client, runtime_dir, &meta.machine_id, app).await;
                 if respawned {
                     app.show_toast("closed pane · fresh shell", false, false);
                 } else {
@@ -6470,14 +6550,9 @@ async fn submit_confirm_action(
             {
                 Ok(res) => {
                     let respawned = res["respawned"].as_bool().unwrap_or(false);
-                    if !respawned
-                        && let Some(tkey) = app.current_tab_key()
-                        && let Some(tree) = app.split_trees.get_mut(&tkey)
-                    {
-                        tree.remove_leaf(&pk);
-                    }
+                    let tkey = app.current_tab_key();
+                    app.apply_close_rpc_result(&machine_id, tkey.as_deref(), Some(seat_id), &res);
                     out.mutated_machine = Some(machine_id.clone());
-                    refresh_machine_session_now(client, runtime_dir, &machine_id, app).await;
                     let msg = if respawned {
                         "closed pane · fresh shell"
                     } else {
@@ -7115,7 +7190,6 @@ async fn handle_mouse(
                     } => {
                         app.last_tree_click = None;
                         let tkey = format!("{machine_id}:{workspace_id}:{tab_id}");
-                        let pk = pane_key(&machine_id, &seat_id);
                         let target = format!("{workspace_id}:{tab_id}:{pane_id}");
                         match machine_rpc(
                             client,
@@ -7128,19 +7202,8 @@ async fn handle_mouse(
                         {
                             Ok(res) => {
                                 let respawned = res["respawned"].as_bool().unwrap_or(false);
-                                if !respawned
-                                    && let Some(tree) = app.split_trees.get_mut(&tkey)
-                                {
-                                    tree.remove_leaf(&pk);
-                                }
+                                app.apply_close_rpc_result(&machine_id, Some(&tkey), Some(&seat_id), &res);
                                 out.mutated_machine = Some(machine_id.clone());
-                                refresh_machine_session_now(
-                                    client,
-                                    runtime_dir,
-                                    &machine_id,
-                                    app,
-                                )
-                                .await;
                                 let msg = if respawned {
                                     format!("closed {pane_id} · fresh pane")
                                 } else {
@@ -8707,12 +8770,20 @@ fn apply_bg_update(app: &mut TuiApp, upd: BgPollUpdate) {
             app.create_target_machine_id = "local".into();
         }
     }
-    for (mid, sv) in upd.sessions {
-        app.apply_machine_session(&mid, sv);
+    // Discard stale session/agent snapshots whose background poll started before a local
+    // close/open/split mutation so a closed pane can never bounce back into view for a frame.
+    let current_gen = app
+        .session_mutation_gen
+        .load(std::sync::atomic::Ordering::Acquire);
+    let poll_is_fresh = upd.poll_gen == current_gen;
+    if poll_is_fresh {
+        for (mid, sv) in upd.sessions {
+            app.apply_machine_session(&mid, sv);
+        }
     }
     app.active_seats = upd.active_seats;
 
-    if upd.has_authoritative_agents {
+    if poll_is_fresh && upd.has_authoritative_agents {
         let mut merged = upd.agents;
         // Preserve screen-promoted harnesses (e.g. inside SSH/containers or before /proc poll catches up)
         let promoted_keys: Vec<(String, String)> = app
@@ -11220,5 +11291,97 @@ mod tests {
         // Selecting a machine / detaching clears attached_seat cleanly
         app.select_machine("local");
         assert!(app.attached_seat.is_none());
+    }
+
+    #[test]
+    fn closing_pane_blocks_stale_poll_bounce_and_scrubs_tombstones() {
+        let mut app = TuiApp::default();
+        let make_sess = |panes: Vec<(&str, &str)>| SessionView {
+            active_workspace: 0,
+            workspaces: vec![WorkspaceView {
+                id: "w1".into(),
+                name: "shell".into(),
+                cwd: "/tmp".into(),
+                active_tab: 0,
+                tabs: vec![TabView {
+                    id: "t1".into(),
+                    name: "1".into(),
+                    focused: 0,
+                    panes: panes
+                        .into_iter()
+                        .map(|(id, sid)| PaneView {
+                            id: id.into(),
+                            seat_id: sid.into(),
+                            name: String::new(),
+                            cwd: "/tmp".into(),
+                            program: "bash".into(),
+                        })
+                        .collect(),
+                }],
+            }],
+        };
+
+        let stale_two_pane = make_sess(vec![("p1", "seat-1"), ("p2", "seat-2")]);
+        let fresh_one_pane = make_sess(vec![("p2", "seat-2")]);
+        let pk1 = pane_key("local", "seat-1");
+        app.apply_machine_session("local", stale_two_pane.clone());
+        app.pty_snapshots.insert(
+            pk1.clone(),
+            ScreenSnapshot {
+                cols: 80,
+                rows: 24,
+                cursor_x: 0,
+                cursor_y: 0,
+                grid: Vec::new(),
+            },
+        );
+        app.pty_alive.insert(pk1.clone(), true);
+        app.focused_pane_by_tab
+            .insert("local:w1:t1".into(), pk1.clone());
+
+        // Simulate a background poll that started BEFORE close_pane
+        let pre_close_gen = app
+            .session_mutation_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+
+        // Close p1 (seat-1)
+        app.apply_close_rpc_result(
+            "local",
+            Some("local:w1:t1"),
+            Some("seat-1"),
+            &json!({ "ok": true, "closed_seats": ["seat-1"], "respawned": false }),
+        );
+        assert!(!app.pty_snapshots.contains_key(&pk1));
+        assert!(!app.pty_alive.contains_key(&pk1));
+        assert!(!app.focused_pane_by_tab.values().any(|v| v == &pk1));
+
+        // Apply the fresh post-close session
+        app.apply_machine_session("local", fresh_one_pane);
+        assert_eq!(app.current_tab_pane_keys(), vec![pane_key("local", "seat-2")]);
+
+        // Stale BgPollUpdate from before the close MUST be ignored (no bounce back to seat-1!)
+        let mut stale_sessions = HashMap::new();
+        stale_sessions.insert("local".to_string(), stale_two_pane.clone());
+        apply_bg_update(
+            &mut app,
+            BgPollUpdate {
+                poll_gen: pre_close_gen,
+                connected: true,
+                machines: None,
+                sessions: stale_sessions,
+                agents: HashMap::new(),
+                active_seats: Vec::new(),
+                has_authoritative_agents: true,
+                git: HashMap::new(),
+                dags: Vec::new(),
+                runs: None,
+            },
+        );
+        assert_eq!(app.current_tab_pane_keys(), vec![pane_key("local", "seat-2")]);
+
+        // Even if a fresh-gen session.get still contains the tombstoned seat-1 (e.g. peer cache),
+        // apply_machine_session scrubs it immediately!
+        app.apply_machine_session("local", stale_two_pane);
+        assert_eq!(app.current_tab_pane_keys(), vec![pane_key("local", "seat-2")]);
     }
 }
