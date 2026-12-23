@@ -587,7 +587,26 @@ fn auto_wire_harness_spawn(
         }
         "codex" => {
             let has_team_mcp = args.iter().any(|a| a.contains("mcp_servers.team."));
-            if !has_team_mcp {
+            // Never inject stdio `command`/`args` on top of an HTTP `mcp_servers.team` with `url`
+            // (Codex v0.180+ aborts with "Error: url is not supported for stdio in `mcp_servers.team`").
+            let user_team_has_url = std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".codex/config.toml"))
+                .and_then(|p| fs::read_to_string(p).ok())
+                .is_some_and(|raw| {
+                    let mut in_team = false;
+                    for line in raw.lines() {
+                        let t = line.trim();
+                        if t.starts_with('[') && t.ends_with(']') {
+                            in_team = t == "[mcp_servers.team]";
+                            continue;
+                        }
+                        if in_team && t.starts_with("url") && t.contains('=') {
+                            return true;
+                        }
+                    }
+                    false
+                });
+            if !has_team_mcp && !user_team_has_url {
                 let esc = |s: &str| {
                     let mut out = String::with_capacity(s.len() + 2);
                     out.push('"');
