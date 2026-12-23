@@ -6556,7 +6556,8 @@ async fn submit_confirm_action(
             )
             .await
             {
-                Ok(_) => {
+                Ok(res) => {
+                    app.apply_close_rpc_result(&machine_id, None, None, &res);
                     out.mutated_machine = Some(machine_id.clone());
                     refresh_machine_session_now(client, runtime_dir, &machine_id, app).await;
                 }
@@ -6577,7 +6578,9 @@ async fn submit_confirm_action(
             )
             .await
             {
-                Ok(_) => {
+                Ok(res) => {
+                    let tkey = format!("{machine_id}:{workspace_id}:{tab_id}");
+                    app.apply_close_rpc_result(&machine_id, Some(&tkey), None, &res);
                     out.mutated_machine = Some(machine_id.clone());
                     refresh_machine_session_now(client, runtime_dir, &machine_id, app).await;
                 }

@@ -148,7 +148,7 @@ pub fn supports_kitty_osc5522() -> bool {
 }
 
 pub fn has_local_gui_display() -> bool {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
         return !is_ssh_session();
     }
     if env::var_os("WSL_DISTRO_NAME").is_some() {
