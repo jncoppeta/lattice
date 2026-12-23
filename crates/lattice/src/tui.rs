@@ -8032,7 +8032,8 @@ fn spawn_single_pty_conn(
             return;
         };
         let (mut reader, mut writer) = stream.into_split();
-        let mut cur_size = (cols.max(10), rows.max(4));
+        let desired_size = (cols.max(10), rows.max(4));
+        let mut cur_size = desired_size;
         let attach = PtyFrame {
             frame_type: PtyFrameType::AuthAttach,
             flags: 0,
@@ -8169,11 +8170,12 @@ fn spawn_single_pty_conn(
                                     serde_json::from_slice::<ScreenSnapshot>(&f.payload).ok()
                                 };
                                 if let Some(snap) = decoded {
+                                    let was_unseeded = !seeded_init;
                                     if (snap.cols, snap.rows) != cur_size {
                                         cur_size = (snap.cols.max(10), snap.rows.max(4));
                                         emu.resize(cur_size.0, cur_size.1);
                                     }
-                                    if !seeded_init {
+                                    if was_unseeded {
                                         seeded_init = true;
                                         if auth_alt_screen {
                                             emu.feed(b"\x1b[?1049h");
@@ -8185,7 +8187,29 @@ fn spawn_single_pty_conn(
                                             emu.feed(b"\x1b[?1000h\x1b[?1006h");
                                         }
                                         let _ = emu.take_pty_replies();
+                                        // Never leave a newly attached pane stuck at the daemon's
+                                        // default 80x24 / 100x30 size (e.g. right after closing the
+                                        // last pane or launching opencode): push our real viewport size.
+                                        if cur_size != desired_size {
+                                            cur_size = desired_size;
+                                            emu.resize(cur_size.0, cur_size.1);
+                                            let mut p = Vec::with_capacity(4);
+                                            p.extend_from_slice(&cur_size.0.to_be_bytes());
+                                            p.extend_from_slice(&cur_size.1.to_be_bytes());
+                                            let rf = PtyFrame {
+                                                frame_type: PtyFrameType::PtyResize,
+                                                flags: 0,
+                                                stream_id: 1,
+                                                payload: p,
+                                            };
+                                            if let Ok(enc) = rf.encode() {
+                                                let _ = writer.write_all(&enc).await;
+                                                let _ = writer.flush().await;
+                                            }
+                                        }
                                     }
+                                    sync_active = false;
+                                    dirty = false;
                                     sent_initial_snap = false;
                                     if !emit_emu_update(
                                         &mut emu,
@@ -8483,10 +8507,10 @@ fn sync_pty_pool(
                 break;
             }
             let size_changed = conn.last_sent_size != (cols, rows);
-            // Prevent 4Hz resize ping-pong when both Web UI & TUI view the same pane at different widths:
-            // only recover mismatched snapshot size on explicit recent activity with a >=1500ms cooldown.
+            // Recover mismatched snapshot size quickly when this TUI is active so a pane never
+            // stays stuck at 80x24 after launching opencode or closing the last pane.
             let snap_mismatched = active_recently
-                && conn.last_resize_at.elapsed() >= Duration::from_millis(1500)
+                && conn.last_resize_at.elapsed() >= Duration::from_millis(250)
                 && app
                     .pty_snapshots
                     .get(&ph.pane_key)
@@ -8552,7 +8576,7 @@ fn sync_pty_pool(
         if let Some(conn) = pty_pool.get_mut(&pkey) {
             let size_changed = conn.last_sent_size != (cols, rows);
             let snap_mismatched = active_recently
-                && conn.last_resize_at.elapsed() >= Duration::from_millis(1500)
+                && conn.last_resize_at.elapsed() >= Duration::from_millis(250)
                 && app
                     .pty_snapshots
                     .get(&pkey)
