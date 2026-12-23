@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -693,8 +693,11 @@ pub struct PtySpawnSpec {
 pub enum PtyEvent {
     Output(Vec<u8>),
     ClipboardWrite(String),
+    Resized(u16, u16),
     Exited(Option<i32>),
 }
+
+static NEXT_PTY_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_OSC52_BYTES: usize = 100 * 1024;
 const MAX_OSC52_ENCODED_LEN: usize = (MAX_OSC52_BYTES / 3 + 2) * 4;
@@ -1042,6 +1045,7 @@ struct SeatPtyInner {
     program: String,
     events: broadcast::Sender<PtyEvent>,
     pid: Mutex<Option<u32>>,
+    active_input_viewer: Mutex<Option<(u64, std::time::Instant)>>,
 }
 
 impl SeatPtyInner {
@@ -1158,6 +1162,7 @@ impl PtyManager {
                     program: String::new(),
                     events: tx,
                     pid: Mutex::new(None),
+                    active_input_viewer: Mutex::new(None),
                 })
             });
             Self::prune_excess_dead_seats_locked(&mut map)
@@ -1628,6 +1633,7 @@ impl PtyManager {
             program: spec.program.clone(),
             events: tx,
             pid: Mutex::new(pid),
+            active_input_viewer: Mutex::new(None),
         });
 
         // Release any replaced SeatPtyInner and excess dead seats OUTSIDE `self.seats` mutex
@@ -1968,6 +1974,45 @@ impl PtyManager {
         )
     }
 
+    pub fn size(&self, seat_id: &str) -> Result<(u16, u16), PtyError> {
+        let inner = self
+            .seats
+            .lock()
+            .unwrap()
+            .get(seat_id)
+            .cloned()
+            .ok_or_else(|| PtyError::SeatNotFound(seat_id.to_string()))?;
+        if let Some(emu) = inner.emulator.lock().unwrap().as_ref() {
+            Ok(emu.size())
+        } else if let Some(saved) = inner.final_snapshot.lock().unwrap().as_ref() {
+            Ok((saved.cols, saved.rows))
+        } else {
+            Err(PtyError::SeatNotFound(seat_id.to_string()))
+        }
+    }
+
+    pub fn note_viewer_input(&self, seat_id: &str, viewer_id: u64) {
+        if let Some(inner) = self.seats.lock().unwrap().get(seat_id).cloned() {
+            *inner.active_input_viewer.lock().unwrap() = Some((viewer_id, std::time::Instant::now()));
+        }
+    }
+
+    pub fn has_other_active_input_viewer(
+        &self,
+        seat_id: &str,
+        viewer_id: u64,
+        window: std::time::Duration,
+    ) -> bool {
+        let Some(inner) = self.seats.lock().unwrap().get(seat_id).cloned() else {
+            return false;
+        };
+        let guard = inner.active_input_viewer.lock().unwrap();
+        matches!(
+            *guard,
+            Some((other_id, at)) if other_id != viewer_id && at.elapsed() < window
+        )
+    }
+
     pub fn resize(&self, seat_id: &str, cols: u16, rows: u16) -> Result<(), PtyError> {
         let safe_cols = cols.clamp(1, 512);
         let safe_rows = rows.clamp(1, 256);
@@ -1995,6 +2040,7 @@ impl PtyManager {
                 pixel_height: 0,
             });
         }
+        let _ = inner.events.send(PtyEvent::Resized(safe_cols, safe_rows));
         Ok(())
     }
 
@@ -2733,8 +2779,22 @@ where
         }
     };
 
+    let viewer_id = NEXT_PTY_VIEWER_ID.fetch_add(1, Ordering::Relaxed);
+    let mut viewer_sent_input = false;
+
     if let (Some(c), Some(r)) = (attach.cols, attach.rows) {
-        let _ = pty_manager.resize(&attach.seat_id, c, r);
+        let cur = pty_manager.size(&attach.seat_id).ok();
+        let is_default_size = matches!(cur, None | Some((100, 30)) | Some((80, 24)));
+        let other_active = pty_manager.has_other_active_input_viewer(
+            &attach.seat_id,
+            viewer_id,
+            std::time::Duration::from_secs(10),
+        );
+        // Never let a newly/passively attaching viewer (e.g. background browser tab reconnecting
+        // with xterm's default 80x24) shrink a PTY that another live viewer is actively typing in!
+        if is_default_size || !other_active {
+            let _ = pty_manager.resize(&attach.seat_id, c, r);
+        }
     }
 
     let (snap, alive) = match pty_manager.snapshot(&attach.seat_id) {
@@ -2901,6 +2961,8 @@ where
                 match inbound {
                     Ok(frame) => match frame.frame_type {
                         PtyFrameType::PtyInput => {
+                            viewer_sent_input = true;
+                            pty_manager.note_viewer_input(&attach.seat_id, viewer_id);
                             let was_scrolled = last_scroll_off > 0;
                             if pty_manager.write_input(&attach.seat_id, &frame.payload).is_err()
                                 && !matches!(pty_manager.snapshot(&attach.seat_id), Ok((_, true)))
@@ -2934,6 +2996,8 @@ where
                             }
                         }
                         PtyFrameType::PtyPaste => {
+                            viewer_sent_input = true;
+                            pty_manager.note_viewer_input(&attach.seat_id, viewer_id);
                             let was_scrolled = last_scroll_off > 0;
                             if let Ok(text) = std::str::from_utf8(&frame.payload) {
                                 let _ = pty_manager.write_paste(&attach.seat_id, text);
@@ -2959,7 +3023,17 @@ where
                         PtyFrameType::PtyResize if frame.payload.len() == 4 => {
                             let cols = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
                             let rows = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
-                            let _ = pty_manager.resize(&attach.seat_id, cols, rows);
+                            let passive_80x24_hijack = cols == 80
+                                && rows == 24
+                                && !viewer_sent_input
+                                && pty_manager.has_other_active_input_viewer(
+                                    &attach.seat_id,
+                                    viewer_id,
+                                    std::time::Duration::from_secs(10),
+                                );
+                            if !passive_80x24_hijack {
+                                let _ = pty_manager.resize(&attach.seat_id, cols, rows);
+                            }
                             if !raw_mode && let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
                                 && let Some(f) = emit_diff_or_snap(
                                     &s,
@@ -3016,12 +3090,14 @@ where
                         if raw_mode {
                             let mut coalesced = bytes;
                             let mut pending_clip: Vec<String> = Vec::new();
+                            let mut pending_resize: Option<(u16, u16)> = None;
                             let mut exited_code: Option<Option<i32>> = None;
                             let mut lagged = false;
                             while coalesced.len() < 65536 {
                                 match rx.try_recv() {
                                     Ok(PtyEvent::Output(more)) => coalesced.extend_from_slice(&more),
                                     Ok(PtyEvent::ClipboardWrite(t)) => pending_clip.push(t),
+                                    Ok(PtyEvent::Resized(c, r)) => pending_resize = Some((c, r)),
                                     Ok(PtyEvent::Exited(c)) => {
                                         exited_code = Some(c);
                                         break;
@@ -3033,8 +3109,24 @@ where
                                     Err(_) => break,
                                 }
                             }
+                            if let Some((rc, rr)) = pending_resize {
+                                last_dims = (rc, rr);
+                                let mut rp = Vec::with_capacity(4);
+                                rp.extend_from_slice(&rc.to_be_bytes());
+                                rp.extend_from_slice(&rr.to_be_bytes());
+                                let rf = PtyFrame {
+                                    frame_type: PtyFrameType::PtyResize,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: rp,
+                                };
+                                if let Ok(enc) = rf.encode() {
+                                    let _ = writer.write_all(&enc).await;
+                                }
+                            }
                             if lagged {
                                 if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id) {
+                                    last_dims = (s.cols, s.rows);
                                     let off = pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16;
                                     let snap_frame = PtyFrame {
                                         frame_type: PtyFrameType::ScreenSnapshot,
@@ -3096,6 +3188,9 @@ where
                                             let _ = writer.write_all(&enc).await;
                                         }
                                     }
+                                    Ok(PtyEvent::Resized(_, _)) => {
+                                        sync_active = false;
+                                    }
                                     Ok(PtyEvent::Exited(c)) => {
                                         exited_code = Some(c);
                                         break;
@@ -3141,6 +3236,38 @@ where
                                 let _ = writer.flush().await;
                                 break;
                             }
+                        }
+                    }
+                    Ok(PtyEvent::Resized(c, r)) => {
+                        if raw_mode {
+                            last_dims = (c, r);
+                            let mut rp = Vec::with_capacity(4);
+                            rp.extend_from_slice(&c.to_be_bytes());
+                            rp.extend_from_slice(&r.to_be_bytes());
+                            let rf = PtyFrame {
+                                frame_type: PtyFrameType::PtyResize,
+                                flags: 0,
+                                stream_id: 1,
+                                payload: rp,
+                            };
+                            if let Ok(enc) = rf.encode() {
+                                let _ = writer.write_all(&enc).await;
+                                let _ = writer.flush().await;
+                            }
+                        } else if let Ok((s, _)) = pty_manager.snapshot(&attach.seat_id)
+                            && let Some(f) = emit_diff_or_snap(
+                                &s,
+                                pty_manager.display_offset(&attach.seat_id).min(0x7fff) as u16,
+                                &mut last_rows_bin,
+                                &mut last_cursor,
+                                &mut last_dims,
+                                &mut last_scroll_off,
+                            )
+                        {
+                            writer.write_all(&f.encode()?).await?;
+                            writer.flush().await?;
+                            last_flush = std::time::Instant::now();
+                            dirty = false;
                         }
                     }
                     Ok(PtyEvent::ClipboardWrite(text)) => {
@@ -4014,5 +4141,137 @@ mod tests {
             dst_up.contains("SEED_ROW_10") || dst_up.contains("SEED_ROW_15"),
             "expected seeded scrollback lines on scroll up, got: {dst_up}"
         );
+    }
+
+    #[tokio::test]
+    async fn pty_resize_broadcasts_only_on_change_and_blocks_passive_80x24_hijack() {
+        let mgr = PtyManager::new();
+        mgr.ensure_virtual_screen("seat-geo", 100, 30);
+        let mut rx = mgr.subscribe("seat-geo").unwrap();
+
+        // Real size change emits PtyEvent::Resized(155, 42)
+        mgr.resize("seat-geo", 155, 42).unwrap();
+        assert_eq!(mgr.size("seat-geo").unwrap(), (155, 42));
+        match rx.try_recv().unwrap() {
+            PtyEvent::Resized(c, r) => assert_eq!((c, r), (155, 42)),
+            other => panic!("expected Resized(155,42), got {other:?}"),
+        }
+
+        // Idempotent resize emits NOTHING (zero SIGWINCH / zero flicker)
+        mgr.resize("seat-geo", 155, 42).unwrap();
+        assert!(rx.try_recv().is_err());
+
+        // Full socket test: Viewer 1 types at 155x42, passive Viewer 2 attaches at 80x24 -> BLOCKED!
+        let token = "tok-geo-test";
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let m1 = mgr.clone();
+        let m2 = mgr.clone();
+        let h1 = tokio::spawn(async move {
+            let _ = handle_pty_client_io(s1, token.to_string(), m1).await;
+        });
+        let h2 = tokio::spawn(async move {
+            let _ = handle_pty_client_io(s2, token.to_string(), m2).await;
+        });
+
+        let (mut r1, mut w1) = tokio::io::split(c1);
+        let attach1 = PtyFrame {
+            frame_type: PtyFrameType::AuthAttach,
+            flags: 0,
+            stream_id: 0,
+            payload: serde_json::to_vec(&json!({
+                "control_token": token,
+                "seat_id": "seat-geo",
+                "mode": "raw_pty",
+                "cols": 155,
+                "rows": 42,
+            }))
+            .unwrap(),
+        };
+        w1.write_all(&attach1.encode().unwrap()).await.unwrap();
+        w1.flush().await.unwrap();
+        let _auth_ok = PtyFrame::read_from(&mut r1).await.unwrap();
+        let _init_snap = PtyFrame::read_from(&mut r1).await.unwrap();
+
+        // Viewer 1 sends keystroke -> marks Viewer 1 as active input viewer
+        let inp = PtyFrame {
+            frame_type: PtyFrameType::PtyInput,
+            flags: 0,
+            stream_id: 1,
+            payload: b"a".to_vec(),
+        };
+        w1.write_all(&inp.encode().unwrap()).await.unwrap();
+        w1.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Viewer 2 (simulating unfitted background xterm) attaches with 80x24 & sends passive PtyResize(80,24)
+        let (mut r2, mut w2) = tokio::io::split(c2);
+        let attach2 = PtyFrame {
+            frame_type: PtyFrameType::AuthAttach,
+            flags: 0,
+            stream_id: 0,
+            payload: serde_json::to_vec(&json!({
+                "control_token": token,
+                "seat_id": "seat-geo",
+                "mode": "raw_pty",
+                "cols": 80,
+                "rows": 24,
+            }))
+            .unwrap(),
+        };
+        w2.write_all(&attach2.encode().unwrap()).await.unwrap();
+        let mut p80 = Vec::with_capacity(4);
+        p80.extend_from_slice(&80u16.to_be_bytes());
+        p80.extend_from_slice(&24u16.to_be_bytes());
+        let r80 = PtyFrame {
+            frame_type: PtyFrameType::PtyResize,
+            flags: 0,
+            stream_id: 1,
+            payload: p80,
+        };
+        w2.write_all(&r80.encode().unwrap()).await.unwrap();
+        w2.flush().await.unwrap();
+        let _ = PtyFrame::read_from(&mut r2).await.unwrap();
+        let _ = PtyFrame::read_from(&mut r2).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Seat MUST still be 155x42 — NOT hijacked to 80x24!
+        assert_eq!(mgr.size("seat-geo").unwrap(), (155, 42));
+
+        // When Viewer 2 sends an intentional non-80x24 resize (120x36), Viewer 1 MUST be notified!
+        let mut p120 = Vec::with_capacity(4);
+        p120.extend_from_slice(&120u16.to_be_bytes());
+        p120.extend_from_slice(&36u16.to_be_bytes());
+        let r120 = PtyFrame {
+            frame_type: PtyFrameType::PtyResize,
+            flags: 0,
+            stream_id: 1,
+            payload: p120,
+        };
+        w2.write_all(&r120.encode().unwrap()).await.unwrap();
+        w2.flush().await.unwrap();
+        let notified = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            PtyFrame::read_from(&mut r1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(notified.frame_type, PtyFrameType::PtyResize);
+        assert_eq!(notified.payload.len(), 4);
+        assert_eq!(
+            (
+                u16::from_be_bytes([notified.payload[0], notified.payload[1]]),
+                u16::from_be_bytes([notified.payload[2], notified.payload[3]])
+            ),
+            (120, 36)
+        );
+
+        drop(w1);
+        drop(r1);
+        drop(w2);
+        drop(r2);
+        let _ = h1.await;
+        let _ = h2.await;
     }
 }

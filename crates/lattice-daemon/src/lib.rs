@@ -2757,11 +2757,20 @@ async fn dispatch(
                     .filter_map(|x| x.as_str().map(String::from))
                     .collect::<Vec<_>>()
             });
+            let initial_size = match (
+                params.get("cols").and_then(|v| v.as_u64()),
+                params.get("rows").and_then(|v| v.as_u64()),
+            ) {
+                (Some(c), Some(r)) if c >= 10 && r >= 4 => {
+                    Some((c.clamp(10, 512) as u16, r.clamp(4, 256) as u16))
+                }
+                _ => None,
+            };
             let data_dir = state.data_dir.clone();
             let runtime_dir = state.runtime_dir.clone();
             let pty = state.pty.clone();
             let res = tokio::task::spawn_blocking(move || {
-                session::open_tab_with_options(
+                session::open_tab_with_size(
                     &data_dir,
                     &runtime_dir,
                     &pty,
@@ -2770,6 +2779,7 @@ async fn dispatch(
                     &cwd,
                     &program,
                     extra_args,
+                    initial_size,
                 )
             })
             .await
@@ -3017,11 +3027,20 @@ async fn dispatch(
                     .filter_map(|x| x.as_str().map(String::from))
                     .collect::<Vec<_>>()
             });
+            let initial_size = match (
+                params.get("cols").and_then(|v| v.as_u64()),
+                params.get("rows").and_then(|v| v.as_u64()),
+            ) {
+                (Some(c), Some(r)) if c >= 10 && r >= 4 => {
+                    Some((c.clamp(10, 512) as u16, r.clamp(4, 256) as u16))
+                }
+                _ => None,
+            };
             let data_dir = state.data_dir.clone();
             let runtime_dir = state.runtime_dir.clone();
             let pty = state.pty.clone();
             let res = tokio::task::spawn_blocking(move || {
-                session::open_pane_with_options(
+                session::open_pane_with_size(
                     &data_dir,
                     &runtime_dir,
                     &pty,
@@ -3031,6 +3050,7 @@ async fn dispatch(
                     &program,
                     name.as_deref(),
                     extra_args,
+                    initial_size,
                 )
             })
             .await

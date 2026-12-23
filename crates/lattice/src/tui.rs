@@ -988,6 +988,7 @@ pub struct TuiApp {
     // Live PTY screens & scroll states keyed by composite `pane_key(machine_id, seat_id)`
     pub pty_snapshots: HashMap<String, ScreenSnapshot>,
     pub pty_alive: HashMap<String, bool>,
+    pub pty_daemon_sizes: HashMap<String, (u16, u16)>,
     pub pane_scroll_offsets: HashMap<String, usize>,
 
     // Live agent metadata (keyed by `pane_key`), lifecycle hysteresis, screen-promoted harnesses, git & DAGs
@@ -1097,6 +1098,7 @@ impl Default for TuiApp {
             agents_collapsed: false,
             pty_snapshots: HashMap::new(),
             pty_alive: HashMap::new(),
+            pty_daemon_sizes: HashMap::new(),
             pane_scroll_offsets: HashMap::new(),
             agents_by_seat: HashMap::new(),
             active_seats: Vec::new(),
@@ -2224,6 +2226,8 @@ enum PtyWriteCmd {
 struct PtyConn {
     last_sent_size: (u16, u16),
     last_resize_at: Instant,
+    reassert_window_start: Instant,
+    reassert_count: u8,
     write_tx: mpsc::UnboundedSender<PtyWriteCmd>,
     resize_tx: mpsc::UnboundedSender<(u16, u16)>,
     scroll_tx: mpsc::UnboundedSender<(i32, u16, u16)>,
@@ -2240,6 +2244,11 @@ pub enum PtyInbound {
         seat_id: String, // composite pane_key
         diff: ScreenDiffPacket,
         scroll_offset: usize,
+    },
+    DaemonResized {
+        seat_id: String, // composite pane_key
+        cols: u16,
+        rows: u16,
     },
     Status {
         seat_id: String, // composite pane_key
@@ -2963,9 +2972,17 @@ async fn run_event_loop(
                     .and_then(|pk| app.pty_snapshots.get(pk))
                     .map(count_non_empty_rows)
                     .unwrap_or(0);
+                let mut saw_daemon_resize = matches!(first, PtyInbound::DaemonResized { .. });
                 apply_pty_inbound(app, first);
                 while let Ok(more) = pty_rx.try_recv() {
+                    if matches!(more, PtyInbound::DaemonResized { .. }) {
+                        saw_daemon_resize = true;
+                    }
                     apply_pty_inbound(app, more);
+                }
+                if saw_daemon_resize {
+                    // Sub-1ms immediate geometry recovery when another viewer resized our PTY!
+                    sync_pty_pool(runtime_dir, app, pty_tx, pty_pool);
                 }
                 let next_dense = focused_pk
                     .as_deref()
@@ -5931,6 +5948,8 @@ async fn launch_agent_now(
                 return;
             };
             let ws_id = ws.id.clone();
+            let init_cols = app.pane_viewport.width.max(10);
+            let init_rows = app.pane_viewport.height.max(4);
             match machine_rpc(
                 client,
                 runtime_dir,
@@ -5940,6 +5959,8 @@ async fn launch_agent_now(
                     "workspace_id": ws_id,
                     "name": display_label,
                     "program": bin,
+                    "cols": init_cols,
+                    "rows": init_rows,
                 }),
             )
             .await
@@ -5978,6 +5999,15 @@ async fn launch_agent_now(
             let (ws_id, tab_id) = (ws.id.clone(), tab.id.clone());
             let focused_pk = app.focused_pane_key();
             let tkey = app.ensure_current_tree();
+            let base_rect = focused_pk
+                .as_deref()
+                .and_then(|pk| app.pane_hitboxes.iter().find(|ph| ph.pane_key == pk))
+                .map(|ph| ph.inner)
+                .unwrap_or(app.pane_viewport);
+            let (init_cols, init_rows) = match axis {
+                SplitAxis::Vertical => ((base_rect.width / 2).max(10), base_rect.height.max(4)),
+                SplitAxis::Horizontal => (base_rect.width.max(10), (base_rect.height / 2).max(4)),
+            };
             match machine_rpc(
                 client,
                 runtime_dir,
@@ -5988,6 +6018,8 @@ async fn launch_agent_now(
                     "tab_id": tab_id,
                     "program": bin,
                     "name": display_label,
+                    "cols": init_cols,
+                    "rows": init_rows,
                 }),
             )
             .await
@@ -6120,6 +6152,8 @@ async fn open_new_tab_flow(
             replace_on_type: true,
         };
     } else {
+        let init_cols = app.pane_viewport.width.max(10);
+        let init_rows = app.pane_viewport.height.max(4);
         match machine_rpc(
             client,
             runtime_dir,
@@ -6129,6 +6163,8 @@ async fn open_new_tab_flow(
                 "workspace_id": ws_id,
                 "name": default_name,
                 "program": default_shell_name(),
+                "cols": init_cols,
+                "rows": init_rows,
             }),
         )
         .await
@@ -6166,6 +6202,19 @@ async fn split_focused_pane(
     let (ws_id, tab_id) = (ws.id.clone(), tab.id.clone());
     let focused_pk = app.focused_pane_key();
     let tkey = app.ensure_current_tree();
+    let base_rect = focused_pk
+        .as_deref()
+        .and_then(|pk| app.pane_hitboxes.iter().find(|ph| ph.pane_key == pk))
+        .map(|ph| ph.inner)
+        .unwrap_or(app.pane_viewport);
+    let (init_cols, init_rows) = match dir {
+        SplitDirection::Left | SplitDirection::Right => {
+            ((base_rect.width / 2).max(10), base_rect.height.max(4))
+        }
+        SplitDirection::Up | SplitDirection::Down => {
+            (base_rect.width.max(10), (base_rect.height / 2).max(4))
+        }
+    };
     match machine_rpc(
         client,
         runtime_dir,
@@ -6176,6 +6225,8 @@ async fn split_focused_pane(
             "tab_id": tab_id,
             "program": default_shell_name(),
             "direction": dir.rpc_str(),
+            "cols": init_cols,
+            "rows": init_rows,
         }),
     )
     .await
@@ -7958,6 +8009,8 @@ fn spawn_single_pty_conn(
             PtyConn {
                 last_sent_size: (cols, rows),
                 last_resize_at: Instant::now(),
+                reassert_window_start: Instant::now(),
+                reassert_count: 0,
                 write_tx,
                 resize_tx: res_tx,
                 scroll_tx,
@@ -8034,6 +8087,8 @@ fn spawn_single_pty_conn(
         let (mut reader, mut writer) = stream.into_split();
         let mut desired_size = (cols.max(10), rows.max(4));
         let mut cur_size = desired_size;
+        let mut daemon_size = desired_size;
+        let mut last_resize_assert = Instant::now();
         let attach = PtyFrame {
             frame_type: PtyFrameType::AuthAttach,
             flags: 0,
@@ -8171,8 +8226,14 @@ fn spawn_single_pty_conn(
                                 };
                                 if let Some(snap) = decoded {
                                     let was_unseeded = !seeded_init;
-                                    if (snap.cols, snap.rows) != cur_size {
-                                        cur_size = (snap.cols.max(10), snap.rows.max(4));
+                                    daemon_size = (snap.cols.max(10), snap.rows.max(4));
+                                    let _ = out_tx.send(PtyInbound::DaemonResized {
+                                        seat_id: pk_c.clone(),
+                                        cols: daemon_size.0,
+                                        rows: daemon_size.1,
+                                    });
+                                    if daemon_size != cur_size {
+                                        cur_size = daemon_size;
                                         emu.resize(cur_size.0, cur_size.1);
                                     }
                                     if was_unseeded {
@@ -8187,25 +8248,25 @@ fn spawn_single_pty_conn(
                                             emu.feed(b"\x1b[?1000h\x1b[?1006h");
                                         }
                                         let _ = emu.take_pty_replies();
-                                        // Never leave a newly attached pane stuck at the daemon's
-                                        // default 80x24 / 100x30 size (e.g. right after closing the
-                                        // last pane or launching opencode): push our real viewport size.
-                                        if cur_size != desired_size {
-                                            cur_size = desired_size;
-                                            emu.resize(cur_size.0, cur_size.1);
-                                            let mut p = Vec::with_capacity(4);
-                                            p.extend_from_slice(&cur_size.0.to_be_bytes());
-                                            p.extend_from_slice(&cur_size.1.to_be_bytes());
-                                            let rf = PtyFrame {
-                                                frame_type: PtyFrameType::PtyResize,
-                                                flags: 0,
-                                                stream_id: 1,
-                                                payload: p,
-                                            };
-                                            if let Ok(enc) = rf.encode() {
-                                                let _ = writer.write_all(&enc).await;
-                                                let _ = writer.flush().await;
-                                            }
+                                    }
+                                    // Never leave a newly attached (or lagged-recovery) pane stuck
+                                    // at 80x24 / 100x30: immediately re-assert our real viewport size.
+                                    if cur_size != desired_size {
+                                        cur_size = desired_size;
+                                        emu.resize(cur_size.0, cur_size.1);
+                                        last_resize_assert = Instant::now();
+                                        let mut p = Vec::with_capacity(4);
+                                        p.extend_from_slice(&cur_size.0.to_be_bytes());
+                                        p.extend_from_slice(&cur_size.1.to_be_bytes());
+                                        let rf = PtyFrame {
+                                            frame_type: PtyFrameType::PtyResize,
+                                            flags: 0,
+                                            stream_id: 1,
+                                            payload: p,
+                                        };
+                                        if let Ok(enc) = rf.encode() {
+                                            let _ = writer.write_all(&enc).await;
+                                            let _ = writer.flush().await;
                                         }
                                     }
                                     sync_active = false;
@@ -8223,6 +8284,16 @@ fn spawn_single_pty_conn(
                                         break;
                                     }
                                 }
+                            }
+                            PtyFrameType::PtyResize if f.payload.len() == 4 => {
+                                let c = u16::from_be_bytes([f.payload[0], f.payload[1]]).max(10);
+                                let r = u16::from_be_bytes([f.payload[2], f.payload[3]]).max(4);
+                                daemon_size = (c, r);
+                                let _ = out_tx.send(PtyInbound::DaemonResized {
+                                    seat_id: pk_c.clone(),
+                                    cols: c,
+                                    rows: r,
+                                });
                             }
                             PtyFrameType::PtyOutput => {
                                 if !f.payload.is_empty() {
@@ -8308,6 +8379,29 @@ fn spawn_single_pty_conn(
                                     break;
                                 }
                             }
+                            // Idempotent sub-1ms geometry assertion on user typing/paste:
+                            // if the daemon PTY already matches `desired_size`, PtyManager::resize
+                            // is a <2us no-op with zero SIGWINCH; if another client (e.g. background
+                            // browser tab) shrank it to 80x24, this snaps it back immediately!
+                            if daemon_size != desired_size
+                                || last_resize_assert.elapsed() >= Duration::from_millis(500)
+                            {
+                                last_resize_assert = Instant::now();
+                                let mut rp = Vec::with_capacity(4);
+                                rp.extend_from_slice(&desired_size.0.to_be_bytes());
+                                rp.extend_from_slice(&desired_size.1.to_be_bytes());
+                                let rf = PtyFrame {
+                                    frame_type: PtyFrameType::PtyResize,
+                                    flags: 0,
+                                    stream_id: 1,
+                                    payload: rp,
+                                };
+                                if let Ok(enc) = rf.encode() {
+                                    if writer.write_all(&enc).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                             let f = match cmd {
                                 PtyWriteCmd::Raw(bytes) => PtyFrame {
                                     frame_type: PtyFrameType::PtyInput,
@@ -8337,11 +8431,15 @@ fn spawn_single_pty_conn(
                             while let Ok((nc, nr)) = res_rx.try_recv() {
                                 latest = (nc.max(10), nr.max(4));
                             }
-                            if latest != cur_size || latest != desired_size {
+                            if latest != cur_size || latest != desired_size || latest != daemon_size {
+                                let emu_changed = latest != cur_size;
                                 desired_size = latest;
                                 cur_size = latest;
-                                emu.resize(cur_size.0, cur_size.1);
-                                sent_initial_snap = false;
+                                last_resize_assert = Instant::now();
+                                if emu_changed {
+                                    emu.resize(cur_size.0, cur_size.1);
+                                    sent_initial_snap = false;
+                                }
                                 let mut p = Vec::with_capacity(4);
                                 p.extend_from_slice(&cur_size.0.to_be_bytes());
                                 p.extend_from_slice(&cur_size.1.to_be_bytes());
@@ -8355,15 +8453,17 @@ fn spawn_single_pty_conn(
                                     if writer.write_all(&enc).await.is_err() { break; }
                                     let _ = writer.flush().await;
                                 }
-                                if !emit_emu_update(
-                                    &mut emu,
-                                    &mut sent_initial_snap,
-                                    &mut last_cursor,
-                                    &mut last_scroll_off,
-                                    cur_size,
-                                    &out_tx,
-                                    &pk_c,
-                                ) {
+                                if emu_changed
+                                    && !emit_emu_update(
+                                        &mut emu,
+                                        &mut sent_initial_snap,
+                                        &mut last_cursor,
+                                        &mut last_scroll_off,
+                                        cur_size,
+                                        &out_tx,
+                                        &pk_c,
+                                    )
+                                {
                                     break;
                                 }
                             }
@@ -8450,6 +8550,8 @@ fn spawn_single_pty_conn(
         PtyConn {
             last_sent_size: (cols, rows),
             last_resize_at: Instant::now(),
+            reassert_window_start: Instant::now(),
+            reassert_count: 0,
             write_tx,
             resize_tx: res_tx,
             scroll_tx,
@@ -8513,10 +8615,28 @@ fn sync_pty_pool(
                     .pty_snapshots
                     .get(&ph.pane_key)
                     .is_some_and(|s| s.cols != cols || s.rows != rows);
+            let daemon_mismatched = conn.last_resize_at.elapsed() >= Duration::from_millis(25)
+                && app.pty_daemon_sizes.get(&ph.pane_key).is_some_and(|&ds| {
+                    ds != (cols, rows)
+                        && (app.last_user_activity.elapsed() < Duration::from_secs(30)
+                            || ds == (80, 24)
+                            || ds == (100, 30))
+                });
             if size_changed || snap_mismatched {
                 conn.last_sent_size = (cols, rows);
                 conn.last_resize_at = Instant::now();
                 let _ = conn.resize_tx.send((cols, rows));
+            } else if daemon_mismatched {
+                if conn.reassert_window_start.elapsed() >= Duration::from_secs(2) {
+                    conn.reassert_window_start = Instant::now();
+                    conn.reassert_count = 0;
+                }
+                if conn.reassert_count < 4 {
+                    conn.reassert_count = conn.reassert_count.saturating_add(1);
+                    conn.last_sent_size = (cols, rows);
+                    conn.last_resize_at = Instant::now();
+                    let _ = conn.resize_tx.send((cols, rows));
+                }
             }
         }
         if all_healthy {
@@ -8578,10 +8698,28 @@ fn sync_pty_pool(
                     .pty_snapshots
                     .get(&pkey)
                     .is_some_and(|s| s.cols != cols || s.rows != rows);
+            let daemon_mismatched = conn.last_resize_at.elapsed() >= Duration::from_millis(25)
+                && app.pty_daemon_sizes.get(&pkey).is_some_and(|&ds| {
+                    ds != (cols, rows)
+                        && (app.last_user_activity.elapsed() < Duration::from_secs(30)
+                            || ds == (80, 24)
+                            || ds == (100, 30))
+                });
             if size_changed || snap_mismatched {
                 conn.last_sent_size = (cols, rows);
                 conn.last_resize_at = Instant::now();
                 let _ = conn.resize_tx.send((cols, rows));
+            } else if daemon_mismatched {
+                if conn.reassert_window_start.elapsed() >= Duration::from_secs(2) {
+                    conn.reassert_window_start = Instant::now();
+                    conn.reassert_count = 0;
+                }
+                if conn.reassert_count < 4 {
+                    conn.reassert_count = conn.reassert_count.saturating_add(1);
+                    conn.last_sent_size = (cols, rows);
+                    conn.last_resize_at = Instant::now();
+                    let _ = conn.resize_tx.send((cols, rows));
+                }
             }
             continue;
         }
@@ -8649,6 +8787,13 @@ fn apply_pty_inbound(app: &mut TuiApp, msg: PtyInbound) {
                 }
                 app.pty_snapshots.insert(seat_id, snap);
             }
+        }
+        PtyInbound::DaemonResized {
+            seat_id,
+            cols,
+            rows,
+        } => {
+            app.pty_daemon_sizes.insert(seat_id, (cols, rows));
         }
         PtyInbound::Status { seat_id, alive } => {
             app.pty_alive.insert(seat_id, alive);
@@ -11202,6 +11347,8 @@ mod tests {
             PtyConn {
                 last_sent_size: (40, 10),
                 last_resize_at: Instant::now(),
+                reassert_window_start: Instant::now(),
+                reassert_count: 0,
                 write_tx,
                 resize_tx,
                 scroll_tx,
@@ -11424,6 +11571,8 @@ mod tests {
             PtyConn {
                 last_sent_size: (159, 41),
                 last_resize_at: Instant::now() - Duration::from_millis(50),
+                reassert_window_start: Instant::now(),
+                reassert_count: 0,
                 write_tx,
                 resize_tx,
                 scroll_tx,
@@ -11454,5 +11603,77 @@ mod tests {
         sync_pty_pool(Path::new("/tmp"), &mut app, &pty_tx, &mut pty_pool);
         assert!(t0.elapsed() < Duration::from_millis(1));
         assert_eq!(resize_rx.try_recv().unwrap(), (159, 41));
+    }
+
+    #[test]
+    fn sync_pty_pool_recovers_from_external_80x24_shrink_even_when_local_emu_matches() {
+        let mut app = TuiApp::default();
+        let pk = pane_key("local", "seat-hijack-test");
+        let (write_tx, _write_rx) = mpsc::unbounded_channel::<PtyWriteCmd>();
+        let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+        let (scroll_tx, _scroll_rx) = mpsc::unbounded_channel::<(i32, u16, u16)>();
+        let (pty_tx, _pty_rx) = mpsc::unbounded_channel::<PtyInbound>();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let abort = rt.spawn(async { std::future::pending::<()>().await }).abort_handle();
+
+        let mut pty_pool = HashMap::new();
+        pty_pool.insert(
+            pk.clone(),
+            PtyConn {
+                last_sent_size: (155, 42),
+                last_resize_at: Instant::now() - Duration::from_millis(50),
+                reassert_window_start: Instant::now(),
+                reassert_count: 0,
+                write_tx,
+                resize_tx,
+                scroll_tx,
+                abort,
+            },
+        );
+        app.pane_hitboxes.push(PaneHit {
+            pane_key: pk.clone(),
+            machine_id: "local".into(),
+            seat_id: "seat-hijack-test".into(),
+            is_pinned: false,
+            outer: Rect::new(32, 1, 155, 42),
+            inner: Rect::new(32, 1, 155, 42),
+        });
+        // Local raw_pty emulator snapshot is STILL 155x42 (the old blind spot!),
+        // while the daemon notifies us another client shrank the kernel PTY to 80x24!
+        app.pty_snapshots.insert(
+            pk.clone(),
+            ScreenSnapshot {
+                cols: 155,
+                rows: 42,
+                cursor_x: 0,
+                cursor_y: 0,
+                grid: Vec::new(),
+            },
+        );
+        apply_pty_inbound(
+            &mut app,
+            PtyInbound::DaemonResized {
+                seat_id: pk.clone(),
+                cols: 80,
+                rows: 24,
+            },
+        );
+
+        let t0 = Instant::now();
+        sync_pty_pool(Path::new("/tmp"), &mut app, &pty_tx, &mut pty_pool);
+        assert!(t0.elapsed() < Duration::from_millis(1));
+        assert_eq!(resize_rx.try_recv().unwrap(), (155, 42));
+
+        // Rate-limiter stops infinite ping-pong after 4 re-assertions in a 2s window
+        for _ in 0..10 {
+            pty_pool.get_mut(&pk).unwrap().last_resize_at =
+                Instant::now() - Duration::from_millis(50);
+            sync_pty_pool(Path::new("/tmp"), &mut app, &pty_tx, &mut pty_pool);
+        }
+        let mut extra = 0;
+        while resize_rx.try_recv().is_ok() {
+            extra += 1;
+        }
+        assert_eq!(extra, 3, "rate limiter must cap re-assertions at 4 total per 2s window");
     }
 }

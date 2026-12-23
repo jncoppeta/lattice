@@ -419,6 +419,19 @@ async fn bridge_pty_ws<S>(
                         break;
                     }
                 }
+                PtyFrameType::PtyResize if frame.payload.len() == 4 => {
+                    let c = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+                    let r = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
+                    last_dims = (c, r);
+                    let _ = pty_ws_tx.send(WsOut::Text(
+                        json!({
+                            "type": "geometry",
+                            "cols": c,
+                            "rows": r,
+                        })
+                        .to_string(),
+                    ));
+                }
                 PtyFrameType::StreamEof => {
                     let _ = pty_ws_tx.send(WsOut::Text(json!({ "type": "eof" }).to_string()));
                     break;

@@ -1141,6 +1141,8 @@ pub fn spawn_remote_pane_worker(
                     });
 
                     // Notify remote host of exact pane geometry immediately
+                    let mut daemon_size = cur_size;
+                    let mut last_resize_assert = Instant::now();
                     let resize_msg = json!({
                         "type": "resize",
                         "cols": cur_size.0,
@@ -1252,6 +1254,20 @@ pub fn spawn_remote_pane_worker(
                                         return;
                                     }
                                 }
+                                if daemon_size != cur_size
+                                    || last_resize_assert.elapsed() >= Duration::from_millis(500)
+                                {
+                                    last_resize_assert = Instant::now();
+                                    let rmsg = json!({
+                                        "type": "resize",
+                                        "cols": cur_size.0,
+                                        "rows": cur_size.1,
+                                    })
+                                    .to_string();
+                                    if ws_write_client_frame(&mut ws_w, 0x1, rmsg.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 let send_res = match String::from_utf8(buf) {
                                     Ok(txt) => {
                                         let payload = json!({ "type": "input", "data": txt }).to_string();
@@ -1270,10 +1286,14 @@ pub fn spawn_remote_pane_worker(
                                 while let Ok((nc, nr)) = resize_rx.try_recv() {
                                     latest = (nc.max(20), nr.max(4));
                                 }
-                                if latest != cur_size {
+                                if latest != cur_size || latest != daemon_size {
+                                    let emu_changed = latest != cur_size;
                                     cur_size = latest;
-                                    emu.resize(cur_size.0, cur_size.1);
-                                    sent_initial_snap = false;
+                                    last_resize_assert = Instant::now();
+                                    if emu_changed {
+                                        emu.resize(cur_size.0, cur_size.1);
+                                        sent_initial_snap = false;
+                                    }
                                     let msg = json!({
                                         "type": "resize",
                                         "cols": cur_size.0,
@@ -1283,7 +1303,9 @@ pub fn spawn_remote_pane_worker(
                                     if ws_write_client_frame(&mut ws_w, 0x1, msg.as_bytes()).await.is_err() {
                                         break;
                                     }
-                                    if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                    if emu_changed
+                                        && !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key)
+                                    {
                                         return;
                                     }
                                 }
@@ -1368,7 +1390,35 @@ pub fn spawn_remote_pane_worker(
                                     Ok(Some(WsInbound::Text(txt))) => {
                                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                             match v["type"].as_str().unwrap_or("") {
+                                                "geometry" => {
+                                                    if let (Some(c), Some(r)) = (
+                                                        v["cols"].as_u64(),
+                                                        v["rows"].as_u64(),
+                                                    ) {
+                                                        let dims = ((c as u16).max(10), (r as u16).max(4));
+                                                        daemon_size = dims;
+                                                        let _ = pty_tx.send(PtyInbound::DaemonResized {
+                                                            seat_id: key.clone(),
+                                                            cols: dims.0,
+                                                            rows: dims.1,
+                                                        });
+                                                    }
+                                                }
                                                 "init" | "output" => {
+                                                    if v["type"].as_str() == Some("init")
+                                                        && let (Some(c), Some(r)) = (
+                                                            v["cols"].as_u64(),
+                                                            v["rows"].as_u64(),
+                                                        )
+                                                    {
+                                                        let dims = ((c as u16).max(10), (r as u16).max(4));
+                                                        daemon_size = dims;
+                                                        let _ = pty_tx.send(PtyInbound::DaemonResized {
+                                                            seat_id: key.clone(),
+                                                            cols: dims.0,
+                                                            rows: dims.1,
+                                                        });
+                                                    }
                                                     if v["type"].as_str() == Some("init") && !seeded_scrollback {
                                                         seeded_scrollback = true;
                                                         let init_alt = v["alt_screen"].as_bool().unwrap_or(remote_alt_screen);

@@ -769,6 +769,31 @@ pub fn open_tab_with_options(
     program: &str,
     extra_args: Option<Vec<String>>,
 ) -> Result<Value, String> {
+    open_tab_with_size(
+        data_dir,
+        runtime_dir,
+        pty,
+        workspace_id,
+        name,
+        cwd_override,
+        program,
+        extra_args,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_tab_with_size(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    pty: &PtyManager,
+    workspace_id: &str,
+    name: &str,
+    cwd_override: &str,
+    program: &str,
+    extra_args: Option<Vec<String>>,
+    initial_size: Option<(u16, u16)>,
+) -> Result<Value, String> {
     let (tab_id, panes, pane_id, seat_id) = {
         let _write_guard = session_write_lock();
         let mut doc = load_fresh(data_dir);
@@ -822,7 +847,7 @@ pub fn open_tab_with_options(
         save_fast(data_dir, &doc);
         (tab_id, panes, pane_id, seat_id)
     };
-    let pid = spawn_panes(pty, runtime_dir, &panes);
+    let pid = spawn_panes_with_size(pty, runtime_dir, &panes, initial_size);
     Ok(json!({
         "tab_id": tab_id,
         "pane_id": pane_id,
@@ -831,6 +856,7 @@ pub fn open_tab_with_options(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn open_pane_with_options(
     data_dir: &Path,
     runtime_dir: &Path,
@@ -841,6 +867,33 @@ pub fn open_pane_with_options(
     program: &str,
     name: Option<&str>,
     extra_args: Option<Vec<String>>,
+) -> Result<Value, String> {
+    open_pane_with_size(
+        data_dir,
+        runtime_dir,
+        pty,
+        workspace_id,
+        tab_id,
+        cwd,
+        program,
+        name,
+        extra_args,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_pane_with_size(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    pty: &PtyManager,
+    workspace_id: &str,
+    tab_id: &str,
+    cwd: &str,
+    program: &str,
+    name: Option<&str>,
+    extra_args: Option<Vec<String>>,
+    initial_size: Option<(u16, u16)>,
 ) -> Result<Value, String> {
     let (pane_to_spawn, seat_id, pane_id, pane_name) = {
         let _write_guard = session_write_lock();
@@ -889,7 +942,7 @@ pub fn open_pane_with_options(
         save_fast(data_dir, &doc);
         (pane_to_spawn, seat_id, pane_id, pane_name)
     };
-    let pid = spawn_panes(pty, runtime_dir, &[pane_to_spawn]);
+    let pid = spawn_panes_with_size(pty, runtime_dir, &[pane_to_spawn], initial_size);
     Ok(json!({"pane_id": pane_id, "seat_id": seat_id, "name": pane_name, "pid": pid}))
 }
 
@@ -1246,6 +1299,18 @@ fn spawn_new_panes(pty: &PtyManager, runtime_dir: &Path, tabs: &[Tab]) -> Option
 }
 
 fn spawn_panes(pty: &PtyManager, runtime_dir: &Path, panes: &[Pane]) -> Option<u32> {
+    spawn_panes_with_size(pty, runtime_dir, panes, None)
+}
+
+fn spawn_panes_with_size(
+    pty: &PtyManager,
+    runtime_dir: &Path,
+    panes: &[Pane],
+    initial_size: Option<(u16, u16)>,
+) -> Option<u32> {
+    let (cols, rows) = initial_size
+        .map(|(c, r)| (c.clamp(10, 512), r.clamp(4, 256)))
+        .unwrap_or((100, 30));
     let mut first_pid = None;
     for pane in panes {
         let mut env = pane_spawn_env(runtime_dir, pane);
@@ -1255,8 +1320,8 @@ fn spawn_panes(pty: &PtyManager, runtime_dir: &Path, panes: &[Pane]) -> Option<u
             program: pane.program.clone(),
             args,
             cwd: PathBuf::from(if pane.cwd.is_empty() { default_cwd() } else { pane.cwd.clone() }),
-            cols: 100,
-            rows: 30,
+            cols,
+            rows,
             env,
             env_remove: Vec::new(),
             sandbox: None,
