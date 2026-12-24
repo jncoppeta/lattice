@@ -3879,7 +3879,7 @@ fn draw_launch_agent_modal(
         );
     }
 
-    let choices = app.launch_agent_choices();
+    let choices = app.launch_agent_choices_for(&machine_id);
     let list_y = rect.y + 5;
     let list_h = rect.height.saturating_sub(8) as usize;
     let off = if selected >= list_h {

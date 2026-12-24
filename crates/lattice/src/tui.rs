@@ -1004,6 +1004,7 @@ pub struct TuiApp {
     pub screen_promoted_harness: HashMap<String, String>,
     pub git_by_cwd: HashMap<String, GitInfo>,
     pub detected_integrations: Vec<(String, bool)>,
+    pub detected_integrations_by_machine: HashMap<String, Vec<(String, bool)>>,
     pub dag_summaries: Vec<(String, String)>,
     pub bundle_runs: Vec<Value>,
     pub platform: PlatformData,
@@ -1112,6 +1113,11 @@ impl Default for TuiApp {
             screen_promoted_harness: HashMap::new(),
             git_by_cwd: HashMap::new(),
             detected_integrations: detect_installed_agents(),
+            detected_integrations_by_machine: {
+                let mut m = HashMap::new();
+                m.insert("local".to_string(), detect_installed_agents());
+                m
+            },
             dag_summaries: Vec::new(),
             bundle_runs: Vec::new(),
             platform: PlatformData::default(),
@@ -1479,11 +1485,31 @@ impl TuiApp {
         Some(tkey)
     }
 
-    pub fn launch_agent_choices(&self) -> Vec<(String, bool)> {
-        let mut choices: Vec<(String, bool)> = self.detected_integrations.clone();
+    pub fn launch_agent_choices_for(&self, machine_id: &str) -> Vec<(String, bool)> {
+        let mut choices: Vec<(String, bool)> = if let Some(cached) =
+            self.detected_integrations_by_machine.get(machine_id)
+        {
+            cached.clone()
+        } else if machine_id == "local" {
+            self.detected_integrations.clone()
+        } else {
+            // Never lie by showing local `ai-server` harnesses as installed on a remote host
+            // before `harness.detect` returns for that machine!
+            self.detected_integrations
+                .iter()
+                .map(|(name, _)| (name.clone(), false))
+                .collect()
+        };
         choices.sort_by_key(|(_, installed)| if *installed { 0 } else { 1 });
         choices.push(("shell".to_string(), true));
         choices
+    }
+
+    pub fn launch_agent_choices(&self) -> Vec<(String, bool)> {
+        if let ModalState::LaunchAgent { ref machine_id, .. } = self.modal {
+            return self.launch_agent_choices_for(machine_id);
+        }
+        self.launch_agent_choices_for(&self.active_machine_id)
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, is_clipboard: bool, is_error: bool) {
@@ -3603,10 +3629,12 @@ async fn handle_prefix_key(
             save_tui_config(&app.config);
         }
         KeyCode::Char('a') => {
+            let mid = app.create_target_machine_id.clone();
+            refresh_machine_harnesses(client, runtime_dir, &mid, app).await;
             app.modal = ModalState::LaunchAgent {
                 selected: 0,
                 placement: LaunchPlacement::NewTab,
-                machine_id: app.create_target_machine_id.clone(),
+                machine_id: mid,
                 label: String::new(),
                 editing_label: false,
             };
@@ -4724,7 +4752,7 @@ async fn handle_modal_key(
             mut label,
             mut editing_label,
         } => {
-            let choices = app.launch_agent_choices();
+            let choices = app.launch_agent_choices_for(&machine_id);
             let max_len = choices.len().max(1);
             if editing_label {
                 match key.code {
@@ -4816,6 +4844,8 @@ async fn handle_modal_key(
                                 (cur + app.machines.len() - 1) % app.machines.len()
                             };
                             machine_id = app.machines[next].id.clone();
+                            refresh_machine_harnesses(client, runtime_dir, &machine_id, app).await;
+                            selected = 0;
                         }
                         app.modal = ModalState::LaunchAgent {
                             selected,
@@ -4835,8 +4865,19 @@ async fn handle_modal_key(
                         };
                     }
                     KeyCode::Enter => {
-                        if let Some((prog, _)) = choices.get(selected) {
+                        if let Some((prog, installed)) = choices.get(selected) {
                             let prog = prog.clone();
+                            if !*installed && prog != "shell" {
+                                app.show_toast(
+                                    format!(
+                                        "{prog} is not installed on {}",
+                                        app.machine_tag(&machine_id)
+                                    ),
+                                    false,
+                                    true,
+                                );
+                                return out;
+                            }
                             app.modal = ModalState::None;
                             launch_agent_now(
                                 &prog,
@@ -5842,6 +5883,7 @@ async fn execute_create_new(
             split_focused_pane(client, runtime_dir, app, SplitDirection::Up, out).await;
         }
         CreateEntityKind::Agent => {
+            refresh_machine_harnesses(client, runtime_dir, machine_id, app).await;
             app.modal = ModalState::LaunchAgent {
                 selected: 0,
                 placement: LaunchPlacement::NewTab,
@@ -5911,10 +5953,12 @@ async fn execute_pane_context_action(
     match act {
         PaneContextAction::LaunchAgent => {
             let (mid, _) = split_pane_key(pk);
+            let mid = mid.to_string();
+            refresh_machine_harnesses(client, runtime_dir, &mid, app).await;
             app.modal = ModalState::LaunchAgent {
                 selected: 0,
                 placement: LaunchPlacement::SplitVertical,
-                machine_id: mid.to_string(),
+                machine_id: mid,
                 label: String::new(),
                 editing_label: false,
             };
@@ -5983,6 +6027,44 @@ async fn execute_pane_context_action(
     }
 }
 
+async fn refresh_machine_harnesses(
+    client: &mut ControlClient,
+    runtime_dir: &Path,
+    machine_id: &str,
+    app: &mut TuiApp,
+) {
+    if machine_id == "local" {
+        let local = detect_installed_agents();
+        app.detected_integrations = local.clone();
+        app.detected_integrations_by_machine
+            .insert("local".to_string(), local);
+        return;
+    }
+    if let Ok(res) = machine_rpc(client, runtime_dir, machine_id, "harness.detect", json!({})).await
+        && let Some(arr) = res["harnesses"].as_array()
+    {
+        let list: Vec<(String, bool)> = arr
+            .iter()
+            .filter_map(|h| {
+                let prov = h["provider"].as_str()?.trim();
+                if prov.is_empty() || prov.eq_ignore_ascii_case("mock") {
+                    return None;
+                }
+                let display = match prov {
+                    "cursor-agent" => "cursor",
+                    other => other,
+                };
+                let installed = h["installed"].as_bool().unwrap_or(false);
+                Some((display.to_string(), installed))
+            })
+            .collect();
+        if !list.is_empty() {
+            app.detected_integrations_by_machine
+                .insert(machine_id.to_string(), list);
+        }
+    }
+}
+
 async fn launch_agent_now(
     prog: &str,
     placement: LaunchPlacement,
@@ -5994,6 +6076,21 @@ async fn launch_agent_now(
     pty_pool: &HashMap<String, PtyConn>,
     out: &mut ActionOutcome,
 ) {
+    if prog != "shell" {
+        refresh_machine_harnesses(client, runtime_dir, machine_id, app).await;
+        if let Some((_, false)) = app
+            .launch_agent_choices_for(machine_id)
+            .into_iter()
+            .find(|(n, _)| n == prog)
+        {
+            app.show_toast(
+                format!("{prog} is not installed on {}", app.machine_tag(machine_id)),
+                false,
+                true,
+            );
+            return;
+        }
+    }
     let bin = match prog {
         "shell" => default_shell_name(),
         "cursor" => "cursor-agent".to_string(),
@@ -9273,8 +9370,9 @@ async fn handle_modal_click(
         }
         ModalClickTarget::LaunchMachine(mid) => {
             if let ModalState::LaunchAgent { machine_id, .. } = &mut app.modal {
-                *machine_id = mid;
+                *machine_id = mid.clone();
             }
+            refresh_machine_harnesses(client, runtime_dir, &mid, app).await;
         }
         ModalClickTarget::MachineRow(idx) => {
             if let Some(m) = app.machines.get(idx).cloned() {
@@ -9387,9 +9485,20 @@ async fn handle_modal_click(
                 label,
                 ..
             } => {
-                let choices = app.launch_agent_choices();
-                if let Some((prog, _)) = choices.get(selected) {
+                let choices = app.launch_agent_choices_for(&machine_id);
+                if let Some((prog, installed)) = choices.get(selected) {
                     let prog = prog.clone();
+                    if !*installed && prog != "shell" {
+                        app.show_toast(
+                            format!(
+                                "{prog} is not installed on {}",
+                                app.machine_tag(&machine_id)
+                            ),
+                            false,
+                            true,
+                        );
+                        return;
+                    }
                     app.modal = ModalState::None;
                     launch_agent_now(
                         &prog,
