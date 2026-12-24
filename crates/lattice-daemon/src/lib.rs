@@ -1936,6 +1936,9 @@ const ALLOWED_SETTINGS_KEYS: &[&str] = &[
     "orchestrator_reasoning_effort",
     "orchestrator_profile_prefs",
     "worker_harness_override",
+    "seat_default_harness",
+    "seat_default_model",
+    "seat_allowed_harnesses",
     "animation_mode",
     "semantic_memory_enabled",
     "cron_scheduler_enabled",
@@ -4104,6 +4107,64 @@ async fn dispatch(
                 .into_iter()
                 .filter(|(k, _)| ALLOWED_SETTINGS_KEYS.contains(&k.as_str()))
                 .collect();
+            if let Some(sh) = patch.get("seat_default_harness").and_then(|v| v.as_str()) {
+                let clean = sh.trim().to_ascii_lowercase();
+                if clean.is_empty() || clean == "auto" || clean == "default" {
+                    patch.insert("seat_default_harness".to_string(), Value::Null);
+                } else if clean != "mock" {
+                    let installed: Vec<String> = lattice_adapters::discover_installed_harnesses()
+                        .into_iter()
+                        .filter(|h| h.installed)
+                        .map(|h| h.provider.to_ascii_lowercase())
+                        .collect();
+                    if !installed.iter().any(|n| n == &clean) {
+                        return jsonrpc_err(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            format!(
+                                "seat_default_harness '{clean}' is not installed on this machine (installed: {})",
+                                installed.join(", ")
+                            ),
+                            Some(json!({ "installed": installed })),
+                        );
+                    }
+                    patch.insert("seat_default_harness".to_string(), json!(clean));
+                }
+            }
+            if let Some(sm) = patch.get("seat_default_model").and_then(|v| v.as_str()) {
+                let clean = sm.trim();
+                if clean.is_empty() || clean.eq_ignore_ascii_case("default") || clean.eq_ignore_ascii_case("auto") {
+                    patch.insert("seat_default_model".to_string(), Value::Null);
+                } else {
+                    patch.insert("seat_default_model".to_string(), json!(clean));
+                }
+            }
+            if let Some(allowed_val) = patch.get("seat_allowed_harnesses").cloned() {
+                if allowed_val.is_null() {
+                    // Unrestricted among locally installed harnesses
+                } else if let Some(arr) = allowed_val.as_array() {
+                    let mut list: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    list.sort();
+                    list.dedup();
+                    if list.is_empty() {
+                        patch.insert("seat_allowed_harnesses".to_string(), Value::Null);
+                    } else {
+                        patch.insert("seat_allowed_harnesses".to_string(), json!(list));
+                    }
+                } else {
+                    return jsonrpc_err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "seat_allowed_harnesses must be an array of harness names or null",
+                        None,
+                    );
+                }
+            }
             if let Some(port_val) = patch.get("otlp_ingest_port").and_then(|v| v.as_u64()) {
                 let clamped_port = port_val.clamp(1024, 65535);
                 patch.insert("otlp_ingest_port".to_string(), json!(clamped_port));
@@ -4577,6 +4638,112 @@ async fn dispatch(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
+
+            // Enforce local-machine installed harnesses + configured Seat Agent defaults/allowlist
+            let local_settings = {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .load_settings()
+                    .unwrap_or_else(|_| json!({}))
+            };
+            let installed_harnesses: Vec<String> = lattice_adapters::discover_installed_harnesses()
+                .into_iter()
+                .filter(|h| h.installed)
+                .map(|h| h.provider.to_ascii_lowercase())
+                .collect();
+            let allowed_harnesses: Vec<String> = local_settings
+                .get("seat_allowed_harnesses")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let effective_pool: Vec<String> = if allowed_harnesses.is_empty() {
+                installed_harnesses.clone()
+            } else {
+                installed_harnesses
+                    .iter()
+                    .filter(|h| allowed_harnesses.iter().any(|a| a == *h))
+                    .cloned()
+                    .collect()
+            };
+            let cfg_default_harness = local_settings
+                .get("seat_default_harness")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && s != "auto" && s != "default");
+            let cfg_default_model = local_settings
+                .get("seat_default_model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto"))
+                .map(String::from);
+
+            let harness = match harness {
+                Some(req_h) => {
+                    let h_norm = req_h.trim().to_ascii_lowercase();
+                    if h_norm != "mock" {
+                        if !installed_harnesses.iter().any(|n| n == &h_norm) {
+                            return jsonrpc_err(
+                                id,
+                                ERR_INVALID_PARAMS,
+                                format!(
+                                    "harness '{req_h}' is not installed on this local machine (installed: {})",
+                                    installed_harnesses.join(", ")
+                                ),
+                                Some(json!({
+                                    "requested": req_h,
+                                    "installed": installed_harnesses,
+                                    "allowed": effective_pool,
+                                })),
+                            );
+                        }
+                        if !allowed_harnesses.is_empty()
+                            && !allowed_harnesses.iter().any(|n| n == &h_norm)
+                        {
+                            return jsonrpc_err(
+                                id,
+                                ERR_INVALID_PARAMS,
+                                format!(
+                                    "harness '{req_h}' is disabled for Seat Agents on this machine (allowed: {})",
+                                    effective_pool.join(", ")
+                                ),
+                                Some(json!({
+                                    "requested": req_h,
+                                    "installed": installed_harnesses,
+                                    "allowed": effective_pool,
+                                })),
+                            );
+                        }
+                    }
+                    Some(h_norm)
+                }
+                None => {
+                    let picked = cfg_default_harness
+                        .filter(|d| effective_pool.iter().any(|p| p == d))
+                        .or_else(|| effective_pool.first().cloned())
+                        .or_else(|| {
+                            let oh = state.orchestrator.harness().to_ascii_lowercase();
+                            installed_harnesses.iter().any(|n| n == &oh).then_some(oh)
+                        })
+                        .or_else(|| installed_harnesses.first().cloned());
+                    if picked.is_none() {
+                        return jsonrpc_err(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "no supported coding harness is installed on this local machine for Seat Agents",
+                            Some(json!({ "installed": installed_harnesses })),
+                        );
+                    }
+                    picked
+                }
+            };
+            let model = model.or(cfg_default_model);
             let reasoning_effort = params
                 .get("reasoning_effort")
                 .and_then(|v| v.as_str())

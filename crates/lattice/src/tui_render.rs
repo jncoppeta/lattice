@@ -3612,7 +3612,8 @@ fn draw_input_modal(f: &mut Frame, area: Rect, app: &mut TuiApp, action: InputAc
         | InputAction::RenamePane { machine_id, .. } => app.machine_tag(machine_id),
         InputAction::AddMemory
         | InputAction::StartBundleRun { .. }
-        | InputAction::RespondEscalation { .. } => "platform".to_string(),
+        | InputAction::RespondEscalation { .. }
+        | InputAction::SetSeatDefaultModel => "platform".to_string(),
     };
     put_str(
         buf,
@@ -4646,10 +4647,23 @@ fn draw_platform_hub(
             let orch_st = app.platform.orchestrator["status"]
                 .as_str()
                 .unwrap_or("ready");
+            let seat_def_h = app
+                .platform
+                .seat_default_harness
+                .as_deref()
+                .unwrap_or("auto");
+            let seat_def_m = app
+                .platform
+                .seat_default_model
+                .as_deref()
+                .unwrap_or("default");
+            let allowed_label = if app.platform.seat_allowed_harnesses.is_empty() {
+                "all installed".to_string()
+            } else {
+                app.platform.seat_allowed_harnesses.join(",")
+            };
             banner_left = format!(
-                "orchestrator: {orch_h} ({orch_st})   ·   endpoints: {}   ·   harnesses: {}",
-                app.platform.endpoints.len(),
-                app.platform.harnesses.len()
+                "orch: {orch_h} ({orch_st}) · seat: {seat_def_h}/{seat_def_m} · allowed: {allowed_label}  [w=seat default  m=model  a=allow]"
             );
             let mut idx = 0usize;
             for ep in &app.platform.endpoints {
@@ -4666,22 +4680,38 @@ fn draw_platform_hub(
             }
             for h_prof in &app.platform.harnesses {
                 let name = h_prof["name"].as_str().unwrap_or("harness");
+                let name_lc = name.to_ascii_lowercase();
                 let prov = h_prof["provider"].as_str().unwrap_or(name);
                 let auth = h_prof["auth_mode"].as_str().unwrap_or("subscription");
                 let is_orch = name == orch_h;
+                let is_seat_def = app
+                    .platform
+                    .seat_default_harness
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(name));
                 let installed = prov == "mock"
                     || lattice_adapters::find_harness_binary(prov).is_some();
+                let allowed = app.platform.seat_allowed_harnesses.is_empty()
+                    || app.platform.seat_allowed_harnesses.iter().any(|x| x == &name_lc);
                 let marker = if is_orch {
                     "★"
+                } else if is_seat_def {
+                    "◆"
                 } else if installed {
                     "✓"
                 } else {
                     "·"
                 };
-                let badge = if is_orch {
+                let badge = if is_orch && is_seat_def {
+                    format!("ORCH+SEAT · {auth}")
+                } else if is_orch {
                     format!("ORCH · {auth}")
-                } else if installed {
+                } else if is_seat_def {
+                    format!("SEAT · {auth}")
+                } else if installed && allowed {
                     format!("installed · {auth}")
+                } else if installed {
+                    format!("blocked · {auth}")
                 } else {
                     format!("not found · {auth}")
                 };

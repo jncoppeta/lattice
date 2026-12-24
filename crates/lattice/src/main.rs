@@ -930,6 +930,15 @@ enum SettingsAction {
         orchestrator_effort: Option<String>,
         #[arg(long)]
         worker_harness: Option<String>,
+        /// Default coding harness for Seat Agents (must be installed locally; 'auto' clears)
+        #[arg(long)]
+        seat_default_harness: Option<String>,
+        /// Default model ID for Seat Agents ('default' clears)
+        #[arg(long)]
+        seat_default_model: Option<String>,
+        /// Comma-separated allowlist of harnesses Seat Agents may use on this machine ('all' clears)
+        #[arg(long)]
+        seat_allowed_harnesses: Option<String>,
         #[arg(long)]
         animation: Option<String>,
         #[arg(long)]
@@ -16607,6 +16616,9 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     orchestrator_model,
                     orchestrator_effort,
                     worker_harness,
+                    seat_default_harness,
+                    seat_default_model,
+                    seat_allowed_harnesses,
                     animation,
                     default_bundle,
                     clear_default_bundle,
@@ -16654,6 +16666,39 @@ async fn async_main(cli: Cli, runtime_dir: PathBuf) -> Result<(), Box<dyn std::e
                     }
                     if let Some(wh) = worker_harness {
                         patch.insert("worker_harness_override".to_string(), json!(wh));
+                    }
+                    if let Some(sh) = seat_default_harness {
+                        let clean = sh.trim().to_ascii_lowercase();
+                        if clean.is_empty() || clean == "auto" || clean == "default" {
+                            patch.insert("seat_default_harness".to_string(), Value::Null);
+                        } else {
+                            patch.insert("seat_default_harness".to_string(), json!(clean));
+                        }
+                    }
+                    if let Some(sm) = seat_default_model {
+                        let clean = sm.trim();
+                        if clean.is_empty()
+                            || clean.eq_ignore_ascii_case("default")
+                            || clean.eq_ignore_ascii_case("auto")
+                        {
+                            patch.insert("seat_default_model".to_string(), Value::Null);
+                        } else {
+                            patch.insert("seat_default_model".to_string(), json!(clean));
+                        }
+                    }
+                    if let Some(sa) = seat_allowed_harnesses {
+                        let clean = sa.trim().to_ascii_lowercase();
+                        if clean.is_empty() || clean == "all" || clean == "any" {
+                            patch.insert("seat_allowed_harnesses".to_string(), Value::Null);
+                        } else {
+                            let list: Vec<String> = clean
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .collect();
+                            patch.insert("seat_allowed_harnesses".to_string(), json!(list));
+                        }
                     }
                     if let Some(a) = animation {
                         patch.insert("animation_mode".to_string(), json!(a));

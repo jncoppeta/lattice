@@ -502,6 +502,9 @@ pub struct PlatformData {
     pub orchestrator: Value,
     pub endpoints: Vec<Value>,
     pub harnesses: Vec<Value>,
+    pub seat_default_harness: Option<String>,
+    pub seat_default_model: Option<String>,
+    pub seat_allowed_harnesses: Vec<String>,
     pub system_info: Value,
     pub last_eval: Option<Value>,
 }
@@ -682,6 +685,7 @@ pub enum InputAction {
     RespondEscalation {
         record_id: String,
     },
+    SetSeatDefaultModel,
 }
 
 impl InputAction {
@@ -695,6 +699,7 @@ impl InputAction {
             Self::AddMemory => "add memory (title: content)",
             Self::StartBundleRun { .. } => "start bundle run (goal)",
             Self::RespondEscalation { .. } => "respond to escalation",
+            Self::SetSeatDefaultModel => "seat default model ('default' to clear)",
         }
     }
 }
@@ -5270,6 +5275,27 @@ async fn refresh_platform_tab(
             if let Ok(v) = control_rpc(client, "harness.list", json!({})).await {
                 app.platform.harnesses = v["harnesses"].as_array().cloned().unwrap_or_default();
             }
+            if let Ok(s) = control_rpc(client, "settings.get", json!({})).await {
+                app.platform.seat_default_harness = s["seat_default_harness"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(String::from);
+                app.platform.seat_default_model = s["seat_default_model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(String::from);
+                app.platform.seat_allowed_harnesses = s["seat_allowed_harnesses"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
         }
         PlatformTab::EvalsSystem => {
             if let Ok(v) = control_rpc(client, "system.info", json!({})).await {
@@ -5708,13 +5734,16 @@ async fn execute_platform_action(
                         match control_rpc(
                             client,
                             "settings.update",
-                            json!({ "worker_harness": h_name }),
+                            json!({
+                                "worker_harness_override": h_name,
+                                "seat_default_harness": h_name,
+                            }),
                         )
                         .await
                         {
                             Ok(_) => {
                                 app.show_toast(
-                                    format!("default worker harness -> {h_name}"),
+                                    format!("seat default harness -> {h_name}"),
                                     false,
                                     false,
                                 );
@@ -5722,6 +5751,55 @@ async fn execute_platform_action(
                             }
                             Err(e) => app.show_toast(format!("update failed: {e}"), false, true),
                         }
+                    }
+                    'a' => {
+                        let norm = h_name.to_ascii_lowercase();
+                        let mut next = app.platform.seat_allowed_harnesses.clone();
+                        if next.is_empty() {
+                            // Start allowlist with all currently installed harnesses except the toggled one
+                            for hp in &app.platform.harnesses {
+                                let nm = hp["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                                let pv = hp["provider"].as_str().unwrap_or(&nm);
+                                if !nm.is_empty()
+                                    && nm != norm
+                                    && (pv == "mock"
+                                        || lattice_adapters::find_harness_binary(pv).is_some())
+                                {
+                                    next.push(nm);
+                                }
+                            }
+                        } else if let Some(pos) = next.iter().position(|x| x == &norm) {
+                            next.remove(pos);
+                        } else {
+                            next.push(norm.clone());
+                        }
+                        let payload = if next.is_empty() {
+                            json!({ "seat_allowed_harnesses": Value::Null })
+                        } else {
+                            json!({ "seat_allowed_harnesses": next })
+                        };
+                        match control_rpc(client, "settings.update", payload).await {
+                            Ok(_) => {
+                                app.show_toast(
+                                    format!("updated allowed seat harnesses ({h_name})"),
+                                    false,
+                                    false,
+                                );
+                                refresh_platform_tab(tab, client, runtime_dir, app).await;
+                            }
+                            Err(e) => app.show_toast(format!("update failed: {e}"), false, true),
+                        }
+                    }
+                    'm' => {
+                        app.modal = ModalState::Input {
+                            action: InputAction::SetSeatDefaultModel,
+                            value: app
+                                .platform
+                                .seat_default_model
+                                .clone()
+                                .unwrap_or_default(),
+                            replace_on_type: true,
+                        };
                     }
                     _ => {}
                 }
@@ -6531,6 +6609,42 @@ async fn submit_input_action(
                 filtering: false,
             };
             refresh_platform_tab(PlatformTab::Approvals, client, runtime_dir, app).await;
+        }
+        InputAction::SetSeatDefaultModel => {
+            let clean = value.trim();
+            let model_val = if clean.is_empty()
+                || clean.eq_ignore_ascii_case("default")
+                || clean.eq_ignore_ascii_case("auto")
+            {
+                Value::Null
+            } else {
+                json!(clean)
+            };
+            match control_rpc(
+                client,
+                "settings.update",
+                json!({ "seat_default_model": model_val }),
+            )
+            .await
+            {
+                Ok(_) => app.show_toast(
+                    if clean.is_empty() {
+                        "seat default model cleared".to_string()
+                    } else {
+                        format!("seat default model -> {clean}")
+                    },
+                    false,
+                    false,
+                ),
+                Err(e) => app.show_toast(format!("update failed: {e}"), false, true),
+            }
+            app.modal = ModalState::PlatformHub {
+                tab: PlatformTab::ModelsHarnesses,
+                selected: 0,
+                filter: String::new(),
+                filtering: false,
+            };
+            refresh_platform_tab(PlatformTab::ModelsHarnesses, client, runtime_dir, app).await;
         }
     }
 }
