@@ -91,13 +91,23 @@
 
 	let agentsExpanded = $state(loadAgentsExpanded());
 
-	function toggleAgentsExpanded() {
-		agentsExpanded = !agentsExpanded;
+	function setAgentsExpanded(next: boolean) {
+		agentsExpanded = next;
+		if (agentsExpanded) {
+			lattice.refreshNonPushRemoteMachines();
+			void lattice.refreshAllRuntimeAgents({ force: true });
+		} else {
+			newAgentOpen = false;
+		}
 		try {
 			window.localStorage.setItem('lattice:agentsCardExpanded', agentsExpanded ? '1' : '0');
 		} catch {
 			/* ignore */
 		}
+	}
+
+	function toggleAgentsExpanded() {
+		setAgentsExpanded(!agentsExpanded);
 	}
 
 	let metricsOpen = $state(false);
@@ -192,11 +202,19 @@
 		return '○';
 	}
 
-	let idleAgentsCount = $derived(lattice.agents.filter((a) => a.state === 'idle' || a.state === 'done').length);
-	let blockedAgentsCount = $derived(lattice.agents.filter((a) => a.state === 'blocked' || a.state === 'error').length);
+	let workingOrderedAgentsCount = $derived(
+		orderedAgents.filter((a) => a.state === 'working').length
+	);
+	let idleAgentsCount = $derived(
+		orderedAgents.filter((a) => a.state === 'idle' || a.state === 'done' || a.state === 'active').length
+	);
+	let blockedAgentsCount = $derived(
+		orderedAgents.filter((a) => a.state === 'blocked' || a.state === 'error').length
+	);
 	let agentsSummaryText = $derived.by(() => {
+		if (orderedAgents.length === 0) return '0 running';
 		const parts: string[] = [];
-		if (lattice.workingAgentsCount > 0) parts.push(`${lattice.workingAgentsCount} working`);
+		if (workingOrderedAgentsCount > 0) parts.push(`${workingOrderedAgentsCount} working`);
 		if (blockedAgentsCount > 0) parts.push(`${blockedAgentsCount} attention`);
 		if (idleAgentsCount > 0 || parts.length === 0) parts.push(`${idleAgentsCount} idle`);
 		return parts.join(' · ');
@@ -308,6 +326,10 @@
 		paneId: string,
 		target: string
 	) {
+		if (e.target instanceof Element && e.target.closest('[data-sidebar-action]')) {
+			e.preventDefault();
+			return;
+		}
 		const payload = { kind: 'pane' as const, computerId, workspaceId: wsId, tabId, paneId, target };
 		lattice.draggingItem = payload;
 		if (e.dataTransfer) {
@@ -641,7 +663,7 @@
 								}}
 								data-ws-new-tab={ws.id}
 								class="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-dim transition-opacity hover:bg-hover hover:text-ink sm:h-4 sm:w-4 sm:opacity-0 sm:group-hover:opacity-100 {isWsActive
-									? 'sm:opacity-70'
+									? 'sm:opacity-100'
 									: ''}"
 								title="New shell tab in {ws.name}"
 								aria-label="New shell tab in {ws.name}"
@@ -830,7 +852,7 @@
 															: pane.model === 'Terminal'
 																? 'shell'
 																: pane.model}
-													<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+													<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 													<div
 														role="group"
 														draggable={!lattice.isMobile}
@@ -962,6 +984,10 @@
 
 														<button
 															type="button"
+															draggable={false}
+															onpointerdown={(e) => e.stopPropagation()}
+															onmousedown={(e) => e.stopPropagation()}
+															ondragstart={(e) => e.preventDefault()}
 															data-sidebar-action
 															data-sidebar-pane-menu={pane.id}
 															data-menu-toggle-id="sidebar-pane:{pane.id}"
@@ -1020,22 +1046,25 @@
 					onclick={toggleAgentsExpanded}
 					data-agents-card-toggle
 					aria-expanded={agentsExpanded || newAgentOpen}
-					class="flex min-w-0 flex-1 items-center gap-2 text-left"
-					title="Toggle agents list"
+					class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+					title={agentsExpanded ? 'Collapse agents tray' : 'Expand agents tray'}
 				>
-					{#if lattice.workingAgentsCount > 0}
-						<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
+					{#if agentsExpanded}
+						<ChevronDown class="h-3.5 w-3.5 shrink-0 text-ink-muted" data-agents-tray-chevron="open" />
 					{:else}
-						<span data-activity-dot class="h-2 w-2 shrink-0 rounded-full border border-ink-dim/80" aria-hidden="true"></span>
+						<ChevronRight class="h-3.5 w-3.5 shrink-0 text-ink-muted" data-agents-tray-chevron="closed" />
 					{/if}
 					<span class="text-[12.5px] font-medium text-ink">Agents</span>
+					{#if workingOrderedAgentsCount > 0}
+						<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink-muted" aria-hidden="true" />
+					{/if}
 					<span class="truncate font-mono text-[11px] text-ink-dim">{agentsSummaryText}</span>
 				</button>
 				<button
 					type="button"
 					onclick={() => {
 						newAgentOpen = !newAgentOpen;
-						if (newAgentOpen && !agentsExpanded) agentsExpanded = true;
+						if (newAgentOpen && !agentsExpanded) setAgentsExpanded(true);
 					}}
 					class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-hover hover:text-ink"
 					title="Spawn agent"
@@ -1085,71 +1114,91 @@
 					class="flex max-h-56 flex-col gap-0.5 overflow-y-auto border-t border-border-subtle/70 p-1.5"
 					data-agents-order={latticeSettings.data.agentOrder}
 				>
-					{#each orderedAgents as agent (agent.id)}
-						{@const targetCode = lattice.getAgentTargetCode(agent)}
-						{@const isFocused =
-							!lattice.traceModalOpen &&
-							agent.workspaceId === lattice.activeWorkspace.id &&
-							agent.tabId === lattice.activeTab.id &&
-							agent.paneId === lattice.activePane.id}
-						<button
-							type="button"
-							data-agent-row={agent.paneId}
-							data-agent-state={agent.state}
-							title="{agent.state} · {targetCode} · right-click to manage"
-							onpointerdown={(e) => {
-								if (e.button !== 0 || e.pointerType === 'touch') return;
-								if (lattice.traceModalOpen) lattice.closeTraceModal();
-								lattice.focusAgent(agent);
-							}}
-							onclick={() => {
-								if (lattice.traceModalOpen) lattice.closeTraceModal();
-								lattice.focusAgent(agent);
-								closeDrawerOnMobile();
-							}}
-							oncontextmenu={(e) => openAgentMenu(e, agent)}
-							class="group flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors {isFocused
-								? 'bg-elevated text-ink'
-								: 'text-ink-muted hover:bg-hover hover:text-ink'}"
-						>
-							<div class="flex min-w-0 items-center gap-2">
-								{#if agent.state === 'working'}
-									<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
-								{:else if agent.state === 'blocked'}
-									<CircleDot class="h-3 w-3 shrink-0 text-status-warn" />
-								{:else if agent.state === 'error'}
-									<CircleDot class="h-3 w-3 shrink-0 text-status-err" />
-								{:else if agent.state === 'done'}
-									<CircleDot class="h-3 w-3 shrink-0 text-status-ok" />
-								{:else if agent.state === 'active'}
-									<CircleDot class="h-3 w-3 shrink-0 text-ink-muted" />
-								{:else}
-									<Circle class="h-2.5 w-2.5 shrink-0 text-ink-dim" />
-								{/if}
-								<span class="truncate text-[12px]">{agent.name}</span>
-							</div>
+					{#if orderedAgents.length === 0}
+						<p class="px-2 py-2 text-[11px] text-ink-dim" data-agents-empty>
+							No agents running
+						</p>
+					{:else}
+						{#each orderedAgents as agent (agent.id)}
+							{@const targetCode = lattice.getAgentTargetCode(agent)}
+							{@const agentHost = hasMultipleHosts ? lattice.computerById(agent.computerId) : null}
+							{@const isSeatOrOrch = agent.source === 'orchestrator' || agent.source === 'seat'}
+							{@const isFocused = isSeatOrOrch
+								? lattice.attachedSeatAgent?.id === agent.id
+								: !lattice.traceModalOpen &&
+									!lattice.attachedSeatAgent &&
+									agent.workspaceId === lattice.activeWorkspace.id &&
+									agent.tabId === lattice.activeTab.id &&
+									agent.paneId === lattice.activePane.id}
+							<button
+								type="button"
+								data-agent-row={agent.paneId}
+								data-agent-source={agent.source}
+								data-agent-state={agent.state}
+								title={isSeatOrOrch
+									? `${agent.name} (${agent.source}) · ${agent.model} · click to attach live TUI`
+									: `${agent.state} · ${targetCode} · right-click to manage`}
+								onclick={() => {
+									if (lattice.traceModalOpen) lattice.closeTraceModal();
+									lattice.focusAgent(agent);
+									closeDrawerOnMobile();
+								}}
+								oncontextmenu={(e) => {
+									openAgentMenu(e, agent);
+								}}
+								class="group flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors {isFocused
+									? 'bg-elevated text-ink'
+									: 'text-ink-muted hover:bg-hover hover:text-ink'}"
+							>
+								<div class="flex min-w-0 items-center gap-1.5">
+									{#if agent.state === 'working'}
+										<Loader2 class="h-3 w-3 shrink-0 animate-spin text-ink" />
+									{:else if agent.state === 'blocked'}
+										<CircleDot class="h-3 w-3 shrink-0 text-status-warn" />
+									{:else if agent.state === 'error'}
+										<CircleDot class="h-3 w-3 shrink-0 text-status-err" />
+									{:else if agent.state === 'done'}
+										<CircleDot class="h-3 w-3 shrink-0 text-status-ok" />
+									{:else if agent.state === 'active'}
+										<CircleDot class="h-3 w-3 shrink-0 text-ink-muted" />
+									{:else}
+										<Circle class="h-2.5 w-2.5 shrink-0 text-ink-dim" />
+									{/if}
+									<span class="truncate text-[12px]">{agent.name}</span>
+									{#if isSeatOrOrch}
+										<span class="shrink-0 rounded border border-border-subtle bg-panel px-1 py-0 font-mono text-[9px] leading-tight text-ink-dim">
+											{agent.source === 'orchestrator' ? 'orch' : 'seat'}
+										</span>
+									{/if}
+									{#if agentHost && !agentHost.isLocal}
+										<span class="hidden max-w-[60px] shrink-0 truncate font-mono text-[9px] text-ink-dim sm:inline">
+											{agentHost.name || agentHost.label}
+										</span>
+									{/if}
+								</div>
 
-							<div class="flex shrink-0 items-center gap-1.5 group-hover:hidden">
-								<span
-									class="font-mono text-[10px] {agent.state === 'working'
-										? 'text-ink-muted'
-										: agent.state === 'blocked'
-											? 'text-status-warn'
-											: agent.state === 'error'
-												? 'text-status-err'
-												: agent.state === 'done'
-													? 'text-status-ok'
-													: 'text-ink-dim'}"
-								>
-									{agent.state}
+								<div class="flex shrink-0 items-center gap-1.5 group-hover:hidden">
+									<span
+										class="font-mono text-[10px] {agent.state === 'working'
+											? 'text-ink-muted'
+											: agent.state === 'blocked'
+												? 'text-status-warn'
+												: agent.state === 'error'
+													? 'text-status-err'
+													: agent.state === 'done'
+														? 'text-status-ok'
+														: 'text-ink-dim'}"
+									>
+										{agent.state}
+									</span>
+									<HarnessIcon harness={agent.harness} class="h-3 w-3 text-ink-dim" />
+								</div>
+								<span class="hidden shrink-0 font-mono text-[10px] text-ink group-hover:inline">
+									{isSeatOrOrch ? 'attach' : targetCode}
 								</span>
-								<HarnessIcon harness={agent.harness} class="h-3 w-3 text-ink-dim" />
-							</div>
-							<span class="hidden shrink-0 font-mono text-[10px] text-ink group-hover:inline">
-								{targetCode}
-							</span>
-						</button>
-					{/each}
+							</button>
+						{/each}
+					{/if}
 				</div>
 			{/if}
 		</section>
@@ -1188,7 +1237,7 @@
 							data-computer-status={st}
 							class="group flex items-center justify-between gap-1 rounded px-2 py-1.5 text-xs transition-colors {isCurrent
 								? 'bg-elevated text-ink'
-								: 'text-ink-muted hover:bg-hover hover:text-ink'} {st === 'offline' ? 'opacity-55' : ''}"
+								: 'text-ink-muted hover:bg-hover hover:text-ink'} {st === 'offline' ? 'text-ink-dim' : ''}"
 						>
 							<button
 								type="button"
@@ -1280,7 +1329,7 @@
 								aria-hidden="true"
 							></span>
 						{/if}
-						<span class="truncate font-medium text-ink opacity-75">{comp.label}</span>
+						<span class="truncate font-medium text-ink-muted">{comp.label}</span>
 						<span class="shrink-0 font-mono text-[10px] text-ink-dim">
 							{hiddenWs ? 'hidden' : st === 'reconnecting' ? 'reconnecting' : 'offline'}
 						</span>

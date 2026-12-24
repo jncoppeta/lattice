@@ -78,7 +78,8 @@
 		layerActive = true,
 		focused,
 		canClose = true,
-		isTopLeft = undefined
+		isTopLeft = undefined,
+		hasMobilePaneStrip = false
 	}: {
 		pane: Pane;
 		ws?: WorkspaceItem;
@@ -87,6 +88,7 @@
 		focused: boolean;
 		canClose?: boolean;
 		isTopLeft?: boolean;
+		hasMobilePaneStrip?: boolean;
 	} = $props();
 
 	let ownerWs = $derived(ws ?? lattice.activeWorkspace);
@@ -129,21 +131,34 @@
 	});
 
 	function trackPaneHeaderWidth(el: HTMLElement) {
+		let rafId = 0;
 		const update = () => {
 			const w = el.clientWidth;
 			if (w > 0 && Math.abs(w - paneWidth) >= 2) {
 				paneWidth = w;
 			}
 		};
+		const schedule = () => {
+			if (rafId) return;
+			rafId = requestAnimationFrame(() => {
+				rafId = 0;
+				update();
+			});
+		};
 		update();
 		if (typeof ResizeObserver === 'undefined') return;
-		const ro = new ResizeObserver(update);
+		const ro = new ResizeObserver(schedule);
 		ro.observe(el);
-		return () => ro.disconnect();
+		return () => {
+			if (rafId) cancelAnimationFrame(rafId);
+			ro.disconnect();
+		};
 	}
 
-	/** Compact header tier: collapse inline tool icons into burger menu so title & actions NEVER collide in heavy splits */
-	let compactHeader = $derived(!lattice.isMobile && paneWidth < 360);
+	/** Compact header tier: collapse secondary inline tools into burger menu so title & actions NEVER collide on narrow mobile or heavy desktop splits */
+	let compactHeader = $derived(
+		(lattice.isMobile && paneWidth > 0 && paneWidth < 430) || (!lattice.isMobile && paneWidth < 360)
+	);
 	let ultraCompactHeader = $derived(!lattice.isMobile && paneWidth < 210);
 
 	function toggleDagOverlay() {
@@ -258,6 +273,15 @@
 	}
 
 	function handlePaneDragStart(e: DragEvent) {
+		// In WebKit/Safari, a draggable ancestor can swallow clicks on child buttons.
+		// Never initiate a pane drag from an interactive control.
+		if (
+			e.target instanceof Element &&
+			e.target.closest('button, a, input, select, textarea, [data-pane-header-actions]')
+		) {
+			e.preventDefault();
+			return;
+		}
 		const payload = {
 			kind: 'pane' as const,
 			workspaceId: ownerWs.id,
@@ -341,20 +365,22 @@
 			: ''}"
 >
 	<!-- Quiet borderless pane header (h-11 matches Sidebar brand header for exact Δy = 0 toggle pathing) -->
+	<!-- Only the left title/grip handle is draggable so Safari/WebKit never swallows clicks on header buttons. -->
 	<div
 		{@attach trackPaneHeaderWidth}
 		role="presentation"
-		draggable="true"
-		ondragstart={handlePaneDragStart}
-		ondragend={handlePaneDragEnd}
 		oncontextmenu={handlePaneHeaderMenu}
 		data-pane-compact={compactHeader ? 'true' : undefined}
-		class="lattice-pane-header group relative z-10 flex h-11 shrink-0 cursor-grab items-center justify-between gap-1.5 overflow-hidden bg-canvas active:cursor-grabbing {ultraCompactHeader
+		class="lattice-pane-header group relative z-10 flex {hasMobilePaneStrip
+			? 'h-9'
+			: 'h-11'} shrink-0 items-center justify-between gap-1.5 overflow-hidden bg-canvas {ultraCompactHeader
 			? 'pr-1.5'
 			: compactHeader
 				? 'pr-2'
 				: 'pr-2.5 sm:pr-4'} {lattice.isMobile
-			? 'pl-[44px]'
+			? hasMobilePaneStrip
+				? 'pl-3'
+				: 'pl-[44px]'
 			: !lattice.sidebarOpen && (isTopLeft ?? paneIdx <= 0)
 				? 'pl-[48px]'
 				: ultraCompactHeader
@@ -365,11 +391,16 @@
 		data-pane-header
 	>
 		<div
-			class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden {ultraCompactHeader ? 'text-[11px]' : 'text-xs sm:gap-2'}"
+			role="presentation"
+			draggable={!lattice.isMobile}
+			ondragstart={handlePaneDragStart}
+			ondragend={handlePaneDragEnd}
+			data-pane-drag-handle
+			class="flex min-w-0 flex-1 cursor-grab items-center gap-1.5 overflow-hidden active:cursor-grabbing {ultraCompactHeader ? 'text-[11px]' : 'text-xs sm:gap-2'}"
 			title="{ownerWs.name} / {pane.name || ownerTab.title} ({paneTarget}) · drag to move, right-click to split or manage"
 		>
 			{#if !compactHeader}
-				<GripVertical class="hidden h-3 w-3 shrink-0 text-ink-dim/60 group-hover:text-ink-muted sm:inline" />
+				<GripVertical class="hidden h-3 w-3 shrink-0 text-ink-dim group-hover:text-ink-muted sm:inline" />
 			{/if}
 			{#if lattice.hasMultipleConnectedMachines && ownerHost && !ultraCompactHeader}
 				<span
@@ -415,7 +446,12 @@
 			{/if}
 		</div>
 
-		<div class="flex shrink-0 items-center gap-1 sm:gap-1.5">
+		<div
+			class="flex shrink-0 items-center gap-1 sm:gap-1.5"
+			data-pane-header-actions
+			draggable={false}
+			onpointerdown={(e) => e.stopPropagation()}
+		>
 			{#if !lattice.sidebarOpen && lattice.viewers.length > 0 && ((isTopLeft ?? paneIdx <= 0) || lattice.isMobile)}
 				<button
 					type="button"
@@ -463,7 +499,7 @@
 					<Plus class="h-4 w-4 shrink-0" />
 				</button>
 			{/if}
-			{#if lattice.isMobile && isNarrowSplit}
+			{#if lattice.isMobile && isNarrowSplit && !hasMobilePaneStrip && !isZoomedHere}
 				<button
 					type="button"
 					onclick={(e) => {
@@ -741,9 +777,12 @@
 			{#if canClose && !lattice.isMobile}
 				<button
 					type="button"
+					draggable={false}
+					onpointerdown={(e) => e.stopPropagation()}
+					onmousedown={(e) => e.stopPropagation()}
+					ondragstart={(e) => e.preventDefault()}
 					onclick={(e) => {
 						e.stopPropagation();
-						if (e.detail > 1) return;
 						void lattice.closePane(pane.id);
 					}}
 					data-pane-close-btn
@@ -810,16 +849,46 @@
 					data-pane-dag-full
 					data-pane-dag-mobile-full={lattice.isMobile ? '' : undefined}
 				>
-					<PaneDagView
-						seatId={pane.id}
-						paneLabel={pane.name || ownerTab.title}
-						onClose={() => {
-							dagOpen = false;
-							if (!lattice.isMobile) {
-								requestAnimationFrame(() => terminalApi?.focus());
-							}
-						}}
-					/>
+					<svelte:boundary>
+						<PaneDagView
+							seatId={pane.id}
+							paneLabel={pane.name || ownerTab.title}
+							onClose={() => {
+								dagOpen = false;
+								if (!lattice.isMobile) {
+									requestAnimationFrame(() => terminalApi?.focus());
+								}
+							}}
+						/>
+						{#snippet failed(err, reset)}
+							<div class="grid flex-1 place-items-center p-6 text-xs">
+								<div class="flex max-w-sm flex-col gap-3 rounded-lg border border-border-strong bg-panel p-4">
+									<p class="font-medium text-status-err">DAG viewer interrupted</p>
+									<p class="font-mono text-[11px] text-ink-dim break-words">
+										{err instanceof Error ? err.message : String(err)}
+									</p>
+									<div class="flex items-center justify-end gap-2">
+										<button
+											type="button"
+											onclick={() => {
+												dagOpen = false;
+											}}
+											class="rounded border border-border-subtle px-2.5 py-1 text-[11px] text-ink-muted hover:text-ink"
+										>
+											Close
+										</button>
+										<button
+											type="button"
+											onclick={reset}
+											class="rounded border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-hover"
+										>
+											Retry
+										</button>
+									</div>
+								</div>
+							</div>
+						{/snippet}
+					</svelte:boundary>
 				</div>
 			{/if}
 

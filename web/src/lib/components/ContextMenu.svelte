@@ -4,6 +4,7 @@
 
 	let menuEl: HTMLDivElement | null = null;
 	let pos = $state({ x: 0, y: 0 });
+	let pressingMenuItem = false;
 
 	function clampMenu(el: HTMLDivElement) {
 		menuEl = el;
@@ -25,7 +26,14 @@
 	function handleWindowPointerDown(e: PointerEvent) {
 		const menu = lattice.contextMenu;
 		if (!menu) return;
-		if (menuEl && e.target instanceof Node && menuEl.contains(e.target)) return;
+		if (menuEl && e.target instanceof Node && menuEl.contains(e.target)) {
+			// Guard against Safari/WebKit firing window blur before button click completes.
+			pressingMenuItem = true;
+			setTimeout(() => {
+				pressingMenuItem = false;
+			}, 400);
+			return;
+		}
 		// Let the toggle button that opened this menu cleanly close it on click (prevents close-then-reopen flicker)
 		if (menu.sourceId && e.target instanceof Element) {
 			const toggleBtn = e.target.closest('[data-menu-toggle-id]');
@@ -34,7 +42,13 @@
 		lattice.closeContextMenu();
 	}
 
+	function handleWindowBlur() {
+		if (pressingMenuItem) return;
+		lattice.closeContextMenu();
+	}
+
 	function handleItemClick(item: ContextMenuItem) {
+		pressingMenuItem = false;
 		if (item.disabled || !item.onSelect) return;
 		const fn = item.onSelect;
 		lattice.closeContextMenu();
@@ -44,7 +58,7 @@
 
 <svelte:window
 	onpointerdown={handleWindowPointerDown}
-	onblur={() => lattice.closeContextMenu()}
+	onblur={handleWindowBlur}
 	onresize={() => lattice.closeContextMenu()}
 />
 
@@ -84,9 +98,9 @@
 					role="menuitem"
 					disabled={item.disabled}
 					onclick={() => handleItemClick(item)}
-					class="flex w-full items-center justify-between gap-3 rounded px-2.5 py-1.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 {item.danger
-						? 'text-status-err hover:bg-status-err/15'
-						: 'text-ink hover:bg-hover'}"
+					class="flex w-full items-center justify-between gap-3 rounded px-2.5 py-1.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:text-ink-dim {item.danger
+						? 'text-status-err enabled:hover:bg-status-err/15'
+						: 'text-ink enabled:hover:bg-hover'}"
 				>
 					<span class="truncate">{item.label}</span>
 					{#if item.shortcut}
