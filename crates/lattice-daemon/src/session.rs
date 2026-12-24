@@ -630,6 +630,15 @@ fn auto_wire_harness_spawn(
             }
         }
         "opencode" => {
+            // Isolate every launched OpenCode pane onto its own private ephemeral server/port
+            // so closing a pane cleanly terminates that instance and never leaks tabs into a
+            // shared `opencode serve --service` background server.
+            let has_server_mode = args.iter().any(|a| {
+                a == "--standalone" || a == "--server" || a.starts_with("--server=")
+            });
+            if !has_server_mode {
+                args.insert(0, "--standalone".to_string());
+            }
             if !env.contains_key("OPENCODE_CONFIG_CONTENT")
                 && std::env::var_os("OPENCODE_CONFIG_CONTENT").is_none()
             {

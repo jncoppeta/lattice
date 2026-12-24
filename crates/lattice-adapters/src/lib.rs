@@ -1728,6 +1728,12 @@ pub fn build_interactive_pty_command(
         }
         "opencode" => {
             collect_endpoint_env_for_provider(resolved, &mut env_set, &mut env_remove);
+            let has_server_mode = safe_extra_args.iter().any(|a| {
+                a == "--standalone" || a == "--server" || a.starts_with("--server=")
+            });
+            if !has_server_mode {
+                args.push("--standalone".to_string());
+            }
             if is_orchestrator {
                 args.push("--auto".to_string());
             }
@@ -2735,6 +2741,7 @@ async fn run_opencode(
     let opencode_bin = resolve_harness_program_path("opencode");
     let mut oc_args: Vec<std::ffi::OsString> = vec![
         "run".into(),
+        "--standalone".into(),
         "--auto".into(),
         "--archived".into(),
         "--format".into(),
@@ -2833,7 +2840,7 @@ async fn run_opencode(
             &inv.seat_id,
             lattice_pty::LiveSeatAttachSpec {
                 program: opencode_bin.to_string_lossy().to_string(),
-                args: vec!["--session".to_string(), sid.clone()],
+                args: vec!["--standalone".to_string(), "--session".to_string(), sid.clone()],
                 cwd: inv.cwd.clone(),
                 env: attach_env,
             },
@@ -2871,7 +2878,7 @@ async fn run_opencode(
                 &inv.seat_id,
                 lattice_pty::LiveSeatAttachSpec {
                     program: opencode_bin.to_string_lossy().to_string(),
-                    args: vec!["--session".to_string(), sid.clone()],
+                    args: vec!["--standalone".to_string(), "--session".to_string(), sid.clone()],
                     cwd: inv.cwd.clone(),
                     env: attach_env,
                 },
