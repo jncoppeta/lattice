@@ -993,6 +993,7 @@ pub struct TuiApp {
     // Live PTY screens & scroll states keyed by composite `pane_key(machine_id, seat_id)`
     pub pty_snapshots: HashMap<String, ScreenSnapshot>,
     pub pty_alive: HashMap<String, bool>,
+    pub pty_cursor_visible: HashMap<String, bool>,
     pub pty_daemon_sizes: HashMap<String, (u16, u16)>,
     pub pane_scroll_offsets: HashMap<String, usize>,
 
@@ -1104,6 +1105,7 @@ impl Default for TuiApp {
             agents_collapsed: false,
             pty_snapshots: HashMap::new(),
             pty_alive: HashMap::new(),
+            pty_cursor_visible: HashMap::new(),
             pty_daemon_sizes: HashMap::new(),
             pane_scroll_offsets: HashMap::new(),
             agents_by_seat: HashMap::new(),
@@ -1505,6 +1507,7 @@ impl TuiApp {
         choices
     }
 
+    #[allow(dead_code)]
     pub fn launch_agent_choices(&self) -> Vec<(String, bool)> {
         if let ModalState::LaunchAgent { ref machine_id, .. } = self.modal {
             return self.launch_agent_choices_for(machine_id);
@@ -2080,6 +2083,7 @@ impl TuiApp {
             .insert(pk.clone(), now + Duration::from_secs(3));
         self.pty_snapshots.remove(&pk);
         self.pty_alive.remove(&pk);
+        self.pty_cursor_visible.remove(&pk);
         self.pane_scroll_offsets.remove(&pk);
         self.agents_by_seat.remove(&pk);
         self.agent_lifecycle.remove(&pk);
@@ -2280,6 +2284,10 @@ pub enum PtyInbound {
         seat_id: String, // composite pane_key
         cols: u16,
         rows: u16,
+    },
+    CursorVisible {
+        seat_id: String, // composite pane_key
+        visible: bool,
     },
     Status {
         seat_id: String, // composite pane_key
@@ -2541,6 +2549,10 @@ fn draw_synchronized(
     app: &mut TuiApp,
 ) -> io::Result<()> {
     let _ = terminal.backend_mut().write_all(b"\x1b[?2026h");
+    // Always hide the hardware cursor before painting dirty cells so ratatui's cursor moves
+    // never flash or bounce across streaming agent output; ratatui re-shows it atomically
+    // at the end of `draw()` ONLY when `f.set_cursor_position(...)` is called.
+    let _ = terminal.hide_cursor();
     sync_terminal_bg_if_changed(terminal.backend_mut(), app);
     update_window_title_buffered(terminal.backend_mut(), app);
     for seq in app.pending_osc52.drain(..) {
@@ -3054,15 +3066,21 @@ async fn run_event_loop(
                     app.toast = None;
                     dirty = true;
                 }
-                // Auto-recover PTY connections if the daemon restarted while TUI stayed open
+                // Auto-recover PTY connections if the daemon restarted or hot-reloaded while TUI stayed open
                 pty_watchdog_ticks = pty_watchdog_ticks.wrapping_add(1);
-                if pty_watchdog_ticks.is_multiple_of(3) {
+                if pty_watchdog_ticks.is_multiple_of(2) {
                     let needs_reconnect = app.pane_hitboxes.iter().any(|ph| {
                         pty_pool
                             .get(&ph.pane_key)
                             .is_none_or(|c| c.abort.is_finished())
                     });
                     if needs_reconnect {
+                        if let Ok(tok) = fs::read_to_string(runtime_dir.join("control.token")) {
+                            let trimmed = tok.trim();
+                            if !trimmed.is_empty() {
+                                app.cached_control_token = Some(trimmed.to_string());
+                            }
+                        }
                         sync_pty_pool(runtime_dir, app, pty_tx, pty_pool);
                         dirty = true;
                     }
@@ -4648,7 +4666,43 @@ async fn handle_modal_key(
                     }
                     app.modal = ModalState::Settings { tab, selected };
                 }
-                KeyCode::Enter => match tab {
+                KeyCode::PageUp => {
+                    selected = selected.saturating_sub(8);
+                    if tab == SettingsTab::Theme
+                        && let Some(t) = THEMES.get(selected)
+                    {
+                        app.apply_theme_preview(t.id);
+                    }
+                    app.modal = ModalState::Settings { tab, selected };
+                }
+                KeyCode::PageDown => {
+                    selected = (selected + 8).min(max_len.saturating_sub(1));
+                    if tab == SettingsTab::Theme
+                        && let Some(t) = THEMES.get(selected)
+                    {
+                        app.apply_theme_preview(t.id);
+                    }
+                    app.modal = ModalState::Settings { tab, selected };
+                }
+                KeyCode::Home => {
+                    selected = 0;
+                    if tab == SettingsTab::Theme
+                        && let Some(t) = THEMES.get(selected)
+                    {
+                        app.apply_theme_preview(t.id);
+                    }
+                    app.modal = ModalState::Settings { tab, selected };
+                }
+                KeyCode::End => {
+                    selected = max_len.saturating_sub(1);
+                    if tab == SettingsTab::Theme
+                        && let Some(t) = THEMES.get(selected)
+                    {
+                        app.apply_theme_preview(t.id);
+                    }
+                    app.modal = ModalState::Settings { tab, selected };
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => match tab {
                     SettingsTab::Theme => {
                         if let Some(t) = THEMES.get(selected) {
                             app.config.theme = t.id.to_string();
@@ -6974,7 +7028,69 @@ async fn handle_mouse(
             }
             return out;
         }
+        let settings_int_len = app.detected_integrations.len().max(1);
+        let launch_max_len = if let ModalState::LaunchAgent { ref machine_id, .. } = app.modal {
+            app.launch_agent_choices_for(machine_id).len().max(1)
+        } else {
+            1
+        };
+        let machines_len = app.machines.len();
+        let mut preview_theme_id: Option<&'static str> = None;
         match (&mut app.modal, me.kind) {
+            (ModalState::Settings { tab, selected }, MouseEventKind::ScrollDown) => {
+                let max_len = match *tab {
+                    SettingsTab::Theme => THEMES.len(),
+                    SettingsTab::Indicators => 2,
+                    SettingsTab::Sound => 2,
+                    SettingsTab::Toasts => 4,
+                    SettingsTab::Integrations => settings_int_len,
+                    SettingsTab::Behavior => 4,
+                };
+                if *selected + 1 < max_len {
+                    *selected += 1;
+                    if *tab == SettingsTab::Theme
+                        && let Some(t) = THEMES.get(*selected)
+                    {
+                        preview_theme_id = Some(t.id);
+                    }
+                    out.redraw = true;
+                }
+            }
+            (ModalState::Settings { tab, selected }, MouseEventKind::ScrollUp) => {
+                if *selected > 0 {
+                    *selected -= 1;
+                    if *tab == SettingsTab::Theme
+                        && let Some(t) = THEMES.get(*selected)
+                    {
+                        preview_theme_id = Some(t.id);
+                    }
+                    out.redraw = true;
+                }
+            }
+            (ModalState::LaunchAgent { selected, .. }, MouseEventKind::ScrollDown) => {
+                if *selected + 1 < launch_max_len {
+                    *selected += 1;
+                    out.redraw = true;
+                }
+            }
+            (ModalState::LaunchAgent { selected, .. }, MouseEventKind::ScrollUp) => {
+                if *selected > 0 {
+                    *selected -= 1;
+                    out.redraw = true;
+                }
+            }
+            (ModalState::Machines { selected }, MouseEventKind::ScrollDown) => {
+                if *selected + 1 < machines_len {
+                    *selected += 1;
+                    out.redraw = true;
+                }
+            }
+            (ModalState::Machines { selected }, MouseEventKind::ScrollUp) => {
+                if *selected > 0 {
+                    *selected -= 1;
+                    out.redraw = true;
+                }
+            }
             (ModalState::Keybinds { scroll, .. }, MouseEventKind::ScrollDown) => {
                 *scroll = scroll.saturating_add(3);
                 out.redraw = true;
@@ -6992,6 +7108,12 @@ async fn handle_mouse(
                 out.redraw = true;
             }
             _ => {}
+        }
+        if let Some(tid) = preview_theme_id {
+            if app.saved_theme_before_settings.is_none() {
+                app.saved_theme_before_settings = Some(app.config.theme.clone());
+            }
+            app.apply_theme_preview(tid);
         }
         return out;
     }
@@ -8329,8 +8451,10 @@ fn spawn_single_pty_conn(
         let mut seeded_init = false;
         let mut sent_initial_snap = false;
         let mut last_cursor: (u16, u16) = (u16::MAX, u16::MAX);
+        let mut last_cursor_vis: Option<bool> = None;
         let mut last_scroll_off: usize = 0;
         let mut dirty = false;
+        let mut dirty_since = Instant::now();
         let mut last_emit = Instant::now() - Duration::from_millis(50);
         let mut sync_active = false;
         let mut sync_started_at = Instant::now();
@@ -8366,11 +8490,25 @@ fn spawn_single_pty_conn(
         let emit_emu_update = |emu: &mut AlacrittyEmulator,
                                sent_snap: &mut bool,
                                prev_cursor: &mut (u16, u16),
+                               prev_cursor_vis: &mut Option<bool>,
                                prev_scroll: &mut usize,
                                dims: (u16, u16),
                                tx: &mpsc::UnboundedSender<PtyInbound>,
                                k: &str|
          -> bool {
+            let vis = emu.cursor_visible();
+            if *prev_cursor_vis != Some(vis) {
+                *prev_cursor_vis = Some(vis);
+                if tx
+                    .send(PtyInbound::CursorVisible {
+                        seat_id: k.to_string(),
+                        visible: vis,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
             let scroll_offset = emu.display_offset();
             if !*sent_snap || scroll_offset != *prev_scroll {
                 let snap = emu.snapshot();
@@ -8410,7 +8548,7 @@ fn spawn_single_pty_conn(
                 if sync_active {
                     Duration::from_millis(16)
                 } else {
-                    Duration::from_millis(8)
+                    Duration::from_millis(4)
                 }
             } else {
                 Duration::from_secs(30)
@@ -8490,6 +8628,7 @@ fn spawn_single_pty_conn(
                                         &mut emu,
                                         &mut sent_initial_snap,
                                         &mut last_cursor,
+                                        &mut last_cursor_vis,
                                         &mut last_scroll_off,
                                         cur_size,
                                         &out_tx,
@@ -8511,19 +8650,32 @@ fn spawn_single_pty_conn(
                             }
                             PtyFrameType::PtyOutput => {
                                 if !f.payload.is_empty() {
+                                    let was_sync = sync_active;
                                     scan_sync(&f.payload, &mut sync_active, &mut sync_started_at, &mut sync_tail);
                                     emu.feed(&f.payload);
                                     let _ = emu.take_pty_replies();
-                                    dirty = true;
+                                    if !dirty {
+                                        dirty = true;
+                                        dirty_since = Instant::now();
+                                    }
                                     let hold = sync_active
                                         && sync_started_at.elapsed() < Duration::from_millis(180);
-                                    if !hold && last_emit.elapsed() >= Duration::from_millis(16) {
+                                    let sync_just_ended = was_sync && !sync_active;
+                                    // Coalesce multi-chunk Ink/agy/codex redraws for ~4ms (via `flush_sleep`)
+                                    // so partial mid-redraw frames & cursor jumps never tear, while flushing
+                                    // immediately once DEC 2026 sync ends or the burst spans >=12ms.
+                                    if !hold
+                                        && (sync_just_ended
+                                            || (dirty_since.elapsed() >= Duration::from_millis(12)
+                                                && last_emit.elapsed() >= Duration::from_millis(16)))
+                                    {
                                         dirty = false;
                                         last_emit = Instant::now();
                                         if !emit_emu_update(
                                             &mut emu,
                                             &mut sent_initial_snap,
                                             &mut last_cursor,
+                                            &mut last_cursor_vis,
                                             &mut last_scroll_off,
                                             cur_size,
                                             &out_tx,
@@ -8560,6 +8712,7 @@ fn spawn_single_pty_conn(
                                         &mut emu,
                                         &mut sent_initial_snap,
                                         &mut last_cursor,
+                                        &mut last_cursor_vis,
                                         &mut last_scroll_off,
                                         cur_size,
                                         &out_tx,
@@ -8585,6 +8738,7 @@ fn spawn_single_pty_conn(
                                     &mut emu,
                                     &mut sent_initial_snap,
                                     &mut last_cursor,
+                                    &mut last_cursor_vis,
                                     &mut last_scroll_off,
                                     cur_size,
                                     &out_tx,
@@ -8672,6 +8826,7 @@ fn spawn_single_pty_conn(
                                         &mut emu,
                                         &mut sent_initial_snap,
                                         &mut last_cursor,
+                                        &mut last_cursor_vis,
                                         &mut last_scroll_off,
                                         cur_size,
                                         &out_tx,
@@ -8703,6 +8858,7 @@ fn spawn_single_pty_conn(
                                     &mut emu,
                                     &mut sent_initial_snap,
                                     &mut last_cursor,
+                                    &mut last_cursor_vis,
                                     &mut last_scroll_off,
                                     cur_size,
                                     &out_tx,
@@ -8746,6 +8902,7 @@ fn spawn_single_pty_conn(
                         &mut emu,
                         &mut sent_initial_snap,
                         &mut last_cursor,
+                        &mut last_cursor_vis,
                         &mut last_scroll_off,
                         cur_size,
                         &out_tx,
@@ -9008,6 +9165,9 @@ fn apply_pty_inbound(app: &mut TuiApp, msg: PtyInbound) {
             rows,
         } => {
             app.pty_daemon_sizes.insert(seat_id, (cols, rows));
+        }
+        PtyInbound::CursorVisible { seat_id, visible } => {
+            app.pty_cursor_visible.insert(seat_id, visible);
         }
         PtyInbound::Status { seat_id, alive } => {
             app.pty_alive.insert(seat_id, alive);
@@ -10190,16 +10350,13 @@ fn default_shell_name() -> String {
     }
     #[cfg(not(windows))]
     {
-        std::env::var("SHELL")
-            .ok()
-            .and_then(|s| {
-                Path::new(&s)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(String::from)
-            })
+        let shell_path = lattice_core::default_shell_path();
+        Path::new(&shell_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(String::from)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "bash".into())
+            .unwrap_or_else(|| if cfg!(target_os = "macos") { "zsh".into() } else { "bash".into() })
     }
 }
 
@@ -12058,5 +12215,106 @@ mod tests {
                 "failed state inference for {expected_harness}: {lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn settings_theme_menu_scrolls_across_all_themes_with_scrollbar_and_hides_cursor_when_child_hides() {
+        let mut app = TuiApp::default();
+        app.apply_machine_session(
+            "local",
+            SessionView {
+                active_workspace: 0,
+                workspaces: vec![WorkspaceView {
+                    id: "w1".into(),
+                    name: "ws".into(),
+                    cwd: "/tmp".into(),
+                    active_tab: 0,
+                    tabs: vec![TabView {
+                        id: "t1".into(),
+                        name: "1".into(),
+                        focused: 0,
+                        panes: vec![PaneView {
+                            id: "p1".into(),
+                            seat_id: "p1".into(),
+                            name: "agy".into(),
+                            program: "agy".into(),
+                            cwd: "/tmp".into(),
+                        }],
+                    }],
+                }],
+            },
+        );
+        let pk = pane_key("local", "p1");
+        app.pty_snapshots.insert(
+            pk.clone(),
+            ScreenSnapshot {
+                cols: 80,
+                rows: 20,
+                cursor_x: 10,
+                cursor_y: 5,
+                grid: vec![],
+            },
+        );
+
+        // 1. When child hides cursor (\x1b[?25l), CrosstermBackend MUST NOT emit show_cursor (\x1b[?25h)
+        struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        app.pty_cursor_visible.insert(pk.clone(), false);
+        let backend = CrosstermBackend::new(SharedBuf(sink.clone()));
+        let mut terminal = Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 120, 32)),
+            },
+        )
+        .unwrap();
+        let _ = terminal.hide_cursor();
+        sink.lock().unwrap().clear();
+        terminal.draw(|f| draw_tui(f, &mut app)).unwrap();
+        let out_hidden = String::from_utf8_lossy(&sink.lock().unwrap()).to_string();
+        assert!(
+            !out_hidden.contains("\x1b[?25h"),
+            "hardware cursor must stay hidden when child TUI sets DECTCEM off"
+        );
+
+        // 2. When child shows cursor (\x1b[?25h) and no modal is open, CrosstermBackend MUST emit show_cursor
+        app.pty_cursor_visible.insert(pk.clone(), true);
+        sink.lock().unwrap().clear();
+        terminal.draw(|f| draw_tui(f, &mut app)).unwrap();
+        let out_shown = String::from_utf8_lossy(&sink.lock().unwrap()).to_string();
+        assert!(
+            out_shown.contains("\x1b[?25h"),
+            "hardware cursor must show when child TUI enables DECTCEM and no modal is open"
+        );
+
+        // 3. Theme modal scrolls past row 15 all the way to the last theme (24/24) with scrollbar & counter
+        app.modal = ModalState::Settings {
+            tab: SettingsTab::Theme,
+            selected: THEMES.len() - 1,
+        };
+        let rendered = render_str(&mut app, 120, 32);
+        let last_theme = THEMES.last().unwrap();
+        assert!(
+            rendered.contains(last_theme.label),
+            "last theme '{}' must scroll into view: {rendered}",
+            last_theme.label
+        );
+        assert!(
+            rendered.contains(&format!("({}/{})", THEMES.len(), THEMES.len())),
+            "theme footer must display (24/24) scroll indicator"
+        );
+        assert!(
+            rendered.contains('▐'),
+            "theme modal must render a right-edge scrollbar thumb when themes overflow"
+        );
     }
 }

@@ -29,6 +29,7 @@ TRANSPORT MODES (mutually exclusive — never auto-starts port 22):
 
 LIFECYCLE:
   lattice daemon status                    Print JSON health, sockets, and active transport status
+  lattice daemon reload                    In-place zero-disruption upgrade reload (preserves live agent panes)
   lattice daemon stop                      Gracefully stop daemon & its managed transport
   lattice daemon version                   Print daemon, protocol, and schema versions"
 )]
@@ -178,6 +179,15 @@ PORT SAFETY:
         /// Runtime directory holding control.sock
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
+    },
+    /// In-place zero-disruption daemon reload (execv preserving PID & all live agent panes)
+    Reload {
+        /// Runtime directory holding control.sock
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+        /// Optional path to the upgraded lattice binary to exec into (defaults to current exe)
+        #[arg(long)]
+        binary: Option<PathBuf>,
     },
     /// Print daemon, IPC protocol, and storage schema versions
     Version,
@@ -364,6 +374,54 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut client = ControlClient::connect_and_auth_cli(&run, "cli").await?;
             let resp = client.call("system.info", json!({})).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Reload {
+            runtime_dir,
+            binary,
+        } => {
+            let run = runtime_dir.unwrap_or_else(default_runtime_dir);
+            let mut client = ControlClient::connect_and_auth_cli(&run, "cli").await?;
+            let bin_str = binary
+                .or_else(|| std::env::current_exe().ok())
+                .map(|p| p.display().to_string());
+            let mut params = json!({});
+            if let Some(b) = bin_str {
+                params["binary_path"] = json!(b);
+            }
+            let resp = client.call("daemon.hot_reload", params).await?;
+            if let Some(err) = resp.get("error") {
+                return Err(format!("daemon.hot_reload failed: {err}").into());
+            }
+            let old_pid = resp["result"]["pid"].as_u64();
+            drop(client);
+            // Poll until the reloaded daemon is back up and serving RPCs on control.sock
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let mut healthy_info = None;
+            while std::time::Instant::now() < deadline {
+                if let Ok(mut c) = ControlClient::connect_and_auth_cli(&run, "cli").await
+                    && let Ok(info) = c.call("system.info", json!({})).await
+                    && info.get("result").is_some()
+                {
+                    healthy_info = Some(info["result"].clone());
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let Some(info) = healthy_info else {
+                return Err("daemon did not come back healthy within 10s after hot-reload".into());
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "reloaded": true,
+                    "pid": old_pid,
+                    "live_ptys": resp["result"]["live_ptys"],
+                    "daemon_version": info["daemon_version"],
+                    "git_revision": info["git_revision"],
+                }))?
+            );
         }
         Commands::Version => {
             println!(

@@ -1149,6 +1149,7 @@ fn draw_pane_area(f: &mut Frame, area: Rect, app: &mut TuiApp, canvas_bg: Color)
             inner: area,
         });
         let show_cursor = app.modal == ModalState::None && app.mode == TuiMode::Normal;
+        let child_cursor_vis = app.pty_cursor_visible.get(&pkey).copied().unwrap_or(true);
         let mut cursor_pos: Option<(u16, u16)> = None;
         let snap = app.pty_snapshots.get(&pkey);
         let sel = app.selection.as_ref().filter(|s| s.pane_key == pkey);
@@ -1160,7 +1161,7 @@ fn draw_pane_area(f: &mut Frame, area: Rect, app: &mut TuiApp, canvas_bg: Color)
                 area,
                 snap,
                 sel,
-                show_cursor && !scrolled,
+                show_cursor && !scrolled && child_cursor_vis,
                 theme,
                 canvas_bg,
                 &mut cursor_pos,
@@ -1291,13 +1292,14 @@ fn draw_pane_area(f: &mut Frame, area: Rect, app: &mut TuiApp, canvas_bg: Color)
             .as_ref()
             .filter(|s| s.pane_key == *pkey);
         let scrolled = app.pane_scroll_offsets.get(pkey).copied().unwrap_or(0) > 0;
+        let child_cursor_vis = app.pty_cursor_visible.get(pkey).copied().unwrap_or(true);
 
         render_pty_grid(
             f.buffer_mut(),
             *rect,
             snap,
             sel,
-            is_focused && show_cursor && !scrolled,
+            is_focused && show_cursor && !scrolled && child_cursor_vis,
             theme,
             canvas_bg,
             &mut cursor_pos,
@@ -3160,6 +3162,18 @@ fn draw_settings_modal(
             } else {
                 0
             };
+            let show_sb = THEMES.len() > body_h && inner_w > 24;
+            let row_w = if show_sb { inner_w.saturating_sub(1) } else { inner_w };
+            let thumb_h = if THEMES.is_empty() {
+                1
+            } else {
+                ((body_h * body_h) / THEMES.len()).max(1).min(body_h)
+            };
+            let thumb_start = if max_off == 0 {
+                0
+            } else {
+                (off * body_h.saturating_sub(thumb_h)) / max_off
+            };
             for i in 0..body_h {
                 let Some(t) = THEMES.get(off + i) else { break };
                 let idx = off + i;
@@ -3185,12 +3199,12 @@ fn draw_settings_modal(
                 } else {
                     Style::default().fg(theme.subtext).bg(row_bg)
                 };
-                fill_rect(buf, Rect::new(rect.x + 1, ry, inner_w, 1), ' ', st);
+                fill_rect(buf, Rect::new(rect.x + 1, ry, row_w, 1), ' ', st);
                 put_str(
                     buf,
                     rect.x + 1,
                     ry,
-                    &truncate_str(&line, inner_w.saturating_sub(11) as usize),
+                    &truncate_str(&line, row_w.saturating_sub(11) as usize),
                     st,
                 );
                 if is_sel {
@@ -3203,7 +3217,7 @@ fn draw_settings_modal(
                     );
                 }
                 let mode_tag = if t.is_light { "light" } else { "dark" };
-                let tag_x = rect.x + inner_w - mode_tag.len() as u16 - 3;
+                let tag_x = rect.x + row_w - mode_tag.len() as u16 - 3;
                 if tag_x > rect.x + 16 {
                     let (swatch_ch, swatch_col) =
                         ensure_swatch_contrast(t.accent, row_bg, theme.text, theme.is_light);
@@ -3224,9 +3238,21 @@ fn draw_settings_modal(
                             .bg(row_bg),
                     );
                 }
+                if show_sb {
+                    let is_thumb = i >= thumb_start && i < thumb_start + thumb_h;
+                    put_str(
+                        buf,
+                        rect.x + inner_w,
+                        ry,
+                        if is_thumb { "▐" } else { "│" },
+                        Style::default()
+                            .fg(if is_thumb { theme.accent } else { theme.border_dim })
+                            .bg(theme.surface),
+                    );
+                }
                 app.modal_hitboxes.push((
                     ModalClickTarget::SettingsRow(idx),
-                    Rect::new(rect.x + 1, ry, inner_w, 1),
+                    Rect::new(rect.x + 1, ry, row_w, 1),
                 ));
             }
         }
@@ -3548,11 +3574,20 @@ fn draw_settings_modal(
 
     let hint_y = rect.y + rect.height - 3;
     let btn_y = rect.y + rect.height - 2;
+    let hint_txt = if active_tab == SettingsTab::Theme {
+        format!(
+            "↑↓/scroll/pgup/pgdn select ({}/{}) · tab section",
+            (selected + 1).min(THEMES.len()),
+            THEMES.len()
+        )
+    } else {
+        "↑↓/scroll select · tab section".to_string()
+    };
     put_str(
         buf,
         rect.x + 2,
         hint_y,
-        "↑↓ select  tab section",
+        &truncate_str(&hint_txt, inner_w.saturating_sub(2) as usize),
         Style::default().fg(theme.subtext_dim).bg(theme.surface),
     );
     let apply_txt = if active_tab == SettingsTab::Integrations {

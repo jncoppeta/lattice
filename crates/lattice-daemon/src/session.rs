@@ -384,6 +384,67 @@ fn sanitize_seat_filename(seat_id: &str) -> String {
     }
 }
 
+#[cfg(unix)]
+fn build_augmented_unix_path(cur_path: &str, home: Option<&str>, is_macos: bool) -> String {
+    let mut parts: Vec<String> = cur_path
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let mut push_unique = |dir: String, front: bool| {
+        if !dir.is_empty() && !parts.iter().any(|p| p == &dir) {
+            if front {
+                parts.insert(0, dir);
+            } else {
+                parts.push(dir);
+            }
+        }
+    };
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(format!("{h}/.local/bin"), true);
+        // Append existing user toolchain bin/shim directories so harnesses installed via
+        // npm, nvm, fnm, volta, bun, cargo, mise, or asdf resolve even from launchd/systemd.
+        let mut user_dirs: Vec<String> = vec![
+            format!("{h}/.npm-global/bin"),
+            format!("{h}/.volta/bin"),
+            format!("{h}/.bun/bin"),
+            format!("{h}/.cargo/bin"),
+            format!("{h}/.opencode/bin"),
+            format!("{h}/.grok/bin"),
+            format!("{h}/.local/share/mise/shims"),
+            format!("{h}/.asdf/shims"),
+        ];
+        if is_macos {
+            user_dirs.push(format!("{h}/Library/Application Support/fnm/aliases/default/bin"));
+        }
+        user_dirs.push(format!("{h}/.local/share/fnm/aliases/default/bin"));
+        for d in user_dirs {
+            if Path::new(&d).is_dir() {
+                push_unique(d, false);
+            }
+        }
+        // If nvm is installed, include the newest installed Node version's bin directory.
+        let nvm_versions = Path::new(h).join(".nvm").join("versions").join("node");
+        if let Ok(rd) = fs::read_dir(&nvm_versions) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            if let Some(latest) = dirs.pop() {
+                push_unique(latest.display().to_string(), false);
+            }
+        }
+    }
+    if is_macos {
+        push_unique("/opt/homebrew/bin".to_string(), false);
+        push_unique("/opt/homebrew/sbin".to_string(), false);
+    }
+    push_unique("/usr/local/bin".to_string(), false);
+    parts.join(":")
+}
+
 fn pane_spawn_env(runtime_dir: &Path, pane: &Pane) -> HashMap<String, String> {
     let bus_sock = runtime_dir.join("bus.sock");
     let ctrl_sock = runtime_dir.join("control.sock");
@@ -413,26 +474,22 @@ fn pane_spawn_env(runtime_dir: &Path, pane: &Pane) -> HashMap<String, String> {
         "LATTICE_INBOX_SEQ_FILE".to_string(),
         seq_file.display().to_string(),
     );
-    // Ensure `$HOME/.local/bin` and `/usr/local/bin` are on PATH so harnesses like `opencode`
-    // always resolve even when the daemon was started from a minimal systemd/non-login SSH env.
+    // Ensure user toolchain directories (`~/.local/bin`, Homebrew on macOS, npm/nvm/fnm/volta/bun/cargo/mise/asdf)
+    // are on PATH so harnesses like `codex`, `claude`, and `opencode` resolve even when the daemon
+    // was launched from a minimal systemd/launchd/non-login SSH environment.
     #[cfg(unix)]
     {
+        if std::env::var("SHELL")
+            .ok()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            env.insert("SHELL".to_string(), lattice_core::default_shell_path());
+        }
         let cur_path = std::env::var("PATH").unwrap_or_default();
-        let mut parts: Vec<String> = cur_path
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
-        if let Ok(home) = std::env::var("HOME") {
-            let local_bin = format!("{home}/.local/bin");
-            if !parts.iter().any(|p| p == &local_bin) {
-                parts.insert(0, local_bin);
-            }
-        }
-        if !parts.iter().any(|p| p == "/usr/local/bin") {
-            parts.push("/usr/local/bin".to_string());
-        }
-        env.insert("PATH".to_string(), parts.join(":"));
+        let home_opt = std::env::var("HOME").ok();
+        let augmented = build_augmented_unix_path(&cur_path, home_opt.as_deref(), cfg!(target_os = "macos"));
+        env.insert("PATH".to_string(), augmented);
     }
     if let Ok(raw_mcp) = fs::read_to_string(runtime_dir.join("mcp.json"))
         && let Ok(v) = serde_json::from_str::<Value>(&raw_mcp)
@@ -684,6 +741,10 @@ pub fn restore(data_dir: &Path, runtime_dir: &Path, pty: &PtyManager, cwd: &Path
     for workspace in &doc.workspaces {
         for tab in &workspace.tabs {
             for pane in &tab.panes {
+                // Skip panes already adopted live across an in-place daemon hot-reload!
+                if pty.is_alive(&pane.seat_id) {
+                    continue;
+                }
                 let cwd = if pane.cwd.is_empty() {
                     workspace.cwd.clone()
                 } else {
@@ -1021,7 +1082,8 @@ pub fn respawn_pane(
     };
     let mut program = plain_program(&pane.program);
     let mut env = pane_spawn_env(runtime_dir, &pane);
-    let args = auto_wire_harness_spawn(runtime_dir, &pane, &program, &pane.args, &mut env);
+    let base_args = default_shell_args(&program, &pane.args, cfg!(target_os = "macos"));
+    let args = auto_wire_harness_spawn(runtime_dir, &pane, &program, &base_args, &mut env);
     let spec = PtySpawnSpec {
         seat_id: pane.seat_id.clone(),
         program: program.clone(),
@@ -1039,10 +1101,11 @@ pub fn respawn_pane(
         Err(orig_err) => {
             let sh = default_shell_program();
             if program != sh {
+                let fb_args = default_shell_args(&sh, &[], cfg!(target_os = "macos"));
                 let fb_spec = PtySpawnSpec {
                     seat_id: pane.seat_id.clone(),
                     program: sh.clone(),
-                    args: Vec::new(),
+                    args: fb_args,
                     cwd: PathBuf::from(&cwd),
                     cols: 100,
                     rows: 30,
@@ -1189,21 +1252,18 @@ fn default_shell_program() -> String {
     }
     #[cfg(not(windows))]
     {
-        std::env::var("SHELL")
-            .ok()
-            .and_then(|s| {
-                Path::new(&s)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(String::from)
-            })
+        let shell_path = lattice_core::default_shell_path();
+        Path::new(&shell_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(String::from)
             .filter(|s| {
                 !s.is_empty()
                     && s.len() <= 64
                     && s.chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             })
-            .unwrap_or_else(|| "sh".into())
+            .unwrap_or_else(|| if cfg!(target_os = "macos") { "zsh".into() } else { "sh".into() })
     }
 }
 
@@ -1311,6 +1371,22 @@ fn spawn_panes(pty: &PtyManager, runtime_dir: &Path, panes: &[Pane]) -> Option<u
     spawn_panes_with_size(pty, runtime_dir, panes, None)
 }
 
+fn default_shell_args(program: &str, existing_args: &[String], is_macos: bool) -> Vec<String> {
+    if !is_macos || !existing_args.is_empty() {
+        return existing_args.to_vec();
+    }
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    if matches!(base.as_str(), "zsh" | "bash" | "fish" | "ksh" | "tcsh" | "csh") {
+        vec!["-l".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
 fn spawn_panes_with_size(
     pty: &PtyManager,
     runtime_dir: &Path,
@@ -1323,7 +1399,8 @@ fn spawn_panes_with_size(
     let mut first_pid = None;
     for pane in panes {
         let mut env = pane_spawn_env(runtime_dir, pane);
-        let args = auto_wire_harness_spawn(runtime_dir, pane, &pane.program, &pane.args, &mut env);
+        let base_args = default_shell_args(&pane.program, &pane.args, cfg!(target_os = "macos"));
+        let args = auto_wire_harness_spawn(runtime_dir, pane, &pane.program, &base_args, &mut env);
         let spec = PtySpawnSpec {
             seat_id: pane.seat_id.clone(),
             program: pane.program.clone(),
@@ -3658,6 +3735,55 @@ mod tests {
         );
 
         pty.kill_all();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_shell_args_uses_login_flag_only_for_macos_bare_shells() {
+        assert_eq!(default_shell_args("zsh", &[], true), vec!["-l"]);
+        assert_eq!(default_shell_args("/bin/zsh", &[], true), vec!["-l"]);
+        assert_eq!(default_shell_args("/opt/homebrew/bin/bash", &[], true), vec!["-l"]);
+        assert_eq!(default_shell_args("fish", &[], true), vec!["-l"]);
+        assert_eq!(
+            default_shell_args("zsh", &["-c".to_string(), "echo hi".to_string()], true),
+            vec!["-c", "echo hi"]
+        );
+        assert!(default_shell_args("codex", &[], true).is_empty());
+        assert!(default_shell_args("sh", &[], true).is_empty());
+        assert!(default_shell_args("zsh", &[], false).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_augmented_unix_path_includes_homebrew_and_existing_user_toolchains() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lattice-path-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let npm_bin = tmp.join(".npm-global/bin");
+        let nvm_v20 = tmp.join(".nvm/versions/node/v20.11.0/bin");
+        let nvm_v22 = tmp.join(".nvm/versions/node/v22.5.0/bin");
+        let fnm_mac = tmp.join("Library/Application Support/fnm/aliases/default/bin");
+        fs::create_dir_all(&npm_bin).unwrap();
+        fs::create_dir_all(&nvm_v20).unwrap();
+        fs::create_dir_all(&nvm_v22).unwrap();
+        fs::create_dir_all(&fnm_mac).unwrap();
+
+        let mac_path = build_augmented_unix_path("/usr/bin:/bin", Some(&tmp.display().to_string()), true);
+        let mac_parts: Vec<&str> = mac_path.split(':').collect();
+        assert_eq!(mac_parts[0], format!("{}/.local/bin", tmp.display()));
+        assert!(mac_parts.contains(&"/opt/homebrew/bin"));
+        assert!(mac_parts.contains(&"/opt/homebrew/sbin"));
+        assert!(mac_parts.contains(&"/usr/local/bin"));
+        assert!(mac_parts.contains(&npm_bin.to_str().unwrap()));
+        assert!(mac_parts.contains(&nvm_v22.to_str().unwrap()));
+        assert!(mac_parts.contains(&fnm_mac.to_str().unwrap()));
+
+        let linux_path = build_augmented_unix_path("/usr/bin:/bin", Some(&tmp.display().to_string()), false);
+        let linux_parts: Vec<&str> = linux_path.split(':').collect();
+        assert!(!linux_parts.contains(&"/opt/homebrew/bin"));
+        assert!(linux_parts.contains(&npm_bin.to_str().unwrap()));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

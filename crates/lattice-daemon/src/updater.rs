@@ -898,6 +898,18 @@ fn download_release_asset(
     }
 
     lattice_core::platform::set_executable_perms(dest, false).map_err(|e| e.to_string())?;
+    // Clear macOS Gatekeeper quarantine xattr on self-downloaded release binaries so
+    // `verify_candidate_binary` and subsequent launches are not blocked/SIGKILLed.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(dest)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     Ok(())
 }
 
@@ -986,6 +998,18 @@ fn build_from_source(repo_dir: &Path, allow_dirty: bool, dest: &Path) -> Result<
     }
     fs::copy(&built, dest).map_err(|e| format!("failed to stage built binary: {e}"))?;
     lattice_core::platform::set_executable_perms(dest, false).map_err(|e| e.to_string())?;
+    // Clear macOS Gatekeeper quarantine xattr on self-downloaded release binaries so
+    // `verify_candidate_binary` and subsequent launches are not blocked/SIGKILLed.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(dest)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     Ok(())
 }
 
@@ -1070,6 +1094,25 @@ fn restart_lattice_service_cmd() -> Result<(), String> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn restart_lattice_service_cmd() -> Result<(), String> {
     Err("service restart is not configured on this platform; restart `lattice daemon` manually".to_string())
+}
+
+fn hot_reload_daemon_cmd(bin: &Path, runtime_dir: Option<&Path>) -> bool {
+    #[cfg(not(unix))]
+    {
+        let _ = (bin, runtime_dir);
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new(bin);
+        if let Some(rd) = runtime_dir {
+            cmd.env("LATTICE_RUNTIME_DIR", rd);
+        }
+        cmd.args(["daemon", "reload", "--binary", &bin.display().to_string()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
 }
 
 fn health_check_daemon(bin: &Path, runtime_dir: Option<&Path>) -> bool {
@@ -1177,16 +1220,19 @@ pub fn restart_standalone_tailcat_if_running(target: &Path, runtime_dir: Option<
     if !pid_is_alive(st.pid) {
         return false;
     }
-    // Gracefully stop the old tailcat serve process + its standalone host/daemon
+    // Gracefully stop the old tailcat serve process + its standalone host; prefer in-place
+    // daemon hot-reload so live agent panes stay uninterrupted!
     let _ = lattice_core::platform::terminate_pid(st.pid, false);
     let _ = Command::new(target)
         .env("LATTICE_RUNTIME_DIR", rt_dir)
         .args(["host", "stop"])
         .output();
-    let _ = Command::new(target)
-        .env("LATTICE_RUNTIME_DIR", rt_dir)
-        .args(["daemon", "stop"])
-        .output();
+    if !hot_reload_daemon_cmd(target, Some(rt_dir)) {
+        let _ = Command::new(target)
+            .env("LATTICE_RUNTIME_DIR", rt_dir)
+            .args(["daemon", "stop"])
+            .output();
+    }
     for _ in 0..10 {
         if !pid_is_alive(st.pid) {
             break;
@@ -1267,7 +1313,7 @@ pub fn rollback_binary(
     }
     #[cfg(not(windows))]
     fs::rename(&staged, &target).map_err(|e| format!("atomic rollback rename failed: {e}"))?;
-    if restart_service && service_active() {
+    if restart_service && !hot_reload_daemon_cmd(&target, None) && service_active() {
         let _ = restart_lattice_service_cmd();
     }
     Ok(format!("rolled back {} from {}", target.display(), bak.display()))
@@ -1455,84 +1501,110 @@ pub fn perform_upgrade(
     }
     state.rollback_available = bak.exists();
 
-    // 4. Restart service + health check + automatic rollback on failure
+    // 4. Prefer zero-disruption in-place daemon hot-reload (preserves PID & all live agent panes),
+    // falling back to service restart + health check + automatic rollback on failure.
     let service_running = opts.restart_service && service_active();
-    if service_running {
+    let mut hot_reloaded = false;
+    if opts.restart_service && detached_restart {
+        state.phase = "restarting".to_string();
+        state.progress_pct = 95;
+        state.progress_detail = Some("Hot-reloading Lattice daemon in-place (preserving live panes)…".to_string());
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+        let _rt_arg = opts
+            .runtime_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        // Spawn a detached watchdog shell using positional argv — zero string interpolation!
+        // Tries zero-disruption `daemon reload` first; falls back to service restart only if
+        // the running daemon predates hot-reload, with automatic `.bak` rollback on failure.
+        #[cfg(target_os = "macos")]
+        {
+            let rt_arg = _rt_arg;
+            let launchd_target = launchd_service_target();
+            let script = "sleep 0.25; \
+                 ok=0; \
+                 if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon reload --binary \"$1\" >/dev/null 2>&1; then \
+                   ok=1; \
+                 elif launchctl kickstart -k \"$4\" >/dev/null 2>&1; then \
+                   for i in 1 2 3 4 5 6 7 8 9 10; do \
+                     if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
+                     sleep 0.5; \
+                   done; \
+                 fi; \
+                 if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
+                   mv -f \"$2\" \"$1\"; \
+                   LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon reload --binary \"$1\" >/dev/null 2>&1 || launchctl kickstart -k \"$4\" >/dev/null 2>&1; \
+                 fi";
+            let _ = Command::new("sh")
+                .args([
+                    "-c",
+                    script,
+                    "--",
+                    &target.display().to_string(),
+                    &bak.display().to_string(),
+                    &rt_arg,
+                    &launchd_target,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let rt_arg = _rt_arg;
+            let script = "sleep 0.25; \
+                 ok=0; \
+                 if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon reload --binary \"$1\" >/dev/null 2>&1; then \
+                   ok=1; \
+                 elif (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service) >/dev/null 2>&1; then \
+                   for i in 1 2 3 4 5 6 7 8 9 10; do \
+                     if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
+                     sleep 0.5; \
+                   done; \
+                 fi; \
+                 if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
+                   mv -f \"$2\" \"$1\"; \
+                   LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon reload --binary \"$1\" >/dev/null 2>&1 || (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service) >/dev/null 2>&1; \
+                 fi";
+            let _ = Command::new("sh")
+                .args([
+                    "-c",
+                    script,
+                    "--",
+                    &target.display().to_string(),
+                    &bak.display().to_string(),
+                    &rt_arg,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        return state;
+    }
+
+    if opts.restart_service {
+        state.phase = "restarting".to_string();
+        state.progress_pct = 95;
+        state.progress_detail = Some("Hot-reloading Lattice daemon in-place (preserving live panes)…".to_string());
+        if let Some(rt) = runtime {
+            rt.update_from_check(state.clone());
+        }
+        if hot_reload_daemon_cmd(&target, opts.runtime_dir.as_deref()) {
+            hot_reloaded = true;
+        }
+    }
+
+    if service_running && !hot_reloaded {
         state.phase = "restarting".to_string();
         state.progress_pct = 95;
         state.progress_detail = Some("Relaunching Lattice daemon & health-checking…".to_string());
         if let Some(rt) = runtime {
             rt.update_from_check(state.clone());
-        }
-
-        if detached_restart {
-            let _rt_arg = opts
-                .runtime_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            // Spawn a detached watchdog shell using positional argv — zero string interpolation!
-            #[cfg(target_os = "macos")]
-            {
-                let rt_arg = _rt_arg;
-                let launchd_target = launchd_service_target();
-                let script = "sleep 0.3; \
-                     ok=0; \
-                     if launchctl kickstart -k \"$4\"; then \
-                       for i in 1 2 3 4 5 6 7 8 9 10; do \
-                         if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
-                         sleep 0.5; \
-                       done; \
-                     fi; \
-                     if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
-                       mv -f \"$2\" \"$1\"; \
-                       launchctl kickstart -k \"$4\"; \
-                     fi";
-                let _ = Command::new("sh")
-                    .args([
-                        "-c",
-                        script,
-                        "--",
-                        &target.display().to_string(),
-                        &bak.display().to_string(),
-                        &rt_arg,
-                        &launchd_target,
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let rt_arg = _rt_arg;
-                let script = "sleep 0.3; \
-                     ok=0; \
-                     if (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service); then \
-                       for i in 1 2 3 4 5 6 7 8 9 10; do \
-                         if LATTICE_RUNTIME_DIR=\"$3\" \"$1\" daemon status >/dev/null 2>&1; then ok=1; break; fi; \
-                         sleep 0.5; \
-                       done; \
-                     fi; \
-                     if [ \"$ok\" -ne 1 ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then \
-                       mv -f \"$2\" \"$1\"; \
-                       (sudo -n systemctl restart lattice.service || systemctl --user restart lattice.service); \
-                     fi";
-                let _ = Command::new("sh")
-                    .args([
-                        "-c",
-                        script,
-                        "--",
-                        &target.display().to_string(),
-                        &bak.display().to_string(),
-                        &rt_arg,
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-            }
-            return state;
         }
 
         let restart_ok = restart_lattice_service_cmd().is_ok()
@@ -1557,7 +1629,7 @@ pub fn perform_upgrade(
         }
     }
 
-    if opts.restart_service && !service_running {
+    if opts.restart_service && !service_running && !hot_reloaded {
         state.phase = "restarting".to_string();
         state.progress_pct = 96;
         state.progress_detail = Some("Relaunching Lattice…".to_string());

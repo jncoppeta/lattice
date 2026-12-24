@@ -39,7 +39,7 @@ use lattice_ipc::{
 use lattice_pty::spawn_pty_socket_server;
 #[cfg(not(unix))]
 use lattice_pty::spawn_pty_tcp_server;
-use lattice_pty::{PtyManager, PtySpawnSpec, spawn_pty_tls_server};
+use lattice_pty::{HotReloadSeatState, PtyManager, PtySpawnSpec, spawn_pty_tls_server};
 use lattice_runtime::{
     AdapterInvokeRequest, EvalError, EvalLoopStartRequest, EvalRunner, EvaluatorSpec,
     ExecutionEngine, FederationClient, GuardrailDecision, LoopRuntimeContext,
@@ -570,6 +570,30 @@ pub struct VirtualAgentRecord {
     pub last_seen_ms: i64,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct HotReloadManifest {
+    control_token: String,
+    seats: Vec<HotReloadSeatState>,
+}
+
+fn load_and_unlink_hot_reload_manifest() -> Option<HotReloadManifest> {
+    let path_str = std::env::var("LATTICE_HOT_RELOAD_MANIFEST").ok()?;
+    if path_str.trim().is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(&path_str);
+    // Clear env var so child processes spawned by this daemon never see it
+    // SAFETY: called during single-threaded startup before spawning child processes.
+    unsafe { std::env::remove_var("LATTICE_HOT_RELOAD_MANIFEST") };
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    serde_json::from_str(&raw).ok()
+}
+
 #[derive(Clone)]
 pub struct DaemonState {
     pub control_token: String,
@@ -597,6 +621,8 @@ pub struct DaemonState {
     pub concurrent_store: Storage,
     pub virtual_agents: Arc<std::sync::RwLock<HashMap<String, VirtualAgentRecord>>>,
     pub mcp_session_seats: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    pub hot_reload_notify: Arc<tokio::sync::Notify>,
+    pub hot_reload_target: Arc<Mutex<Option<PathBuf>>>,
 }
 
 enum ClientRole {
@@ -784,8 +810,15 @@ impl RunningDaemon {
             None
         };
 
-        let token_seed = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let control_token = sha256_hex(token_seed.as_bytes());
+        let hot_reload_manifest = load_and_unlink_hot_reload_manifest();
+        let control_token = if let Some(ref m) = hot_reload_manifest
+            && !m.control_token.trim().is_empty()
+        {
+            m.control_token.clone()
+        } else {
+            let token_seed = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            sha256_hex(token_seed.as_bytes())
+        };
 
         let token_path = runtime_dir.join("control.token");
         lattice_core::platform::write_private_atomic(
@@ -830,6 +863,15 @@ impl RunningDaemon {
         let store_arc = Arc::new(Mutex::new(store));
         let schemas = Arc::new(SchemaRegistry::new());
         let pty = PtyManager::new();
+        if let Some(manifest) = hot_reload_manifest {
+            let adopted = pty.adopt_hot_reload_seats(manifest.seats);
+            if adopted > 0 {
+                eprintln!(
+                    "lattice daemon hot-reload: seamlessly adopted {adopted} live PTY pane(s) (pid={})",
+                    std::process::id()
+                );
+            }
+        }
         let activity = ActivityTracker::new();
         let engine = ExecutionEngine::with_activity(
             store_arc.clone(),
@@ -913,6 +955,8 @@ impl RunningDaemon {
             concurrent_store,
             virtual_agents: Arc::new(std::sync::RwLock::new(HashMap::new())),
             mcp_session_seats: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            hot_reload_notify: Arc::new(tokio::sync::Notify::new()),
+            hot_reload_target: Arc::new(Mutex::new(None)),
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1838,18 +1882,32 @@ pub async fn run_daemon_foreground(mut opts: StartOptions) -> Result<(), Box<dyn
         }
     }
 
+    let hot_reload_notify = daemon.state.hot_reload_notify.clone();
+    #[cfg_attr(not(unix), allow(unused_mut, unused_variables))]
+    let mut do_hot_reload = false;
     #[cfg(unix)]
     {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut sigusr2 =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())?;
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = sigterm.recv() => {}
+            _ = sigusr2.recv() => {
+                do_hot_reload = true;
+            }
+            _ = hot_reload_notify.notified() => {
+                do_hot_reload = true;
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = hot_reload_notify.notified() => {}
+        }
     }
 
     if let Some(mut tc) = managed_tailcat {
@@ -1863,6 +1921,54 @@ pub async fn run_daemon_foreground(mut opts: StartOptions) -> Result<(), Box<dyn
             .output()
             .await;
     }
+
+    #[cfg(unix)]
+    if do_hot_reload {
+        use std::os::unix::process::CommandExt;
+
+        let pty_handle = daemon.state.pty.clone();
+        let preserved_token = daemon.state.control_token.clone();
+        let target_bin = daemon
+            .state
+            .hot_reload_target
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("lattice"));
+        // Capture latest session.json BEFORE shutting down storage/sockets
+        let cap_d = data.clone();
+        let cap_p = pty_handle.clone();
+        let _ = tokio::task::spawn_blocking(move || session::capture(&cap_d, &cap_p)).await;
+
+        // Shut down sockets, locks, and Fjall cleanly WITHOUT calling `pty.kill_all()`!
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), daemon.shutdown()).await;
+
+        // Duplicate every live PTY master FD with FD_CLOEXEC cleared microseconds before `execv`
+        let seats = pty_handle.prepare_hot_reload_handoff();
+        let manifest = HotReloadManifest {
+            control_token: preserved_token,
+            seats,
+        };
+        let manifest_path = run.join("hot-reload.json");
+        if let Ok(bytes) = serde_json::to_vec(&manifest) {
+            let _ = lattice_core::platform::write_private_atomic(&manifest_path, &bytes);
+        }
+
+        let orig_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let err = std::process::Command::new(&target_bin)
+            .args(&orig_args)
+            .env("LATTICE_HOT_RELOAD_MANIFEST", &manifest_path)
+            .exec();
+        drop(pty_handle);
+        let _ = fs::remove_file(&manifest_path);
+        return Err(format!(
+            "hot-reload exec({}) failed: {err}",
+            target_bin.display()
+        )
+        .into());
+    }
+
     daemon.state.pty.kill_all();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), daemon.shutdown()).await;
     Ok(())
@@ -3725,6 +3831,90 @@ async fn dispatch(
             });
             let snap = state.updater.snapshot();
             jsonrpc_ok(id, serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+        }
+        (ClientRole::Control, "daemon.hot_reload") => {
+            if is_remote_mesh {
+                return jsonrpc_err(
+                    id,
+                    ERR_FORBIDDEN_SCOPE,
+                    "daemon.hot_reload is restricted to local control clients",
+                    None,
+                );
+            }
+            #[cfg(not(unix))]
+            {
+                return jsonrpc_err(
+                    id,
+                    ERR_METHOD_NOT_FOUND,
+                    "daemon.hot_reload is only supported on Unix platforms",
+                    None,
+                );
+            }
+            #[cfg(unix)]
+            {
+                let bin_path = match params.get("binary_path").and_then(|v| v.as_str()) {
+                    Some(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
+                    _ => match std::env::current_exe() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return jsonrpc_err(
+                                id,
+                                -32603,
+                                format!("cannot determine current executable: {e}"),
+                                None,
+                            );
+                        }
+                    },
+                };
+                match fs::symlink_metadata(&bin_path) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                        if (meta.permissions().mode() & 0o111) == 0 {
+                            return jsonrpc_err(
+                                id,
+                                ERR_INVALID_PARAMS,
+                                format!("binary_path '{}' is not executable", bin_path.display()),
+                                None,
+                            );
+                        }
+                    }
+                    Ok(_) => {
+                        return jsonrpc_err(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            format!(
+                                "binary_path '{}' must be a regular non-symlink executable file",
+                                bin_path.display()
+                            ),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        return jsonrpc_err(
+                            id,
+                            ERR_NOT_FOUND,
+                            format!("binary_path '{}' not found: {e}", bin_path.display()),
+                            None,
+                        );
+                    }
+                }
+                let live_ptys = state.pty.real_pty_seat_ids().len();
+                *state.hot_reload_target.lock().unwrap() = Some(bin_path.clone());
+                let notify = state.hot_reload_notify.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    notify.notify_one();
+                });
+                jsonrpc_ok(
+                    id,
+                    json!({
+                        "ok": true,
+                        "reloading": true,
+                        "pid": std::process::id(),
+                        "live_ptys": live_ptys,
+                        "binary_path": bin_path.display().to_string(),
+                    }),
+                )
+            }
         }
         (ClientRole::Control, "registry.register") => {
             let Some(yaml_src) = params.get("yaml").and_then(|v| v.as_str()) else {

@@ -1152,8 +1152,10 @@ pub fn spawn_remote_pane_worker(
                     let _ = ws_write_client_frame(&mut ws_w, 0x1, resize_msg.as_bytes()).await;
 
                     let mut dirty = false;
+                    let mut dirty_since = Instant::now();
                     let mut sent_initial_snap = false;
                     let mut last_cursor: (u16, u16) = (u16::MAX, u16::MAX);
+                    let mut last_cursor_vis: Option<bool> = None;
                     let mut last_emit = Instant::now() - Duration::from_millis(50);
                     let mut eof_received = false;
                     let mut sync_active = false;
@@ -1192,10 +1194,24 @@ pub fn spawn_remote_pane_worker(
                     let emit_emu_update = |emu: &mut AlacrittyEmulator,
                                            sent_snap: &mut bool,
                                            prev_cursor: &mut (u16, u16),
+                                           prev_cursor_vis: &mut Option<bool>,
                                            dims: (u16, u16),
                                            tx: &mpsc::UnboundedSender<PtyInbound>,
                                            k: &str|
                      -> bool {
+                        let vis = emu.cursor_visible();
+                        if *prev_cursor_vis != Some(vis) {
+                            *prev_cursor_vis = Some(vis);
+                            if tx
+                                .send(PtyInbound::CursorVisible {
+                                    seat_id: k.to_string(),
+                                    visible: vis,
+                                })
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
                         let scroll_offset = emu.display_offset();
                         if !*sent_snap {
                             let snap = emu.snapshot();
@@ -1234,7 +1250,7 @@ pub fn spawn_remote_pane_worker(
                             if sync_active {
                                 Duration::from_millis(16)
                             } else {
-                                Duration::from_millis(8)
+                                Duration::from_millis(4)
                             }
                         } else {
                             Duration::from_secs(30)
@@ -1250,7 +1266,7 @@ pub fn spawn_remote_pane_worker(
                                 emu.scroll_to_bottom();
                                 if was_scrolled {
                                     sent_initial_snap = false;
-                                    if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                    if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, &mut last_cursor_vis, cur_size, &pty_tx, &key) {
                                         return;
                                     }
                                 }
@@ -1304,7 +1320,7 @@ pub fn spawn_remote_pane_worker(
                                         break;
                                     }
                                     if emu_changed
-                                        && !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key)
+                                        && !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, &mut last_cursor_vis, cur_size, &pty_tx, &key)
                                     {
                                         return;
                                     }
@@ -1323,7 +1339,7 @@ pub fn spawn_remote_pane_worker(
                                         let new_off = emu.display_offset();
                                         if new_off != prev_off {
                                             sent_initial_snap = false;
-                                            if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                            if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, &mut last_cursor_vis, cur_size, &pty_tx, &key) {
                                                 return;
                                             }
                                         } else if emu.history_size() == 0 && new_off == 0 {
@@ -1372,16 +1388,25 @@ pub fn spawn_remote_pane_worker(
                                 match frame {
                                     Ok(Some(WsInbound::Binary(data))) => {
                                         if !data.is_empty() {
+                                            let was_sync = sync_active;
                                             scan_sync(&data, &mut sync_active, &mut sync_started_at, &mut sync_tail);
                                             emu.feed(&data);
                                             let _ = emu.take_pty_replies();
-                                            dirty = true;
+                                            if !dirty {
+                                                dirty = true;
+                                                dirty_since = Instant::now();
+                                            }
                                             let hold = sync_active
                                                 && sync_started_at.elapsed() < Duration::from_millis(250);
-                                            if !hold && last_emit.elapsed() >= Duration::from_millis(16) {
+                                            let sync_just_ended = was_sync && !sync_active;
+                                            if !hold
+                                                && (sync_just_ended
+                                                    || (dirty_since.elapsed() >= Duration::from_millis(12)
+                                                        && last_emit.elapsed() >= Duration::from_millis(16)))
+                                            {
                                                 dirty = false;
                                                 last_emit = Instant::now();
-                                                if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                                if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, &mut last_cursor_vis, cur_size, &pty_tx, &key) {
                                                     return;
                                                 }
                                             }
@@ -1458,7 +1483,7 @@ pub fn spawn_remote_pane_worker(
                                                         } else {
                                                             dirty = false;
                                                             last_emit = Instant::now();
-                                                            if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                                            if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, &mut last_cursor_vis, cur_size, &pty_tx, &key) {
                                                                 return;
                                                             }
                                                         }
@@ -1497,7 +1522,7 @@ pub fn spawn_remote_pane_worker(
                                     sync_active = false;
                                     dirty = false;
                                     last_emit = Instant::now();
-                                    if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, cur_size, &pty_tx, &key) {
+                                    if !emit_emu_update(&mut emu, &mut sent_initial_snap, &mut last_cursor, &mut last_cursor_vis, cur_size, &pty_tx, &key) {
                                         return;
                                     }
                                 }

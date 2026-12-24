@@ -457,6 +457,10 @@ impl AlacrittyEmulator {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    pub fn cursor_visible(&self) -> bool {
+        self.term.mode().contains(TermMode::SHOW_CURSOR)
+    }
+
     pub fn mouse_tracking_enabled(&self) -> bool {
         self.term.mode().intersects(TermMode::MOUSE_MODE)
     }
@@ -1029,17 +1033,78 @@ pub fn format_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
 
 const MAX_RETAINED_DEAD_SEATS: usize = 32;
 
+enum SeatMaster {
+    Portable(Box<dyn MasterPty + Send>),
+    #[cfg(unix)]
+    Inherited(std::os::unix::io::OwnedFd),
+}
+
+impl SeatMaster {
+    fn resize(&mut self, size: PtySize) -> Result<(), String> {
+        match self {
+            SeatMaster::Portable(m) => m.resize(size).map_err(|e| e.to_string()),
+            #[cfg(unix)]
+            SeatMaster::Inherited(fd) => {
+                use std::os::unix::io::AsRawFd;
+                let ws = libc::winsize {
+                    ws_row: size.rows,
+                    ws_col: size.cols,
+                    ws_xpixel: size.pixel_width,
+                    ws_ypixel: size.pixel_height,
+                };
+                let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error().to_string())
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        match self {
+            SeatMaster::Portable(m) => m.as_raw_fd(),
+            SeatMaster::Inherited(fd) => Some(fd.as_raw_fd()),
+        }
+    }
+}
+
+/// Serializable descriptor for a live PTY master FD handed off across an in-place daemon `execv`
+/// upgrade so every running coding agent (`agy`, `codex`, `opencode`, `claude`, `grok`, shells)
+/// keeps working with zero interruption.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotReloadSeatState {
+    pub seat_id: String,
+    pub master_fd: i32,
+    pub pid: Option<u32>,
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor_x: u16,
+    pub cursor_y: u16,
+    pub cursor_visible: bool,
+    pub program: String,
+    pub alt_screen: bool,
+    pub bracketed_paste: bool,
+    pub osc7501_state: Option<String>,
+    pub scrollback_ansi: Vec<String>,
+    pub visible_ansi: Vec<String>,
+}
+
 struct SeatPtyInner {
     emulator: Mutex<Option<ActiveEmulator>>,
     final_snapshot: Mutex<Option<ScreenSnapshot>>,
     final_history: Mutex<Option<PaneHistorySnapshot>>,
     alt_history: Mutex<AltScreenHistoryRing>,
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    master: Mutex<Option<SeatMaster>>,
     writer_tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     alive: Mutex<bool>,
     exit_code: Mutex<Option<i32>>,
     bracketed_paste: AtomicBool,
     scrolled_up: AtomicBool,
+    hot_reload_detaching: AtomicBool,
     last_output_epoch_ms: AtomicI64,
     osc7501_state: Mutex<Option<String>>,
     program: String,
@@ -1157,6 +1222,7 @@ impl PtyManager {
                     exit_code: Mutex::new(None),
                     bracketed_paste: AtomicBool::new(false),
                     scrolled_up: AtomicBool::new(false),
+                    hot_reload_detaching: AtomicBool::new(false),
                     last_output_epoch_ms: AtomicI64::new(now_epoch_ms()),
                     osc7501_state: Mutex::new(None),
                     program: String::new(),
@@ -1292,7 +1358,7 @@ impl PtyManager {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("LATTICE_ENV", "1");
         cmd.env("LATTICE_SEAT_ID", seat_id);
-        cmd.env("SHELL", lattice_core::default_bash_path());
+        cmd.env("SHELL", lattice_core::default_shell_path());
         if let Ok(defaults) = self.default_env.lock() {
             for (k, v) in defaults.iter() {
                 if std::env::var_os(k).is_none() && !spec.env.contains_key(k) {
@@ -1317,6 +1383,28 @@ impl PtyManager {
             .master
             .try_clone_reader()
             .map_err(|e| PtyError::Pty(e.to_string()))?;
+        // On Unix, dup the master FD directly with FD_CLOEXEC instead of `MasterPty::take_writer()`,
+        // because portable-pty's `MasterWriter::drop` writes a synthetic EOF (^D) byte into the
+        // slave PTY, which would prematurely exit shells/agents during hot-reload or handoff!
+        #[cfg(unix)]
+        let mut writer: Box<dyn Write + Send> = {
+            use std::os::unix::io::FromRawFd;
+            if let Some(raw) = pair.master.as_raw_fd() {
+                let wfd = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
+                if wfd >= 0 {
+                    Box::new(unsafe { std::fs::File::from_raw_fd(wfd) })
+                } else {
+                    pair.master
+                        .take_writer()
+                        .map_err(|e| PtyError::Pty(e.to_string()))?
+                }
+            } else {
+                pair.master
+                    .take_writer()
+                    .map_err(|e| PtyError::Pty(e.to_string()))?
+            }
+        };
+        #[cfg(not(unix))]
         let mut writer = pair
             .master
             .take_writer()
@@ -1355,7 +1443,7 @@ impl PtyManager {
                 return Ok(*inner.pid.lock().unwrap());
             }
             *pid_guard = pid;
-            *inner.master.lock().unwrap() = Some(pair.master);
+            *inner.master.lock().unwrap() = Some(SeatMaster::Portable(pair.master));
             *inner.writer_tx.lock().unwrap() = Some(writer_tx);
             *inner.emulator.lock().unwrap() = Some(ActiveEmulator::new(safe_cols, safe_rows));
         }
@@ -1590,6 +1678,28 @@ impl PtyManager {
             .master
             .try_clone_reader()
             .map_err(|e| PtyError::Pty(e.to_string()))?;
+        // On Unix, dup the master FD directly with FD_CLOEXEC instead of `MasterPty::take_writer()`,
+        // because portable-pty's `MasterWriter::drop` writes a synthetic EOF (^D) byte into the
+        // slave PTY, which would prematurely exit shells/agents during hot-reload or handoff!
+        #[cfg(unix)]
+        let mut writer: Box<dyn Write + Send> = {
+            use std::os::unix::io::FromRawFd;
+            if let Some(raw) = pair.master.as_raw_fd() {
+                let wfd = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
+                if wfd >= 0 {
+                    Box::new(unsafe { std::fs::File::from_raw_fd(wfd) })
+                } else {
+                    pair.master
+                        .take_writer()
+                        .map_err(|e| PtyError::Pty(e.to_string()))?
+                }
+            } else {
+                pair.master
+                    .take_writer()
+                    .map_err(|e| PtyError::Pty(e.to_string()))?
+            }
+        };
+        #[cfg(not(unix))]
         let mut writer = pair
             .master
             .take_writer()
@@ -1622,12 +1732,13 @@ impl PtyManager {
             final_snapshot: Mutex::new(None),
             final_history: Mutex::new(None),
             alt_history: Mutex::new(AltScreenHistoryRing::default()),
-            master: Mutex::new(Some(pair.master)),
+            master: Mutex::new(Some(SeatMaster::Portable(pair.master))),
             writer_tx: Mutex::new(Some(writer_tx)),
             alive: Mutex::new(true),
             exit_code: Mutex::new(None),
             bracketed_paste: AtomicBool::new(false),
             scrolled_up: AtomicBool::new(false),
+            hot_reload_detaching: AtomicBool::new(false),
             last_output_epoch_ms: AtomicI64::new(now_epoch_ms()),
             osc7501_state: Mutex::new(None),
             program: spec.program.clone(),
@@ -1718,7 +1829,13 @@ impl PtyManager {
                 }
                 let _ = reader_inner.events.send(PtyEvent::Output(chunk));
             }
+            if reader_inner.hot_reload_detaching.load(Ordering::Acquire) {
+                return;
+            }
             let code = child.wait().ok().map(|s| s.exit_code() as i32);
+            if reader_inner.hot_reload_detaching.load(Ordering::Acquire) {
+                return;
+            }
             reader_inner.finalize_exited(code);
         });
 
@@ -2279,6 +2396,309 @@ impl PtyManager {
                 terminate_pty_process(pid);
             }
         }
+    }
+
+    /// Prepares all live OS PTYs for an in-place daemon `execv` hot-reload without sending SIGHUP
+    /// or terminating any child process: duplicates every live master PTY FD with `FD_CLOEXEC`
+    /// cleared so the kernel preserves it across `execv`, captures full-color screen/scrollback
+    /// state, and marks reader threads as detaching.
+    #[cfg(unix)]
+    pub fn prepare_hot_reload_handoff(&self) -> Vec<HotReloadSeatState> {
+        let entries: Vec<(String, Arc<SeatPtyInner>)> = {
+            let map = self.seats.lock().unwrap();
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let mut out = Vec::new();
+        for (seat_id, inner) in entries {
+            if !*inner.alive.lock().unwrap() {
+                continue;
+            }
+            // Mark detaching FIRST so reader thread will never reap or kill the child
+            inner.hot_reload_detaching.store(true, Ordering::Release);
+            let raw_fd = {
+                inner
+                    .master
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.as_raw_fd())
+            };
+            let Some(raw_fd) = raw_fd else {
+                continue;
+            };
+            let dup_fd = unsafe { libc::dup(raw_fd) };
+            if dup_fd < 0 {
+                continue;
+            }
+            // Clear FD_CLOEXEC so `dup_fd` survives `execv()` into the upgraded daemon image
+            if unsafe { libc::fcntl(dup_fd, libc::F_SETFD, 0) } != 0 {
+                unsafe { libc::close(dup_fd) };
+                continue;
+            }
+
+            let pid = *inner.pid.lock().unwrap();
+            let bracketed_paste = inner.bracketed_paste.load(Ordering::Relaxed);
+            let osc7501_state = inner.osc7501_state.lock().unwrap().clone();
+            let (cols, rows, cursor_x, cursor_y, cursor_visible, alt_screen, scrollback_ansi, visible_ansi) = {
+                let mut emu_guard = inner.emulator.lock().unwrap();
+                if let Some(emu) = emu_guard.as_mut() {
+                    let snap = emu.snapshot();
+                    let vis_hist = emu.read_history(ReadHistoryOpts {
+                        format: HistoryFormat::Ansi,
+                        unwrap: false,
+                        visible_only: true,
+                    });
+                    let full_hist = if vis_hist.alt_screen {
+                        Vec::new()
+                    } else {
+                        let mut lines = emu
+                            .read_history(ReadHistoryOpts {
+                                format: HistoryFormat::Ansi,
+                                unwrap: false,
+                                visible_only: false,
+                            })
+                            .lines;
+                        if lines.len() > 2000 {
+                            lines.drain(..lines.len() - 2000);
+                        }
+                        lines
+                    };
+                    (
+                        snap.cols,
+                        snap.rows,
+                        snap.cursor_x,
+                        snap.cursor_y,
+                        emu.cursor_visible(),
+                        vis_hist.alt_screen,
+                        full_hist,
+                        vis_hist.lines,
+                    )
+                } else {
+                    (100, 30, 0, 0, true, false, Vec::new(), Vec::new())
+                }
+            };
+            out.push(HotReloadSeatState {
+                seat_id,
+                master_fd: dup_fd,
+                pid,
+                cols,
+                rows,
+                cursor_x,
+                cursor_y,
+                cursor_visible,
+                program: inner.program.clone(),
+                alt_screen,
+                bracketed_paste,
+                osc7501_state,
+                scrollback_ansi,
+                visible_ansi,
+            });
+        }
+        out
+    }
+
+    #[cfg(not(unix))]
+    pub fn prepare_hot_reload_handoff(&self) -> Vec<HotReloadSeatState> {
+        Vec::new()
+    }
+
+    /// Adopts live PTY master FDs inherited across an in-place daemon `execv` hot-reload,
+    /// immediately re-enabling `FD_CLOEXEC`, restoring emulator state/scrollback/alt-screen,
+    /// and resuming live reader + writer threads with zero child disruption.
+    #[cfg(unix)]
+    pub fn adopt_hot_reload_seats(&self, seats: Vec<HotReloadSeatState>) -> usize {
+        use std::os::unix::io::{FromRawFd, OwnedFd};
+
+        let mut adopted = 0usize;
+        for seat in seats {
+            if seat.master_fd < 3 {
+                continue;
+            }
+            if unsafe { libc::fcntl(seat.master_fd, libc::F_GETFD) } < 0 {
+                continue;
+            }
+            // Immediately restore FD_CLOEXEC so future child spawns never inherit this master FD
+            let _ = unsafe { libc::fcntl(seat.master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let owned_master = unsafe { OwnedFd::from_raw_fd(seat.master_fd) };
+
+            let reader_fd = unsafe { libc::fcntl(seat.master_fd, libc::F_DUPFD_CLOEXEC, 3) };
+            let writer_fd = unsafe { libc::fcntl(seat.master_fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if reader_fd < 0 || writer_fd < 0 {
+                if reader_fd >= 0 {
+                    unsafe { libc::close(reader_fd) };
+                }
+                if writer_fd >= 0 {
+                    unsafe { libc::close(writer_fd) };
+                }
+                continue;
+            }
+            let mut reader = unsafe { std::fs::File::from_raw_fd(reader_fd) };
+            let mut writer = unsafe { std::fs::File::from_raw_fd(writer_fd) };
+
+            let safe_cols = seat.cols.clamp(1, 512);
+            let safe_rows = seat.rows.clamp(1, 256);
+            let mut emu = ActiveEmulator::new(safe_cols, safe_rows);
+            if seat.alt_screen {
+                let mut seed = String::from("\x1b[?1049h\x1b[2J\x1b[H");
+                for (idx, line) in seat.visible_ansi.iter().enumerate() {
+                    if idx >= safe_rows as usize {
+                        break;
+                    }
+                    seed.push_str(&format!("\x1b[{};1H{}", idx + 1, line));
+                }
+                seed.push_str(&format!(
+                    "\x1b[{};{}H",
+                    (seat.cursor_y as usize).saturating_add(1).min(safe_rows as usize),
+                    (seat.cursor_x as usize).saturating_add(1).min(safe_cols as usize),
+                ));
+                if !seat.cursor_visible {
+                    seed.push_str("\x1b[?25l");
+                }
+                emu.feed(seed.as_bytes());
+                let _ = emu.take_pty_replies();
+            } else if !seat.scrollback_ansi.is_empty() {
+                let mut seed = seat.scrollback_ansi.join("\r\n");
+                if !seat.cursor_visible {
+                    seed.push_str("\x1b[?25l");
+                }
+                emu.feed(seed.as_bytes());
+                let _ = emu.take_pty_replies();
+            }
+
+            let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
+            let _ = thread::Builder::new()
+                .name("lattice-pty-writer-adopted".to_string())
+                .spawn(move || {
+                    while let Ok(chunk) = writer_rx.recv() {
+                        if writer.write_all(&chunk).is_err() {
+                            break;
+                        }
+                        while let Ok(more) = writer_rx.try_recv() {
+                            if writer.write_all(&more).is_err() {
+                                return;
+                            }
+                        }
+                        if writer.flush().is_err() {
+                            break;
+                        }
+                    }
+                });
+
+            let (tx, _) = broadcast::channel(1024);
+            let pid = seat.pid;
+            let inner = Arc::new(SeatPtyInner {
+                emulator: Mutex::new(Some(emu)),
+                final_snapshot: Mutex::new(None),
+                final_history: Mutex::new(None),
+                alt_history: Mutex::new(AltScreenHistoryRing::default()),
+                master: Mutex::new(Some(SeatMaster::Inherited(owned_master))),
+                writer_tx: Mutex::new(Some(writer_tx)),
+                alive: Mutex::new(true),
+                exit_code: Mutex::new(None),
+                bracketed_paste: AtomicBool::new(seat.bracketed_paste),
+                scrolled_up: AtomicBool::new(false),
+                hot_reload_detaching: AtomicBool::new(false),
+                last_output_epoch_ms: AtomicI64::new(now_epoch_ms()),
+                osc7501_state: Mutex::new(seat.osc7501_state),
+                program: seat.program,
+                events: tx,
+                pid: Mutex::new(pid),
+                active_input_viewer: Mutex::new(None),
+            });
+
+            self.seats.lock().unwrap().insert(seat.seat_id, inner.clone());
+
+            let reader_inner = inner.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 32768];
+                let mut scanner = OutputProtocolScanner::default();
+                let mut last_alt_capture_ms: i64 = 0;
+                loop {
+                    let n = match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    let chunk = buf[..n].to_vec();
+                    let now_ms = now_epoch_ms();
+                    reader_inner
+                        .last_output_epoch_ms
+                        .store(now_ms, Ordering::Relaxed);
+                    let scan = scanner.feed(&chunk, &reader_inner.bracketed_paste);
+                    if let Some(new_osc7501) = scan.osc7501_update {
+                        *reader_inner.osc7501_state.lock().unwrap() = new_osc7501;
+                    }
+                    let mut alt_frame_to_record: Option<Vec<String>> = None;
+                    let mut left_alt_screen = false;
+                    let replies = {
+                        let mut emu_guard = reader_inner.emulator.lock().unwrap();
+                        if let Some(emu) = emu_guard.as_mut() {
+                            let was_alt = emu.is_alt_screen();
+                            emu.feed(&chunk);
+                            let is_alt = emu.is_alt_screen();
+                            if is_alt && now_ms.saturating_sub(last_alt_capture_ms) >= 180 {
+                                last_alt_capture_ms = now_ms;
+                                let h = emu.read_history(ReadHistoryOpts {
+                                    format: HistoryFormat::Text,
+                                    unwrap: false,
+                                    visible_only: true,
+                                });
+                                alt_frame_to_record = Some(h.lines);
+                            } else if was_alt && !is_alt {
+                                left_alt_screen = true;
+                            }
+                            emu.take_pty_replies()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if let Some(frame) = alt_frame_to_record {
+                        reader_inner.alt_history.lock().unwrap().ingest_frame(&frame);
+                    } else if left_alt_screen {
+                        reader_inner.alt_history.lock().unwrap().note_normal_screen();
+                    }
+                    if !replies.is_empty()
+                        && let Some(wtx) = reader_inner.writer_tx.lock().unwrap().as_ref()
+                    {
+                        for rep in replies {
+                            let _ = wtx.try_send(rep);
+                        }
+                    }
+                    for clip in scan.osc52_writes {
+                        let _ = reader_inner.events.send(PtyEvent::ClipboardWrite(clip));
+                    }
+                    let _ = reader_inner.events.send(PtyEvent::Output(chunk));
+                }
+                if reader_inner.hot_reload_detaching.load(Ordering::Acquire) {
+                    return;
+                }
+                // Reap adopted child cleanly on natural exit so zero zombies remain
+                let mut exit_code = None;
+                if let Some(child_pid) = pid {
+                    let mut status: libc::c_int = 0;
+                    let wrc = unsafe { libc::waitpid(child_pid as libc::pid_t, &mut status, 0) };
+                    if wrc > 0 {
+                        if libc::WIFEXITED(status) {
+                            exit_code = Some(libc::WEXITSTATUS(status));
+                        } else if libc::WIFSIGNALED(status) {
+                            exit_code = Some(128 + libc::WTERMSIG(status));
+                        }
+                    }
+                }
+                if reader_inner.hot_reload_detaching.load(Ordering::Acquire) {
+                    return;
+                }
+                reader_inner.finalize_exited(exit_code);
+            });
+            adopted += 1;
+        }
+        adopted
+    }
+
+    #[cfg(not(unix))]
+    pub fn adopt_hot_reload_seats(&self, _seats: Vec<HotReloadSeatState>) -> usize {
+        0
     }
 
     pub fn subscribe(&self, seat_id: &str) -> Result<broadcast::Receiver<PtyEvent>, PtyError> {
@@ -4273,5 +4693,87 @@ mod tests {
         drop(r2);
         let _ = h1.await;
         let _ = h2.await;
+    }
+
+    #[test]
+    fn alacritty_emulator_tracks_dectcem_cursor_visibility() {
+        let mut emu = AlacrittyEmulator::new(80, 24);
+        assert!(emu.cursor_visible(), "cursor starts visible by default");
+        emu.feed(b"\x1b[?25lstreaming spinner...");
+        assert!(
+            !emu.cursor_visible(),
+            "DECTCEM hide (\\x1b[?25l) must mark cursor_visible() = false"
+        );
+        emu.feed(b"\x1b[?25hready> ");
+        assert!(
+            emu.cursor_visible(),
+            "DECTCEM show (\\x1b[?25h) must restore cursor_visible() = true"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_reload_handoff_and_adopt_preserves_live_pty_pid_and_state() {
+        let mgr1 = PtyManager::new();
+        let pid1 = mgr1
+            .spawn(PtySpawnSpec {
+                seat_id: "seat-hr-1".to_string(),
+                program: "/bin/sh".to_string(),
+                args: vec![],
+                cwd: std::env::temp_dir(),
+                cols: 96,
+                rows: 28,
+                env: HashMap::new(),
+                env_remove: vec![],
+                sandbox: None,
+            })
+            .unwrap()
+            .expect("child pid");
+        mgr1.write_input("seat-hr-1", b"HOT_RELOAD_TOKEN=survives_12345\n")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        // Hand off from old PtyManager into a brand-new PtyManager (simulating execv)
+        let handoff = mgr1.prepare_hot_reload_handoff();
+        assert_eq!(handoff.len(), 1);
+        assert_eq!(handoff[0].seat_id, "seat-hr-1");
+        assert_eq!(handoff[0].pid, Some(pid1));
+        assert_eq!(handoff[0].cols, 96);
+        assert_eq!(handoff[0].rows, 28);
+
+        let mgr2 = PtyManager::new();
+        let adopted = mgr2.adopt_hot_reload_seats(handoff);
+        assert_eq!(adopted, 1);
+        assert!(mgr2.is_alive("seat-hr-1"));
+        assert_eq!(mgr2.pid("seat-hr-1"), Some(pid1));
+
+        // Drop mgr1 (old daemon shutdown) — child process MUST stay alive & responsive in mgr2!
+        drop(mgr1);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(mgr2.is_alive("seat-hr-1"));
+
+        // Verify shell variable state survived and resize/write/read work on adopted Inherited FD!
+        mgr2.resize("seat-hr-1", 110, 32).unwrap();
+        assert_eq!(mgr2.size("seat-hr-1").unwrap(), (110, 32));
+        mgr2.write_input("seat-hr-1", b"echo MARKER:$HOT_RELOAD_TOKEN:$$\n")
+            .unwrap();
+        let mut saw_marker = false;
+        let expected = format!("MARKER:survives_12345:{pid1}");
+        for _ in 0..30 {
+            let (hist, alive) = mgr2
+                .read_history("seat-hr-1", ReadHistoryOpts::default())
+                .unwrap();
+            assert!(alive);
+            if hist.lines.iter().any(|l| l.contains(&expected)) {
+                saw_marker = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            saw_marker,
+            "adopted PTY must preserve live shell variable and exact child PID {pid1}"
+        );
+        mgr2.kill_all();
     }
 }
