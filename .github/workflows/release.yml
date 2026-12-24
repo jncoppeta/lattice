@@ -101,11 +101,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install Go (for native Tailcat bridge)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: crates/lattice-tailcat/go-bridge/go.mod
-
       - name: Install Bun (for Web UI & embedded host runtime)
         uses: oven-sh/setup-bun@v2
 

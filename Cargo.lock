@@ -1205,7 +1205,7 @@ checksum = "bf36173d4167ed999940f804952e6b08197cae5ad5d572eb4db150ce8ad5d58f"
 
 [[package]]
 name = "lattice"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-adapters"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "lattice-core",
  "lattice-pty",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-core"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "jsonschema",
  "libc",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-daemon"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "clap",
  "jsonschema",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-host"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "lattice-core",
  "lattice-ipc",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-ipc"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "lattice-core",
  "libc",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-pty"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "alacritty_terminal",
  "lattice-core",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-runtime"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "jsonschema",
  "lattice-adapters",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-sandbox"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "lattice-core",
  "libc",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-storage"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "fjall",
  "jsonschema",
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-tailcat"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "blake2",
  "lattice-core",
