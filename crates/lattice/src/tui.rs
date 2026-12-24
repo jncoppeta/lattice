@@ -9674,21 +9674,57 @@ pub fn detect_harness_from_snapshot(snap: &ScreenSnapshot) -> Option<&'static st
     {
         return Some("claude");
     }
-    // Grok Build
-    if all.contains("grok build") || (tail.contains("grok-") && tail.contains("ctrl+")) {
+    // Grok Build (1.x / 2.x / 4.x, e.g. "Grok 4.7 (medium) · Fast · always-approve" + "Shift+Tab:mode | Ctrl+x:shortcuts")
+    let has_grok_version = tail
+        .match_indices("grok")
+        .any(|(idx, _)| {
+            let rest = &tail[idx + 4..];
+            let mut chars = rest.chars();
+            matches!(chars.next(), Some(' ' | '-')) && matches!(chars.next(), Some('0'..='9'))
+        });
+    if all.contains("grok build")
+        || (has_grok_version
+            && (tail.contains("ctrl+")
+                || tail.contains("shift+tab")
+                || tail.contains("always-approve")
+                || tail.contains("accept-edits")
+                || tail.contains("shortcuts")))
+    {
         return Some("grok");
     }
     // Antigravity (AGY)
     if all.contains("antigravity")
-        && (tail.contains("agy") || tail.contains("gemini") || tail.contains("esc"))
+        && (tail.contains("agy")
+            || tail.contains("gemini")
+            || tail.contains("esc")
+            || tail.contains("ctrl+"))
     {
         return Some("agy");
     }
     // Gemini CLI
     if all.contains("gemini cli")
-        || (tail.contains("gemini-") && tail.contains("type your message"))
+        || ((tail.contains("gemini-") || tail.contains("gemini "))
+            && tail.contains("type your message"))
     {
         return Some("gemini");
+    }
+    // Cursor Agent
+    if all.contains("cursor agent")
+        && (tail.contains("esc")
+            || tail.contains("ctrl+")
+            || tail.contains("shift+tab")
+            || tail.contains("shortcuts"))
+    {
+        return Some("cursor-agent");
+    }
+    // Kimi Code
+    if all.contains("kimi code")
+        && (tail.contains("esc")
+            || tail.contains("ctrl+")
+            || tail.contains("shift+tab")
+            || tail.contains("shortcuts"))
+    {
+        return Some("kimi");
     }
     None
 }
@@ -11678,5 +11714,126 @@ mod tests {
             extra += 1;
         }
         assert_eq!(extra, 3, "rate limiter must cap re-assertions at 4 total per 2s window");
+    }
+
+    #[test]
+    fn detect_harness_and_state_covers_all_coding_harnesses_including_grok_4() {
+        use lattice_core::terminal::{TerminalCell, TerminalColor};
+        let make_snap = |lines: &[&str]| ScreenSnapshot {
+            cols: 120,
+            rows: lines.len() as u16,
+            cursor_x: 0,
+            cursor_y: 0,
+            grid: lines
+                .iter()
+                .map(|line| {
+                    line.chars()
+                        .map(|ch| TerminalCell {
+                            text: ch.to_string(),
+                            fg: TerminalColor::Default,
+                            bg: TerminalColor::Default,
+                            bold: false,
+                            italic: false,
+                            underline: false,
+                            inverse: false,
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+
+        let cases: &[(&str, &[&str], AgentState)] = &[
+            (
+                "grok",
+                &[
+                    "Yo. What do you want to work on?",
+                    "Worked for 2.9s",
+                    "Grok 4.7 (medium) · Fast · always-approve",
+                    "Shift+Tab:mode | Ctrl+x:shortcuts   [unified]",
+                ],
+                AgentState::Idle,
+            ),
+            (
+                "grok",
+                &[
+                    "Grok Build",
+                    "Thinking... esc to interrupt",
+                    "Grok 4.7 (medium) · Fast",
+                ],
+                AgentState::Working,
+            ),
+            (
+                "codex",
+                &[
+                    ">_ OpenAI Codex (v0.180.0)",
+                    "Ask Codex to do anything",
+                    "GPT-6.3 Astra high  ? for shortcuts",
+                ],
+                AgentState::Idle,
+            ),
+            (
+                "opencode",
+                &[
+                    "Ask anything...",
+                    "Build · SubQ Savant 1.4 Free",
+                    "shift+tab agents  ctrl+p commands",
+                ],
+                AgentState::Idle,
+            ),
+            (
+                "claude",
+                &[
+                    "Claude Code",
+                    "bypass permissions  ? for shortcuts",
+                ],
+                AgentState::Idle,
+            ),
+            (
+                "agy",
+                &[
+                    "Antigravity CLI",
+                    "gemini  esc to cancel",
+                ],
+                AgentState::Working,
+            ),
+            (
+                "gemini",
+                &[
+                    "Gemini CLI",
+                    "gemini-2.5  Type your message",
+                ],
+                AgentState::Idle,
+            ),
+            (
+                "cursor-agent",
+                &[
+                    "Cursor Agent",
+                    "ctrl+c to exit  shift+tab",
+                ],
+                AgentState::Idle,
+            ),
+            (
+                "kimi",
+                &[
+                    "Kimi Code",
+                    "esc  ctrl+p shortcuts",
+                ],
+                AgentState::Idle,
+            ),
+        ];
+
+        for &(expected_harness, lines, expected_state) in cases {
+            let snap = make_snap(lines);
+            assert_eq!(
+                detect_harness_from_snapshot(&snap),
+                Some(expected_harness),
+                "failed harness detection for {expected_harness}: {lines:?}"
+            );
+            assert_eq!(
+                infer_agent_state_from_snapshot_for_harness(expected_harness, &snap),
+                expected_state,
+                "failed state inference for {expected_harness}: {lines:?}"
+            );
+        }
     }
 }
